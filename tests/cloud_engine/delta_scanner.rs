@@ -16,7 +16,7 @@ use test_cloud_server::{
 };
 use tikv::storage::txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner};
 use tikv_util::config::ReadableSize;
-use txn_types::{Key, Lock};
+use txn_types::{Key, Lock, OldValue};
 
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
@@ -59,26 +59,87 @@ fn raw_key_for_entry(entry: &TxnEntry) -> Vec<u8> {
     }
 }
 
-fn add_entry(agg: &mut HashMap<Vec<u8>, EntryAgg>, entry: &TxnEntry) {
+// Additional aggregation used by randomized test to validate old_value per
+// version
+#[derive(Default)]
+struct SeqAgg {
+    // Commit values in the order produced by the delta scanner (newest -> oldest)
+    commit_vals_scan_order: Vec<Vec<u8>>,
+    // For each commit above, the corresponding old_value converted to Option<Vec<u8>>:
+    //   Some(v) when OldValue::Value(v), None when it's a timestamp or None variant.
+    commit_old_opt: Vec<Option<Vec<u8>>>,
+    // Prewrite values (order doesn't matter for validation; kept for completeness)
+    prewrite_vals: Vec<Vec<u8>>,
+    // For each prewrite above, the corresponding old_value converted to Option<Vec<u8>>
+    // (Some(v) when OldValue::Value(v), None otherwise).
+    prewrite_old_opt: Vec<Option<Vec<u8>>>,
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    hex::encode(bytes)
+}
+
+impl std::fmt::Debug for SeqAgg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let commit_vals_hex: Vec<String> = self
+            .commit_vals_scan_order
+            .iter()
+            .map(|v| to_hex(v))
+            .collect();
+        let commit_old_opt_hex: Vec<Option<String>> = self
+            .commit_old_opt
+            .iter()
+            .map(|ov| ov.as_ref().map(|v| to_hex(v)))
+            .collect();
+        let prewrite_vals_hex: Vec<String> = self.prewrite_vals.iter().map(|v| to_hex(v)).collect();
+        let prewrite_old_opt_hex: Vec<Option<String>> = self
+            .prewrite_old_opt
+            .iter()
+            .map(|ov| ov.as_ref().map(|v| to_hex(v)))
+            .collect();
+
+        f.debug_struct("SeqAgg")
+            .field("commit_vals_scan_order", &commit_vals_hex)
+            .field("commit_old_opt", &commit_old_opt_hex)
+            .field("prewrite_vals", &prewrite_vals_hex)
+            .field("prewrite_old_opt", &prewrite_old_opt_hex)
+            .finish()
+    }
+}
+
+fn old_value_to_opt(ov: &OldValue) -> Option<Vec<u8>> {
+    match ov {
+        OldValue::Value { value } => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn add_entry_seq(agg: &mut HashMap<Vec<u8>, SeqAgg>, entry: &TxnEntry) {
     let raw = raw_key_for_entry(entry);
     let key = normalize_key(&raw);
     let e = agg.entry(key).or_default();
     match entry {
         TxnEntry::Commit { .. } => {
             let (_k, v) = entry.clone().into_kvpair().unwrap();
-            e.commit_vals.push(v);
+            // Extract old_value from the entry without consuming it fully
+            if let TxnEntry::Commit { old_value, .. } = entry {
+                e.commit_vals_scan_order.push(v);
+                e.commit_old_opt.push(old_value_to_opt(old_value));
+            }
         }
         TxnEntry::Prewrite {
             lock: (_raw_k, lock_bytes),
             default: (_k, v),
             ..
         } => {
-            // Prefer short_value carried in the lock; fall back to the default CF payload.
             let l = Lock::parse(lock_bytes).expect("parse lock bytes");
             if let Some(sv) = l.short_value {
                 e.prewrite_vals.push(sv);
             } else {
                 e.prewrite_vals.push(v.clone());
+            }
+            if let TxnEntry::Prewrite { old_value, .. } = entry {
+                e.prewrite_old_opt.push(old_value_to_opt(old_value));
             }
         }
     }
@@ -92,6 +153,93 @@ fn sort_agg_map(m: &mut HashMap<Vec<u8>, EntryAgg>) {
 }
 
 // Use rand crate with a deterministic seed for test randomization.
+
+// Convert a SeqAgg map into an EntryAgg-like map and sort values for
+// set-equality checks.
+fn to_sorted_sets_from_seq(actual_seqs: &HashMap<Vec<u8>, SeqAgg>) -> HashMap<Vec<u8>, EntryAgg> {
+    let mut derived: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
+    for (k, seq) in actual_seqs.iter() {
+        let e = derived.entry(k.clone()).or_default();
+        e.commit_vals
+            .extend(seq.commit_vals_scan_order.iter().cloned());
+        e.prewrite_vals.extend(seq.prewrite_vals.iter().cloned());
+    }
+    sort_agg_map(&mut derived);
+    derived
+}
+
+// Shared verification: compare sets (commit/prewrite) and, optionally, verify
+// per-key commit sequence (newest->oldest) and old_value semantics.
+fn verify_scan(
+    actual_seqs: &HashMap<Vec<u8>, SeqAgg>,
+    expected_sets: &HashMap<Vec<u8>, EntryAgg>,
+    verify_seq_and_old: bool,
+) {
+    // Set-wise equality (existing behavior)
+    let actual_sets_sorted = to_sorted_sets_from_seq(actual_seqs);
+    let mut expected_sorted = expected_sets.clone();
+    sort_agg_map(&mut expected_sorted);
+    assert_eq!(expected_sorted, actual_sets_sorted);
+
+    if !verify_seq_and_old {
+        return;
+    }
+
+    // Sequence and old_value checks derived from expected commit insertion
+    // order (oldest->newest) recorded by RecordingClient.
+    for (k, exp) in expected_sets.iter() {
+        let expected_commit_scan: Vec<Vec<u8>> = exp.commit_vals.iter().cloned().rev().collect();
+        // For old_value: when the immediate older version is a delete (empty vec),
+        // the correct old_value should be None; otherwise it's the older value.
+        let expected_old_opt: Vec<Option<Vec<u8>>> = (0..expected_commit_scan.len())
+            .map(|i| {
+                if i + 1 < expected_commit_scan.len() {
+                    let older = &expected_commit_scan[i + 1];
+                    if older.is_empty() {
+                        None
+                    } else {
+                        Some(older.clone())
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if let Some(actual) = actual_seqs.get(k) {
+            assert_eq!(
+                expected_commit_scan, actual.commit_vals_scan_order,
+                "commit sequence (newest->oldest) mismatch for key {:?}",
+                k
+            );
+            assert_eq!(
+                expected_old_opt, actual.commit_old_opt,
+                "old_value sequence mismatch for key {:?}",
+                k
+            );
+
+            // Additionally verify prewrite old_value equals the latest committed value
+            // for the key (or None when the latest is delete or no commit exists).
+            if !actual.prewrite_old_opt.is_empty() {
+                let latest_commit_opt = exp.commit_vals.last();
+                let expected_prewrite_old = latest_commit_opt
+                    .and_then(|v| if v.is_empty() { None } else { Some(v.clone()) });
+                let expected_vec = vec![expected_prewrite_old; actual.prewrite_old_opt.len()];
+                assert_eq!(
+                    expected_vec, actual.prewrite_old_opt,
+                    "prewrite old_value mismatch for key {:?}",
+                    k
+                );
+            }
+        } else {
+            assert!(
+                expected_commit_scan.is_empty(),
+                "missing scan entries for key {:?}",
+                k
+            );
+        }
+    }
+}
 
 /// A thin wrapper over the cluster client that records the expected EntryAggs
 /// while inserting key-values (commits) and issuing prewrites (uncommitted).
@@ -141,6 +289,17 @@ impl RecordingClient {
         let k = normalize_key(&key);
         let e = self.expected.entry(k).or_default();
         e.prewrite_vals.push(val);
+    }
+
+    /// Commit a Delete on a single key and record an empty value in
+    /// expected.commit_vals (deletes are represented by empty values).
+    fn delete_commit(&mut self, key: Vec<u8>) {
+        // Execute a single-key delete transaction
+        self.inner.del_kv(0..1, |_| key.clone());
+        // Record as a delete (empty value)
+        let k = normalize_key(&key);
+        let e = self.expected.entry(k).or_default();
+        e.commit_vals.push(Vec::new());
     }
 }
 
@@ -193,17 +352,13 @@ fn delta_scanner_multi_versions_same_key() {
     let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
     scanner.init().unwrap();
 
-    let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
+    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
     while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry(&mut actual, &entry);
+        add_entry_seq(&mut actual_seqs, &entry);
     }
-    sort_agg_map(&mut actual);
 
     let _expected_raw = lower.into_raw().unwrap();
-    let mut expected: HashMap<Vec<u8>, EntryAgg> = client.expected.clone();
-    sort_agg_map(&mut expected);
-
-    assert_eq!(expected, actual);
+    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]
@@ -244,17 +399,13 @@ fn delta_scanner_versions_and_lock_on_same_key() {
     let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
     scanner.init().unwrap();
 
-    let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
+    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
     while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry(&mut actual, &entry);
+        add_entry_seq(&mut actual_seqs, &entry);
     }
-    sort_agg_map(&mut actual);
 
     let _expected_raw = lower.into_raw().unwrap();
-    let mut expected: HashMap<Vec<u8>, EntryAgg> = client.expected.clone();
-    sort_agg_map(&mut expected);
-
-    assert_eq!(expected, actual);
+    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]
@@ -300,16 +451,12 @@ fn delta_scanner_mixed_keys_committed_and_uncommitted() {
     let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower), Some(upper));
     scanner.init().unwrap();
 
-    let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
+    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
     while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry(&mut actual, &entry);
+        add_entry_seq(&mut actual_seqs, &entry);
     }
-    sort_agg_map(&mut actual);
 
-    let mut expected: HashMap<Vec<u8>, EntryAgg> = client.expected.clone();
-    sort_agg_map(&mut expected);
-
-    assert_eq!(expected, actual);
+    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]
@@ -358,11 +505,10 @@ fn delta_scanner_filtered_by_start_ts() {
     );
     scanner.init().unwrap();
 
-    let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
+    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
     while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry(&mut actual, &entry);
+        add_entry_seq(&mut actual_seqs, &entry);
     }
-    sort_agg_map(&mut actual);
 
     // Expected contains only the post-barrier writes: commit=3 and prewrite=99.
     let mut expected: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
@@ -370,9 +516,9 @@ fn delta_scanner_filtered_by_start_ts() {
     let e = expected.entry(key_norm).or_default();
     e.commit_vals.push(i_to_val(3));
     e.prewrite_vals.push(i_to_val(99));
-    sort_agg_map(&mut expected);
-
-    assert_eq!(expected, actual);
+    // For filtered-by-ts, sequence/old_value may refer to filtered-out versions;
+    // only set check.
+    verify_scan(&actual_seqs, &expected, false);
 }
 
 fn randomized_writes_and_verify(key_space: usize) {
@@ -399,13 +545,18 @@ fn randomized_writes_and_verify(key_space: usize) {
     let mut touched_keys: Vec<Vec<u8>> = Vec::with_capacity(total_writes);
     let mut prewrite_keys: HashSet<Vec<u8>> = HashSet::new();
 
-    // First, commits.
+    // First, commits (mix puts and deletes).
     for i in 0..commits {
         let idx = rng.gen_range(0..key_space);
         let k = i_to_key(10_000 + idx); // offset to avoid overlap with other tests
-        let v = i_to_val(10_000 + i);
         touched_keys.push(k.clone());
-        client.put_commit(k, v);
+        // 30% chance to issue a delete commit, 70% put commit
+        if rng.gen_bool(0.3) {
+            client.delete_commit(k);
+        } else {
+            let v = i_to_val(10_000 + i);
+            client.put_commit(k, v);
+        }
     }
 
     // Then, prewrites on distinct keys to avoid lock conflicts.
@@ -450,16 +601,14 @@ fn randomized_writes_and_verify(key_space: usize) {
     let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower), Some(upper));
     scanner.init().unwrap();
 
-    let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
+    // Collect results using SeqAgg and verify both set-equality and
+    // sequence/old_value.
+    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
     while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry(&mut actual, &entry);
+        add_entry_seq(&mut actual_seqs, &entry);
     }
-    sort_agg_map(&mut actual);
 
-    let mut expected: HashMap<Vec<u8>, EntryAgg> = client.expected.clone();
-    sort_agg_map(&mut expected);
-
-    assert_eq!(expected, actual);
+    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]
