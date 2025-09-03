@@ -11,7 +11,7 @@ pub struct CloudReader {
     fill_cache: bool,
     pub statistics: tikv_kv::Statistics,
     /// Cached EXTRA_CF iterator for reuse across multiple conflict checks
-    cached_extra_iter: Option<kvengine::read::Iterator>,
+    cached_extra_cf_iter: Option<kvengine::read::Iterator>,
 }
 
 impl CloudReader {
@@ -20,7 +20,7 @@ impl CloudReader {
             snapshot,
             fill_cache,
             statistics: tikv_kv::Statistics::default(),
-            cached_extra_iter: None,
+            cached_extra_cf_iter: None,
         }
     }
 
@@ -152,7 +152,7 @@ impl CloudReader {
         let raw_key = key.to_raw()?;
 
         // Try to reuse cached iterator, otherwise create new one
-        let mut extra_iter = self.cached_extra_iter.take().unwrap_or_else(|| {
+        let mut extra_iter = self.cached_extra_cf_iter.take().unwrap_or_else(|| {
             self.snapshot
                 .new_iterator(EXTRA_CF, false, false, None, self.fill_cache)
         });
@@ -174,7 +174,7 @@ impl CloudReader {
                 {
                     EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
                     // Cache iterator for potential reuse
-                    self.cached_extra_iter = Some(extra_iter);
+                    self.cached_extra_cf_iter = Some(extra_iter);
                     return Ok(Some(um));
                 }
 
@@ -183,7 +183,7 @@ impl CloudReader {
                     if um.commit_ts > 0 && um.commit_ts > threshold.into_inner() {
                         EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
                         // Cache iterator for potential reuse
-                        self.cached_extra_iter = Some(extra_iter);
+                        self.cached_extra_cf_iter = Some(extra_iter);
                         return Ok(Some(um));
                     }
                 }
@@ -192,7 +192,7 @@ impl CloudReader {
         }
         EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
         // Cache iterator for potential reuse
-        self.cached_extra_iter = Some(extra_iter);
+        self.cached_extra_cf_iter = Some(extra_iter);
         Ok(None)
     }
 
