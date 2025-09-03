@@ -968,7 +968,7 @@ impl MergedEngine {
             let shard = self.kv.get_shard(updated_region);
             if shard.is_none() {
                 // shard is not in the keyspace range, skip apply.
-                info!("{} sync_merged_for_regions: skip apply", tag);
+                debug!("{} sync_merged_for_regions: skip apply", tag);
                 preprocessor.sync_region();
                 continue;
             }
