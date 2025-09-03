@@ -43,7 +43,25 @@ impl DedicatedFile<()> {
             )
             .await;
         let file = Arc::new(ia_file);
-        Ok((tester, DedicatedFile::new(file)?))
+        let cache = HandleBlockCache::new(CacheType::None, 0);
+        Ok((tester, DedicatedFile::new(file, cache)?))
+        // tester must be placed as left so that it can be dropped after
+        // packed_file
+    }
+
+    #[cfg(test)]
+    pub async fn from_buffer_with_cache(buf: &[u8]) -> Result<(IaFileTester, DedicatedFile<()>)> {
+        let tester = IaFileTester::default();
+        let ia_file = tester
+            .new_ia_file(
+                crate::dfs::FileType::FtsDedicatedFile,
+                buf,
+                crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
+            )
+            .await;
+        let file = Arc::new(ia_file);
+        let cache = HandleBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
+        Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after
         // packed_file
     }
@@ -1008,7 +1026,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     builder.finish(tantivy_files)?;
 
     // Create IaFile from buffer using the same pattern as other tests
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
     // Test PKs that should definitely be in the last block
     // We need to test PKs that are >= last_block_start_pk
@@ -1032,10 +1050,10 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         assert!(result.unwrap());
 
         // test cache init
-        dedicated_file
-            .0
-            .handle_block_accessor_cache
-            .get(|| bail!("cache miss"))?;
+        let cache_key = HandleBlockCacheKey::new(dedicated_file.0.file.id(), idx);
+        if let HandleBlockCache::Quick(cache) = &dedicated_file.0.handle_block_accessor_cache {
+            assert!(cache.get(&cache_key).is_some());
+        }
 
         let result = dedicated_file.has_newer_version_int(pk, 300, 200).await;
         assert!(result.is_ok());
@@ -1074,7 +1092,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     builder.finish(tantivy_files)?;
 
     // Create IaFile from buffer using the same pattern as other tests
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
     // Test PKs that should definitely be in the last block
     // For common handles, we need to be more careful about which PKs are in the
@@ -1102,10 +1120,10 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         assert!(result.unwrap());
 
         // test cache init
-        dedicated_file
-            .0
-            .handle_block_accessor_cache
-            .get(|| bail!("cache miss"))?;
+        let cache_key = HandleBlockCacheKey::new(dedicated_file.0.file.id(), idx);
+        if let HandleBlockCache::Quick(cache) = &dedicated_file.0.handle_block_accessor_cache {
+            assert!(cache.get(&cache_key).is_some());
+        }
 
         let result = dedicated_file
             .has_newer_version_common(&pk_bytes, 300, 200)
@@ -1113,5 +1131,100 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         assert!(result.is_ok());
         assert!(!result.unwrap());
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
+    // dedicated_file_1
+    let mut buffer = Vec::new();
+    let mut builder = builder::DedicatedFileBuilder::new(
+        &mut buffer,
+        builder::DedicatedFileBuilderOptions {
+            handle_block_size: 1024,
+            checksum_type: ChecksumType::Crc32,
+        },
+        true,
+        b"test_lp",
+    )?;
+
+    for i in 0..1000 {
+        builder.add_pk_int(i, 200, false)?;
+    }
+
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
+
+    let tester = IaFileTester::default();
+    let ia_file = tester
+        .new_ia_file(
+            crate::dfs::FileType::FtsDedicatedFile,
+            buffer.as_slice(),
+            crate::table::fts::test_util::get_dedicated_file_meta_offset(buffer.as_slice()),
+        )
+        .await;
+    let file = Arc::new(ia_file);
+    let cache = HandleBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
+    let dedicated_file_1 = DedicatedFile::new(file, cache.clone())?;
+
+    let handle_index_1 = dedicated_file_1.get_handle_index_block()?;
+
+    let Some(idx1) = dedicated_file_1.find_handle_block_index(&990)? else {
+        bail!("Should find handle block containing PK {:?}", 990);
+    };
+    assert_eq!(idx1, handle_index_1.handle_block_start_key.len() - 1);
+
+    let result = dedicated_file_1.has_newer_version_int(990, 50, 200).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap());
+
+    // dedicated_file_2
+    let mut buffer2 = Vec::new();
+    let mut builder2 = builder::DedicatedFileBuilder::new(
+        &mut buffer2,
+        builder::DedicatedFileBuilderOptions {
+            handle_block_size: 1024,
+            checksum_type: ChecksumType::Crc32,
+        },
+        true,
+        b"test_lp_2",
+    )?;
+
+    for i in 2000..3000 {
+        builder2.add_pk_int(i, 200, false)?;
+    }
+
+    let tantivy_files = BTreeMap::new();
+    builder2.finish(tantivy_files)?;
+
+    let ia_file = tester
+        .new_ia_file(
+            crate::dfs::FileType::FtsDedicatedFile,
+            buffer2.as_slice(),
+            crate::table::fts::test_util::get_dedicated_file_meta_offset(buffer2.as_slice()),
+        )
+        .await;
+    let file = Arc::new(ia_file);
+    let dedicated_file_2 = DedicatedFile::new(file, cache.clone())?;
+
+    let handle_index_2 = dedicated_file_2.get_handle_index_block()?;
+
+    let Some(idx2) = dedicated_file_2.find_handle_block_index(&2990)? else {
+        bail!("Should find handle block containing PK {:?}", 2990);
+    };
+    assert_eq!(idx2, handle_index_2.handle_block_start_key.len() - 1);
+
+    let result = dedicated_file_2.has_newer_version_int(2990, 50, 200).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap());
+
+    // test cache hit
+    let cache_key1 = HandleBlockCacheKey::new(dedicated_file_1.0.file.id(), idx1);
+    let cache_key2 = HandleBlockCacheKey::new(dedicated_file_2.0.file.id(), idx2);
+    if let HandleBlockCache::Quick(cache) = &dedicated_file_1.0.handle_block_accessor_cache {
+        assert!(cache.get(&cache_key1).is_some());
+        assert!(cache.get(&cache_key2).is_some());
+    }
+
     Ok(())
 }

@@ -202,6 +202,104 @@ impl DedicatedFileFooter {
 #[derive(Clone)]
 pub struct DedicatedFile<Info>(Arc<DedicatedFileCore<Info>>);
 
+use futures::Future;
+use tikv_util::sys::SysQuota;
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub struct HandleBlockCacheKey {
+    file_id: u64,
+    block_idx: usize,
+}
+
+impl HandleBlockCacheKey {
+    pub fn new(file_id: u64, block_idx: usize) -> Self {
+        Self { file_id, block_idx }
+    }
+}
+
+#[derive(Clone)]
+pub struct HandleBlockWeighter;
+
+impl quick_cache::Weighter<HandleBlockCacheKey, Arc<HandleBlockAccessor>> for HandleBlockWeighter {
+    fn weight(&self, _key: &HandleBlockCacheKey, val: &Arc<HandleBlockAccessor>) -> u64 {
+        (std::mem::size_of::<HandleBlockCacheKey>() + val.data.len()) as u64
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default)]
+pub enum CacheType {
+    #[default]
+    Quick = 1,
+    None = 2,
+}
+
+#[derive(Clone)]
+pub enum HandleBlockCache {
+    Quick(
+        Arc<
+            quick_cache::sync::Cache<
+                HandleBlockCacheKey,
+                Arc<HandleBlockAccessor>,
+                HandleBlockWeighter,
+            >,
+        >,
+    ),
+    None,
+}
+
+impl HandleBlockCache {
+    pub fn new(tp: CacheType, max_capacity: u64) -> Self {
+        if max_capacity == 0 {
+            return HandleBlockCache::None;
+        }
+        const HANDLE_BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
+        let cache_shards =
+            (SysQuota::cpu_cores_quota() as usize).max(1) * HANDLE_BLOCK_CACHE_SHARDS_PER_CORE;
+
+        match tp {
+            CacheType::Quick => {
+                const AVG_HANDLE_BLOCK_SIZE: usize = 1024 * 1024; // Handle block size is 1MB default.
+                let estimated_items_capacity = max_capacity as usize
+                    / (std::mem::size_of::<HandleBlockCacheKey>() + AVG_HANDLE_BLOCK_SIZE);
+
+                let opts = quick_cache::OptionsBuilder::new()
+                    .shards(cache_shards)
+                    .weight_capacity(max_capacity)
+                    .estimated_items_capacity(estimated_items_capacity)
+                    .build()
+                    .unwrap();
+                let cache = quick_cache::sync::Cache::with_options(
+                    opts,
+                    HandleBlockWeighter,
+                    quick_cache::DefaultHashBuilder::default(),
+                    quick_cache::sync::DefaultLifecycle::default(),
+                );
+                Self::Quick(Arc::new(cache))
+            }
+            CacheType::None => Self::None,
+        }
+    }
+
+    pub fn get(&self, key: &HandleBlockCacheKey) -> Option<Arc<HandleBlockAccessor>> {
+        match self {
+            Self::Quick(cache) => cache.get(key),
+            Self::None => None,
+        }
+    }
+
+    pub async fn try_get_with_async(
+        &self,
+        key: HandleBlockCacheKey,
+        init: impl Future<Output = Result<Arc<HandleBlockAccessor>>>,
+    ) -> Result<Arc<HandleBlockAccessor>> {
+        match self {
+            Self::None => init.await,
+            Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
+        }
+    }
+}
+
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Info> {
     file: Arc<IaFile>,
@@ -212,7 +310,7 @@ struct DedicatedFileCore<Info> {
     footer: DedicatedFileFooter,
     handle_block_checked: RwLock<Vec<bool>>, // AtomicBool would be better
 
-    handle_block_accessor_cache: TtlCache<HandleBlockAccessor>,
+    handle_block_accessor_cache: HandleBlockCache,
 
     // Tantivy index cache - Caches initialized IndexReaders.
     tantivy_index_cache: OnceLock<ClaraIndexReader>,
@@ -222,8 +320,8 @@ struct DedicatedFileCore<Info> {
 
 impl DedicatedFile<()> {
     /// Create a new PackedFile from a remote file.
-    pub fn new(file: Arc<IaFile>) -> Result<DedicatedFile<()>> {
-        DedicatedFile::<()>::new_with_info(file, ())
+    pub fn new(file: Arc<IaFile>, handle_cache: HandleBlockCache) -> Result<DedicatedFile<()>> {
+        DedicatedFile::<()>::new_with_info(file, handle_cache, ())
     }
 
     /// Calculate IA segment offsets for an FTS dedicated file based on handle
@@ -462,7 +560,11 @@ impl<Info> DedicatedFile<Info> {
     // [These method implementations are very similar to PackedFile, just with
     // different offsets and metadata structures]
 
-    pub fn new_with_info(file: Arc<IaFile>, additional_info: Info) -> Result<DedicatedFile<Info>> {
+    pub fn new_with_info(
+        file: Arc<IaFile>,
+        handle_cache: HandleBlockCache,
+        additional_info: Info,
+    ) -> Result<DedicatedFile<Info>> {
         if file.is_sync() {
             // Currently local file is not supported.
             bail!(
@@ -480,12 +582,9 @@ impl<Info> DedicatedFile<Info> {
             props,
             footer,
             handle_block_checked: RwLock::new(vec![]),
-
-            handle_block_accessor_cache: TtlCache::default(),
-
+            handle_block_accessor_cache: handle_cache,
             // Initialize Tantivy index cache.
             tantivy_index_cache: OnceLock::new(),
-
             additional_info,
         })))
     }
@@ -696,28 +795,13 @@ impl<Info> DedicatedFile<Info> {
         handle_index: &ftspb::DedicatedFileHandleIndexBlock,
         is_int_handle: bool,
     ) -> Result<Arc<HandleBlockAccessor>> {
-        // try to get accessor from cache
-        let block_accessor = self
-            .0
+        let cache_key = HandleBlockCacheKey::new(self.0.file.id(), block_idx);
+        let init = self.load_handle_block_accessor(block_idx, handle_index, is_int_handle);
+
+        self.0
             .handle_block_accessor_cache
-            .get(|| bail!("cache miss"));
-
-        if let Ok(cached) = block_accessor {
-            return Ok(cached);
-        }
-
-        // cache miss, load the accessor and put it into cache
-        let block_accessor = self
-            .load_handle_block_accessor(block_idx, handle_index, is_int_handle)
-            .await?;
-
-        let arc_accessor = Arc::new(block_accessor.clone());
-        let _ = self
-            .0
-            .handle_block_accessor_cache
-            .get(|| Ok::<_, anyhow::Error>(block_accessor));
-
-        Ok(arc_accessor)
+            .try_get_with_async(cache_key, async { init.await.map(Arc::new) })
+            .await
     }
 
     /// Load handle block from disk with checksum verification
@@ -790,7 +874,7 @@ impl<Info> DedicatedFile<Info> {
 
 /// A zero-copy accessor for reading Handle Block.
 #[derive(Clone)]
-struct HandleBlockAccessor {
+pub struct HandleBlockAccessor {
     data: Bytes,
     n_pk: u32,
     // Following fields are slices of data, do not own the data
