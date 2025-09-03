@@ -9,6 +9,19 @@ use tantivy::directory::{
     WritePtr,
 };
 
+/// A struct to hold the file content for MmapDirectory.
+#[derive(Default, Debug)]
+pub struct MmapDirectoryFiles {
+    pub meta: Bytes,
+    pub managed: Bytes,
+    pub term: Bytes,
+    pub idx: Bytes,
+    pub pos: Bytes,
+    pub store: Bytes,
+    pub fast: Bytes,
+    pub fieldnorm: Bytes,
+}
+
 /// MmapDirectory - A custom Tantivy Directory implementation.
 ///
 /// This directory holds pre-sliced `Bytes` references into a single
@@ -31,22 +44,21 @@ pub struct MmapDirectory {
 impl MmapDirectory {
     /// Creates a new MmapDirectory.
     ///
-    /// It takes ownership of file data from the map to populate the fields
-    /// for each required Tantivy file.
+    /// It takes ownership of file data from `MmapDirectoryFiles` to populate
+    /// the fields for each required Tantivy file.
     ///
     /// # Arguments
-    /// * `files` - A map where keys are canonical file names (e.g.,
-    ///   "meta.json", ".term") and values are the file content as `Bytes`.
-    pub fn new(mut files: std::collections::HashMap<String, Bytes>) -> Self {
+    /// * `files` - A struct containing the file content as `Bytes`.
+    pub fn new(files: MmapDirectoryFiles) -> Self {
         Self {
-            meta: files.remove("meta.json").unwrap_or_default(),
-            managed: files.remove(".managed.json").unwrap_or_default(),
-            term: files.remove(".term").unwrap_or_default(),
-            idx: files.remove(".idx").unwrap_or_default(),
-            pos: files.remove(".pos").unwrap_or_default(),
-            store: files.remove(".store").unwrap_or_default(),
-            fast: files.remove(".fast").unwrap_or_default(),
-            fieldnorm: files.remove(".fieldnorm").unwrap_or_default(),
+            meta: files.meta,
+            managed: files.managed,
+            term: files.term,
+            idx: files.idx,
+            pos: files.pos,
+            store: files.store,
+            fast: files.fast,
+            fieldnorm: files.fieldnorm,
         }
     }
 
@@ -192,26 +204,17 @@ mod tests {
     use super::*;
 
     /// Helper function to create test data for different file types
-    fn create_test_data() -> std::collections::HashMap<String, Bytes> {
-        // Create a HashMap with different content for each file type
-        let mut files = std::collections::HashMap::new();
-
-        files.insert("meta.json".to_string(), Bytes::from("meta.json content"));
-        files.insert(
-            ".managed.json".to_string(),
-            Bytes::from(".managed.json content"),
-        );
-        files.insert(".term".to_string(), Bytes::from("segment.term content"));
-        files.insert(".idx".to_string(), Bytes::from("segment.idx content"));
-        files.insert(".pos".to_string(), Bytes::from("segment.pos content"));
-        files.insert(".store".to_string(), Bytes::from("segment.store content"));
-        files.insert(".fast".to_string(), Bytes::from("segment.fast content"));
-        files.insert(
-            ".fieldnorm".to_string(),
-            Bytes::from("segment.fieldnorm content"),
-        );
-
-        files
+    fn create_test_data() -> MmapDirectoryFiles {
+        MmapDirectoryFiles {
+            meta: Bytes::from("meta.json content"),
+            managed: Bytes::from(".managed.json content"),
+            term: Bytes::from("segment.term content"),
+            idx: Bytes::from("segment.idx content"),
+            pos: Bytes::from("segment.pos content"),
+            store: Bytes::from("segment.store content"),
+            fast: Bytes::from("segment.fast content"),
+            fieldnorm: Bytes::from("segment.fieldnorm content"),
+        }
     }
 
     #[test]
@@ -232,8 +235,8 @@ mod tests {
 
     #[test]
     fn test_mmap_directory_empty_files() {
-        // Test with empty files HashMap
-        let files = std::collections::HashMap::new();
+        // Test with empty files
+        let files = MmapDirectoryFiles::default();
         let directory = MmapDirectory::new(files);
 
         // All files should be absent (represented by empty Bytes)
@@ -250,8 +253,10 @@ mod tests {
     #[test]
     fn test_mmap_directory_partial_files() {
         // Test with only some file types
-        let mut files = std::collections::HashMap::new();
-        files.insert("meta.json".to_string(), Bytes::from("meta content"));
+        let files = MmapDirectoryFiles {
+            meta: Bytes::from("meta content"),
+            ..Default::default()
+        };
         let directory = MmapDirectory::new(files);
 
         // Only meta should be present
@@ -288,13 +293,15 @@ mod tests {
     #[test]
     fn test_exists_with_hash_prefixes() {
         // Create test data with hash prefixes
-        let mut files = std::collections::HashMap::new();
-        files.insert(".term".to_string(), Bytes::from("term content"));
-        files.insert(".idx".to_string(), Bytes::from("idx content"));
-        files.insert(".pos".to_string(), Bytes::from("pos content"));
-        files.insert(".store".to_string(), Bytes::from("store content"));
-        files.insert(".fast".to_string(), Bytes::from("fast content"));
-        files.insert(".fieldnorm".to_string(), Bytes::from("fieldnorm content"));
+        let files = MmapDirectoryFiles {
+            term: Bytes::from("term content"),
+            idx: Bytes::from("idx content"),
+            pos: Bytes::from("pos content"),
+            store: Bytes::from("store content"),
+            fast: Bytes::from("fast content"),
+            fieldnorm: Bytes::from("fieldnorm content"),
+            ..Default::default()
+        };
         let directory = MmapDirectory::new(files);
 
         // Test files with hash prefixes (Tantivy-generated filenames)
@@ -426,8 +433,10 @@ mod tests {
     #[test]
     fn test_bounds_checking() {
         // Test with valid files only
-        let mut files = std::collections::HashMap::new();
-        files.insert("meta.json".to_string(), Bytes::from("sma"));
+        let files = MmapDirectoryFiles {
+            meta: Bytes::from("sma"),
+            ..Default::default()
+        };
         let directory = MmapDirectory::new(files);
 
         // meta.json should be present
@@ -440,10 +449,11 @@ mod tests {
     #[test]
     fn test_zero_size_files() {
         // Test with empty and normal files
-        let mut files = std::collections::HashMap::new();
-        files.insert(".term".to_string(), Bytes::from("content"));
-        // Note: zero-size files are represented by not being in the map.
-        // MmapDirectory::new will create an empty Bytes for them.
+        let files = MmapDirectoryFiles {
+            term: Bytes::from("content"),
+            ..Default::default()
+        };
+        // Note: zero-size files are represented by default empty Bytes.
         let directory = MmapDirectory::new(files);
 
         // A file not in the original map should exist as an empty Bytes,

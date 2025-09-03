@@ -8,6 +8,7 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
 use clara_fts::{self, IndexReader as ClaraIndexReader};
+use futures::try_join;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
@@ -436,6 +437,26 @@ impl<Info: Debug> Debug for DedicatedFile<Info> {
     }
 }
 
+/// A trait for types that can be used as keys to find handle blocks.
+trait HandleKey {
+    /// Checks if the given start key bytes are greater than this key.
+    fn is_gt_by(&self, start_key_bytes: &[u8]) -> bool;
+}
+
+impl HandleKey for i64 {
+    fn is_gt_by(&self, start_key_bytes: &[u8]) -> bool {
+        let mut key_slice = start_key_bytes;
+        // Note: The start keys are encoded as big-endian i64.
+        key_slice.get_i64() > *self
+    }
+}
+
+impl HandleKey for [u8] {
+    fn is_gt_by(&self, start_key_bytes: &[u8]) -> bool {
+        start_key_bytes > self
+    }
+}
+
 impl<Info> DedicatedFile<Info> {
     // ... new, load_footer, load_props, load_pk_filter and other methods ...
     // [These method implementations are very similar to PackedFile, just with
@@ -470,7 +491,7 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get or load Handle index block.
-    pub fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
+    fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .handle_index_block
@@ -478,7 +499,7 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get or load primary key filter.
-    pub fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
+    fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .pk_filter
@@ -568,45 +589,32 @@ impl<Info> DedicatedFile<Info> {
         // Step 1: Mmap the entire Data Block.
         let footer = &self.0.footer;
         let props = &self.0.props;
-
-        // Calculate the size of the Data Block.
-        // The Data Block starts at data_block_offset and ends at the first metadata
-        // block (handle_index_block).
         let data_block_start = footer.data_block_offset;
-
-        // Use chunked reading to avoid cross-segment read issues.
-        let mut file_chunks: std::collections::HashMap<String, Bytes> =
-            std::collections::HashMap::new();
-
-        // Get Tantivy file info and read each file individually.
         let tantivy_files = props.get_tantivy_files();
-        let file_types = [
-            ("meta.json", tantivy_files.get_meta()),
-            (".managed.json", tantivy_files.get_managed()),
-            (".term", tantivy_files.get_term()),
-            (".idx", tantivy_files.get_idx()),
-            (".pos", tantivy_files.get_pos()),
-            (".store", tantivy_files.get_store()),
-            (".fast", tantivy_files.get_fast()),
-            (".fieldnorm", tantivy_files.get_fieldnorm()),
-        ];
 
-        // Collect read information for all files and sort by offset.
-        for (name, file_range) in file_types {
-            if file_range.get_size() > 0 {
-                let file_offset = data_block_start + file_range.get_offset();
-                let file_size = file_range.get_size();
+        let (meta, managed, term, idx, pos, store, fast, fieldnorm) = try_join!(
+            get_tantivy_files_bytes(self, tantivy_files.get_meta(), data_block_start),
+            get_tantivy_files_bytes(self, tantivy_files.get_managed(), data_block_start),
+            get_tantivy_files_bytes(self, tantivy_files.get_term(), data_block_start),
+            get_tantivy_files_bytes(self, tantivy_files.get_idx(), data_block_start),
+            get_tantivy_files_bytes(self, tantivy_files.get_pos(), data_block_start),
+            get_tantivy_files_bytes(self, tantivy_files.get_store(), data_block_start),
+            get_tantivy_files_bytes(self, tantivy_files.get_fast(), data_block_start),
+            get_tantivy_files_bytes(self, tantivy_files.get_fieldnorm(), data_block_start),
+        )?;
 
-                let (chunk, _) = self
-                    .0
-                    .file
-                    .mmap_range(file_offset, file_size as usize)
-                    .await?;
+        let file_chunks = MmapDirectoryFiles {
+            meta,
+            managed,
+            term,
+            idx,
+            pos,
+            store,
+            fast,
+            fieldnorm,
+        };
 
-                file_chunks.insert(name.to_string(), chunk);
-            }
-        }
-
+        // Step 2: Create the custom MmapDirectory.
         let directory = MmapDirectory::new(file_chunks);
 
         // Step 3: Initialize the Tantivy Index.
@@ -639,7 +647,7 @@ impl<Info> DedicatedFile<Info> {
 
         // 2. Find Handle Block that might contain this PK in Handle index block
         let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self.find_int_handle_block_index(pk)? {
+        let block_idx = match self.find_handle_block_index(&pk)? {
             Some(idx) => idx,
             None => return Ok(false),
         };
@@ -669,7 +677,7 @@ impl<Info> DedicatedFile<Info> {
 
         // 2. Find Handle Block that might contain this PK in Handle index block
         let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self.find_common_handle_block_index(pk)? {
+        let block_idx = match self.find_handle_block_index(pk)? {
             Some(idx) => idx,
             None => return Ok(false),
         };
@@ -765,30 +773,12 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Find the index of Handle Block that might contain the given primary key.
-    fn find_common_handle_block_index(&self, pk: &[u8]) -> Result<Option<usize>> {
-        // Binary search
-        let index_block = self.get_handle_index_block()?;
-        let n = index_block.handle_block_start_key.len();
-
-        // Use byte order comparison for both integer and common PKs
-        // Integer PKs are now encoded as BigEndian, so byte comparison works correctly
-        let pos =
-            crate::table::search(n, |i| index_block.handle_block_start_key[i].as_slice() > pk);
-
-        if pos == 0 {
-            return Ok(None);
-        }
-        Ok(Some(pos - 1))
-    }
-
-    fn find_int_handle_block_index(&self, pk: i64) -> Result<Option<usize>> {
+    fn find_handle_block_index<PK: HandleKey + ?Sized>(&self, pk: &PK) -> Result<Option<usize>> {
         let index_block = self.get_handle_index_block()?;
         let n = index_block.handle_block_start_key.len();
 
         let pos = crate::table::search(n, |i| {
-            let mut start_key = index_block.handle_block_start_key[i].as_slice();
-            let start_key_int = start_key.get_i64();
-            start_key_int > pk
+            pk.is_gt_by(index_block.handle_block_start_key[i].as_slice())
         });
 
         if pos == 0 {
@@ -874,8 +864,8 @@ impl HandleBlockAccessor {
             let next_offset = next_aligned_offset(current_offset, 8);
             if next_offset > current_offset {
                 data.advance(next_offset - current_offset);
-                // current_offset no longer needs to be updated here, as it's
-                // not used later
+                current_offset = next_offset;
+                let _ = current_offset;
             }
 
             let pk_data_size = offsets[n_pk as usize] as usize;
@@ -947,7 +937,18 @@ impl HandleBlockAccessor {
         Ok(())
     }
 
-    fn common_pk_at(&self, i: usize) -> Result<Bytes> {
+    fn int_pk_at(&self, i: usize) -> Result<i64> {
+        if i >= self.n_pk as usize {
+            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
+        }
+
+        // Integer PK: directly read the i-th i64 from pk_data
+        let pks = self.pk_data.try_as_slice::<i64>()?;
+        let pk_int = pks[i];
+        Ok(pk_int)
+    }
+
+    fn common_pk_at(&self, i: usize) -> Result<&[u8]> {
         if i >= self.n_pk as usize {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
@@ -964,7 +965,7 @@ impl HandleBlockAccessor {
             );
         }
 
-        Ok(self.pk_data.slice(start_offset..end_offset))
+        Ok(&self.pk_data[start_offset..end_offset])
     }
 
     fn version_at(&self, i: usize) -> Result<u64> {
@@ -986,43 +987,20 @@ impl HandleBlockAccessor {
             max_version,
             self.n_pk as usize,
             |i| self.version_at(i),
-            |i| {
-                let pks = self.pk_data.try_as_slice::<i64>()?;
-                Ok(pks[i])
-            },
+            |i| self.int_pk_at(i),
         )
     }
 
     /// Search for newer versions within this Handle Block for common PK.
     fn has_newer_version_common(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
-        use std::cmp::Ordering;
-
-        // For common PK, directly implement binary search logic
-        let n = self.n_pk as usize;
-        let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
-            let pk_at_i = self.common_pk_at(i)?;
-            match pk_at_i.as_ref().cmp(pk) {
-                Ordering::Less => Ok(false),
-                Ordering::Greater => Ok(true),
-                Ordering::Equal => Ok(self.version_at(i)? <= max_version),
-            }
-        })?;
-
-        if pos >= n {
-            return Ok(false);
-        }
-
-        let pk_at_pos = self.common_pk_at(pos)?;
-        if pk_at_pos.as_ref() == pk {
-            let version_at_pos = self.version_at(pos)?;
-            // We already know version_at_pos <= max_version (from search condition)
-            // Only need to check version_at_pos > version
-            if version_at_pos > version {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
+        has_newer_version(
+            pk,
+            version,
+            max_version,
+            self.n_pk as usize,
+            |i| self.version_at(i),
+            |i| self.common_pk_at(i),
+        )
     }
 }
 
@@ -1069,4 +1047,23 @@ fn has_newer_version<PK: Ord>(
 /// lifetime issues
 unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {
     std::mem::transmute::<&'b T, &'static T>(r)
+}
+
+async fn get_tantivy_files_bytes<Info>(
+    file: &DedicatedFile<Info>,
+    file_range: &ftspb::DedicatedFileFileRange,
+    data_block_start: u64,
+) -> Result<Bytes> {
+    if file_range.get_size() > 0 {
+        let file_offset = data_block_start + file_range.get_offset();
+        let file_size = file_range.get_size();
+        let (bytes, _) = file
+            .0
+            .file
+            .mmap_range(file_offset, file_size as usize)
+            .await?;
+        Ok(bytes)
+    } else {
+        Ok(Bytes::new())
+    }
 }

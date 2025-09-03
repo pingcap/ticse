@@ -113,13 +113,13 @@ impl HandleBlockAccessor {
         let n = self.n_pk as usize;
         let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
             let pk_at_i = self.common_pk_at(i)?;
-            Ok(pk_at_i.as_ref() >= handle)
+            Ok(pk_at_i >= handle)
         })?;
 
         // Check if we found an exact match
         if pos < n {
             let pk_at_pos = self.common_pk_at(pos)?;
-            if pk_at_pos.as_ref() == handle {
+            if pk_at_pos == handle {
                 return Ok(pos);
             }
         }
@@ -150,18 +150,6 @@ impl HandleBlockAccessor {
 
         // If no exact match found, return error
         bail!("Handle not found in this handle block");
-    }
-
-    #[cfg(test)]
-    fn int_pk_at(&self, i: usize) -> Result<i64> {
-        if i >= self.n_pk as usize {
-            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
-        }
-
-        // Integer PK: directly read the i-th i64 from pk_data
-        let pks = self.pk_data.try_as_slice::<i64>()?;
-        let pk_int = pks[i];
-        Ok(pk_int)
     }
 }
 
@@ -323,7 +311,7 @@ async fn test_multi_block_int_handle_search() -> Result<()> {
     );
 
     // Step 1: Use binary search to find the handle block containing handle_in_range
-    let block_idx = dedicated_file.find_int_handle_block_index(handle_in_range)?;
+    let block_idx = dedicated_file.find_handle_block_index(&handle_in_range)?;
 
     assert!(
         block_idx.is_some(),
@@ -409,7 +397,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         );
 
         // Find handle block containing this PK
-        let block_idx = dedicated_file.find_int_handle_block_index(handle_value)?;
+        let block_idx = dedicated_file.find_handle_block_index(&handle_value)?;
 
         assert!(
             block_idx.is_some(),
@@ -471,7 +459,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
     for (handle_value, description) in boundary_cases {
         println!("Testing boundary case {}: {}", description, handle_value);
 
-        let block_idx = dedicated_file.find_int_handle_block_index(handle_value)?;
+        let block_idx = dedicated_file.find_handle_block_index(&handle_value)?;
 
         assert!(
             block_idx.is_some(),
@@ -593,7 +581,7 @@ async fn test_multi_block_common_handle_search() -> Result<()> {
 
     // Step 6: Use binary search to find the handle block containing handle_in_range
     let handle_in_range_bytes = handle_in_range.as_bytes();
-    let block_idx = dedicated_file.find_common_handle_block_index(handle_in_range_bytes)?;
+    let block_idx = dedicated_file.find_handle_block_index(handle_in_range_bytes)?;
 
     assert!(
         block_idx.is_some(),
@@ -653,8 +641,7 @@ async fn test_multi_block_common_handle_search() -> Result<()> {
     println!("Verifying non-existing PK {}", handle_out_range);
 
     // Attempt to find a non-existing PK, should return error or None
-    let out_block_idx =
-        dedicated_file.find_common_handle_block_index(handle_out_range.as_bytes())?;
+    let out_block_idx = dedicated_file.find_handle_block_index(handle_out_range.as_bytes())?;
     if out_block_idx.is_none() {
         println!(
             "✓ PK {} has no corresponding handle block found (as expected)",
@@ -1034,7 +1021,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     let handle_index = dedicated_file.get_handle_index_block()?;
 
     for pk in test_cases {
-        let Some(idx) = dedicated_file.find_int_handle_block_index(pk)? else {
+        let Some(idx) = dedicated_file.find_handle_block_index(&pk)? else {
             bail!("Should find handle block containing PK {:?}", pk);
         };
         assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
@@ -1102,7 +1089,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     let handle_index = dedicated_file.get_handle_index_block()?;
 
     for pk_bytes in test_cases {
-        let Some(idx) = dedicated_file.find_common_handle_block_index(&pk_bytes)? else {
+        let Some(idx) = dedicated_file.find_handle_block_index(pk_bytes.as_slice())? else {
             bail!("Should find handle block containing PK {:?}", pk_bytes);
         };
         assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
