@@ -374,20 +374,52 @@ pub struct CloudDeltaScanner {
     lower_bound: Bytes,
     upper_bound: Bytes,
     is_started: bool,
+
     current_raw_key: Vec<u8>,
+    snap: SnapAccess,
 }
 
-#[derive(Debug)]
 pub enum DeltaEntry {
     Version {
         user_meta: UserMeta,
         value: Vec<u8>,
         encoded_key: Key,
+        old_value: OldValue,
     },
     Lock {
         lock: Lock,
         raw_key: Vec<u8>,
+        old_value: OldValue,
     },
+}
+
+impl std::fmt::Debug for DeltaEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version {
+                user_meta,
+                value,
+                encoded_key,
+                old_value,
+            } => f
+                .debug_struct("Version")
+                .field("user_meta", user_meta)
+                .field("value", &format_args!("<{} byte(s)>", value.len()))
+                .field("encoded_key", encoded_key)
+                .field("old_value", old_value)
+                .finish(),
+            Self::Lock {
+                lock,
+                raw_key,
+                old_value,
+            } => f
+                .debug_struct("Lock")
+                .field("lock", lock)
+                .field("raw_key", &log_wrappers::Value::key(&raw_key))
+                .field("old_value", old_value)
+                .finish(),
+        }
+    }
 }
 
 impl DeltaEntry {
@@ -397,6 +429,7 @@ impl DeltaEntry {
                 user_meta,
                 value,
                 encoded_key,
+                old_value,
             } => {
                 let write_key = encoded_key.clone().append_ts(user_meta.commit_ts.into());
                 let write_ty = if value.is_empty() {
@@ -410,7 +443,7 @@ impl DeltaEntry {
                     TxnEntry::Commit {
                         default: (vec![], vec![]),
                         write: (write_key.into_encoded(), write_record.as_ref().to_bytes()),
-                        old_value: OldValue::None,
+                        old_value,
                     }
                 } else {
                     let write_record = Write::new(write_ty, user_meta.start_ts.into(), None);
@@ -418,32 +451,35 @@ impl DeltaEntry {
                     TxnEntry::Commit {
                         default: (default_key.into_encoded(), default_value),
                         write: (write_key.into_encoded(), write_record.as_ref().to_bytes()),
-                        old_value: OldValue::None,
+                        old_value,
                     }
                 }
             }
-            DeltaEntry::Lock { mut lock, raw_key } => {
+            DeltaEntry::Lock {
+                mut lock,
+                raw_key,
+                old_value,
+            } => {
                 assert!(
                     lock.short_value.is_some(),
                     "lock value in cloud engine without short value; lock = {:?}, key = {}",
                     lock,
                     log_wrappers::Value::key(&raw_key)
                 );
-
-                if lock.short_value.as_ref().unwrap().len() < SHORT_VALUE_MAX_LEN {
-                    TxnEntry::Prewrite {
-                        default: (vec![], vec![]),
-                        lock: (raw_key, lock.to_bytes()),
-                        old_value: OldValue::None,
-                    }
-                } else {
+                if lock.short_value.as_ref().unwrap().len() > SHORT_VALUE_MAX_LEN {
                     let val = lock.short_value.take().unwrap();
                     let default_key = Key::from_raw(&raw_key).append_ts(lock.ts);
-                    TxnEntry::Prewrite {
+                    return TxnEntry::Prewrite {
                         default: (default_key.into_encoded(), val),
                         lock: (raw_key, lock.to_bytes()),
-                        old_value: OldValue::None,
-                    }
+                        old_value,
+                    };
+                }
+
+                TxnEntry::Prewrite {
+                    default: (vec![], vec![]),
+                    lock: (raw_key, lock.to_bytes()),
+                    old_value,
                 }
             }
         }
@@ -472,6 +508,7 @@ impl CloudDeltaScanner {
             stats,
             is_started: false,
             current_raw_key: vec![],
+            snap,
         }
     }
 
@@ -497,6 +534,17 @@ impl CloudDeltaScanner {
     }
 
     #[maybe_async::both]
+    async fn get_old_value(&self, key: &[u8], before_ts: u64) -> OldValue {
+        let item = self.snap.get(WRITE_CF, key, before_ts - 1).await;
+        let v = item.get_value();
+        if v.is_empty() {
+            OldValue::None
+        } else {
+            OldValue::value(v.to_vec())
+        }
+    }
+
+    #[maybe_async::both]
     pub async fn next_inner(&mut self) -> Result<Option<DeltaEntry>> {
         if !self.is_started {
             self.init().await?;
@@ -511,9 +559,15 @@ impl CloudDeltaScanner {
                     || self.lock_iter.key() <= self.current_raw_key.as_slice()
                 {
                     let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
+                    let lock_ts = lock.ts;
                     let entry = DeltaEntry::Lock {
                         lock,
                         raw_key: self.lock_iter.key().to_vec(),
+                        // NOTE: maybe read it from the `WRITE_CF` state.
+                        // if `lock.key == write.key` => old value is `write.val`
+                        old_value: self
+                            .get_old_value(self.lock_iter.key(), lock_ts.into_inner())
+                            .await,
                     };
 
                     self.lock_iter.next().await;
@@ -539,14 +593,26 @@ impl CloudDeltaScanner {
                 self.stats.write.next += 1;
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += key_len + val_len;
-                if !self.iter.valid() || self.iter.key() != self.current_raw_key {
+                let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
+                    let old_value = self
+                        .get_old_value(&self.current_raw_key, user_meta.start_ts)
+                        .await;
                     self.stats.write.processed_keys += 1;
                     self.current_raw_key = if self.iter.valid() {
                         self.iter.key().to_vec()
                     } else {
                         vec![]
                     };
-                }
+                    old_value
+                } else {
+                    // Here we are in the previous version.
+                    let prev = self.iter.val();
+                    if prev.is_empty() {
+                        OldValue::None
+                    } else {
+                        OldValue::value(prev.to_vec())
+                    }
+                };
                 self.stats.processed_size += key_len + val_len;
 
                 // Is this even possible...?
@@ -563,6 +629,7 @@ impl CloudDeltaScanner {
                     user_meta,
                     value: val_vec,
                     encoded_key: key,
+                    old_value,
                 };
                 return Ok(Some(entry));
             }
