@@ -1145,7 +1145,7 @@ enum SyncRegionResult {
 struct SyncRegionsContext<'a> {
     pre_ctx: PreprocessContext<'a>,
     apply_ctx: &'a mut ApplyContext,
-    prepared_msgs: HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
+    prepared_msgs: HashMap<u64 /* region_id */, Vec<(u64 /* region_id */, Box<PeerMsg>)>>,
     destroyed_regions: HashSet<u64>,
 }
 
