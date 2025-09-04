@@ -11,10 +11,21 @@ use bytes::BufMut;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
 use super::DedicatedFileFooter;
 use crate::{codecutil::next_aligned_offset, table::ChecksumType};
+
+// warning:
+// bytemuck::cast_slice converts the data based on the platform's default
+// big-endian and small-endian order. DedicatedFile is read in
+// little-endian order, so we need to ensure that the system defaults to
+// little-endian storage.
+#[cfg(not(target_endian = "little"))]
+compile_error!(
+    "DedicatedFile builder assumes a little-endian platform and can't be compiled on a big-endian platform."
+);
 
 /// Options for building a `DedicatedFile`.
 pub struct DedicatedFileBuilderOptions {
@@ -56,7 +67,7 @@ struct CurrentHandleBlock {
     pk_count: u32,
 
     // State for checking order
-    last_pk_int: i64,
+    last_pk_int: Option<i64>,
     last_pk_common: Vec<u8>,
     last_version: u64,
 
@@ -75,7 +86,7 @@ impl CurrentHandleBlock {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
-        self.last_pk_int = 0;
+        self.last_pk_int = None;
         self.last_pk_common.clear(); // Reuse buffer instead of setting to None
         self.last_version = 0;
         self.serialized_buf.clear();
@@ -157,11 +168,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
 
-        let pk_bytes = pk.to_le_bytes();
-
         // Check ordering constraints
         if self.this_handle_block.pk_count > 0 {
-            let last_pk_int = self.this_handle_block.last_pk_int;
+            let last_pk_int = self.this_handle_block.last_pk_int.unwrap();
 
             if pk < last_pk_int {
                 bail!(
@@ -178,9 +187,11 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // If this is the first PK in the block, record it as start_key
         if self.this_handle_block.pk_count == 0 {
+            let mut key = Vec::with_capacity(64);
+            key.encode_i64(pk).unwrap();
             self.this_handle_block
                 .start_key
-                .extend_from_slice(&pk_bytes);
+                .extend_from_slice(key.as_slice());
         }
 
         let block = &mut self.this_handle_block;
@@ -197,11 +208,20 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
+        // The same pk must be in the same handle block
+        // Note: When there are multiple identical pk values,
+        // the size of the handle block can exceed the handle_block_size.
+        if block.last_pk_int.is_some() && pk == block.last_pk_int.unwrap() {
+            block.last_version = version;
+            return Ok(());
+        }
+
         // Update state for order checking
-        block.last_pk_int = pk;
+        block.last_pk_int = Some(pk);
         block.last_version = version;
 
         // Collect hashes for file-level PK filter (automatically deduplicated)
+        let pk_bytes = pk.to_le_bytes();
         self.pk_hashes.insert(farmhash::fingerprint64(&pk_bytes));
 
         // If the block becomes large enough, flush it
@@ -289,16 +309,6 @@ impl<W: Write> DedicatedFileBuilder<W> {
     /// u32    Checksum (checksum of all above fields)
     /// ...    Align to 8 bytes
     fn finish_handle_block(&mut self) -> Result<()> {
-        // warning:
-        // bytemuck::cast_slice converts the data based on the platform's default
-        // big-endian and small-endian order. DedicatedFile is read in
-        // little-endian order, so we need to ensure that the system defaults to
-        // little-endian storage.
-        assert!(
-            cfg!(target_endian = "little"),
-            "DedicatedFile builder assumes little-endian platform"
-        );
-
         if self.this_handle_block.pk_count == 0 {
             return Ok(()); // No data, no need to write
         }
@@ -337,6 +347,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         } else {
             buf.put_slice(&block.pk_common_data);
         }
+        Self::write_align_padding(buf, 8);
 
         // 9. Checksum (u32) - checksum of all above fields
         let checksum = self.options.checksum_type.checksum(buf);
@@ -526,6 +537,21 @@ mod tests {
                 .to_string()
                 .contains("Expected common PK, but file is configured for integer PK")
         );
+    }
+
+    #[test]
+    fn test_builder_same_handle_in_one_handle_block() -> Result<()> {
+        let mut builder = create_test_builder(true);
+        for i in 0..1500000 {
+            builder.add_pk_int(100, 1500000 - i as u64, false)?;
+        }
+
+        builder.finish_handle_block()?;
+
+        // same handle shoule be in one handle block.
+        assert_eq!(builder.handle_index_block.handle_block_start_key.len(), 1);
+
+        Ok(())
     }
 
     #[test]

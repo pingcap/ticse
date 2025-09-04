@@ -2,10 +2,11 @@
 
 use std::{
     fmt::Debug,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, RwLock},
 };
 
 use anyhow::{anyhow, bail, Result};
+use async_once_cell::OnceCell;
 use bytes::{Buf, Bytes};
 use clara_fts::{self, IndexReader as ClaraIndexReader};
 use futures::try_join;
@@ -13,6 +14,7 @@ use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use tantivy::Index;
+use tikv_util::codec::number::NumberEncoder;
 use tipb::FtsQueryInfo;
 use xorf::{BinaryFuse8, Filter};
 
@@ -21,6 +23,7 @@ use crate::{
     ia::ia_file::IaFile,
     table::{
         file::{File, TtlCache},
+        fts::{HandleBlockCache, HandleBlockCacheKey},
         ChecksumType,
     },
 };
@@ -49,6 +52,11 @@ pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
 //    ultimately results in the entire index data being downloaded. This
 //    requires more refined handling of on-demand download requirements.
 // 3. Add integrity check for DedicatedFile's data block.
+
+pub struct HandleItems {
+    pub version: u64,
+    pub delete_mark: bool,
+}
 
 /// Footer has a fixed size and is always located at the end of the file.
 /// The footer size cannot be changed.
@@ -202,104 +210,6 @@ impl DedicatedFileFooter {
 #[derive(Clone)]
 pub struct DedicatedFile<Info>(Arc<DedicatedFileCore<Info>>);
 
-use futures::Future;
-use tikv_util::sys::SysQuota;
-
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
-pub struct HandleBlockCacheKey {
-    file_id: u64,
-    block_idx: usize,
-}
-
-impl HandleBlockCacheKey {
-    pub fn new(file_id: u64, block_idx: usize) -> Self {
-        Self { file_id, block_idx }
-    }
-}
-
-#[derive(Clone)]
-pub struct HandleBlockWeighter;
-
-impl quick_cache::Weighter<HandleBlockCacheKey, Arc<HandleBlockAccessor>> for HandleBlockWeighter {
-    fn weight(&self, _key: &HandleBlockCacheKey, val: &Arc<HandleBlockAccessor>) -> u64 {
-        (std::mem::size_of::<HandleBlockCacheKey>() + val.data.len()) as u64
-    }
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Default)]
-pub enum CacheType {
-    #[default]
-    Quick = 1,
-    None = 2,
-}
-
-#[derive(Clone)]
-pub enum HandleBlockCache {
-    Quick(
-        Arc<
-            quick_cache::sync::Cache<
-                HandleBlockCacheKey,
-                Arc<HandleBlockAccessor>,
-                HandleBlockWeighter,
-            >,
-        >,
-    ),
-    None,
-}
-
-impl HandleBlockCache {
-    pub fn new(tp: CacheType, max_capacity: u64) -> Self {
-        if max_capacity == 0 {
-            return HandleBlockCache::None;
-        }
-        const HANDLE_BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
-        let cache_shards =
-            (SysQuota::cpu_cores_quota() as usize).max(1) * HANDLE_BLOCK_CACHE_SHARDS_PER_CORE;
-
-        match tp {
-            CacheType::Quick => {
-                const AVG_HANDLE_BLOCK_SIZE: usize = 1024 * 1024; // Handle block size is 1MB default.
-                let estimated_items_capacity = max_capacity as usize
-                    / (std::mem::size_of::<HandleBlockCacheKey>() + AVG_HANDLE_BLOCK_SIZE);
-
-                let opts = quick_cache::OptionsBuilder::new()
-                    .shards(cache_shards)
-                    .weight_capacity(max_capacity)
-                    .estimated_items_capacity(estimated_items_capacity)
-                    .build()
-                    .unwrap();
-                let cache = quick_cache::sync::Cache::with_options(
-                    opts,
-                    HandleBlockWeighter,
-                    quick_cache::DefaultHashBuilder::default(),
-                    quick_cache::sync::DefaultLifecycle::default(),
-                );
-                Self::Quick(Arc::new(cache))
-            }
-            CacheType::None => Self::None,
-        }
-    }
-
-    pub fn get(&self, key: &HandleBlockCacheKey) -> Option<Arc<HandleBlockAccessor>> {
-        match self {
-            Self::Quick(cache) => cache.get(key),
-            Self::None => None,
-        }
-    }
-
-    pub async fn try_get_with_async(
-        &self,
-        key: HandleBlockCacheKey,
-        init: impl Future<Output = Result<Arc<HandleBlockAccessor>>>,
-    ) -> Result<Arc<HandleBlockAccessor>> {
-        match self {
-            Self::None => init.await,
-            Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
-        }
-    }
-}
-
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Info> {
     file: Arc<IaFile>,
@@ -313,7 +223,7 @@ struct DedicatedFileCore<Info> {
     handle_block_accessor_cache: HandleBlockCache,
 
     // Tantivy index cache - Caches initialized IndexReaders.
-    tantivy_index_cache: OnceLock<ClaraIndexReader>,
+    tantivy_index_cache: OnceCell<ClaraIndexReader>,
 
     additional_info: Info,
 }
@@ -535,26 +445,6 @@ impl<Info: Debug> Debug for DedicatedFile<Info> {
     }
 }
 
-/// A trait for types that can be used as keys to find handle blocks.
-trait HandleKey {
-    /// Checks if the given start key bytes are greater than this key.
-    fn is_gt_by(&self, start_key_bytes: &[u8]) -> bool;
-}
-
-impl HandleKey for i64 {
-    fn is_gt_by(&self, start_key_bytes: &[u8]) -> bool {
-        let mut key_slice = start_key_bytes;
-        // Note: The start keys are encoded as big-endian i64.
-        key_slice.get_i64_le() > *self
-    }
-}
-
-impl HandleKey for [u8] {
-    fn is_gt_by(&self, start_key_bytes: &[u8]) -> bool {
-        start_key_bytes > self
-    }
-}
-
 impl<Info> DedicatedFile<Info> {
     // ... new, load_footer, load_props, load_pk_filter and other methods ...
     // [These method implementations are very similar to PackedFile, just with
@@ -584,7 +474,7 @@ impl<Info> DedicatedFile<Info> {
             handle_block_checked: RwLock::new(vec![]),
             handle_block_accessor_cache: handle_cache,
             // Initialize Tantivy index cache.
-            tantivy_index_cache: OnceLock::new(),
+            tantivy_index_cache: OnceCell::new(),
             additional_info,
         })))
     }
@@ -610,7 +500,7 @@ impl<Info> DedicatedFile<Info> {
         &self.0.footer
     }
 
-    /// Return property block.
+    /// Get property block.
     pub fn get_props(&self) -> &ftspb::DedicatedFilePropertyBlock {
         &self.0.props
     }
@@ -633,21 +523,11 @@ impl<Info> DedicatedFile<Info> {
     /// * `Err(error)` - An error during the search process.
     pub async fn search(&self, fts_query: &FtsQueryInfo) -> Result<Vec<clara_fts::ScoredResult>> {
         // Step 1: Try to get IndexReader from cache.
-        let index_reader = match self.0.tantivy_index_cache.get() {
-            Some(reader) => reader,
-            None => {
-                let reader = self.create_index_reader().await?;
-                // Try to set the value, but if another thread already set it, use that one
-                match self.0.tantivy_index_cache.set(reader) {
-                    Ok(()) => self.0.tantivy_index_cache.get().unwrap(),
-                    Err(_reader) => {
-                        // Another thread already set the value, use the existing one
-                        // The reader we created is returned in the Err, but we don't need it
-                        self.0.tantivy_index_cache.get().unwrap()
-                    }
-                }
-            }
-        };
+        let index_reader = self
+            .0
+            .tantivy_index_cache
+            .get_or_try_init(async { self.create_index_reader().await })
+            .await?;
 
         // Step 2: Execute the query using the IndexReader.
         let mut results = Vec::new();
@@ -702,19 +582,8 @@ impl<Info> DedicatedFile<Info> {
             get_tantivy_files_bytes(self, tantivy_files.get_fieldnorm(), data_block_start),
         )?;
 
-        let file_chunks = MmapDirectoryFiles {
-            meta,
-            managed,
-            term,
-            idx,
-            pos,
-            store,
-            fast,
-            fieldnorm,
-        };
-
         // Step 2: Create the custom MmapDirectory.
-        let directory = MmapDirectory::new(file_chunks);
+        let directory = MmapDirectory::new(meta, managed, term, idx, pos, store, fast, fieldnorm);
 
         // Step 3: Initialize the Tantivy Index.
         let mut index = Index::open(directory)?;
@@ -746,7 +615,9 @@ impl<Info> DedicatedFile<Info> {
 
         // 2. Find Handle Block that might contain this PK in Handle index block
         let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self.find_handle_block_index(&pk)? {
+        let mut key = Vec::with_capacity(64);
+        key.encode_i64(pk).unwrap();
+        let block_idx = match self.find_handle_block_index(key.as_slice())? {
             Some(idx) => idx,
             None => return Ok(false),
         };
@@ -757,6 +628,37 @@ impl<Info> DedicatedFile<Info> {
             .await?;
 
         block_accessor.has_newer_version_int(pk, version, max_version)
+    }
+
+    pub async fn has_newer_version_int_and_get_items(
+        &self,
+        pk: i64,
+        version: u64,
+        max_version: u64,
+    ) -> Result<Vec<HandleItems>> {
+        // 1. First check file-level PK filter
+        let pk_bytes = pk.to_le_bytes();
+        let pk_filter = self.get_pk_filter()?;
+        let pk_hash = farmhash::fingerprint64(pk_bytes.as_slice());
+        if !pk_filter.contains(&pk_hash) {
+            return Ok(Vec::new());
+        }
+
+        // 2. Find Handle Block that might contain this PK in Handle index block
+        let handle_index = self.get_handle_index_block()?;
+        let mut key = Vec::with_capacity(64);
+        key.encode_i64(pk).unwrap();
+        let block_idx = match self.find_handle_block_index(key.as_slice())? {
+            Some(idx) => idx,
+            None => return Ok(Vec::new()),
+        };
+
+        // 3. Get Handle Block data and verify
+        let block_accessor = self
+            .get_handle_block_accessor(block_idx, &handle_index, true)
+            .await?;
+
+        block_accessor.has_newer_version_int_and_get_items(pk, version, max_version)
     }
 
     /// Check if this file stores the specified common PK with version >
@@ -787,6 +689,34 @@ impl<Info> DedicatedFile<Info> {
             .await?;
 
         block_accessor.has_newer_version_common(pk, version, max_version)
+    }
+
+    pub async fn has_newer_version_common_and_get_items(
+        &self,
+        pk: &[u8],
+        version: u64,
+        max_version: u64,
+    ) -> Result<Vec<HandleItems>> {
+        // 1. First check file-level PK filter
+        let pk_filter = self.get_pk_filter()?;
+        let pk_hash = farmhash::fingerprint64(pk);
+        if !pk_filter.contains(&pk_hash) {
+            return Ok(Vec::new());
+        }
+
+        // 2. Find Handle Block that might contain this PK in Handle index block
+        let handle_index = self.get_handle_index_block()?;
+        let block_idx = match self.find_handle_block_index(pk)? {
+            Some(idx) => idx,
+            None => return Ok(Vec::new()),
+        };
+
+        // 3. Get Handle Block data and verify
+        let block_accessor = self
+            .get_handle_block_accessor(block_idx, &handle_index, false)
+            .await?;
+
+        block_accessor.has_newer_version_common_and_get_items(pk, version, max_version)
     }
 
     async fn get_handle_block_accessor(
@@ -857,17 +787,17 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Find the index of Handle Block that might contain the given primary key.
-    fn find_handle_block_index<PK: HandleKey + ?Sized>(&self, pk: &PK) -> Result<Option<usize>> {
+    fn find_handle_block_index(&self, pk: &[u8]) -> Result<Option<usize>> {
         let index_block = self.get_handle_index_block()?;
         let n = index_block.handle_block_start_key.len();
 
-        let pos = crate::table::search(n, |i| {
-            pk.is_gt_by(index_block.handle_block_start_key[i].as_slice())
-        });
+        let pos =
+            crate::table::search(n, |i| index_block.handle_block_start_key[i].as_slice() > pk);
 
         if pos == 0 {
             return Ok(None);
         }
+
         Ok(Some(pos - 1))
     }
 }
@@ -992,29 +922,18 @@ impl HandleBlockAccessor {
             bail!("Handle block data too short for checksum");
         }
 
-        // the checksum in handle block may be 8 bytes or 4 bytes.
-        // the last 4 bytes will be 0 when padding was happend.
-        let is_start = data_len - 4;
-        let (content_for_checksum, stored_checksum) =
-            if (&self.data[is_start..is_start + 4]).get_u32_le() == 0 {
-                let start = data_len - 8;
-                let content = &self.data[..start];
-                let checksum = (&self.data[start..start + 4]).get_u32_le();
-                (content, checksum)
-            } else {
-                let start = data_len - 4;
-                let content = &self.data[..start];
-                let checksum = (&self.data[start..start + 4]).get_u32_le();
-                (content, checksum)
-            };
+        // Checksum is the last 4 bytes, see: DedicatedFileBuilder::finish_handle_block
+        let start = data_len - 8;
+        let content = &self.data[..start];
+        let checksum = (&self.data[start..start + 4]).get_u32_le();
 
-        let calculated_checksum = checksum_type.checksum(content_for_checksum);
+        let calculated_checksum = checksum_type.checksum(content);
 
-        if stored_checksum != calculated_checksum {
+        if checksum != calculated_checksum {
             bail!(
                 "Handle block checksum mismatch: calculated {:#08x}, stored {:#08x}",
                 calculated_checksum,
-                stored_checksum
+                checksum
             );
         }
 
@@ -1081,6 +1000,23 @@ impl HandleBlockAccessor {
         )
     }
 
+    fn has_newer_version_int_and_get_items(
+        &self,
+        pk: i64,
+        version: u64,
+        max_version: u64,
+    ) -> Result<Vec<HandleItems>> {
+        has_newer_version_and_get_items(
+            pk,
+            version,
+            max_version,
+            self.n_pk as usize,
+            |i| self.version_at(i),
+            |i| self.int_pk_at(i),
+            |i| self.delete_mark_at(i),
+        )
+    }
+
     /// Search for newer versions within this Handle Block for common PK.
     fn has_newer_version_common(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
         has_newer_version(
@@ -1090,6 +1026,23 @@ impl HandleBlockAccessor {
             self.n_pk as usize,
             |i| self.version_at(i),
             |i| self.common_pk_at(i),
+        )
+    }
+
+    fn has_newer_version_common_and_get_items(
+        &self,
+        pk: &[u8],
+        version: u64,
+        max_version: u64,
+    ) -> Result<Vec<HandleItems>> {
+        has_newer_version_and_get_items(
+            pk,
+            version,
+            max_version,
+            self.n_pk as usize,
+            |i| self.version_at(i),
+            |i| self.common_pk_at(i),
+            |i| self.delete_mark_at(i),
         )
     }
 }
@@ -1130,6 +1083,49 @@ fn has_newer_version<PK: Ord>(
     }
 
     Ok(false)
+}
+
+fn has_newer_version_and_get_items<PK: Ord>(
+    target_pk: PK,
+    target_version: u64,
+    target_max_version: u64,
+    n: usize,
+    version_at: impl Fn(usize) -> Result<u64>,
+    pk_at: impl Fn(usize) -> Result<PK>,
+    delete_at: impl Fn(usize) -> Result<bool>,
+) -> Result<Vec<HandleItems>> {
+    use std::cmp::Ordering;
+
+    // Find the first position `pos` such that:
+    // `pk_at(pos) >= target_pk` and `version_at(pos) <= target_max_version`
+    let pos = crate::table::try_search::<anyhow::Error>(n, |i| match pk_at(i)?.cmp(&target_pk) {
+        Ordering::Less => Ok(false),
+        Ordering::Greater => Ok(true),
+        Ordering::Equal => Ok(version_at(i)? <= target_max_version),
+    })?;
+
+    if pos >= n {
+        return Ok(Vec::new());
+    }
+    let mut res = Vec::new();
+
+    for i in pos..n {
+        let pk = pk_at(i)?;
+        if pk == target_pk {
+            let version = version_at(i)?;
+            let delete_mark = delete_at(i)?;
+            // We already know version <= target_max_version (from search condition)
+            // Only need to check version > target_version
+            if version > target_version {
+                res.push(HandleItems {
+                    version,
+                    delete_mark,
+                });
+            }
+        }
+    }
+
+    return Ok(res);
 }
 
 /// Unsafe function to extend lifetime
