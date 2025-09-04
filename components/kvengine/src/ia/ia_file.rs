@@ -27,11 +27,11 @@ use crate::{
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
     new_blob_filename, new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
-        blobtable::{self, blobtable::BlobTable, builder::BlobIndex},
+        blobtable::{self, blobtable::BlobTable},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, InMemFile, MmapData},
         search, sstable,
-        sstable::SsTable,
+        sstable::{Index, SsTable},
         vector_index::VectorIndexFileFooter,
         Error, Result,
     },
@@ -268,9 +268,9 @@ impl IaFile {
 
         let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
         let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        let index = BlobIndex::new(table_offsets_data)?;
+        let index = Index::new_for_blob(table_offsets_data)?;
         for pos in 0..index.num_blocks() {
-            builder.push_block_off(index.get_block_offset(pos) as u64);
+            builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
         }
         builder.push_boundary(table_meta_off);
         f.segment_offsets = builder.finish();

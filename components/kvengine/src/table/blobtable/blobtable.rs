@@ -11,8 +11,10 @@ use crate::{
     error::IoContext,
     ia::types::FileSegmentIdent,
     table::{
-        file::File, sstable::PROP_KEY_ENCRYPTION_VER, BoundedDataSet, ChecksumType, DataBound,
-        Error, InnerKey, Result, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
+        file::File,
+        sstable::{Index, PROP_KEY_ENCRYPTION_VER},
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Result, LZ4_COMPRESSION,
+        NO_COMPRESSION, ZSTD_COMPRESSION,
     },
 };
 
@@ -34,7 +36,7 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
 pub struct BlobTable {
     file: Option<Arc<dyn File>>,
     preloaded_data: Option<Bytes>,
-    index: BlobIndex,
+    index: Index,
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
@@ -48,7 +50,7 @@ impl BlobTable {
         let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
         let index_data = file.read(footer.index_offset as u64, footer.index_len())?;
-        let index = BlobIndex::new(index_data)?;
+        let index = Index::new_for_blob(index_data)?;
         let props_data = file.read(
             footer.properties_offset as u64,
             footer.properties_len(size as usize),
@@ -90,7 +92,7 @@ impl BlobTable {
 
         let index_data = bytes
             .slice(footer.index_offset as usize..footer.index_offset as usize + footer.index_len());
-        let index = BlobIndex::new(index_data)?;
+        let index = Index::new_for_blob(index_data)?;
 
         let mut props_data = &bytes[footer.properties_offset as usize
             ..footer.properties_offset as usize + footer.properties_len(size)];
@@ -298,7 +300,7 @@ impl BlobTable {
         self.footer.index_offset
     }
 
-    pub fn index(&self) -> &BlobIndex {
+    pub fn index(&self) -> &Index {
         &self.index
     }
 
@@ -330,25 +332,15 @@ impl BlobTable {
             return Ok((vec![], 0));
         };
 
-        let start_block_idx = self
-            .index
-            .seek_block(data_bound.lower_bound)
-            .saturating_sub(1);
-        let end_block_idx = self.index.seek_block(data_bound.upper_bound);
-
-        let start_off = if start_block_idx < self.index.num_blocks() {
-            self.index.get_block_offset(start_block_idx)
+        let (first_block, exclusive_last_block) = self.index.seek_overlap_blocks(data_bound);
+        let start_off = self.index.get_block_addr(first_block).curr_off as u64;
+        let end_off = if exclusive_last_block < self.index.num_blocks() {
+            self.index.get_block_addr(exclusive_last_block).curr_off as u64
         } else {
-            0
+            self.meta_offset() as u64
         };
 
-        let end_off = if end_block_idx < self.index.num_blocks() {
-            self.index.get_block_offset(end_block_idx)
-        } else {
-            self.meta_offset()
-        };
-
-        file.get_remote_segments(&[(start_off as u64, end_off as u64)])
+        file.get_remote_segments(&[(start_off, end_off)])
     }
 }
 
