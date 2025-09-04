@@ -1023,7 +1023,7 @@ impl MergedEngine {
                 };
                 Self::apply_prepared_msgs(tag, ctx, applier, msgs, apply_ctx);
             }
-            ctx.handle_apply_msgs_for_replication(tag, applier, apply_ctx);
+            // ctx.handle_apply_msgs_for_replication(tag, applier, apply_ctx);
             preprocessor.sync_region();
         }
         if !merged_wb.is_empty() {
