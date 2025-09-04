@@ -115,7 +115,7 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
 
     let security_mgr =
         Arc::new(SecurityManager::new(&config.security).expect("create security manager"));
-    let pd_ctl: PdControl = PdControl::new(config.pd, security_mgr).expect("create PD control");
+    let pd_ctl = PdControl::new(config.pd, security_mgr).expect("create PD control");
 
     let mut current_region = block_on(pd_ctl.get_region(ks_start_key.as_encoded()))
         .expect("get region")
