@@ -471,6 +471,7 @@ pub(crate) fn start_components(
         let tc = tc.clone();
         let columnar_switch_on = switches.columnar_switch_on;
         let enable_tiflash_write_node = switches.enable_tiflash_write_node;
+        let gc_lifetime = switches.tidb_gc_lifetime.clone();
         runtime.spawn(async move {
             tc.start_tidb(
                 INITIAL_KEYSPACE_COUNT as u16,
@@ -481,7 +482,7 @@ pub(crate) fn start_components(
                     txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
                     txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
                     gc_interval: TIDB_GC_INTERVAL.to_owned(),
-                    gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
+                    gc_lifetime,
                     tiflash_disaggregated_mode: columnar_switch_on,
                     enable_tiflash_write_node,
                 },
@@ -1027,6 +1028,7 @@ pub(crate) struct Switches {
     pub enable_tiflash_write_node: bool,
     pub enable_value_cache: bool,
     pub tidb_next_gen: bool,
+    pub tidb_gc_lifetime: String, // ReadableDuration, e.g. "90s".
 }
 
 impl Switches {
@@ -1055,6 +1057,7 @@ impl Switches {
         let enable_tiflash_write_node = env_switch(ENABLE_TIFLASH_WRITE_NODE_ENV_KEY);
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let tidb_next_gen = env_switch_opt("TIDB_NEXT_GEN", 0);
+        let tidb_gc_lifetime = env_param("TIDB_GC_LIFETIME", TIDB_GC_LIFETIME.to_string());
 
         Self {
             remote_cop_min_block_size,
@@ -1075,6 +1078,7 @@ impl Switches {
             enable_tiflash_write_node,
             enable_value_cache,
             tidb_next_gen,
+            tidb_gc_lifetime,
         }
     }
 }

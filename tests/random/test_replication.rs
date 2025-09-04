@@ -40,7 +40,10 @@ fn test_random_replication() {
         .unwrap();
     let _guard = runtime.enter();
 
-    let switches = Switches::from_env();
+    let mut switches = Switches::from_env();
+    // Set GC lifetime to 10m. Small GC lifetime will break the sync_diff_inspector
+    // if the snapshot is earlier than GC safe point.
+    switches.tidb_gc_lifetime = "600s".into();
     info!("switches: {:?}", switches);
 
     let (_temp_dir, _oss, dfs_conf) = prepare_dfs("oss_");
@@ -347,7 +350,7 @@ fn test_random_replication() {
 
         // Finish workloads.
         runtime.block_on(async {
-            info!("test finished, stopping all workers");
+            info!("test finished, stop workloads");
             running.stop();
             for handle in async_handles {
                 handle.await.unwrap();

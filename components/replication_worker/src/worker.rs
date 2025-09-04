@@ -687,7 +687,7 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            debug!("{} send_resolved_ts: ts: {}", region_id, ts);
+            info!("{} send_resolved_ts: ts: {}", region_id, ts);
             for (req_key, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     debug_assert!(req_info.resolved_ts < ts);
