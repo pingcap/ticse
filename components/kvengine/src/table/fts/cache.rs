@@ -78,21 +78,16 @@ impl HandleBlockCache {
 
         match tp {
             CacheType::Quick => {
-                // AVG_HANDLE_BLOCK_SIZE is an estimated average size for a handle block. It's
-                // used to calculate `estimated_items_capacity`, which helps `quick_cache`
-                // optimize its internal data structures by providing a hint about the number of
-                // items it might hold.
+                // `estimated_items_capacity` helps `quick_cache` optimize its internal
+                // data structures by providing a hint about the number of items it might
+                // hold.
                 //
                 // The actual memory usage is governed by `weight_capacity` and the
-                // `HandleBlockWeighter`, which measures the real size of each cached block.
-                //
-                // The 1MB value corresponds to the default target block size used in
-                // `DedicatedFileBuilder` when creating the file. This size is a trade-off:
-                // larger blocks reduce metadata overhead and I/O operations, while smaller
-                // blocks reduce the amount of data read into memory for a single lookup.
-                const AVG_HANDLE_BLOCK_SIZE: usize = 1024 * 1024;
-                let estimated_items_capacity = max_capacity_bytes as usize
-                    / (std::mem::size_of::<HandleBlockCacheKey>() + AVG_HANDLE_BLOCK_SIZE);
+                // `HandleBlockWeighter`. The weighter only considers the size of the key,
+                // because the value (`HandleBlockAccessor`) refers to mmapped data, whose
+                // memory is not managed by the cache.
+                let estimated_items_capacity =
+                    max_capacity_bytes as usize / std::mem::size_of::<HandleBlockCacheKey>();
 
                 let opts = quick_cache::OptionsBuilder::new()
                     .shards(cache_shards)

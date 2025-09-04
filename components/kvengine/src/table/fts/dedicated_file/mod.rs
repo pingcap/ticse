@@ -606,10 +606,8 @@ impl<Info> DedicatedFile<Info> {
         max_version: u64,
     ) -> Result<bool> {
         // 1. First check file-level PK filter
-        let pk_bytes = pk.to_le_bytes();
         let pk_filter = self.get_pk_filter()?;
-        let pk_hash = farmhash::fingerprint64(pk_bytes.as_slice());
-        if !pk_filter.contains(&pk_hash) {
+        if !pk_filter.contains(&(pk as u64)) {
             return Ok(false);
         }
 
@@ -637,10 +635,8 @@ impl<Info> DedicatedFile<Info> {
         max_version: u64,
     ) -> Result<Vec<HandleItems>> {
         // 1. First check file-level PK filter
-        let pk_bytes = pk.to_le_bytes();
         let pk_filter = self.get_pk_filter()?;
-        let pk_hash = farmhash::fingerprint64(pk_bytes.as_slice());
-        if !pk_filter.contains(&pk_hash) {
+        if !pk_filter.contains(&(pk as u64)) {
             return Ok(Vec::new());
         }
 

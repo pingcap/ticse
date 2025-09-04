@@ -187,11 +187,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // If this is the first PK in the block, record it as start_key
         if self.this_handle_block.pk_count == 0 {
-            let mut key = Vec::with_capacity(64);
-            key.encode_i64(pk).unwrap();
-            self.this_handle_block
-                .start_key
-                .extend_from_slice(key.as_slice());
+            self.this_handle_block.start_key.encode_i64(pk)?;
         }
 
         let block = &mut self.this_handle_block;
@@ -221,8 +217,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         block.last_version = version;
 
         // Collect hashes for file-level PK filter (automatically deduplicated)
-        let pk_bytes = pk.to_le_bytes();
-        self.pk_hashes.insert(farmhash::fingerprint64(&pk_bytes));
+        self.pk_hashes.insert(pk as u64);
 
         // If the block becomes large enough, flush it
         if block.current_size >= self.options.handle_block_size {
@@ -279,6 +274,14 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .pk_count
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
+
+        // The same pk must be in the same handle block
+        // Note: When there are multiple identical pk values,
+        // the size of the handle block can exceed the handle_block_size.
+        if !block.last_pk_common.is_empty() && pk == block.last_pk_common {
+            block.last_version = version;
+            return Ok(());
+        }
 
         // Update state for order checking - reuse buffer instead of allocating new Vec
         block.last_pk_common.clear();
@@ -540,10 +543,37 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_same_handle_in_one_handle_block() -> Result<()> {
-        let mut builder = create_test_builder(true);
-        for i in 0..1500000 {
-            builder.add_pk_int(100, 1500000 - i as u64, false)?;
+    fn test_builder_same_int_handle_in_one_handle_block() -> Result<()> {
+        let lp_key = "test_lp";
+        let writer = Vec::new();
+        let options = DedicatedFileBuilderOptions {
+            handle_block_size: 1024, // 1 KB
+            checksum_type: ChecksumType::Crc32,
+        };
+        let mut builder = DedicatedFileBuilder::new(writer, options, true, lp_key.as_bytes())?;
+        for i in 0..1000 {
+            builder.add_pk_int(100, 2000 - i as u64, false)?;
+        }
+
+        builder.finish_handle_block()?;
+
+        // same handle shoule be in one handle block.
+        assert_eq!(builder.handle_index_block.handle_block_start_key.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_same_common_handle_in_one_handle_block() -> Result<()> {
+        let lp_key = "test_lp";
+        let writer = Vec::new();
+        let options = DedicatedFileBuilderOptions {
+            handle_block_size: 1024, // 1 KB
+            checksum_type: ChecksumType::Crc32,
+        };
+        let mut builder = DedicatedFileBuilder::new(writer, options, false, lp_key.as_bytes())?;
+        for i in 0..1000 {
+            builder.add_pk_common("common_bytes".as_bytes(), 2000 - i as u64, false)?;
         }
 
         builder.finish_handle_block()?;
