@@ -834,7 +834,7 @@ impl MergedEngine {
             &mut ctx,
         );
         self.check_dropped_apply_msgs(&ctx.apply_msgs);
-        self.update_progress_and_truncate(&updated_regions, &mut ctx.raft_wb);
+        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
         self.destroy_regions(&mut ctx);
         if !ctx.raft_wb.is_empty() {
             self.raft.write(mem::take(ctx.raft_wb))?;
@@ -857,6 +857,7 @@ impl MergedEngine {
         let mut merged_wb_estimated_size = 0;
         let mut finished_regions = HashSet::default();
         while let Some(updated_region) = update_queue.pop_front() {
+            tikv_util::set_current_region(updated_region);
             match self.sync_region(
                 ctx,
                 updated_region,
@@ -887,7 +888,6 @@ impl MergedEngine {
         merged_wb: &mut rfengine::WriteBatch,
         merged_wb_estimated_size: &mut usize,
     ) -> Result<SyncRegionResult> {
-        tikv_util::set_current_region(updated_region);
         let merged_store_id = self.merged_store_id();
         let mut tag = PeerTag::new(merged_store_id, RegionIdVer::new(updated_region, 0));
         let progress = self.region_progresses.get_mut(&updated_region).unwrap();
@@ -907,7 +907,7 @@ impl MergedEngine {
             HashMapEntry::Vacant(e) => {
                 let Some(preprocessor) = Preprocessor::new(
                     &self.raft,
-                    ctx.pre_ctx.store_id,
+                    ctx.store_id,
                     updated_region,
                     &self.ctx.master_key,
                 ) else {
@@ -1014,7 +1014,7 @@ impl MergedEngine {
             .or_insert_with(|| Self::new_applier(&shard, preprocessor_ref, low - 1));
         ctx.build_apply_msg_for_replication(entries);
         ctx.pre_ctx
-            .handle_apply_msgs_for_replication(tag, applier, &mut ctx.apply_ctx);
+            .handle_apply_msgs_for_replication(tag, applier, ctx.apply_ctx);
         // We keep waiting for paused region because later region may depend on it.
         while applier.is_paused() {
             let msgs = if let Some(msgs) = ctx.prepared_msgs.remove(&updated_region) {
@@ -1102,7 +1102,7 @@ impl MergedEngine {
         }
     }
 
-    fn destroy_regions(&mut self, ctx: &mut SyncRegionsContext) {
+    fn destroy_regions(&mut self, ctx: &mut SyncRegionsContext<'_>) {
         for region_id in ctx.destroyed_regions.drain() {
             tikv_util::set_current_region(region_id);
             self.raft.iterate_peer_states(region_id, false, |k, _| {
@@ -1171,7 +1171,7 @@ enum SyncRegionResult {
 struct SyncRegionsContext<'a> {
     pre_ctx: PreprocessContext<'a>,
     apply_ctx: &'a mut ApplyContext,
-    prepared_msgs: HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
+    prepared_msgs: HashMap<u64 /* region_id */, Vec<(u64 /* region_id */, Box<PeerMsg>)>>,
     destroyed_regions: HashSet<u64>,
 }
 
