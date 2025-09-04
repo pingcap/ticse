@@ -620,7 +620,7 @@ impl S3FsCore {
             format!("/{}/{}", &self.bucket, key)
         };
         let mut req = SignedRequest::new(method, "s3", &self.region, &path);
-        req.scheme = Some("http".to_string());
+        req.scheme = Some("https".to_string());
         req
     }
 
