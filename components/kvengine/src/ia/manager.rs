@@ -499,11 +499,16 @@ impl IaManagerCore {
         ftype: FileType,
         dfs: Option<&dyn Dfs>,
     ) -> Result<SegmentHandle> {
+        let start = Instant::now_coarse();
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, true);
         self.read_segment(ident, ftype, None, None, &mut read_at, dfs)
             .await?;
         let handle = read_at.segment_handle.unwrap();
+        let duration = start.saturating_elapsed();
+        if duration > Duration::from_millis(100) {
+            info!("get segment handle takes: {:?}", duration);
+        }
         debug!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
         Ok(handle)
     }

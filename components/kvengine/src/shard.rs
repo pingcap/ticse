@@ -388,13 +388,17 @@ impl Shard {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
+                let before_load = Instant::now_coarse();
+                let mut load_type = None;
                 let file = if fm.can_use_ia() {
                     if let Some(data) = ctx.meta_file_cache.get(id) {
+                        load_type = Some("meta");
                         Some(Self::prepare_ia_file_with_meta_data(*id, fm, data, ia_mgr)?)
                     } else {
                         None
                     }
                 } else if fm.is_l0_sst_with_size() {
+                    load_type = Some("l0");
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
                     ia_mgr.is_segment_cached(ident).then_some(
@@ -406,6 +410,13 @@ impl Shard {
                 } else {
                     None
                 };
+                let load_duration = before_load.saturating_elapsed();
+                if load_duration > Duration::from_millis(100) {
+                    info!(
+                        "snap load file {} slow, load_type: {:?}, duration: {:?}",
+                        id, load_type, load_duration
+                    );
+                }
                 if let Some(file) = file {
                     cs.add_file(
                         *id,
