@@ -597,6 +597,8 @@ impl ClusterClient {
         Ok(())
     }
 
+    // This is the higher-level prewrite: it retries and resolve locks
+    // TODO: Reorganize the API
     pub fn kv_prewrite_txn(
         &mut self,
         pk: Bytes,
@@ -608,7 +610,10 @@ impl ClusterClient {
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            let options = PrewriteOptions::default();
+            let options = PrewriteOptions {
+                resolve_locks: true,
+                ..Default::default()
+            };
             self.kv_prewrite_single_region_with_retry_opt(
                 id_ver,
                 pk.clone(),
