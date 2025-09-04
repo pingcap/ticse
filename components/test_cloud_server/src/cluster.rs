@@ -122,6 +122,7 @@ impl ServerCluster {
         update_conf: F,
         pd_wrapper: PdWrapper,
         memory_capacity_ratio: f64,
+        skip_wait_pd: bool,
     ) -> ServerCluster
     where
         F: Fn(u16, &mut TikvConfig),
@@ -159,7 +160,7 @@ impl ServerCluster {
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
         }
-        if nodes_count > 0 {
+        if nodes_count > 0 && !skip_wait_pd {
             // When there is no node, PD will not bootstrap.
             cluster.wait_pd_region_min_count(1);
         }
@@ -1191,6 +1192,7 @@ pub struct ServerClusterBuilder<F> {
     memory_capacity_ratio: f64,
     pd_server_cnt: usize,
     tikv_worker_cnt: usize,
+    skip_wait_pd: bool,
 }
 
 impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
@@ -1202,11 +1204,17 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             memory_capacity_ratio: 1.0,
             pd_server_cnt: 0,
             tikv_worker_cnt: 0,
+            skip_wait_pd: false,
         }
     }
 
     pub fn pd(mut self, pd: PdWrapper) -> Self {
         self.pd = Some(pd);
+        self
+    }
+
+    pub fn skip_wait_pd(mut self, wait: bool) -> Self {
+        self.skip_wait_pd = wait;
         self
     }
 
@@ -1228,7 +1236,13 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
 
     pub fn build(mut self) -> ServerCluster {
         let pd = self.build_pd();
-        ServerCluster::new_opt(self.nodes, self.update_conf, pd, self.memory_capacity_ratio)
+        ServerCluster::new_opt(
+            self.nodes,
+            self.update_conf,
+            pd,
+            self.memory_capacity_ratio,
+            self.skip_wait_pd,
+        )
     }
 
     pub fn build_ext(mut self) -> ServerClusterExt {
@@ -1238,8 +1252,13 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             (self.update_conf)(node_id, conf);
             conf.dfs = dfs_config.clone();
         };
-        let mut cluster =
-            ServerCluster::new_opt(self.nodes, update_conf, pd, self.memory_capacity_ratio);
+        let mut cluster = ServerCluster::new_opt(
+            self.nodes,
+            update_conf,
+            pd,
+            self.memory_capacity_ratio,
+            self.skip_wait_pd,
+        );
         if self.tikv_worker_cnt > 0 {
             cluster.start_tikv_workers(
                 alloc_node_id_vec(self.tikv_worker_cnt),

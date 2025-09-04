@@ -436,6 +436,7 @@ fn test_pd_control() {
     let pd_ctl = Arc::new(pd_wrapper.get_pd_control().unwrap());
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, _| {})
         .pd(pd_wrapper)
+        .skip_wait_pd(true)
         .build();
 
     runtime.block_on(async {
