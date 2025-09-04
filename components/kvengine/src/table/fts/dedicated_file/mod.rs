@@ -1125,7 +1125,7 @@ fn has_newer_version_and_get_items<PK: Ord>(
         }
     }
 
-    return Ok(res);
+    Ok(res)
 }
 
 /// Unsafe function to extend lifetime
