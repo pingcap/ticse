@@ -141,7 +141,6 @@ pub struct BlobTableBuilder {
     fid: u64,
     buf: Vec<u8>,
     block_indexes: Vec<BlobTableIndexEntry>,
-    smallest_key_in_block: Vec<u8>,
     current_block_size: u32,
     block_size: u32,
     checksum_tp: u8,
@@ -169,7 +168,6 @@ impl BlobTableBuilder {
             fid,
             buf: vec![],
             block_indexes: vec![],
-            smallest_key_in_block: vec![],
             current_block_size: 0,
             block_size,
             // TODO(xxx): Enabling checksum is recommended in the future, as it is a crucial data
@@ -202,7 +200,6 @@ impl BlobTableBuilder {
             fid,
             buf: vec![],
             block_indexes: vec![],
-            smallest_key_in_block: vec![],
             current_block_size: 0,
             checksum_tp: checksum_type as u8,
             compression_tp,
@@ -222,7 +219,6 @@ impl BlobTableBuilder {
         self.fid = fid;
         self.buf.clear();
         self.block_indexes.clear();
-        self.smallest_key_in_block.clear();
         self.current_block_size = 0;
         self.total_blob_size = 0;
         self.smallest_key.clear();
@@ -250,16 +246,12 @@ impl BlobTableBuilder {
             self.biggest_key.clear();
             self.biggest_key.extend_from_slice(key);
         }
-        if self.smallest_key_in_block.is_empty() || self.smallest_key_in_block.as_slice() > key {
-            self.smallest_key_in_block.clear();
-            self.smallest_key_in_block.extend_from_slice(key);
-        }
         self.total_blob_size += blob.len() as u64;
         self.current_block_size += blob.len() as u32;
-        if self.current_block_size >= self.block_size {
+        if self.buf.is_empty() || self.current_block_size >= self.block_size {
             self.block_indexes.push(BlobTableIndexEntry {
                 block_offset: self.buf.len() as u32,
-                key: std::mem::take(&mut self.smallest_key_in_block),
+                key: key.to_vec(),
             });
             self.current_block_size = 0;
         }
@@ -374,19 +366,6 @@ impl BlobTableBuilder {
     pub fn finish(&mut self) -> Bytes {
         let index_offset = self.buf.len();
         self.set_table_meta_off(index_offset as u32);
-
-        // Add final block index if there's remaining data
-        if self.current_block_size > 0 {
-            let last_offset = self
-                .block_indexes
-                .last()
-                .map(|index| index.block_offset)
-                .unwrap_or(0);
-            self.block_indexes.push(BlobTableIndexEntry {
-                block_offset: last_offset,
-                key: std::mem::take(&mut self.smallest_key_in_block),
-            });
-        }
 
         Self::build_index_static(
             &self.block_indexes,
