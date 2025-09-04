@@ -42,7 +42,12 @@ use kvengine::{
     table::{BoundedDataSet, InnerKey, SnapVersion},
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
-use kvproto::{coprocessor::DelegateResponse, errorpb, metapb, raft_serverpb::StoreIdent};
+use kvproto::{
+    coprocessor::DelegateResponse,
+    errorpb, metapb, pdpb,
+    pdpb::{Peers, SyncRegionResponse},
+    raft_serverpb::StoreIdent,
+};
 use online_config::OnlineConfig;
 use openssl::{
     ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
@@ -53,6 +58,7 @@ use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
+use raftstore::RegionInfoAccessor;
 use rfengine::{
     load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, RAFT_TRUNCATED_STATE_KEY,
 };
@@ -79,6 +85,7 @@ use tikv_util::{
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
+    store::find_peer,
     sys::thread::ThreadBuildWrapper,
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -144,6 +151,24 @@ struct SyncRegionByIdRequest {
     pub debug: bool,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ScanRegionsRequest {
+    pub start: String,
+    pub end: String,
+    pub limit: usize,
+    pub reverse: bool,
+    pub debug: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct GetRegionByIdRequest {
+    pub region_id: u64,
+    #[serde(default)]
+    pub debug: bool,
+}
+
 pub struct StatusServer {
     thread_pool: Arc<Runtime>,
     close_tx: Sender<()>,
@@ -157,6 +182,7 @@ pub struct StatusServer {
     rfengine: rfengine::RfEngine,
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
+    region_info_accessor: RegionInfoAccessor,
 }
 
 impl StatusServer {
@@ -169,6 +195,7 @@ impl StatusServer {
         rfengine: rfengine::RfEngine,
         concurrency_manager: ConcurrencyManager,
         pd_client: Arc<dyn PdClient>,
+        region_info_accessor: RegionInfoAccessor,
     ) -> Result<Self> {
         let thread_pool = Builder::new_multi_thread()
             .enable_all()
@@ -192,6 +219,7 @@ impl StatusServer {
             rfengine,
             concurrency_manager,
             pd_client,
+            region_info_accessor,
         })
     }
 
@@ -2298,6 +2326,104 @@ impl StatusServer {
         }
     }
 
+    pub async fn handle_scan_regions(
+        req: Request<Body>,
+        pd_client: Arc<dyn PdClient>,
+        rfengine: RfEngine,
+        region_info_accessor: &RegionInfoAccessor,
+    ) -> hyper::Result<Response<Body>> {
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+
+        let ScanRegionsRequest {
+            start,
+            end,
+            limit,
+            reverse,
+            debug,
+        } = match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {:?}", e),
+                ));
+            }
+        };
+
+        let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
+            (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
+            _ => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid range: [{}, {})", start, end),
+                ));
+            }
+        };
+
+        match region_info_accessor.scan_regions(&start, &end, reverse, limit) {
+            Ok(resp) => {
+                let body = if debug {
+                    format!("{:?}", resp).into_bytes()
+                } else {
+                    Self::make_sync_region_resp(
+                        pd_client.get_cluster_id().unwrap(),
+                        rfengine.get_engine_id(),
+                        &resp,
+                    )
+                    .write_to_bytes()
+                    .unwrap()
+                };
+                Ok(Response::new(body.into()))
+            }
+            Err(e) => Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            )),
+        }
+    }
+
+    fn make_sync_region_resp(
+        cluster_id: u64,
+        store_id: u64,
+        regions: &[metapb::Region],
+    ) -> SyncRegionResponse {
+        let mut resp_regions = Vec::with_capacity(regions.len());
+        let mut resp_stats = Vec::with_capacity(regions.len());
+        let mut resp_leaders = Vec::with_capacity(regions.len());
+        let resp_buckets = Vec::with_capacity(regions.len());
+        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(regions.len());
+        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(regions.len());
+        for region in regions {
+            resp_regions.push(region.clone());
+            // The stats are used along with region, we need to push a default one if not
+            // found.
+            let region_stat = pdpb::RegionStat::new();
+            let down_peers = pdpb::PeersStats::new();
+            let pending_peers = Peers::new();
+            resp_stats.push(region_stat);
+            resp_down_peers.push(down_peers);
+            resp_pending_peers.push(pending_peers);
+            let leader_peer = find_peer(region, store_id).cloned().unwrap_or_default();
+            resp_leaders.push(leader_peer);
+            // TODO(iosmanthus): fill buckets meta
+        }
+        let mut resp = SyncRegionResponse::new();
+        resp.mut_header().set_cluster_id(cluster_id);
+        resp.set_regions(resp_regions.into());
+        resp.set_region_leaders(resp_leaders.into());
+        resp.set_region_stats(resp_stats.into());
+        resp.set_buckets(resp_buckets.into());
+        resp.set_down_peers(resp_down_peers.into());
+        resp.set_pending_peers(resp_pending_peers.into());
+        resp
+    }
+
     fn handle_get_metrics(
         req: Request<Body>,
         mgr: &ConfigController,
@@ -2340,6 +2466,7 @@ impl StatusServer {
             dfs_file_read_semaphore: Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY),
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
+            region_info_accessor: self.region_info_accessor.clone(),
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -2446,6 +2573,13 @@ impl StatusServer {
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 Ok(resp)
                             }
+                            (Method::GET, path) if path.starts_with("/scan_regions") => {
+                                let resp = Self::handle_scan_regions(req, ctx.stores_info.pd_client.clone(),ctx.rfengine.clone(),&ctx.region_info_accessor).await?;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .scan_regions
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                Ok(resp)
+                            }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
                                 Self::change_log_level(req).await
                             }
@@ -2532,7 +2666,7 @@ impl StatusServer {
                             (Method::GET | Method::POST, path) if path.starts_with("/recovery/") => {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, &ctx.kvengine, data_dir).await
-                            },
+                            }
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         }
                     })
@@ -2601,6 +2735,7 @@ struct StatusContext {
     dfs_file_read_semaphore: Semaphore,
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
+    region_info_accessor: RegionInfoAccessor,
 }
 
 // To unify TLS/Plain connection usage in start_serve function

@@ -127,7 +127,9 @@ pub enum RegionInfoQuery {
     GetRegionsInRange {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
-        callback: Callback<Vec<Region>>,
+        reverse: bool,
+        limit: usize,
+        callback: Callback<Vec<RegionInfo>>,
     },
     /// Gets all contents from the collection. Only used for testing.
     DebugDump(mpsc::Sender<(RegionsMap, RegionRangesMap)>),
@@ -463,7 +465,9 @@ impl RegionCollector {
         &self,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
-        callback: Callback<Vec<Region>>,
+        reverse: bool,
+        limit: usize,
+        callback: Callback<Vec<RegionInfo>>,
     ) {
         let end_key = RangeKey::from_end_key(end_key);
         let mut regions = vec![];
@@ -475,7 +479,13 @@ impl RegionCollector {
             if RangeKey::from_start_key(region_info.region.get_start_key().to_vec()) > end_key {
                 break;
             }
-            regions.push(region_info.region.clone());
+            if limit > 0 && regions.len() >= limit {
+                break;
+            }
+            regions.push(region_info.clone());
+        }
+        if reverse {
+            regions.reverse();
         }
         callback(regions);
     }
@@ -544,9 +554,11 @@ impl Runnable for RegionCollector {
             RegionInfoQuery::GetRegionsInRange {
                 start_key,
                 end_key,
+                reverse,
+                limit,
                 callback,
             } => {
-                self.handle_get_regions_in_range(start_key, end_key, callback);
+                self.handle_get_regions_in_range(start_key, end_key, reverse, limit, callback);
             }
             RegionInfoQuery::DebugDump(tx) => {
                 tx.send((self.regions.clone(), self.region_ranges.clone()))
@@ -643,6 +655,39 @@ impl RegionInfoAccessor {
             .unwrap();
         rx.recv().unwrap()
     }
+
+    pub fn scan_regions(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Region>> {
+        let (tx, rx) = mpsc::channel();
+        let msg = RegionInfoQuery::GetRegionsInRange {
+            start_key: start_key.to_vec(),
+            end_key: end_key.to_vec(),
+            reverse,
+            limit,
+            callback: Box::new(move |regions| {
+                if let Err(e) = tx.send(regions) {
+                    warn!("failed to send get_regions_in_range result: {:?}", e);
+                }
+            }),
+        };
+        self.scheduler
+            .schedule(msg)
+            .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
+            .and_then(|_| {
+                rx.recv().map(|region_infos| region_infos.into_iter().map(|region_info|region_info.region).collect())
+                    .map_err(|e| {
+                        box_err!(
+                        "failed to receive get_regions_in_range result from region collector: {:?}",
+                        e
+                    )
+                    })
+            })
+    }
 }
 
 pub trait RegionInfoProvider: Send + Sync {
@@ -722,6 +767,8 @@ impl RegionInfoProvider for RegionInfoAccessor {
         let msg = RegionInfoQuery::GetRegionsInRange {
             start_key: start_key.to_vec(),
             end_key: end_key.to_vec(),
+            reverse: false,
+            limit: 0,
             callback: Box::new(move |regions| {
                 if let Err(e) = tx.send(regions) {
                     warn!("failed to send get_regions_in_range result: {:?}", e);
@@ -732,7 +779,8 @@ impl RegionInfoProvider for RegionInfoAccessor {
             .schedule(msg)
             .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
             .and_then(|_| {
-                rx.recv().map_err(|e| {
+                rx.recv().map(|region_infos| region_infos.into_iter().map(|region_info|region_info.region).collect())
+                    .map_err(|e| {
                     box_err!(
                         "failed to receive get_regions_in_range result from region collector: {:?}",
                         e
