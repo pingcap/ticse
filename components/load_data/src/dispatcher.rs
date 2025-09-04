@@ -73,7 +73,7 @@ impl Dispatcher {
         ctx: LoadDataContext,
         task_ctx: TaskContext,
         mut checkpoint_ctx: LoadDataCheckpointCtx,
-    ) -> Self {
+    ) -> Result<Self> {
         let kvpairs_worker_nums = config.kvpairs_worker_num as u64;
         let building_worker_nums = config.building_worker_num as u64;
 
@@ -87,15 +87,13 @@ impl Dispatcher {
                 .dir
                 .join(CHECKPOINT_DIR_NAME)
                 .join(task_ctx.task_id.clone());
-            Some(Arc::new(
-                LocalFileCheckpointStorageV2::new_from_root_checkpoint_ctx(
-                    checkpoint_dir,
-                    kvpairs_worker_nums as usize,
-                    building_worker_nums as usize,
-                    checkpoint_ctx.clone(),
-                )
-                .unwrap(),
-            ))
+            let store = LocalFileCheckpointStorageV2::new_from_root_checkpoint_ctx(
+                checkpoint_dir,
+                kvpairs_worker_nums as usize,
+                building_worker_nums as usize,
+                checkpoint_ctx.clone(),
+            )?;
+            Some(Arc::new(store))
         } else {
             None
         };
@@ -145,9 +143,9 @@ impl Dispatcher {
             None
         } else {
             let mut checkpoint_store =
-                LocalFileCheckpointStorage::new(checkpoint_ctx, ctx.dir.clone()).unwrap();
+                LocalFileCheckpointStorage::new(checkpoint_ctx, ctx.dir.clone())?;
             if !checkpoint_store.get_is_recover() {
-                checkpoint_store.flush_checkpoint_ctx().unwrap();
+                checkpoint_store.flush_checkpoint_ctx()?;
             }
             Some(Arc::new(Mutex::new(checkpoint_store)))
         };
@@ -182,7 +180,7 @@ impl Dispatcher {
             "{} run dispatcher, flush_file_concurrency: {}, create_file_concurrency: {}, ingest_concurrency: {}",
             task_ctx.task_id, flush_file_concurrency, create_file_concurrency, ingest_concurrency
         );
-        Self {
+        Ok(Self {
             config,
             ctx,
             task_ctx,
@@ -200,7 +198,7 @@ impl Dispatcher {
             flush_file_concurrency,
             create_file_concurrency,
             ingest_concurrency,
-        }
+        })
     }
 
     pub fn run(&mut self) {

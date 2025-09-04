@@ -32,6 +32,7 @@ use tikv_util::{debug, error, info};
 
 use crate::{
     common::{get_param, make_response},
+    error::Result,
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
@@ -226,7 +227,13 @@ pub(crate) async fn handle_load_data(
                     keyspace_id: None,
                 };
                 // step 1: on start, client call init task
-                manager.init_task(task_ctx);
+                if let Err(err) = manager.init_task(task_ctx) {
+                    error!("{} failed to init task, error {:?}", task_id, err);
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err.to_string(),
+                    ));
+                }
                 info!("{} init task successfully", task_id);
                 Ok(make_response(StatusCode::OK, ""))
             }
@@ -441,7 +448,8 @@ impl LoadDataManager {
             self.ctx.clone(),
             task_ctx,
             checkpoint_ctx,
-        );
+        )
+        .unwrap();
         let mut scheduler = dispatcher.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
             dispatcher.run();
@@ -451,7 +459,7 @@ impl LoadDataManager {
         self.running_tasks.insert(task_id, scheduler);
     }
 
-    pub(crate) fn init_task(&self, task_ctx: TaskContext) {
+    pub(crate) fn init_task(&self, task_ctx: TaskContext) -> Result<()> {
         let task_id = task_ctx.task_id.clone();
         let enable_checkpoint_v2 = self.config.enable_checkpoint_v2;
         match self.running_tasks.entry(task_id.clone()) {
@@ -466,7 +474,7 @@ impl LoadDataManager {
                     self.ctx.clone(),
                     task_ctx,
                     checkpoint_ctx,
-                );
+                )?;
                 let mut scheduler = dispatcher.get_scheduler();
                 let thread_handle = std::thread::spawn(move || {
                     dispatcher.run();
@@ -476,6 +484,7 @@ impl LoadDataManager {
                 entry.insert(scheduler);
             }
         }
+        Ok(())
     }
 
     fn compression_num_to_str(compression_type: u8) -> &'static str {

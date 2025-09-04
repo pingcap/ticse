@@ -61,22 +61,30 @@ impl LocalFileCheckpointStorageV2 {
                 file_name.strip_prefix(KVPAIRS_WORKER_CHECKPOINT_FILE_NAME_PREFIX)
             {
                 let worker_id = worker_id_str.parse::<u64>().unwrap() as usize;
-                if worker_id < kvpairs_worker_num {
-                    let json_str = fs::read_to_string(entry.path())?;
-                    let ctx: KvPairsWorkerCtx = serde_json::from_str(&json_str)?;
-                    kvpairs_workers_ctx[worker_id] = Mutex::new(ctx);
+                if worker_id >= kvpairs_worker_num {
+                    return Err(Error::CheckError(format!(
+                        "invalid kvpairs worker_id {} from checkpoint, worker_num is {}",
+                        worker_id, kvpairs_worker_num
+                    )));
                 }
+                let json_str = fs::read_to_string(entry.path())?;
+                let ctx: KvPairsWorkerCtx = serde_json::from_str(&json_str)?;
+                kvpairs_workers_ctx[worker_id] = Mutex::new(ctx);
             }
             // Process Building worker checkpoints
             if let Some(worker_id_str) =
                 file_name.strip_prefix(BUILDING_WORKER_CHECKPOINT_FILE_NAME_PREFIX)
             {
                 let worker_id = worker_id_str.parse::<u64>().unwrap() as usize;
-                if worker_id < building_worker_num {
-                    let json_str = fs::read_to_string(entry.path())?;
-                    let ctx: BuildingWorkerCtx = serde_json::from_str(&json_str)?;
-                    building_workers_ctx[worker_id] = Mutex::new(ctx);
+                if worker_id >= building_worker_num {
+                    return Err(Error::CheckError(format!(
+                        "invalid building worker_id {} from checkpoint, worker_num is {}",
+                        worker_id, building_worker_num
+                    )));
                 }
+                let json_str = fs::read_to_string(entry.path())?;
+                let ctx: BuildingWorkerCtx = serde_json::from_str(&json_str)?;
+                building_workers_ctx[worker_id] = Mutex::new(ctx);
             }
         }
 

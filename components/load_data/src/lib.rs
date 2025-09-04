@@ -2,7 +2,7 @@
 
 #![feature(extract_if)]
 
-mod error;
+pub mod error;
 pub use error::*;
 pub mod checkpoint;
 pub mod checkpoint_v2;
