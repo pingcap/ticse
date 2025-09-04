@@ -170,35 +170,6 @@ impl Conn {
     }
 }
 
-// Examaples for all available headers:
-//  * features -> feature_a,feature_b
-#[derive(Debug, Default)]
-struct EventFeedHeaders {
-    features: Vec<&'static str>,
-}
-
-impl EventFeedHeaders {
-    const FEATURES_KEY: &'static str = "features";
-    const STREAM_MULTIPLEXING: &'static str = "stream-multiplexing";
-    const FEATURES: &'static [&'static str] = &[Self::STREAM_MULTIPLEXING];
-
-    fn parse_features(value: &[u8]) -> Result<Vec<&'static str>, String> {
-        let value = std::str::from_utf8(value).unwrap_or_default();
-        let (mut features, mut unknowns) = (Vec::new(), Vec::new());
-        for feature in value.split(',').map(|x| x.trim()) {
-            if let Some(i) = Self::FEATURES.iter().position(|x| *x == feature) {
-                features.push(Self::FEATURES[i]);
-            } else {
-                unknowns.push(feature);
-            }
-        }
-        if !unknowns.is_empty() {
-            return Err(unknowns.join(","));
-        }
-        Ok(features)
-    }
-}
-
 /// Service implements the `ChangeData` service.
 ///
 /// It's a front-end of the CDC service, schedules requests to the `Endpoint`.
