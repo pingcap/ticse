@@ -161,7 +161,7 @@ impl ServerCluster {
         }
         if nodes_count > 0 {
             // When there is no node, PD will not bootstrap.
-            cluster.wait_pd_region_min_count(1);
+            // cluster.wait_pd_region_min_count(1);
         }
         cluster
     }

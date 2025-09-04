@@ -31,28 +31,28 @@ const PD_SCHEDULERS_PATH: &str = "pd/api/v1/schedulers";
 const PD_OPERATORS_PATH: &str = "pd/api/v1/operators";
 const PD_STORES_PATH: &str = "pd/api/v1/stores";
 const PD_STORE_PATH: &str = "pd/api/v1/store";
-const PD_REGION_RULE_PATH: &str = "/pd/api/v1/config/region-label/rule";
+const PD_REGION_RULE_PATH: &str = "pd/api/v1/config/region-label/rule";
+const PD_REGION_RULE_ID_PATH: &str = "pd/api/v1/config/region-label/rules/ids";
 
 const EVICT_LEADER_SCHEDULER: &str = "evict-leader-scheduler";
 
 const TIFLASH_GROUP: &str = "tiflash";
 
-#[derive(Serialize)]
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct RegionLabel {
     pub key: String,
     pub value: String,
     pub ttl: String,
 }
-
-#[derive(Serialize)]
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct KeyRangeRule {
-    #[serde(rename = "start_key")]
-    pub start_key_hex: Vec<u8>,
-    #[serde(rename = "end_key")]
-    pub end_key_hex: Vec<u8>,
+    pub start_key: String,
+    pub end_key: String,
 }
-
-#[derive(Serialize)]
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct LabelRule {
     pub id: String,
     pub labels: Vec<RegionLabel>,
@@ -104,8 +104,18 @@ impl PdControl {
     }
 
     pub async fn set_region_label_rule(&self, rule: &LabelRule) -> Result<()> {
-        self.client.post(PD_REGION_RULE_PATH, rule).await?;
+        let _: String = self.client.post(PD_REGION_RULE_PATH, rule).await?;
         Ok(())
+    }
+
+    pub async fn get_region_label_rule(&self, rule_ids: Vec<String>) -> Result<Vec<LabelRule>> {
+        let body = Bytes::from(serde_json::to_vec(&rule_ids)?);
+        let resp = self
+            .client
+            .request(PD_REGION_RULE_ID_PATH, Method::GET, Some(body))
+            .await?;
+        let rules: Vec<LabelRule> = serde_json::from_slice(&resp)?;
+        Ok(rules)
     }
 
     pub fn set_retry_timeout(&mut self, timeout: Duration) {

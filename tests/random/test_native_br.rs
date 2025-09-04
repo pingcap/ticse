@@ -14,7 +14,7 @@ use native_br::{
     restore::{get_cluster_backup_meta, get_cluster_backup_meta_async, RestoreConfig},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
-use pd_client::{PdClient, pd_control::PdControl};
+use pd_client::{pd_control::PdControl, PdClient};
 use rand::Rng;
 use test_cloud_server::{
     client::ClusterClient,

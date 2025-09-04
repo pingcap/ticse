@@ -2195,8 +2195,8 @@ impl BackupCluster {
                         let encoded_start_key = Key::from_raw(s).into_encoded();
                         let encoded_end_key = Key::from_raw(e).into_encoded();
                         pd_client::pd_control::KeyRangeRule {
-                            start_key_hex: encoded_start_key,
-                            end_key_hex: encoded_end_key,
+                            start_key: log_wrappers::hex_encode_upper(encoded_start_key),
+                            end_key: log_wrappers::hex_encode_upper(encoded_end_key),
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -2207,8 +2207,9 @@ impl BackupCluster {
                 let pd = pd.clone();
                 let rule = rule_arc.clone();
                 async move {
+                    info!("start to pause pd merge and scheduler");
                     if let Err(e) = pd.set_region_label_rule(&rule).await {
-                        error!("initial SetRegionLabelRule failed: {e:?}");
+                        error!("initial setting region label rule failed: {e:?}");
                     }
                     loop {
                         tokio::select! {
@@ -2219,9 +2220,9 @@ impl BackupCluster {
                                 }
                             }
                             _ = tokio::time::sleep(Duration::from_secs(20)) => {
-                                info!("start pause pd merge and scheduler");
+                                info!("pause pd merge and scheduler in the tick");
                                 if let Err(e) = pd.set_region_label_rule(&rule).await {
-                                    warn!("renew SetRegionLabelRule failed: {e:?}");
+                                    warn!("renew region rule failed: {e:?}");
                                 }
                             }
                         }
