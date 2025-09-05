@@ -453,6 +453,7 @@ impl ReplicationWorker {
     }
 
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
+        let merged_store_id = self.merged_store_id();
         let region_id = request.region_id;
         let Some(shard) = self.merged_engine.get_kv().get_shard(request.region_id) else {
             self.send_region_not_found(conn_id, &request);
@@ -464,7 +465,6 @@ impl ReplicationWorker {
         }
         let tag = shard.tag();
         info!("{} cdc register", tag; "req" => ?request, "conn" => ?conn_id);
-        let merged_store_id = self.merged_store_id();
         let delegate = self
             .region_delegates
             .entry(region_id)
@@ -559,8 +559,7 @@ impl ReplicationWorker {
                 delegate.handle_scan_locks(locks, snap_version);
             }
             Err(err) => {
-                error!("{} handle_scan_locks_result: scan locks error", region_id; "err" => ?err);
-                delegate.resolver = None;
+                delegate.handle_scan_locks_error(&err);
 
                 let mut cdc_err = cdcpb::Error::default();
                 cdc_err
