@@ -47,13 +47,13 @@ pub enum Error {
     #[error("other {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
     #[error("JSON error {0}")]
-    JsonError(String),
+    JsonError(#[from] serde_json::Error),
 }
 
-impl From<serde_json::Error> for Error {
-    fn from(err: serde_json::Error) -> Self {
-        Error::JsonError(format!("JSON error: {}", err))
-    }
-}
+// impl From<serde_json::Error> for Error {
+// fn from(err: serde_json::Error) -> Self {
+// Error::JsonError(format!("JSON error: {}", err))
+// }
+// }
 
 pub type Result<T> = std::result::Result<T, Error>;
