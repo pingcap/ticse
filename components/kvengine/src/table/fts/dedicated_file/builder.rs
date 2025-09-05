@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::BufMut;
+use clara_fts;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
@@ -125,6 +126,10 @@ pub struct DedicatedFileBuilder<W: Write> {
     pk_hashes: HashSet<u64>, // For building the final PK filter (deduplicated)
     props: ftspb::DedicatedFilePropertyBlock,
 
+    // FTS index writer
+    index_writer: Option<clara_fts::IndexWriterInMemory>,
+    next_doc_id: u32,
+
     // State of the currently building Handle Block
     this_handle_block: CurrentHandleBlock,
 }
@@ -158,8 +163,32 @@ impl<W: Write> DedicatedFileBuilder<W> {
             handle_index_block: ftspb::DedicatedFileHandleIndexBlock::new(),
             pk_hashes: HashSet::new(),
             props,
+            index_writer: None,
+            next_doc_id: 0,
             this_handle_block: CurrentHandleBlock::default(),
         })
+    }
+
+    /// Initialize the FTS index writer.
+    pub fn init_index_writer(&mut self, tokenizer: &str) -> Result<()> {
+        if self.index_writer.is_some() {
+            bail!("Index writer already initialized");
+        }
+        self.index_writer = Some(clara_fts::IndexWriterInMemory::new(tokenizer)?);
+        Ok(())
+    }
+
+    /// Add a document to the FTS index.
+    /// Returns the assigned document ID.
+    pub fn add_document(&mut self, doc: &str) -> Result<u32> {
+        if let Some(writer) = &mut self.index_writer {
+            writer.add_document(doc)?;
+            let doc_id = self.next_doc_id;
+            self.next_doc_id += 1;
+            Ok(doc_id)
+        } else {
+            bail!("Index writer not initialized. Call init_index_writer first.");
+        }
     }
 
     /// Add an integer primary key (int PK).
@@ -183,10 +212,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
             if pk == last_pk_int && version >= self.this_handle_block.last_version {
                 bail!("Versions for the same PK must be added in descending order.");
             }
-        }
-
-        // If this is the first PK in the block, record it as start_key
-        if self.this_handle_block.pk_count == 0 {
+        } else {
+            // This is the first PK in the block, record it as start_key
             self.this_handle_block.start_key.encode_i64(pk)?;
         }
 
@@ -204,23 +231,23 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
-        // The same pk must be in the same handle block.
-        // We can only start a new block if the current pk is different from the last
-        // one.
-        let can_start_new_block = block.last_pk_int.is_none() || pk != block.last_pk_int.unwrap();
+        // Determine if the current PK is different from the previous one.
+        let is_new_pk = block.last_pk_int.map_or(true, |last| pk != last);
 
-        if can_start_new_block {
-            // Update state for order checking
-            block.last_pk_int = Some(pk);
-            self.pk_hashes.insert(pk as u64);
-        }
+        // Update the state for the next call's order check.
+        block.last_pk_int = Some(pk);
         block.last_version = version;
 
-        // If the block becomes large enough, flush it.
-        // We can only flush if we are allowed to start a new block.
-        // Note: When there are multiple identical pk values,
-        // the size of the handle block can exceed the handle_block_size.
-        if block.current_size >= self.options.handle_block_size && can_start_new_block {
+        // If it's a new, unique PK, add its hash to the set for the file's PK filter.
+        // This is only done once per unique PK because the input is sorted.
+        if is_new_pk {
+            self.pk_hashes.insert(pk as u64);
+        }
+
+        // A handle block can only be flushed after all versions of a PK have been
+        // added. Therefore, we can only consider flushing if we've just
+        // processed a new PK.
+        if is_new_pk && block.current_size >= self.options.handle_block_size {
             self.finish_handle_block()?;
         }
 
@@ -250,10 +277,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
             if pk == last_pk_common && version >= self.this_handle_block.last_version {
                 bail!("Versions for the same PK must be added in descending order.");
             }
-        }
-
-        // If this is the first PK in the block, record it as start_key
-        if self.this_handle_block.pk_count == 0 {
+        } else {
+            // This is the first PK in the block, record it as start_key
             self.this_handle_block.start_key.extend_from_slice(pk);
             self.this_handle_block.pk_common_offsets.push(0); // First offset is always 0
         }
@@ -275,25 +300,23 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
-        // The same pk must be in the same handle block.
-        // We can only start a new block if the current pk is different from the last
-        // one.
-        let can_start_new_block =
-            block.last_pk_common.is_empty() || pk != block.last_pk_common.as_slice();
+        // Determine if the current PK is different from the previous one.
+        let is_new_pk = block.last_pk_common.is_empty() || pk != block.last_pk_common.as_slice();
 
-        if can_start_new_block {
-            // Update state for order checking - reuse buffer instead of allocating new Vec
-            block.last_pk_common.clear();
-            block.last_pk_common.extend_from_slice(pk);
+        // If it's a new, unique PK, add its hash to the set for the file's PK filter.
+        if is_new_pk {
             self.pk_hashes.insert(farmhash::fingerprint64(pk));
         }
+
+        // Update the state for the next call's order check.
+        block.last_pk_common.clear();
+        block.last_pk_common.extend_from_slice(pk);
         block.last_version = version;
 
-        // If the block becomes large enough, flush it.
-        // We can only flush if we are allowed to start a new block.
-        // Note: When there are multiple identical pk values,
-        // the size of the handle block can exceed the handle_block_size.
-        if block.current_size >= self.options.handle_block_size && can_start_new_block {
+        // A handle block can only be flushed after all versions of a PK have been
+        // added. Therefore, we can only consider flushing if we've just
+        // processed a new PK.
+        if is_new_pk && block.current_size >= self.options.handle_block_size {
             self.finish_handle_block()?;
         }
 
@@ -377,35 +400,54 @@ impl<W: Write> DedicatedFileBuilder<W> {
         Ok(())
     }
 
-    /// Complete the build process, writing all remaining buffered data,
-    /// metadata blocks, and footer. Returns the total file size.
-    pub fn finish(mut self, tantivy_files: BTreeMap<String, Vec<u8>>) -> Result<u64> {
-        // Check if there's at least one PK
-        if self.pk_hashes.is_empty() {
-            bail!("At least one primary key is required to build DedicatedFile");
+    /// Builds and writes the data block containing Tantivy files if an index
+    /// was created.
+    fn write_data_block(&mut self) -> Result<()> {
+        // Finalize the index writer and decode the tantivy files into a map.
+        let tantivy_files = if let Some(mut index_writer) = self.index_writer.take() {
+            let index_bytes = index_writer.finalize()?;
+            let decoder = clara_fts::MergedFileDecoder::from_buffer(index_bytes)?;
+            let mut files = BTreeMap::new();
+            for file_path in decoder.list_files() {
+                let key =
+                    file_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|name| match name {
+                            "meta.json" => Some("json0"),
+                            ".managed.json" => Some("json1"),
+                            s if s.ends_with(".term") => Some("term"),
+                            s if s.ends_with(".idx") => Some("idx"),
+                            s if s.ends_with(".pos") => Some("pos"),
+                            s if s.ends_with(".store") => Some("store"),
+                            s if s.ends_with(".fast") => Some("fast"),
+                            s if s.ends_with(".fieldnorm") => Some("fieldnorm"),
+                            _ => None,
+                        });
+
+                if let (Some(key), Some(data)) = (key, decoder.get(&file_path)) {
+                    files.insert(key.to_string(), data.as_slice().to_vec());
+                }
+            }
+            files
+        } else {
+            BTreeMap::new()
+        };
+
+        // Set data block offset in footer. This happens even if there are no tantivy
+        // files, in which case data_block_offset will equal the next block's
+        // offset.
+        self.footer.data_block_offset = self.offset;
+
+        if tantivy_files.is_empty() {
+            // No FTS data to write.
+            return Ok(());
         }
 
-        // Flush the last Handle Block (if it has data)
-        self.finish_handle_block()?;
-
-        // Add the final offset to handle_block_offsets to ensure N+1 length
-        // This represents the end of the last handle block
-        self.handle_index_block
-            .handle_block_offsets
-            .push(self.offset);
-
-        // Note: handle_block_offsets should have N+1 elements where N is the number of
-        // handle blocks This allows for proper range calculation: [start_i,
-        // start_{i+1}) for each block
-
-        // --- Write Data Block (containing all Tantivy files) ---
         let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
         let data_block_start_offset = self.offset;
 
-        // Set data block offset in footer
-        self.footer.data_block_offset = data_block_start_offset;
-
-        // Ensure files are written in fixed order for reading
+        // Ensure files are written in a fixed order for deterministic reads.
         let file_order = [
             "json0", // meta.json
             "json1", // .managed.json
@@ -431,20 +473,44 @@ impl<W: Write> DedicatedFileBuilder<W> {
                     "store" => tantivy_props.set_store(range),
                     "fast" => tantivy_props.set_fast(range),
                     "fieldnorm" => tantivy_props.set_fieldnorm(range),
-                    _ => bail!("match not exist file in tantivy meta files"),
+                    _ => bail!("unmatched tantivy file type: {}", name),
                 }
 
                 self.writer.write_all(data)?;
                 self.offset += data.len() as u64;
 
-                // Align each file for mmap safety
+                // Align each file for mmap safety.
                 let padding = [0u8; 8];
                 let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
-                self.writer.write_all(&padding[..pad_len])?;
-                self.offset += pad_len as u64;
+                if pad_len > 0 {
+                    self.writer.write_all(&padding[..pad_len])?;
+                    self.offset += pad_len as u64;
+                }
             }
         }
         self.props.set_tantivy_files(tantivy_props);
+        Ok(())
+    }
+
+    /// Complete the build process, writing all remaining buffered data,
+    /// metadata blocks, and footer. Returns the total file size.
+    pub fn finish(mut self) -> Result<u64> {
+        // Check if there's at least one PK
+        if self.pk_hashes.is_empty() {
+            bail!("At least one primary key is required to build DedicatedFile");
+        }
+
+        // Flush the last Handle Block (if it has data)
+        self.finish_handle_block()?;
+
+        // Add the final offset to handle_block_offsets to ensure N+1 length.
+        // This represents the end of the last handle block.
+        self.handle_index_block
+            .handle_block_offsets
+            .push(self.offset);
+
+        // Write the data block, which contains all Tantivy files.
+        self.write_data_block()?;
 
         // --- Write metadata blocks ---
         let mut meta_checksum = 0;
@@ -502,8 +568,6 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use anyhow::Result;
 
     use super::*;
@@ -522,8 +586,7 @@ mod tests {
 
     /// Finish building and return result size
     fn finish_builder(builder: DedicatedFileBuilder<Vec<u8>>) -> Result<u64> {
-        let tantivy_files = BTreeMap::new(); // Empty Tantivy files
-        builder.finish(tantivy_files)
+        builder.finish()
     }
 
     // ==================== Error handling tests ====================

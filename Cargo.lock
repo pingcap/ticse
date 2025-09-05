@@ -4196,6 +4196,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "stable_deref_trait",
  "tantivy",
  "tempfile",
  "test_util",

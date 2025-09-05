@@ -271,33 +271,32 @@ impl DedicatedFile<()> {
 
         // Collect boundaries of all Tantivy files
         let mut tantivy_file_boundaries = Vec::new();
-        let file_types = [
-            ("meta.json", tantivy_files.get_meta()),
-            (".managed.json", tantivy_files.get_managed()),
-            (".term", tantivy_files.get_term()),
-            (".idx", tantivy_files.get_idx()),
-            (".pos", tantivy_files.get_pos()),
-            (".store", tantivy_files.get_store()),
-            (".fast", tantivy_files.get_fast()),
-            (".fieldnorm", tantivy_files.get_fieldnorm()),
+        let file_ranges = [
+            tantivy_files.get_meta(),
+            tantivy_files.get_managed(),
+            tantivy_files.get_term(),
+            tantivy_files.get_idx(),
+            tantivy_files.get_pos(),
+            tantivy_files.get_store(),
+            tantivy_files.get_fast(),
+            tantivy_files.get_fieldnorm(),
         ];
 
-        // Calculate absolute offset and end position for each Tantivy file
-        for (name, file_range) in file_types {
+        for file_range in file_ranges {
             if file_range.get_size() > 0 {
                 let file_start = data_block_start + file_range.get_offset();
-                let file_end = file_start + file_range.get_size();
-                tantivy_file_boundaries.push((file_start, file_end, name));
+                tantivy_file_boundaries.push(file_start);
             }
         }
 
-        // Sort by file start position
-        tantivy_file_boundaries.sort_by_key(|&(start, ..)| start);
+        // Sort by file start position and remove duplicates.
+        tantivy_file_boundaries.sort_unstable();
+        tantivy_file_boundaries.dedup();
 
-        // Create segment boundaries for each Tantivy file
-        for &(file_start, _file_end, _name) in &tantivy_file_boundaries {
+        // Create segment boundaries for each Tantivy file.
+        for &file_start in &tantivy_file_boundaries {
             // If the file start is far enough from the current segment start, create a new
-            // segment
+            // segment.
             if file_start > current_segment_start
                 && (file_start >= current_segment_start + segment_size
                     || segment_offsets.last() != Some(&file_start))
@@ -307,7 +306,7 @@ impl DedicatedFile<()> {
             }
         }
 
-        segment_offsets.push(footer.pk_filter_block_offset);
+        segment_offsets.push(footer.handle_index_block_offset);
 
         Ok(segment_offsets)
     }
@@ -491,12 +490,12 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get footer.
-    pub fn get_footer(&self) -> &DedicatedFileFooter {
+    pub fn footer(&self) -> &DedicatedFileFooter {
         &self.0.footer
     }
 
     /// Get property block.
-    pub fn get_props(&self) -> &ftspb::DedicatedFilePropertyBlock {
+    pub fn props(&self) -> &ftspb::DedicatedFilePropertyBlock {
         &self.0.props
     }
 
@@ -867,21 +866,18 @@ impl HandleBlockAccessor {
 
     /// Verify the checksum of this Handle Block
     fn verify_checksum(&self, checksum_type: ChecksumType) -> Result<()> {
-        let data_len = self.data.len();
-        if data_len < 8 {
-            bail!("Handle block data too short for checksum verification");
-        }
+        let mut data_clone = self.data.clone();
 
         // The block is aligned to 8 bytes. The layout is:
         // [content][checksum: 4 bytes][padding: 4 bytes]
-        let content_len = data_len - 8;
-        let content = &self.data[..content_len];
+        // We read the last 8 bytes to get the checksum_bytes.
+        let checksum_bytes = data_clone.try_get_last(8)?;
 
-        // Create a slice of the checksum bytes and read from it.
-        let mut checksum_bytes = &self.data[content_len..content_len + 4];
-        let checksum = checksum_bytes.get_u32_le();
+        // The checksum_bytes contains the checksum in its first 4 bytes.
+        let mut checksum_reader = &checksum_bytes[..4];
+        let checksum = checksum_reader.get_u32_le();
 
-        let calculated_checksum = checksum_type.checksum(content);
+        let calculated_checksum = checksum_type.checksum(&data_clone);
 
         if checksum != calculated_checksum {
             bail!(

@@ -1,6 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io, ops::Range, path::Path, sync::Arc};
+use std::{
+    io,
+    ops::{Deref, Range},
+    path::Path,
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use tantivy::directory::{
@@ -52,10 +57,31 @@ impl MmapDirectory {
     }
 }
 
+/// Wraps `bytes::Bytes` to implement `StableDeref`.
+///
+/// # Safety
+///
+/// This is safe because `bytes::Bytes` is an immutable, reference-counted byte
+/// slice. The underlying data it points to is on the heap and is never moved.
+/// Therefore, the pointer returned by `Deref` is stable for the lifetime of the
+/// object.
+#[derive(Clone)]
+struct BytesStableDeref(Bytes);
+
+impl Deref for BytesStableDeref {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// See the safety comment on the struct definition.
+unsafe impl stable_deref_trait::StableDeref for BytesStableDeref {}
+
 /// MmapFileHandle - A FileHandle implementation based on a memory slice.
 #[derive(Debug)]
 struct MmapFileHandle {
-    data: Bytes,
+    data: Arc<Bytes>,
 }
 
 impl std::ops::Deref for MmapFileHandle {
@@ -75,7 +101,16 @@ impl FileHandle for MmapFileHandle {
             ));
         }
 
-        Ok(OwnedBytes::new(self.data.slice(range).to_vec()))
+        // Slice the underlying `Bytes` object. `slice` is a cheap, zero-copy operation.
+        let sliced_bytes = self.data.slice(range);
+
+        // Wrap the sliced `Bytes` in our `BytesStableDeref` which implements
+        // `StableDeref`.
+        let holder = BytesStableDeref(sliced_bytes);
+
+        // `OwnedBytes::new` can now accept our holder, creating the final object
+        // without any data duplication.
+        Ok(OwnedBytes::new(holder))
     }
 }
 
@@ -95,7 +130,9 @@ impl Directory for MmapDirectory {
             .get_file_bytes(path)
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?
             .clone();
-        Ok(Arc::new(MmapFileHandle { data }))
+        Ok(Arc::new(MmapFileHandle {
+            data: Arc::new(data),
+        }))
     }
 
     fn open_read(&self, path: &Path) -> Result<FileSlice, OpenReadError> {

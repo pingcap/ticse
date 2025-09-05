@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, io::Cursor, sync::Arc};
+use std::{io::Cursor, sync::Arc};
 
 use anyhow::Result;
 
@@ -83,20 +83,22 @@ async fn test_finish_handle_block() -> Result<()> {
     let mut builder =
         builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp")?;
 
+    builder.init_index_writer("STANDARD_V1")?;
+
     // Add enough data to trigger handle block flushing
     // Each integer PK requires approximately 8 + 8 + 1 = 17 bytes (PK + version +
     // delete_mark) Plus other overhead, we add 100,000 PKs to exceed the
     // 1MB limit, ensuring multiple handle blocks are created
     for i in 0..1000 {
+        builder.add_document(format!("test document_{}", i).as_str())?;
         builder.add_pk_int(i, 1000, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    let footer = dedicated_file.get_footer();
+    let footer = dedicated_file.footer();
     assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
     assert_eq!(footer.format, FTS_DEDICATED_FILE_FORMAT_V1);
 
@@ -105,7 +107,7 @@ async fn test_finish_handle_block() -> Result<()> {
     assert!(footer.prop_offset > footer.pk_filter_block_offset);
 
     // Verify properties can be loaded
-    let props = dedicated_file.get_props();
+    let props = dedicated_file.props();
     assert!(props.get_is_int_handle());
     assert_eq!(props.get_lp_key(), b"test_lp");
 
@@ -146,13 +148,13 @@ async fn test_finish_handle_block() -> Result<()> {
         "First handle block offset should be 0"
     );
 
-    // Verify that the last offset should equal the start of the handle index block
+    // Verify that the last offset should equal the start of the data block
     // (because the N+1 offset marks the end of the last handle block)
     let last_offset = handle_block_offsets[handle_block_offsets.len() - 1];
     assert_eq!(
-        last_offset, footer.handle_index_block_offset,
-        "Last handle block offset {} should equal handle_index_block_offset {} (N+1 offset array)",
-        last_offset, footer.handle_index_block_offset
+        last_offset, footer.data_block_offset,
+        "Last handle block offset {} should equal data_block_offset {}",
+        last_offset, footer.data_block_offset
     );
 
     // Verify that the size between each handle block is reasonable
@@ -187,8 +189,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
         builder.add_pk_int(100, 50 - i as u64, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -211,8 +212,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
         builder.add_pk_common(handle.as_bytes(), 50 - i as u64, false)?; // version=100, delete_mark=false
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -242,8 +242,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         builder.add_pk_int(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -314,8 +313,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         builder.add_pk_int(i, 10000 - i as u64, i % 50 == 0)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     // Test Case 1: Handle Block Corruption
     {
@@ -392,46 +390,17 @@ async fn test_mmap_fts_search() -> Result<()> {
         b"test_mmap_search",
     )?;
 
-    let mut index_writer = clara_fts::IndexWriterInMemory::new("STANDARD_V1")?;
+    builder.init_index_writer("STANDARD_V1")?;
 
     // Add test documents.
     for (i, doc) in SCORE_SAMPLE_DOCS.iter().enumerate() {
-        builder.add_pk_int(i as i64, 100, false)?;
-        index_writer.add_document(doc)?;
-    }
-
-    // Parse index_bytes and create tantivy_files.
-    let index_bytes = index_writer.finalize()?;
-    let decoder = clara_fts::MergedFileDecoder::from_buffer(index_bytes)?;
-    let mut tantivy_files = std::collections::BTreeMap::new();
-
-    for file_path in decoder.list_files() {
-        if let Some(file_name) = file_path.file_name() {
-            if let Some(file_name_str) = file_name.to_str() {
-                let key_option: Option<String> = match file_name_str {
-                    "meta.json" => Some("json0".to_string()),
-                    ".managed.json" => Some("json1".to_string()),
-                    name if name.ends_with(".term") => Some("term".to_string()),
-                    name if name.ends_with(".idx") => Some("idx".to_string()),
-                    name if name.ends_with(".pos") => Some("pos".to_string()),
-                    name if name.ends_with(".store") => Some("store".to_string()),
-                    name if name.ends_with(".fast") => Some("fast".to_string()),
-                    name if name.ends_with(".fieldnorm") => Some("fieldnorm".to_string()),
-                    _ => None,
-                };
-
-                if let Some(key) = key_option {
-                    if let Some(owned_bytes) = decoder.get(&file_path) {
-                        let file_content = owned_bytes.as_slice().to_vec();
-                        tantivy_files.insert(key, file_content);
-                    }
-                }
-            }
-        }
+        let doc_id = builder.add_document(doc)?;
+        assert_eq!(i, doc_id as usize);
+        builder.add_pk_int(doc_id as i64, 100, false)?;
     }
 
     // Finish building.
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
     println!(
         "✅ DedicatedFile built successfully with {} bytes",
         buffer.len()
@@ -513,8 +482,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         builder.add_pk_int(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -579,8 +547,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         builder.add_pk_common(pk_str.as_bytes(), 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -637,8 +604,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder.add_pk_int(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    builder.finish()?;
 
     let tester = IaFileTester::default();
     let ia_file = tester
@@ -676,8 +642,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder2.add_pk_int(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder2.finish(tantivy_files)?;
+    builder2.finish()?;
 
     let ia_file = tester
         .new_ia_file(
