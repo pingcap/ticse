@@ -8,10 +8,10 @@ use kvengine::{table::SnapVersion, IdVer, ShardTag};
 use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use resolved_ts::Resolver;
-use tikv_util::{debug, info, warn};
+use tikv_util::{debug, error, info, warn};
 use txn_types::TimeStamp;
 
-use crate::{error::Result, util::build_request_range};
+use crate::{error::Result, util::build_request_range, Error};
 
 /// An identifier of a ChangeDataRequest.
 ///
@@ -148,6 +148,10 @@ impl RegionResolver {
         }
     }
 
+    fn is_pending(&self) -> bool {
+        matches!(self, RegionResolver::Pending { .. })
+    }
+
     fn is_pending_with_snap_version(&self, expect_snap_version: SnapVersion) -> bool {
         match self {
             RegionResolver::Pending { snap_version, .. } => *snap_version == expect_snap_version,
@@ -276,7 +280,10 @@ impl RegionDelegate {
         let Some(cur_resolver) = self.resolver.take() else {
             // For the case when first scan failed then receive a second one.
             // As pending locks are dropped, the result can not be used.
-            warn!("{} handle_scan_locks: resolver is None", self.tag());
+            warn!(
+                "{} handle_scan_locks: resolver is None, drop scan result",
+                self.tag()
+            );
             return;
         };
         if cur_resolver.is_pending_with_snap_version(snap_version) {
@@ -284,6 +291,13 @@ impl RegionDelegate {
             self.resolver = Some(resolver);
         } else {
             info!("{} handle_scan_locks: drop stale scan result", self.tag(); "snap_version" => snap_version);
+        }
+    }
+
+    pub(crate) fn handle_scan_locks_error(&mut self, err: &Error) {
+        error!("{} handle_scan_locks: failed", self.tag(); "err" => ?err);
+        if self.resolver.as_ref().is_some_and(|r| r.is_pending()) {
+            self.resolver = None;
         }
     }
 
