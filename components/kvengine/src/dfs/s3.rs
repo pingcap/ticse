@@ -619,8 +619,7 @@ impl S3FsCore {
         } else {
             format!("/{}/{}", &self.bucket, key)
         };
-        let req = SignedRequest::new(method, "s3", &self.region, &path);
-        req
+        SignedRequest::new(method, "s3", &self.region, &path)
     }
 
     fn new_tagging_request(&self, method: &str, key: &str) -> SignedRequest {
