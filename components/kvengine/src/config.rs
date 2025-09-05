@@ -128,14 +128,14 @@ pub struct Config {
 
     pub block_cache_type: BlockCacheType,
 
+    /// Support multiple disks. files will be distributed to different dirs by
+    /// hash.
+    pub extra_dirs: Vec<String>,
+
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     pub ia: IaConfig,
-
-    /// Support multiple disks. files will be distributed to different dirs by
-    /// hash.
-    pub extra_dirs: Vec<String>,
 
     pub blob_table_build_options: BlobTableBuildOptions,
 
