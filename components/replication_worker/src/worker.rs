@@ -1291,9 +1291,7 @@ impl ReplicationWorker {
 
             let mut error = cdcpb::Error::new();
             error.mut_region_not_found().set_region_id(source_region.id);
-            if let Err(e) =
-                self.send_error_and_remove_region(tag, source_region.id, u64::MAX, error)
-            {
+            if let Err(e) = self.remove_stale_requests(tag, source_region.id, u64::MAX, error) {
                 warn!("{} handle_applied_admin: send error failed", tag; "err" => ?e);
             }
         }
@@ -1308,10 +1306,10 @@ impl ReplicationWorker {
             error.mut_region_not_found().set_region_id(region_id);
         }
 
-        self.send_error_and_remove_region(tag, region_id, region_version, error)
+        self.remove_stale_requests(tag, region_id, region_version, error)
     }
 
-    fn send_error_and_remove_region(
+    fn remove_stale_requests(
         &mut self,
         tag: ShardTag,
         region_id: u64,
