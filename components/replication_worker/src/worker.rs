@@ -245,9 +245,15 @@ impl ReplicationWorker {
         Ok(worker)
     }
 
+    #[inline]
+    fn merged_store_id(&self) -> u64 {
+        self.ctx.config.merged_store_id
+    }
+
+    #[inline]
     fn get_region_tag(&self, region_id: u64, region_version: u64) -> ShardTag {
         ShardTag::new(
-            self.ctx.config.merged_store_id,
+            self.merged_store_id(),
             IdVer::new(region_id, region_version),
         )
     }

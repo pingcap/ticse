@@ -8,8 +8,7 @@ use kvengine::{table::SnapVersion, IdVer, ShardTag};
 use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use resolved_ts::Resolver;
-use slog_global::error;
-use tikv_util::{debug, info, warn};
+use tikv_util::{debug, error, info, warn};
 use txn_types::TimeStamp;
 
 use crate::{error::Result, util::build_request_range, Error};
@@ -294,7 +293,7 @@ impl RegionDelegate {
 
     pub(crate) fn handle_scan_locks_error(&mut self, err: &Error) {
         error!("{} handle_scan_locks: failed", self.tag(); "err" => ?err);
-        if self.resolver.is_some_and(|r| r.is_pending()) {
+        if self.resolver.as_ref().is_some_and(|r| r.is_pending()) {
             self.resolver = None;
         }
     }
