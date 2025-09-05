@@ -585,7 +585,7 @@ fn test_blob_ia() {
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), 1000.into());
+        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), vec![local_path.clone()], 1000.into());
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
