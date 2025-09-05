@@ -1092,21 +1092,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             });
 
             // Check region peer leadership, make sure they are leaders.
-            // let regions =
-            //     if hibernate_regions_compatible {
-            //         CDC_RESOLVED_TS_ADVANCE_METHOD.set(1);
-            //         leader_resolver
-            //             .resolve(regions, min_ts, Some(advance_ts_interval))
-            //             .await
-            //     } else {
-            //         info!("leader resolver by the raft");
-            //         CDC_RESOLVED_TS_ADVANCE_METHOD.set(0);
-            //         resolve_by_raft(regions, min_ts, cdc_handle).await
-            //     };
-
-            CDC_RESOLVED_TS_ADVANCE_METHOD.set(0);
             let regions = resolve_by_raft(regions, min_ts, cdc_handle).await;
-
             leader_resolver_tx.send(leader_resolver).unwrap();
             if !regions.is_empty() {
                 match scheduler.schedule(Task::MinTs {
@@ -1119,8 +1105,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     // advance normally.
                     Err(err) => panic!("failed to schedule min ts event, error: {:?}", err),
                 }
-            } else {
-                warn!("cannot schedule min ts event, no region to be resolved");
             }
         };
         self.tso_worker.spawn(fut);
