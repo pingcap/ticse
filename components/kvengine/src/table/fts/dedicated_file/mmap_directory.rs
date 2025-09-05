@@ -18,39 +18,17 @@ use tantivy::directory::{
 pub struct MmapDirectory {
     // Direct fields for each file type. This is far more efficient
     // than a HashMap for a small, fixed set of files.
-    meta: Bytes,
-    managed: Bytes,
-    term: Bytes,
-    idx: Bytes,
-    pos: Bytes,
-    store: Bytes,
-    fast: Bytes,
-    fieldnorm: Bytes,
+    pub meta: Bytes,
+    pub managed: Bytes,
+    pub term: Bytes,
+    pub idx: Bytes,
+    pub pos: Bytes,
+    pub store: Bytes,
+    pub fast: Bytes,
+    pub fieldnorm: Bytes,
 }
 
 impl MmapDirectory {
-    pub fn new(
-        meta: Bytes,
-        managed: Bytes,
-        term: Bytes,
-        idx: Bytes,
-        pos: Bytes,
-        store: Bytes,
-        fast: Bytes,
-        fieldnorm: Bytes,
-    ) -> Self {
-        Self {
-            meta,
-            managed,
-            term,
-            idx,
-            pos,
-            store,
-            fast,
-            fieldnorm,
-        }
-    }
-
     /// Gets the corresponding memory slice for a given file path.
     /// Supports Tantivy-generated filenames with hash prefixes.
     /// This method uses direct field access which is more efficient than
@@ -65,15 +43,8 @@ impl MmapDirectory {
             s if s.ends_with(".store") => &self.store,
             s if s.ends_with(".fast") => &self.fast,
             s if s.ends_with(".fieldnorm") => &self.fieldnorm,
-            s if s.ends_with(".json") => {
-                if file_name == "meta.json" {
-                    &self.meta
-                } else if file_name == ".managed.json" {
-                    &self.managed
-                } else {
-                    return None;
-                }
-            }
+            "meta.json" => &self.meta,
+            ".managed.json" => &self.managed,
             _ => return None,
         };
 
@@ -194,16 +165,16 @@ mod tests {
 
     /// Helper function to create test data for different file types
     fn create_test_data() -> MmapDirectory {
-        MmapDirectory::new(
-            Bytes::from("meta.json content"),
-            Bytes::from(".managed.json content"),
-            Bytes::from("segment.term content"),
-            Bytes::from("segment.idx content"),
-            Bytes::from("segment.pos content"),
-            Bytes::from("segment.store content"),
-            Bytes::from("segment.fast content"),
-            Bytes::from("segment.fieldnorm content"),
-        )
+        MmapDirectory {
+            meta: Bytes::from("meta.json content"),
+            managed: Bytes::from(".managed.json content"),
+            term: Bytes::from("segment.term content"),
+            idx: Bytes::from("segment.idx content"),
+            pos: Bytes::from("segment.pos content"),
+            store: Bytes::from("segment.store content"),
+            fast: Bytes::from("segment.fast content"),
+            fieldnorm: Bytes::from("segment.fieldnorm content"),
+        }
     }
 
     #[test]
@@ -224,16 +195,16 @@ mod tests {
     #[test]
     fn test_mmap_directory_empty_files() {
         // Test with empty files
-        let directory = MmapDirectory::new(
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-        );
+        let directory = MmapDirectory {
+            meta: Bytes::new(),
+            managed: Bytes::new(),
+            term: Bytes::new(),
+            idx: Bytes::new(),
+            pos: Bytes::new(),
+            store: Bytes::new(),
+            fast: Bytes::new(),
+            fieldnorm: Bytes::new(),
+        };
 
         // All files should be absent (represented by empty Bytes)
         assert!(directory.meta.is_empty());
@@ -249,16 +220,16 @@ mod tests {
     #[test]
     fn test_mmap_directory_partial_files() {
         // Test with only some file types
-        let directory = MmapDirectory::new(
-            Bytes::from("meta content"),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-        );
+        let directory = MmapDirectory {
+            meta: Bytes::from("meta content"),
+            managed: Bytes::new(),
+            term: Bytes::new(),
+            idx: Bytes::new(),
+            pos: Bytes::new(),
+            store: Bytes::new(),
+            fast: Bytes::new(),
+            fieldnorm: Bytes::new(),
+        };
 
         // Only meta should be present
         assert!(!directory.meta.is_empty());
@@ -293,16 +264,16 @@ mod tests {
     #[test]
     fn test_exists_with_hash_prefixes() {
         // Create test data with hash prefixes
-        let directory = MmapDirectory::new(
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::from("term content"),
-            Bytes::from("idx content"),
-            Bytes::from("pos content"),
-            Bytes::from("store content"),
-            Bytes::from("fast content"),
-            Bytes::from("fieldnorm content"),
-        );
+        let directory = MmapDirectory {
+            meta: Bytes::new(),
+            managed: Bytes::new(),
+            term: Bytes::from("term content"),
+            idx: Bytes::from("idx content"),
+            pos: Bytes::from("pos content"),
+            store: Bytes::from("store content"),
+            fast: Bytes::from("fast content"),
+            fieldnorm: Bytes::from("fieldnorm content"),
+        };
 
         // Test files with hash prefixes (Tantivy-generated filenames)
         assert!(directory.exists(Path::new("abc123.term")).unwrap());
@@ -426,16 +397,16 @@ mod tests {
     #[test]
     fn test_bounds_checking() {
         // Test with valid files only
-        let directory = MmapDirectory::new(
-            Bytes::from("sma"),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-        );
+        let directory = MmapDirectory {
+            meta: Bytes::from("sma"),
+            managed: Bytes::new(),
+            term: Bytes::new(),
+            idx: Bytes::new(),
+            pos: Bytes::new(),
+            store: Bytes::new(),
+            fast: Bytes::new(),
+            fieldnorm: Bytes::new(),
+        };
 
         // meta.json should be present
         assert!(directory.exists(Path::new("meta.json")).unwrap());
@@ -447,16 +418,16 @@ mod tests {
     #[test]
     fn test_zero_size_files() {
         // Test with empty and normal files
-        let directory = MmapDirectory::new(
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::from("content"),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-            Bytes::new(),
-        );
+        let directory = MmapDirectory {
+            meta: Bytes::new(),
+            managed: Bytes::new(),
+            term: Bytes::from("content"),
+            idx: Bytes::new(),
+            pos: Bytes::new(),
+            store: Bytes::new(),
+            fast: Bytes::new(),
+            fieldnorm: Bytes::new(),
+        };
 
         // A file with empty Bytes should not exist (get_file_bytes returns None)
         assert!(!directory.exists(Path::new("meta.json")).unwrap());

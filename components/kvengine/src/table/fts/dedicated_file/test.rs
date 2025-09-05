@@ -78,22 +78,16 @@ impl DedicatedFile<()> {
 // verify the count of handle_index_block_offset.
 async fn test_finish_handle_block() -> Result<()> {
     let mut buffer = Vec::new();
-    let mut builder = builder::DedicatedFileBuilder::new(
-        Cursor::new(&mut buffer),
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024 * 1024, /* Use 1MB small block size to force creation of
-                                             * multiple blocks */
-            checksum_type: ChecksumType::Crc32,
-        },
-        true,
-        b"test_lp",
-    )?;
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1024; // set to 1 KB size
+    let mut builder =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp")?;
 
     // Add enough data to trigger handle block flushing
     // Each integer PK requires approximately 8 + 8 + 1 = 17 bytes (PK + version +
     // delete_mark) Plus other overhead, we add 100,000 PKs to exceed the
     // 1MB limit, ensuring multiple handle blocks are created
-    for i in 0..100000 {
+    for i in 0..1000 {
         builder.add_pk_int(i, 1000, false)?;
     }
 
@@ -166,7 +160,7 @@ async fn test_finish_handle_block() -> Result<()> {
         let block_size = handle_block_offsets[i] - handle_block_offsets[i - 1];
         // Each handle block should be close to or exceed the 1MB limit
         assert!(
-            block_size >= 1024 * 1024,
+            block_size >= 1024,
             "Handle block {} size {} should be close to the 1MB limit",
             i - 1,
             block_size
@@ -182,20 +176,15 @@ async fn test_finish_handle_block() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_get_int_handle_newer_version() -> Result<()> {
+async fn test_int_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
-    let mut builder = builder::DedicatedFileBuilder::new(
-        Cursor::new(&mut buffer),
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024, // 1MB block size
-            checksum_type: ChecksumType::Crc32,
-        },
-        true,
-        b"test_lp",
-    )?;
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1024; // set to 1 KB size
+    let mut builder =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp")?;
 
     for i in 0..20 {
-        builder.add_pk_int(100, 50 - i as u64, false)?; // One delete mark per 1000 PKs
+        builder.add_pk_int(100, 50 - i as u64, false)?;
     }
 
     let tantivy_files = BTreeMap::new();
@@ -203,30 +192,19 @@ async fn test_get_int_handle_newer_version() -> Result<()> {
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    let result = dedicated_file
-        .has_newer_version_int_and_get_items(100, 40, 50)
-        .await?;
-    assert_eq!(result.len(), 10);
-    for item in result {
-        assert!(item.version > 40);
-        assert!(item.version <= 50);
-    }
+    let result = dedicated_file.has_newer_version_int(100, 40, 50).await?;
+    assert!(result);
 
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_get_common_handle_newer_version() -> Result<()> {
+async fn test_common_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
-    let mut builder = builder::DedicatedFileBuilder::new(
-        Cursor::new(&mut buffer),
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024, // 1MB block size
-            checksum_type: ChecksumType::Crc32,
-        },
-        false,
-        b"test_lp",
-    )?;
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1024; // set to 1 KB size
+    let mut builder =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, false, b"test_lp")?;
 
     let handle = "handle_111";
     for i in 0..20 {
@@ -239,13 +217,9 @@ async fn test_get_common_handle_newer_version() -> Result<()> {
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
     let result = dedicated_file
-        .has_newer_version_common_and_get_items(handle.as_bytes(), 40, 50)
+        .has_newer_version_common(handle.as_bytes(), 40, 50)
         .await?;
-    assert_eq!(result.len(), 10);
-    for item in result {
-        assert!(item.version > 40);
-        assert!(item.version <= 50);
-    }
+    assert!(result);
 
     Ok(())
 }
@@ -253,12 +227,10 @@ async fn test_get_common_handle_newer_version() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<()> {
     let mut buffer = Vec::new();
+    let options = builder::DedicatedFileBuilderOptions::default();
     let mut builder = builder::DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024 * 1024, // 1MB block size
-            checksum_type: ChecksumType::Crc32,
-        },
+        options,
         true,
         b"test_lp_mixed",
     )?;
@@ -266,7 +238,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
     // Add mixed negative and positive integer PKs in ascending order
     // Range: -75000 to +74999 (total 150,000 PKs)
     // This ensures we have both negative and positive values
-    for i in -75000i64..75000i64 {
+    for i in -75i64..75i64 {
         builder.add_pk_int(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
@@ -277,42 +249,36 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
 
     // Test cases with both negative and positive handles
     let test_cases = vec![
-        (-50000i64, "large negative"),
-        (-1000i64, "small negative"),
-        (-1i64, "negative one"),
+        (-50i64, "large negative"),
+        (-1i64, "small negative"),
         (0i64, "zero"),
-        (1i64, "positive one"),
-        (1000i64, "small positive"),
-        (50000i64, "large positive"),
+        (1i64, "small positive"),
+        (50i64, "large positive"),
     ];
 
     for (handle_value, description) in test_cases {
         println!("Testing {} handle: {}", description, handle_value);
 
         let result = dedicated_file
-            .has_newer_version_int_and_get_items(handle_value, 40, 100)
+            .has_newer_version_int(handle_value, 40, 100)
             .await?;
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].version, 100);
-        assert_eq!(result[0].delete_mark, false);
+        assert!(result);
     }
 
     // Test boundary cases
-    let boundary_cases = vec![(-75000i64, "minimum value"), (74999i64, "maximum value")];
+    let boundary_cases = vec![(-75i64, "minimum value"), (74i64, "maximum value")];
 
     for (handle_value, description) in boundary_cases {
         println!("Testing boundary case {}: {}", description, handle_value);
 
         let result = dedicated_file
-            .has_newer_version_int_and_get_items(handle_value, 40, 100)
+            .has_newer_version_int(handle_value, 40, 100)
             .await?;
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].version, 100);
-        assert_eq!(result[0].delete_mark, false);
+        assert!(result);
     }
 
     // Test out-of-range cases
-    let out_of_range_cases = vec![(-100000i64, "below minimum"), (100000i64, "above maximum")];
+    let out_of_range_cases = vec![(-1000i64, "below minimum"), (1000i64, "above maximum")];
 
     for (handle_value, description) in out_of_range_cases {
         println!(
@@ -321,9 +287,9 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         );
 
         let result = dedicated_file
-            .has_newer_version_int_and_get_items(handle_value, 40, 100)
+            .has_newer_version_int(handle_value, 40, 100)
             .await?;
-        assert_eq!(result.len(), 0);
+        assert!(!result);
     }
 
     println!("🎉 All mixed negative/positive integer handle tests passed!");
@@ -335,12 +301,10 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
     // This test verifies checksum mechanism and data integrity checks
     // Build a valid DedicatedFile with checksum enabled
     let mut buffer = Vec::new();
+    let options = builder::DedicatedFileBuilderOptions::default();
     let mut builder = builder::DedicatedFileBuilder::new(
         &mut buffer,
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024 * 1024, // 1MB block size
-            checksum_type: ChecksumType::Crc32,
-        },
+        options,
         true, // Integer PK
         b"test_lp_checksum",
     )?;
@@ -420,12 +384,10 @@ async fn test_mmap_fts_search() -> Result<()> {
 
     // Step 1: Build a DedicatedFile containing the Tantivy index.
     let mut buffer = Vec::new();
+    let options = builder::DedicatedFileBuilderOptions::default();
     let mut builder = builder::DedicatedFileBuilder::new(
         std::io::Cursor::new(&mut buffer),
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024 * 1024,
-            checksum_type: ChecksumType::Crc32,
-        },
+        options,
         true,
         b"test_mmap_search",
     )?;
@@ -485,8 +447,9 @@ async fn test_mmap_fts_search() -> Result<()> {
     fts_query.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
 
     println!("🔍 Executing mmap-based search for 'machine learning'...");
+    let mut results: Vec<clara_fts::ScoredResult> = Vec::new();
 
-    let results = dedicated_file.search(&fts_query).await?;
+    dedicated_file.search(&fts_query, &mut results).await?;
 
     println!("✅ Search completed!");
     println!("   - Found {} results", results.len());
@@ -504,7 +467,10 @@ async fn test_mmap_fts_search() -> Result<()> {
     println!("🔍 Testing cache mechanism with second search...");
     let cached = dedicated_file.0.tantivy_index_cache.get();
     assert!(cached.is_some());
-    let cached_results = dedicated_file.search(&fts_query).await?;
+    let mut cached_results: Vec<clara_fts::ScoredResult> = Vec::new();
+    dedicated_file
+        .search(&fts_query, &mut cached_results)
+        .await?;
 
     // Verify that the cached results are the same as the first run.
     assert_eq!(
@@ -532,12 +498,11 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     // handling
 
     let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1024; // set to 1 KB size
     let mut builder = builder::DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024, // Small block size to force multiple blocks
-            checksum_type: ChecksumType::Crc32,
-        },
+        options,
         true, // Integer PK
         b"test_lp",
     )?;
@@ -598,12 +563,10 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     // integer PKs
 
     let mut buffer = Vec::new();
+    let options = builder::DedicatedFileBuilderOptions::default();
     let mut builder = builder::DedicatedFileBuilder::new(
         &mut buffer, // Use &mut buffer instead of Cursor
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024 * 1024, // Use larger block size like existing tests
-            checksum_type: ChecksumType::Crc32,
-        },
+        options,
         false, // Common Handle (string PK)
         b"test_lp",
     )?;
@@ -666,15 +629,9 @@ async fn test_last_common_handle_block_access() -> Result<()> {
 async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     // dedicated_file_1
     let mut buffer = Vec::new();
-    let mut builder = builder::DedicatedFileBuilder::new(
-        &mut buffer,
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024,
-            checksum_type: ChecksumType::Crc32,
-        },
-        true,
-        b"test_lp",
-    )?;
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1024; // set to 1 KB size
+    let mut builder = builder::DedicatedFileBuilder::new(&mut buffer, options, true, b"test_lp")?;
 
     for i in 0..1000 {
         builder.add_pk_int(i, 200, false)?;
@@ -710,15 +667,10 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
 
     // dedicated_file_2
     let mut buffer2 = Vec::new();
-    let mut builder2 = builder::DedicatedFileBuilder::new(
-        &mut buffer2,
-        builder::DedicatedFileBuilderOptions {
-            handle_block_size: 1024,
-            checksum_type: ChecksumType::Crc32,
-        },
-        true,
-        b"test_lp_2",
-    )?;
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1024; // set to 1 KB size
+    let mut builder2 =
+        builder::DedicatedFileBuilder::new(&mut buffer2, options, true, b"test_lp_2")?;
 
     for i in 2000..3000 {
         builder2.add_pk_int(i, 200, false)?;

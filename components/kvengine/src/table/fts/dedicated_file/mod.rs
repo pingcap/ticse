@@ -53,11 +53,6 @@ pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
 //    requires more refined handling of on-demand download requirements.
 // 3. Add integrity check for DedicatedFile's data block.
 
-pub struct HandleItems {
-    pub version: u64,
-    pub delete_mark: bool,
-}
-
 /// Footer has a fixed size and is always located at the end of the file.
 /// The footer size cannot be changed.
 /// Format:
@@ -516,12 +511,15 @@ impl<Info> DedicatedFile<Info> {
     ///
     /// # Arguments
     /// * `fts_query` - Full-text search query information.
+    /// * `score_result` - Vector to store the search results.
     ///
     /// # Returns
-    /// * `Ok((results, documents))` - Search results and corresponding document
-    ///   contents.
-    /// * `Err(error)` - An error during the search process.
-    pub async fn search(&self, fts_query: &FtsQueryInfo) -> Result<Vec<clara_fts::ScoredResult>> {
+    /// * `Ok(())` - Search successful.
+    pub async fn search(
+        &self,
+        fts_query: &FtsQueryInfo,
+        score_result: &mut Vec<clara_fts::ScoredResult>,
+    ) -> Result<()> {
         // Step 1: Try to get IndexReader from cache.
         let index_reader = self
             .0
@@ -530,7 +528,6 @@ impl<Info> DedicatedFile<Info> {
             .await?;
 
         // Step 2: Execute the query using the IndexReader.
-        let mut results = Vec::new();
         let filter = clara_fts::BitmapFilter::all_match();
 
         match fts_query.get_query_type() {
@@ -540,11 +537,11 @@ impl<Info> DedicatedFile<Info> {
 
                 // Convert to ScoredResult format (with a score of 0).
                 for doc_id in doc_ids {
-                    results.push(clara_fts::ScoredResult { doc_id, score: 0.0 });
+                    score_result.push(clara_fts::ScoredResult { doc_id, score: 0.0 });
                 }
             }
             tipb::FtsQueryType::FtsQueryTypeWithScore => {
-                index_reader.search_scored(fts_query.get_query_text(), &filter, &mut results)?;
+                index_reader.search_scored(fts_query.get_query_text(), &filter, score_result)?;
             }
             _ => {
                 bail!(
@@ -554,7 +551,7 @@ impl<Info> DedicatedFile<Info> {
             }
         }
 
-        Ok(results)
+        Ok(())
     }
 
     /// Creates an IndexReader - this method is called on a cache miss.
@@ -583,7 +580,16 @@ impl<Info> DedicatedFile<Info> {
         )?;
 
         // Step 2: Create the custom MmapDirectory.
-        let directory = MmapDirectory::new(meta, managed, term, idx, pos, store, fast, fieldnorm);
+        let directory = MmapDirectory {
+            meta,
+            managed,
+            term,
+            idx,
+            pos,
+            store,
+            fast,
+            fieldnorm,
+        };
 
         // Step 3: Initialize the Tantivy Index.
         let mut index = Index::open(directory)?;
@@ -628,35 +634,6 @@ impl<Info> DedicatedFile<Info> {
         block_accessor.has_newer_version_int(pk, version, max_version)
     }
 
-    pub async fn has_newer_version_int_and_get_items(
-        &self,
-        pk: i64,
-        version: u64,
-        max_version: u64,
-    ) -> Result<Vec<HandleItems>> {
-        // 1. First check file-level PK filter
-        let pk_filter = self.get_pk_filter()?;
-        if !pk_filter.contains(&(pk as u64)) {
-            return Ok(Vec::new());
-        }
-
-        // 2. Find Handle Block that might contain this PK in Handle index block
-        let handle_index = self.get_handle_index_block()?;
-        let mut key = Vec::with_capacity(64);
-        key.encode_i64(pk).unwrap();
-        let block_idx = match self.find_handle_block_index(key.as_slice())? {
-            Some(idx) => idx,
-            None => return Ok(Vec::new()),
-        };
-
-        // 3. Get Handle Block data and verify
-        let block_accessor = self
-            .get_handle_block_accessor(block_idx, &handle_index, true)
-            .await?;
-
-        block_accessor.has_newer_version_int_and_get_items(pk, version, max_version)
-    }
-
     /// Check if this file stores the specified common PK with version >
     /// given_version and <= max_version. This is used for MVCC checks.
     pub async fn has_newer_version_common(
@@ -685,34 +662,6 @@ impl<Info> DedicatedFile<Info> {
             .await?;
 
         block_accessor.has_newer_version_common(pk, version, max_version)
-    }
-
-    pub async fn has_newer_version_common_and_get_items(
-        &self,
-        pk: &[u8],
-        version: u64,
-        max_version: u64,
-    ) -> Result<Vec<HandleItems>> {
-        // 1. First check file-level PK filter
-        let pk_filter = self.get_pk_filter()?;
-        let pk_hash = farmhash::fingerprint64(pk);
-        if !pk_filter.contains(&pk_hash) {
-            return Ok(Vec::new());
-        }
-
-        // 2. Find Handle Block that might contain this PK in Handle index block
-        let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self.find_handle_block_index(pk)? {
-            Some(idx) => idx,
-            None => return Ok(Vec::new()),
-        };
-
-        // 3. Get Handle Block data and verify
-        let block_accessor = self
-            .get_handle_block_accessor(block_idx, &handle_index, false)
-            .await?;
-
-        block_accessor.has_newer_version_common_and_get_items(pk, version, max_version)
     }
 
     async fn get_handle_block_accessor(
@@ -809,6 +758,7 @@ pub struct HandleBlockAccessor {
     delete_marks: &'static [u8],
     pk_common_offsets: &'static [u64],
     pk_data: Bytes,
+    pks_int: &'static [i64],
 }
 
 impl HandleBlockAccessor {
@@ -891,6 +841,13 @@ impl HandleBlockAccessor {
         // 8. Read Primary Key Data Bytes (mmap mapped)
         let pk_data = data.try_get_first(pk_data_size)?;
 
+        let pks_int = if is_pk_int {
+            let slice = pk_data.try_as_slice::<i64>()?;
+            unsafe { extend_lifetime(slice) }
+        } else {
+            &[]
+        };
+
         // Use unsafe extend_lifetime to avoid lifetime issues
         // This is safe because versions and delete_marks have the same lifetime as
         // original_data
@@ -904,24 +861,25 @@ impl HandleBlockAccessor {
             delete_marks: delete_marks_static,
             pk_common_offsets,
             pk_data,
+            pks_int,
         })
     }
 
     /// Verify the checksum of this Handle Block
     fn verify_checksum(&self, checksum_type: ChecksumType) -> Result<()> {
-        if self.data.len() < 8 {
+        let data_len = self.data.len();
+        if data_len < 8 {
             bail!("Handle block data too short for checksum verification");
         }
 
-        let data_len = self.data.len();
-        if data_len < 8 {
-            bail!("Handle block data too short for checksum");
-        }
+        // The block is aligned to 8 bytes. The layout is:
+        // [content][checksum: 4 bytes][padding: 4 bytes]
+        let content_len = data_len - 8;
+        let content = &self.data[..content_len];
 
-        // Checksum is the last 4 bytes, see: DedicatedFileBuilder::finish_handle_block
-        let start = data_len - 8;
-        let content = &self.data[..start];
-        let checksum = (&self.data[start..start + 4]).get_u32_le();
+        // Create a slice of the checksum bytes and read from it.
+        let mut checksum_bytes = &self.data[content_len..content_len + 4];
+        let checksum = checksum_bytes.get_u32_le();
 
         let calculated_checksum = checksum_type.checksum(content);
 
@@ -941,10 +899,8 @@ impl HandleBlockAccessor {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
 
-        // Integer PK: directly read the i-th i64 from pk_data
-        let mut pk_bytes = &self.pk_data[i * 8..i * 8 + 8];
-        let pk_int = pk_bytes.try_get_i64_le()?;
-        Ok(pk_int)
+        // Integer PK: directly read from the pre-casted slice
+        Ok(self.pks_int[i])
     }
 
     fn common_pk_at(&self, i: usize) -> Result<&[u8]> {
@@ -996,23 +952,6 @@ impl HandleBlockAccessor {
         )
     }
 
-    fn has_newer_version_int_and_get_items(
-        &self,
-        pk: i64,
-        version: u64,
-        max_version: u64,
-    ) -> Result<Vec<HandleItems>> {
-        has_newer_version_and_get_items(
-            pk,
-            version,
-            max_version,
-            self.n_pk as usize,
-            |i| self.version_at(i),
-            |i| self.int_pk_at(i),
-            |i| self.delete_mark_at(i),
-        )
-    }
-
     /// Search for newer versions within this Handle Block for common PK.
     fn has_newer_version_common(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
         has_newer_version(
@@ -1022,23 +961,6 @@ impl HandleBlockAccessor {
             self.n_pk as usize,
             |i| self.version_at(i),
             |i| self.common_pk_at(i),
-        )
-    }
-
-    fn has_newer_version_common_and_get_items(
-        &self,
-        pk: &[u8],
-        version: u64,
-        max_version: u64,
-    ) -> Result<Vec<HandleItems>> {
-        has_newer_version_and_get_items(
-            pk,
-            version,
-            max_version,
-            self.n_pk as usize,
-            |i| self.version_at(i),
-            |i| self.common_pk_at(i),
-            |i| self.delete_mark_at(i),
         )
     }
 }
@@ -1079,49 +1001,6 @@ fn has_newer_version<PK: Ord>(
     }
 
     Ok(false)
-}
-
-fn has_newer_version_and_get_items<PK: Ord>(
-    target_pk: PK,
-    target_version: u64,
-    target_max_version: u64,
-    n: usize,
-    version_at: impl Fn(usize) -> Result<u64>,
-    pk_at: impl Fn(usize) -> Result<PK>,
-    delete_at: impl Fn(usize) -> Result<bool>,
-) -> Result<Vec<HandleItems>> {
-    use std::cmp::Ordering;
-
-    // Find the first position `pos` such that:
-    // `pk_at(pos) >= target_pk` and `version_at(pos) <= target_max_version`
-    let pos = crate::table::try_search::<anyhow::Error>(n, |i| match pk_at(i)?.cmp(&target_pk) {
-        Ordering::Less => Ok(false),
-        Ordering::Greater => Ok(true),
-        Ordering::Equal => Ok(version_at(i)? <= target_max_version),
-    })?;
-
-    if pos >= n {
-        return Ok(Vec::new());
-    }
-    let mut res = Vec::new();
-
-    for i in pos..n {
-        let pk = pk_at(i)?;
-        if pk == target_pk {
-            let version = version_at(i)?;
-            let delete_mark = delete_at(i)?;
-            // We already know version <= target_max_version (from search condition)
-            // Only need to check version > target_version
-            if version > target_version {
-                res.push(HandleItems {
-                    version,
-                    delete_mark,
-                });
-            }
-        }
-    }
-
-    Ok(res)
 }
 
 /// Unsafe function to extend lifetime

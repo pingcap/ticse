@@ -204,23 +204,23 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
-        // The same pk must be in the same handle block
-        // Note: When there are multiple identical pk values,
-        // the size of the handle block can exceed the handle_block_size.
-        if block.last_pk_int.is_some() && pk == block.last_pk_int.unwrap() {
-            block.last_version = version;
-            return Ok(());
-        }
+        // The same pk must be in the same handle block.
+        // We can only start a new block if the current pk is different from the last
+        // one.
+        let can_start_new_block = block.last_pk_int.is_none() || pk != block.last_pk_int.unwrap();
 
-        // Update state for order checking
-        block.last_pk_int = Some(pk);
+        if can_start_new_block {
+            // Update state for order checking
+            block.last_pk_int = Some(pk);
+            self.pk_hashes.insert(pk as u64);
+        }
         block.last_version = version;
 
-        // Collect hashes for file-level PK filter (automatically deduplicated)
-        self.pk_hashes.insert(pk as u64);
-
-        // If the block becomes large enough, flush it
-        if block.current_size >= self.options.handle_block_size {
+        // If the block becomes large enough, flush it.
+        // We can only flush if we are allowed to start a new block.
+        // Note: When there are multiple identical pk values,
+        // the size of the handle block can exceed the handle_block_size.
+        if block.current_size >= self.options.handle_block_size && can_start_new_block {
             self.finish_handle_block()?;
         }
 
@@ -275,24 +275,25 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
-        // The same pk must be in the same handle block
-        // Note: When there are multiple identical pk values,
-        // the size of the handle block can exceed the handle_block_size.
-        if !block.last_pk_common.is_empty() && pk == block.last_pk_common {
-            block.last_version = version;
-            return Ok(());
-        }
+        // The same pk must be in the same handle block.
+        // We can only start a new block if the current pk is different from the last
+        // one.
+        let can_start_new_block =
+            block.last_pk_common.is_empty() || pk != block.last_pk_common.as_slice();
 
-        // Update state for order checking - reuse buffer instead of allocating new Vec
-        block.last_pk_common.clear();
-        block.last_pk_common.extend_from_slice(pk);
+        if can_start_new_block {
+            // Update state for order checking - reuse buffer instead of allocating new Vec
+            block.last_pk_common.clear();
+            block.last_pk_common.extend_from_slice(pk);
+            self.pk_hashes.insert(farmhash::fingerprint64(pk));
+        }
         block.last_version = version;
 
-        // Collect hashes for file-level PK filter (automatically deduplicated)
-        self.pk_hashes.insert(farmhash::fingerprint64(pk));
-
-        // If the block becomes large enough, flush it
-        if block.current_size >= self.options.handle_block_size {
+        // If the block becomes large enough, flush it.
+        // We can only flush if we are allowed to start a new block.
+        // Note: When there are multiple identical pk values,
+        // the size of the handle block can exceed the handle_block_size.
+        if block.current_size >= self.options.handle_block_size && can_start_new_block {
             self.finish_handle_block()?;
         }
 
