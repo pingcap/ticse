@@ -280,7 +280,10 @@ impl RegionDelegate {
         let Some(cur_resolver) = self.resolver.take() else {
             // For the case when first scan failed then receive a second one.
             // As pending locks are dropped, the result can not be used.
-            warn!("{} handle_scan_locks: resolver is None", self.tag());
+            warn!(
+                "{} handle_scan_locks: resolver is None, drop scan result",
+                self.tag()
+            );
             return;
         };
         if cur_resolver.is_pending_with_snap_version(snap_version) {
