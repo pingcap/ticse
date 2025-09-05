@@ -666,9 +666,10 @@ impl ApplyWorker {
         router: RaftRouter,
         receiver: Receiver<Option<ApplyBatch>>,
     ) -> Self {
+        let store_id = engine.get_engine_id();
         let mut ctx = ApplyContext::new(engine, Some(router));
         if tikv_util::log::is_debug_enabled() {
-            ctx.set_apply_observer(Box::new(ApplyLogger {}));
+            ctx.set_apply_observer(Box::new(ApplyLogger { store_id }));
         }
         Self { ctx, receiver }
     }
@@ -1045,23 +1046,32 @@ impl RaftIdleWorker {
     }
 }
 
-struct ApplyLogger {}
+struct ApplyLogger {
+    store_id: u64,
+}
 
 use log_wrappers::Value as LogValue;
 use txn_types::Lock;
 
 impl ApplyObserver for ApplyLogger {
-    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &kvengine::WriteBatch) {
+    fn on_apply(
+        &mut self,
+        region_id: u64,
+        region_version: u64,
+        log_index: u64,
+        wb: &kvengine::WriteBatch,
+    ) {
+        use kvengine::{IdVer, ShardTag};
+        let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
         let write_cf = wb.get_cf(WRITE_CF);
         write_cf.iterate(|entry, buf| {
             let entry_key = entry.key(buf);
             let user_meta = UserMeta::from_slice(entry.user_meta(buf));
-            debug!("add_row";
+            debug!("{} add_row", tag;
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "start_ts" => user_meta.start_ts,
                 "commit_ts" => user_meta.commit_ts,
-                "region" => region_id,
                 "log_index" => log_index,
             );
         });
@@ -1070,22 +1080,20 @@ impl ApplyObserver for ApplyLogger {
             let entry_key = entry.key(buf);
 
             if entry.value(buf).is_empty() {
-                debug!("add_lock (untrack)";
+                debug!("{} add_lock (untrack)", tag;
                     "key" => LogValue::key(entry_key),
                     "version" => entry.version,
-                    "region" => region_id,
                     "log_index" => log_index,
                 );
                 return;
             }
 
             let lock = Lock::parse(entry.value(buf)).unwrap();
-            debug!("add_lock";
+            debug!("{} add_lock", tag;
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "lock.ts" => lock.ts,
                 "lock.ty" => ?lock.lock_type,
-                "region" => region_id,
                 "log_index" => log_index,
             );
         });
@@ -1095,18 +1103,17 @@ impl ApplyObserver for ApplyLogger {
         &mut self,
         region_id: u64,
         region_version: u64,
-        _log_index: u64,
+        log_index: u64,
         admin: &AdminRequest,
     ) {
+        use kvengine::{IdVer, ShardTag};
         if admin.has_splits()
             || admin.has_prepare_merge()
             || admin.has_commit_merge()
             || admin.has_rollback_merge()
         {
-            debug!(
-                "{}:{} on apply admin {:?}",
-                region_id, region_version, admin
-            );
+            let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
+            debug!("{} on apply admin {:?}", tag, admin; "log_index" => log_index);
         }
     }
 

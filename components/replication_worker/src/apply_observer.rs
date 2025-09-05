@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use api_version::ApiV2;
 use kvengine::{
-    table::memtable::WriteBatchEntry, SnapAccess, UserMeta, WriteBatch, LOCK_CF, WRITE_CF,
+    table::memtable::WriteBatchEntry, IdVer, ShardTag, SnapAccess, UserMeta, WriteBatch, LOCK_CF,
+    WRITE_CF,
 };
 use kvproto::{cdcpb, cdcpb::Event, raft_cmdpb::AdminRequest};
 use log_wrappers::Value as LogValue;
@@ -16,8 +17,8 @@ use txn_types::{Lock, LockType};
 use crate::CdcMsg;
 
 pub struct CdcApplyObserver {
-    #[allow(dead_code)]
-    kv: kvengine::Engine, // TODO: get old value.
+    store_id: u64,
+    kv: kvengine::Engine,
     sender: tikv_util::mpsc::Sender<CdcMsg>,
     region_events: HashMap<u64, RegionEvents>,
     runtime: tokio::runtime::Handle,
@@ -26,7 +27,7 @@ pub struct CdcApplyObserver {
 
 #[derive(Default)]
 pub struct RegionEvents {
-    pub events: Vec<cdcpb::Event>,
+    pub events: Vec<(cdcpb::Event, u64 /* region_version */)>,
     pub tracked_locks: Vec<(Vec<u8>, u64)>,
 }
 
@@ -36,7 +37,9 @@ impl CdcApplyObserver {
         sender: tikv_util::mpsc::Sender<CdcMsg>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        let store_id = kv.get_engine_id();
         Self {
+            store_id,
             kv,
             sender,
             region_events: HashMap::default(),
@@ -61,10 +64,10 @@ impl CdcApplyObserver {
 }
 
 impl ApplyObserver for CdcApplyObserver {
-    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch) {
+    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch) {
         let write_cf = wb.get_cf(WRITE_CF);
         let snap_access = self.kv.get_snap_access(region_id).unwrap();
-        let mut event_builder = EventBuilder::new(snap_access, log_index);
+        let mut event_builder = EventBuilder::new(snap_access, log_index, region_version);
         write_cf.iterate(|entry, buf| {
             event_builder.add_row(entry, buf);
         });
@@ -91,20 +94,18 @@ impl ApplyObserver for CdcApplyObserver {
             || admin.has_commit_merge()
             || admin.has_rollback_merge()
         {
+            let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
             if let Some(region_events) = self.region_events.remove(&region_id) {
                 Self::send_msg(&self.sender, region_id, region_events);
             }
-            info!(
-                "{}:{} on apply admin {:?}",
-                region_id, region_version, admin
-            );
+            info!("{} on apply admin {:?}", tag, admin);
             let msg = CdcMsg::AppliedAdmin {
                 region_id,
                 region_version,
                 admin: admin.clone(),
             };
             if let Err(e) = self.sender.send(msg) {
-                error!("send cdc event failed"; "error" => ?e);
+                error!("{} send cdc event failed", tag; "error" => ?e);
             }
         }
     }
@@ -115,12 +116,12 @@ impl ApplyObserver for CdcApplyObserver {
                 error!("Failed to join event builder task");
                 continue;
             };
-            let event = event_builder.build();
+            let (event, region_version) = event_builder.build();
             let events = self
                 .region_events
                 .entry(event.region_id)
                 .or_insert_with(|| RegionEvents::default());
-            events.events.push(event);
+            events.events.push((event, region_version));
             events
                 .tracked_locks
                 .extend_from_slice(&event_builder.tracked_locks);
@@ -134,15 +135,17 @@ impl ApplyObserver for CdcApplyObserver {
 struct EventBuilder {
     snap_access: SnapAccess,
     index: u64,
+    region_version: u64,
     rows: cdcpb::EventEntries,
     tracked_locks: Vec<(Vec<u8>, u64)>,
 }
 
 impl EventBuilder {
-    fn new(snap_access: SnapAccess, index: u64) -> Self {
+    fn new(snap_access: SnapAccess, index: u64, region_version: u64) -> Self {
         Self {
             snap_access,
             index,
+            region_version,
             rows: cdcpb::EventEntries::default(),
             tracked_locks: Vec::new(),
         }
@@ -243,12 +246,12 @@ impl EventBuilder {
         }
     }
 
-    fn build(&mut self) -> Event {
+    fn build(&mut self) -> (Event, u64 /* region_version */) {
         let mut event = cdcpb::Event::default();
         event.index = self.index;
         event.region_id = self.snap_access.get_id();
         event.mut_entries().set_entries(self.rows.take_entries());
-        event
+        (event, self.region_version)
     }
 }
 

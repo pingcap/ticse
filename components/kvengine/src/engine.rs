@@ -1120,6 +1120,10 @@ impl IdVer {
     pub fn from_change_set(cs: &kvenginepb::ChangeSet) -> Self {
         Self::new(cs.shard_id, cs.shard_ver)
     }
+
+    pub fn from_region(region: &kvproto::metapb::Region) -> Self {
+        Self::new(region.id, region.get_region_epoch().version)
+    }
 }
 
 pub fn new_sst_filename(file_id: u64) -> PathBuf {
