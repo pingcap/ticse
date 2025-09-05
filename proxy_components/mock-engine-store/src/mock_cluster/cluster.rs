@@ -269,8 +269,7 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
             if !skip_set.is_empty() {
                 panic!("Error when start with skip set");
             }
-            let (router, system) =
-                create_raft_batch_system(&self.cfg.raft_store, &self.resource_manager);
+            let (router, system) = create_raft_batch_system(&self.cfg.raft_store);
             self.create_engine(Some(router.clone()));
 
             let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
@@ -330,8 +329,7 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
         assert_ne!(engines.kv.proxy_ext.engine_store_server_helper, 0);
 
         let key_mgr = self.key_managers_map[&node_id].clone();
-        let (router, system) =
-            create_raft_batch_system(&self.cfg.raft_store, &self.resource_manager);
+        let (router, system) = create_raft_batch_system(&self.cfg.raft_store);
 
         let mut cfg = self.cfg.clone();
         if let Some(labels) = self.labels.get(&node_id) {
@@ -654,19 +652,19 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
 
     pub fn shutdown(&mut self) {
         debug!("about to shutdown cluster");
-        let keys = match self.sim.read() {
-            Ok(s) => s.get_node_ids(),
-            Err(_) => {
-                safe_panic!("failed to acquire read lock");
-                // Leave the resource to avoid double panic.
-                return;
-            }
-        };
-        for id in keys {
-            self.stop_node(id);
-        }
-        self.leaders.clear();
-        self.store_metas.clear();
+        // let keys = match self.sim.read() {
+        //     Ok(s) => s.get_node_ids(),
+        //     Err(_) => {
+        //         safe_panic!("failed to acquire read lock");
+        //         // Leave the resource to avoid double panic.
+        //         return;
+        //     }
+        // };
+        // for id in keys {
+        //     self.stop_node(id);
+        // }
+        // self.leaders.clear();
+        // self.store_metas.clear();
         debug!("all nodes are shut down.");
     }
 

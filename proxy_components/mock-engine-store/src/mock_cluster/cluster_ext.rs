@@ -13,6 +13,11 @@ use engine_store_ffi::ffi::{
 };
 use engine_tiflash::DB;
 use engine_traits::{Engines, KvEngine};
+use kvengine::{
+    ia::util::IaConfig,
+    table::sstable::BlockCache,
+    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
+};
 use raftstore::store::RaftRouter;
 use tikv::config::TikvConfig;
 use tikv_util::{debug, sys::SysQuota, HandyRwLock};
@@ -63,6 +68,7 @@ impl ClusterExt {
         mock_cfg: MockConfig,
     ) -> (FFIHelperSet, TikvConfig) {
         // We must allocate on heap to avoid move.
+        let inmem_fs = Arc::new(kvengine::dfs::InMemFs::new());
         let proxy = Box::new(engine_store_ffi::ffi::RaftStoreProxy::new(
             AtomicU8::new(RaftProxyStatus::Idle as u8),
             key_mgr.clone(),
@@ -76,6 +82,19 @@ impl ClusterExt {
                 None => None,
             },
             engine_store_ffi::ffi::RaftStoreProxyEngine::from_tiflash_engine(engines.kv.clone()),
+            inmem_fs.clone(),
+            None,
+            "".to_string(),
+            None,
+            TxnChunkManager::new(
+                None,
+                inmem_fs,
+                BlockCache::None,
+                with_pool_size(8),
+                TxnChunkManagerConfig::default(),
+            ),
+            &PathBuf::from(""),
+            &IaConfig::default(),
         ));
 
         let proxy_ref = proxy.as_ref();

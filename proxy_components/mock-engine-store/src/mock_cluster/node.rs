@@ -11,6 +11,10 @@ use encryption_export::DataKeyManager;
 use engine_rocks::RocksSnapshot;
 use engine_store_ffi::core::DebugStruct;
 use engine_traits::{Engines, MiscExt, Peekable};
+use kvengine::{
+    table::sstable::BlockCache,
+    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
+};
 use kvproto::{
     metapb,
     raft_cmdpb::*,
@@ -339,6 +343,7 @@ impl Simulator<TiFlashEngine> for NodeCluster {
             pd_endpoints: cfg.pd.endpoints.clone(),
             snap_handle_pool_size: cfg.proxy_cfg.raft_store.snap_handle_pool_size,
         };
+        let inmem_fs = Arc::new(kvengine::dfs::InMemFs::new());
         let tiflash_ob = engine_store_ffi::observer::TiFlashObserver::new(
             node_id,
             engines.kv.clone(),
@@ -348,6 +353,13 @@ impl Simulator<TiFlashEngine> for NodeCluster {
             snap_mgr.clone(),
             packed_envs,
             DebugStruct::default(),
+            TxnChunkManager::new(
+                None,
+                inmem_fs,
+                BlockCache::None,
+                with_pool_size(8),
+                TxnChunkManagerConfig::default(),
+            ),
         );
         tiflash_ob.register_to(&mut coprocessor_host);
 

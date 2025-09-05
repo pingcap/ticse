@@ -3900,6 +3900,7 @@ dependencies = [
  "grpcio-health",
  "int-enum",
  "keys",
+ "kvengine",
  "kvproto",
  "lazy_static",
  "log_wrappers",
@@ -7253,6 +7254,7 @@ dependencies = [
  "kvproto",
  "protobuf",
  "resource_metering",
+ "security",
  "test_storage",
  "tidb_query_common",
  "tidb_query_datatype",
@@ -7440,6 +7442,7 @@ name = "test_util"
 version = "0.0.1"
 dependencies = [
  "backtrace",
+ "cloud_encryption",
  "collections",
  "encryption_export",
  "fail",
