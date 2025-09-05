@@ -39,7 +39,7 @@ use kvengine::{
     limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
-    brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
+    brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
     resource_usage_agent::create_resource_metering_pub_sub, kvrpcpb::ApiVersion,
 };
@@ -162,6 +162,8 @@ struct Servers {
     node: Node,
     importer: Arc<SstImporter>,
     rsmeter_pubsub_service: resource_metering::PubSubService,
+    cdc_scheduler: tikv_util::worker::Scheduler<cdc::Task>,
+    cdc_memory_quota: Arc<MemoryQuota>,
 }
 
 impl TikvServer {
@@ -877,6 +879,8 @@ impl TikvServer {
             node,
             importer,
             rsmeter_pubsub_service,
+            cdc_scheduler,
+            cdc_memory_quota,
         });
 
         server_config
@@ -944,6 +948,18 @@ impl TikvServer {
             .is_some()
         {
             fatal!("failed to register backup service");
+        }
+        let cdc_service = cdc::Service::new(
+            servers.cdc_scheduler.clone(),
+            servers.cdc_memory_quota.clone(),
+            Arc::new(self.background_worker.clone()),
+        );
+        if servers
+            .server
+            .register_service(create_change_data(cdc_service))
+            .is_some()
+        {
+            fatal!("failed to register cdc service");
         }
 
         let backup_endpoint = backup::Endpoint::new(
