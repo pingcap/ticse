@@ -65,7 +65,6 @@ use crate::{
     CdcObserver, Error,
 };
 
-const FEATURE_RESOLVED_TS_STORE: Feature = Feature::require(5, 0, 0);
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
 
 pub enum Deregister {
@@ -381,6 +380,7 @@ impl Advance {
             let res = conn
                 .get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false);
+            info!("send resolved-ts"; "ts" => ts, "req_id" => ?req_id, "conn_id" => ?conn.get_id());
             handle_send_result(conn, res);
         };
 
@@ -1094,12 +1094,14 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             // Check region peer leadership, make sure they are leaders.
             let gate = pd_client.feature_gate();
             let regions =
-                if hibernate_regions_compatible && gate.can_enable(FEATURE_RESOLVED_TS_STORE) {
+                if hibernate_regions_compatible {
+                    info!("leader resolver to keep hibernate compatible");
                     CDC_RESOLVED_TS_ADVANCE_METHOD.set(1);
                     leader_resolver
                         .resolve(regions, min_ts, Some(advance_ts_interval))
                         .await
                 } else {
+                    info!("leader resolver by the raft");
                     CDC_RESOLVED_TS_ADVANCE_METHOD.set(0);
                     resolve_by_raft(regions, min_ts, cdc_handle).await
                 };
@@ -1116,6 +1118,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     // advance normally.
                     Err(err) => panic!("failed to schedule min ts event, error: {:?}", err),
                 }
+            } else {
+                warn!("cannot schedule min ts event, no region to be resolved");
             }
         };
         self.tso_worker.spawn(fut);
@@ -1762,9 +1766,9 @@ mod tests {
 
         for _ in 0..5 {
             if let Ok(Some(Task::Deregister(Deregister::Downstream {
-                err: Some(Error::Request(err)),
-                ..
-            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
+                                                err: Some(Error::Request(err)),
+                                                ..
+                                            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
             {
                 assert!(!err.has_server_is_busy());
             }
@@ -2439,7 +2443,7 @@ mod tests {
             &mut conn_rxs.get_mut(0).unwrap().drain(),
             Duration::from_millis(100),
         )
-        .unwrap_err();
+            .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2],
@@ -2453,7 +2457,7 @@ mod tests {
             &mut conn_rxs.get_mut(1).unwrap().drain(),
             Duration::from_millis(100),
         )
-        .unwrap_err();
+            .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2, 3],
