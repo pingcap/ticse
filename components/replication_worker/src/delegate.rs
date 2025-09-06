@@ -148,10 +148,6 @@ impl RegionResolver {
         }
     }
 
-    fn is_pending(&self) -> bool {
-        matches!(self, RegionResolver::Pending { .. })
-    }
-
     fn is_pending_with_snap_version(&self, expect_snap_version: SnapVersion) -> bool {
         match self {
             RegionResolver::Pending { snap_version, .. } => *snap_version == expect_snap_version,
@@ -280,10 +276,7 @@ impl RegionDelegate {
         let Some(cur_resolver) = self.resolver.take() else {
             // For the case when first scan failed then receive a second one.
             // As pending locks are dropped, the result can not be used.
-            warn!(
-                "{} handle_scan_locks: resolver is None, drop scan result",
-                self.tag()
-            );
+            warn!("{} handle_scan_locks: drop scan result", self.tag());
             return;
         };
         if cur_resolver.is_pending_with_snap_version(snap_version) {
@@ -294,9 +287,13 @@ impl RegionDelegate {
         }
     }
 
-    pub(crate) fn handle_scan_locks_error(&mut self, err: &Error) {
+    pub(crate) fn handle_scan_locks_error(&mut self, err: &Error, snap_version: SnapVersion) {
         error!("{} handle_scan_locks: failed", self.tag(); "err" => ?err);
-        if self.resolver.as_ref().is_some_and(|r| r.is_pending()) {
+        if self
+            .resolver
+            .as_ref()
+            .is_some_and(|r| r.is_pending_with_snap_version(snap_version))
+        {
             self.resolver = None;
         }
     }
