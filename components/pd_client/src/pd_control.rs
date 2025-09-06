@@ -271,6 +271,69 @@ impl PdControl {
     }
 }
 
+#[cfg(feature = "testexport")]
+impl PdControl {
+    pub async fn merge_regions_by_key(
+        &self,
+        encoded_source_key: &[u8],
+        encoded_target_key: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        use log_wrappers::Value as LogValue;
+        use tikv_util::{box_err, warn};
+
+        let retryable_errors = [
+            "[PD:region:ErrRegionNotFound]",
+            "[PD:operator:ErrAddOperator]failed to add operator, maybe already have one",
+        ];
+        let is_retryable_error = |err: &Error| {
+            let err_msg = err.to_string();
+            retryable_errors.iter().any(|e| err_msg.contains(e))
+        };
+
+        let start = Instant::now_coarse();
+        while start.saturating_elapsed() < timeout {
+            let Some(source_region) = self.get_region(encoded_source_key).await? else {
+                warn!("source region not found"; "key" => LogValue::key(encoded_source_key));
+                sleep_async(Duration::from_millis(200)).await;
+                continue;
+            };
+            let Some(target_region) = self.get_region(encoded_target_key).await? else {
+                warn!("target region not found"; "key" => LogValue::key(encoded_target_key));
+                sleep_async(Duration::from_millis(200)).await;
+                continue;
+            };
+
+            if source_region.id == target_region.id {
+                return Ok(());
+            }
+            if !Self::regions_is_adjacent(&source_region, &target_region) {
+                return Err(box_err!(
+                    "regions are not adjacent, source {:?}, target {:?}",
+                    source_region,
+                    target_region
+                ));
+            }
+
+            if let Err(err) = self.merge_regions(source_region.id, target_region.id).await {
+                if is_retryable_error(&err) {
+                    warn!("merge_regions_by_key: retry for error: {:?}", err);
+                    sleep_async(Duration::from_millis(200)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            sleep_async(Duration::from_millis(500)).await;
+        }
+        Err(box_err!("merge regions timeout"))
+    }
+
+    fn regions_is_adjacent(r1: &RegionInfo, r2: &RegionInfo) -> bool {
+        (!r1.end_key.is_empty() && r1.end_key == r2.start_key)
+            || (!r2.end_key.is_empty() && r2.end_key == r1.start_key)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct KeyspaceMeta {

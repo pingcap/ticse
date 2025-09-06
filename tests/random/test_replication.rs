@@ -6,6 +6,7 @@ use api_version::ApiV2;
 use chrono::Utc;
 use cloud_worker::CloudWorker;
 use futures::executor::block_on;
+use log_wrappers::Value as LogValue;
 use native_br::backup;
 use pd_client::{PdClient, RpcClient};
 use replication_worker::{KeyspacesResp, LocalProvider};
@@ -290,33 +291,20 @@ fn test_random_replication() {
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let row_key_5 = encode_pd_table_key(table_id, 5);
-    let origin_region_id = pd_client.get_region(&row_key_5).unwrap().id;
     block_on(pd_client.split_regions_with_retry(vec![row_key_5.clone()], Duration::from_secs(30)))
         .unwrap();
     let row_key_1 = encode_pd_table_key(table_id, 1);
-    let new_region_id = pd_client.get_region(&row_key_1).unwrap().id;
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     info!(
-        "try to merge region {} to {}",
-        origin_region_id, new_region_id
+        "try to merge region";
+        "source" => LogValue::key(&row_key_5),
+        "target" => LogValue::key(&row_key_1)
     );
-    block_on(pd_ctl.merge_regions(origin_region_id, new_region_id)).unwrap();
-    must_wait(
-        || {
-            let merged_region = pd_client.get_region(&row_key_5).unwrap();
-            let ok = merged_region.start_key < row_key_5;
-            if !ok {
-                info!("merged region: {:?}", merged_region);
-            }
-            ok
-        },
-        30,
-        || "wait for region merge".into(),
-    );
+    block_on(pd_ctl.merge_regions_by_key(&row_key_5, &row_key_1, Duration::from_secs(30))).unwrap();
 
     info!("shutdown replication worker");
     worker.shutdown();
