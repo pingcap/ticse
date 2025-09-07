@@ -384,6 +384,7 @@ fn test_random_replication() {
     assert!(!resp.contains(changefeed_id));
 
     // Remove keyspace.
+    info!("remove keyspace");
     let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id=1");
     dispatch_http(
         &worker_client,

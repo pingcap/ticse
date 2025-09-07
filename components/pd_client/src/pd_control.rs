@@ -286,9 +286,10 @@ impl PdControl {
             "[PD:region:ErrRegionNotFound]",
             "[PD:operator:ErrAddOperator]failed to add operator, maybe already have one",
         ];
-        let is_retryable_error = |err: &Error| {
-            let err_msg = err.to_string();
-            retryable_errors.iter().any(|e| err_msg.contains(e))
+        let is_retryable_error = |err: &Error| match err {
+            Error::Hyper(_) | Error::Timeout(_) => true,
+            Error::Http(_, msg) => retryable_errors.iter().any(|e| msg.contains(e)),
+            _ => false,
         };
 
         let start = Instant::now_coarse();
