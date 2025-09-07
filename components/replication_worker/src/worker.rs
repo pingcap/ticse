@@ -665,7 +665,7 @@ impl ReplicationWorker {
             } => {
                 tikv_util::set_current_region(region_id);
                 self.handle_deregister_region(conn_id, request_id, region_id, None)
-            },
+            }
         }
     }
 
@@ -1361,14 +1361,20 @@ impl ReplicationWorker {
         let rep_region_opt = Self::get_region_for_rep(&raft, region_id);
 
         if let Some(rep_region) = &rep_region_opt {
-            match self.get_keyspace_id(region_id).map(|keyspace_id|  (keyspace_id, self.keyspaces.get(&keyspace_id))) {
+            match self
+                .get_keyspace_id(region_id)
+                .map(|keyspace_id| (keyspace_id, self.keyspaces.get(&keyspace_id)))
+            {
                 None => {
                     let err_msg = format!("{} handle_applied_admin: region not found", tag);
                     warn!("{}", &err_msg);
                     debug_assert!(false, "{}", &err_msg);
                 }
                 Some((keyspace_id, None)) => {
-                    let err_msg = format!("{} handle_applied_admin: keyspace not found: {}", tag, keyspace_id);
+                    let err_msg = format!(
+                        "{} handle_applied_admin: keyspace not found: {}",
+                        tag, keyspace_id
+                    );
                     warn!("{}", &err_msg);
                     debug_assert!(false, "{}", &err_msg);
                 }
