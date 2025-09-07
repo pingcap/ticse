@@ -336,6 +336,7 @@ impl ReplicationWorker {
             }
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
+                tikv_util::set_current_region(request.region_id);
                 let res = self.handle_register(request, conn_id);
                 self.handle_result(res, "register");
             }
@@ -344,10 +345,14 @@ impl ReplicationWorker {
                 conn_id,
                 initialized,
             } => {
+                let region_id = event.region_id;
+                tikv_util::set_current_region(region_id);
+
                 let res = self.handle_register_result(event, conn_id, initialized);
                 self.handle_result(res, "register_result");
             }
             CdcMsg::ScanLocksResult { region_id, locks } => {
+                tikv_util::set_current_region(region_id);
                 let res = self.handle_scan_locks_result(region_id, locks);
                 self.handle_result(res, "scan_locks_result");
             }
@@ -358,6 +363,7 @@ impl ReplicationWorker {
                 region_id,
                 region_events,
             } => {
+                tikv_util::set_current_region(region_id);
                 let res = self.handle_applied(region_id, region_events);
                 self.handle_result(res, "applied");
             }
@@ -366,6 +372,7 @@ impl ReplicationWorker {
                 region_version,
                 admin,
             } => {
+                tikv_util::set_current_region(region_id);
                 let res = self.handle_applied_admin(region_id, region_version, admin);
                 self.handle_result(res, "applied_admin");
             }
@@ -609,7 +616,10 @@ impl ReplicationWorker {
                 conn_id,
                 request_id,
                 region_id,
-            } => self.handle_deregister_region(conn_id, request_id, region_id),
+            } => {
+                tikv_util::set_current_region(region_id);
+                self.handle_deregister_region(conn_id, request_id, region_id)
+            }
         }
     }
 
@@ -1267,18 +1277,36 @@ impl ReplicationWorker {
         let rep_region_opt = Self::get_region_for_rep(&raft, region_id);
 
         if let Some(rep_region) = &rep_region_opt {
-            let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
-                let err_msg = format!("{} handle_applied_admin: region not found", tag);
-                debug_assert!(false, "{}", &err_msg);
-                return Err(box_err!("{}", err_msg));
-            };
-            let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
-            let pd_client = task_ctx.get_pd_client();
-            Self::report_region_to_rep_pd(&pd_client, rep_region.clone());
-            if admin.has_splits() {
-                let split = admin.get_splits();
-                for req in split.get_requests() {
-                    Self::report_region_to_rep_pd_by_id(&raft, &pd_client, req.get_new_region_id());
+            match self
+                .get_keyspace_id(region_id)
+                .map(|keyspace_id| (keyspace_id, self.keyspaces.get(&keyspace_id)))
+            {
+                None => {
+                    let err_msg = format!("{} handle_applied_admin: region not found", tag);
+                    warn!("{}", &err_msg);
+                    debug_assert!(false, "{}", &err_msg);
+                }
+                Some((keyspace_id, None)) => {
+                    let err_msg = format!(
+                        "{} handle_applied_admin: keyspace not found: {}",
+                        tag, keyspace_id
+                    );
+                    warn!("{}", &err_msg);
+                    debug_assert!(false, "{}", &err_msg);
+                }
+                Some((_, Some(task_ctx))) => {
+                    let pd_client = task_ctx.get_pd_client();
+                    Self::report_region_to_rep_pd(&pd_client, rep_region.clone());
+                    if admin.has_splits() {
+                        let split = admin.get_splits();
+                        for req in split.get_requests() {
+                            Self::report_region_to_rep_pd_by_id(
+                                &raft,
+                                &pd_client,
+                                req.get_new_region_id(),
+                            );
+                        }
+                    }
                 }
             }
         } else {
