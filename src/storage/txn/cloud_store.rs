@@ -9,7 +9,7 @@ use tikv_kv::{Snapshot, Statistics};
 use tikv_util::txn_debug;
 use txn_types::{
     is_short_value, Key, Lock, OldValue, TimeStamp, TsSet, Value, Write, WriteType,
-    SHORT_VALUE_MAX_LEN,
+    SHORT_VALUE_MAX_LEN, LockType,
 };
 
 use crate::storage::{
@@ -461,24 +461,25 @@ impl DeltaEntry {
                 old_value,
             } => {
                 assert!(
-                    lock.short_value.is_some(),
+                    lock.short_value.is_some() || lock.lock_type == LockType::Delete,
                     "lock value in cloud engine without short value; lock = {:?}, key = {}",
                     lock,
                     log_wrappers::Value::key(&raw_key)
                 );
-                if lock.short_value.as_ref().unwrap().len() > SHORT_VALUE_MAX_LEN {
+                let encoded_key = Key::from_raw(&raw_key).into_encoded();
+                if lock.short_value.as_ref().map(|v| v.len()).unwrap_or(0) > SHORT_VALUE_MAX_LEN {
                     let val = lock.short_value.take().unwrap();
                     let default_key = Key::from_raw(&raw_key).append_ts(lock.ts);
                     return TxnEntry::Prewrite {
                         default: (default_key.into_encoded(), val),
-                        lock: (raw_key, lock.to_bytes()),
+                        lock: (encoded_key, lock.to_bytes()),
                         old_value,
                     };
                 }
 
                 TxnEntry::Prewrite {
                     default: (vec![], vec![]),
-                    lock: (raw_key, lock.to_bytes()),
+                    lock: (encoded_key, lock.to_bytes()),
                     old_value,
                 }
             }

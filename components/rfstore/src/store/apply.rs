@@ -15,10 +15,10 @@ use std::{
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
-use engine_traits::{CF_WRITE, CF_LOCK};
+use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc, table::{InnerKey, memtable::WriteBatchEntry},
+    encode_extra_txn_status_key, encryption_key_from_shard_properties, get_shard_property, mvcc, table::{InnerKey, memtable::WriteBatchEntry},
     util::PropertiesHelper, ChangeSet, Engine, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
     ENCRYPTION_META_KEY, EXTRA_CF, LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, WRITE_CF,
 };
@@ -29,8 +29,8 @@ use kvproto::{
     metapb::{PeerRole, Region},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, AdminResponse, BatchSplitRequest, BatchSplitResponse,
-        ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
-        Request, DeleteRequest, PutRequest, CmdType,
+        ChangePeerRequest, CmdType, DeleteRequest, PutRequest, RaftCmdRequest, RaftCmdResponse,
+        RaftRequestHeader, RaftResponseHeader, Request,
     },
 };
 use log_wrappers::Value;
@@ -42,12 +42,15 @@ use raft::{
     StateRole,
 };
 use raft_proto::eraftpb;
-use raftstore::{coprocessor::{Cmd, CmdBatch, CoprocessorHost, Coprocessor}, store::{
-    fsm::{metrics::*, ChangeObserver, ObserverType,},
-    metrics::*,
-    util,
-    util::{ChangePeerI, ConfChangeKind},
-}, coprocessor::{ObserveHandle, CmdObserveInfo}};
+use raftstore::{
+    coprocessor::{Cmd, CmdBatch, CmdObserveInfo, Coprocessor, CoprocessorHost, ObserveHandle},
+    store::{
+        fsm::{metrics::*, ChangeObserver, ObserverType},
+        metrics::*,
+        util,
+        util::{ChangePeerI, ConfChangeKind},
+    },
+};
 use rand::Rng;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
@@ -60,7 +63,7 @@ use tikv_util::{
     warn,
 };
 use time::Timespec;
-use txn_types::{LockType, Key};
+use txn_types::{Key, LockType, Write};
 
 use self::memory::MEMTRACE_APPLYS;
 use super::*;
@@ -173,13 +176,28 @@ pub struct NewSplitPeer {
 #[allow(clippy::large_enum_variant)]
 pub enum ExecResult {
     ChangePeer(ChangePeer),
-    SplitRegion { regions: Vec<Region> },
-    DeleteRange { ranges: Vec<Range> },
+    SplitRegion {
+        regions: Vec<Region>,
+    },
+    DeleteRange {
+        ranges: Vec<Range>,
+    },
     UnsafeDestroy,
-    PrepareMerge { region: Region },
-    CommitMerge {index: u64, region: Region, source: Region },
-    RollbackMerge { region: Region, commit: u64 },
-    RestoreShard { cs: kvenginepb::ChangeSet },
+    PrepareMerge {
+        region: Region,
+    },
+    CommitMerge {
+        index: u64,
+        region: Region,
+        source: Region,
+    },
+    RollbackMerge {
+        region: Region,
+        commit: u64,
+    },
+    RestoreShard {
+        cs: kvenginepb::ChangeSet,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -848,7 +866,10 @@ impl Applier {
                 }
             }
             if !check_in_region_worker {
-                return (Cmd::new(index, term, req, err_resp(err, ctx.exec_log_term)), ApplyResult::None);
+                return (
+                    Cmd::new(index, term, req, err_resp(err, ctx.exec_log_term)),
+                    ApplyResult::None,
+                );
             }
         }
         let res = if req.has_admin_request() {
@@ -914,11 +935,7 @@ impl Applier {
         let response = cmd.response.clone();
         cmd_batch.push(&self.observe_info, self.region_id(), cmd);
         if let Some(host) = &ctx.coprocessor_host {
-            host.on_flush_applied_cmd_batch(
-                cmd_batch.level,
-                vec![cmd_batch],
-                &ctx.engine,
-            );
+            host.on_flush_applied_cmd_batch(cmd_batch.level, vec![cmd_batch], &ctx.engine);
         }
         if let Some(cmd_cb) = cmd_cb {
             cmd_cb.invoke_with_response(response);
@@ -1265,7 +1282,11 @@ impl Applier {
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
-            ApplyResult::Res(ExecResult::CommitMerge { index: ctx.exec_log_index, region, source }),
+            ApplyResult::Res(ExecResult::CommitMerge {
+                index: ctx.exec_log_index,
+                region,
+                source,
+            }),
         ))
     }
 
@@ -1861,15 +1882,9 @@ impl Applier {
         let ChangeObserver { region_id, ty } = cmd;
 
         let is_stale_cmd = match ty {
-            ObserverType::Cdc(ObserveHandle { id, .. }) => {
-                self.observe_info.cdc_id.id > id
-            }
-            ObserverType::Rts(ObserveHandle { id, .. }) => {
-                self.observe_info.rts_id.id > id
-            }
-            ObserverType::Pitr(ObserveHandle { id, .. }) => {
-                self.observe_info.pitr_id.id > id
-            }
+            ObserverType::Cdc(ObserveHandle { id, .. }) => self.observe_info.cdc_id.id > id,
+            ObserverType::Rts(ObserveHandle { id, .. }) => self.observe_info.rts_id.id > id,
+            ObserverType::Pitr(ObserveHandle { id, .. }) => self.observe_info.pitr_id.id > id,
         };
         if is_stale_cmd {
             notify_stale_req_with_msg(
@@ -1891,17 +1906,21 @@ impl Applier {
             false, // check_conf_ver
             true,  // check_ver
             true,  // include_region
-        ).and_then(|_| {
-            ctx.engine.get_shard(region_id).map(|s| s.new_snap_access())
+        )
+        .and_then(|_| {
+            ctx.engine
+                .get_shard(region_id)
+                .map(|s| s.new_snap_access())
                 .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
         }) {
-            Ok(s) => {
-                ReadResponse {
-                    response: Default::default(),
-                    snapshot: Some(RegionSnapshot::from_snapshot(s, Some(Arc::new(self.region.clone())))),
-                    txn_extra_op: TxnExtraOp::Noop,
-                }
-            }
+            Ok(s) => ReadResponse {
+                response: Default::default(),
+                snapshot: Some(RegionSnapshot::from_snapshot(
+                    s,
+                    Some(Arc::new(self.region.clone())),
+                )),
+                txn_extra_op: TxnExtraOp::Noop,
+            },
             Err(e) => {
                 // Return error if epoch not match
                 cb.invoke_read(ReadResponse {
@@ -1990,7 +2009,11 @@ impl Applier {
             ApplyMsg::ResumeTxnFile(commit_index) => {
                 self.handle_resume_txn_file(ctx, commit_index);
             }
-            ApplyMsg::Change { cmd, region_epoch, cb } => {
+            ApplyMsg::Change {
+                cmd,
+                region_epoch,
+                cb,
+            } => {
                 self.handle_change(ctx, cmd, region_epoch, cb);
             }
         }
@@ -2538,7 +2561,7 @@ pub struct ApplyContext {
 
 impl ApplyContext {
     pub fn new(
-        engine: kvengine::Engine, 
+        engine: kvengine::Engine,
         router: Option<RaftRouter>,
         coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
     ) -> Self {
@@ -2751,26 +2774,62 @@ mod memtrace {
 
 fn to_request(cf: &str, entry: &WriteBatchEntry, buf: &[u8]) -> Request {
     let key = match cf {
-        CF_WRITE => Key::from_raw(entry.key(buf)).append_ts(entry.version.into()).into_encoded(),
+        CF_WRITE => Key::from_raw(entry.key(buf))
+            .append_ts(entry.version.into())
+            .into_encoded(),
         CF_LOCK => Key::from_raw(entry.key(buf)).into_encoded(),
         _ => unreachable!(),
     };
     let val = entry.value(buf);
     let mut req = Request::default();
+
     if val.is_empty() {
-        let mut del_req = DeleteRequest::default();
-        del_req.set_cf(CF_WRITE.to_string());
-        del_req.set_key(key);
-        req.set_delete(del_req);
-        req.set_cmd_type(CmdType::Delete);
+        if cf == CF_WRITE {
+            let mut del_req = PutRequest::default();
+            let user_meta = entry.user_meta(buf);
+            let user_meta = UserMeta::from_slice(user_meta);
+            let write = Write::new(
+                txn_types::WriteType::Delete,
+                user_meta.start_ts.into(),
+                None,
+            );
+            del_req.set_cf(CF_WRITE.to_string());
+            del_req.set_key(key);
+            del_req.set_value(write.as_ref().to_bytes());
+            req.set_put(del_req);
+            req.set_cmd_type(CmdType::Put);
+        } else if cf == CF_LOCK {
+            let mut del_req = DeleteRequest::default();
+            del_req.set_cf(CF_LOCK.to_string());
+            del_req.set_key(key);
+            req.set_cmd_type(CmdType::Delete);
+            req.set_delete(del_req);
+        }
     } else {
-        let mut put_req = PutRequest::default();
-        put_req.set_cf(CF_WRITE.to_string());
-        put_req.set_key(key);
-        put_req.set_value(val.to_vec());
-        req.set_cmd_type(CmdType::Put);
-        req.set_put(put_req);
+        if cf == CF_WRITE {
+            let mut put_req = PutRequest::default();
+            let user_meta = entry.user_meta(buf);
+            let user_meta = UserMeta::from_slice(user_meta);
+            let write = Write::new(
+                txn_types::WriteType::Put,
+                user_meta.start_ts.into(),
+                Some(entry.value(buf).to_vec()),
+            );
+            put_req.set_cf(CF_WRITE.to_string());
+            put_req.set_key(key);
+            put_req.set_value(write.as_ref().to_bytes());
+            req.set_cmd_type(CmdType::Put);
+            req.set_put(put_req);
+        } else if cf == CF_LOCK {
+            let mut put_req = PutRequest::default();
+            put_req.set_cf(cf.to_string());
+            put_req.set_key(key);
+            put_req.set_value(val.to_vec());
+            req.set_cmd_type(CmdType::Put);
+            req.set_put(put_req);
+        }
     }
+
     req
 }
 
@@ -2798,7 +2857,7 @@ fn wb_to_requests(wb: &WriteBatch) -> Vec<Request> {
 
 pub(crate) fn is_index_key(key: &[u8]) -> bool {
     use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-    
+
     if key.len() < PREFIX_LEN {
         return false;
     }
