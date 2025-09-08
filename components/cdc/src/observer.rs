@@ -120,8 +120,6 @@ impl CmdObserver<kvengine::Engine> for CdcObserver {
             return;
         }
         let region_id = cmd_batches[0].region_id;
-        let mut region = Region::default();
-        region.mut_peers().push(Peer::default());
         // Create a snapshot here for preventing the old value was GC-ed.
         let snapshot = engine.get_shard(region_id).unwrap().new_snap_access();
         let get_old_value = move |key,
@@ -211,11 +209,12 @@ mod tests {
     use std::time::Duration;
 
     use engine_rocks::RocksEngine;
+    use kvengine::test_engine::new_test_engine;
     use kvproto::metapb::Region;
     use raftstore::coprocessor::RoleChange;
     use tikv::storage::kv::TestEngineBuilder;
     use tikv_util::{store::new_peer, worker::dummy_scheduler};
-    use txn_types::{TxnExtra, TxnExtraScheduler};
+    use txn_types::{TxnExtra, TxnExtraScheduler, ReqType};
 
     use super::*;
     use crate::CdcTxnExtraScheduler;
@@ -230,16 +229,16 @@ mod tests {
             ObserveHandle::new(),
             ObserveHandle::new(),
         );
-        let engine = TestEngineBuilder::new().build().unwrap().get_rocksdb();
+        let (engine, _) = new_test_engine();
 
-        let mut cb = CmdBatch::new(&observe_info, 0);
-        cb.push(&observe_info, 0, Cmd::default());
+        let mut cb = CmdBatch::new(&observe_info, 1);
+        cb.push(&observe_info, 1, Cmd::default());
         let size = cb.size();
-        <CdcObserver as CmdObserver<RocksEngine>>::on_flush_applied_cmd_batch(
+        <CdcObserver as CmdObserver<kvengine::Engine>>::on_flush_applied_cmd_batch(
             &observer,
             cb.level,
             &mut vec![cb],
-            &engine,
+            &engine.engine,
         );
         assert_eq!(memory_quota.in_use(), size);
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
@@ -253,13 +252,13 @@ mod tests {
         // Stop observing cmd
         observe_info.cdc_id.stop_observing();
         observe_info.pitr_id.stop_observing();
-        let mut cb = CmdBatch::new(&observe_info, 0);
-        cb.push(&observe_info, 0, Cmd::default());
-        <CdcObserver as CmdObserver<RocksEngine>>::on_flush_applied_cmd_batch(
+        let mut cb = CmdBatch::new(&observe_info, 1);
+        cb.push(&observe_info, 1, Cmd::default());
+        <CdcObserver as CmdObserver<kvengine::Engine>>::on_flush_applied_cmd_batch(
             &observer,
             cb.level,
             &mut vec![cb],
-            &engine,
+            &engine.engine,
         );
         match rx.recv_timeout(Duration::from_millis(10)) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -273,7 +272,7 @@ mod tests {
         region.mut_peers().push(new_peer(3, 3));
 
         let mut ctx = ObserverContext::new(&region);
-        observer.on_role_change(&mut ctx, &RoleChange::new_for_test(StateRole::Follower));
+        observer.on_role_change(&mut ctx, &RoleChange::new(StateRole::Follower));
         rx.recv_timeout(Duration::from_millis(10)).unwrap_err();
 
         let oid = ObserveId::new();
@@ -288,8 +287,6 @@ mod tests {
                 leader_id: 2,
                 prev_lead_transferee: raft::INVALID_ID,
                 vote: raft::INVALID_ID,
-                initialized: true,
-                peer_id: raft::INVALID_ID,
             },
         );
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
@@ -317,8 +314,6 @@ mod tests {
                 leader_id: raft::INVALID_ID,
                 prev_lead_transferee: 3,
                 vote: 3,
-                initialized: true,
-                peer_id: raft::INVALID_ID,
             },
         );
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
@@ -339,7 +334,7 @@ mod tests {
         };
 
         // No event if it changes to leader.
-        observer.on_role_change(&mut ctx, &RoleChange::new_for_test(StateRole::Leader));
+        observer.on_role_change(&mut ctx, &RoleChange::new(StateRole::Leader));
         rx.recv_timeout(Duration::from_millis(10)).unwrap_err();
 
         // unsubscribed fail if observer id is different.
@@ -348,13 +343,13 @@ mod tests {
         // No event if it is unsubscribed.
         let oid_ = observer.unsubscribe_region(1, oid).unwrap();
         assert_eq!(oid_, oid);
-        observer.on_role_change(&mut ctx, &RoleChange::new_for_test(StateRole::Follower));
+        observer.on_role_change(&mut ctx, &RoleChange::new(StateRole::Follower));
         rx.recv_timeout(Duration::from_millis(10)).unwrap_err();
 
         // No event if it is unsubscribed.
         region.set_id(999);
         let mut ctx = ObserverContext::new(&region);
-        observer.on_role_change(&mut ctx, &RoleChange::new_for_test(StateRole::Follower));
+        observer.on_role_change(&mut ctx, &RoleChange::new(StateRole::Follower));
         rx.recv_timeout(Duration::from_millis(10)).unwrap_err();
     }
 
@@ -371,21 +366,22 @@ mod tests {
             ObserveHandle::new(),
             ObserveHandle::new(),
         );
-        let mut cb = CmdBatch::new(&observe_info, 0);
-        cb.push(&observe_info, 0, Cmd::default());
+        let mut cb = CmdBatch::new(&observe_info, 1);
+        cb.push(&observe_info, 1, Cmd::default());
 
-        let engine = TestEngineBuilder::new().build().unwrap().get_rocksdb();
-        <CdcObserver as CmdObserver<RocksEngine>>::on_flush_applied_cmd_batch(
+        let (engine, _) = new_test_engine();
+        <CdcObserver as CmdObserver<kvengine::Engine>>::on_flush_applied_cmd_batch(
             &observer,
             cb.level,
             &mut vec![cb],
-            &engine,
+            &engine.engine,
         );
 
         txn_extra_scheduler.schedule(TxnExtra {
             old_values: Default::default(),
             one_pc: false,
-            allowed_in_flashback: false,
+            req_type: ReqType::Prewrite,
+            for_flashback: false,
         });
 
         match task_rx

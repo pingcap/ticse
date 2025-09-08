@@ -30,6 +30,7 @@ mod resolve;
 pub mod status_server;
 mod tikv_server;
 mod transport;
+pub mod mock_kv_engine;
 
 pub use status_server::{RestoreShardResponse, StatusServer, TruncateTsConfig};
 pub use tikv_server::*;

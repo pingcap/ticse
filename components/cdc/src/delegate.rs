@@ -1687,7 +1687,6 @@ mod tests {
                 TimeStamp::zero(),
                 0,
                 TimeStamp::zero(),
-                false,
             )
             .to_bytes();
             delegate.sink_txn_put(put, &mut rows_builder).unwrap();
@@ -1750,7 +1749,6 @@ mod tests {
                 TimeStamp::zero(),
                 0,
                 TimeStamp::zero(),
-                false,
             );
             // Only the key `a` is a normal write.
             if k != b'a' {
