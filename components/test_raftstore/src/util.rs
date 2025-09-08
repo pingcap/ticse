@@ -9,15 +9,15 @@ use std::{
     time::Duration,
 };
 
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use encryption_export::{
     data_key_manager_from_config, DataKeyManager, FileConfig, MasterKeyConfig,
 };
-use engine_rocks::{config::BlobRunMode, RocksEngine, RocksSnapshot, RocksStatistics};
+use engine_rocks::{config::BlobRunMode, RocksEngine, RocksSnapshot};
 use engine_test::raft::RaftTestEngine;
 use engine_traits::{
     CfNamesExt, Engines, Iterable, Peekable, RaftEngineDebug, RaftEngineReadOnly, TabletFactory,
-    CF_DEFAULT, CF_RAFT,
+    CF_DEFAULT, CF_LOCK, CF_RAFT,
 };
 use file_system::IoRateLimiter;
 use futures::executor::block_on;
@@ -27,7 +27,7 @@ use kvproto::{
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
     metapb::{self, RegionEpoch},
     raft_cmdpb::{
-        AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, CmdType,
+        AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, CmdType, CustomRequest,
         RaftCmdRequest, RaftCmdResponse, Request, StatusCmdType, StatusRequest,
     },
     raft_serverpb::{
@@ -39,7 +39,7 @@ use pd_client::PdClient;
 use protobuf::RepeatedField;
 use raft::eraftpb::ConfChangeType;
 use raftstore::{
-    store::{fsm::RaftRouter, *},
+    store::{fsm::RaftRouter, rlog::CustomBuilder, *},
     RaftRouterCompactedEventSender, Result,
 };
 use rand::RngCore;
@@ -50,13 +50,13 @@ use tikv::{
     config::*,
     server::KvEngineFactoryBuilder,
     storage::{
-        kv::{SnapContext, SnapshotExt},
+        kv::{Modify, SnapContext, SnapshotExt, WriteData},
         point_key_range, Engine, Snapshot,
     },
 };
 pub use tikv_util::store::{find_peer, new_learner_peer, new_peer};
 use tikv_util::{config::*, escape, time::ThreadReadId, worker::LazyWorker, HandyRwLock};
-use txn_types::Key;
+use txn_types::{Key, Lock, LockType, ReqType, WriteRef, WriteType};
 
 use crate::{Cluster, Config, RawEngine, ServerCluster, Simulator};
 
@@ -180,6 +180,295 @@ pub fn new_request(
     let mut req = new_base_request(region_id, epoch, read_quorum);
     req.set_requests(requests.into());
     req
+}
+
+pub fn modifies_to_requests(data: &mut WriteData) -> CustomRequest {
+    let builder = &mut rlog::CustomBuilder::new();
+    let modifies = std::mem::take(&mut data.modifies);
+    if let Some(txn_file_ref) = data.txn_file.take() {
+        builder.set_txn_file(&txn_file_ref);
+        return builder.build();
+    }
+    if data.extra.one_pc {
+        build_one_pc(builder, modifies);
+    } else {
+        info!(
+            "req type: {:?}, modifies: {:?}",
+            data.extra.req_type, modifies
+        );
+        match data.extra.req_type {
+            ReqType::PessimisticLock => build_pessimistic_lock(builder, modifies),
+            ReqType::Prewrite => build_prewrite(builder, modifies),
+            ReqType::Commit => build_commit(builder, modifies),
+            ReqType::PessimisticRollback => build_pessimistic_rollback(builder, modifies),
+            ReqType::CheckTxnStatus => build_check_txn_status(builder, modifies),
+            ReqType::CheckSecondaryLocks | ReqType::Rollback => build_rollback(builder, modifies),
+            ReqType::ResolveLock => build_resolve_lock(builder, modifies),
+            ReqType::Heartbeat => build_heartbeat(builder, modifies),
+            ReqType::Noop => {}
+        }
+    }
+    builder.build()
+}
+
+fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    builder.set_type(rlog::TYPE_PESSIMISTIC_LOCK);
+    for m in modifies {
+        match m {
+            Modify::PessimisticLock(key, lock) => {
+                let raw_key = key.into_raw().unwrap();
+                let val = lock.into_lock().to_bytes();
+                builder.append_lock(&raw_key, &val);
+            }
+            Modify::Put(CF_LOCK, key, val) => {
+                let raw_key = key.into_raw().unwrap();
+                builder.append_lock(&raw_key, &val);
+            }
+            _ => unreachable!("unexpected modify: {:?}", m),
+        }
+    }
+}
+
+fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
+    builder.set_type(rlog::TYPE_PREWRITE);
+
+    let mut default_vals = modifies
+        .iter_mut()
+        .filter_map(|m| {
+            if let Modify::Put(CF_DEFAULT, k, v) = m {
+                Some((k.to_raw().unwrap(), std::mem::take(v)))
+            } else {
+                None
+            }
+        })
+        .collect::<HashMap<_, _>>();
+
+    for m in modifies {
+        match m {
+            Modify::Put(CF_LOCK, key, mut val) => {
+                let raw_key = key.into_raw().unwrap();
+                if let Some(default_val) = default_vals.remove(&raw_key) {
+                    let mut lock = Lock::parse(&val).unwrap();
+                    lock.short_value = Some(default_val);
+                    val = lock.to_bytes();
+                }
+                builder.append_lock(&raw_key, &val);
+            }
+            Modify::Put(CF_DEFAULT, ..) => {}
+            _ => unreachable!("unexpected modify {:?}", m),
+        }
+    }
+}
+
+fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    builder.set_type(rlog::TYPE_COMMIT);
+    for m in modifies {
+        match m {
+            Modify::Put(CF_WRITE, key, _) => {
+                let commit_ts = key.decode_ts().unwrap();
+                let raw_key = key.into_raw().unwrap();
+                builder.append_commit(&raw_key, commit_ts.into_inner());
+                // value will be fetched during applying.
+            }
+            Modify::Delete(CF_LOCK, _) => {
+                // lock will be deleted during applying.
+            }
+            _ => unreachable!("unexpected modify: {:?}", m),
+        }
+    }
+}
+
+fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
+    builder.set_type(rlog::TYPE_ONE_PC);
+
+    let deleted_lock = modifies
+        .iter_mut()
+        .filter_map(|m| {
+            if let Modify::Delete(CF_LOCK, k) = m {
+                Some(std::mem::replace(k, Key::from_encoded(vec![])))
+            } else {
+                None
+            }
+        })
+        .collect::<HashSet<_>>();
+    let mut default_vals = modifies
+        .iter_mut()
+        .filter_map(|m| {
+            if let Modify::Put(CF_DEFAULT, k, v) = m {
+                Some((k.to_raw().unwrap(), std::mem::take(v)))
+            } else {
+                None
+            }
+        })
+        .collect::<HashMap<_, _>>();
+
+    for m in modifies {
+        match m {
+            Modify::Put(CF_WRITE, key, val) => {
+                let commit_ts = key.decode_ts().unwrap().into_inner();
+                let key = key.truncate_ts().unwrap();
+                let del_lock = deleted_lock.contains(&key);
+                let raw_key = key.into_raw().unwrap();
+                let write = WriteRef::parse(&val).unwrap();
+                let mut value = vec![];
+                if write.write_type == WriteType::Put {
+                    value = default_vals
+                        .remove(&raw_key)
+                        .unwrap_or_else(|| write.short_value.unwrap().to_vec());
+                }
+                let is_extra = write.write_type == WriteType::Lock;
+                let start_ts = write.start_ts.into_inner();
+                builder.append_one_pc(&raw_key, &value, is_extra, del_lock, start_ts, commit_ts);
+            }
+            Modify::Delete(CF_LOCK, _) | Modify::Put(CF_DEFAULT, ..) => {}
+            _ => unreachable!("unexpected modify: {:?}", m),
+        }
+    }
+}
+
+fn build_pessimistic_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    builder.set_type(rlog::TYPE_PESSIMISTIC_ROLLBACK);
+    for m in modifies {
+        match m {
+            Modify::Delete(CF_LOCK, key) => {
+                let raw_key = key.into_raw().unwrap();
+                builder.append_del_lock(&raw_key);
+            }
+            _ => unreachable!("unexpected modify: {:?}", m),
+        }
+    }
+}
+
+fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
+    builder.set_type(rlog::TYPE_ROLLBACK);
+
+    let mut deleted_locks = modifies
+        .iter_mut()
+        .filter_map(|m| {
+            if let Modify::Delete(CF_LOCK, k) = m {
+                Some(std::mem::replace(k, Key::from_encoded(vec![])))
+            } else {
+                None
+            }
+        })
+        .collect::<HashSet<_>>();
+
+    for m in modifies {
+        match m {
+            Modify::Put(CF_WRITE, key, _) => {
+                let start_ts = key.decode_ts().unwrap().into_inner();
+                let key = key.truncate_ts().unwrap();
+                let del_lock = deleted_locks.remove(&key);
+                let raw_key = key.into_raw().unwrap();
+                builder.append_rollback(&raw_key, start_ts, del_lock);
+            }
+            Modify::Delete(CF_LOCK, _) => {
+                // Lock deletion is carried on putting write.
+            }
+            Modify::Put(CF_LOCK, ..) => {
+                // The EXTRA_CF ensures no overlapped rollback and commit
+                // record, so we ignore them.
+            }
+            Modify::Delete(CF_WRITE, _) => {
+                // No need to collapse rollback write due to the EXTRA_CF.
+            }
+            _ => unreachable!("unexpected modify: {:?}", m),
+        }
+    }
+    // Non-pessimistic lock in a pessimistic transaction doesn't check write and
+    // rollback record during prewrite, so rollback record and lock may both
+    // exist. In this case, we delete the lock only.
+    for delete_only in deleted_locks {
+        let raw_key = delete_only.into_raw().unwrap();
+        builder.append_rollback(&raw_key, 0, true);
+    }
+}
+
+fn build_check_txn_status(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    let tp = match &modifies[0] {
+        Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
+            LockType::Pessimistic => rlog::TYPE_PESSIMISTIC_LOCK,
+            _ => rlog::TYPE_PREWRITE,
+        },
+        Modify::Delete(CF_LOCK, _) => {
+            if modifies.len() == 1 {
+                rlog::TYPE_PESSIMISTIC_ROLLBACK
+            } else {
+                rlog::TYPE_ROLLBACK
+            }
+        }
+        Modify::Put(CF_WRITE, ..) | Modify::Delete(CF_WRITE, ..) => rlog::TYPE_ROLLBACK,
+        _ => unreachable!("unexpected modifies: {:?}", modifies),
+    };
+    match tp {
+        rlog::TYPE_PESSIMISTIC_LOCK => build_pessimistic_lock(builder, modifies),
+        rlog::TYPE_PREWRITE => build_prewrite(builder, modifies),
+        rlog::TYPE_PESSIMISTIC_ROLLBACK => build_pessimistic_rollback(builder, modifies),
+        rlog::TYPE_ROLLBACK => build_rollback(builder, modifies),
+        _ => unreachable!(),
+    };
+}
+
+fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    // Group modifies by key.
+    let mut grouped = HashMap::<Vec<_>, Vec<_>>::default();
+    for m in modifies {
+        let k = m.key().to_raw().unwrap();
+        grouped.entry(k).or_default().push(m);
+    }
+    for (_, modifies) in grouped {
+        if modifies.len() == 2 {
+            if let Modify::Put(CF_WRITE, _, v) = &modifies[0] {
+                let write = WriteRef::parse(v).unwrap();
+                if write.write_type != WriteType::Rollback {
+                    assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
+                    builder.append_type(rlog::TYPE_COMMIT);
+                    build_commit(builder, modifies);
+                    continue;
+                }
+            }
+        }
+        builder.append_type(rlog::TYPE_ROLLBACK);
+        build_rollback(builder, modifies);
+    }
+    builder.set_type(rlog::TYPE_RESOLVE_LOCK);
+}
+
+fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    let tp = match &modifies[0] {
+        Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
+            LockType::Pessimistic => rlog::TYPE_PESSIMISTIC_LOCK,
+            _ => rlog::TYPE_PREWRITE,
+        },
+        _ => unreachable!("unexpected modifies: {:?}", modifies),
+    };
+    match tp {
+        rlog::TYPE_PESSIMISTIC_LOCK => build_pessimistic_lock(builder, modifies),
+        rlog::TYPE_PREWRITE => build_prewrite(builder, modifies),
+        _ => unreachable!(),
+    };
+}
+
+pub fn new_request_from_modifies(
+    region_id: u64,
+    epoch: RegionEpoch,
+    modifies: Vec<Modify>,
+    read_quorum: bool,
+) -> RaftCmdRequest {
+    let mut req = new_base_request(region_id, epoch, read_quorum);
+    let mut write_data = WriteData::from_modifies(modifies);
+    write_data.set_req_type(ReqType::Prewrite);
+    let custom_req = modifies_to_requests(&mut write_data);
+    req.set_custom_request(custom_req);
+    req
+}
+
+pub fn new_put_cmd_modify(key: &[u8], value: &[u8]) -> Modify {
+    Modify::Put(CF_DEFAULT, Key::from_raw(key), value.to_vec())
+}
+
+pub fn new_put_cf_cmd_modify(cf: &'static str, key: &[u8], value: &[u8]) -> Modify {
+    Modify::Put(cf, Key::from_raw(key), value.to_vec())
 }
 
 pub fn new_put_cmd(key: &[u8], value: &[u8]) -> Request {
@@ -364,6 +653,26 @@ pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback<RocksSnapshot>, mpsc::Receiver
                 is_write = true
             }
             CmdType::Invalid | CmdType::Prewrite => panic!("Invalid RaftCmdRequest: {:?}", cmd),
+        }
+    }
+    if cmd.has_custom_request() {
+        let cl = rlog::get_custom_log(&cmd).unwrap();
+        let tp = cl.get_type();
+        info!("custom log type: {:?}", tp);
+        match tp {
+            rlog::TYPE_ENGINE_META
+            | rlog::TYPE_PREWRITE
+            | rlog::TYPE_ONE_PC
+            | rlog::TYPE_ROLLBACK
+            | rlog::TYPE_PESSIMISTIC_LOCK
+            | rlog::TYPE_PESSIMISTIC_ROLLBACK
+            | rlog::TYPE_COMMIT
+            | rlog::TYPE_RESOLVE_LOCK
+            | rlog::TYPE_SWITCH_MEM_TABLE
+            | rlog::TYPE_TRIGGER_TRIM_OVER_BOUND
+            | rlog::TYPE_TRIGGER_MAJOR_COMPACTION
+            | rlog::TYPE_TXN_FILE_REF => is_write = true,
+            _ => {}
         }
     }
     assert!(is_read ^ is_write, "Invalid RaftCmdRequest: {:?}", cmd);
