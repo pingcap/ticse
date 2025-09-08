@@ -6,7 +6,7 @@ use std::{
 };
 
 use causal_ts::CausalTsProvider;
-use cdc::{CdcObserver, Delegate, FeatureGate, Task, Validate, recv_timeout};
+use cdc::{recv_timeout, CdcObserver, Delegate, Task, Validate};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::RocksEngine;
@@ -16,23 +16,24 @@ use grpcio::{
     Environment, MetadataBuilder,
 };
 use kvproto::{
-    cdcpb::{ChangeDataClient, ChangeDataEvent, ChangeDataRequest, create_change_data},
+    cdcpb::{create_change_data, ChangeDataClient, ChangeDataEvent, ChangeDataRequest},
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
     tikvpb::TikvClient,
 };
 use online_config::OnlineConfig;
-use raftstore::{coprocessor::CoprocessorHost, router::CdcRaftRouter};
+use raftstore::coprocessor::CoprocessorHost;
+use rfstore::CdcRaftRouter;
 use test_raftstore::*;
 use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
     server::DEFAULT_CLUSTER_ID,
-    storage::kv::LocalTablets,
+    // storage::kv::LocalTablets,  // Commented out - not available in CSE
 };
 use tikv_util::{
-    HandyRwLock,
     config::ReadableDuration,
     memory::MemoryQuota,
     worker::{Builder, LazyWorker, Runnable},
+    HandyRwLock,
 };
 use txn_types::TimeStamp;
 static INIT: Once = Once::new();
@@ -206,7 +207,7 @@ impl TestSuiteBuilder {
             let scheduler = worker.scheduler();
             let cdc_ob = cdc::CdcObserver::new(scheduler.clone(), memory_quota.clone());
             obs.insert(id, cdc_ob.clone());
-            sim.coprocessor_hosts.entry(id).or_default().push(Box::new(
+            sim.coprocessor_hooks.entry(id).or_default().push(Box::new(
                 move |host: &mut CoprocessorHost<RocksEngine>| {
                     cdc_ob.register_to(host);
                 },
@@ -231,8 +232,8 @@ impl TestSuiteBuilder {
                 cluster.cfg.storage.api_version(),
                 pd_cli.clone(),
                 worker.scheduler(),
-                CdcRaftRouter(raft_router),
-                LocalTablets::Singleton(cluster.engines[id].kv.clone()),
+                CdcRaftRouter::new(raft_router),
+                cluster.engines[id].kv.clone(), // Changed from LocalTablets::Singleton
                 cdc_ob,
                 cluster.store_metas[id].clone(),
                 cm.clone(),
@@ -305,7 +306,7 @@ impl TestSuite {
         req.set_region_epoch(self.get_context(region_id).take_region_epoch());
         // Enable batch resolved ts feature.
         req.mut_header()
-            .set_ticdc_version(FeatureGate::batch_resolved_ts().to_string());
+            .set_ticdc_version(pd_client::FeatureGate::batch_resolved_ts().to_string());
         req
     }
 

@@ -1341,7 +1341,7 @@ mod tests {
             loop {
                 match router.send_casual_msg(region_id, CasualMessage::ClearRegionSize) {
                     Ok(_) => continue,
-                    Err(RaftStoreError::Transport(DiscardReason::Full)) => break,
+                    Err(RfStoreError::Transport(rfstore::DiscardReason::Full)) => break,
                     _ => unreachable!(),
                 }
             }
@@ -1386,7 +1386,7 @@ mod tests {
         let pd_client = Arc::new(TestPdClient::new(0, true));
         let env = Arc::new(Environment::new(1));
         // let region_read_progress = store_meta.region_read_progress.clone();
-        // let security_mgr = Arc::new(SecurityManager::default());
+        let security_mgr = Arc::new(SecurityManager::default());
         // let store_resolver_gc_interval = Duration::from_secs(60);
         // let leader_resolver = LeadershipResolver::new(
         //     1,
@@ -1441,7 +1441,7 @@ mod tests {
         suite.run(Task::OpenConn { conn });
         suite.run(set_conn_version_task(
             conn_id,
-            FeatureGate::batch_resolved_ts(),
+            pd_client::FeatureGate::batch_resolved_ts(),
         ));
 
         let mut req_header = Header::default();
@@ -1751,9 +1751,9 @@ mod tests {
 
         for _ in 0..5 {
             if let Ok(Some(Task::Deregister(Deregister::Downstream {
-                                                err: Some(Error::Request(err)),
-                                                ..
-                                            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
+                err: Some(Error::Request(err)),
+                ..
+            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
             {
                 assert!(!err.has_server_is_busy());
             }
@@ -1777,7 +1777,7 @@ mod tests {
         suite.run(Task::OpenConn { conn });
 
         // Enable batch resolved ts in the test.
-        let version = FeatureGate::batch_resolved_ts();
+        let version = pd_client::FeatureGate::batch_resolved_ts();
         suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
@@ -1940,7 +1940,7 @@ mod tests {
         suite.run(Task::OpenConn { conn });
 
         // Enable batch resolved ts in the test.
-        let version = FeatureGate::batch_resolved_ts();
+        let version = pd_client::FeatureGate::batch_resolved_ts();
         suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
@@ -2044,7 +2044,7 @@ mod tests {
         suite.run(Task::OpenConn { conn });
 
         // Enable batch resolved ts in the test.
-        let version = FeatureGate::batch_resolved_ts();
+        let version = pd_client::FeatureGate::batch_resolved_ts();
         suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
@@ -2366,7 +2366,7 @@ mod tests {
             let conn = Conn::new(ConnId::default(), tx, String::new());
             let conn_id = conn.get_id();
             suite.run(Task::OpenConn { conn });
-            let version = FeatureGate::batch_resolved_ts();
+            let version = pd_client::FeatureGate::batch_resolved_ts();
             suite.run(set_conn_version_task(conn_id, version));
 
             for region_id in region_ids {
@@ -2428,7 +2428,7 @@ mod tests {
             &mut conn_rxs.get_mut(0).unwrap().drain(),
             Duration::from_millis(100),
         )
-            .unwrap_err();
+        .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2],
@@ -2442,7 +2442,7 @@ mod tests {
             &mut conn_rxs.get_mut(1).unwrap().drain(),
             Duration::from_millis(100),
         )
-            .unwrap_err();
+        .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2, 3],
@@ -2643,7 +2643,7 @@ mod tests {
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
         // Enable batch resolved ts in the test.
-        let version = FeatureGate::batch_resolved_ts();
+        let version = pd_client::FeatureGate::batch_resolved_ts();
         suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
@@ -2740,7 +2740,7 @@ mod tests {
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
 
-        let version = FeatureGate::batch_resolved_ts();
+        let version = pd_client::FeatureGate::batch_resolved_ts();
         suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();

@@ -35,7 +35,10 @@ use kvproto::{
 use protobuf::Message;
 use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
-use raftstore::store::{util, fsm::{ChangeObserver, new_read_index_request}};
+use raftstore::store::{
+    fsm::{new_read_index_request, ChangeObserver},
+    util,
+};
 use rand::{thread_rng, Rng};
 use schema::schema::StorageClass;
 use tikv_util::{
@@ -393,7 +396,11 @@ impl<'a> PeerMsgHandler<'a> {
         can_apply: bool,
     ) {
         if can_apply {
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::Change { cmd, region_epoch, cb, });
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
+                cmd,
+                region_epoch,
+                cb,
+            });
             return;
         }
 
@@ -417,8 +424,15 @@ impl<'a> PeerMsgHandler<'a> {
                     cb.invoke_read(resp);
                     return;
                 }
-                raft_router.significant_send(region_id, SignificantMsg::CaptureChange { 
-                    cmd, region_epoch, callback: cb, can_apply: true, });
+                raft_router.significant_send(
+                    region_id,
+                    SignificantMsg::CaptureChange {
+                        cmd,
+                        region_epoch,
+                        callback: cb,
+                        can_apply: true,
+                    },
+                );
             })),
             None,
         );

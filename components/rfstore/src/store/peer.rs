@@ -50,8 +50,8 @@ use raftstore::{
         util::{
             admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState,
             ChangePeerI, ConfChangeKind, Lease, LeaseState,
-        }, RegionReadProgress,
-        TxnExt,
+        },
+        RegionReadProgress, TxnExt,
     },
 };
 use rfengine::KV_ENGINE_META_KEY;
@@ -90,7 +90,6 @@ pub(crate) fn notify_stale_req(term: u64, cb: Callback, reason: &str) {
     let resp = cmd_resp::err_resp(Error::StaleCommand, term);
     cb.invoke_with_response(resp);
 }
-
 
 pub fn notify_stale_req_with_msg(term: u64, msg: String, cb: Callback) {
     let mut resp = cmd_resp::err_resp(Error::StaleCommand, term);
