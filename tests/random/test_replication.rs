@@ -373,6 +373,7 @@ fn test_random_replication() {
     assert_eq!(result.len(), 5);
 
     // Remove task.
+    info!("remove task");
     let remove_task_url = format!(
         "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id=1",
         worker_base_url
