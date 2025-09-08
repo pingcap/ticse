@@ -39,7 +39,7 @@ use resolved_ts::Resolver;
 pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
-use tikv_util::{config::ReadableDuration, error, info, warn, memory::MemoryQuota};
+use tikv_util::{config::ReadableDuration, error, info, memory::MemoryQuota, warn};
 use txn_types::TimeStamp;
 pub use worker::ReplicationWorker;
 

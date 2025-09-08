@@ -624,6 +624,24 @@ impl<K: PrewriteKind> Prewriter<K> {
             let need_min_commit_ts = secondaries.is_some() || self.try_one_pc;
             let prewrite_result =
                 prewrite(txn, reader, &props, m, secondaries, pessimistic_action).await;
+
+            // Debug for old_value probe
+            if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+                match &prewrite_result {
+                    Ok((ts, old_value)) => {
+                        let condition = !(need_min_commit_ts && ts.is_zero());
+                        println!(
+                            "[PROBE] Prewrite result: Ok(ts={}, old_value.resolved={}), need_min_commit_ts={}, condition={}",
+                            ts,
+                            old_value.resolved(),
+                            need_min_commit_ts,
+                            condition
+                        );
+                    }
+                    Err(e) => println!("[PROBE] Prewrite result: Err({:?})", e),
+                }
+            }
+
             match prewrite_result {
                 Ok((ts, old_value)) if !(need_min_commit_ts && ts.is_zero()) => {
                     if need_min_commit_ts && final_min_commit_ts < ts {
@@ -726,12 +744,16 @@ impl<K: PrewriteKind> Prewriter<K> {
                 },
             };
             let extra = TxnExtra {
-                old_values: self.old_values,
+                old_values: self.old_values.clone(),
                 // Set one_pc flag in TxnExtra to let CDC skip handling the resolver.
                 one_pc: self.try_one_pc,
                 req_type: ReqType::Prewrite,
                 for_flashback: false,
             };
+            // Probe hook for old_value testing (always compiled for test package)
+            if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+                tikv_kv::populate_old_values_probe_cache(&self.old_values, &[]);
+            }
             // Here the lock guards are taken and will be released after the write finishes.
             // If an error (KeyIsLocked or WriteConflict) occurs before, these lock guards
             // are dropped along with `txn` automatically.

@@ -3,7 +3,7 @@
 use std::{
     fmt, mem,
     sync::{
-        atomic::{AtomicU64, AtomicIsize, AtomicUsize, Ordering},
+        atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -249,7 +249,6 @@ impl Drop for MemoryLimiterGuard {
         self.limiter.release(self.request, true);
     }
 }
-
 
 #[derive(Debug)]
 pub struct MemoryQuotaExceeded;

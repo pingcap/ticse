@@ -1784,9 +1784,9 @@ pub mod tests {
 
         for _ in 0..5 {
             if let Ok(Some(Task::Deregister(Deregister::Downstream {
-                                                err: Some(Error::Request(err)),
-                                                ..
-                                            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
+                err: Some(Error::Request(err)),
+                ..
+            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
             {
                 assert!(!err.has_server_is_busy());
             }
@@ -2445,7 +2445,7 @@ pub mod tests {
             &mut conn_rxs.get_mut(0).unwrap().drain(),
             Duration::from_millis(100),
         )
-            .unwrap_err();
+        .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2],
@@ -2459,7 +2459,7 @@ pub mod tests {
             &mut conn_rxs.get_mut(1).unwrap().drain(),
             Duration::from_millis(100),
         )
-            .unwrap_err();
+        .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2, 3],

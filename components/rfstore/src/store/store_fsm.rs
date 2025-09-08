@@ -33,10 +33,10 @@ use raftstore::{
         RegionChangeReason,
     },
     store::{
-        RegionReadProgressRegistry,
         local_metrics::RaftMetrics,
         metrics::RaftEventDurationType,
         util::{self, is_initial_msg, is_region_initialized},
+        RegionReadProgressRegistry,
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
@@ -170,8 +170,7 @@ impl RaftBatchSystem {
         let readers = store_meta.lock().unwrap().readers.clone();
         for peer_fsm in &region_peers {
             let peer = peer_fsm.get_peer();
-            readers
-                .insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
+            readers.insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
         }
         let mut region_ids = Vec::with_capacity(region_peers.len());
         let mut store_ctx = StoreContext::new(RaftContext::new(ctx.clone()), store_meta);
@@ -242,8 +241,12 @@ impl RaftBatchSystem {
                 format!("apply-follower-{}", i - apply_pool_size)
             };
             let props = tikv_util::thread_group::current_properties();
-            let mut aw =
-                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver, Some(ctx.coprocessor_host.clone()));
+            let mut aw = ApplyWorker::new(
+                ctx.engines.kv.clone(),
+                ctx.router.clone(),
+                apply_receiver,
+                Some(ctx.coprocessor_host.clone()),
+            );
             let handle = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn_wrapper(move || {
@@ -324,7 +327,9 @@ impl RaftBatchSystem {
                 peer.peer.pending_merge_state = Some(local_state.get_merge_state().to_owned());
             }
             store_meta.region_map.put(region.clone());
-            store_meta.region_read_progress.insert(region.id, peer.peer.read_progress.clone());
+            store_meta
+                .region_read_progress
+                .insert(region.id, peer.peer.read_progress.clone());
             ctx.coprocessor_host.on_region_changed(
                 region,
                 RegionChangeEvent::Create,
@@ -357,14 +362,14 @@ pub struct StoreInfo {
     pub capacity: u64,
 }
 
-
 /// A trait that provide the meta information that can be accessed outside
 /// of raftstore.
 pub trait StoreRegionMeta: Send {
     fn store_id(&self) -> u64;
     fn reader(&self, region_id: u64) -> Option<ReadDelegate>;
     fn region_read_progress(&self) -> &RegionReadProgressRegistry;
-    //fn search_region(&self, start_key: &[u8], end_key: &[u8], visitor: impl FnMut(&Region));
+    // fn search_region(&self, start_key: &[u8], end_key: &[u8], visitor: impl
+    // FnMut(&Region));
 }
 
 pub struct StoreMeta {
@@ -412,7 +417,12 @@ impl StoreMeta {
         self.region_map.put(region.clone());
         self.readers
             .insert(region_id, ReadDelegate::from_peer(peer));
-        peer.set_region(self.cop_host.as_ref().unwrap(), &mut *self.readers.get_mut(&region.id).unwrap(), region, reason);
+        peer.set_region(
+            self.cop_host.as_ref().unwrap(),
+            &mut *self.readers.get_mut(&region.id).unwrap(),
+            region,
+            reason,
+        );
     }
 
     pub(crate) fn destroy_region(&mut self, region: &Region) {
@@ -1225,11 +1235,7 @@ impl<'a> StoreMsgHandler<'a> {
         if is_first_request {
             let mut store_meta = self.ctx.store_meta.lock().unwrap();
             // To void losing messages, either put it to pending_msg or force send.
-            if !store_meta
-                .region_map
-                .regions
-                .contains_key(&region_id)
-            {
+            if !store_meta.region_map.regions.contains_key(&region_id) {
                 // Save one pending message for a peer is enough, remove
                 // the previous pending message of this peer
                 store_meta
@@ -1297,7 +1303,15 @@ impl<'a> StoreMsgHandler<'a> {
         msg: &RaftMessage,
         _is_local_first: bool,
     ) -> Result<bool> {
-        if self.ctx.store_meta.lock().unwrap().region_map.get(region_id).is_some() {
+        if self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+            .is_some()
+        {
             return Ok(true);
         }
         let target = msg.get_to_peer();
@@ -1328,7 +1342,7 @@ impl<'a> StoreMsgHandler<'a> {
                 .region_read_progress
                 .insert(region_id, peer.peer.read_progress.clone());
         }
-        
+
         self.register(peer);
         self.ctx.global.router.send(region_id, PeerMsg::Start);
         Ok(true)
@@ -1362,10 +1376,11 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
-        self.ctx
-            .store_meta
-            .lock().unwrap()
-            .set_region(derived, &mut peer_fsm.peer, RegionChangeReason::Split);
+        self.ctx.store_meta.lock().unwrap().set_region(
+            derived,
+            &mut peer_fsm.peer,
+            RegionChangeReason::Split,
+        );
 
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx
@@ -1483,14 +1498,11 @@ impl<'a> StoreMsgHandler<'a> {
                 let mut store_meta = self.ctx.store_meta.lock().unwrap();
                 store_meta.region_map.put(new_region.clone());
                 let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
-                store_meta
-                    .readers
-                    .insert(new_region_id, read_delegate);
+                store_meta.readers.insert(new_region_id, read_delegate);
                 store_meta
                     .region_read_progress
                     .insert(new_region_id, new_peer.peer.read_progress.clone());
             }
-            
 
             new_peers.push(new_peer);
             self.ctx.global.router.send(new_region_id, PeerMsg::Start);
@@ -1502,7 +1514,8 @@ impl<'a> StoreMsgHandler<'a> {
                 if let Some(msg) = self
                     .ctx
                     .store_meta
-                    .lock().unwrap()
+                    .lock()
+                    .unwrap()
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
@@ -1649,7 +1662,8 @@ impl<'a> StoreMsgHandler<'a> {
     ) {
         self.ctx
             .store_meta
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .set_region(region.clone(), &mut peer_fsm.peer, reason);
         for peer in region.take_peers().into_iter() {
             if peer_fsm.peer.peer_id() == peer.get_id() {
@@ -1694,7 +1708,11 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         // Destroy read delegates.
-        self.ctx.store_meta.lock().unwrap().destroy_region(peer_fsm.peer.region());
+        self.ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .destroy_region(peer_fsm.peer.region());
 
         // Trigger region change observer
         self.ctx.global.coprocessor_host.on_region_changed(
@@ -1736,8 +1754,10 @@ impl<'a> StoreMsgHandler<'a> {
         let peer = self.get_peer(region_id);
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
-        peer_fsm.peer.handle_raft_ready(raft_ctx, Some(&mut *self.ctx.store_meta.lock().unwrap()));
-        
+        peer_fsm
+            .peer
+            .handle_raft_ready(raft_ctx, Some(&mut *self.ctx.store_meta.lock().unwrap()));
+
         self.maybe_apply(region_id)
     }
 
@@ -1750,7 +1770,8 @@ impl<'a> StoreMsgHandler<'a> {
         let regions = self
             .ctx
             .store_meta
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .region_map
             .scan_regions(start, end, 0, false)
             .into_iter()
@@ -1850,7 +1871,11 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::PrepareMerge { region } => {
                         self.on_prepare_merge_result(region);
                     }
-                    ExecResult::CommitMerge { index, region, source } => {
+                    ExecResult::CommitMerge {
+                        index,
+                        region,
+                        source,
+                    } => {
                         self.on_commit_merge_result(index, region, source);
                     }
                     ExecResult::RollbackMerge { region, commit } => {
@@ -1970,11 +1995,24 @@ impl<'a> StoreMsgHandler<'a> {
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
-        let source_read_progress = self.ctx.store_meta.lock().unwrap().region_read_progress.remove(source.get_id()).unwrap();
+        let source_read_progress = self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_read_progress
+            .remove(source.get_id())
+            .unwrap();
         peer_fsm.peer.read_progress.merge_safe_ts(
             source_read_progress.safe_ts(),
             merge_index,
-            self.ctx.store_meta.lock().unwrap().cop_host.as_ref().unwrap(),
+            self.ctx
+                .store_meta
+                .lock()
+                .unwrap()
+                .cop_host
+                .as_ref()
+                .unwrap(),
         );
 
         let tag = peer_fsm.peer.tag();
@@ -2033,7 +2071,14 @@ impl<'a> StoreMsgHandler<'a> {
         let region_id = cs.shard_id;
         let ver = cs.shard_ver;
 
-        let mut region = match self.ctx.store_meta.lock().unwrap().region_map.get(region_id) {
+        let mut region = match self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+        {
             Some(region) => region.clone(),
             None => return,
         };

@@ -1,6 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, sync::{Arc, Mutex}};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
 
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::RaftMessage};
 use raftstore::store::fsm::ChangeObserver;
@@ -207,7 +210,6 @@ fn send_command_impl(
     router.send(cmd)
 }
 
-
 /// A handle for cdc and pitr to schedule some command back to raftstore.
 pub trait CdcHandle: Clone + Send {
     fn capture_change(
@@ -218,11 +220,7 @@ pub trait CdcHandle: Clone + Send {
         callback: Callback,
     ) -> RaftStoreResult<()>;
 
-    fn check_leadership(
-        &self,
-        region_id: u64,
-        callback: Callback,
-    ) -> RaftStoreResult<()>;
+    fn check_leadership(&self, region_id: u64, callback: Callback) -> RaftStoreResult<()>;
 }
 
 impl<T: CdcHandle> CdcHandle for Arc<Mutex<T>> {
@@ -241,17 +239,12 @@ impl<T: CdcHandle> CdcHandle for Arc<Mutex<T>> {
         )
     }
 
-    fn check_leadership(
-        &self,
-        region_id: u64,
-        callback: Callback,
-    ) -> RaftStoreResult<()> {
+    fn check_leadership(&self, region_id: u64, callback: Callback) -> RaftStoreResult<()> {
         Mutex::lock(self)
             .unwrap()
             .check_leadership(region_id, callback)
     }
 }
-
 
 /// A wrapper of SignificantRouter that is specialized for implementing
 /// CdcHandle.
@@ -286,17 +279,12 @@ impl<T: RaftStoreRouter> CdcHandle for CdcRaftRouter<T> {
         Ok(())
     }
 
-    fn check_leadership(
-        &self,
-        region_id: u64,
-        callback: Callback,
-    ) -> RaftStoreResult<()> {
+    fn check_leadership(&self, region_id: u64, callback: Callback) -> RaftStoreResult<()> {
         self.0
             .significant_send(region_id, SignificantMsg::LeaderCallback(callback));
         Ok(())
     }
 }
-
 
 #[cfg(test)]
 mod tests {

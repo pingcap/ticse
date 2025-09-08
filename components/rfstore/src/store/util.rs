@@ -1,11 +1,12 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp,
     collections::{HashMap, VecDeque},
-    fmt, cmp,
+    fmt,
     fmt::{Debug, Display, Formatter},
     sync::{
-        atomic::{AtomicUsize, AtomicU64, Ordering::Relaxed, Ordering as AtomicOrdering},
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering, Ordering::Relaxed},
         Arc, Mutex, MutexGuard,
     },
     time::Duration,
@@ -18,9 +19,9 @@ use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
 use kvproto::{
-    metapb::{self, Peer, PeerRole, Region, RegionEpoch},
-    raft_cmdpb::RaftCmdRequest, 
     kvrpcpb::{self, LeaderInfo},
+    metapb::{self, Peer, PeerRole, Region, RegionEpoch},
+    raft_cmdpb::RaftCmdRequest,
 };
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -28,7 +29,7 @@ use slog::{Key, Record, Serializer};
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
-    debug, info, error,
+    debug, error, info,
     store::find_peer_by_id,
     sys::thread::Pid,
     time::{Instant, InstantExt},
@@ -37,9 +38,8 @@ use tikv_util::{
 use tokio::sync::Notify;
 
 use crate::{
-    CoprocessorHost,
-    store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_METAS},
-    Error, RaftRouter, Result,
+    store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_KEYS, SPLIT_FLAG_ENCRYPTION_METAS},
+    CoprocessorHost, Error, RaftRouter, Result,
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**

@@ -706,7 +706,8 @@ where
         // Create cdc.
         // let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
         // let cdc_scheduler = cdc_worker.scheduler();
-        // let txn_extra_scheduler = cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone());
+        // let txn_extra_scheduler =
+        // cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone());
 
         // self.engines
         //     .as_mut()
@@ -891,9 +892,9 @@ where
         }
 
         // Register cdc.
-        // let cdc_ob = cdc::CdcObserver::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
-        // cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-        // // Register cdc config manager.
+        // let cdc_ob = cdc::CdcObserver::new(cdc_scheduler.clone(),
+        // cdc_memory_quota.clone()); cdc_ob.register_to(self.coprocessor_host.
+        // as_mut().unwrap()); // Register cdc config manager.
         // cfg_controller.register(
         //     tikv::config::Module::Cdc,
         //     Box::new(CdcConfigManager(cdc_worker.scheduler())),
@@ -1141,8 +1142,8 @@ where
         }
 
         // Start CDC.
-        // let cdc_memory_quota = MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _);
-        // let cdc_endpoint = cdc::Endpoint::new(
+        // let cdc_memory_quota = MemoryQuota::new(self.config.cdc.sink_memory_quota.0
+        // as _); let cdc_endpoint = cdc::Endpoint::new(
         //     self.config.server.cluster_id,
         //     &self.config.cdc,
         //     self.config.storage.api_version(),
@@ -1190,8 +1191,8 @@ where
             server,
             node,
             importer,
-            //cdc_scheduler,
-            //cdc_memory_quota,
+            // cdc_scheduler,
+            // cdc_memory_quota,
             rsmeter_pubsub_service,
             backup_stream_scheduler,
         });

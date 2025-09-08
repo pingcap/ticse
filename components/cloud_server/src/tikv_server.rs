@@ -39,9 +39,10 @@ use kvengine::{
     limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
-    brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
-    import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
-    resource_usage_agent::create_resource_metering_pub_sub, kvrpcpb::ApiVersion,
+    brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
+    diagnosticspb_grpc::create_diagnostics, import_sstpb_grpc::create_import_sst,
+    kvrpcpb::ApiVersion, raft_serverpb::StoreIdent,
+    resource_usage_agent::create_resource_metering_pub_sub,
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
@@ -59,12 +60,11 @@ use raftstore::{
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
-    CdcRaftRouter,
     store::{
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE, BlackList, Engines, LocalReader,
         MetaChangeListener, PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg, PENDING_MSG_CAP,
     },
-    RaftRouter, ServerRaftStoreRouter,
+    CdcRaftRouter, RaftRouter, ServerRaftStoreRouter,
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
@@ -87,8 +87,9 @@ use tikv_kv::Engine;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
-    get_panic_region_count, mpsc,
+    get_panic_region_count,
     memory::MemoryQuota,
+    mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         disk::get_disk_capacity,
@@ -148,7 +149,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
-    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,  // used for cdc
+    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 }
 
 struct TikvEngines {
@@ -629,9 +630,7 @@ impl TikvServer {
         let engines = self.engines.as_mut().unwrap();
 
         // Create cdc.
-        let cdc_memory_quota = Arc::new(MemoryQuota::new(
-            self.config.cdc.sink_memory_quota.0 as _,
-        ));
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
         let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
         let cdc_scheduler = cdc_worker.scheduler();
         let txn_extra_scheduler =
