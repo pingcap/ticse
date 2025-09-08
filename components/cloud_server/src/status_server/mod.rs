@@ -79,7 +79,7 @@ use tikv::{
     storage::CloudStore,
 };
 use tikv_util::{
-    codec::bytes::decode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
@@ -2356,7 +2356,7 @@ impl StatusServer {
             }
         };
 
-        let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
+        let (start, mut end) = match (hex::decode(&start), hex::decode(&end)) {
             (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
             _ => {
                 return Ok(make_response(
@@ -2366,6 +2366,11 @@ impl StatusServer {
             }
         };
 
+        let start = encode_bytes(&start);
+        if end.is_empty() {
+            end.extend(GLOBAL_SHARD_END_KEY);
+        }
+        let end = encode_bytes(&end);
         match region_info_accessor.scan_regions(&start, &end, reverse, limit) {
             Ok(resp) => {
                 let body = if debug {
