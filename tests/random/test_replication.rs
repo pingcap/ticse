@@ -26,7 +26,6 @@ const KEYSPACE_ID: u32 = 1;
 #[test]
 fn test_random_replication() {
     init_logger();
-    set_log_level(slog::Level::Debug);
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
