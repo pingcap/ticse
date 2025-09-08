@@ -20,7 +20,12 @@ use kvengine::{
 };
 use raftstore::store::RaftRouter;
 use tikv::config::TikvConfig;
-use tikv_util::{debug, sys::SysQuota, HandyRwLock};
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableSize},
+    debug,
+    sys::SysQuota,
+    HandyRwLock,
+};
 
 use crate::{
     config::MockConfig, mock_store::gen_engine_store_server_helper, EngineStoreServer,
@@ -69,6 +74,9 @@ impl ClusterExt {
     ) -> (FFIHelperSet, TikvConfig) {
         // We must allocate on heap to avoid move.
         let inmem_fs = Arc::new(kvengine::dfs::InMemFs::new());
+        let mut ia_config = IaConfig::default();
+        ia_config.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(100));
+        ia_config.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(100));
         let proxy = Box::new(engine_store_ffi::ffi::RaftStoreProxy::new(
             AtomicU8::new(RaftProxyStatus::Idle as u8),
             key_mgr.clone(),
@@ -94,7 +102,7 @@ impl ClusterExt {
                 TxnChunkManagerConfig::default(),
             ),
             &PathBuf::from(""),
-            &IaConfig::default(),
+            &ia_config,
         ));
 
         let proxy_ref = proxy.as_ref();

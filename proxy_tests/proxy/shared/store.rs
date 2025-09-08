@@ -7,7 +7,7 @@ use proxy_server::config::{
 };
 use tikv::config::{TikvConfig, LAST_CONFIG_FILE};
 
-use crate::utils::v1::*;
+use crate::proxy::*;
 
 mod store {
     use super::*;

@@ -318,6 +318,19 @@ unsafe extern "C" fn ffi_set_pb_msg_by_bytes(
     }
 }
 
+unsafe extern "C" fn ffi_abort_pre_handle_snapshot(
+    _: *mut interfaces_ffi::EngineStoreServerWrap,
+    _: u64,
+    _: u64,
+) {
+}
+unsafe extern "C" fn ffi_release_pre_handled_snapshot(
+    _: *mut interfaces_ffi::EngineStoreServerWrap,
+    _: interfaces_ffi::RawVoidPtr,
+    _: interfaces_ffi::RawCppPtrType,
+) {
+}
+
 pub fn gen_engine_store_server_helper(
     wrap: Pin<&EngineStoreServerWrap>,
 ) -> EngineStoreServerHelper {
@@ -368,9 +381,9 @@ pub fn gen_engine_store_server_helper(
             fn_is_ps_empty: Some(ffi_mockps_is_ps_empty),
             fn_handle_purge_ps: Some(ffi_mockps_handle_purge_ps),
         },
-        fn_abort_pre_handle_snapshot: todo!(),
-        fn_release_pre_handled_snapshot: todo!(),
-        fn_get_lock_by_key: todo!(),
+        fn_abort_pre_handle_snapshot: Some(ffi_abort_pre_handle_snapshot),
+        fn_release_pre_handled_snapshot: Some(ffi_release_pre_handled_snapshot),
+        fn_get_lock_by_key: Some(ffi_get_lock_by_key),
     }
 }
 
