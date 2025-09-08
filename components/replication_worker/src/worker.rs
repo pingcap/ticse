@@ -1293,12 +1293,14 @@ impl ReplicationWorker {
                     debug_assert!(false, "{}", &err_msg);
                 }
                 Some((keyspace_id, None)) => {
-                    let err_msg = format!(
+                    // The keyspace is just removed.
+                    warn!(
                         "{} handle_applied_admin: keyspace not found: {}",
                         tag, keyspace_id
                     );
-                    warn!("{}", &err_msg);
-                    debug_assert!(false, "{}", &err_msg);
+                    debug_assert!(!self.region_delegates.contains_key(&region_id));
+                    // Still go on and sink error for safety.
+                    // TODO: return Ok(()).
                 }
                 Some((_, Some(task_ctx))) => {
                     let pd_client = task_ctx.get_pd_client();
