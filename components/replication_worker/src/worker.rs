@@ -585,13 +585,7 @@ impl ReplicationWorker {
                 delegate.handle_scan_locks(locks, snap_version);
             }
             Err(err) => {
-                delegate.handle_scan_locks_error(&err, snap_version);
-
-                let mut cdc_err = cdcpb::Error::default();
-                cdc_err
-                    .mut_server_is_busy()
-                    .set_reason(format!("scan locks failed: {:?}", err));
-                delegate.broadcast_error(cdc_err, &self.conns);
+                delegate.handle_scan_locks_error(&err, snap_version, &self.conns);
             }
         }
 

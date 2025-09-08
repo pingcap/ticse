@@ -287,14 +287,27 @@ impl RegionDelegate {
         }
     }
 
-    pub(crate) fn handle_scan_locks_error(&mut self, err: &Error, snap_version: SnapVersion) {
-        error!("{} handle_scan_locks: failed", self.tag(); "err" => ?err);
+    pub(crate) fn handle_scan_locks_error(
+        &mut self,
+        err: &Error,
+        snap_version: SnapVersion,
+        conns: &HashMap<ConnId, Conn>,
+    ) {
         if self
             .resolver
             .as_ref()
             .is_some_and(|r| r.is_pending_with_snap_version(snap_version))
         {
+            error!("{} handle_scan_locks: failed", self.tag(); "err" => ?err);
             self.resolver = None;
+
+            let mut cdc_err = cdcpb::Error::default();
+            cdc_err
+                .mut_server_is_busy()
+                .set_reason(format!("scan locks failed: {:?}", err));
+            self.broadcast_error(cdc_err, conns);
+        } else {
+            info!("{} handle_scan_locks: drop stale scan error", self.tag(); "snap_version" => snap_version, "err" => ?err);
         }
     }
 
