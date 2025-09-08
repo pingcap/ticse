@@ -309,7 +309,10 @@ impl<T: Simulator> Cluster<T> {
     }
 
     pub fn compact_data(&self) {
-        unimplemented!()
+        for engine in self.engines.values() {
+            let db = &engine.kv;
+            db.compact_range(CF_DEFAULT, None, None, false, 1).unwrap();
+        }
     }
 
     pub fn flush_data(&self) {
