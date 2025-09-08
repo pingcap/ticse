@@ -351,9 +351,7 @@ impl ReplicationWorker {
                 conn_id,
                 initialized,
             } => {
-                let region_id = event.region_id;
-                tikv_util::set_current_region(region_id);
-
+                tikv_util::set_current_region(event.region_id);
                 let res = self.handle_register_result(event, conn_id, initialized);
                 self.handle_result(res, "register_result");
             }
