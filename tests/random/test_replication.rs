@@ -17,7 +17,10 @@ use test_cloud_server::{
     tidb::ConnParams, TryWaiter,
 };
 use tidb_query_datatype::codec::table::encode_row_key;
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info, time::Instant};
+use tikv_util::{
+    codec::bytes::encode_bytes, config::ReadableDuration, info, logger::set_log_level,
+    time::Instant,
+};
 
 use crate::{test_tidb::*, *};
 
@@ -32,6 +35,7 @@ const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
 #[test]
 fn test_random_replication() {
     init_logger();
+    set_log_level(slog::Level::Debug);
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
