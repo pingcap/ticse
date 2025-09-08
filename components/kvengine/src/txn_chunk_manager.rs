@@ -32,6 +32,7 @@ use crate::{
     table,
     table::{
         file::{FdCache, InMemFile, LocalFile},
+        get_local_dir,
         sstable::BlockCache,
         txn_file::TxnChunk,
         TxnCtx, TxnFile, TxnFileId,
@@ -354,7 +355,8 @@ impl TxnChunkManagerCore {
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
         if !local_file_path.exists() {
-            let txn_file_tmp_path = local_file_path.join(Self::tmp_file_name(chunk_id));
+            let local_path = local_file_path.parent().unwrap();
+            let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(chunk_id, "write_local_chunk")?;
             fs::rename(&txn_file_tmp_path, &local_file_path)
@@ -474,8 +476,7 @@ impl TxnChunkManagerCore {
         if self.local_paths.is_empty() {
             return None;
         }
-        let idx = farmhash::fingerprint64(&txn_chunk_id.to_le_bytes()) as usize;
-        Some(&self.local_paths[idx % self.local_paths.len()])
+        Some(get_local_dir(&self.local_paths, txn_chunk_id))
     }
 
     // `encryption_key` is required only when `is_prepared` is false.
