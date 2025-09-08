@@ -737,8 +737,9 @@ impl WorkerScaler {
         let tasks = self
             .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap())
             .await;
-        let now_timestamp = chrono::Utc::now().timestamp();
+        info!("get task stats {:?} from {}", tasks, worker_pod_name);
 
+        let now_timestamp = chrono::Utc::now().timestamp();
         let mut worker_pod = locked_worker_pod.write().await;
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
     }
