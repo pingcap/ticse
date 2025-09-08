@@ -446,6 +446,16 @@ impl Service {
 }
 
 impl ChangeData for Service {
+    fn event_feed(
+        &mut self,
+        ctx: grpcio::RpcContext,
+        stream: grpcio::RequestStream<ChangeDataRequest>,
+        sink: grpcio::DuplexSink<ChangeDataEvent>,
+    ) {
+        info!("estlibshed connection v1!"; "ctx" => ?ctx.peer());
+        self.handle_event_feed(ctx, stream, sink);
+    }
+
     // ### Why `v2`
     // `v2` is expected to resolve this problem: clients version is higher than
     // server, In which case, `v1` compatibility check mechanism doesn't work.
@@ -464,6 +474,7 @@ impl ChangeData for Service {
         stream: RequestStream<ChangeDataRequest>,
         sink: DuplexSink<ChangeDataEvent>,
     ) {
+        info!("estlibshed connection!"; "ctx" => ?ctx.peer());
         self.handle_event_feed(ctx, stream, sink);
     }
 }
