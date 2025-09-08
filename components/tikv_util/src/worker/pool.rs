@@ -19,8 +19,8 @@ use futures::{
     future::{self, FutureExt},
     stream::StreamExt,
 };
-use prometheus::{IntGauge, IntCounter};
-use yatp::{Remote};
+use prometheus::{IntCounter, IntGauge};
+use yatp::Remote;
 
 use super::metrics::*;
 use crate::{

@@ -422,8 +422,8 @@ mod tests {
         }
 
         let snapshot = Arc::new(kv_engine.snapshot());
-        let mut cursor = new_old_value_cursor(&snapshot, CF_WRITE);
-        let mut default_cursor = new_old_value_cursor(&snapshot, CF_DEFAULT);
+        let mut cursor = new_old_value_cursor(&snapshot, engine_traits::CF_WRITE);
+        let mut default_cursor = new_old_value_cursor(&snapshot, engine_traits::CF_DEFAULT);
         let mut load_default = |use_default_cursor: bool| {
             if use_default_cursor {
                 let x = unsafe {
@@ -492,7 +492,7 @@ mod tests {
             let key = format!("zkey-{:0>3}", i).into_bytes();
             must_prewrite_put(&mut engine, &key, b"value", &key, 100);
             must_commit(&mut engine, &key, 100, 101);
-            kv_engine.flush_cf(CF_WRITE, true).unwrap();
+            kv_engine.flush_cf(engine_traits::CF_WRITE, true).unwrap();
         }
 
         let key = format!("zkey-{:0>3}", 0).into_bytes();

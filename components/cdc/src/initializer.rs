@@ -977,12 +977,12 @@ mod tests {
 
         must_prewrite_put(&mut engine, b"zkey", b"value", b"zkey", 100);
         must_commit(&mut engine, b"zkey", 100, 110);
-        for cf in &[CF_WRITE, CF_DEFAULT] {
+        for cf in &[engine_traits::CF_WRITE, engine_traits::CF_DEFAULT] {
             engine.kv_engine().unwrap().flush_cf(cf, true).unwrap();
         }
         must_prewrite_put(&mut engine, b"zkey", b"value", b"zkey", 150);
         must_commit(&mut engine, b"zkey", 150, 160);
-        for cf in &[CF_WRITE, CF_DEFAULT] {
+        for cf in &[engine_traits::CF_WRITE, engine_traits::CF_DEFAULT] {
             engine.kv_engine().unwrap().flush_cf(cf, true).unwrap();
         }
 
@@ -1030,7 +1030,7 @@ mod tests {
         // Incremental scan iterator shouldn't access the key because it's out of range.
         must_prewrite_put(&mut engine, &ka, b"value", &ka, 200);
         must_commit(&mut engine, &ka, 200, 210);
-        for cf in &[CF_WRITE, CF_DEFAULT] {
+        for cf in &[engine_traits::CF_WRITE, engine_traits::CF_DEFAULT] {
             let kv = engine.kv_engine().unwrap();
             kv.flush_cf(cf, true).unwrap();
         }
@@ -1039,14 +1039,14 @@ mod tests {
         // filter.
         must_prewrite_put(&mut engine, &km, b"value", &km, 100);
         must_commit(&mut engine, &km, 100, 110);
-        for cf in &[CF_WRITE, CF_DEFAULT] {
+        for cf in &[engine_traits::CF_WRITE, engine_traits::CF_DEFAULT] {
             let kv = engine.kv_engine().unwrap();
             kv.flush_cf(cf, true).unwrap();
         }
 
         must_prewrite_put(&mut engine, &ky, b"value", &ky, 200);
         must_commit(&mut engine, &ky, 200, 210);
-        for cf in &[CF_WRITE, CF_DEFAULT] {
+        for cf in &[engine_traits::CF_WRITE, engine_traits::CF_DEFAULT] {
             let kv = engine.kv_engine().unwrap();
             kv.flush_cf(cf, true).unwrap();
         }

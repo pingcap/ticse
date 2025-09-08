@@ -11,13 +11,16 @@ use std::{
 use crossbeam::channel::RecvTimeoutError;
 use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
-use raftstore::{coprocessor::CoprocessorHost, store::{
-    metrics::{
-        STORE_WRITE_RAFTDB_DURATION_HISTOGRAM, STORE_WRITE_SEND_DURATION_HISTOGRAM,
-        STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+use raftstore::{
+    coprocessor::CoprocessorHost,
+    store::{
+        metrics::{
+            STORE_WRITE_RAFTDB_DURATION_HISTOGRAM, STORE_WRITE_SEND_DURATION_HISTOGRAM,
+            STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+        },
+        util,
     },
-    util,
-}};
+};
 use rfengine::WriteBatch;
 use tikv_util::{
     debug, error, info,
