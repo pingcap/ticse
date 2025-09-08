@@ -560,6 +560,12 @@ impl CloudDeltaScanner {
                     || self.lock_iter.key() <= self.current_raw_key.as_slice()
                 {
                     let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
+                    // ignore pessimistic lock.
+                    if lock.lock_type == LockType::Pessimistic {
+                        self.lock_iter.next().await;
+                        continue;
+                    }
+
                     let lock_ts = lock.ts;
                     let entry = DeltaEntry::Lock {
                         lock,

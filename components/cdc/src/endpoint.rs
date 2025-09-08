@@ -23,13 +23,13 @@ use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
         Compatibility as ErrorCompatibility, DuplicateRequest as ErrorDuplicateRequest,
-        Error as EventError, Event, Event_oneof_event, ResolvedTs,
+        Error as EventError, ResolvedTs,
     },
     kvrpcpb::ApiVersion,
     metapb::Region,
 };
 use online_config::{ConfigChange, OnlineConfig};
-use pd_client::{Feature, PdClient};
+use pd_client::PdClient;
 use raftstore::coprocessor::{CmdBatch, ObserveId};
 use resolved_ts::{resolve_by_raft, LeadershipResolver};
 use rfstore::{router::CdcHandle, store::StoreRegionMeta};
@@ -380,7 +380,6 @@ impl Advance {
             let res = conn
                 .get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false);
-            info!("send resolved-ts"; "ts" => ts, "req_id" => ?req_id, "conn_id" => ?conn.get_id());
             handle_send_result(conn, res);
         };
 
@@ -851,7 +850,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
         let observed_range = downstream.observed_range.clone();
         let downstream_state = downstream.get_state();
-        let sched: Scheduler<Task> = self.scheduler.clone();
+        let sched = self.scheduler.clone();
         let scan_truncated = downstream.scan_truncated.clone();
 
         if let Err((err, downstream)) = delegate.subscribe(downstream) {
@@ -1278,17 +1277,18 @@ impl TxnExtraScheduler for CdcTxnExtraScheduler {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::ops::{Deref, DerefMut};
+pub mod tests {
+    use std::{ops::{Deref, DerefMut}, sync::{Arc, Mutex}};
 
     use engine_rocks::RocksEngine;
     use futures::executor::block_on;
     use kvproto::{
-        cdcpb::{ChangeDataRequestKvApi, Header},
+        cdcpb::{ChangeDataRequestKvApi, Header, Event, Event_oneof_event},
         errorpb::Error as ErrorHeader,
     };
+    use raftstore::store::{RegionReadProgressRegistry, fsm::ChangeObserver};
     use rfstore::{
-        errors::Error as RfStoreError,
+        errors::{Error as RfStoreError, Result as RaftStoreResult},
         router::{CdcRaftRouter, RaftRouter, RaftStoreRouter},
         store::{msg::CasualMessage, PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
     };
@@ -1302,17 +1302,68 @@ mod tests {
         worker::{dummy_scheduler, ReceiverWrapper},
     };
 
-    use super::*;
     use crate::{
         channel,
         delegate::{post_init_downstream, ObservedRange},
         recv_timeout,
     };
+    use super::*;
+
+    pub fn api_v2_key(raw_key: &[u8]) -> Vec<u8> {
+        use api_version::ApiV2;
+        let mut key = Vec::with_capacity(raw_key.len() + 4);
+        let keyspace = ApiV2::get_keyspace_prefix_by_id(1);
+        key.extend(&keyspace);
+        key.extend(raw_key);
+        key
+    }
+
+    #[derive(Clone)]
+    pub struct MockCdcRaftRouter {
+        router: CdcRaftRouter<RaftRouter>,
+        regions: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl MockCdcRaftRouter {
+        pub fn new(router: RaftRouter) -> Self {
+            Self {
+                router: CdcRaftRouter(router),
+                regions: Arc::default(),
+            }
+        }
+
+        pub fn add_region(&self, id: u64, _cap: usize) {
+            self.regions.lock().unwrap().push(id);
+        }
+    }
+
+    impl CdcHandle for MockCdcRaftRouter {
+        fn capture_change(
+            &self,
+            region_id: u64,
+            region_epoch: kvproto::metapb::RegionEpoch,
+            change_observer: ChangeObserver,
+            callback: rfstore::store::Callback,
+        ) -> RaftStoreResult<()> {
+            if !self.regions.lock().unwrap().contains(&region_id) {
+                return Err(RfStoreError::RegionNotFound(region_id, None));
+            }
+            self.router.capture_change(region_id, region_epoch, change_observer, callback)
+        }
+
+        fn check_leadership(
+            &self,
+            region_id: u64,
+            callback: rfstore::store::Callback,
+        ) -> RaftStoreResult<()> {
+            self.router.check_leadership(region_id, callback)
+        }
+    }
 
     struct TestEndpointSuite {
         // The order must ensure `endpoint` be dropped before other fields.
-        endpoint: Endpoint<CdcRaftRouter<RaftRouter>, StoreMeta>,
-        cdc_handle: CdcRaftRouter<RaftRouter>,
+        endpoint: Endpoint<MockCdcRaftRouter, StoreMeta>,
+        cdc_handle: MockCdcRaftRouter,
         task_rx: ReceiverWrapper<Task>,
         raft_rx: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
         store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
@@ -1323,6 +1374,7 @@ mod tests {
         // It's important to matain raft receivers in `raft_rxs`, otherwise all cases
         // need to drop `endpoint` and `rx` in order manually.
         fn add_region(&mut self, region_id: u64, cap: usize) {
+            self.cdc_handle.add_region(region_id, cap);
             // let rx = self.cdc_handle.add_region(region_id, cap);
             // self.raft_rxs.insert(region_id, rx);
             self.add_local_reader(region_id);
@@ -1335,21 +1387,10 @@ mod tests {
                 .readers
                 .insert(region_id, ReadDelegate::mock(region_id));
         }
-
-        fn fill_raft_rx(&self, region_id: u64) {
-            let router = &self.cdc_handle;
-            loop {
-                match router.send_casual_msg(region_id, CasualMessage::ClearRegionSize) {
-                    Ok(_) => continue,
-                    Err(RfStoreError::Transport(rfstore::DiscardReason::Full)) => break,
-                    _ => unreachable!(),
-                }
-            }
-        }
     }
 
     impl Deref for TestEndpointSuite {
-        type Target = Endpoint<CdcRaftRouter<RaftRouter>, StoreMeta>;
+        type Target = Endpoint<MockCdcRaftRouter, StoreMeta>;
         fn deref(&self) -> &Self::Target {
             &self.endpoint
         }
@@ -1379,23 +1420,23 @@ mod tests {
         let (raft_tx, raft_rx) = tikv_util::mpsc::unbounded();
         let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
         let raft_router = RaftRouter::new(raft_tx, store_tx);
-        let cdc_handle = CdcRaftRouter(raft_router.clone());
+        let cdc_handle = MockCdcRaftRouter::new(raft_router.clone());
         let mut store_meta = StoreMeta::new(0);
         store_meta.store_id = Some(1);
 
         let pd_client = Arc::new(TestPdClient::new(0, true));
         let env = Arc::new(Environment::new(1));
-        // let region_read_progress = store_meta.region_read_progress.clone();
+        let region_read_progress = store_meta.region_read_progress.clone();
         let security_mgr = Arc::new(SecurityManager::default());
-        // let store_resolver_gc_interval = Duration::from_secs(60);
-        // let leader_resolver = LeadershipResolver::new(
-        //     1,
-        //     pd_client.clone(),
-        //     env.clone(),
-        //     security_mgr.clone(),
-        //     region_read_progress,
-        //     store_resolver_gc_interval,
-        // );
+        let store_resolver_gc_interval = Duration::from_secs(60);
+        let leader_resolver = LeadershipResolver::new(
+            1,
+            pd_client.clone(),
+            env.clone(),
+            security_mgr.clone(),
+            region_read_progress,
+            store_resolver_gc_interval,
+        );
 
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let ep = Endpoint::new(
@@ -1421,6 +1462,7 @@ mod tests {
             task_rx,
             raft_rx,
             store_rx,
+            leader_resolver: Some(leader_resolver),
         }
     }
 
@@ -1439,10 +1481,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-        suite.run(set_conn_version_task(
-            conn_id,
-            pd_client::FeatureGate::batch_resolved_ts(),
-        ));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
@@ -1720,14 +1758,9 @@ mod tests {
         // Fill the channel.
         suite.add_region(1 /* region id */, 1 /* cap */);
         // suite.fill_raft_rx(1);
-
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-        suite.run(set_conn_version_task(
-            conn_id,
-            semver::Version::new(0, 0, 0),
-        ));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
@@ -1775,10 +1808,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-
-        // Enable batch resolved ts in the test.
-        let version = pd_client::FeatureGate::batch_resolved_ts();
-        suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
@@ -1896,17 +1925,22 @@ mod tests {
             request: req,
             downstream,
         });
+
         // Drop CaptureChange message, it should cause scan task failure.
         let timeout = Duration::from_millis(100);
-        let _ = suite.raft_rx.recv_timeout(timeout).unwrap();
-        assert_eq!(suite.endpoint.capture_regions.len(), 3);
-        let task = suite.task_rx.recv_timeout(timeout).unwrap();
-        match task.unwrap() {
-            Task::Deregister(Deregister::Downstream { region_id, err, .. }) => {
-                assert_eq!(region_id, 101);
-                assert!(matches!(err, Some(Error::Other(_))), "{:?}", err);
+        // because next-gen all raft msg shares the same channel, we should drain msg for all regions.
+        for id in [1, 101] {
+            let (rid, _) = suite.raft_rx.recv_timeout(timeout).unwrap();
+            assert_eq!(rid, id);
+            assert_eq!(suite.endpoint.capture_regions.len(), 3);
+            let task = suite.task_rx.recv_timeout(timeout).unwrap();
+            match task.unwrap() {
+                Task::Deregister(Deregister::Downstream { region_id, err, .. }) => {
+                    assert_eq!(region_id, id);
+                    assert!(matches!(err, Some(Error::Other(_))), "{:?}", err);
+                }
+                other => panic!("unexpected task {:?}", other),
             }
-            other => panic!("unexpected task {:?}", other),
         }
     }
 
@@ -1938,10 +1972,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-
-        // Enable batch resolved ts in the test.
-        let version = pd_client::FeatureGate::batch_resolved_ts();
-        suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
@@ -2026,6 +2056,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "we do not support feature gate anymore"]
     fn test_feature_gate() {
         let cfg = CdcConfig {
             min_ts_interval: ReadableDuration(Duration::from_secs(60)),
@@ -2042,10 +2073,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-
-        // Enable batch resolved ts in the test.
-        let version = pd_client::FeatureGate::batch_resolved_ts();
-        suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
@@ -2138,10 +2165,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-        suite.run(set_conn_version_task(
-            conn_id,
-            semver::Version::new(4, 0, 5),
-        ));
 
         req.set_region_id(3);
         req.set_request_id(3);
@@ -2214,10 +2237,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-        suite.run(set_conn_version_task(
-            conn_id,
-            semver::Version::new(0, 0, 0),
-        ));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
@@ -2366,8 +2385,6 @@ mod tests {
             let conn = Conn::new(ConnId::default(), tx, String::new());
             let conn_id = conn.get_id();
             suite.run(Task::OpenConn { conn });
-            let version = pd_client::FeatureGate::batch_resolved_ts();
-            suite.run(set_conn_version_task(conn_id, version));
 
             for region_id in region_ids {
                 suite.add_region(region_id, 100);
@@ -2482,10 +2499,6 @@ mod tests {
         let conn_a = Conn::new(ConnId::default(), tx1, String::new());
         let conn_id_a = conn_a.get_id();
         suite.run(Task::OpenConn { conn: conn_a });
-        suite.run(set_conn_version_task(
-            conn_id_a,
-            semver::Version::new(0, 0, 0),
-        ));
 
         // Open conn b
         let (tx2, mut rx2) = channel::channel(ConnId::default(), 1, quota);
@@ -2493,10 +2506,6 @@ mod tests {
         let conn_b = Conn::new(ConnId::default(), tx2, String::new());
         let conn_id_b = conn_b.get_id();
         suite.run(Task::OpenConn { conn: conn_b });
-        suite.run(set_conn_version_task(
-            conn_id_b,
-            semver::Version::new(0, 0, 0),
-        ));
 
         // Register region 1 (epoch 2) at conn a.
         let mut req_header = Header::default();
@@ -2642,9 +2651,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-        // Enable batch resolved ts in the test.
-        let version = pd_client::FeatureGate::batch_resolved_ts();
-        suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
@@ -2739,9 +2745,6 @@ mod tests {
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
-
-        let version = pd_client::FeatureGate::batch_resolved_ts();
-        suite.run(set_conn_version_task(conn_id, version));
 
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
