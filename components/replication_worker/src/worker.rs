@@ -1284,7 +1284,7 @@ impl ReplicationWorker {
         let mut sink_err_requests: Vec<(RequestKey, cdc::Error)> = vec![];
 
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            debug!("{} handle_applied: region delegate not found, skip", tag);
+            info!("{} handle_applied: region delegate not found, skip", tag);
             return sink_err_requests;
         };
 
@@ -1294,7 +1294,7 @@ impl ReplicationWorker {
                     "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
                 continue;
             };
-            for (event, region_version) in &region_events.events {
+            'EVENTS_LOOP: for (event, region_version) in &region_events.events {
                 debug_assert_eq!(
                     *region_version, req_info.region_version,
                     "{} version not match: {:?}",
@@ -1327,8 +1327,11 @@ impl ReplicationWorker {
                     {
                         error!("{} handle_applied: send event failed: {:?}", tag, err;
                             "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
+                        // When channel is full, simply send error to TiCDC may lead to cascade
+                        // failure. Slow down would be better.
+                        // TODO: find a better way to handle sink error.
                         sink_err_requests.push((*req_key, cdc::Error::from(err)));
-                        break;
+                        break 'EVENTS_LOOP;
                     }
                 } else {
                     req_info.pending_events.push(event_to_send);
