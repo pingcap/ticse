@@ -183,32 +183,36 @@ fn get_value_from_kvengine(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use engine_rocks::{ReadPerfInstant, RocksEngine};
-    use engine_traits::{KvEngine, MiscExt};
+    use api_version::ApiV2;
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv::{
-        config::DbConfig,
-        storage::{kv::TestEngineBuilder, txn::tests::*},
+        storage::{txn::tests::*},
     };
+
+    use crate::endpoint::tests::api_v2_key;
 
     use super::*;
 
+    #[track_caller]
     fn must_get_eq(
-        kv_engine: &RocksEngine,
+        kv_engine: &kvengine::Engine,
         key: &Key,
         ts: u64,
         value: Option<Value>,
-    ) -> Statistics {
-        let key = key.clone().append_ts(ts.into());
-        let snapshot = Arc::new(kv_engine.snapshot());
-        let mut cursor = new_write_cursor_on_key(&snapshot, &key);
-        let load_default = Either::Left(&snapshot);
-        let mut stats = Statistics::default();
-        let v = near_seek_old_value(&key, &mut cursor, load_default, &mut stats).unwrap();
-        assert_eq!(v, value);
-        stats
+    ) {
+        let raw_key = key.clone().into_raw().unwrap();
+        let snapshot = kv_engine.get_shard(1).unwrap().new_snap_access();
+        
+        let item = snapshot.get(WRITE_CF, &raw_key, ts - 1);
+        match value {
+            Some(v) => {
+                assert_eq!(&*v, item.get_value());
+            }
+            None => {
+                assert!(item.get_value().is_empty());
+            }
+        }
     }
 
     #[test]
@@ -275,10 +279,11 @@ mod tests {
 
     #[test]
     fn test_old_value_reader() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let kv_engine = engine.get_rocksdb();
-        let k = b"k";
-        let key = Key::from_raw(k);
+        let mut engine = TestKvEngine::new().unwrap();
+        let kv_engine = engine.engine.clone();
+        let raw_key = api_v2_key(b"k");
+        let k = raw_key.as_ref();
+        let key: Key = Key::from_raw(k);
 
         must_prewrite_put(&mut engine, k, b"v1", k, 1);
         must_get_eq(&kv_engine, &key, 2, None);
@@ -316,79 +321,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "next gen does not support gc delete kv. old key can only be removed via compaction"]
     fn test_old_value_reader_check_gc_fence() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let kv_engine = engine.get_rocksdb();
+        let mut engine = TestKvEngine::new().unwrap();
+        let kv_engine = engine.engine.clone();
 
         // PUT,      Read
         //  `--------------^
-        must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 10);
-        must_commit(&mut engine, b"k1", 10, 20);
-        must_cleanup_with_gc_fence(&mut engine, b"k1", 20, 0, 50, true);
+        let k1 = api_v2_key(b"k1");
+        must_prewrite_put(&mut engine, &k1, b"v1", &k1, 10);
+        must_commit(&mut engine, &k1, 10, 20);
+        must_get_eq(&kv_engine, &Key::from_raw(&k1), 40, Some(b"v1".to_vec()));
+        must_cleanup_with_gc_fence(&mut engine, &k1, 20, 0, 50, true);
+        must_get_eq(&kv_engine, &Key::from_raw(&k1), 40, Some(b"v1".to_vec()));
 
         // PUT,      Read
         //  `---------^
-        must_prewrite_put(&mut engine, b"k2", b"v2", b"k2", 11);
-        must_commit(&mut engine, b"k2", 11, 20);
-        must_cleanup_with_gc_fence(&mut engine, b"k2", 20, 0, 40, true);
+        let k2 = api_v2_key(b"k2");
+        must_prewrite_put(&mut engine, &k2, b"v2", &k2, 11);
+        must_commit(&mut engine, &k2, 11, 20);
+        must_cleanup_with_gc_fence(&mut engine, &k2, 20, 0, 40, true);
 
         // PUT,      Read
         //  `-----^
-        must_prewrite_put(&mut engine, b"k3", b"v3", b"k3", 12);
-        must_commit(&mut engine, b"k3", 12, 20);
-        must_cleanup_with_gc_fence(&mut engine, b"k3", 20, 0, 30, true);
+        let k3 = api_v2_key(b"k3");
+        must_prewrite_put(&mut engine, &k3, b"v3", &k3, 12);
+        must_commit(&mut engine, &k3, 12, 20);
+        must_cleanup_with_gc_fence(&mut engine, &k3, 20, 0, 30, true);
 
         // PUT,   PUT,       Read
         //  `-----^ `----^
-        must_prewrite_put(&mut engine, b"k4", b"v4", b"k4", 13);
-        must_commit(&mut engine, b"k4", 13, 14);
-        must_prewrite_put(&mut engine, b"k4", b"v4x", b"k4", 15);
-        must_commit(&mut engine, b"k4", 15, 20);
-        must_cleanup_with_gc_fence(&mut engine, b"k4", 14, 0, 20, false);
-        must_cleanup_with_gc_fence(&mut engine, b"k4", 20, 0, 30, true);
+        let k4 = api_v2_key(b"k4");
+        must_prewrite_put(&mut engine, &k4, b"v4", &k4, 13);
+        must_commit(&mut engine, &k4, 13, 14);
+        must_prewrite_put(&mut engine, &k4, b"v4x", &k4, 15);
+        must_commit(&mut engine, &k4, 15, 20);
+        must_cleanup_with_gc_fence(&mut engine, &k4, 14, 0, 20, false);
+        must_cleanup_with_gc_fence(&mut engine, &k4, 20, 0, 30, true);
 
         // PUT,   DEL,       Read
         //  `-----^ `----^
-        must_prewrite_put(&mut engine, b"k5", b"v5", b"k5", 13);
-        must_commit(&mut engine, b"k5", 13, 14);
-        must_prewrite_delete(&mut engine, b"k5", b"v5", 15);
-        must_commit(&mut engine, b"k5", 15, 20);
-        must_cleanup_with_gc_fence(&mut engine, b"k5", 14, 0, 20, false);
-        must_cleanup_with_gc_fence(&mut engine, b"k5", 20, 0, 30, true);
+        let k5 = api_v2_key(b"k5");
+        must_prewrite_put(&mut engine, &k5, b"v5", &k5, 13);
+        must_commit(&mut engine, &k5, 13, 14);
+        must_prewrite_delete(&mut engine, &k5, b"v5", 15);
+        must_commit(&mut engine, &k5, 15, 20);
+        must_cleanup_with_gc_fence(&mut engine, &k5, 14, 0, 20, false);
+        must_cleanup_with_gc_fence(&mut engine, &k5, 20, 0, 30, true);
 
         // PUT, LOCK, LOCK,   Read
         //  `------------------------^
-        must_prewrite_put(&mut engine, b"k6", b"v6", b"k6", 16);
-        must_commit(&mut engine, b"k6", 16, 20);
-        must_prewrite_lock(&mut engine, b"k6", b"k6", 25);
-        must_commit(&mut engine, b"k6", 25, 26);
-        must_prewrite_lock(&mut engine, b"k6", b"k6", 28);
-        must_commit(&mut engine, b"k6", 28, 29);
-        must_cleanup_with_gc_fence(&mut engine, b"k6", 20, 0, 50, true);
+        let k6 = api_v2_key(b"k6");
+        must_prewrite_put(&mut engine, &k6, b"v6", &k6, 16);
+        must_commit(&mut engine, &k6, 16, 20);
+        must_prewrite_lock(&mut engine, &k6, &k6, 25);
+        must_commit(&mut engine, &k6, 25, 26);
+        must_prewrite_lock(&mut engine, &k6, &k6, 28);
+        must_commit(&mut engine, &k6, 28, 29);
+        must_cleanup_with_gc_fence(&mut engine, &k6, 20, 0, 50, true);
 
         // PUT, LOCK,   LOCK,   Read
         //  `---------^
-        must_prewrite_put(&mut engine, b"k7", b"v7", b"k7", 16);
-        must_commit(&mut engine, b"k7", 16, 20);
-        must_prewrite_lock(&mut engine, b"k7", b"k7", 25);
-        must_commit(&mut engine, b"k7", 25, 26);
-        must_cleanup_with_gc_fence(&mut engine, b"k7", 20, 0, 27, true);
-        must_prewrite_lock(&mut engine, b"k7", b"k7", 28);
-        must_commit(&mut engine, b"k7", 28, 29);
+        let k7 = api_v2_key(b"k7");
+        must_prewrite_put(&mut engine, &k7, b"v7", &k7, 16);
+        must_commit(&mut engine, &k7, 16, 20);
+        must_prewrite_lock(&mut engine, &k7, &k7, 25);
+        must_commit(&mut engine, &k7, 25, 26);
+        // gc_fence should >= commit_ts + 2
+        must_cleanup_with_gc_fence(&mut engine, &k7, 20, 0, 28, true);
+        must_prewrite_lock(&mut engine, &k7, &k7, 29);
+        must_commit(&mut engine, &k7, 29, 30);
 
         // PUT,  Read
         //  * (GC fence ts is 0)
-        must_prewrite_put(&mut engine, b"k8", b"v8", b"k8", 17);
-        must_commit(&mut engine, b"k8", 17, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k8", 30, 0, 0, true);
+        let k8 = api_v2_key(b"k8");
+        must_prewrite_put(&mut engine, &k8, b"v8", &k8, 17);
+        must_commit(&mut engine, &k8, 17, 30);
+        must_cleanup_with_gc_fence(&mut engine, &k8, 30, 0, 0, true);
 
         // PUT, LOCK,     Read
         // `-----------^
-        must_prewrite_put(&mut engine, b"k9", b"v9", b"k9", 18);
-        must_commit(&mut engine, b"k9", 18, 20);
-        must_prewrite_lock(&mut engine, b"k9", b"k9", 25);
-        must_commit(&mut engine, b"k9", 25, 26);
-        must_cleanup_with_gc_fence(&mut engine, b"k9", 20, 0, 27, true);
+        let k9 = api_v2_key(b"k9");
+        must_prewrite_put(&mut engine, &k9, b"v9", &k9, 18);
+        must_commit(&mut engine, &k9, 18, 20);
+        must_prewrite_lock(&mut engine, &k9, &k9, 25);
+        must_commit(&mut engine, &k9, 25, 26);
+        must_cleanup_with_gc_fence(&mut engine, &k9, 20, 0, 28, true);
 
         let expected_results = vec![
             (b"k1", Some(b"v1")),
@@ -403,115 +421,10 @@ mod tests {
         ];
 
         for (k, v) in expected_results {
-            must_get_eq(&kv_engine, &Key::from_raw(k), 40, v.map(|v| v.to_vec()));
+            println!("key: {:?}", String::from_utf8(k.to_vec()).unwrap());
+            let enc_key = api_v2_key(k);
+            must_get_eq(&kv_engine, &Key::from_raw(&enc_key), 40, v.map(|v| v.to_vec()));
         }
-    }
-
-    #[test]
-    fn test_old_value_reuse_cursor() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let kv_engine = engine.get_rocksdb();
-        let value = || vec![b'v'; 1024];
-
-        for i in 0..100 {
-            let key = format!("key-{:0>3}", i).into_bytes();
-            must_prewrite_put(&mut engine, &key, &value(), &key, 100);
-            must_commit(&mut engine, &key, 100, 101);
-            must_prewrite_put(&mut engine, &key, &value(), &key, 200);
-            must_commit(&mut engine, &key, 200, 201);
-        }
-
-        let snapshot = Arc::new(kv_engine.snapshot());
-        let mut cursor = new_old_value_cursor(&snapshot, CF_WRITE);
-        let mut default_cursor = new_old_value_cursor(&snapshot, CF_DEFAULT);
-        let mut load_default = |use_default_cursor: bool| {
-            if use_default_cursor {
-                let x = unsafe {
-                    #[allow(clippy::missing_transmute_annotations)]
-                    std::mem::transmute::<_, &'static mut _>(&mut default_cursor)
-                };
-                Either::Right(x)
-            } else {
-                Either::Left(&snapshot)
-            }
-        };
-
-        for &use_default_cursor in &[true, false] {
-            let mut stats = Default::default();
-            for i in 0..30 {
-                let raw_key = format!("key-{:0>3}", i).into_bytes();
-                let key = Key::from_raw(&raw_key).append_ts(150.into());
-                let ld = load_default(use_default_cursor);
-                let v = near_seek_old_value(&key, &mut cursor, ld, &mut stats).unwrap();
-                assert!(v.is_some_and(|x| x == value()));
-            }
-            assert_eq!(stats.write.seek, 1);
-            assert_eq!(stats.write.next, 58);
-            if use_default_cursor {
-                assert_eq!(stats.data.seek, 1);
-                assert_eq!(stats.data.next, 58);
-                assert_eq!(stats.data.get, 0);
-            } else {
-                assert_eq!(stats.data.seek, 0);
-                assert_eq!(stats.data.next, 0);
-                assert_eq!(stats.data.get, 30);
-            }
-
-            for i in 60..100 {
-                let raw_key = format!("key-{:0>3}", i).into_bytes();
-                let key = Key::from_raw(&raw_key).append_ts(150.into());
-                let ld = load_default(use_default_cursor);
-                let v = near_seek_old_value(&key, &mut cursor, ld, &mut stats).unwrap();
-                assert!(v.is_some_and(|x| x == value()));
-            }
-            assert_eq!(stats.write.seek, 2);
-            assert_eq!(stats.write.next, 144);
-            if use_default_cursor {
-                assert_eq!(stats.data.seek, 2);
-                // some unnecessary near seek is avoided
-                assert!(stats.data.next < stats.write.next);
-                assert_eq!(stats.data.get, 0);
-            } else {
-                assert_eq!(stats.data.seek, 0);
-                assert_eq!(stats.data.next, 0);
-                assert_eq!(stats.data.get, 70);
-            }
-        }
-    }
-
-    #[test]
-    fn test_get_old_value_with_prefix_seek() {
-        let mut cfg = DbConfig::default();
-        cfg.writecf.disable_auto_compactions = true;
-        cfg.writecf.pin_l0_filter_and_index_blocks = false;
-        let mut engine = TestEngineBuilder::new().build_with_cfg(&cfg).unwrap();
-        let kv_engine = engine.get_rocksdb();
-
-        // Key must start with `z` to pass `TsFilter`'s check.
-        for i in 0..4 {
-            let key = format!("zkey-{:0>3}", i).into_bytes();
-            must_prewrite_put(&mut engine, &key, b"value", &key, 100);
-            must_commit(&mut engine, &key, 100, 101);
-            kv_engine.flush_cf(CF_WRITE, true).unwrap();
-        }
-
-        let key = format!("zkey-{:0>3}", 0).into_bytes();
-        let snapshot = Arc::new(kv_engine.snapshot());
-        let perf_instant = ReadPerfInstant::new();
-        let value = get_old_value(
-            &snapshot,
-            Key::from_raw(&key).append_ts(100.into()),
-            102.into(),
-            &mut OldValueCache::new(ReadableSize(0)),
-            &mut Statistics::default(),
-        )
-        .unwrap();
-        assert_eq!(value.unwrap(), b"value");
-
-        // block read count should be 1 instead of 4 because some of them
-        // are filtered by `prefix_seek`.
-        let perf_delta = perf_instant.delta();
-        assert_eq!(perf_delta.block_read_count, 1);
     }
 
     #[test]

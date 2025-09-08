@@ -21,12 +21,12 @@ use kvproto::{
     tikvpb::TikvClient,
 };
 use online_config::OnlineConfig;
-use raftstore::{coprocessor::CoprocessorHost, router::CdcRaftRouter};
+use raftstore::coprocessor::CoprocessorHost;
+use rfstore::router::CdcRaftRouter;
 use test_raftstore::*;
 use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
     server::DEFAULT_CLUSTER_ID,
-    storage::kv::LocalTablets,
 };
 use tikv_util::{
     HandyRwLock,
@@ -232,7 +232,6 @@ impl TestSuiteBuilder {
                 pd_cli.clone(),
                 worker.scheduler(),
                 CdcRaftRouter(raft_router),
-                LocalTablets::Singleton(cluster.engines[id].kv.clone()),
                 cdc_ob,
                 cluster.store_metas[id].clone(),
                 cm.clone(),
@@ -303,9 +302,6 @@ impl TestSuite {
             ..Default::default()
         };
         req.set_region_epoch(self.get_context(region_id).take_region_epoch());
-        // Enable batch resolved ts feature.
-        req.mut_header()
-            .set_ticdc_version(FeatureGate::batch_resolved_ts().to_string());
         req
     }
 

@@ -2,6 +2,7 @@
 
 #![feature(box_patterns)]
 #![feature(assert_matches)]
+#![feature(impl_trait_in_assoc_type)]
 
 mod channel;
 mod config;
