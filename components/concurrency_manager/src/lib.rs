@@ -116,6 +116,19 @@ impl ConcurrencyManager {
         )
     }
 
+    /// This is ONLY used in tests, please do not use it elsewhere.
+    /// To create a new concurrency manager, please use `new_with_config`
+    /// instead.
+    pub fn new_for_test(latest_ts: TimeStamp) -> Self {
+        Self::new_with_config(
+            latest_ts,
+            DEFAULT_LIMIT_VALID_DURATION,
+            ActionOnInvalidMaxTs::Panic,
+            None,
+            DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+        )
+    }
+
     pub fn new_with_config(
         latest_ts: TimeStamp,
         limit_valid_duration: Duration,

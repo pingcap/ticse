@@ -1,0 +1,560 @@
+make build_dist_release
+make[1]: Entering directory '/data/nvme0n1/gl/code/cloud-storage-engine'
+make x-build-dist
+make[2]: Entering directory '/data/nvme0n1/gl/code/cloud-storage-engine'
+bash scripts/run-cargo.sh
+using etc/cargo.config.dist
++ cp etc/cargo.config.dist .cargo/config
++ set +x
++ [[ -n 1 ]]
++ [[ 1 != \0 ]]
++ rustup component add rust-src
+info: component 'rust-src' is up to date
++ cargo build --no-default-features --release --package=tikv-server --package=tikv-ctl --package=cse-ctl --package=tikv-worker '--features= pprof-fp jemalloc mem-profiling portable sse test-engine-kv-rocksdb test-engine-raft-raft-engine cloud-aws cloud-gcp cloud-azure' -Z build-std=core,std,alloc,proc_macro,test --target=x86_64-unknown-linux-gnu -Z unstable-options --out-dir=/data/nvme0n1/gl/code/cloud-storage-engine/target/release
+   Compiling tikv-jemalloc-sys v0.5.0+5.3.0
+   Compiling std v0.0.0 (/data/nvme0n1/gl/.rustup/toolchains/nightly-2023-12-28-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/std)
+   Compiling protobuf-src v1.1.0+21.5
+   Compiling grpcio-sys v0.10.3+1.44.0-patched
+   Compiling rustc-std-workspace-std v1.99.0 (/data/nvme0n1/gl/.rustup/toolchains/nightly-2023-12-28-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/rustc-std-workspace-std)
+   Compiling proc_macro v0.0.0 (/data/nvme0n1/gl/.rustup/toolchains/nightly-2023-12-28-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/proc_macro)
+   Compiling unicode-width v0.1.10
+   Compiling getopts v0.2.21
+   Compiling test v0.0.0 (/data/nvme0n1/gl/.rustup/toolchains/nightly-2023-12-28-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/test)
+   Compiling libc v0.2.161
+   Compiling cfg-if v1.0.0
+   Compiling serde v1.0.197
+   Compiling memchr v2.6.4
+   Compiling once_cell v1.20.2
+   Compiling log v0.4.19
+   Compiling smallvec v1.13.2
+   Compiling scopeguard v1.1.0
+   Compiling pin-project-lite v0.2.9
+   Compiling futures-core v0.3.28
+   Compiling slab v0.4.8
+   Compiling futures-io v0.3.28
+   Compiling itoa v1.0.6
+   Compiling futures v0.1.31
+   Compiling futures-sink v0.3.28
+   Compiling pin-utils v0.1.0
+   Compiling futures-task v0.3.28
+   Compiling hashbrown v0.14.3
+   Compiling equivalent v1.0.1
+   Compiling lazy_static v1.4.0
+   Compiling fnv v1.0.7
+   Compiling num-traits v0.2.19
+   Compiling tower-service v0.3.2
+   Compiling percent-encoding v2.1.0
+   Compiling ppv-lite86 v0.2.10
+   Compiling ryu v1.0.18
+   Compiling httparse v1.10.1
+   Compiling try-lock v0.2.2
+   Compiling httpdate v1.0.0
+   Compiling bitflags v1.3.2
+   Compiling foreign-types-shared v0.1.1
+   Compiling cfg-if v0.1.10
+   Compiling bitflags v2.5.0
+   Compiling typenum v1.16.0
+   Compiling matches v0.1.8
+   Compiling thiserror v1.0.44
+   Compiling base64 v0.13.0
+   Compiling iana-time-zone v0.1.57
+   Compiling mime v0.3.16
+   Compiling unicode-segmentation v1.3.0
+   Compiling openssl-probe v0.1.2
+   Compiling byteorder v1.5.0
+   Compiling hex v0.3.2
+   Compiling pin-project v1.0.11
+   Compiling itoa v0.4.8
+   Compiling memoffset v0.6.4
+   Compiling opaque-debug v0.3.0
+   Compiling cpuid-bool v0.1.2
+   Compiling ipnet v2.3.0
+   Compiling zeroize v1.6.0
+   Compiling either v1.6.1
+   Compiling hex v0.4.3
+   Compiling subtle v2.6.1
+   Compiling slog v2.5.2
+   Compiling xml-rs v0.8.0
+   Compiling shlex v0.1.1
+   Compiling memoffset v0.7.1
+   Compiling static_assertions v1.1.0
+   Compiling gimli v0.25.0
+   Compiling rustc-demangle v0.1.16
+   Compiling adler v1.0.2
+   Compiling futures-timer v3.0.2
+   Compiling arc-swap v0.4.8
+   Compiling nom v2.2.1
+   Compiling take_mut v0.2.2
+   Compiling lock_api v0.4.12
+   Compiling futures-channel v0.3.28
+   Compiling tracing-core v0.1.31
+   Compiling want v0.3.0
+   Compiling foreign-types v0.3.2
+   Compiling form_urlencoded v1.0.1
+   Compiling unicode-bidi v0.3.4
+   Compiling instant v0.1.12
+   Compiling crossbeam-utils v0.8.8
+   Compiling encoding_rs v0.8.29
+   Compiling crossbeam-utils v0.8.11 (https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d94)
+   Compiling crc32fast v1.4.0
+   Compiling thread_local v1.1.4
+   Compiling unicode-normalization v0.1.12
+   Compiling crossbeam-utils v0.7.2
+   Compiling farmhash v1.1.5
+   Compiling strum v0.20.0
+   Compiling spin v0.5.2
+   Compiling untrusted v0.7.1
+   Compiling base64 v0.21.2
+   Compiling untrusted v0.9.0
+   Compiling regex-syntax v0.8.0
+   Compiling spin v0.9.8
+   Compiling md5 v0.7.0
+   Compiling zstd-sys v2.0.10+zstd.1.5.6
+   Compiling miniz_oxide v0.4.4
+   Compiling fastrand v1.8.0
+   Compiling zerocopy v0.7.35
+   Compiling dyn-clone v1.0.4
+   Compiling remove_dir_all v0.5.2
+   Compiling rustc-serialize v0.3.25
+   Compiling hashbrown v0.9.1
+   Compiling bytemuck v1.14.3
+   Compiling anyhow v1.0.26
+   Compiling minimal-lexical v0.2.1
+   Compiling encoding_rs v0.8.29 (https://github.com/xiongjiwei/encoding_rs.git?rev=68e0bc5a72a37a78228d80cd98047326559cf43c#68e0bc5a)
+   Compiling fxhash v0.2.1
+   Compiling regex-automata v0.1.8
+   Compiling tower-layer v0.3.2
+   Compiling boolinator v2.4.0
+   Compiling simsimd v5.1.3
+   Compiling bitfield v0.13.2
+   Compiling smartstring v1.0.1
+   Compiling waker-fn v1.1.0
+   Compiling async-speed-limit v0.4.0
+   Compiling event-listener v2.5.3
+   Compiling parking v2.0.0
+   Compiling semver-parser v0.7.0
+   Compiling str-buf v1.0.5
+   Compiling cache-padded v1.1.1
+   Compiling if_chain v1.0.2
+   Compiling strum v0.24.1
+   Compiling itertools v0.10.0
+   Compiling raw-cpuid v10.2.0
+   Compiling link-cplusplus v1.0.9
+   Compiling object v0.26.2
+   Compiling aho-corasick v1.1.2
+   Compiling sync_wrapper v0.1.1
+   Compiling RustyXML v0.3.0
+   Compiling heck v0.3.1
+   Compiling slog-global v0.1.0 (https://github.com/breeswish/slog-global.git?rev=d592f88e4dbba5eb439998463054f1a44fbf17b9#d592f88e)
+   Compiling concurrent-queue v1.2.2
+   Compiling tracing v0.1.37
+   Compiling twox-hash v1.5.0
+   Compiling crossbeam-epoch v0.9.10 (https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d94)
+   Compiling futures-lite v1.12.0
+   Compiling equator v0.2.2
+   Compiling cxx v1.0.129
+   Compiling triomphe v0.1.5
+   Compiling half v2.4.1
+   Compiling tagptr v0.2.0
+   Compiling rustls-pemfile v1.0.3
+   Compiling bstr v0.2.17
+   Compiling semver v0.10.0
+   Compiling libm v0.2.11
+   Compiling crossbeam-channel v0.5.6
+   Compiling crossbeam-epoch v0.9.13
+   Compiling crossbeam-queue v0.3.5
+   Compiling nom v7.1.0
+   Compiling crc32c v0.6.4
+   Compiling c2-chacha v0.2.2
+   Compiling pdqselect v0.1.0
+   Compiling unchecked-index v0.2.2
+   Compiling safemem v0.3.2
+   Compiling ucd-trie v0.1.3
+   Compiling stable_deref_trait v1.2.0
+   Compiling arrayvec v0.7.6
+   Compiling rgb v0.8.32
+   Compiling quick-xml v0.26.0
+   Compiling str_stack v0.1.0
+   Compiling http-range-header v0.3.0
+   Compiling rustls-native-certs v0.6.3
+   Compiling same-file v1.0.5
+   Compiling lazycell v1.3.0
+   Compiling twoway v0.2.0
+   Compiling indexmap v1.6.2
+   Compiling aligned-vec v0.6.1
+   Compiling async-stream v0.3.3
+   Compiling atomic v0.5.0
+   Compiling generic-array v0.14.4
+   Compiling pest v2.1.3
+   Compiling doc-comment v0.3.1
+   Compiling idna v0.2.0
+   Compiling panic_hook v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/panic_hook)
+   Compiling indexmap v2.2.5
+   Compiling walkdir v2.3.1
+   Compiling pnet_base v0.22.0
+   Compiling usearch v2.15.3
+   Compiling crossbeam-skiplist v0.1.1
+   Compiling nom v5.1.3
+   Compiling async-stream v0.2.0
+   Compiling libloading v0.7.0
+   Compiling linked-hash-map v0.5.4
+   Compiling seahash v4.1.0
+   Compiling crossbeam-deque v0.8.2 (https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d94)
+   Compiling more-asserts v0.2.1
+   Compiling unicode-width v0.1.6
+   Compiling mur3 v0.1.0
+   Compiling crc64fast v0.1.0
+   Compiling num-format v0.4.4
+   Compiling rev_lines v0.2.1
+   Compiling semver v1.0.4
+   Compiling matchit v0.7.0
+   Compiling vec_map v0.8.1
+   Compiling strsim v0.8.0
+   Compiling matchit v0.5.0
+   Compiling ansi_term v0.12.1
+   Compiling num-integer v0.1.44
+   Compiling ordered-float v2.10.0
+   Compiling num-complex v0.3.0
+   Compiling num-complex v0.4.1
+   Compiling coprocessor_plugin_api v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/coprocessor_plugin_api)
+   Compiling textwrap v0.11.0
+   Compiling slog-async v2.6.0
+   Compiling rayon-core v1.12.0
+   Compiling crossbeam v0.8.1
+   Compiling linked_hash_set v0.1.4
+   Compiling tracing-futures v0.2.5
+   Compiling async-channel v1.6.1
+   Compiling utf8parse v0.2.0
+   Compiling futures-util v0.3.28
+   Compiling tokio-executor v0.1.10
+   Compiling keyed_priority_queue v0.4.1
+   Compiling vlog v0.1.4
+   Compiling cpufeatures v0.2.9
+   Compiling utf-8 v0.7.6
+   Compiling data-encoding v2.5.0
+   Compiling base64 v0.20.0
+   Compiling unsafe-libyaml v0.2.10
+   Compiling pem v1.1.1
+   Compiling termcolor v1.1.3
+   Compiling os_str_bytes v6.0.0
+   Compiling textwrap v0.15.1
+   Compiling strsim v0.10.0
+   Compiling humantime v2.1.0
+   Compiling num-iter v0.1.42
+   Compiling num-rational v0.3.0
+   Compiling num-bigint v0.4.3
+   Compiling async-lock v2.6.0
+   Compiling tokio-timer v0.2.13 (https://github.com/tikv/tokio?branch=tokio-timer-hotfix#e8ac149d)
+   Compiling num_cpus v1.13.1
+   Compiling parking_lot_core v0.9.10
+   Compiling getrandom v0.2.10
+   Compiling socket2 v0.4.7
+   Compiling signal-hook-registry v1.4.0
+   Compiling mio v0.8.5
+   Compiling openssl-sys v0.9.92
+   Compiling time v0.1.43
+   Compiling dirs-sys-next v0.1.2
+   Compiling parking_lot_core v0.8.3
+   Compiling libz-sys v1.1.22
+   Compiling digest v0.9.0
+   Compiling block-buffer v0.9.0
+   Compiling crypto-mac v0.10.0
+   Compiling atty v0.2.13
+   Compiling nix v0.24.3
+   Compiling procfs v0.12.0
+   Compiling mnt v0.3.1
+   Compiling cpu-time v1.0.0
+   Compiling page_size v0.4.2
+   Compiling procinfo v0.4.2 (https://github.com/tikv/procinfo-rs?rev=6599eb9dca74229b2c1fcc44118bef7eff127128#6599eb9d)
+   Compiling fs2 v0.4.3 (https://github.com/tikv/fs2-rs?branch=tikv#cd503764)
+   Compiling ring v0.16.20
+   Compiling lz4-sys v1.9.4
+   Compiling dirs-next v2.0.0
+   Compiling rand v0.4.6
+   Compiling rayon v1.8.0
+   Compiling tempfile v3.3.0
+   Compiling snappy-sys v0.1.0 (https://github.com/busyjay/rust-snappy.git?branch=static-link#8c12738b)
+   Compiling rand_core v0.6.2
+   Compiling parking_lot v0.11.1
+   Compiling parking_lot v0.12.0
+   Compiling sha2 v0.9.1
+   Compiling hmac v0.10.1
+   Compiling md-5 v0.9.1
+   Compiling ring v0.17.5
+   Compiling ahash v0.8.11
+   Compiling term v0.7.0
+   Compiling bzip2-sys v0.1.11+1.0.8
+   Compiling dashmap v4.0.2
+   Compiling num v0.3.0
+   Compiling memmap2 v0.5.3
+   Compiling uuid v1.2.2
+   Compiling ahash v0.7.8
+   Compiling error-code v2.3.0
+   Compiling nix v0.25.1
+   Compiling zstd-safe v5.0.2+zstd.1.5.2
+   Compiling polling v2.5.1
+   Compiling dashmap v6.1.0
+   Compiling quanta v0.11.1
+   Compiling filetime v0.2.14
+   Compiling lz4 v1.24.0
+   Compiling fslock v0.1.8
+   Compiling memmap2 v0.9.5
+   Compiling rand_chacha v0.3.0
+   Compiling getrandom v0.1.12
+   Compiling regex-automata v0.4.1
+   Compiling flate2 v1.0.11
+   Compiling net2 v0.2.37
+   Compiling iovec v0.1.4
+   Compiling libtitan_sys v0.0.1 (https://github.com/tikv/rust-rocksdb.git#2096b9a1)
+   Compiling inotify-sys v0.1.5
+   Compiling is-terminal v0.4.13
+   Compiling semver-parser v0.10.2
+   Compiling async-timer v1.0.0-beta.7
+   Compiling nix v0.26.4
+   Compiling findshlibs v0.10.1
+   Compiling pnet_sys v0.25.0
+   Compiling clap v2.34.0
+   Compiling signal-hook v0.3.14
+   Compiling dirs-next v1.0.2
+   Compiling dashmap v5.1.0
+   Compiling scheduled-thread-pool v0.2.7
+   Compiling addr2line v0.16.0
+   Compiling nix v0.18.0
+   Compiling rhai v1.10.1
+   Compiling zstd v0.11.2+zstd.1.5.2
+   Compiling quick_cache v0.6.9
+   Compiling hashbrown v0.12.0
+   Compiling rand v0.8.5
+   Compiling rand v0.3.23
+   Compiling async-io v1.10.0
+   Compiling rand_core v0.5.1
+   Compiling debugid v0.8.0
+   Compiling mio v0.6.23
+   Compiling inotify v0.7.1
+   Compiling inferno v0.11.21
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.6
+   Compiling tempdir v0.3.7
+   Compiling clap_lex v0.2.4
+   Compiling rand_isaac v0.3.0
+   Compiling filedescriptor v0.8.1
+   Compiling semver v0.11.0
+   Compiling clap v3.2.22
+   Compiling rust-crypto v0.2.36
+   Compiling digest v0.10.7
+   Compiling sct v0.7.0
+   Compiling symbolic-common v12.1.1
+   Compiling gag v1.0.0
+   Compiling rand_chacha v0.2.1
+   Compiling sha1 v0.10.6
+   Compiling symbolic-demangle v12.1.1
+   Compiling rand v0.7.3
+   Compiling num-rational v0.4.0
+   Compiling rustls-webpki v0.101.7
+   Compiling mio-extras v2.0.6
+   Compiling bytes v1.8.0
+   Compiling serde_json v1.0.104
+   Compiling chrono v0.4.26
+   Compiling url v2.2.2
+   Compiling serde_urlencoded v0.7.0
+   Compiling online_config v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/online_config)
+   Compiling uuid v0.8.2
+   Compiling serde_ignored v0.1.2
+   Compiling serde_path_to_error v0.1.5
+   Compiling serde-xml-rs v0.4.1
+   Compiling quick-xml v0.23.1
+   Compiling bincode v1.3.3
+   Compiling serde_with v1.4.0
+   Compiling ipnetwork v0.15.1
+   Compiling toml v0.5.7
+   Compiling serde-value v0.7.0
+   Compiling serde_yaml v0.9.32
+   Compiling secrecy v0.8.0
+   Compiling backtrace v0.3.61
+   Compiling fail v0.5.0
+   Compiling backoff v0.4.0
+   Compiling notify v4.0.17
+   Compiling openssl v0.10.57
+   Compiling pnet_datalink v0.23.1
+   Compiling rustls v0.21.11
+   Compiling num v0.4.0
+   Compiling http v0.2.9
+   Compiling tokio v1.24.2
+   Compiling protobuf v2.8.0 (https://github.com/pingcap/rust-protobuf?branch=v2.8#6642ebaa)
+   Compiling xorf v0.8.0 (https://github.com/youjiali1995/xorf?branch=0.8.0-custom-serde#96518a21)
+   Compiling arrow-buffer v53.1.0
+   Compiling prost v0.11.9
+   Compiling prost v0.12.1
+   Compiling fail v0.4.0
+   Compiling structopt v0.3.20
+   Compiling futures-executor v0.3.28
+   Compiling moka v0.9.8
+   Compiling treediff v4.0.3
+   Compiling schemars v0.8.16
+   Compiling regex v1.10.0
+   Compiling futures v0.3.28
+   Compiling json-patch v1.2.0
+   Compiling slog-term v2.8.1
+   Compiling slog-json v2.3.0
+   Compiling chrono-tz v0.5.3
+   Compiling http-body v0.4.5
+   Compiling tame-oauth v0.4.7
+   Compiling tame-gcs v0.10.0
+   Compiling k8s-openapi v0.18.0
+   Compiling tungstenite v0.19.0
+   Compiling env_logger v0.9.0
+   Compiling axum-core v0.3.4
+   Compiling axum-core v0.2.9
+   Compiling tower-http v0.4.0
+   Compiling rustyline v6.3.0
+   Compiling promptly v0.3.0
+   Compiling kvenginepb v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/kvenginepb)
+   Compiling rfenginepb v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/rfenginepb)
+   Compiling pprof v0.14.0
+   Compiling native-tls v0.2.7
+   Compiling cloud_encryption v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud_encryption)
+   Compiling tokio-util v0.7.8
+   Compiling tokio-native-tls v0.3.0
+   Compiling tokio-rustls v0.24.1
+   Compiling async-compression v0.3.14
+   Compiling tokio-io-timeout v1.2.0
+   Compiling tokio-openssl v0.6.1
+   Compiling tokio-stream v0.1.11
+   Compiling tokio-tungstenite v0.19.0
+   Compiling h2 v0.3.26
+   Compiling tower v0.4.13
+   Compiling tower-http v0.3.5
+   Compiling sysinfo v0.26.9 (https://github.com/tikv/sysinfo?branch=0.26-fix-cpu#5a1bcf08)
+   Compiling sysinfo v0.16.4
+   Compiling jsonpath_lib v0.3.0
+   Compiling hyper v0.14.26
+   Compiling hyper-tls v0.5.0
+   Compiling rusoto_credential v0.46.0 (https://github.com/tikv/rusoto?branch=cse#d6ffce88)
+   Compiling hyper-rustls v0.24.2
+   Compiling hyper-timeout v0.4.1
+   Compiling hyper-openssl v0.9.2
+   Compiling axum v0.6.18
+   Compiling axum v0.5.17
+   Compiling reqwest v0.11.1
+   Compiling rusoto_signature v0.46.0 (https://github.com/tikv/rusoto?branch=cse#d6ffce88)
+   Compiling rusoto_core v0.46.0 (https://github.com/tikv/rusoto?branch=cse#d6ffce88)
+   Compiling prometheus v0.13.0
+   Compiling oauth2 v4.1.0
+   Compiling rusoto_sts v0.46.0 (https://github.com/tikv/rusoto?branch=cse#d6ffce88)
+   Compiling rusoto_kms v0.46.0 (https://github.com/tikv/rusoto?branch=cse#d6ffce88)
+   Compiling rusoto_s3 v0.46.0 (https://github.com/tikv/rusoto?branch=cse#d6ffce88)
+   Compiling rusoto_mock v0.46.0 (https://github.com/tikv/rusoto?branch=cse#d6ffce88)
+   Compiling yatp v0.0.1 (https://github.com/tikv/yatp.git?branch=master#39cb4959)
+   Compiling raft-engine v0.3.0 (https://github.com/tikv/raft-engine.git#82f6da7b)
+   Compiling tonic v0.8.2
+   Compiling azure_core v0.1.0 (https://github.com/Azure/azure-sdk-for-rust#b3c53f4c)
+   Compiling kube-core v0.84.0
+   Compiling azure_identity v0.1.0 (https://github.com/Azure/azure-sdk-for-rust#b3c53f4c)
+   Compiling azure_storage v0.1.0 (https://github.com/Azure/azure-sdk-for-rust#b3c53f4c)
+   Compiling raft-engine-ctl v0.3.0 (https://github.com/tikv/raft-engine.git#82f6da7b)
+   Compiling kube-client v0.84.0
+   Compiling etcd-client v0.10.2 (https://github.com/pingcap/etcd-client?rev=14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e#14a6f873)
+   Compiling tonic v0.10.2
+   Compiling tonic v0.9.2
+   Compiling tikv-client v0.3.0 (https://github.com/tikv/client-rust.git?branch=cse#8f818737)
+   Compiling kube-runtime v0.84.0
+   Compiling librocksdb_sys v0.1.0 (https://github.com/tikv/rust-rocksdb.git#2096b9a1)
+   Compiling tikv-jemalloc-ctl v0.5.0
+   Compiling tikv-jemallocator v0.5.0
+   Compiling kube v0.84.0
+   Compiling tikv_alloc v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tikv_alloc)
+   Compiling collections v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/collections)
+   Compiling log_wrappers v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/log_wrappers)
+   Compiling protobuf-build v0.15.1
+   Compiling raft-proto v0.7.0 (https://github.com/tikv/raft-rs?branch=master#2fbeee5b)
+   Compiling kvproto v0.0.2 (https://github.com/tidbcloud/kvproto.git?branch=release-7.5-serverless#63716e09)
+   Compiling tipb v0.0.1 (https://github.com/pingcap/tipb.git#0bcddae6)
+   Compiling raft v0.7.0 (https://github.com/tikv/raft-rs?branch=master#2fbeee5b)
+   Compiling grpcio v0.10.4
+   Compiling grpcio-health v0.10.4
+   Compiling error_code v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/error_code)
+   Compiling tracker v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tracker)
+   Compiling codec v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/codec)
+   Compiling tikv_util v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tikv_util)
+   Compiling txn_types v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/txn_types)
+   Compiling file_system v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/file_system)
+   Compiling cloud v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud)
+   Compiling keys v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/keys)
+   Compiling resource_metering v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/resource_metering)
+   Compiling aws v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud/aws)
+   Compiling azure v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud/azure)
+   Compiling gcp v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud/gcp)
+   Compiling concurrency_manager v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/concurrency_manager)
+   Compiling overload_protector v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/overload_protector)
+   Compiling engine_traits v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/engine_traits)
+   Compiling batch-system v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/batch-system)
+   Compiling aliyun v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud/aliyun)
+   Compiling encryption v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/encryption)
+   Compiling api_version v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/api_version)
+   Compiling engine_panic v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/engine_panic)
+   Compiling into_other v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/into_other)
+   Compiling tidb_query_common v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tidb_query_common)
+   Compiling tidb_query_datatype v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tidb_query_datatype)
+   Compiling security v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/security)
+   Compiling external_storage v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/external_storage)
+   Compiling raft_log_engine v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/raft_log_engine)
+   Compiling encryption_export v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/encryption/export)
+   Compiling external_storage_export v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/external_storage/export)
+   Compiling pd_client v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/pd_client)
+   Compiling recovery v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/recovery)
+   Compiling test_util v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/test_util)
+   Compiling test_pd v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/test_pd)
+   Compiling test_pd_client v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/test_pd_client)
+   Compiling schema v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/schema)
+   Compiling tidb_query_expr v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tidb_query_expr)
+   Compiling tidb_query_aggr v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tidb_query_aggr)
+   Compiling rocksdb v0.3.0 (https://github.com/tikv/rust-rocksdb.git#2096b9a1)
+   Compiling engine_rocks v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/engine_rocks)
+   Compiling kvengine v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/kvengine)
+   Compiling engine_test v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/engine_test)
+   Compiling sst_importer v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/sst_importer)
+   Compiling causal_ts v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/causal_ts)
+   Compiling engine_traits_tests v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/engine_traits_tests)
+   Compiling raftstore v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/raftstore)
+   Compiling rfengine v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/rfengine)
+   Compiling tidb_query_executors v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tidb_query_executors)
+   Compiling builtin_dfs v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/builtin_dfs)
+   Compiling rfstore v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/rfstore)
+   Compiling engine_rocks_helper v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/engine_rocks_helper)
+   Compiling tikv_kv v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/tikv_kv)
+   Compiling load_data v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/load_data)
+   Compiling tikv v8.5.0 (/data/nvme0n1/gl/code/cloud-storage-engine)
+   Compiling resolved_ts v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/resolved_ts)
+   Compiling backup v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/backup)
+   Compiling snap_recovery v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/snap_recovery)
+   Compiling cdc v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cdc)
+   Compiling backup-stream v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/backup-stream)
+   Compiling cloud_server v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud_server)
+   Compiling server v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/server)
+   Compiling native_br v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/components/native_br)
+   Compiling merged_engine v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/merged_engine)
+   Compiling replication_worker v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/replication_worker)
+   Compiling cloud_worker v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/components/cloud_worker)
+   Compiling cse-ctl v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/cmd/cse-ctl)
+   Compiling tikv-worker v0.1.0 (/data/nvme0n1/gl/code/cloud-storage-engine/cmd/tikv-worker)
+   Compiling tikv-ctl v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/cmd/tikv-ctl)
+   Compiling tikv-server v0.0.1 (/data/nvme0n1/gl/code/cloud-storage-engine/cmd/tikv-server)
+    Finished release [optimized + debuginfo] target(s) in 32m 31s
+warning: the following packages contain code that will be rejected by a future version of Rust: nom v2.2.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 2`
++ r=0
++ set +x
+make[2]: Leaving directory '/data/nvme0n1/gl/code/cloud-storage-engine'
+# Reduce binary size by compressing binaries.
+# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
+# dwz /data/nvme0n1/gl/code/cloud-storage-engine/target/release/tikv-server
+# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
+# dwz /data/nvme0n1/gl/code/cloud-storage-engine/target/release/tikv-ctl
+objcopy --compress-debug-sections=zlib-gnu /data/nvme0n1/gl/code/cloud-storage-engine/target/release/tikv-server
+objcopy --compress-debug-sections=zlib-gnu /data/nvme0n1/gl/code/cloud-storage-engine/target/release/tikv-ctl
+make[1]: Leaving directory '/data/nvme0n1/gl/code/cloud-storage-engine'
+Enabled features: ['', 'pprof-fp', 'jemalloc', 'mem-profiling', 'portable', 'sse', 'test-engine-kv-rocksdb', 'test-engine-raft-raft-engine', 'cloud-aws', 'cloud-gcp', 'cloud-azure'], will check bins for jemalloc, SSE4.2
+checking binary /data/nvme0n1/gl/code/cloud-storage-engine/bin/tikv-ctl
+/data/nvme0n1/gl/code/cloud-storage-engine/bin/tikv-ctl jemalloc SSE4.2 [32menabled[0m
+checking binary /data/nvme0n1/gl/code/cloud-storage-engine/bin/tikv-server
+/data/nvme0n1/gl/code/cloud-storage-engine/bin/tikv-server jemalloc SSE4.2 [32menabled[0m

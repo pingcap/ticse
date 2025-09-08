@@ -376,6 +376,7 @@ pub struct StoreMeta {
     pub cop_host: Option<CoprocessorHost<kvengine::Engine>>,
     /// region_id -> reader
     pub readers: Arc<dashmap::DashMap<u64, ReadDelegate>>,
+    // TODO: currently, the region_read_progress is not fully implemented.
     /// region_id -> `RegionReadProgress`
     pub region_read_progress: RegionReadProgressRegistry,
     /// `MsgRequestPreVote`, `MsgRequestVote` or `MsgAppend` messages from newly

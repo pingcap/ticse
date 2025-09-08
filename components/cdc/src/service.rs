@@ -530,7 +530,7 @@ mod tests {
         let capacity = usize::MAX;
         let (_server, client, mut task_rx) = new_rpc_suite(capacity);
         // Create a event feed stream.
-        let (mut tx, mut rx) = client.event_feed().unwrap();
+        let (mut tx, mut rx) = client.event_feed_v2().unwrap();
         let mut req = ChangeDataRequest {
             region_id: 1,
             ..Default::default()

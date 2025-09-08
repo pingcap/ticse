@@ -22,12 +22,11 @@ use kvproto::{
 };
 use online_config::OnlineConfig;
 use raftstore::coprocessor::CoprocessorHost;
-use rfstore::CdcRaftRouter;
+use rfstore::router::CdcRaftRouter;
 use test_raftstore::*;
 use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
     server::DEFAULT_CLUSTER_ID,
-    // storage::kv::LocalTablets,  // Commented out - not available in CSE
 };
 use tikv_util::{
     config::ReadableDuration,
@@ -228,12 +227,10 @@ impl TestSuiteBuilder {
                 DEFAULT_CLUSTER_ID,
                 &cfg,
                 &ResolvedTsConfig::default(),
-                false,
                 cluster.cfg.storage.api_version(),
                 pd_cli.clone(),
                 worker.scheduler(),
-                CdcRaftRouter::new(raft_router),
-                cluster.engines[id].kv.clone(), // Changed from LocalTablets::Singleton
+                CdcRaftRouter(raft_router),
                 cdc_ob,
                 cluster.store_metas[id].clone(),
                 cm.clone(),
@@ -304,9 +301,6 @@ impl TestSuite {
             ..Default::default()
         };
         req.set_region_epoch(self.get_context(region_id).take_region_epoch());
-        // Enable batch resolved ts feature.
-        req.mut_header()
-            .set_ticdc_version(pd_client::FeatureGate::batch_resolved_ts().to_string());
         req
     }
 
