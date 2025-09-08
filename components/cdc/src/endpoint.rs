@@ -380,7 +380,6 @@ impl Advance {
             let res = conn
                 .get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false);
-            info!("send resolved-ts"; "ts" => ts, "req_id" => ?req_id, "conn_id" => ?conn.get_id());
             handle_send_result(conn, res);
         };
 
