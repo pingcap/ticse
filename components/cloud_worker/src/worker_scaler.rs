@@ -226,12 +226,14 @@ impl WorkerPod {
             }
         }
         if let Some(tasks) = tasks {
+            info!("get task {:?} from {}", tasks, self.name);
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
                 info!("task {} is GCed by the load data worker", self.name);
                 self.canceled = true;
             } else {
                 let task = &tasks[0];
+                info!("get first task {:?} from {}", task, self.name);
                 if task.canceled {
                     // the task is cleaned up by client.
                     info!("task {} is cleaned up by the client", self.name);
