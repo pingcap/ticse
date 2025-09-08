@@ -167,7 +167,7 @@ impl ReplicationWorker {
                 ))
             };
             if let Err(err) = runtime.block_on(task_service.start()) {
-                error!("keyspace {} start service error {:?}", keyspace_id, err);
+                error!("keyspace start service error {:?}", err; "keyspace" => keyspace_id);
                 continue;
             }
             cdc_addrs.insert(keyspace_id, cdc_addr);
@@ -386,10 +386,10 @@ impl ReplicationWorker {
             }
             CdcMsg::RemoveTask {
                 keyspace_id,
-                change_feed_id,
+                changefeed_id,
                 cb,
             } => {
-                let res = self.handle_remove_task(keyspace_id, change_feed_id);
+                let res = self.handle_remove_task(keyspace_id, changefeed_id);
                 cb(res);
             }
             CdcMsg::Stop => {
@@ -407,7 +407,7 @@ impl ReplicationWorker {
     ) {
         let tag = format!("{keyspace_id}:new_task");
         let body_string = String::from_utf8_lossy(&body).to_string();
-        info!("handle_new_task"; "keyspace" => keyspace_id, "req" => &body_string);
+        info!("handle_new_task"; "keyspace" => keyspace_id, "changefeed" => &changefeed_id, "req" => &body_string);
         #[allow(clippy::map_entry)]
         if !self.keyspaces.contains_key(&keyspace_id) {
             cb(Err(Error::OtherError("keyspace not found".into())));
@@ -1067,7 +1067,8 @@ impl ReplicationWorker {
             let load_shards_time = Instant::now_coarse();
             let cb_with_log = move |res: Result<()>| {
                 let end_time = Instant::now_coarse();
-                info!("{} add_keyspace: {:?}", keyspace_id, &res;
+                info!("add_keyspace: {:?}", &res;
+                    "keyspace" => keyspace_id,
                     "takes" => ?end_time.saturating_duration_since(start_time),
                     "start_svc" => ?prepare_time.saturating_duration_since(start_time),
                     "prepare" => ?load_shards_time.saturating_duration_since(prepare_time),
@@ -1131,7 +1132,8 @@ impl ReplicationWorker {
         }
 
         let end_time = Instant::now_coarse();
-        info!("{} prepare_keyspace_shard_metas", keyspace_id;
+        info!("prepare_keyspace_shard_metas";
+            "keyspace" => keyspace_id,
             "count" => metas.len(),
             "load" => ?prepare_time.saturating_duration_since(start_time),
             "prepare" => ?end_time.saturating_duration_since(prepare_time),
@@ -1183,6 +1185,7 @@ impl ReplicationWorker {
         keyspace_id: u32,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
+        info!("remove_keyspace"; "keyspace" => keyspace_id);
         self.cdc_addrs.remove(&keyspace_id);
         let Some(mut svc) = self.keyspaces.remove(&keyspace_id) else {
             cb(Err(Error::OtherError("keyspace not found".into())));
@@ -1201,14 +1204,15 @@ impl ReplicationWorker {
         });
     }
 
-    fn handle_remove_task(&mut self, keyspace_id: u32, change_feed_id: String) -> Result<()> {
+    fn handle_remove_task(&mut self, keyspace_id: u32, changefeed_id: String) -> Result<()> {
+        info!("remove_task"; "keyspace" => keyspace_id, "changefeed" => &changefeed_id);
         let Some(task_ctx) = self.keyspaces.get_mut(&keyspace_id) else {
             return Err(Error::OtherError("keyspace service not found".into()));
         };
         if task_ctx
             .get_states_mut()
             .feeds
-            .remove(&change_feed_id)
+            .remove(&changefeed_id)
             .is_some()
         {
             self.merged_engine
@@ -1294,10 +1298,7 @@ impl ReplicationWorker {
                 }
                 Some((keyspace_id, None)) => {
                     // The keyspace is just removed.
-                    warn!(
-                        "{} handle_applied_admin: keyspace not found: {}",
-                        tag, keyspace_id
-                    );
+                    warn!("{} handle_applied_admin: keyspace not found", tag; "keyspace" => keyspace_id);
                     debug_assert!(!self.region_delegates.contains_key(&region_id));
                     // Still go on and sink error for safety.
                     // TODO: return Ok(()).
