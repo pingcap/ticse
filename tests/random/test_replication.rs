@@ -276,6 +276,7 @@ fn test_random_replication() {
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id=1");
     must_wait_result(
         || {
+            // TiCDC may return error when PD is just up.
             dispatch_http(
                 &worker_client,
                 &resume_task_url,
