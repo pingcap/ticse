@@ -1270,7 +1270,7 @@ impl ReplicationWorker {
         let mut sink_err_requests: Vec<(RequestKey, cdc::Error)> = vec![];
 
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            info!("{} handle_applied: region delegate not found, skip", tag);
+            debug!("{} handle_applied: region delegate not found, skip", tag);
             return sink_err_requests;
         };
 
