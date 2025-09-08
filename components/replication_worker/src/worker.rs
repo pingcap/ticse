@@ -1295,6 +1295,7 @@ impl ReplicationWorker {
                     let err_msg = format!("{} handle_applied_admin: region not found", tag);
                     warn!("{}", &err_msg);
                     debug_assert!(false, "{}", &err_msg);
+                    // Still go on and sink error for safety.
                 }
                 Some((keyspace_id, None)) => {
                     // The keyspace is just removed.
