@@ -94,7 +94,6 @@ pub(crate) struct Initializer {
     pub(crate) max_scan_batch_size: usize,
 
     pub(crate) ts_filter_ratio: f64,
-    pub(crate) kv_api: ChangeDataRequestKvApi,
     pub(crate) filter_loop: bool,
 }
 
@@ -228,7 +227,7 @@ impl Initializer {
         }
         if self.observed_range.end_key_encoded.is_empty()
             || self.observed_range.end_key_encoded.as_encoded() >= &region.end_key
-                && !region.end_key.is_empty()
+            && !region.end_key.is_empty()
         {
             end_key = Key::from_encoded_slice(&region.end_key);
         } else {
@@ -625,7 +624,7 @@ mod tests {
             Key::from_raw(&api_v2_key(&[b'k', 0])).into_encoded(),
             Key::from_raw(&api_v2_key(&[b'k', 90])).into_encoded(),
         )
-        .unwrap();
+            .unwrap();
 
         // Pessimistic locks should not be tracked
         for i in 1..=10 {
@@ -707,7 +706,7 @@ mod tests {
 
     fn test_initializer_txn_source_filter(txn_source: TxnSource, filter_loop: bool) {
         let mut engine = TestKvEngine::new().unwrap();
-        
+
         let mut total_bytes = 0;
         for i in 10..100 {
             let (k, v) = (&[b'k', i], &[b'v', i]);
@@ -926,7 +925,7 @@ mod tests {
         let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
         let raft_router = RaftRouter::new(raft_tx, store_tx);
         let cdc_handle = MockCdcRaftRouter::new(raft_router.clone());
-        
+
         initializer.downstream_state.store(DownstreamState::Stopped);
         block_on(initializer.initialize(cdc_handle.clone())).unwrap_err();
 

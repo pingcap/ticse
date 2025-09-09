@@ -887,7 +887,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             max_scan_batch_size: self.max_scan_batch_size,
 
             ts_filter_ratio: self.config.incremental_scan_ts_filter_ratio,
-            kv_api,
             filter_loop,
         };
 
