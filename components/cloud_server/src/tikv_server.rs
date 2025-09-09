@@ -99,7 +99,7 @@ use tikv_util::{
     },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
-    worker::{Builder as WorkerBuilder, LazyWorker, Worker},
+    worker::{Builder as WorkerBuilder, LazyWorker, Scheduler, Worker},
     PANIC_REGION_FILE_PREFIX,
 };
 use tokio::runtime::Builder;
@@ -123,6 +123,18 @@ const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
+
+#[derive(Default)]
+pub struct TestExport {
+    // These hooks may be set before `run`.
+    pub on_cdc_creation: Option<Box<dyn FnOnce(CdcCreationContext<'_>)>>,
+}
+
+pub struct CdcCreationContext<'a> {
+    pub endpoint: &'a mut cdc::Endpoint<CdcRaftRouter<RaftRouter>, StoreMeta>,
+    pub scheduler: &'a Scheduler<cdc::Task>,
+    pub observer: &'a cdc::CdcObserver,
+}
 
 /// A complete TiKV server.
 pub struct TikvServer {
@@ -149,6 +161,8 @@ pub struct TikvServer {
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
+
+    pub test_export: TestExport,
 }
 
 struct TikvEngines {
@@ -389,6 +403,8 @@ impl TikvServer {
             overload_protector,
             flow_controller: Arc::new(flow_controller),
             causal_ts_provider,
+
+            test_export: TestExport::default(),
         }
     }
 
@@ -852,7 +868,7 @@ impl TikvServer {
         initial_metric(&self.config.metric);
 
         // Start CDC.
-        let cdc_endpoint = cdc::Endpoint::new(
+        let mut cdc_endpoint = cdc::Endpoint::new(
             self.config.server.cluster_id,
             &self.config.cdc,
             &self.config.resolved_ts,
@@ -860,7 +876,7 @@ impl TikvServer {
             self.pd_client.clone(),
             cdc_scheduler.clone(),
             CdcRaftRouter(self.router.clone()),
-            cdc_ob,
+            cdc_ob.clone(),
             engines.store_meta.clone(),
             self.concurrency_manager.clone(),
             server.env(),
@@ -868,16 +884,24 @@ impl TikvServer {
             cdc_memory_quota.clone(),
             self.causal_ts_provider.clone(),
         );
+        if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {
+            on_cdc_creation(CdcCreationContext {
+                endpoint: &mut cdc_endpoint,
+                scheduler: &cdc_scheduler,
+                observer: &cdc_ob,
+            });
+        }
+
         cdc_worker.start_with_timer(cdc_endpoint);
         self.to_stop.push(cdc_worker);
 
         self.servers = Some(Servers {
+            cdc_scheduler,
             lock_mgr,
             server,
             node,
             importer,
             rsmeter_pubsub_service,
-            cdc_scheduler,
             cdc_memory_quota,
         });
 
@@ -1096,6 +1120,14 @@ impl TikvServer {
 
     pub fn get_raft_router(&self) -> RaftRouter {
         self.router.clone()
+    }
+
+    pub fn get_concurrency_manager(&self) -> &ConcurrencyManager {
+        &self.concurrency_manager
+    }
+
+    pub fn get_causal_ts_provider(&self) -> Option<&Arc<CausalTsProviderImpl>> {
+        self.causal_ts_provider.as_ref()
     }
 }
 

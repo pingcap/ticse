@@ -55,10 +55,9 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
 use kvproto::{
-    brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
-    debugpb::create_debug, import_sstpb::create_import_sst, kvrpcpb::ApiVersion,
-    logbackuppb::create_log_backup, recoverdatapb::create_recover_data,
-    resource_usage_agent::create_resource_metering_pub_sub,
+    brpb::create_backup, deadlock::create_deadlock, debugpb::create_debug,
+    import_sstpb::create_import_sst, kvrpcpb::ApiVersion, logbackuppb::create_log_backup,
+    recoverdatapb::create_recover_data, resource_usage_agent::create_resource_metering_pub_sub,
 };
 use pd_client::{PdClient, RpcClient};
 use raft_log_engine::RaftLogEngine;
