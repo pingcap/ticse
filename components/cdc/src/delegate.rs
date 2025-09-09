@@ -93,7 +93,7 @@ pub(crate) fn on_init_downstream(s: &AtomicCell<DownstreamState>) -> bool {
         DownstreamState::Uninitialized,
         DownstreamState::Initializing,
     )
-    .is_ok()
+        .is_ok()
 }
 
 /// Should only be called when it's initializing or stopped. Return false if
@@ -133,7 +133,6 @@ pub struct Downstream {
     pub req_id: RequestId,
     pub conn_id: ConnId,
 
-    pub kv_api: ChangeDataRequestKvApi,
     pub filter_loop: bool,
     pub observed_range: ObservedRange,
 
@@ -167,7 +166,6 @@ impl Downstream {
         region_epoch: RegionEpoch,
         req_id: RequestId,
         conn_id: ConnId,
-        kv_api: ChangeDataRequestKvApi,
         filter_loop: bool,
         observed_range: ObservedRange,
     ) -> Downstream {
@@ -177,7 +175,6 @@ impl Downstream {
             region_epoch,
             req_id,
             conn_id,
-            kv_api,
             filter_loop,
 
             observed_range,
@@ -710,7 +707,8 @@ impl Delegate {
                 return Err(Error::request(err_header));
             }
             if !request.has_admin_request() {
-                let flags = WriteBatchFlags::from_bits_truncate(request.get_header().get_flags());
+                let flags = WriteBatchFlags::from_bits_truncate(request.get_header().get_flags())
+                    .contains(WriteBatchFlags::ONE_PC);
                 self.sink_data(
                     index,
                     request.requests.into(),
@@ -741,10 +739,10 @@ impl Delegate {
             let row_size: usize;
             match entry {
                 Some(TxnEntry::Prewrite {
-                    default,
-                    lock,
-                    old_value,
-                }) => {
+                         default,
+                         lock,
+                         old_value,
+                     }) => {
                     if !observed_range.contains_encoded_key(&lock.0) {
                         continue;
                     }
@@ -757,10 +755,10 @@ impl Delegate {
                     row_size = row.key.len() + row.value.len() + row.old_value.len();
                 }
                 Some(TxnEntry::Commit {
-                    default,
-                    write,
-                    old_value,
-                }) => {
+                         default,
+                         write,
+                         old_value,
+                     }) => {
                     if !observed_range.contains_encoded_key(&write.0) {
                         continue;
                     }
@@ -827,7 +825,7 @@ impl Delegate {
         &mut self,
         index: u64,
         requests: Vec<Request>,
-        flags: WriteBatchFlags,
+        is_one_pc: bool,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
         statistics: &mut Statistics,
@@ -842,58 +840,20 @@ impl Delegate {
         };
 
         let mut rows_builder = RowsBuilder::default();
-        rows_builder.is_one_pc = flags.contains(WriteBatchFlags::ONE_PC);
+        rows_builder.is_one_pc = is_one_pc;
         for mut req in requests {
             match req.get_cmd_type() {
-                CmdType::Put => self.sink_put(req.take_put(), &mut rows_builder)?,
+                CmdType::Put => self.sink_txn_put(req.take_put(), &mut rows_builder)?,
                 _ => debug!("cdc skip other command";
                     "region_id" => self.region_id,
                     "command" => ?req),
             };
         }
 
-        let (raws, txns) = rows_builder.finish_build();
-        self.sink_downstream_raw(raws, index)?;
+        let txns = rows_builder.finish_build();
         self.sink_downstream_tidb(txns, read_old_value)?;
         Ok(())
     }
-
-    fn sink_downstream_raw(&mut self, entries: Vec<EventRow>, index: u64) -> Result<()> {
-        let mut downstreams = Vec::with_capacity(self.downstreams.len());
-        for d in &mut self.downstreams {
-            if d.kv_api == ChangeDataRequestKvApi::RawKv && d.state.load().ready_for_change_events()
-            {
-                downstreams.push(d);
-            }
-        }
-        if downstreams.is_empty() {
-            return Ok(());
-        }
-
-        for downstream in downstreams {
-            let filtered_entries: Vec<_> = entries
-                .iter()
-                .filter(|x| downstream.observed_range.contains_raw_key(&x.key))
-                .cloned()
-                .collect();
-            if filtered_entries.is_empty() {
-                continue;
-            }
-            let event = Event {
-                region_id: self.region_id,
-                index,
-                request_id: downstream.req_id.0,
-                event: Some(Event_oneof_event::Entries(EventEntries {
-                    entries: filtered_entries.into(),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            downstream.sink_event(event, false)?;
-        }
-        Ok(())
-    }
-
     fn sink_downstream_tidb(
         &mut self,
         mut entries: Vec<RowInBuilding>,
@@ -901,7 +861,7 @@ impl Delegate {
     ) -> Result<()> {
         let mut downstreams = Vec::with_capacity(self.downstreams.len());
         for d in &mut self.downstreams {
-            if d.kv_api == ChangeDataRequestKvApi::TiDb && d.state.load().ready_for_change_events()
+            if d.state.load().ready_for_change_events()
             {
                 downstreams.push(d);
             }
@@ -970,22 +930,6 @@ impl Delegate {
             };
             downstream.sink_event(event, false)?;
         }
-        Ok(())
-    }
-
-    fn sink_put(&mut self, put: PutRequest, rows_builder: &mut RowsBuilder) -> Result<()> {
-        let key_mode = ApiV2::parse_key_mode(put.get_key());
-        if key_mode == KeyMode::Raw {
-            self.sink_raw_put(put, rows_builder)
-        } else {
-            self.sink_txn_put(put, rows_builder)
-        }
-    }
-
-    fn sink_raw_put(&mut self, mut put: PutRequest, rows: &mut RowsBuilder) -> Result<()> {
-        let mut row = EventRow::default();
-        decode_rawkv(put.take_key(), put.take_value(), &mut row)?;
-        rows.raws.push(row);
         Ok(())
     }
 
@@ -1118,9 +1062,6 @@ impl Delegate {
 #[derive(Default)]
 struct RowsBuilder {
     txns_by_key: HashMap<Key, RowInBuilding>,
-
-    raws: Vec<EventRow>,
-
     is_one_pc: bool,
 }
 
@@ -1133,7 +1074,7 @@ struct RowInBuilding {
 }
 
 impl RowsBuilder {
-    fn finish_build(self) -> (Vec<EventRow>, Vec<RowInBuilding>) {
+    fn finish_build(self) -> Vec<RowInBuilding> {
         let mut txns = Vec::with_capacity(self.txns_by_key.len());
         for row in self.txns_by_key.into_values() {
             if row.v.r_type == EventLogType::Prewrite
@@ -1147,7 +1088,7 @@ impl RowsBuilder {
             }
             txns.push(row);
         }
-        (self.raws, txns)
+        txns
     }
 }
 
@@ -1324,7 +1265,7 @@ impl ObservedRange {
         if self.start_key_encoded.as_encoded() <= &region.start_key {
             if self.end_key_encoded.is_empty()
                 || (&region.end_key <= self.end_key_encoded.as_encoded()
-                    && !region.end_key.is_empty())
+                && !region.end_key.is_empty())
             {
                 // Observed range covers the region.
                 self.all_key_covered = true;
@@ -1408,7 +1349,6 @@ mod tests {
             region_epoch,
             request_id,
             ConnId::new(),
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -1537,7 +1477,6 @@ mod tests {
                 epoch,
                 id,
                 ConnId::new(),
-                ChangeDataRequestKvApi::TiDb,
                 false,
                 ObservedRange::default(),
             )
@@ -1630,7 +1569,7 @@ mod tests {
                 Key::from_raw(b"a").into_encoded(),
                 Key::from_raw(b"b").into_encoded(),
             )
-            .unwrap();
+                .unwrap();
             observed_range.update_region_key_range(&region);
             assert_eq!(observed_range.all_key_covered, case.2, "{:?}", case);
             assert!(
@@ -1666,7 +1605,7 @@ mod tests {
             Key::from_raw(b"b").into_encoded(),
             Key::from_raw(b"d").into_encoded(),
         )
-        .unwrap();
+            .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
         let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
@@ -1688,7 +1627,7 @@ mod tests {
                 0,
                 TimeStamp::zero(),
             )
-            .to_bytes();
+                .to_bytes();
             delegate.sink_txn_put(put, &mut rows_builder).unwrap();
         }
         assert_eq!(rows_builder.txns_by_key.len(), 5);
@@ -1699,14 +1638,13 @@ mod tests {
             RegionEpoch::default(),
             RequestId(1),
             ConnId::new(),
-            ChangeDataRequestKvApi::TiDb,
             false,
             observed_range,
         );
         downstream.set_sink(sink);
         downstream.get_state().store(DownstreamState::Normal);
         delegate.add_downstream(downstream);
-        let (_, entries) = rows_builder.finish_build();
+        let entries = rows_builder.finish_build();
         delegate
             .sink_downstream_tidb(entries, |_, _| Ok(()))
             .unwrap();
@@ -1728,7 +1666,7 @@ mod tests {
             Key::from_raw(b"a").into_encoded(),
             Key::from_raw(b"f").into_encoded(),
         )
-        .unwrap();
+            .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
         let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
@@ -1765,14 +1703,13 @@ mod tests {
             RegionEpoch::default(),
             RequestId(1),
             ConnId::new(),
-            ChangeDataRequestKvApi::TiDb,
             filter_loop,
             observed_range,
         );
         downstream.set_sink(sink);
         downstream.get_state().store(DownstreamState::Normal);
         delegate.add_downstream(downstream);
-        let (_, entries) = rows_builder.finish_build();
+        let entries = rows_builder.finish_build();
         delegate
             .sink_downstream_tidb(entries, |_, _| Ok(()))
             .unwrap();

@@ -61,7 +61,7 @@ use crate::{
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
-    service::{validate_kv_api, Conn, ConnId, RequestId},
+    service::{Conn, ConnId, RequestId},
     CdcObserver, Error,
 };
 
@@ -728,7 +728,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
     }
 
     pub fn on_register(&mut self, mut request: ChangeDataRequest, mut downstream: Downstream) {
-        let kv_api = request.get_kv_api();
         let api_version = self.api_version;
         let filter_loop = downstream.filter_loop;
 
@@ -762,17 +761,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             err.set_current(self.cluster_id);
             err.set_request(request_cluster_id);
             err_event.set_cluster_id_mismatch(err);
-
-            let _ = downstream.sink_error_event(region_id, err_event);
-            return;
-        }
-
-        if !validate_kv_api(kv_api, api_version) {
-            error!("cdc RawKv is supported by api-version 2 only. TxnKv is not supported now.");
-            let mut err_event = EventError::default();
-            let mut err = ErrorCompatibility::default();
-            err.set_required_version("6.2.0".to_string());
-            err_event.set_compatibility(err);
 
             let _ = downstream.sink_error_event(region_id, err_event);
             return;
@@ -1467,136 +1455,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_api_version_check() {
-        let mut cfg = CdcConfig::default();
-        // To make the case more stable.
-        cfg.min_ts_interval = ReadableDuration(Duration::from_secs(1));
-
-        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
-        suite.add_region(1, 100);
-        let quota = Arc::new(MemoryQuota::new(usize::MAX));
-        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
-        let mut rx = rx.drain();
-
-        let conn = Conn::new(ConnId::default(), tx, String::new());
-        let conn_id = conn.get_id();
-        suite.run(Task::OpenConn { conn });
-
-        let mut req_header = Header::default();
-        req_header.set_cluster_id(0);
-        let mut req = ChangeDataRequest::default();
-        req.set_region_id(1);
-        req.set_kv_api(ChangeDataRequestKvApi::TiDb);
-        let region_epoch = req.get_region_epoch().clone();
-
-        // Compatibility error.
-        let downstream = Downstream::new(
-            "".to_string(),
-            region_epoch.clone(),
-            RequestId(1),
-            conn_id,
-            ChangeDataRequestKvApi::RawKv,
-            false,
-            ObservedRange::default(),
-        );
-        req.set_kv_api(ChangeDataRequestKvApi::RawKv);
-        suite.run(Task::Register {
-            request: req.clone(),
-            downstream,
-        });
-        let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
-            .unwrap()
-            .unwrap();
-        if let CdcEvent::Event(mut e) = cdc_event.0 {
-            assert_eq!(e.region_id, 1);
-            let event = e.event.take().unwrap();
-            match event {
-                Event_oneof_event::Error(err) => {
-                    assert!(err.has_compatibility());
-                }
-                other => panic!("unknown event {:?}", other),
-            }
-        } else {
-            panic!("unknown cdc event {:?}", cdc_event);
-        }
-        suite
-            .task_rx
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap_err();
-
-        // Compatibility error.
-        let downstream = Downstream::new(
-            "".to_string(),
-            region_epoch.clone(),
-            RequestId(2),
-            conn_id,
-            ChangeDataRequestKvApi::TxnKv,
-            false,
-            ObservedRange::default(),
-        );
-        req.set_kv_api(ChangeDataRequestKvApi::TxnKv);
-        suite.run(Task::Register {
-            request: req.clone(),
-            downstream,
-        });
-        let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
-            .unwrap()
-            .unwrap();
-        if let CdcEvent::Event(mut e) = cdc_event.0 {
-            assert_eq!(e.region_id, 1);
-            let event = e.event.take().unwrap();
-            match event {
-                Event_oneof_event::Error(err) => {
-                    assert!(err.has_compatibility());
-                }
-                other => panic!("unknown event {:?}", other),
-            }
-        } else {
-            panic!("unknown cdc event {:?}", cdc_event);
-        }
-        suite
-            .task_rx
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap_err();
-
-        suite.api_version = ApiVersion::V2;
-        // Compatibility error.
-        let downstream = Downstream::new(
-            "".to_string(),
-            region_epoch,
-            RequestId(3),
-            conn_id,
-            ChangeDataRequestKvApi::TxnKv,
-            false,
-            ObservedRange::default(),
-        );
-        req.set_kv_api(ChangeDataRequestKvApi::TxnKv);
-        suite.run(Task::Register {
-            request: req,
-            downstream,
-        });
-        let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
-            .unwrap()
-            .unwrap();
-        if let CdcEvent::Event(mut e) = cdc_event.0 {
-            assert_eq!(e.region_id, 1);
-            let event = e.event.take().unwrap();
-            match event {
-                Event_oneof_event::Error(err) => {
-                    assert!(err.has_compatibility());
-                }
-                other => panic!("unknown event {:?}", other),
-            }
-        } else {
-            panic!("unknown cdc event {:?}", cdc_event);
-        }
-        suite
-            .task_rx
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap_err();
-    }
-
-    #[test]
     fn test_change_endpoint_cfg() {
         let cfg = CdcConfig::default();
         let mut suite = mock_endpoint(&cfg, None, ApiVersion::V2);
@@ -1772,7 +1630,6 @@ pub mod tests {
             region_epoch,
             RequestId(0),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -1784,9 +1641,9 @@ pub mod tests {
 
         for _ in 0..5 {
             if let Ok(Some(Task::Deregister(Deregister::Downstream {
-                err: Some(Error::Request(err)),
-                ..
-            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
+                                                err: Some(Error::Request(err)),
+                                                ..
+                                            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
             {
                 assert!(!err.has_server_is_busy());
             }
@@ -1820,7 +1677,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -1841,7 +1697,6 @@ pub mod tests {
             region_epoch,
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -1885,7 +1740,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -1917,7 +1771,6 @@ pub mod tests {
             region_epoch,
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -1984,7 +1837,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2001,7 +1853,6 @@ pub mod tests {
             region_epoch,
             RequestId(2),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2084,7 +1935,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(0),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2122,7 +1972,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(0),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2173,7 +2022,6 @@ pub mod tests {
             region_epoch,
             RequestId(3),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2248,7 +2096,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(0),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2291,7 +2138,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(0),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2344,7 +2190,6 @@ pub mod tests {
             region_epoch,
             RequestId(0),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2398,7 +2243,6 @@ pub mod tests {
                     region_epoch.clone(),
                     RequestId(0),
                     conn_id,
-                    ChangeDataRequestKvApi::TiDb,
                     false,
                     ObservedRange::default(),
                 );
@@ -2445,7 +2289,7 @@ pub mod tests {
             &mut conn_rxs.get_mut(0).unwrap().drain(),
             Duration::from_millis(100),
         )
-        .unwrap_err();
+            .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2],
@@ -2459,7 +2303,7 @@ pub mod tests {
             &mut conn_rxs.get_mut(1).unwrap().drain(),
             Duration::from_millis(100),
         )
-        .unwrap_err();
+            .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2, 3],
@@ -2519,7 +2363,6 @@ pub mod tests {
             region_epoch_2.clone(),
             RequestId(0),
             conn_id_a,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2542,7 +2385,6 @@ pub mod tests {
             region_epoch_1,
             RequestId(0),
             conn_id_b,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2668,7 +2510,6 @@ pub mod tests {
                 region_epoch.clone(),
                 RequestId(0),
                 conn_id,
-                ChangeDataRequestKvApi::TiDb,
                 false,
                 ObservedRange::default(),
             );
@@ -2758,7 +2599,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2775,7 +2615,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(2),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2792,7 +2631,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(2),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2856,7 +2694,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
@@ -2895,7 +2732,6 @@ pub mod tests {
                 region_epoch.clone(),
                 RequestId(i),
                 conn_id,
-                ChangeDataRequestKvApi::TiDb,
                 false,
                 ObservedRange::default(),
             );
@@ -2940,7 +2776,6 @@ pub mod tests {
                 region_epoch.clone(),
                 RequestId(1),
                 conn_id,
-                ChangeDataRequestKvApi::TiDb,
                 false,
                 ObservedRange::default(),
             );
@@ -3008,7 +2843,6 @@ pub mod tests {
             region_epoch.clone(),
             RequestId(1),
             conn_id,
-            ChangeDataRequestKvApi::TiDb,
             false,
             ObservedRange::default(),
         );
