@@ -39,11 +39,6 @@ const CDC_IDLE_WARNING_THRESHOLD_SECS: u64 = 60;
 const CDC_IDLE_DEREGISTER_THRESHOLD_SECS: u64 = 60 * 20; // 20 minutes
 const CDC_MEMORY_QUOTA_ABORT_THRESHOLD: f64 = 0.999;
 
-pub fn validate_kv_api(kv_api: ChangeDataRequestKvApi, api_version: ApiVersion) -> bool {
-    kv_api == ChangeDataRequestKvApi::TiDb
-        || (kv_api == ChangeDataRequestKvApi::RawKv && api_version == ApiVersion::V2)
-}
-
 /// A unique identifier of a Connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ConnId(usize);
@@ -244,7 +239,6 @@ impl Service {
             request.get_region_epoch().clone(),
             RequestId(request.request_id),
             conn_id,
-            request.kv_api,
             request.filter_loop,
             observed_range,
         );
