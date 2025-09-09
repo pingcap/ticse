@@ -1254,7 +1254,6 @@ pub mod v1x {
         fmt::{Debug, Display},
         marker::PhantomData,
         path::Path,
-        ptr::drop_in_place,
         sync::Arc,
     };
 

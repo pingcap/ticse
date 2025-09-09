@@ -560,7 +560,7 @@ fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another
     let backup_x = TryWaiter::timeout(10)
         .interval(1)
         .try_wait_result(|| {
-            let backup = runtime.block_on(async {
+            runtime.block_on(async {
                 if override_pack {
                     br_cli
                         .get_backup_for_pitr_with_override(
@@ -574,8 +574,7 @@ fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another
                 } else {
                     br_cli.get_backup_for_pitr(target_datetime).await
                 }
-            });
-            backup
+            })
         })
         .unwrap();
     info!("backup v1x: {:?}", backup_x);
