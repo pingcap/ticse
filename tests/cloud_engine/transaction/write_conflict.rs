@@ -31,7 +31,7 @@
 //! - Can allow lock with conflict if configured (locked_with_conflict_ts)
 //!
 //! ## Key Implementation Patterns:
-//! - CloudReader::check_extra_cf_conflict() performs unified scanning
+//! - CloudReader::find_extra_cf_conflict_record() performs unified scanning
 //! - WRITE_CF checking was pre-existing; recent commits added EXTRA_CF checking
 //! - Self-rollback always checked first (priority 1) before newer conflicts
 

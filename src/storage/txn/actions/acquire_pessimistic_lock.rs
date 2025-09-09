@@ -217,7 +217,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
 
     // Check EXTRA_CF for cloud_reader using optimized single scan
     if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
-        if let Some(user_meta) = cloud_reader.check_extra_cf_conflict(
+        if let Some(user_meta) = cloud_reader.find_extra_cf_conflict_record(
             &key,
             Some(reader.start_ts),
             Some(for_update_ts),

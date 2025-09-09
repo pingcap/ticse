@@ -394,7 +394,7 @@ impl<'a> PrewriteMutation<'a> {
             // Determine the threshold for newer conflict checking
             let max_allowed_write = Some(self.determine_conflict_check_params().0);
 
-            check_extra_cf_conflicts_for_prewrite(
+            find_extra_cf_conflicts_for_prewrite(
                 cloud_reader,
                 &self.key,
                 self.txn_props.start_ts,
@@ -908,7 +908,7 @@ async fn amend_pessimistic_lock<S: Snapshot>(
     if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
         // For amend, any LOCK with commit_ts >= start_ts means the pessimistic lock was
         // lost Check both self-rollback and newer LOCK records in a single scan
-        if let Some(user_meta) = cloud_reader.check_extra_cf_conflict(
+        if let Some(user_meta) = cloud_reader.find_extra_cf_conflict_record(
             &mutation.key,
             Some(mutation.txn_props.start_ts),
             Some(mutation.txn_props.start_ts), // Any LOCK > start_ts is a conflict
@@ -993,7 +993,7 @@ async fn amend_pessimistic_lock<S: Snapshot>(
 }
 
 /// Helper function to check EXTRA CF conflicts for prewrite operations
-fn check_extra_cf_conflicts_for_prewrite(
+fn find_extra_cf_conflicts_for_prewrite(
     cloud_reader: &mut crate::storage::mvcc::CloudReader,
     key: &Key,
     start_ts: TimeStamp,
@@ -1002,7 +1002,7 @@ fn check_extra_cf_conflicts_for_prewrite(
     pessimistic_action: PrewriteRequestPessimisticAction,
 ) -> Result<()> {
     if let Some(user_meta) =
-        cloud_reader.check_extra_cf_conflict(key, Some(start_ts), max_allowed_write)?
+        cloud_reader.find_extra_cf_conflict_record(key, Some(start_ts), max_allowed_write)?
     {
         if user_meta.is_rollback() {
             // Self-rollback

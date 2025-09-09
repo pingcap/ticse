@@ -109,7 +109,7 @@ impl CloudReader {
     ///   self-rollback
     /// - `max_allowed_write`: Exclusive threshold - any write with commit_ts >
     ///   this value is a conflict
-    pub fn check_extra_cf_conflict(
+    pub fn find_extra_cf_conflict_record(
         &mut self,
         key: &Key,
         start_ts: Option<TimeStamp>,
