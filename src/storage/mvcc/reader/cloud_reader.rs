@@ -178,7 +178,7 @@ impl CloudReader {
                     return Ok(Some(um));
                 }
 
-                // Priority 2: Check for newer conflicts (only Lock records, not Rollbacks)
+                // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
                 if let Some(threshold) = min_allowed_write {
                     if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
                         EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);

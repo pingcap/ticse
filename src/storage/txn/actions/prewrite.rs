@@ -392,16 +392,7 @@ impl<'a> PrewriteMutation<'a> {
         // Check EXTRA_CF using optimized single scan for cloud_reader
         if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
             // Determine the threshold for newer conflict checking
-            let newer_than_ts = match self.txn_props.kind {
-                TransactionKind::Optimistic(_) => Some(self.txn_props.start_ts),
-                TransactionKind::Pessimistic(for_update_ts) => {
-                    if self.pessimistic_action == DoConstraintCheck {
-                        Some(self.txn_props.start_ts)
-                    } else {
-                        Some(for_update_ts)
-                    }
-                }
-            };
+            let newer_than_ts = Some(self.determine_conflict_check_params().0);
 
             check_extra_cf_conflicts_for_prewrite(
                 cloud_reader,
@@ -422,14 +413,9 @@ impl<'a> PrewriteMutation<'a> {
         self.check_write_cf_conflict(reader).await
     }
 
-    // Only check if there is any write conflict, but do not load the write record.
-    // NOTE: the returned conflict may not be the latest one
-    #[maybe_async::both]
-    async fn fast_check_write_cf_conflict<S: Snapshot>(
-        &mut self,
-        reader: &mut SnapshotReader<S>,
-    ) -> Result<()> {
-        let (check_ts, conflict_reason) = match self.txn_props.kind {
+    // determine the conflict_ts and the conflict reason
+    fn determine_conflict_check_params(&self) -> (TimeStamp, Option<WriteConflictReason>) {
+        match self.txn_props.kind {
             TransactionKind::Optimistic(_) => (
                 self.txn_props.start_ts,
                 Some(WriteConflictReason::Optimistic),
@@ -444,7 +430,17 @@ impl<'a> PrewriteMutation<'a> {
                     (for_update_ts, None)
                 }
             }
-        };
+        }
+    }
+
+    // Only check if there is any write conflict, but do not load the write record.
+    // NOTE: the returned conflict may not be the latest one
+    #[maybe_async::both]
+    async fn fast_check_write_cf_conflict<S: Snapshot>(
+        &mut self,
+        reader: &mut SnapshotReader<S>,
+    ) -> Result<()> {
+        let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
         let check_conflict = |write: Write, commit_ts: TimeStamp| -> Result<()> {
             match conflict_reason {

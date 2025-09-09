@@ -50,6 +50,7 @@ fn test_optimistic_prewrite_conflicts() {
         case!(prewrite!(10).delete(), commit!(10, 15), prewrite!(15); ok!()),
         case!(prewrite!(10).delete(), commit!(10, 15), prewrite!(20); ok!()),
         // EXTRA CF
+        case!(prewrite!(10).lock(), commit!(10, 15), prewrite!(15); ok!()),
         case!(prewrite!(10).lock(), commit!(10, 15), prewrite!(20); ok!()),
         case!(prewrite!(10).lock(), commit!(10, 15), prewrite!(12); fail!()),
     ];
