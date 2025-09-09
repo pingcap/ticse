@@ -1,12 +1,14 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     sync::*,
     time::{Duration, Instant},
 };
 
 use causal_ts::CausalTsProvider;
 use cdc::{recv_timeout, CdcObserver, Delegate, Task, Validate};
+use cloud_server::CdcCreationContext;
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::RocksEngine;
@@ -18,23 +20,27 @@ use grpcio::{
 use kvproto::{
     cdcpb::{create_change_data, ChangeDataClient, ChangeDataEvent, ChangeDataRequest},
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
+    metapb::RegionEpoch,
     tikvpb::TikvClient,
 };
 use online_config::OnlineConfig;
+use pd_client::PdClient;
 use raftstore::coprocessor::CoprocessorHost;
-use rfstore::router::CdcRaftRouter;
+use rfstore::{router::CdcRaftRouter, CdcRaftRouter};
+use test_cloud_server::{alloc_node_id_vec, ServerClusterExt};
+use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
 use tikv::{
-    config::{CdcConfig, ResolvedTsConfig},
+    config::{CdcConfig, ResolvedTsConfig, TikvConfig},
     server::DEFAULT_CLUSTER_ID,
 };
 use tikv_util::{
     config::ReadableDuration,
     memory::MemoryQuota,
-    worker::{Builder, LazyWorker, Runnable},
+    worker::{Builder, LazyWorker, Runnable, Scheduler},
     HandyRwLock,
 };
-use txn_types::TimeStamp;
+use txn_types::{Key, TimeStamp};
 static INIT: Once = Once::new();
 
 pub fn init() {
@@ -133,6 +139,104 @@ fn create_event_feed(
     )
 }
 
+pub struct CloudTestSuiteBuilder {
+    cfg_fun: Box<dyn Fn(u16, &mut TikvConfig)>,
+    num_nodes: usize,
+    after_cluster_bootstraped: Vec<Box<dyn Fn(&mut ServerClusterExt)>>,
+}
+
+impl CloudTestSuiteBuilder {
+    pub fn new() -> CloudTestSuiteBuilder {
+        CloudTestSuiteBuilder {
+            cfg_fun: Box::new(|_id, _cfg| {}),
+            num_nodes: 1,
+            after_cluster_bootstraped: vec![],
+        }
+    }
+
+    #[must_use]
+    pub fn cfg_fun<F>(mut self, f: F) -> CloudTestSuiteBuilder
+    where
+        F: Fn(u16, &mut TikvConfig) + 'static,
+    {
+        self.cfg_fun = Box::new(f);
+        self
+    }
+
+    #[must_use]
+    pub fn num_nodes(mut self, num: usize) -> CloudTestSuiteBuilder {
+        self.num_nodes = num;
+        self
+    }
+
+    #[must_use]
+    pub fn presplit_magic_keyspace(mut self) -> CloudTestSuiteBuilder {
+        const MAGIC_KEYSPACE_IDS: [u32; 1] = [u32::from_be_bytes(*b"\x00key")];
+        self.after_cluster_bootstraped.push(Box::new(|cluster| {
+            let mut cli_for_init = cluster.cluster.new_client();
+            for magic in MAGIC_KEYSPACE_IDS {
+                cli_for_init.split_keyspace(magic);
+            }
+        }));
+        self
+    }
+
+    #[must_use]
+    pub fn after_cluster_bootstraped<F>(mut self, f: F) -> CloudTestSuiteBuilder
+    where
+        F: Fn(&mut ServerClusterExt) + 'static,
+    {
+        self.after_cluster_bootstraped.push(Box::new(f));
+        self
+    }
+
+    pub fn build(self) -> TestSuite {
+        let ids = alloc_node_id_vec(self.num_nodes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut svc_ext = test_cloud_server::ServerClusterBuilder::new(ids, self.cfg_fun)
+            .before_run_server(move |i, svc| {
+                let cm = svc.get_concurrency_manager().clone();
+                let tx = tx.clone();
+                svc.test_export.on_cdc_creation =
+                    Some(Box::new(move |ctx: CdcCreationContext<'_>| {
+                        let scheduler = ctx.scheduler.clone();
+                        tx.send((i, scheduler, cm, ctx.observer.clone())).unwrap();
+                        let mut updated_cfg = CdcConfig::default();
+                        updated_cfg.min_ts_interval = ReadableDuration::millis(100);
+                        ctx.endpoint
+                            .run(Task::ChangeConfig(CdcConfig::default().diff(&updated_cfg)));
+                        ctx.endpoint.set_max_scan_batch_size(2);
+                    }))
+            })
+            .build_ext();
+
+        let mut endpoints = HashMap::default();
+        let mut obs = HashMap::default();
+        let mut concurrency_managers = HashMap::default();
+        for _ in 0..self.num_nodes {
+            let (id, sched, cm, ob) = rx.recv().unwrap();
+            let store_id = svc_ext.cluster.get_store_id(id);
+            endpoints.insert(store_id, sched);
+            obs.insert(store_id, ob);
+            concurrency_managers.insert(store_id, cm);
+        }
+
+        for after_bootstrap_hook in self.after_cluster_bootstraped {
+            after_bootstrap_hook(&mut svc_ext);
+        }
+
+        TestSuite {
+            cluster: TestCluster::CloudEngine(svc_ext),
+            endpoints,
+            obs,
+            tikv_cli: Default::default(),
+            cdc_cli: Default::default(),
+            concurrency_managers,
+            env: Arc::new(Environment::new(1)),
+        }
+    }
+}
+
 pub struct TestSuiteBuilder {
     cluster: Option<Cluster<ServerCluster>>,
     memory_quota: Option<usize>,
@@ -158,10 +262,12 @@ impl TestSuiteBuilder {
         self
     }
 
+    #[cfg(DO_NOT_COMPILE_THIS)]
     pub fn build(self) -> TestSuite {
         self.build_with_cluster_runner(|cluster| cluster.run())
     }
 
+    #[cfg(DO_NOT_COMPILE_THIS)]
     pub fn build_with_cluster_runner<F>(self, mut runner: F) -> TestSuite
     where
         F: FnMut(&mut Cluster<ServerCluster>),
@@ -208,7 +314,7 @@ impl TestSuiteBuilder {
             obs.insert(id, cdc_ob.clone());
             sim.coprocessor_hooks.entry(id).or_default().push(Box::new(
                 move |host: &mut CoprocessorHost<RocksEngine>| {
-                    cdc_ob.register_to(host);
+                    panic!("cdc_ob.register_to(host)");
                 },
             ));
             endpoints.insert(id, worker);
@@ -248,7 +354,7 @@ impl TestSuiteBuilder {
         }
 
         TestSuite {
-            cluster,
+            cluster: Tikv(cluster),
             endpoints,
             obs,
             concurrency_managers,
@@ -259,9 +365,127 @@ impl TestSuiteBuilder {
     }
 }
 
+pub enum TestCluster {
+    Tikv(Cluster<ServerCluster>),
+    CloudEngine(test_cloud_server::ServerClusterExt),
+}
+
+impl TestCluster {
+    pub fn pd_client(&self) -> Arc<TestPdClient> {
+        match self {
+            TestCluster::Tikv(c) => c.pd_client.clone(),
+            TestCluster::CloudEngine(c) => c.cluster.get_pd_client(),
+        }
+    }
+
+    pub fn get_region_epoch(&self, region_id: u64) -> RegionEpoch {
+        block_on(self.pd_client().get_region_by_id(region_id))
+            .unwrap()
+            .unwrap()
+            .take_region_epoch()
+    }
+
+    pub fn leader_of_region(&mut self, region_id: u64) -> Option<kvproto::metapb::Peer> {
+        match self {
+            TestCluster::Tikv(c) => c.leader_of_region(region_id),
+            TestCluster::CloudEngine(c) => {
+                block_on(c.cluster.get_pd_client().get_region_leader_by_id(region_id))
+                    .unwrap()
+                    .map(|v| v.1)
+            }
+        }
+    }
+
+    pub fn must_transfer_leader(&mut self, region_id: u64, leader: kvproto::metapb::Peer) {
+        match self {
+            TestCluster::Tikv(c) => c.must_transfer_leader(region_id, leader),
+            TestCluster::CloudEngine(c) => {
+                let timer = Instant::now();
+                let pdc = c.get_pd_client();
+                loop {
+                    let cur_leader = block_on(pdc.get_region_leader_by_id(region_id)).unwrap();
+
+                    if let Some((ref region, ref cur_leader)) = cur_leader {
+                        if cur_leader.get_id() == leader.get_id()
+                            && cur_leader.get_store_id() == leader.get_store_id()
+                        {
+                            return;
+                        }
+                        pdc.transfer_leader(region_id, leader.clone(), vec![]);
+                        sleep_ms(500);
+                    }
+                    if timer.elapsed() > Duration::from_secs(5) {
+                        panic!(
+                            "failed to transfer leader to [{}] {:?}, (region, current leader): {:?}",
+                            region_id, leader, cur_leader
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn api_version(&self) -> ApiVersion {
+        match self {
+            TestCluster::Tikv(c) => c.cfg.storage.api_version(),
+            TestCluster::CloudEngine(c) => ApiVersion::V2,
+        }
+    }
+
+    pub fn get_addr(&self, store_id: u64) -> String {
+        match self {
+            TestCluster::Tikv(c) => c.sim.rl().get_addr(store_id),
+            TestCluster::CloudEngine(c) => {
+                let store = c.get_pd_client().get_store(store_id).unwrap();
+                store.address
+            }
+        }
+    }
+
+    pub async fn flush_causal_ts(&self, store_id: u64) {
+        let c = match self {
+            TestCluster::Tikv(c) => c.sim.rl().get_causal_ts_provider(store_id),
+            TestCluster::CloudEngine(c) => c.cluster.get_causal_ts_provider(store_id).cloned(),
+        };
+        c.unwrap().async_flush().await.unwrap();
+    }
+
+    pub fn shutdown(&mut self) {
+        match self {
+            TestCluster::Tikv(c) => c.shutdown(),
+            TestCluster::CloudEngine(c) => c.stop(),
+        }
+    }
+
+    pub fn get_region(&self, key: &[u8]) -> kvproto::metapb::Region {
+        match self {
+            TestCluster::Tikv(c) => c.get_region(key),
+            TestCluster::CloudEngine(c) => {
+                for _ in 0..100 {
+                    if let Ok(region) = c.cluster.get_pd_client().get_region(key) {
+                        return region;
+                    }
+                    sleep_ms(20);
+                }
+                panic!("find no region for {}", log_wrappers::hex_encode_upper(key));
+            }
+        }
+    }
+
+    pub fn must_split(&mut self, region: &kvproto::metapb::Region, key: &[u8]) {
+        match self {
+            TestCluster::Tikv(c) => c.must_split(region, key),
+            TestCluster::CloudEngine(c) => {
+                let mut cli = c.cluster.new_client();
+                cli.try_split(key, 10).unwrap()
+            }
+        }
+    }
+}
+
 pub struct TestSuite {
-    pub cluster: Cluster<ServerCluster>,
-    pub endpoints: HashMap<u64, LazyWorker<Task>>,
+    pub cluster: TestCluster,
+    pub endpoints: HashMap<u64, Scheduler<Task>>,
     pub obs: HashMap<u64, CdcObserver>,
     tikv_cli: HashMap<u64, TikvClient>,
     cdc_cli: HashMap<u64, ChangeDataClient>,
@@ -278,17 +502,22 @@ impl Default for TestSuiteBuilder {
 
 impl TestSuite {
     pub fn new(count: usize, api_version: ApiVersion) -> TestSuite {
-        let mut cluster = new_server_cluster_with_api_ver(1, count, api_version);
-        // Increase the Raft tick interval to make this test case running reliably.
-        configure_for_lease_read(&mut cluster.cfg, Some(100), None);
-        // Disable background renew to make timestamp predictable.
-        configure_for_causal_ts(&mut cluster, "0s", 1);
-
-        let builder = TestSuiteBuilder::new();
-        builder.cluster(cluster).build()
+        assert_eq!(api_version, ApiVersion::V2);
+        CloudTestSuiteBuilder::new()
+            .presplit_magic_keyspace()
+            .num_nodes(count)
+            .cfg_fun(|_id, cfg| {
+                // Increase the Raft tick interval to make this test case running reliably.
+                configure_for_lease_read(cfg, Some(100), None);
+                // Disable background renew to make timestamp predictable.
+                configure_for_causal_ts(cfg, "99999999s", 1);
+                cfg.cdc.hibernate_regions_compatible = false;
+            })
+            .build()
     }
 
     pub fn stop(mut self) {
+        #[cfg(NGDISABLE)]
         for (_, worker) in self.endpoints.drain() {
             worker.stop_worker();
         }
@@ -300,6 +529,8 @@ impl TestSuite {
             region_id,
             ..Default::default()
         };
+        req.mut_header()
+            .set_cluster_id(self.cluster.pd_client().get_cluster_id().unwrap());
         req.set_region_epoch(self.get_context(region_id).take_region_epoch());
         req
     }
@@ -632,7 +863,7 @@ impl TestSuite {
     pub fn get_context(&mut self, region_id: u64) -> Context {
         let epoch = self.cluster.get_region_epoch(region_id);
         let leader = self.cluster.leader_of_region(region_id).unwrap();
-        let api_version = self.cluster.cfg.storage.api_version();
+        let api_version = self.cluster.api_version();
         let mut context = Context::default();
         context.set_region_id(region_id);
         context.set_peer(leader);
@@ -644,7 +875,7 @@ impl TestSuite {
     pub fn get_tikv_client(&mut self, region_id: u64) -> &TikvClient {
         let leader = self.cluster.leader_of_region(region_id).unwrap();
         let store_id = leader.get_store_id();
-        let addr = self.cluster.sim.rl().get_addr(store_id);
+        let addr = self.cluster.get_addr(store_id);
         let env = self.env.clone();
         self.tikv_cli
             .entry(leader.get_store_id())
@@ -657,7 +888,7 @@ impl TestSuite {
     pub fn get_region_cdc_client(&mut self, region_id: u64) -> &ChangeDataClient {
         let leader = self.cluster.leader_of_region(region_id).unwrap();
         let store_id = leader.get_store_id();
-        let addr = self.cluster.sim.rl().get_addr(store_id);
+        let addr = self.cluster.get_addr(store_id);
         let env = self.env.clone();
         self.cdc_cli.entry(store_id).or_insert_with(|| {
             let channel = ChannelBuilder::new(env)
@@ -668,7 +899,7 @@ impl TestSuite {
     }
 
     pub fn get_store_cdc_client(&mut self, store_id: u64) -> &ChangeDataClient {
-        let addr = self.cluster.sim.rl().get_addr(store_id);
+        let addr = self.cluster.get_addr(store_id);
         let env = self.env.clone();
         self.cdc_cli.entry(store_id).or_insert_with(|| {
             let channel = ChannelBuilder::new(env).connect(&addr);
@@ -681,20 +912,12 @@ impl TestSuite {
     }
 
     pub fn set_tso(&self, ts: impl Into<TimeStamp>) {
-        self.cluster.pd_client.set_tso(ts.into());
+        self.cluster.pd_client().set_tso(ts.into());
     }
 
     pub fn flush_causal_timestamp_for_region(&mut self, region_id: u64) {
         let leader = self.cluster.leader_of_region(region_id).unwrap();
-        block_on(
-            self.cluster
-                .sim
-                .rl()
-                .get_causal_ts_provider(leader.get_store_id())
-                .unwrap()
-                .async_flush(),
-        )
-        .unwrap();
+        block_on(self.cluster.flush_causal_ts(leader.store_id));
     }
 
     pub fn must_wait_delegate_condition(
@@ -703,7 +926,7 @@ impl TestSuite {
         region_id: u64,
         cond: Arc<dyn Fn(Option<&Delegate>) -> bool + Sync + Send>,
     ) {
-        let scheduler = self.endpoints[&node_id].scheduler();
+        let scheduler = self.endpoints[&node_id].clone();
         let start = Instant::now();
         loop {
             sleep_ms(100);
