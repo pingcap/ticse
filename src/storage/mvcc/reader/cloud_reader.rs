@@ -107,17 +107,17 @@ impl CloudReader {
     /// # Parameters
     /// - `start_ts`: The start_ts of the transaction to be checked for
     ///   self-rollback
-    /// - `min_allowed_write`: Exclusive threshold - any write with commit_ts >
+    /// - `max_allowed_write`: Exclusive threshold - any write with commit_ts >
     ///   this value is a conflict
     pub fn check_extra_cf_conflict(
         &mut self,
         key: &Key,
         start_ts: Option<TimeStamp>,
-        min_allowed_write: Option<TimeStamp>,
+        max_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
-        match (start_ts, min_allowed_write) {
+        match (start_ts, max_allowed_write) {
             (Some(start_ts), None) => self.check_self_rollback(key, start_ts),
-            _ => self.scan_extra_cf_for_write_conflict(key, start_ts, min_allowed_write),
+            _ => self.scan_extra_cf_for_write_conflict(key, start_ts, max_allowed_write),
         }
     }
 
@@ -147,7 +147,7 @@ impl CloudReader {
         &mut self,
         key: &Key,
         start_ts: Option<TimeStamp>,
-        min_allowed_write: Option<TimeStamp>,
+        max_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
 
@@ -179,7 +179,7 @@ impl CloudReader {
                 }
 
                 // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
-                if let Some(threshold) = min_allowed_write {
+                if let Some(threshold) = max_allowed_write {
                     if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
                         EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
                         // Cache iterator for potential reuse

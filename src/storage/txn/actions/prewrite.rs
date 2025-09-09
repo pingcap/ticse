@@ -392,13 +392,13 @@ impl<'a> PrewriteMutation<'a> {
         // Check EXTRA_CF using optimized single scan for cloud_reader
         if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
             // Determine the threshold for newer conflict checking
-            let newer_than_ts = Some(self.determine_conflict_check_params().0);
+            let max_allowed_write = Some(self.determine_conflict_check_params().0);
 
             check_extra_cf_conflicts_for_prewrite(
                 cloud_reader,
                 &self.key,
                 self.txn_props.start_ts,
-                newer_than_ts,
+                max_allowed_write,
                 &self.txn_props.kind,
                 self.pessimistic_action,
             )?;
@@ -997,12 +997,12 @@ fn check_extra_cf_conflicts_for_prewrite(
     cloud_reader: &mut crate::storage::mvcc::CloudReader,
     key: &Key,
     start_ts: TimeStamp,
-    newer_than_ts: Option<TimeStamp>,
+    max_allowed_write: Option<TimeStamp>,
     txn_kind: &TransactionKind,
     pessimistic_action: PrewriteRequestPessimisticAction,
 ) -> Result<()> {
     if let Some(user_meta) =
-        cloud_reader.check_extra_cf_conflict(key, Some(start_ts), newer_than_ts)?
+        cloud_reader.check_extra_cf_conflict(key, Some(start_ts), max_allowed_write)?
     {
         if user_meta.is_rollback() {
             // Self-rollback
