@@ -72,7 +72,7 @@ impl SyncDiffInspector {
             success,
             ..Default::default()
         };
-        let content = fs::read_to_string(&summary_file).unwrap();
+        let content = fs::read_to_string(summary_file).unwrap();
         parse_compare_summary(&content, &mut summary).unwrap();
 
         Ok(summary)
