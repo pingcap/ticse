@@ -412,7 +412,6 @@ impl WorkerScaler {
             )));
         }
 
-        let mut create_worker = false;
         match self.pods_map.entry(task_id.to_string()) {
             Entry::Occupied(_) => {
                 // don't return directly because the pod may be not ready.
@@ -421,24 +420,21 @@ impl WorkerScaler {
                 let mut worker_pod = WorkerPod::default();
                 worker_pod.name = new_worker_pod_name(task_id);
                 e.insert(Arc::new(RwLock::new(worker_pod)));
-                create_worker = true;
             }
         }
 
-        if create_worker {
-            let sts_config = get_sts_config(data_size_gb, &self.config);
-            let sts_name = new_worker_sts_name(task_id);
-            let svc_name = new_worker_svc_name(task_id);
-            self.create_sts(task_id, sts_name.clone(), sts_config)
-                .await?;
-            self.create_svc(
-                svc_name.clone(),
-                sts_name.clone(),
-                self.config.worker_port as i32,
-            )
+        let sts_config = get_sts_config(data_size_gb, &self.config);
+        let sts_name = new_worker_sts_name(task_id);
+        let svc_name = new_worker_svc_name(task_id);
+        self.create_sts(task_id, sts_name.clone(), sts_config)
             .await?;
-            info!("created sts {:?} with svc {:?}", sts_name, svc_name);
-        }
+        self.create_svc(
+            svc_name.clone(),
+            sts_name.clone(),
+            self.config.worker_port as i32,
+        )
+        .await?;
+        info!("created sts {:?} with svc {:?}", sts_name, svc_name);
 
         let pod = self
             .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
