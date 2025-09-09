@@ -159,6 +159,8 @@ impl CloudReader {
         extra_iter.seek(&raw_key);
 
         let mut iterations = 0usize;
+        // Raw keys can interleave in the EXTRA CF.
+        // This loop handles it well by checking the prefix and the length match.
         while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
             if extra_iter.key().len() == raw_key.len() + 8 {
                 let um = UserMeta::from_slice(extra_iter.user_meta());
@@ -166,8 +168,7 @@ impl CloudReader {
                 iterations += 1;
 
                 // Priority 1: Check for self-rollback (exact match)
-                // Note: Self-rollback does not necessarily precede newer writes,
-                // when there are multiple keys in a transaction.
+                // Note: Self-rollback does not necessarily precede newer writes
                 if let Some(target_start_ts) = start_ts
                     && um.is_rollback()
                     && record_start_ts == target_start_ts
