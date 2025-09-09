@@ -350,7 +350,7 @@ impl IaCapacity {
                 options.small_queue.cap = mem_cap as i64;
                 for local_dir in &local_dirs {
                     if !local_dir.exists() {
-                        fs::create_dir_all(&local_dir).map_err(|err| {
+                        fs::create_dir_all(local_dir).map_err(|err| {
                             Error::Io(format!("create dir {:?} failed: {err:?}", local_dir))
                         })?;
                     }
