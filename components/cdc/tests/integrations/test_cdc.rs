@@ -3,7 +3,7 @@
 use std::{sync::*, time::Duration};
 
 use api_version::{test_kv_format_impl, KvFormat};
-use cdc::{metrics::CDC_RESOLVED_TS_ADVANCE_METHOD, Task, Validate};
+use cdc::{Task, Validate};
 use concurrency_manager::ConcurrencyManager;
 use futures::{executor::block_on, SinkExt};
 use grpcio::WriteFlags;

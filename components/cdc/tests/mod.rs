@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    convert::identity,
     sync::*,
     time::{Duration, Instant},
 };
@@ -9,7 +10,6 @@ use std::{
 use causal_ts::CausalTsProvider;
 use cdc::{recv_timeout, CdcObserver, Delegate, Task, Validate};
 use cloud_server::CdcCreationContext;
-use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::RocksEngine;
 use futures::executor::block_on;
@@ -182,7 +182,7 @@ impl CloudTestSuiteBuilder {
     }
 
     #[must_use]
-    pub fn after_cluster_bootstraped<F>(mut self, f: F) -> CloudTestSuiteBuilder
+    pub fn after_cluster_bootstrapped<F>(mut self, f: F) -> CloudTestSuiteBuilder
     where
         F: Fn(&mut ServerClusterExt) + 'static,
     {
@@ -225,6 +225,8 @@ impl CloudTestSuiteBuilder {
             after_bootstrap_hook(&mut svc_ext);
         }
 
+        test_util::init_log_for_test();
+
         TestSuite {
             cluster: TestCluster::CloudEngine(svc_ext),
             endpoints,
@@ -262,12 +264,12 @@ impl TestSuiteBuilder {
         self
     }
 
-    #[cfg(DO_NOT_COMPILE_THIS)]
+    #[cfg(NGDISABLE)]
     pub fn build(self) -> TestSuite {
         self.build_with_cluster_runner(|cluster| cluster.run())
     }
 
-    #[cfg(DO_NOT_COMPILE_THIS)]
+    #[cfg(NGDISABLE)]
     pub fn build_with_cluster_runner<F>(self, mut runner: F) -> TestSuite
     where
         F: FnMut(&mut Cluster<ServerCluster>),
@@ -503,7 +505,14 @@ impl Default for TestSuiteBuilder {
 impl TestSuite {
     pub fn new(count: usize, api_version: ApiVersion) -> TestSuite {
         assert_eq!(api_version, ApiVersion::V2);
-        CloudTestSuiteBuilder::new()
+        Self::with_extra_builder_fun(count, identity)
+    }
+
+    pub fn with_extra_builder_fun(
+        count: usize,
+        ext: impl FnOnce(CloudTestSuiteBuilder) -> CloudTestSuiteBuilder,
+    ) -> TestSuite {
+        ext(CloudTestSuiteBuilder::new()
             .presplit_magic_keyspace()
             .num_nodes(count)
             .cfg_fun(|_id, cfg| {
@@ -512,8 +521,8 @@ impl TestSuite {
                 // Disable background renew to make timestamp predictable.
                 configure_for_causal_ts(cfg, "99999999s", 1);
                 cfg.cdc.hibernate_regions_compatible = false;
-            })
-            .build()
+            }))
+        .build()
     }
 
     pub fn stop(mut self) {
