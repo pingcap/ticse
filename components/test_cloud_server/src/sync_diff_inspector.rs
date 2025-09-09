@@ -360,11 +360,9 @@ impl SyncDiffRunner {
                         cb(());
                     }
                 }
-            } else {
-                if let Some(summary) = self.compare() {
-                    info!("sync_diff_inspector compare"; "summary" => ?summary);
-                    assert!(summary.success);
-                }
+            } else if let Some(summary) = self.compare() {
+                info!("sync_diff_inspector compare"; "summary" => ?summary);
+                assert!(summary.success);
             }
         }
     }
