@@ -871,7 +871,7 @@ fn new_worker_sts_name(task_id: &str) -> String {
 }
 
 fn new_worker_svc_name(task_id: &str) -> String {
-    format!("load-data-worker-{}-service", task_id)
+    format!("load-data-worker-{}-svc", task_id)
 }
 
 fn new_worker_pod_name(task_id: &str) -> String {
