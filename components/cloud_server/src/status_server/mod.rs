@@ -1886,7 +1886,7 @@ impl StatusServer {
                     .body(Body::from(serde_json::to_string(&progress).unwrap()))
                     .unwrap(),
                 Err(err) => {
-                    error!("rfengine_wal_progress error: {:?}", err);
+                    error!("rfengine_track_wal_progress error: {:?}", err);
                     make_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{}", err))
                 }
             },
@@ -2524,7 +2524,7 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 let res = Self::rfengine_track_wal_progress(req, &ctx.rfengine).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
-                                    .rf_wal_progress
+                                    .rf_track_wal_progress
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }

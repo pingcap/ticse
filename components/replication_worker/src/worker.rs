@@ -1011,8 +1011,7 @@ impl ReplicationWorker {
         let start_off = store_progress.offset;
 
         info!("update_store_wal";
-            "store" => store.id, "epoch" => epoch, "start_off" => start_off,
-            "target_epoch" => target.epoch, "target_offset" => target.offset);
+            "store" => store.id, "current" => ?store_progress, "target" => ?target);
 
         if epoch <= near_overwritten_epoch(target.epoch) {
             return self.update_store_wal_from_s3(store.get_id(), epoch, start_off);
