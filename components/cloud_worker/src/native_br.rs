@@ -1560,6 +1560,32 @@ pub mod v1x {
             .and_utc()
     }
 
+    struct AsyncDropS3Fs(Option<Arc<S3Fs>>);
+
+    impl From<Arc<S3Fs>> for AsyncDropS3Fs {
+        fn from(s3fs: Arc<S3Fs>) -> Self {
+            Self(Some(s3fs))
+        }
+    }
+
+    impl std::ops::Deref for AsyncDropS3Fs {
+        type Target = Arc<S3Fs>;
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for AsyncDropS3Fs {
+        fn drop(&mut self) {
+            let ptr = self.0.take().unwrap();
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn_blocking(move || drop(ptr));
+            }
+            // Or... We are not in a tokio context. It is safe to drop the
+            // runtime.
+        }
+    }
+
     #[derive(Debug)]
     pub struct HttpError(Response<Body>);
 
@@ -1923,11 +1949,14 @@ pub mod v1x {
                     id: req.id,
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
+<<<<<<< HEAD
                 let mig_env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
+=======
+                let mig_env =
+                    MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup).await?;
+>>>>>>> c7d11c765 (native_br: fixed panic during fetching backup (#3426))
                 let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
-                // To drop the s3fs with its internal runtime...
-                tokio::task::spawn_blocking(move || drop(copy_run));
                 Result::Ok(res)
             };
 
@@ -2227,13 +2256,21 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
+<<<<<<< HEAD
         fn overriden_storage(&self, s3_override: &S3Override) -> Arc<dyn Dfs> {
+=======
+        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropS3Fs {
+>>>>>>> c7d11c765 (native_br: fixed panic during fetching backup (#3426))
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply(&mut cfg);
-                Arc::new(S3Fs::new_from_config(cfg))
+                Arc::new(S3Fs::new_from_config(cfg)).into()
             } else {
+<<<<<<< HEAD
                 self.context.dfs.clone()
+=======
+                self.context.s3fs.clone().into()
+>>>>>>> c7d11c765 (native_br: fixed panic during fetching backup (#3426))
             }
         }
 
