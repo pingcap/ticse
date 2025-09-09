@@ -463,19 +463,23 @@ impl WorkerScaler {
         }
         info!("created sts {:?} with svc {:?}", sts_name, svc_name);
 
-        if let Err(err) = self
+        match self
             .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
             .await
         {
-            error!("wait worker pod ready error {}", err.to_string());
-            return Err(Error::CheckError(err.to_string()));
+            Ok(pod) => {
+                let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
+                let mut worker_pod = locked_worker_pod.write().await;
+                if worker_pod.started_at == 0 {
+                    worker_pod.init(task_id, &pod);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                error!("wait worker pod ready error {}", err.to_string());
+                return Err(Error::CheckError(err.to_string()));
+            }
         }
-        let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
-        let mut worker_pod = locked_worker_pod.write().await;
-        if worker_pod.started_at == 0 {
-            worker_pod.init(task_id, &pod);
-        }
-        Ok(())
     }
 
     async fn create_sts(
