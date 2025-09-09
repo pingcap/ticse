@@ -62,7 +62,6 @@ test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }
 test_util = { workspace = true }
 test_cloud_server = { workspace = true }
-cloud_server = { workspace = true }
 
 [[test]]
 name = "integrations"
