@@ -429,11 +429,7 @@ impl WorkerScaler {
             Ok(()) => {
                 info!("created sts {}", sts_name);
             }
-            Err(kube::Error::Api(e)) => {
-                if e.code != 409 {
-                    error!("failed to create sts {}, error {}", sts_name, e.to_string());
-                    return Err(Error::K8sError(e.to_string()));
-                }
+            Err(kube::Error::Api(e)) if e.code == 409 => {
                 info!("sts {} has created", sts_name);
             }
             Err(e) => {
@@ -453,11 +449,7 @@ impl WorkerScaler {
             Ok(()) => {
                 info!("created svc {}", svc_name);
             }
-            Err(kube::Error::Api(e)) => {
-                if e.code != 409 {
-                    error!("failed to create sts {}, error {}", svc_name, e.to_string());
-                    return Err(Error::K8sError(e.to_string()));
-                }
+            Err(kube::Error::Api(e)) if e.code == 409 => {
                 info!("svc {} has created", svc_name);
             }
             Err(e) => {
