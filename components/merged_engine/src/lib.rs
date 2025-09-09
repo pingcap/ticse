@@ -5,6 +5,7 @@ mod manifest;
 mod preprocessor;
 
 use std::{
+    cmp,
     cmp::max,
     collections::{
         hash_map::Entry as HashMapEntry, HashMap as StdHashMap, HashSet as StdHashSet, VecDeque,
@@ -145,11 +146,27 @@ impl RegionProgress {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct StoreProgress {
     pub store_id: u64,
     pub epoch: u32,
     pub offset: u64,
+}
+
+impl PartialOrd for StoreProgress {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        (self.store_id == other.store_id).then(|| {
+            self.epoch
+                .cmp(&other.epoch)
+                .then_with(|| self.offset.cmp(&other.offset))
+        })
+    }
+}
+
+impl Ord for StoreProgress {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        self.partial_cmp(other).unwrap()
+    }
 }
 
 impl StoreProgress {
@@ -426,6 +443,11 @@ impl MergedEngine {
                         .unwrap_or_default();
                 let region_version = region_state.get_region().get_region_epoch().get_version();
                 let tag = ShardTag::new(store.store_id, IdVer::new(region_id, region_version));
+                info!(
+                    "{} recover_from_backup: new_region: {:?}",
+                    tag,
+                    region_state.get_region()
+                );
                 let raft_state =
                     rfstore::store::load_peer_raft_state(&origin, peer_id, region_version).unwrap();
                 let preprocess_index = raft_state.get_last_preprocessed_index();
@@ -551,6 +573,15 @@ impl MergedEngine {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
                     .unwrap_or_default();
+            let tag = ShardTag::new(
+                merged_raft.get_engine_id(),
+                IdVer::from_region(region_state.get_region()),
+            );
+            info!(
+                "{} recover_from_merged_raft_engine: new_region: {:?}",
+                tag,
+                region_state.get_region()
+            );
             let region_progress = region_progresses
                 .entry(region_id)
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
@@ -744,6 +775,15 @@ impl MergedEngine {
                             region_local_state.get_region().get_start_key(),
                         )
                         .unwrap_or_default();
+                        let tag = ShardTag::new(
+                            store_id,
+                            IdVer::from_region(region_local_state.get_region()),
+                        );
+                        info!(
+                            "{} update_wal: new_region: {:?}",
+                            tag,
+                            region_local_state.get_region()
+                        );
                         e.insert(RegionProgress::new(keyspace_id, region_id))
                     }
                 };

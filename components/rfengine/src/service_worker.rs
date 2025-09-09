@@ -31,7 +31,7 @@ use crate::{
     manifest::Manifest,
     write_batch::PeerBatch,
     writer::WalWriter,
-    BackupTask, Error,
+    BackupTask, Error, Result,
 };
 
 pub(crate) struct ObjectStorageWorkerHandle {
@@ -47,12 +47,22 @@ impl ObjectStorageWorkerHandle {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")] // Be uniform with status server interfaces.
+pub struct WalProgress {
+    pub epoch: u32,
+    pub offset: u64,
+}
+
 pub(crate) enum ServiceTask {
     Dump {
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        callback: Box<dyn FnOnce(crate::Result<(Bytes, bool)>) + Send>,
+        callback: Box<dyn FnOnce(Result<(Bytes, bool)>) + Send>,
+    },
+    GetProgress {
+        callback: Box<dyn FnOnce(Result<WalProgress>) + Send>,
     },
     Rotate {
         epoch_id: u32,
@@ -72,6 +82,7 @@ impl fmt::Debug for ServiceTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ServiceTask::Dump { .. } => write!(f, "ServiceTask::Dump"),
+            ServiceTask::GetProgress { .. } => write!(f, "ServiceTask::GetProgress"),
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
@@ -181,6 +192,9 @@ impl ServiceWorker {
                 } => {
                     self.handle_dump(epoch_id, start_off, end_off, callback);
                 }
+                ServiceTask::GetProgress { callback } => {
+                    self.handle_get_progress(callback);
+                }
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
                 }
@@ -287,9 +301,23 @@ impl ServiceWorker {
                         err
                     );
                     error!("{}", msg);
-                    callback(Err(crate::Error::Other(msg)));
+                    callback(Err(Error::Other(msg)));
                 }
             }
+        } else {
+            callback(Err(Error::AsyncWriterDisabled));
+        }
+    }
+
+    fn handle_get_progress(&mut self, callback: Box<dyn FnOnce(Result<WalProgress>) + Send>) {
+        if let Some(writer) = &self.async_wal_writer {
+            let progress = WalProgress {
+                epoch: writer.epoch_id,
+                offset: writer.file_off,
+            };
+            callback(Ok(progress));
+        } else {
+            callback(Err(Error::AsyncWriterDisabled));
         }
     }
 

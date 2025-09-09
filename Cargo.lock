@@ -6866,6 +6866,7 @@ dependencies = [
  "bytes",
  "cdc",
  "chrono",
+ "cloud_server",
  "collections",
  "dashmap 5.1.0",
  "futures 0.3.28",
