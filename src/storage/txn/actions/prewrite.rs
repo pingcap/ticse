@@ -433,7 +433,8 @@ impl<'a> PrewriteMutation<'a> {
         }
     }
 
-    // Only check if there is any write conflict, but do not load the write record.
+    // Only check if there is any write conflict, but do not load the write record,
+    // because the it conflict it finds may not be the latest one.
     // NOTE: the returned conflict may not be the latest one
     #[maybe_async::both]
     async fn fast_check_write_cf_conflict<S: Snapshot>(
@@ -442,7 +443,7 @@ impl<'a> PrewriteMutation<'a> {
     ) -> Result<()> {
         let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
-        let check_conflict = |write: Write, commit_ts: TimeStamp| -> Result<()> {
+        let report_write_conflict = |write: Write, commit_ts: TimeStamp| -> Result<()> {
             match conflict_reason {
                 Some(reason) => {
                     MVCC_CONFLICT_COUNTER.prewrite_write_conflict.inc();
@@ -469,7 +470,7 @@ impl<'a> PrewriteMutation<'a> {
                 .get_newer_from_write_cf(&self.key, check_ts)
                 .await?
             {
-                check_conflict(write, commit_ts)?;
+                report_write_conflict(write, commit_ts)?;
             }
         }
 
