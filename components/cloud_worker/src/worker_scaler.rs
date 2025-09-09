@@ -472,7 +472,7 @@ impl WorkerScaler {
                 Ok(())
             }
             Err(err) => {
-                error!("wait worker pod ready error {}", err.to_string());
+                error!("{} wait worker pod ready error {}", task_id, err.to_string());
                 return Err(Error::CheckError(err.to_string()));
             }
         }
