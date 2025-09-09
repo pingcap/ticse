@@ -182,7 +182,7 @@ impl IaGcRunner {
 
         self.segment_last_gc_time = Instant::now_coarse();
         let mut removed_count = 0;
-        for segment_path in self.meta_paths.iter() {
+        for segment_path in self.segment_paths.iter() {
             removed_count += Self::walk_dir(
                 segment_path,
                 &[SEGMENT_LOCAL_FILE_SUFFIX, TEMPORARY_FILE_SUFFIX],

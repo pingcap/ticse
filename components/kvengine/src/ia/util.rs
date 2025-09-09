@@ -348,7 +348,13 @@ impl IaCapacity {
                 let mem_cap = mem_cap.as_memory_size();
                 options.small_queue.paths = vec![];
                 options.small_queue.cap = mem_cap as i64;
-
+                for local_dir in &local_dirs {
+                    if !local_dir.exists() {
+                        fs::create_dir_all(&local_dir).map_err(|err| {
+                            Error::Io(format!("create dir {:?} failed: {err:?}", local_dir))
+                        })?;
+                    }
+                }
                 let (total_space, _) = get_disks_stats(&local_dirs)
                     .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?;
                 let disk_cap = disk_cap.absolute(total_space);
