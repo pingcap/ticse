@@ -27,7 +27,7 @@ use crate::{
         manager::{IaManagerOptions, QueueOptions},
         types::SegmentHandle,
     },
-    table::{file::LocalFile, Error, Result},
+    table::{file::LocalFile, get_local_dir, Error, Result},
     IoContext,
 };
 
@@ -103,7 +103,7 @@ impl LocalFileStore {
     }
 
     fn open_file(&self, file_id: u64, key: &str) -> Result<Option<Arc<std::fs::File>>> {
-        let dir = self.get_file_dir(file_id);
+        let dir = get_local_dir(&self.dirs, file_id);
         let f = match self.fd_cache.get_value_or_guard(key, None) {
             GuardResult::Value(file) => file,
             GuardResult::Guard(placeholder) => {
@@ -117,11 +117,6 @@ impl LocalFileStore {
             GuardResult::Timeout => unreachable!(),
         };
         Ok(Some(f))
-    }
-
-    fn get_file_dir(&self, file_id: u64) -> &PathBuf {
-        let idx = farmhash::fingerprint64(&file_id.to_le_bytes()) as usize;
-        &self.dirs[idx % self.dirs.len()]
     }
 }
 
@@ -173,7 +168,7 @@ impl LocalStore for LocalFileStore {
             TMP_ID.fetch_add(1, Relaxed),
             TEMPORARY_FILE_SUFFIX
         );
-        let dir = self.get_file_dir(file_id);
+        let dir = get_local_dir(&self.dirs, file_id);
         let tmp_path = dir.join(tmp_filename);
         let mut f = fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
 
@@ -203,7 +198,7 @@ impl LocalStore for LocalFileStore {
     }
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
-        let dir = self.get_file_dir(file_id);
+        let dir = get_local_dir(&self.dirs, file_id);
         let path = dir.join(key);
         self.fd_cache.remove(key);
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
@@ -212,7 +207,7 @@ impl LocalStore for LocalFileStore {
 
     fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>> {
         let f = try_some!(self.open_file(file_id, key)?);
-        let dir = self.get_file_dir(file_id);
+        let dir = get_local_dir(&self.dirs, file_id);
         let path = dir.join(key);
         let local_file = LocalFile::from_file(file_id, path, f)?;
         Ok(Some(local_file.into()))
