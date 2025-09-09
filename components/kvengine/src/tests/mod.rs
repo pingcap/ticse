@@ -38,8 +38,9 @@ use crate::{
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
         BoundedDataSet, ChecksumType, DataBound, InnerKey, BIT_DELETE, OP_PUT,
     },
-    test_engine::{TABLE_KEY_PREFIX, DEF_BLOCK_SIZE, DEF_MIN_BLOB_SIZE, TestEngine, new_test_engine, new_test_engine_opt
-        ApplyTask, KEYSPACE_ID,
+    test_engine::{
+        new_test_engine, new_test_engine_opt, ApplyTask, TestEngine, DEF_BLOCK_SIZE,
+        DEF_MIN_BLOB_SIZE, KEYSPACE_ID, TABLE_KEY_PREFIX,
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
