@@ -15,7 +15,7 @@ use std::{
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
-use engine_traits::{CF_LOCK, CF_WRITE};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     encode_extra_txn_status_key, encryption_key_from_shard_properties, get_shard_property, mvcc, table::{InnerKey, memtable::WriteBatchEntry},
@@ -2788,7 +2788,7 @@ mod memtrace {
     }
 }
 
-fn to_request(cf: &str, entry: &WriteBatchEntry, buf: &[u8]) -> Request {
+fn to_request(cf: &str, entry: &WriteBatchEntry, buf: &[u8], requests: &mut Vec<Request>) {
     let key = match cf {
         CF_WRITE => Key::from_raw(entry.key(buf))
             .append_ts(entry.version.into())
@@ -2799,9 +2799,9 @@ fn to_request(cf: &str, entry: &WriteBatchEntry, buf: &[u8]) -> Request {
     let val = entry.value(buf);
     let mut req = Request::default();
 
-    if val.is_empty() {
-        if cf == CF_WRITE {
-            let mut del_req = PutRequest::default();
+    match (val.is_empty(), cf) {
+        (true, CF_WRITE) => {
+            let mut del_put_req = PutRequest::default();
             let user_meta = entry.user_meta(buf);
             let user_meta = UserMeta::from_slice(user_meta);
             let write = Write::new(
@@ -2809,44 +2809,52 @@ fn to_request(cf: &str, entry: &WriteBatchEntry, buf: &[u8]) -> Request {
                 user_meta.start_ts.into(),
                 None,
             );
-            del_req.set_cf(CF_WRITE.to_string());
-            del_req.set_key(key);
-            del_req.set_value(write.as_ref().to_bytes());
-            req.set_put(del_req);
+            del_put_req.set_cf(CF_WRITE.to_string());
+            del_put_req.set_key(key);
+            del_put_req.set_value(write.as_ref().to_bytes());
+            req.set_put(del_put_req);
             req.set_cmd_type(CmdType::Put);
-        } else if cf == CF_LOCK {
-            let mut del_req = DeleteRequest::default();
-            del_req.set_cf(CF_LOCK.to_string());
-            del_req.set_key(key);
-            req.set_cmd_type(CmdType::Delete);
-            req.set_delete(del_req);
+            requests.push(req);
         }
-    } else {
-        if cf == CF_WRITE {
+        (false, CF_WRITE) => {
             let mut put_req = PutRequest::default();
             let user_meta = entry.user_meta(buf);
             let user_meta = UserMeta::from_slice(user_meta);
+            let has_default = entry.val_len >= u8::MAX as u32;
+            if has_default {
+                let mut default_req = Request::default();
+                let mut default_put_req = PutRequest::default();
+                let default_key =
+                    Key::from_raw(entry.key(buf)).append_ts(user_meta.start_ts.into());
+                default_put_req.set_key(default_key.into_encoded());
+                default_put_req.set_value(entry.value(buf).to_vec());
+                default_req.set_cmd_type(CmdType::Put);
+                default_req.set_put(default_put_req);
+                requests.push(default_req);
+            }
             let write = Write::new(
                 txn_types::WriteType::Put,
                 user_meta.start_ts.into(),
-                Some(entry.value(buf).to_vec()),
+                (!has_default).then(|| entry.value(buf).to_vec()),
             );
             put_req.set_cf(CF_WRITE.to_string());
             put_req.set_key(key);
             put_req.set_value(write.as_ref().to_bytes());
             req.set_cmd_type(CmdType::Put);
             req.set_put(put_req);
-        } else if cf == CF_LOCK {
+            requests.push(req);
+        }
+        (false, CF_LOCK) => {
             let mut put_req = PutRequest::default();
             put_req.set_cf(cf.to_string());
             put_req.set_key(key);
             put_req.set_value(val.to_vec());
             req.set_cmd_type(CmdType::Put);
             req.set_put(put_req);
+            requests.push(req);
         }
+        _ => {}
     }
-
-    req
 }
 
 fn wb_to_requests(wb: &WriteBatch) -> Vec<Request> {
@@ -2858,7 +2866,7 @@ fn wb_to_requests(wb: &WriteBatch) -> Vec<Request> {
             // Skip index keys as CDC does not need them.
             return;
         }
-        requests.push(to_request(CF_WRITE, entry, buf));
+        to_request(CF_WRITE, entry, buf, &mut requests);
     });
     lock_cf.iterate(|entry, buf| {
         let entry_key = entry.key(buf);
@@ -2866,7 +2874,7 @@ fn wb_to_requests(wb: &WriteBatch) -> Vec<Request> {
             // Skip index keys as CDC does not need them.
             return;
         }
-        requests.push(to_request(CF_LOCK, entry, buf));
+        to_request(CF_LOCK, entry, buf, &mut requests);
     });
     requests
 }
