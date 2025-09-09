@@ -44,7 +44,9 @@ use kvengine::{
 };
 use kvproto::{
     coprocessor::DelegateResponse,
-    errorpb, metapb, pdpb,
+    errorpb, metapb,
+    metapb::BucketStats,
+    pdpb,
     pdpb::{Peers, SyncRegionResponse},
     raft_serverpb::StoreIdent,
 };
@@ -58,7 +60,7 @@ use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
-use raftstore::RegionInfoAccessor;
+use raftstore::{RegionInfo, RegionInfoAccessor};
 use rfengine::{
     load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, RAFT_TRUNCATED_STATE_KEY,
 };
@@ -2371,7 +2373,7 @@ impl StatusServer {
             end.extend(GLOBAL_SHARD_END_KEY);
         }
         let end = encode_bytes(&end);
-        match region_info_accessor.scan_regions(&start, &end, reverse, limit) {
+        match region_info_accessor.sync_regions(&start, &end, reverse, limit) {
             Ok(resp) => {
                 let body = if debug {
                     format!("{:?}", resp).into_bytes()
@@ -2396,15 +2398,17 @@ impl StatusServer {
     fn make_sync_region_resp(
         cluster_id: u64,
         store_id: u64,
-        regions: &[metapb::Region],
+        region_infos: &[RegionInfo],
     ) -> SyncRegionResponse {
-        let mut resp_regions = Vec::with_capacity(regions.len());
-        let mut resp_stats = Vec::with_capacity(regions.len());
-        let mut resp_leaders = Vec::with_capacity(regions.len());
-        let resp_buckets = Vec::with_capacity(regions.len());
-        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(regions.len());
-        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(regions.len());
-        for region in regions {
+        let cap = region_infos.len();
+        let mut resp_regions = Vec::with_capacity(cap);
+        let mut resp_stats = Vec::with_capacity(cap);
+        let mut resp_leaders = Vec::with_capacity(cap);
+        let mut resp_buckets = Vec::with_capacity(cap);
+        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(cap);
+        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(cap);
+        for info in region_infos {
+            let region = &info.region;
             resp_regions.push(region.clone());
             // The stats are used along with region, we need to push a default one if not
             // found.
@@ -2416,7 +2420,12 @@ impl StatusServer {
             resp_pending_peers.push(pending_peers);
             let leader_peer = find_peer(region, store_id).cloned().unwrap_or_default();
             resp_leaders.push(leader_peer);
-            // TODO(iosmanthus): fill buckets meta
+            let mut bucket = metapb::Buckets::new();
+            bucket.set_region_id(region.id);
+            bucket.set_version(info.buckets.version);
+            bucket.set_keys(info.buckets.keys.clone().into());
+            bucket.set_stats(BucketStats::new());
+            resp_buckets.push(bucket);
         }
         let mut resp = SyncRegionResponse::new();
         resp.mut_header().set_cluster_id(cluster_id);
@@ -2579,7 +2588,7 @@ impl StatusServer {
                                 Ok(resp)
                             }
                             (Method::GET, path) if path.starts_with("/scan_regions") => {
-                                let resp = Self::handle_scan_regions(req, ctx.stores_info.pd_client.clone(),ctx.rfengine.clone(),&ctx.region_info_accessor).await?;
+                                let resp = Self::handle_scan_regions(req, ctx.stores_info.pd_client.clone(), ctx.rfengine.clone(), &ctx.region_info_accessor).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .scan_regions
                                     .observe(start.saturating_elapsed().as_secs_f64());

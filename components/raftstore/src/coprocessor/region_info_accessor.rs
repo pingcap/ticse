@@ -14,6 +14,7 @@ use collections::{HashMap, HashSet};
 use engine_traits::KvEngine;
 use itertools::Itertools;
 use kvproto::metapb::Region;
+use pd_client::BucketMeta;
 use raft::StateRole;
 use tikv_util::{
     box_err, debug, info, warn,
@@ -46,11 +47,25 @@ use super::{
 /// `RaftStoreEvent` Represents events dispatched from raftstore coprocessor.
 #[derive(Debug)]
 pub enum RaftStoreEvent {
-    CreateRegion { region: Region, role: StateRole },
-    UpdateRegion { region: Region, role: StateRole },
-    DestroyRegion { region: Region },
-    RoleChange { region: Region, role: StateRole },
-    UpdateRegionBuckets { region: Region, buckets: usize },
+    CreateRegion {
+        region: Region,
+        role: StateRole,
+    },
+    UpdateRegion {
+        region: Region,
+        role: StateRole,
+    },
+    DestroyRegion {
+        region: Region,
+    },
+    RoleChange {
+        region: Region,
+        role: StateRole,
+    },
+    UpdateRegionBuckets {
+        region: Region,
+        buckets: Arc<BucketMeta>,
+    },
 }
 
 impl RaftStoreEvent {
@@ -69,7 +84,7 @@ impl RaftStoreEvent {
 pub struct RegionInfo {
     pub region: Region,
     pub role: StateRole,
-    pub buckets: usize,
+    pub buckets: Arc<BucketMeta>,
 }
 
 impl RegionInfo {
@@ -77,7 +92,7 @@ impl RegionInfo {
         Self {
             region,
             role,
-            buckets: 1,
+            buckets: Arc::new(BucketMeta::default()),
         }
     }
 }
@@ -280,7 +295,7 @@ impl RegionCollector {
         *old_region = region;
     }
 
-    fn update_region_buckets(&mut self, region: Region, buckets: usize) {
+    fn update_region_buckets(&mut self, region: Region, buckets: Arc<BucketMeta>) {
         let existing_region_info = self.regions.get_mut(&region.get_id()).unwrap();
         let old_region = &mut existing_region_info.region;
         assert_eq!(old_region.get_id(), region.get_id());
@@ -315,7 +330,7 @@ impl RegionCollector {
         }
     }
 
-    fn handle_update_region_buckets(&mut self, region: Region, buckets: usize) {
+    fn handle_update_region_buckets(&mut self, region: Region, buckets: Arc<BucketMeta>) {
         if self.regions.contains_key(&region.get_id()) {
             self.update_region_buckets(region, buckets);
         } else {
@@ -580,7 +595,7 @@ impl RunnableWithTimer for RegionCollector {
             if r.role == StateRole::Leader {
                 leader += 1;
             }
-            buckets_count += r.buckets;
+            buckets_count += r.buckets.keys.len() - 1;
         }
         REGION_COUNT_GAUGE_VEC
             .with_label_values(&["region"])
@@ -656,13 +671,13 @@ impl RegionInfoAccessor {
         rx.recv().unwrap()
     }
 
-    pub fn scan_regions(
+    pub fn sync_regions(
         &self,
         start_key: &[u8],
         end_key: &[u8],
         reverse: bool,
         limit: usize,
-    ) -> Result<Vec<Region>> {
+    ) -> Result<Vec<RegionInfo>> {
         let (tx, rx) = mpsc::channel();
         let msg = RegionInfoQuery::GetRegionsInRange {
             start_key: start_key.to_vec(),
@@ -679,13 +694,12 @@ impl RegionInfoAccessor {
             .schedule(msg)
             .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
             .and_then(|_| {
-                rx.recv().map(|region_infos| region_infos.into_iter().map(|region_info|region_info.region).collect())
-                    .map_err(|e| {
-                        box_err!(
+                rx.recv().map_err(|e| {
+                    box_err!(
                         "failed to receive get_regions_in_range result from region collector: {:?}",
                         e
                     )
-                    })
+                })
             })
     }
 }
@@ -763,30 +777,8 @@ impl RegionInfoProvider for RegionInfoAccessor {
     }
 
     fn get_regions_in_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Region>> {
-        let (tx, rx) = mpsc::channel();
-        let msg = RegionInfoQuery::GetRegionsInRange {
-            start_key: start_key.to_vec(),
-            end_key: end_key.to_vec(),
-            reverse: false,
-            limit: 0,
-            callback: Box::new(move |regions| {
-                if let Err(e) = tx.send(regions) {
-                    warn!("failed to send get_regions_in_range result: {:?}", e);
-                }
-            }),
-        };
-        self.scheduler
-            .schedule(msg)
-            .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
-            .and_then(|_| {
-                rx.recv().map(|region_infos| region_infos.into_iter().map(|region_info|region_info.region).collect())
-                    .map_err(|e| {
-                    box_err!(
-                        "failed to receive get_regions_in_range result from region collector: {:?}",
-                        e
-                    )
-                })
-            })
+        self.sync_regions(start_key, end_key, false, 0)
+            .map(|region_infos| region_infos.into_iter().map(|info| info.region).collect())
     }
 }
 
@@ -1014,13 +1006,15 @@ mod tests {
     }
 
     fn must_update_region_buckets(c: &mut RegionCollector, region: &Region, buckets: usize) {
+        let mut bucket_meta = BucketMeta::default();
+        bucket_meta.keys = vec![vec![]; buckets + 1];
         c.handle_raftstore_event(RaftStoreEvent::UpdateRegionBuckets {
             region: region.clone(),
-            buckets,
+            buckets: Arc::new(bucket_meta),
         });
         let r = c.regions.get(&region.get_id()).unwrap();
         assert_eq!(r.region, *region);
-        assert_eq!(r.buckets, buckets);
+        assert_eq!(r.buckets.keys.len() - 1, buckets);
     }
 
     fn must_destroy_region(c: &mut RegionCollector, region: Region) {
