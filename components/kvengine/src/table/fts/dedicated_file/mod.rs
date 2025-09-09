@@ -8,12 +8,11 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use async_once_cell::OnceCell;
 use bytes::{Buf, Bytes};
-use clara_fts::{self, IndexReader as ClaraIndexReader};
 use futures::try_join;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tantivy::Index;
+use tantivy::{query::QueryParser, DocSet, Index, TERMINATED};
 use tikv_util::codec::number::NumberEncoder;
 use tipb::FtsQueryInfo;
 use xorf::{BinaryFuse8, Filter};
@@ -52,6 +51,27 @@ pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
 //    ultimately results in the entire index data being downloaded. This
 //    requires more refined handling of on-demand download requirements.
 // 3. Add integrity check for DedicatedFile's data block.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoredResult {
+    pub doc_id: u32,
+    pub score: f32,
+}
+
+#[derive(Debug)]
+pub struct BitmapFilter<'a> {
+    pub match_all: bool,
+    pub match_partial: &'a [u8],
+}
+
+impl<'a> BitmapFilter<'a> {
+    pub fn all_match() -> Self {
+        Self {
+            match_all: true,
+            match_partial: &[],
+        }
+    }
+}
 
 /// Footer has a fixed size and is always located at the end of the file.
 /// The footer size cannot be changed.
@@ -217,8 +237,8 @@ struct DedicatedFileCore<Info> {
 
     handle_block_accessor_cache: HandleBlockCache,
 
-    // Tantivy index cache - Caches initialized IndexReaders.
-    tantivy_index_cache: OnceCell<ClaraIndexReader>,
+    // Tantivy index cache - Caches initialized tantivy Index.
+    tantivy_index_cache: OnceCell<tantivy::Index>,
 
     additional_info: Info,
 }
@@ -503,10 +523,10 @@ impl<Info> DedicatedFile<Info> {
     /// index queries.
     ///
     /// Search process:
-    /// 1. Try to get IndexReader from cache.
+    /// 1. Try to get index from cache.
     /// 2. If cache misses, mmap the Data Block, create a custom Directory, and
-    ///    initialize the IndexReader.
-    /// 3. Use the IndexReader to execute the query and return results.
+    ///    initialize the index.
+    /// 3. Use the index to execute the query and return results.
     ///
     /// # Arguments
     /// * `fts_query` - Full-text search query information.
@@ -517,36 +537,71 @@ impl<Info> DedicatedFile<Info> {
     pub async fn search(
         &self,
         fts_query: &FtsQueryInfo,
-        score_result: &mut Vec<clara_fts::ScoredResult>,
+        score_result: &mut Vec<ScoredResult>,
     ) -> Result<()> {
-        // Step 1: Try to get IndexReader from cache.
-        let index_reader = self
+        let fts_index = self
             .0
             .tantivy_index_cache
-            .get_or_try_init(async { self.create_index_reader().await })
+            .get_or_try_init(async { self.create_fts_index().await })
             .await?;
 
-        // Step 2: Execute the query using the IndexReader.
-        let filter = clara_fts::BitmapFilter::all_match();
+        let index_reader = fts_index.reader()?;
+        let searcher = index_reader.searcher();
+        let schema = fts_index.schema();
+        let field_body = schema.get_field("body")?;
 
-        match fts_query.get_query_type() {
-            tipb::FtsQueryType::FtsQueryTypeNoScore => {
-                let mut doc_ids = Vec::new();
-                index_reader.search_no_score(fts_query.get_query_text(), &filter, &mut doc_ids)?;
+        // 1. use QueryParser to create query
+        let query_text = fts_query.get_query_text();
+        let query_parser = QueryParser::for_index(fts_index, vec![field_body]);
+        let query = query_parser.parse_query(query_text)?;
 
-                // Convert to ScoredResult format (with a score of 0).
-                for doc_id in doc_ids {
-                    score_result.push(clara_fts::ScoredResult { doc_id, score: 0.0 });
+        let filter = BitmapFilter::all_match();
+        score_result.clear();
+
+        // 2. handle score and no_score
+        let (enable_scoring, default_score) = match fts_query.get_query_type() {
+            tipb::FtsQueryType::FtsQueryTypeWithScore => (true, 0.0),
+            tipb::FtsQueryType::FtsQueryTypeNoScore => (false, 0.0),
+            _ => bail!(
+                "Unsupported FTS query type: {:?}",
+                fts_query.get_query_type()
+            ),
+        };
+
+        let weight = if enable_scoring {
+            query.weight(tantivy::query::EnableScoring::enabled_from_searcher(
+                &searcher,
+            ))?
+        } else {
+            query.weight(tantivy::query::EnableScoring::disabled_from_searcher(
+                &searcher,
+            ))?
+        };
+
+        // view all the segments.
+        for segment_reader in searcher.segment_readers() {
+            let mut docset = weight.scorer(segment_reader, 1.0)?;
+            loop {
+                let doc_id = docset.doc();
+                if doc_id == TERMINATED {
+                    break;
                 }
-            }
-            tipb::FtsQueryType::FtsQueryTypeWithScore => {
-                index_reader.search_scored(fts_query.get_query_text(), &filter, score_result)?;
-            }
-            _ => {
-                bail!(
-                    "Unsupported FTS query type: {:?}",
-                    fts_query.get_query_type()
-                );
+
+                // use .get() to avoid panic
+                if filter.match_all
+                    || filter
+                        .match_partial
+                        .get(doc_id as usize)
+                        .map_or(false, |&v| v > 0)
+                {
+                    let score = if enable_scoring {
+                        docset.score()
+                    } else {
+                        default_score
+                    };
+                    score_result.push(ScoredResult { doc_id, score });
+                }
+                docset.advance();
             }
         }
 
@@ -559,8 +614,8 @@ impl<Info> DedicatedFile<Info> {
     /// 1. Mmap the entire Data Block.
     /// 2. Create the custom MmapDirectory.
     /// 3. Initialize the Tantivy Index.
-    /// 4. Create a clara_fts::IndexReader.
-    async fn create_index_reader(&self) -> Result<ClaraIndexReader> {
+    /// 4. Create a Tantivy::Index.
+    async fn create_fts_index(&self) -> Result<tantivy::Index> {
         // Step 1: Mmap the entire Data Block.
         let footer = &self.0.footer;
         let props = &self.0.props;
@@ -593,13 +648,10 @@ impl<Info> DedicatedFile<Info> {
         // Step 3: Initialize the Tantivy Index.
         let mut index = Index::open(directory)?;
 
-        // Set the tokenizer (using the one provided by clara_fts).
+        // Set the same tokenizers that were used during indexing
         index.set_tokenizers(clara_fts::TOKENIZERS.clone());
 
-        // Step 4: Create a clara_fts::IndexReader.
-        let index_reader = ClaraIndexReader::from_tantivy_index(index)?;
-
-        Ok(index_reader)
+        Ok(index)
     }
 
     /// Check if this file stores the specified integer PK with version >

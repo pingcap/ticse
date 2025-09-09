@@ -94,7 +94,7 @@ async fn test_finish_handle_block() -> Result<()> {
         builder.add_pk_int(i, 1000, false)?;
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -189,7 +189,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
         builder.add_pk_int(100, 50 - i as u64, false)?;
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -212,7 +212,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
         builder.add_pk_common(handle.as_bytes(), 50 - i as u64, false)?; // version=100, delete_mark=false
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -242,7 +242,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         builder.add_pk_int(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -313,7 +313,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         builder.add_pk_int(i, 10000 - i as u64, i % 50 == 0)?;
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     // Test Case 1: Handle Block Corruption
     {
@@ -394,13 +394,12 @@ async fn test_mmap_fts_search() -> Result<()> {
 
     // Add test documents.
     for (i, doc) in SCORE_SAMPLE_DOCS.iter().enumerate() {
-        let doc_id = builder.add_document(doc)?;
-        assert_eq!(i, doc_id as usize);
-        builder.add_pk_int(doc_id as i64, 100, false)?;
+        builder.add_document(doc)?;
+        builder.add_pk_int(i as i64, 100, false)?;
     }
 
     // Finish building.
-    builder.finish()?;
+    builder.finish().await?;
     println!(
         "✅ DedicatedFile built successfully with {} bytes",
         buffer.len()
@@ -416,7 +415,7 @@ async fn test_mmap_fts_search() -> Result<()> {
     fts_query.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
 
     println!("🔍 Executing mmap-based search for 'machine learning'...");
-    let mut results: Vec<clara_fts::ScoredResult> = Vec::new();
+    let mut results: Vec<super::ScoredResult> = Vec::new();
 
     dedicated_file.search(&fts_query, &mut results).await?;
 
@@ -436,7 +435,7 @@ async fn test_mmap_fts_search() -> Result<()> {
     println!("🔍 Testing cache mechanism with second search...");
     let cached = dedicated_file.0.tantivy_index_cache.get();
     assert!(cached.is_some());
-    let mut cached_results: Vec<clara_fts::ScoredResult> = Vec::new();
+    let mut cached_results: Vec<super::ScoredResult> = Vec::new();
     dedicated_file
         .search(&fts_query, &mut cached_results)
         .await?;
@@ -482,7 +481,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         builder.add_pk_int(i, 200, false)?;
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -547,7 +546,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         builder.add_pk_common(pk_str.as_bytes(), 200, false)?;
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -604,7 +603,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder.add_pk_int(i, 200, false)?;
     }
 
-    builder.finish()?;
+    builder.finish().await?;
 
     let tester = IaFileTester::default();
     let ia_file = tester
@@ -642,7 +641,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder2.add_pk_int(i, 200, false)?;
     }
 
-    builder2.finish()?;
+    builder2.finish().await?;
 
     let ia_file = tester
         .new_ia_file(

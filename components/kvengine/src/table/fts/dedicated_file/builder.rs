@@ -8,10 +8,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::BufMut;
-use clara_fts;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tempfile::TempDir;
 use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
@@ -28,6 +28,9 @@ compile_error!(
     "DedicatedFile builder assumes a little-endian platform and can't be compiled on a big-endian platform."
 );
 
+pub const FTS_IDNEX_WRITER_MAX_MEMORY_USAGE: usize = 15 * 1024 * 1024;
+pub const HANDLE_BLOCK_MAX_SIZE: usize = 1024 * 1024;
+
 /// Options for building a `DedicatedFile`.
 pub struct DedicatedFileBuilderOptions {
     /// Target size for Handle Blocks. Blocks may be larger if a single primary
@@ -40,7 +43,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 1024 * 1024, // 1 MiB
+            handle_block_size: HANDLE_BLOCK_MAX_SIZE, // 1 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }
@@ -127,8 +130,10 @@ pub struct DedicatedFileBuilder<W: Write> {
     props: ftspb::DedicatedFilePropertyBlock,
 
     // FTS index writer
-    index_writer: Option<clara_fts::IndexWriterInMemory>,
-    next_doc_id: u32,
+    index_writer: Option<tantivy::IndexWriter>,
+    field_body: Option<tantivy::schema::Field>,
+    temp_dir: TempDir,
+    current_doc_size: usize,
 
     // State of the currently building Handle Block
     this_handle_block: CurrentHandleBlock,
@@ -164,7 +169,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
             pk_hashes: HashSet::new(),
             props,
             index_writer: None,
-            next_doc_id: 0,
+            field_body: None,
+            temp_dir: TempDir::new()?,
+            current_doc_size: 0,
             this_handle_block: CurrentHandleBlock::default(),
         })
     }
@@ -174,21 +181,46 @@ impl<W: Write> DedicatedFileBuilder<W> {
         if self.index_writer.is_some() {
             bail!("Index writer already initialized");
         }
-        self.index_writer = Some(clara_fts::IndexWriterInMemory::new(tokenizer)?);
+
+        let mut schema_builder = tantivy::schema::Schema::builder();
+        let field_body = schema_builder.add_text_field(
+            "body",
+            tantivy::schema::TextOptions::default()
+                .set_indexing_options(
+                    tantivy::schema::TextFieldIndexing::default()
+                        .set_tokenizer(tokenizer)
+                        .set_fieldnorms(true)
+                        .set_index_option(
+                            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+                        ),
+                )
+                .set_stored(), // TODO: No need to store
+        );
+        let schema = schema_builder.build();
+        let mut index = tantivy::Index::create_in_dir(self.temp_dir.path(), schema.clone())?;
+        index.set_tokenizers(clara_fts::TOKENIZERS.clone());
+        let index_writer: tantivy::IndexWriter = index.writer(FTS_IDNEX_WRITER_MAX_MEMORY_USAGE)?;
+
+        self.field_body = Some(field_body);
+        self.index_writer = Some(index_writer);
         Ok(())
     }
 
     /// Add a document to the FTS index.
     /// Returns the assigned document ID.
-    pub fn add_document(&mut self, doc: &str) -> Result<u32> {
-        if let Some(writer) = &mut self.index_writer {
-            writer.add_document(doc)?;
-            let doc_id = self.next_doc_id;
-            self.next_doc_id += 1;
-            Ok(doc_id)
+    pub fn add_document(&mut self, doc: &str) -> Result<()> {
+        use tantivy::doc;
+        if let Some(index_writer) = self.index_writer.as_mut() {
+            index_writer.add_document(doc!(self.field_body.unwrap() => doc))?;
+            self.current_doc_size += doc.len();
+            if self.current_doc_size >= FTS_IDNEX_WRITER_MAX_MEMORY_USAGE {
+                index_writer.commit()?;
+                self.current_doc_size = 0;
+            }
         } else {
             bail!("Index writer not initialized. Call init_index_writer first.");
         }
+        Ok(())
     }
 
     /// Add an integer primary key (int PK).
@@ -402,37 +434,54 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
     /// Builds and writes the data block containing Tantivy files if an index
     /// was created.
-    fn write_data_block(&mut self) -> Result<()> {
-        // Finalize the index writer and decode the tantivy files into a map.
-        let tantivy_files = if let Some(mut index_writer) = self.index_writer.take() {
-            let index_bytes = index_writer.finalize()?;
-            let decoder = clara_fts::MergedFileDecoder::from_buffer(index_bytes)?;
-            let mut files = BTreeMap::new();
-            for file_path in decoder.list_files() {
-                let key =
-                    file_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|name| match name {
-                            "meta.json" => Some("json0"),
-                            ".managed.json" => Some("json1"),
-                            s if s.ends_with(".term") => Some("term"),
-                            s if s.ends_with(".idx") => Some("idx"),
-                            s if s.ends_with(".pos") => Some("pos"),
-                            s if s.ends_with(".store") => Some("store"),
-                            s if s.ends_with(".fast") => Some("fast"),
-                            s if s.ends_with(".fieldnorm") => Some("fieldnorm"),
-                            _ => None,
-                        });
+    async fn write_data_block(&mut self) -> Result<()> {
+        let index_writer = self.index_writer.take();
 
-                if let (Some(key), Some(data)) = (key, decoder.get(&file_path)) {
-                    files.insert(key.to_string(), data.as_slice().to_vec());
-                }
-            }
-            files
+        let mut index_writer = if let Some(mut index_writer) = index_writer {
+            index_writer.commit()?;
+            index_writer
         } else {
-            BTreeMap::new()
+            self.footer.data_block_offset = self.offset;
+            return Ok(());
         };
+        let index = index_writer.index();
+
+        let searchable_segment_ids = index.searchable_segment_ids()?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()?;
+        reader.reload()?;
+        if !searchable_segment_ids.is_empty() {
+            index_writer.merge(&searchable_segment_ids).await?;
+        }
+
+        let index = index_writer.index();
+        let directory = index.directory();
+        let file_lists = directory.list_managed_files();
+        let mut tantivy_files = BTreeMap::new();
+        for file_path in file_lists {
+            let key = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| match name {
+                    "meta.json" => Some("json0"),
+                    ".managed.json" => Some("json1"),
+                    s if s.ends_with(".term") => Some("term"),
+                    s if s.ends_with(".idx") => Some("idx"),
+                    s if s.ends_with(".pos") => Some("pos"),
+                    s if s.ends_with(".store") => Some("store"),
+                    s if s.ends_with(".fast") => Some("fast"),
+                    s if s.ends_with(".fieldnorm") => Some("fieldnorm"),
+                    _ => None,
+                });
+
+            if let Some(key) = key {
+                // Store only the file path, not the file content to maintain streaming design
+                let full_path = self.temp_dir.path().join(&file_path);
+                tantivy_files.insert(key.to_string(), full_path);
+            }
+        }
 
         // Set data block offset in footer. This happens even if there are no tantivy
         // files, in which case data_block_offset will equal the next block's
@@ -459,10 +508,17 @@ impl<W: Write> DedicatedFileBuilder<W> {
             "fieldnorm",
         ];
         for name in file_order {
-            if let Some(data) = tantivy_files.get(name) {
+            if let Some(full_path) = tantivy_files.get(name) {
+                let mut file_to_copy = std::fs::File::open(full_path)?;
+                let file_size = file_to_copy.metadata()?.len();
+
+                if file_size == 0 {
+                    bail!("Tantivy file {} is empty", name);
+                }
+
                 let mut range = ftspb::DedicatedFileFileRange::new();
                 range.set_offset(self.offset - data_block_start_offset);
-                range.set_size(data.len() as u64);
+                range.set_size(file_size);
 
                 match name {
                     "json0" => tantivy_props.set_meta(range),
@@ -476,8 +532,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
                     _ => bail!("unmatched tantivy file type: {}", name),
                 }
 
-                self.writer.write_all(data)?;
-                self.offset += data.len() as u64;
+                // Use streaming copy to avoid loading entire file into memory
+                let written_bytes = std::io::copy(&mut file_to_copy, &mut self.writer)?;
+                self.offset += written_bytes;
 
                 // Align each file for mmap safety.
                 let padding = [0u8; 8];
@@ -494,7 +551,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
     /// Complete the build process, writing all remaining buffered data,
     /// metadata blocks, and footer. Returns the total file size.
-    pub fn finish(mut self) -> Result<u64> {
+    pub async fn finish(mut self) -> Result<u64> {
         // Check if there's at least one PK
         if self.pk_hashes.is_empty() {
             bail!("At least one primary key is required to build DedicatedFile");
@@ -510,7 +567,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .push(self.offset);
 
         // Write the data block, which contains all Tantivy files.
-        self.write_data_block()?;
+        self.write_data_block().await?;
 
         // --- Write metadata blocks ---
         let mut meta_checksum = 0;
@@ -585,8 +642,8 @@ mod tests {
     }
 
     /// Finish building and return result size
-    fn finish_builder(builder: DedicatedFileBuilder<Vec<u8>>) -> Result<u64> {
-        builder.finish()
+    async fn finish_builder(builder: DedicatedFileBuilder<Vec<u8>>) -> Result<u64> {
+        builder.finish().await
     }
 
     // ==================== Error handling tests ====================
@@ -743,12 +800,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_builder_error_finish_without_pks() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_builder_error_finish_without_pks() {
         let builder = create_test_builder(true);
 
         // Trying to finish build without adding any PKs should fail
-        let result = finish_builder(builder);
+        let result = finish_builder(builder).await;
         assert!(result.is_err());
         assert!(
             result
