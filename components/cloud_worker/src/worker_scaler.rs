@@ -605,10 +605,10 @@ impl WorkerScaler {
         let sts_name = new_worker_sts_name(task_id);
         if let Err(err) = self.sts_api.delete(&sts_name, &Default::default()).await {
             warn!("delete sts {} err {:?}", sts_name, err);
-        }
-        let sts_name = new_worker_sts_old_name(task_id);
-        if let Err(err) = self.sts_api.delete(&sts_name, &Default::default()).await {
-            warn!("delete sts {} err {:?}", sts_name, err);
+            let old_sts_name = new_worker_sts_old_name(task_id);
+            if let Err(err) = self.sts_api.delete(&old_sts_name, &Default::default()).await {
+                warn!("delete sts {} err {:?}", old_sts_name, err);
+            }
         }
     }
 
@@ -616,10 +616,10 @@ impl WorkerScaler {
         let svc_name = new_worker_svc_name(task_id);
         if let Err(err) = self.svc_api.delete(&svc_name, &Default::default()).await {
             warn!("delete sts {} err {:?}", svc_name, err);
-        }
-        let svc_name = new_worker_svc_old_name(task_id);
-        if let Err(err) = self.svc_api.delete(&svc_name, &Default::default()).await {
-            warn!("delete sts {} err {:?}", svc_name, err);
+            let old_svc_name = new_worker_svc_old_name(task_id);
+            if let Err(err) = self.svc_api.delete(&old_svc_name, &Default::default()).await {
+                warn!("delete sts {} err {:?}", old_svc_name, err);
+            }
         }
     }
 
@@ -837,7 +837,6 @@ impl WorkerScaler {
                     .collect(),
                 ),
                 ports: Some(vec![ServicePort {
-                    name: Some(format!("{}-port", name)),
                     port,
                     protocol: Some(NETWORK_PROTOCOL.to_string()),
                     target_port: Some(IntOrString::Int(port)),
@@ -905,7 +904,7 @@ fn new_worker_sts_name(task_id: &str) -> String {
 }
 
 fn new_worker_svc_name(task_id: &str) -> String {
-    format!("ldw-{}-svc", task_id)
+    format!("ldw-{}", task_id)
 }
 
 fn new_worker_pod_name(task_id: &str) -> String {
