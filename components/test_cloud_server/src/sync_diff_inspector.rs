@@ -1,11 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
 
 use anyhow::{Context, Result};
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
-use tikv_util::{error, info};
+use tikv_util::{error, future::paired_future_callback, info};
 
 use crate::tidb::ConnParams;
 
@@ -36,7 +36,7 @@ impl SyncDiffInspector {
             skip_non_existing_table,
             task: Task {
                 output_dir: work_dir.join(OUTPUT_DIR).to_string_lossy().to_string(),
-                target_check_tables: tables.clone(),
+                target_check_tables: tables,
                 ..Default::default()
             },
             data_sources: DataSources {
@@ -72,7 +72,7 @@ impl SyncDiffInspector {
             success,
             ..Default::default()
         };
-        let content = fs::read_to_string(&summary_file).unwrap();
+        let content = fs::read_to_string(summary_file).unwrap();
         parse_compare_summary(&content, &mut summary).unwrap();
 
         Ok(summary)
@@ -250,6 +250,138 @@ fn parse_compare_summary(content: &str, summary: &mut CompareSummary) -> Result<
     }
 
     Ok(())
+}
+
+pub enum SyncDiffTask {
+    Compare(Box<dyn FnOnce(Option<CompareSummary>) + Send>),
+    Stop(Box<dyn FnOnce(()) + Send>),
+
+    /// To skip the assertion of compare result UNTIL the
+    /// `CompareSummary.upstream_snapshot` >= `SkipUntil.snapshot`.
+    ///
+    /// When changefeed is paused & resumed, TiCDC will sync from the latest
+    /// checkpoint. In this case, changes will be replayed from the checkpoint
+    /// to last actual sync point, and the upstream & downstream will not be
+    /// identical during this process.
+    SkipUntil {
+        snapshot: u64,
+        cb: Box<dyn FnOnce(()) + Send>,
+    },
+}
+
+pub struct SyncDiffer {
+    task_tx: tikv_util::mpsc::Sender<SyncDiffTask>,
+}
+
+impl SyncDiffer {
+    pub fn new(
+        work_dir: PathBuf,
+        upstream: ConnParams,
+        downstream: ConnParams,
+        tables: Vec<String>,
+        compare_interval: Duration,
+    ) -> Self {
+        fs::create_dir_all(&work_dir).unwrap();
+        let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
+        thread::spawn(move || {
+            let use_snapshot = true;
+            // Tolerate the error when the "create table" has not been synced.
+            let skip_non_existing_table = true;
+            let sync_diff_inspector = SyncDiffInspector::new(
+                work_dir,
+                upstream,
+                downstream,
+                tables,
+                use_snapshot,
+                skip_non_existing_table,
+            );
+
+            let mut runner = SyncDiffRunner {
+                sync_diff_inspector,
+                task_rx,
+                compare_interval,
+                skip_until_snapshot: None,
+            };
+            runner.run();
+        });
+
+        Self { task_tx }
+    }
+
+    pub async fn compare(&self) -> Option<CompareSummary> {
+        let (cb, fut) = paired_future_callback();
+        self.task_tx
+            .send(SyncDiffTask::Compare(Box::new(cb)))
+            .unwrap();
+        fut.await.unwrap()
+    }
+
+    pub async fn stop(&self) {
+        let (cb, fut) = paired_future_callback();
+        self.task_tx.send(SyncDiffTask::Stop(Box::new(cb))).unwrap();
+        fut.await.unwrap();
+    }
+
+    pub async fn skip_until(&self, snapshot: u64) {
+        let (cb, fut) = paired_future_callback();
+        self.task_tx
+            .send(SyncDiffTask::SkipUntil {
+                snapshot,
+                cb: Box::new(cb),
+            })
+            .unwrap();
+        fut.await.unwrap();
+    }
+}
+
+struct SyncDiffRunner {
+    sync_diff_inspector: SyncDiffInspector,
+    task_rx: tikv_util::mpsc::Receiver<SyncDiffTask>,
+    compare_interval: Duration,
+    skip_until_snapshot: Option<u64>,
+}
+
+impl SyncDiffRunner {
+    fn run(&mut self) {
+        loop {
+            if let Ok(task) = self.task_rx.recv_timeout(self.compare_interval) {
+                match task {
+                    SyncDiffTask::Compare(cb) => {
+                        let summary = self.compare();
+                        cb(summary);
+                    }
+                    SyncDiffTask::Stop(cb) => {
+                        cb(());
+                        return;
+                    }
+                    SyncDiffTask::SkipUntil { snapshot, cb } => {
+                        info!("sync_diff_inspector: pause until {}", snapshot);
+                        self.skip_until_snapshot = Some(snapshot);
+                        cb(());
+                    }
+                }
+            } else if let Some(summary) = self.compare() {
+                info!("sync_diff_inspector compare"; "summary" => ?summary);
+                assert!(summary.success);
+            }
+        }
+    }
+
+    /// Return `None` when the snapshot of compare result is skipped.
+    fn compare(&mut self) -> Option<CompareSummary> {
+        let summary = self.sync_diff_inspector.compare().unwrap();
+        if let (Some(skip_until), Some(upstream_snapshot)) =
+            (self.skip_until_snapshot, summary.upstream_snapshot)
+        {
+            if upstream_snapshot <= skip_until {
+                info!("sync_diff_inspector compare skipped"; "summary" => ?summary, "skip_until" => skip_until);
+                return None;
+            } else {
+                self.skip_until_snapshot = None;
+            }
+        }
+        Some(summary)
+    }
 }
 
 #[cfg(test)]

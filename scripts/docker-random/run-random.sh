@@ -136,7 +136,7 @@ export RUST_BACKTRACE=1
 export LOG_LEVEL=info
 # Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
 export RUST_LOG="info"
-#export RUST_LOG="info,merged_engine=debug,replication_worker=debug"
+export RUST_LOG="info,merged_engine=debug,replication_worker=debug"
 
 export MEMORY_PROFILE
 
