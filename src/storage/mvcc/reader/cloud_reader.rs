@@ -161,6 +161,9 @@ impl CloudReader {
         let mut iterations = 0usize;
         // Raw keys can interleave in the EXTRA CF.
         // This loop handles it well by checking the prefix and the length match.
+        // TODO: due to raw_key interleaving, the scan may face critical performance
+        // degradation in extreme cases, e.g., a lot of keys share the same
+        // prefix. We rely on the fix of the interleaving issue to solve this problem.
         while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
             if extra_iter.key().len() == raw_key.len() + 8 {
                 let um = UserMeta::from_slice(extra_iter.user_meta());
