@@ -6,6 +6,7 @@ use bstr::ByteSlice;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use kvproto::metapb;
+use regex::Regex;
 use security::{HttpClientError, RestfulClient, SecurityManager};
 use serde::{Deserialize, Deserializer};
 use slog_global::debug;
@@ -23,12 +24,10 @@ pub enum Error {
     Http(HttpClientError),
     #[error("Not found: {0}")]
     NotFound(String),
-    #[error("Region not found: {0}")]
-    RegionNotFound(String),
-    #[error("Add operator failed: {0}")]
-    AddOperator(String),
+    #[error("PD server error: [{module}]{msg}")]
+    PdError { module: String, msg: String },
     #[error("PD server error: {0}")]
-    PdError(String),
+    PdOtherError(String),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("Timeout error: {0}")]
@@ -44,17 +43,28 @@ impl From<HttpClientError> for Error {
                 let msg = msg.trim_matches(&[' ', '\n', '\r', '"']);
                 if status == StatusCode::NOT_FOUND {
                     Self::NotFound(msg.to_string())
-                } else if let Some(inner_msg) = msg.strip_prefix("[PD:region:ErrRegionNotFound]") {
-                    Self::RegionNotFound(inner_msg.to_string())
-                } else if let Some(inner_msg) = msg.strip_prefix("[PD:operator:ErrAddOperator]") {
-                    Self::AddOperator(inner_msg.to_string())
+                } else if let Some(pd_err) = extract_pd_server_err(msg) {
+                    pd_err
                 } else {
-                    Self::PdError(msg.to_string())
+                    Self::PdOtherError(msg.to_string())
                 }
             }
             err => Self::Http(err),
         }
     }
+}
+
+fn extract_pd_server_err(msg: &str) -> Option<Error> {
+    // e.g. [PD:operator:ErrAddOperator]failed to add operator, maybe already have
+    // one
+    lazy_static::lazy_static! {
+        static ref RE: Regex =
+            Regex::new(r"^\[(?P<module>.+)\](?P<msg>.+)$").unwrap();
+    }
+    RE.captures(msg).map(|caps| Error::PdError {
+        module: caps["module"].to_string(),
+        msg: caps["msg"].to_string(),
+    })
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -315,14 +325,14 @@ impl PdControl {
             sleep_async(Duration::from_millis(500)).await;
         }
     }
-
-    fn is_http_client_error_retryable(err: &HttpClientError) -> bool {
-        matches!(err, HttpClientError::Timeout(_) | HttpClientError::Hyper(_))
-    }
 }
 
 #[cfg(feature = "testexport")]
 impl PdControl {
+    fn is_http_client_error_retryable(err: &HttpClientError) -> bool {
+        matches!(err, HttpClientError::Timeout(_) | HttpClientError::Hyper(_))
+    }
+
     pub async fn merge_regions_by_key(
         &self,
         encoded_source_key: &[u8],
@@ -334,8 +344,10 @@ impl PdControl {
 
         let is_error_retryable = |err: &Error| match err {
             Error::Http(e) => Self::is_http_client_error_retryable(e),
-            Error::RegionNotFound(_) => true,
-            Error::AddOperator(msg) if msg.contains("maybe already have one") => true,
+            Error::PdError { .. } => {
+                // Retry all PD errors for now. Some of them may not be retryable.
+                true
+            }
             _ => false,
         };
 
@@ -719,5 +731,21 @@ mod tests {
 
         op.kind_mask = (OpKind::OpAdmin as u32) | (OpKind::OpReplica as u32);
         assert_eq!(op.kind(), vec![OpKind::OpAdmin, OpKind::OpReplica]);
+    }
+
+    #[test]
+    fn test_extract_pd_server_err() {
+        let msg = "[PD:operator:ErrAddOperator]failed to add operator, maybe already have one";
+        let err = extract_pd_server_err(msg).unwrap();
+        match err {
+            Error::PdError { module, msg } => {
+                assert_eq!(module, "PD:operator:ErrAddOperator");
+                assert_eq!(msg, "failed to add operator, maybe already have one");
+            }
+            _ => panic!("expected PdError"),
+        }
+
+        let msg = "some other error message";
+        assert!(extract_pd_server_err(msg).is_none());
     }
 }
