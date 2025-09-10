@@ -32,7 +32,7 @@ use crate::{
     metrics::WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC,
 };
 
-const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 60;
+const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 30;
 const DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB: usize = 20;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
@@ -58,7 +58,7 @@ const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM: f64 = 48.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
-const WORKER_SCALER_QUERY_FAILURES_LIMIT: usize = 10;
+const WORKER_SCALER_QUERY_FAILURES_LIMIT: usize = 100;
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
@@ -189,17 +189,11 @@ pub(crate) struct WorkerPod {
 }
 
 impl WorkerPod {
-    fn new(task_id: &str, pod: &Pod) -> Self {
-        let mut worker_pod = Self::default();
-        worker_pod.name = pod.name_any();
-        if let Some(status) = &pod.status {
-            if let Some(start) = &status.start_time {
-                worker_pod.started_at = start.0.timestamp();
-                worker_pod.updated_at = start.0.timestamp();
-                worker_pod.svc_name = new_worker_svc_name(task_id);
-            }
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            ..Default::default()
         }
-        worker_pod
     }
 
     fn init(&mut self, task_id: &str, pod: &Pod) {
@@ -366,8 +360,8 @@ impl WorkerScaler {
             let name = pod.name_any();
             let task_id = parse_task_id_by_pod_name(name.as_str());
             assert!(!task_id.is_empty());
-            info!("load pod {} task {}", name, task_id);
-            let worker_pod = WorkerPod::new(&task_id, &pod);
+            info!("load pod {}", name);
+            let worker_pod = WorkerPod::new(name);
             self.pods_map
                 .insert(task_id, Arc::new(RwLock::new(worker_pod)));
         }
@@ -437,7 +431,6 @@ impl WorkerScaler {
                 return Err(Error::K8sError(e.to_string()));
             }
         }
-        return Err(Error::K8sError("create svc failed".to_string()));
 
         match self
             .create_svc(
@@ -717,7 +710,7 @@ impl WorkerScaler {
         worker_pod_name: &str,
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
-        for _ in 0..18 {
+        for _ in 0..10 {
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
                 return tasks;
@@ -726,7 +719,7 @@ impl WorkerScaler {
                 "{} can't get tasks with addr {}",
                 worker_pod_name, worker_addr
             );
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
         None
     }
@@ -741,9 +734,31 @@ impl WorkerScaler {
         }
         let pod = pod.unwrap();
         if pod.status.is_none() || pod.status.clone().unwrap().phase.unwrap() != "Running" {
+            warn!("{} is not running", pod_name);
             return;
         }
 
+        let svc_name = new_worker_svc_name(task_id);
+        match self.svc_api.get(&svc_name).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                let sts_name = new_worker_sts_name(task_id);
+                if let Err(create_err) = self
+                    .create_svc(svc_name.clone(), sts_name, self.config.worker_port as i32)
+                    .await
+                {
+                    warn!(
+                        "failed to create svc {} for task {}: {:?}",
+                        svc_name, task_id, create_err
+                    );
+                    return;
+                }
+            }
+            Err(err) => {
+                warn!("get svc {} err {:?}", svc_name, err);
+                return;
+            }
+        }
         let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
         let mut worker_pod = locked_worker_pod.write().await;
         if worker_pod.started_at == 0 {
@@ -1021,7 +1036,8 @@ mod tests {
     fn test_worker_pod_update() {
         let mut pod = Pod::default();
         let task_id = "taskid-1-0";
-        pod.metadata.name = Some(new_worker_pod_name(task_id));
+        let pod_name = new_worker_pod_name(task_id);
+        pod.metadata.name = Some(pod_name.clone());
         pod.status = Some(Default::default());
         let status = pod.status.as_mut().unwrap();
         status.pod_ip = Some("127.0.0.1".to_string());
@@ -1029,7 +1045,7 @@ mod tests {
         status.start_time = Some(Time(now));
         let now_ts = now.timestamp();
 
-        let mut worker_pod = WorkerPod::new(task_id, &pod);
+        let mut worker_pod = WorkerPod::new(pod_name.clone());
         assert_eq!(worker_pod.started_at, now_ts);
         assert_eq!(worker_pod.updated_at, now_ts);
         assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
@@ -1050,14 +1066,14 @@ mod tests {
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is empty and expired.
-        worker_pod = WorkerPod::new(task_id, &pod);
+        worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is canceled.
         let mut task_states = LoadTaskStates::default();
         task_states.canceled = true;
-        worker_pod = WorkerPod::new(task_id, &pod);
+        worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.update_task_states(Some(vec![task_states]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
@@ -1065,7 +1081,7 @@ mod tests {
         // finish time.
         let mut task_states = LoadTaskStates::default();
         task_states.finished = true;
-        worker_pod = WorkerPod::new(task_id, &pod);
+        worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
         // worker pod is not canceled if task finished duration not exceed expire time.
         assert!(!worker_pod.canceled);
@@ -1074,7 +1090,7 @@ mod tests {
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if not finished and no progress for a long time.
-        worker_pod = WorkerPod::new(task_id, &pod);
+        worker_pod = WorkerPod::new(pod_name);
         task_states = LoadTaskStates::default();
         task_states.created_files = 1;
         worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
