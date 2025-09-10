@@ -2969,11 +2969,13 @@ dependencies = [
 name = "engine_traits"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "bytes",
  "case_macros",
  "error_code",
  "fail 0.5.0",
  "file_system",
+ "futures 0.3.28",
  "kvproto",
  "log_wrappers",
  "protobuf",

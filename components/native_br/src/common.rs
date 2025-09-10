@@ -14,8 +14,9 @@ use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};
 use collections::HashMap;
-use engine_traits::{GetObjectOptions, ObjectStorage};
+use engine_traits::{GetObjectOptions, ObjectStorage, ObjectStorageV2};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
+use futures::TryStreamExt;
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
@@ -26,7 +27,7 @@ use protobuf::Message;
 use rfengine::{
     assemble_wal_chunks, find_latest_snapshot, get_integral_wal_chunks,
     parse_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_prefix,
-    wal_chunk_file_suffix, ChunkHeader, RfEngine, MAX_EPOCH_BACKWARD,
+    wal_chunk_file_suffix, RfEngine, MAX_EPOCH_BACKWARD,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
@@ -447,48 +448,44 @@ pub fn replay_wal_logs_from_backup(
             backup_offset,
             ctx.tmp_path.clone(),
         )?;
+
+        let mut paths = Vec::with_capacity(chunks.len());
+        let mut mem_chunks = Vec::with_capacity(chunks.len());
+
+        for c in &chunks {
+            match c {
+                ChunkData::OnDisk(p) => paths.push(p.clone()),
+                ChunkData::InMemory(b) => mem_chunks.push(b.clone()),
+            }
+        }
+
         if ctx.tmp_path.is_some() {
-            let mut chunk_size: u64 = 0;
-            let chunks_file_path: Vec<PathBuf> = chunks
-                .iter()
-                .filter_map(|c| {
-                    if let ChunkData::OnDisk(b) = c {
-                        Some(b.clone())
-                    } else if let ChunkData::InMemory(b) = c {
-                        // remove chunk header: fix 8 bytes
-                        chunk_size += (b.len() - ChunkHeader::len()) as u64;
-                        None
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            debug_assert!(chunks_file_path.len() == chunks.len());
+            assert_eq!(
+                paths.len(),
+                chunks.len(),
+                "expect on-disk chunks when tmp_path is set; found {} in-memory chunks",
+                chunks.len() - paths.len()
+            );
             replay_wal_chunks_from_disk(
                 tag,
                 ctx,
-                chunks_file_path,
+                paths,
                 last_chunk,
                 epoch_id,
                 backup_epoch,
-                backup_offset - chunk_size,
+                backup_offset,
             )?;
         } else {
-            let chunks_in_memory: Vec<Bytes> = chunks
-                .iter()
-                .filter_map(|c| {
-                    if let ChunkData::InMemory(b) = c {
-                        Some(b.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            debug_assert!(chunks_in_memory.len() == chunks.len());
+            assert_eq!(
+                mem_chunks.len(),
+                chunks.len(),
+                "expect in-memory chunks when tmp_path is None; found {} on-disk chunks",
+                chunks.len() - mem_chunks.len()
+            );
             replay_wal_chunks(
                 tag,
                 ctx,
-                chunks_in_memory,
+                mem_chunks,
                 last_chunk,
                 epoch_id,
                 backup_epoch,
@@ -596,18 +593,11 @@ pub fn collect_wal_chunks_with_retry(
         Duration::from_secs(1),
         ctx.fetch_wal_timeout,
         Some(start_time),
-    )?;
-    let result = chunks
-        .iter()
-        .map(|(key, data)| {
-            if tmp_path.is_some() {
-                ChunkData::OnDisk(PathBuf::from(key))
-            } else {
-                ChunkData::InMemory(data.to_owned())
-            }
-        })
-        .collect();
-    Ok((result, last_chunk))
+    )?
+    .into_iter()
+    .map(|(_, data)| data)
+    .collect();
+    Ok((chunks, last_chunk))
 }
 
 /// `end_off`:
@@ -828,37 +818,48 @@ fn collect_all_chunk_files(
     epoch_id: u32,
     chunk_keys: Vec<String>,
     tmp_path: Option<PathBuf>,
-) -> Result<Vec<(String, Bytes)>> {
+) -> Result<Vec<(String, ChunkData)>> {
     let base = tmp_path.as_ref();
 
     let chunk_keys_with_option = chunk_keys
         .into_iter()
-        .map(|key| {
-            if let Some(dir) = base {
-                let mut opt = GetObjectOptions::default();
-                opt.persist_to_disk = true;
-                let tmp_disk_path = dir.join(&key).to_string_lossy().into_owned();
-                (tmp_disk_path, opt)
-            } else {
-                (key, GetObjectOptions::default())
-            }
-        })
+        .map(|key| (key, GetObjectOptions::default()))
         .collect::<Vec<_>>();
 
-    let mut chunks = dfs
-        .get_objects(chunk_keys_with_option)
-        .map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
+    let mut chunks: Vec<(String, ChunkData)> = if let Some(dir) = base {
+        let dir = dir.clone();
+        let downloaded: Vec<(String, PathBuf)> = dfs
+            .get_runtime()
+            .block_on(async {
+                let stream = dfs.download_objects(chunk_keys_with_option, 8, dir).await;
+                stream.try_collect::<Vec<(String, PathBuf)>>().await
+            })
+            .map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
+
+        downloaded
+            .into_iter()
+            .map(|(key, path)| {
+                info!("collect wal chunk file {} epoch {} on disk", key, epoch_id);
+                (key, ChunkData::OnDisk(path))
+            })
+            .collect()
+    } else {
+        // fallback: load all wal chunks into Memory
+        dfs.get_objects(chunk_keys_with_option)
+            .map_err(|e| Error::DfsError(dfs::Error::S3(e)))?
+            .into_iter()
+            .map(|(key, bytes)| {
+                info!(
+                    "collect wal chunk file  {} epoch {} into memory",
+                    key, epoch_id
+                );
+                (key, ChunkData::InMemory(bytes))
+            })
+            .collect::<Vec<_>>()
+    };
 
     chunks.sort_by(|a, b| a.0.cmp(&b.0));
-    let chunks_key_and_data = chunks
-        .into_iter()
-        .map(|(key, data)| {
-            info!("collect wal chunk file {} epoch {}", key, epoch_id,);
-            (key, data)
-        })
-        .collect::<Vec<_>>();
-
-    Ok(chunks_key_and_data)
+    Ok(chunks)
 }
 
 fn replay_wal_chunks_from_disk(
@@ -870,7 +871,8 @@ fn replay_wal_chunks_from_disk(
     backup_epoch: u32,
     backup_offset: u64,
 ) -> Result<()> {
-    info!("{} replay wal chunk file for epoch {} first", tag, epoch_id,);
+    let files_len = chunks_file_path.len();
+    info!("{} replay {} wal chunk file for epoch {} first", tag, files_len, epoch_id);
     // replay all previous chunks from disk
     ctx.rf_engine
         .replay_wal_file_from_disk(chunks_file_path, ctx.full_restore)?;
@@ -884,7 +886,7 @@ fn replay_wal_chunks_from_disk(
         )?
     };
 
-    info!("{} replay wal chunk file for epoch {}", tag, epoch_id,);
+    info!("{} replay {} wal chunk file for epoch {}", tag, files_len, epoch_id);
     Ok(())
 }
 

@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use file_system::{get_io_rate_limiter, get_io_type, IoOp, IoRateLimiter};
+use futures::Stream;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -108,4 +110,16 @@ pub trait ObjectStorage: Sync + Send {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String>;
+}
+
+#[async_trait]
+pub trait ObjectStorageV2: Sync + Send {
+    async fn download_objects(
+        &self,
+        items: Vec<(String, GetObjectOptions)>,
+        concurrency: usize,
+        dest_dir: impl AsRef<std::path::Path> + Send + Sync + 'static,
+    ) -> std::pin::Pin<
+        Box<dyn Stream<Item = std::result::Result<(String, std::path::PathBuf), String>> + Send>,
+    >;
 }

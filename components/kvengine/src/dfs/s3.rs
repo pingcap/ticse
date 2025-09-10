@@ -12,10 +12,10 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage, ObjectStorageV2};
 use fail::fail_point;
 use farmhash::fingerprint64;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use http::{header::CONTENT_RANGE, StatusCode};
 use hyper_tls::HttpsConnector;
 use regex::Regex;
@@ -702,7 +702,7 @@ impl S3FsCore {
 
     pub async fn download_object(
         &self,
-        full_key: String,
+        full_key: &str,
         dst_path: impl AsRef<Path>,
     ) -> crate::dfs::Result<()> {
         let client = self
@@ -713,7 +713,7 @@ impl S3FsCore {
         let resp = client
             .get_object()
             .bucket(&self.bucket)
-            .key(&full_key)
+            .key(full_key)
             .send()
             .await?;
 
@@ -1165,6 +1165,33 @@ impl S3FsCore {
         }
     }
 }
+#[async_trait]
+impl ObjectStorageV2 for S3Fs {
+    async fn download_objects(
+        &self,
+        items: Vec<(String, GetObjectOptions)>,
+        concurrency: usize,
+        dest_dir: impl AsRef<Path> + Send + Sync + 'static,
+    ) -> std::pin::Pin<Box<dyn Stream<Item = Result<(String, PathBuf), String>> + Send>> {
+        let s3fs = self.clone();
+
+        let s = futures::stream::iter(items.into_iter().map(move |(key, _)| {
+            let s3fs = s3fs.clone();
+            let dest_path = dest_dir.as_ref().join(&key);
+            let dest_path_str = dest_path.to_string_lossy().into_owned();
+
+            async move {
+                match s3fs.download_object(&key, &dest_path_str).await {
+                    Ok(_) => Ok((key, dest_path)),
+                    Err(err) => Err(err),
+                }
+                .map_err(|err| format!("downloads {} objects failed {:?}", dest_path_str, err))
+            }
+        }))
+        .buffer_unordered(concurrency.max(1));
+        Box::pin(s)
+    }
+}
 
 impl ObjectStorage for S3Fs {
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
@@ -1225,18 +1252,10 @@ impl ObjectStorage for S3Fs {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
             handles.push(runtime.spawn(async move {
-                if opts.persist_to_disk {
-                    fs.download_object(full_key, key.clone())
-                        .await
-                        .map_err(|err| format!("download {} failed {:?}", &key, err))
-                        // download file has no content, only return file name
-                        .map(|_| (key.clone(), Bytes::new()))
-                } else {
-                    fs.get_object(full_key, key.clone(), opts)
-                        .await
-                        .map_err(|err| format!("get {} failed {:?}", &key, err))
-                        .map(|data| (key.clone(), data))
-                }
+                fs.get_object(full_key, key.clone(), opts)
+                    .await
+                    .map_err(|err| format!("get {} failed {:?}", &key, err))
+                    .map(|data| (key.clone(), data))
             }));
         }
 
