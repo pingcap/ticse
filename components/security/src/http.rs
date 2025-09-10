@@ -281,6 +281,7 @@ pub struct RestfulClient {
     last_endpoint_idx: Option<AtomicUsize>,
     req_timeout: Duration,
     retry_timeout: Duration,
+    retry_on_server_error: bool,
 }
 
 impl Clone for RestfulClient {
@@ -295,6 +296,7 @@ impl Clone for RestfulClient {
                 .map(|idx| AtomicUsize::new(idx.load(Ordering::Relaxed))),
             req_timeout: self.req_timeout,
             retry_timeout: self.retry_timeout,
+            retry_on_server_error: self.retry_on_server_error,
         }
     }
 }
@@ -313,12 +315,17 @@ impl RestfulClient {
             last_endpoint_idx: endpoint_idx,
             req_timeout: Duration::from_secs(3),
             retry_timeout: Duration::from_secs(6),
+            retry_on_server_error: true,
         })
     }
 
     pub fn set_timeout(&mut self, req_timeout: Duration, retry_timeout: Duration) {
         self.req_timeout = req_timeout;
         self.retry_timeout = retry_timeout;
+    }
+
+    pub fn set_retry_on_server_error(&mut self, retry: bool) {
+        self.retry_on_server_error = retry;
     }
 
     pub async fn request(
@@ -350,7 +357,7 @@ impl RestfulClient {
                 .unwrap();
             let resp = tokio::time::timeout(self.req_timeout, client.request(req)).await;
             match resp {
-                Err(_elapsed) => err = Some(Error::Timeout(tag)),
+                Err(_elapsed) => err = Some(Error::Timeout(format!("{}: request timeout", tag))),
                 Ok(Err(e)) => err = Some(Error::Hyper(e)),
                 Ok(Ok(resp)) => {
                     let status = resp.status();
@@ -361,7 +368,7 @@ impl RestfulClient {
                     .await;
                     if status.is_success() {
                         let Ok(body) = body_res else {
-                            err = Some(Error::Timeout(tag));
+                            err = Some(Error::Timeout(format!("{}: read body timeout", tag)));
                             continue;
                         };
                         let body = body.unwrap();
@@ -375,7 +382,7 @@ impl RestfulClient {
                         let msg = body.to_str_lossy();
                         error!("{}: http client error: {}: {}", tag, status, msg.as_ref());
                         let this_err = Error::Http(status, msg.to_string());
-                        if status.is_client_error() {
+                        if status.is_client_error() || !self.retry_on_server_error {
                             return Err(this_err);
                         } else {
                             err = Some(this_err);
