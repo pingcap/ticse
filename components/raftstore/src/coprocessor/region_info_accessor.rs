@@ -595,7 +595,7 @@ impl RunnableWithTimer for RegionCollector {
             if r.role == StateRole::Leader {
                 leader += 1;
             }
-            buckets_count += r.buckets.keys.len() - 1;
+            buckets_count += r.buckets.keys.len().saturating_sub(1);
         }
         REGION_COUNT_GAUGE_VEC
             .with_label_values(&["region"])
