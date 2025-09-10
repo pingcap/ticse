@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use collections::HashMap;
 use engine_traits::KvEngine;
 use fail::fail_point;
-use kvproto::metapb::{Peer, Region};
+use kvproto::metapb::Region;
 use raft::StateRole;
 use raftstore::{coprocessor::*, Error as RaftStoreError};
 use rfstore::store::RegionSnapshot;
@@ -291,10 +291,10 @@ mod tests {
         );
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
             Task::Deregister(Deregister::Delegate {
-                region_id,
-                observe_id,
-                err,
-            }) => {
+                                 region_id,
+                                 observe_id,
+                                 err,
+                             }) => {
                 assert_eq!(region_id, 1);
                 assert_eq!(observe_id, oid);
                 let store_err = RaftStoreError::NotLeader(region_id, Some(new_peer(2, 2)));
@@ -318,10 +318,10 @@ mod tests {
         );
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
             Task::Deregister(Deregister::Delegate {
-                region_id,
-                observe_id,
-                err,
-            }) => {
+                                 region_id,
+                                 observe_id,
+                                 err,
+                             }) => {
                 assert_eq!(region_id, 1);
                 assert_eq!(observe_id, oid);
                 let store_err = RaftStoreError::NotLeader(region_id, Some(new_peer(3, 3)));
