@@ -471,7 +471,7 @@ impl WorkerScaler {
                     task_id,
                     err.to_string()
                 );
-                return Err(Error::CheckError(err.to_string()));
+                Err(Error::CheckError(err.to_string()))
             }
         }
     }
