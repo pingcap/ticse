@@ -193,7 +193,8 @@ impl WorkerPod {
             if let Some(start) = &status.start_time {
                 worker_pod.started_at = start.0.timestamp();
                 worker_pod.updated_at = start.0.timestamp();
-                worker_pod.svc_name = new_worker_svc_name(task_id);
+                worker_pod.svc_name =
+                    new_worker_svc_name_by_pod_name(task_id, pod.metadata.name.unwrap().as_ref());
             }
         }
         worker_pod
@@ -205,7 +206,8 @@ impl WorkerPod {
             if let Some(start) = &status.start_time {
                 self.started_at = start.0.timestamp();
                 self.updated_at = start.0.timestamp();
-                self.svc_name = new_worker_svc_name(task_id);
+                self.svc_name =
+                    new_worker_svc_name_by_pod_name(task_id, pod.metadata.name.unwrap().as_ref());
             }
         }
     }
@@ -604,10 +606,18 @@ impl WorkerScaler {
         if let Err(err) = self.sts_api.delete(&sts_name, &Default::default()).await {
             warn!("delete sts {} err {:?}", sts_name, err);
         }
+        let sts_name = new_worker_sts_old_name(task_id);
+        if let Err(err) = self.sts_api.delete(&sts_name, &Default::default()).await {
+            warn!("delete sts {} err {:?}", sts_name, err);
+        }
     }
 
     async fn delete_svc(&self, task_id: &str) {
         let svc_name = new_worker_svc_name(task_id);
+        if let Err(err) = self.svc_api.delete(&svc_name, &Default::default()).await {
+            warn!("delete sts {} err {:?}", svc_name, err);
+        }
+        let svc_name = new_worker_svc_old_name(task_id);
         if let Err(err) = self.svc_api.delete(&svc_name, &Default::default()).await {
             warn!("delete sts {} err {:?}", svc_name, err);
         }
@@ -839,9 +849,10 @@ impl WorkerScaler {
 }
 
 fn parse_task_id_by_pod_name(pod_name: &str) -> String {
-    // pod name format: load-data-worker-{task-id}-0
+    // old pod name format: load-data-worker-{task-id}-0
     // task-id:         {keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}
     //
+    // new pod name format: ldw-{task-id}-0
     let fields: Vec<&str> = pod_name.split('-').collect();
     if fields.len() == 8 {
         // load-data-worker-1-1701753296955293956-139-0-0
@@ -849,32 +860,62 @@ fn parse_task_id_by_pod_name(pod_name: &str) -> String {
     } else if fields.len() == 9 {
         //  load-data-worker-1-11701753296955293956-139--1-0
         return format!("{}-{}-{}--{}", fields[3], fields[4], fields[5], fields[7]);
+    } else if fields.len() == 6 {
+        return format!("{}-{}-{}-{}", fields[1], fields[2], fields[3], fields[4]);
+    } else if fields.len() == 7 {
+        return format!("{}-{}-{}-{}", fields[1], fields[2], fields[3], fields[5]);
     }
     "".to_string()
 }
 
 fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
-    // pvc name format: {pvc-template-name}-load-data-worker-{task-id}-0
+    // old pvc name format: {pvc-template-name}-load-data-worker-{task-id}-0
     // task-id:         {keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}
     //
+    // new pvc name format: {pvc-template-name}-ldw-0
     let fields: Vec<&str> = pvc_name.split('-').collect();
     if fields.len() == 9 {
         return format!("{}-{}-{}-{}", fields[4], fields[5], fields[6], fields[7]);
     } else if fields.len() == 10 {
         return format!("{}-{}-{}--{}", fields[4], fields[5], fields[6], fields[8]);
+    } else if fields.len() == 7 {
+        return format!("{}-{}-{}-{}", fields[2], fields[3], fields[4], fields[5]);
+    } else if fields.len() == 8 {
+        return format!("{}-{}-{}-{}", fields[2], fields[3], fields[4], fields[6]);
     }
     "".to_string()
 }
 
+fn new_worker_svc_name_by_pod_name(task_id: &str, pod_name: &str) -> String {
+    let fields: Vec<&str> = pod_name.split('-').collect();
+    if fields.len() == 8 || fields.len() == 9 {
+        new_worker_svc_old_name(task_id)
+    } else {
+        new_worker_svc_name(task_id)
+    }
+}
+
 fn new_worker_sts_name(task_id: &str) -> String {
-    format!("load-data-worker-{}", task_id)
+    format!("ldw-{}", task_id)
 }
 
 fn new_worker_svc_name(task_id: &str) -> String {
-    format!("load-data-worker-{}-svc", task_id)
+    format!("ldw-{}-svc", task_id)
 }
 
 fn new_worker_pod_name(task_id: &str) -> String {
+    format!("ldw-{}-0", task_id)
+}
+
+fn new_worker_sts_old_name(task_id: &str) -> String {
+    format!("load-data-worker-{}", task_id)
+}
+
+fn new_worker_svc_old_name(task_id: &str) -> String {
+    format!("load-data-worker-{}-svc", task_id)
+}
+
+fn new_worker_pod_old_name(task_id: &str) -> String {
     format!("load-data-worker-{}-0", task_id)
 }
 
