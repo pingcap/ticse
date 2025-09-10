@@ -89,10 +89,7 @@ use tikv_util::{
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
     get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    sys::{
-        disk::get_disks_stats, register_memory_usage_high_water, thread::ThreadBuildWrapper,
-        SysQuota,
-    },
+    sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
@@ -1141,8 +1138,11 @@ impl TikvServer {
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
 
-        let (total_space, _) = get_disks_stats(&kv_opts.local_dirs).ctx("get_disks_stats")?;
-        kv_opts.low_space_threshold = conf.storage.low_space_threshold.absolute(total_space);
+        kv_opts.low_space_threshold = conf
+            .storage
+            .low_space_threshold
+            .as_disks_size(&kv_opts.local_dirs)
+            .ctx("get_disks_stats")?;
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));

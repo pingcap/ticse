@@ -117,6 +117,6 @@ pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
         }
     }
     let num_dirs = dirs.len() as u64;
-    let available_space = available_spaces.iter().min().unwrap() * num_dirs;
+    let available_space = available_spaces.into_iter().min().unwrap_or_default() * num_dirs;
     Ok((total_space, available_space))
 }

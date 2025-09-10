@@ -355,8 +355,7 @@ impl TxnChunkManagerCore {
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
         if !local_file_path.exists() {
-            let local_path = local_file_path.parent().unwrap();
-            let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
+            let txn_file_tmp_path = local_file_path.with_file_name(Self::tmp_file_name(chunk_id));
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(chunk_id, "write_local_chunk")?;
             fs::rename(&txn_file_tmp_path, &local_file_path)

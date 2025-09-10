@@ -19,7 +19,7 @@ use dashmap::DashMap;
 use quick_cache::sync::{Cache, GuardResult};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration},
-    sys::{disk::get_disks_stats, SysQuota},
+    sys::SysQuota,
 };
 
 use crate::{
@@ -350,9 +350,9 @@ impl IaCapacity {
                         })?;
                     }
                 }
-                let (total_space, _) = get_disks_stats(&local_dirs)
+                let disk_cap = disk_cap
+                    .as_disks_size(&local_dirs)
                     .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?;
-                let disk_cap = disk_cap.absolute(total_space);
                 options.main_queue.paths = local_dirs;
                 options.main_queue.cap = disk_cap as i64;
             }
