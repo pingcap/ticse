@@ -13,12 +13,12 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, KeyMode, KvFormat};
+use api_version::ApiV2;
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvproto::{
     cdcpb::{
-        ChangeDataRequestKvApi, Error as EventError, Event, EventEntries, EventLogType, EventRow,
+        Error as EventError, Event, EventEntries, EventLogType, EventRow,
         EventRowOpType, Event_oneof_event,
     },
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -601,7 +601,6 @@ impl Delegate {
         &mut self,
         min_ts: TimeStamp,
         current_ts: TimeStamp,
-        connections: &HashMap<ConnId, Conn>,
         advance: &mut Advance,
     ) {
         let locks = match &self.lock_tracker {
@@ -697,7 +696,7 @@ impl Delegate {
         }
         for cmd in batch.into_iter(self.region_id) {
             let Cmd {
-                index,
+                index: _,
                 term: _,
                 mut request,
                 mut response,
@@ -707,12 +706,11 @@ impl Delegate {
                 return Err(Error::request(err_header));
             }
             if !request.has_admin_request() {
-                let flags = WriteBatchFlags::from_bits_truncate(request.get_header().get_flags())
+                let is_one_pc = WriteBatchFlags::from_bits_truncate(request.get_header().get_flags())
                     .contains(WriteBatchFlags::ONE_PC);
                 self.sink_data(
-                    index,
                     request.requests.into(),
-                    flags,
+                    is_one_pc,
                     old_value_cb,
                     old_value_cache,
                     statistics,
@@ -823,7 +821,6 @@ impl Delegate {
 
     fn sink_data(
         &mut self,
-        index: u64,
         requests: Vec<Request>,
         is_one_pc: bool,
         old_value_cb: &OldValueCallback,
@@ -1184,28 +1181,6 @@ fn decode_lock(key: Vec<u8>, mut lock: Lock, row: &mut EventRow, has_value: &mut
     }
 
     false
-}
-
-fn decode_rawkv(key: Vec<u8>, value: Vec<u8>, row: &mut EventRow) -> Result<()> {
-    let (decoded_key, ts) = ApiV2::decode_raw_key_owned(Key::from_encoded(key), true)?;
-    let decoded_value = ApiV2::decode_raw_value_owned(value)?;
-
-    row.start_ts = ts.unwrap().into_inner();
-    row.commit_ts = row.start_ts;
-    row.key = decoded_key;
-    row.value = decoded_value.user_value;
-
-    if let Some(expire_ts) = decoded_value.expire_ts {
-        row.expire_ts_unix_secs = expire_ts;
-    }
-
-    if decoded_value.is_delete {
-        row.op_type = EventRowOpType::Delete;
-    } else {
-        row.op_type = EventRowOpType::Put;
-    }
-    set_event_row_type(row, EventLogType::Committed);
-    Ok(())
 }
 
 fn decode_default(value: Vec<u8>, row: &mut EventRow, has_value: &mut bool) {
