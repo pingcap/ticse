@@ -97,7 +97,6 @@ dependencies = [
  "aws",
  "base64 0.13.0",
  "chrono",
- "cloud_encryption",
  "http 0.2.9",
  "hyper",
  "hyper-tls",
@@ -1816,7 +1815,7 @@ version = "3.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea0c8bce528c4be4da13ea6fead8965e95b6073585a2f05204bd8f4119f82a65"
 dependencies = [
- "heck 0.4.0",
+ "heck 0.4.1",
  "proc-macro-error",
  "proc-macro2",
  "quote",
@@ -1829,7 +1828,7 @@ version = "4.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81d7dc0031c3a59a04fc2ba395c8e2dd463cba1859275f065d225f6122221b45"
 dependencies = [
- "heck 0.4.0",
+ "heck 0.4.1",
  "proc-macro2",
  "quote",
  "syn 2.0.104",
@@ -1895,15 +1894,29 @@ dependencies = [
 name = "cloud_encryption"
 version = "0.1.0"
 dependencies = [
+ "aliyun",
+ "aws",
+ "base64 0.13.0",
  "bytes",
+ "cloud",
+ "dashmap 5.5.3",
  "derive_more",
+ "fxhash",
  "hmac 0.10.1",
+ "kvenginepb",
+ "kvproto",
  "openssl",
+ "protobuf",
  "rand 0.8.5",
  "serde",
  "serde_derive",
  "serde_json",
  "sha2 0.9.1",
+ "strum 0.27.2",
+ "tencentcloud",
+ "thiserror 1.0.44",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -4175,9 +4188,9 @@ dependencies = [
 
 [[package]]
 name = "heck"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2540771e65fc8cb83cd6e8a237f70c319bd5c29f78ed1084ba5d50eeac86f7f9"
+checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -7193,7 +7206,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "119533552c9a7ffacc21e099c24a0ac8bb19c2a2a3f363de84cd9b844feab270"
 dependencies = [
  "bytes",
- "heck 0.4.0",
+ "heck 0.4.1",
  "itertools 0.10.5",
  "lazy_static",
  "log",
@@ -9374,7 +9387,7 @@ checksum = "bc0fba2b0cae21fc00fe6046f8baa4c7fcb49e379f0f592b04696607f69ed2e1"
 dependencies = [
  "dotenv",
  "either",
- "heck 0.4.0",
+ "heck 0.4.1",
  "once_cell",
  "proc-macro2",
  "quote",
@@ -9896,7 +9909,6 @@ dependencies = [
  "base64 0.13.0",
  "chrono",
  "cloud",
- "cloud_encryption",
  "hex 0.4.3",
  "hmac 0.12.1",
  "http 0.2.9",
@@ -12327,9 +12339,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.6.0"
+version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0956f1ba7c7909bfb66c2e9e4124ab6f6482560f6628b5aaeba39207c9aad9"
+checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 
 [[package]]
 name = "zipf"

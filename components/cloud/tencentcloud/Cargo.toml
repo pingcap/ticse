@@ -10,7 +10,6 @@ aws = { path = "../aws" }
 base64 = "0.13"
 chrono = "0.4"
 cloud = { workspace = true }
-cloud_encryption = { workspace = true }
 hex = "0.4"
 hmac = "0.12"
 http = "0.2"

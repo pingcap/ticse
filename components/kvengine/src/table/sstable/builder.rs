@@ -470,7 +470,7 @@ impl Builder {
             Builder::add_property(
                 buf,
                 PROP_KEY_ENCRYPTION_VER,
-                &encryption_key.current_ver.to_le_bytes(),
+                &encryption_key.encryption_header().to_le_bytes(),
             );
         }
         if self.snap_version.is_not_zero() {
