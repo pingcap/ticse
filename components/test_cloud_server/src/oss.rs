@@ -805,7 +805,6 @@ mod tests {
                 let opts = engine_traits::GetObjectOptions {
                     start_off: Some(range.0 as u64),
                     end_off: Some(range.1 as u64),
-                    persist_to_disk: false,
                 };
                 let read_data = fs
                     .get_object(key.clone(), file_id.to_string(), opts)
@@ -815,7 +814,6 @@ mod tests {
                 let opts = engine_traits::GetObjectOptions {
                     start_off: Some(range.0 as u64),
                     end_off: None,
-                    persist_to_disk: false,
                 };
                 let read_data = fs
                     .get_object(key.clone(), file_id.to_string(), opts)
@@ -1149,11 +1147,7 @@ mod tests {
             ];
 
             for (start_off, end_off, expected) in cases {
-                let opts = engine_traits::GetObjectOptions {
-                    start_off,
-                    end_off,
-                    persist_to_disk: false,
-                };
+                let opts = engine_traits::GetObjectOptions { start_off, end_off };
                 let (read_data, complete_length) = s3fs
                     .get_object_ext(s3fs.file_key(1, FileType::Sst), "1".to_string(), opts, true)
                     .await

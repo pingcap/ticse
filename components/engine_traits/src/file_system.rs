@@ -67,7 +67,6 @@ impl FileSystemInspector for EngineFileSystemInspector {
 pub struct GetObjectOptions {
     pub start_off: Option<u64>,
     pub end_off: Option<u64>,
-    pub persist_to_disk: bool,
 }
 
 impl GetObjectOptions {

@@ -1067,7 +1067,6 @@ fn restore_keyspace_raft_logs(
     let option = GetObjectOptions {
         start_off: Some(store_meta.raft_meta_start_off),
         end_off: None,
-        persist_to_disk: false,
     };
     let raft_meta_data = object_storage
         .get_objects(vec![(raft_file_key.clone(), option)])
@@ -1092,7 +1091,6 @@ fn restore_keyspace_raft_logs(
     let option = GetObjectOptions {
         start_off: Some(raft_files.first().unwrap().start_off),
         end_off: Some(raft_files.last().unwrap().end_off),
-        persist_to_disk: false,
     };
     let keyspace_raft_data = object_storage
         .get_objects(vec![(raft_file_key, option)])

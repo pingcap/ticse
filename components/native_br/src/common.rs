@@ -872,7 +872,10 @@ fn replay_wal_chunks_from_disk(
     backup_offset: u64,
 ) -> Result<()> {
     let files_len = chunks_file_path.len();
-    info!("{} replay {} wal chunk file for epoch {} first", tag, files_len, epoch_id);
+    info!(
+        "{} replay {} wal chunk file for epoch {} first",
+        tag, files_len, epoch_id
+    );
     // replay all previous chunks from disk
     ctx.rf_engine
         .replay_wal_file_from_disk(chunks_file_path, ctx.full_restore)?;
@@ -886,7 +889,10 @@ fn replay_wal_chunks_from_disk(
         )?
     };
 
-    info!("{} replay {} wal chunk file for epoch {}", tag, files_len, epoch_id);
+    info!(
+        "{} replay {} wal chunk file for epoch {}",
+        tag, files_len, epoch_id
+    );
     Ok(())
 }
 

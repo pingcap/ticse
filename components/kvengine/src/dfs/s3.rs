@@ -1311,7 +1311,6 @@ impl Dfs for S3Fs {
             GetObjectOptions {
                 start_off: Some(opts.start_off),
                 end_off: opts.end_off,
-                persist_to_disk: false,
             },
         )
         .await
