@@ -1,5 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::fmt::{Debug, Formatter};
+
 use collections::HashMap;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::{
@@ -173,10 +175,25 @@ pub(crate) fn decode_lock(key: &[u8], value: &[u8]) -> Option<Lock> {
     }
 }
 
-#[derive(Debug)]
 enum KeyOp {
     Put(Option<TimeStamp>, Vec<u8>),
     Delete,
+}
+
+impl Debug for KeyOp {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyOp::Put(ts, value) => {
+                write!(
+                    f,
+                    "Put(ts:{:?}, value:{:?})",
+                    ts,
+                    log_wrappers::Value(value)
+                )
+            }
+            KeyOp::Delete => write!(f, "Delete"),
+        }
+    }
 }
 
 impl KeyOp {
@@ -188,7 +205,7 @@ impl KeyOp {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct RowChange {
     write: Option<KeyOp>,
     lock: Option<KeyOp>,
@@ -220,9 +237,25 @@ fn group_row_changes(requests: Vec<Request>) -> (HashMap<Key, RowChange>, bool) 
                         }
                     }
                     CF_LOCK => {
-                        let row = changes.entry(key).or_default();
-                        assert!(row.lock.is_none());
-                        row.lock = Some(KeyOp::Put(None, value));
+                        match changes.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(mut occupied_entry) => {
+                                if occupied_entry.get().lock.is_some() {
+                                    error!(
+                                        "there is already row={:?} with same key processing key={:?} value={:?}",
+                                        occupied_entry.get(),
+                                        log_wrappers::Value::key(occupied_entry.key().as_encoded()),
+                                        log_wrappers::Value::value(&value),
+                                    );
+                                }
+                                assert!(occupied_entry.get().lock.is_none());
+                                occupied_entry.get_mut().lock = Some(KeyOp::Put(None, value));
+                            }
+                            std::collections::hash_map::Entry::Vacant(vacant_entry) => {
+                                let mut row_change = RowChange::default();
+                                row_change.lock = Some(KeyOp::Put(None, value));
+                                vacant_entry.insert(row_change);
+                            }
+                        };
                     }
                     "" | CF_DEFAULT => {
                         if let Ok(ts) = key.decode_ts() {
@@ -300,18 +333,18 @@ mod tests {
         raft_cmdpb::{CmdType, Request},
     };
     use tikv::storage::{
-        kv::{MockEngineBuilder, TestEngineBuilder},
-        mvcc::{tests::write, Mutation, MvccTxn, SnapshotReader},
-        txn::{
-            commands::one_pc_commit, prewrite, tests::*, CommitKind, TransactionKind,
-            TransactionProperties,
-        },
         Engine,
+        kv::{MockEngineBuilder, TestEngineBuilder},
+        mvcc::{Mutation, MvccTxn, SnapshotReader, tests::write},
+        txn::{
+            CommitKind, TransactionKind, TransactionProperties, commands::one_pc_commit, prewrite,
+            tests::*,
+        },
     };
     use tikv_kv::Modify;
     use txn_types::{Key, LockType, WriteType};
 
-    use super::{group_row_changes, ChangeLog, ChangeRow};
+    use super::{ChangeLog, ChangeRow, group_row_changes};
 
     #[test]
     fn test_cmd_encode() {
@@ -429,7 +462,7 @@ mod tests {
         assert_eq!(rows, expected);
 
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let cm = ConcurrencyManager::new(42.into());
+        let cm = ConcurrencyManager::new_for_test(42.into());
         let mut txn = MvccTxn::new(10.into(), cm);
         let mut reader = SnapshotReader::new(10.into(), snapshot, true);
         prewrite(
@@ -451,6 +484,7 @@ mod tests {
             Mutation::make_put(k1.clone(), b"v4".to_vec()),
             &None,
             SkipPessimisticCheck,
+            None,
         )
         .unwrap();
         one_pc_commit(true, &mut txn, 10.into());

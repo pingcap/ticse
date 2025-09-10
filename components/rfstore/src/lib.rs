@@ -14,11 +14,3 @@ pub mod store;
 pub use router::*;
 
 pub use self::errors::*;
-
-// TODO:
-#[derive(Clone)]
-pub struct CoprocessorHost {}
-
-impl CoprocessorHost {
-    pub fn on_update_safe_ts(&self, region_id: u64, self_safe_ts: u64, leader_safe_ts: u64) {}
-}
