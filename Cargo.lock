@@ -1840,6 +1840,7 @@ dependencies = [
  "strum 0.25.0",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

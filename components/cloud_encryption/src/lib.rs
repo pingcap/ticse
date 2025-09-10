@@ -20,6 +20,7 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 type Hmac256 = Hmac<sha2::Sha256>;
 use kvproto::encryptionpb::MasterKeyKms;
@@ -96,7 +97,7 @@ impl EncryptionKey {
             _ => unimplemented!(),
         };
 
-        let key_id = key_id_hash3(cipher_text.as_ref());
+        let key_id = key_id_hash_24bits(cipher_text.as_ref());
         Self {
             core: Arc::new(EncryptionKeyCore {
                 keyspace_id: None,
@@ -140,7 +141,7 @@ impl EncryptionKey {
 
 // Computes a non-cryptographic, 3-byte hash from the ciphertext of an
 // encryption key, used solely as its ID.
-fn key_id_hash3(data: &[u8]) -> [u8; 3] {
+fn key_id_hash_24bits(data: &[u8]) -> [u8; 3] {
     let mut hasher = FxHasher::default();
     hasher.write(data);
     let h = hasher.finish();
@@ -283,6 +284,13 @@ impl EncryptionKeyCore {
 
     pub fn encryption_block_size(&self) -> usize {
         Cipher::aes_256_ctr().block_size()
+    }
+}
+
+impl Drop for EncryptionKeyCore {
+    fn drop(&mut self) {
+        // Zeroize sensitive fields.
+        self.plain_text.zeroize();
     }
 }
 
@@ -472,6 +480,13 @@ impl MasterKeyCore {
 
     pub fn export(&self) -> ExportedMasterKey {
         ExportedMasterKey::new(self.master_key.clone())
+    }
+}
+
+impl Drop for MasterKeyCore {
+    fn drop(&mut self) {
+        // Zeroize sensitive fields.
+        self.master_key.zeroize();
     }
 }
 
