@@ -14,12 +14,11 @@ use std::{
 use api_version::ApiV2;
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId};
-use collections::{HashMap, HashMapExt, HashSet};
+use collections::{HashMap, HashSet};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
-use http::Request;
-use hyper::{http, Body, StatusCode};
+use hyper::{http, StatusCode};
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::{InnerKey, SnapVersion},
@@ -41,8 +40,8 @@ use merged_engine::{MergedEngine, MergedEngineContext, StoreProgress};
 use native_br::common::{
     collect_wal_chunks_with_retry, get_latest_backup_meta, CollectWalChunksContext,
 };
-use pd_client::{PdClient, RegionStat};
-use rfengine::{assemble_wal_chunks, service_worker::WalProgress, RfEngine, TRUNCATE_ALL_INDEX};
+use pd_client::{util::get_all_stores_except_tiflash, PdClient, RegionStat};
+use rfengine::{assemble_wal_chunks, RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig};
 use tikv_util::{
@@ -62,12 +61,12 @@ use crate::{
     scheduler::get_cdc_status,
     ticdc_util::TiCdcError,
     util::{
-        build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc, DISPATCH_CDC_TIMEOUT,
+        build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc,
+        send_request_to_store, DISPATCH_CDC_TIMEOUT,
     },
-    CdcMsg, Deregister, Error,
-    Error::StoreTimeout,
-    KeyspaceService, KeyspaceStates, ReplicationScheduler, ReplicationService,
-    ReplicationWorkerConfig, Result,
+    wal::{StoreWalProgresses, WalProgressFetcher, WalProgressTargets},
+    CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
+    ReplicationService, ReplicationWorkerConfig, Result,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
@@ -101,9 +100,7 @@ pub struct ReplicationWorker {
     resolved_regions: HashMap<(TimeStamp, RequestKey), Vec<u64 /* region_id */>>,
 
     last_update_ts: TimeStamp,
-    target_ts: TimeStamp,
-    // None: When the store is not ready.
-    target_store_progresses: HashMap<u64 /* store_id */, Option<StoreProgress>>,
+    wal_progress_targets: WalProgressTargets,
 
     stop: bool,
 }
@@ -216,8 +213,7 @@ impl ReplicationWorker {
             region_to_keyspace: Default::default(),
             resolved_regions: Default::default(),
             last_update_ts: backup_ts,
-            target_ts: TimeStamp::zero(),
-            target_store_progresses: Default::default(),
+            wal_progress_targets: WalProgressTargets::default(),
             stop: false,
         };
         let env = Arc::new(
@@ -276,6 +272,15 @@ impl ReplicationWorker {
     pub fn run(&mut self) {
         let _enter = self.ctx.fs.get_runtime().enter();
         info!("replication worker started");
+
+        WalProgressFetcher::run(
+            self.ctx.pd.clone(),
+            self.config.sync_interval.0,
+            self.wal_progress_targets.clone(),
+            TRACK_WAL_PROGRESS_TIMEOUT,
+            self.runtime.handle().clone(),
+        );
+
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             let has_msg = res.is_ok();
@@ -296,26 +301,14 @@ impl ReplicationWorker {
                 info!("replication_worker stopped");
                 return;
             }
-
             let should_sync = self.should_sync();
-            let is_catch_up = self.is_store_progresses_catch_up();
-
             if has_msg || should_sync {
-                // When has message (e.g. `CdcMsg::Applied`), advance & send resolved_ts in
-                // time.
-                if is_catch_up {
-                    self.last_update_ts = self.target_ts;
-
-                    if let Err(err) = self.refresh_target_ts_and_progress() {
-                        error!("refresh target ts and progress error"; "err" => ?err);
-                    }
-                }
-
+                // When has message (e.g. `CdcMsg::Applied`), send resolved_ts in time.
                 if let Err(err) = self.send_resolved_ts() {
                     error!("send resolved ts error"; "err" => ?err);
                 }
             }
-            if should_sync || !is_catch_up {
+            if should_sync {
                 if let Err(err) = self.maybe_update_merged_engine() {
                     error!("update merged engine error"; "err" => ?err);
                 }
@@ -762,7 +755,7 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            info!("{} send_resolved_ts: ts: {}", region_id, ts);
+            debug!("{} send_resolved_ts: ts: {}", region_id, ts);
             for (req_key, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     debug_assert!(req_info.resolved_ts < ts);
@@ -801,9 +794,17 @@ impl ReplicationWorker {
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
-        self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
+        let Some((target_ts, target_progresses)) = self.wal_progress_targets.front() else {
+            debug!("maybe_update_merged_engine: no new target");
+            return Ok(());
+        };
+        self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
         self.merged_engine.sync_merged(&mut self.apply_ctx)?;
         self.apply_ctx.flush_observer();
+
+        let target = self.wal_progress_targets.pop_front();
+        debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
+        self.last_update_ts = target_ts;
         Ok(())
     }
 
@@ -866,99 +867,15 @@ impl ReplicationWorker {
         }
     }
 
-    fn refresh_target_ts_and_progress(&mut self) -> Result<()> {
-        let _enter = self.ctx.fs.get_runtime().enter();
-
-        let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
-        let ts = self.ctx.pd.get_min_tso()?;
-
-        let mut errors = vec![];
-        let mut store_progresses = HashMap::with_capacity(stores.len());
-        for store in stores {
-            match self.track_store_wal_progress(&store, ts) {
-                Ok(wal_progress) => {
-                    store_progresses.insert(
-                        store.id,
-                        Some(StoreProgress {
-                            store_id: store.id,
-                            epoch: wal_progress.epoch,
-                            offset: wal_progress.offset,
-                        }),
-                    );
-                }
-                Err(err) => {
-                    warn!("refresh_target_ts_and_progress: failed: {:?}", err; "store" => store.id);
-                    store_progresses.insert(store.id, None);
-                    errors.push(err);
-                }
-            }
-        }
-
-        if errors.len() > 1 {
-            return Err(errors.pop().unwrap());
-        }
-
-        self.target_ts = ts;
-        self.target_store_progresses = store_progresses;
-        Ok(())
-    }
-
-    fn is_store_progresses_catch_up(&self) -> bool {
-        let mut catch_up = 0;
-        for target in self.target_store_progresses.values().filter_map(|x| *x) {
-            if self
-                .merged_engine
-                .get_store_progress(target.store_id)
-                .is_some_and(|p| p >= target)
-            {
-                catch_up += 1;
-            }
-        }
-        catch_up + 1 >= self.target_store_progresses.len()
-    }
-
-    fn track_store_wal_progress(
+    fn update_stores_with_retry(
         &mut self,
-        store: &metapb::Store,
-        ts: TimeStamp,
-    ) -> Result<StoreProgress> {
-        let security_mgr = self.ctx.pd.get_security_mgr();
-        let uri = security_mgr
-            .build_uri(format!(
-                "{}/rfengine/track_wal_progress",
-                &store.status_address
-            ))
-            .unwrap();
-        let track_req = cloud_server::TrackWalProgressRequest {
-            ts: ts.into_inner(),
-        };
-        let req = http::Request::post(&uri)
-            .body(serde_json::to_vec(&track_req).unwrap().into())
-            .unwrap();
-        let (status, data) = block_on(Self::send_request_to_store(
-            req,
-            self.http_client.as_ref(),
-            TRACK_WAL_PROGRESS_TIMEOUT,
-        ))?;
-        if !status.is_success() {
-            let err_str = String::from_utf8_lossy(&data);
-            return Err(box_err!("{}", err_str));
-        }
-        let progress: WalProgress = serde_json::from_slice(&data).map_err(|e| -> Error {
-            box_err!("decode wal progress from store {} failed: {}", store.id, e)
-        })?;
-        Ok(StoreProgress {
-            store_id: store.id,
-            epoch: progress.epoch,
-            offset: progress.offset,
-        })
-    }
-
-    fn update_stores_with_retry(&mut self, timeout: Duration) -> Result<()> {
+        timeout: Duration,
+        targets: StoreWalProgresses,
+    ) -> Result<()> {
         let mut last_err: Option<Error> = None;
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
-            match self.update_stores() {
+            match self.update_stores(&targets) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     last_err = Some(err);
@@ -969,30 +886,18 @@ impl ReplicationWorker {
         Err(last_err.unwrap())
     }
 
-    fn update_stores(&mut self) -> Result<()> {
+    fn update_stores(&mut self, targets: &StoreWalProgresses) -> Result<()> {
         let _enter = self.ctx.fs.get_runtime().enter();
-        let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
+        let stores = get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
         let mut errors = vec![];
-        for store in stores {
-            let target_progress = match self.target_store_progresses.get(&store.id).cloned() {
-                None | Some(None) => match self.track_store_wal_progress(&store, self.target_ts) {
-                    Ok(p) => {
-                        self.target_store_progresses.insert(store.id, Some(p));
-                        p
-                    }
-                    Err(err) => {
-                        warn!(
-                            "failed to track wal progress: {:?}", err;
-                            "store" => store.id
-                        );
-                        errors.push(err);
-                        continue;
-                    }
-                },
-                Some(Some(p)) => p,
+        for (&store_id, &target) in targets {
+            let Some(target) = target else {
+                errors.push(box_err!("target store not ready: {}", store_id));
+                continue;
             };
-            if let Err(err) = self.update_store_wal(&store, target_progress) {
-                warn!("failed to update store wal: {:?}", err; "store" => store.id);
+            let store = stores.iter().find(|s| s.id == store_id);
+            if let Err(err) = self.update_store_wal(store_id, store, target) {
+                warn!("failed to update store wal: {:?}", err; "store" => store_id);
                 errors.push(err);
             }
         }
@@ -1002,70 +907,84 @@ impl ReplicationWorker {
         Err(errors.pop().unwrap())
     }
 
-    fn update_store_wal(&mut self, store: &metapb::Store, target: StoreProgress) -> Result<()> {
-        debug_assert_eq!(store.id, target.store_id);
-        let security_mgr = self.ctx.pd.get_security_mgr();
-        let store_id = store.get_id();
+    fn update_store_wal(
+        &mut self,
+        store_id: u64,
+        store: Option<&metapb::Store>,
+        target: StoreProgress,
+    ) -> Result<()> {
         let store_progress = self.merged_engine.get_or_insert_store_progress(store_id);
-        let epoch = store_progress.epoch;
-        let start_off = store_progress.offset;
-
         info!("update_store_wal";
-            "store" => store.id, "current" => ?store_progress, "target" => ?target);
-
-        if epoch <= near_overwritten_epoch(target.epoch) {
-            return self.update_store_wal_from_s3(store.get_id(), epoch, start_off);
+            "store" => store_id, "current" => ?store_progress, "target" => ?target);
+        if store_progress >= target {
+            debug!("update_store_wal: store is up-to-date"; "store" => store_id);
+            return Ok(());
         }
 
-        // end_off=0: Always try to fetch all available WALs of the epoch.
-        let uri = security_mgr
-            .build_uri(format!(
-                "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off=0",
-                &store.status_address, epoch, start_off
-            ))
-            .unwrap();
-        let req = http::Request::get(uri.clone())
-            .body(hyper::Body::empty())
-            .unwrap();
-        let http_client = self.http_client.clone();
-        let (status, data) = block_on(Self::send_request_to_store(
-            req,
-            &http_client,
-            FETCH_WAL_TIMEOUT,
-        ))?;
-        if status == StatusCode::GONE {
-            return self.update_store_wal_from_s3(store.get_id(), epoch, start_off);
-        }
-        if !status.is_success() {
-            let err_str = String::from_utf8_lossy(&data);
-            return Err(box_err!("{}", err_str));
-        }
-        let data_len = data.len();
-        self.merged_engine
-            .update_wal(store_id, epoch, start_off, data.clone())?;
-        if status == StatusCode::PARTIAL_CONTENT {
+        let get_end_off = |epoch: u32| {
+            debug_assert!(epoch <= target.epoch);
+            if epoch < target.epoch {
+                0 // Means read to end.
+            } else {
+                target.offset
+            }
+        };
+        let next_epoch_offset =
+            |epoch: u32| -> (u32 /* epoch_id */, u64 /* start_off */) { (epoch + 1, 0) };
+
+        let security_mgr = self.ctx.pd.get_security_mgr();
+        let mut epoch = store_progress.epoch;
+        let mut start_off = store_progress.offset;
+        while epoch <= target.epoch {
+            let end_off = get_end_off(epoch);
+            debug!("update_store_wal"; "store" => store_id, "epoch" => epoch,
+                "start" => start_off, "end" => end_off);
+
+            if store.is_none() || epoch <= near_overwritten_epoch(target.epoch) {
+                self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                (epoch, start_off) = next_epoch_offset(epoch);
+                continue;
+            }
+
+            let store = store.unwrap();
+            let uri = security_mgr
+                .build_uri(format!(
+                    "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
+                    &store.status_address, epoch, start_off, end_off
+                ))
+                .unwrap();
+            let req = http::Request::get(uri.clone())
+                .body(hyper::Body::empty())
+                .unwrap();
+            let http_client = self.http_client.clone();
+            let (status, data) =
+                block_on(send_request_to_store(req, &http_client, FETCH_WAL_TIMEOUT))?;
+            if status == StatusCode::GONE {
+                self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                (epoch, start_off) = next_epoch_offset(epoch);
+                continue;
+            }
+            if !status.is_success() {
+                let err_str = String::from_utf8_lossy(&data);
+                return Err(box_err!("{}", err_str));
+            }
+            let data_len = data.len();
             self.merged_engine
-                .rotate_wal(store_id, epoch, start_off + data_len as u64)?;
+                .update_wal(store_id, epoch, start_off, data.clone())?;
+            let rotate = if epoch < target.epoch {
+                debug_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+                true
+            } else {
+                // OK: means there is no more data for this epoch.
+                status == StatusCode::OK
+            };
+            if rotate {
+                self.merged_engine
+                    .rotate_wal(store_id, epoch, start_off + data_len as u64)?;
+            }
+            (epoch, start_off) = next_epoch_offset(epoch);
         }
         Ok(())
-    }
-
-    pub async fn send_request_to_store(
-        req: Request<Body>,
-        client: &HttpClient,
-        timeout: Duration,
-    ) -> Result<(StatusCode, Bytes)> {
-        debug_assert!(!timeout.is_zero());
-        let uri_str = format!("{}", req.uri());
-        let resp_res = tokio::time::timeout(timeout, client.request(req))
-            .await
-            .map_err(|_| StoreTimeout(format!("send request to {uri_str}")))?;
-        let resp = resp_res?;
-        let status = resp.status();
-        let body = tokio::time::timeout(timeout, hyper::body::to_bytes(resp.into_body()))
-            .await
-            .map_err(|_| StoreTimeout(format!("read response from {uri_str}")))??;
-        Ok((status, body))
     }
 
     fn update_store_wal_from_s3(
@@ -1073,9 +992,10 @@ impl ReplicationWorker {
         store_id: u64,
         epoch_id: u32,
         start_off: u64,
+        target: StoreProgress,
     ) -> Result<()> {
-        info!("update store wal from s3";
-            "store_id" => store_id, "epoch_id" => epoch_id, "start_off" => start_off);
+        info!("update store wal from s3"; "store" => store_id,
+            "epoch" => epoch_id, "start" => start_off, "target" => ?target);
         let collect_ctx = CollectWalChunksContext {
             pd_client: self.ctx.pd.clone(),
             dfs: self.ctx.fs.clone(),
@@ -1085,15 +1005,26 @@ impl ReplicationWorker {
         };
         let tag = format!("{}:{}", store_id, epoch_id);
         // there is no online chunk for this epoch.
-        let (chunks, _) =
-            collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id + 1, 0)
-                .map_err(|e| Error::from(e))?;
+        let (chunks, online_chunk, has_last_chunk) = collect_wal_chunks_with_retry(
+            &tag,
+            &collect_ctx,
+            epoch_id,
+            target.epoch,
+            target.offset,
+        )
+        .map_err(|e| Error::from(e))?;
+        debug_assert!(online_chunk.is_none());
+        if epoch_id < target.epoch {
+            debug_assert!(has_last_chunk);
+        }
         let wal_data = assemble_wal_chunks(chunks)?.freeze();
         let end_off = wal_data.len() as u64;
         let remained_wal_data = wal_data.slice((start_off as usize)..);
         self.merged_engine
             .update_wal(store_id, epoch_id, start_off, remained_wal_data)?;
-        self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
+        if has_last_chunk {
+            self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
+        }
         Ok(())
     }
 
