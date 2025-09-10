@@ -276,6 +276,7 @@ impl ServiceWorker {
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.
+            #[allow(clippy::collapsible_else_if)]
             let effective_end_off = if end_off == 0 {
                 if writer.epoch_id == epoch_id {
                     writer.file_off
