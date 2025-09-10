@@ -85,6 +85,8 @@ const BACKOFF_RETRY_COUNT: usize = 5;
 const SNAPSHOT_CACHE_SIZE: usize = 10240; // 10k shards
 const SNAPSHOT_CACHE_CAP: u64 = 1024 * 1024 * 1024; // 1GB snapshot size with memtable
 
+const BUCKET_SIZE: u64 = 1024 * 1024 * 96; // 96MB bucket size
+
 // Due to the discarding of column_id in the vector index, the value assigned to
 // ann_query_info may be different in different versions of tidb. For
 // compatibility, use this function to get column_id.
@@ -764,7 +766,7 @@ impl CloudSstReader {
             .shard
             .as_ref()
             .unwrap()
-            .get_evenly_split_keys(count as usize)
+            .get_evenly_split_keys(count as usize, BUCKET_SIZE)
             .unwrap_or_default()
             .into_iter()
             .map(|k| encode_bytes(&k))

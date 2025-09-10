@@ -112,9 +112,13 @@ pub enum Collation {
     Utf8Mb4BinNoPadding = 46,
     Utf8Mb4GeneralCi = -45,
     Utf8Mb4UnicodeCi = -224,
+    Utf8Mb40900AiCi = -255,
+    Utf8Mb40900Bin = -309,
     Latin1Bin = -47,
     GbkBin = -87,
     GbkChineseCi = -28,
+    Gb18030ChineseCi = -248,
+    Gb18030Bin = -249,
 }
 
 impl Collation {
@@ -132,26 +136,42 @@ impl Collation {
             -224 | -192 => Ok(Collation::Utf8Mb4UnicodeCi),
             -87 => Ok(Collation::GbkBin),
             -28 => Ok(Collation::GbkChineseCi),
+            -248 => Ok(Collation::Gb18030ChineseCi),
+            -249 => Ok(Collation::Gb18030Bin),
+            -255 => Ok(Collation::Utf8Mb40900AiCi),
+            -309 => Ok(Collation::Utf8Mb40900Bin),
             n if n >= 0 => Ok(Collation::Utf8Mb4BinNoPadding),
             n => Err(DataTypeError::UnsupportedCollation { code: n }),
         }
     }
 
+    /// Parse from collation name.
+    ///
+    /// Must be consistent with `from_i32`.
+    ///
+    /// Find the name from `Collactions`, https://github.com/tidbcloud/tidb-cse/blob/release-7.5-keyspace/pkg/parser/mysql/charset.go.
     pub fn from_name(name: &str) -> Result<Self, DataTypeError> {
         match name {
-            "utf8mb4_bin" => Ok(Collation::Utf8Mb4Bin),
-            "utf8mb4_general_ci" => Ok(Collation::Utf8Mb4GeneralCi),
-            "utf8mb4_unicode_ci" => Ok(Collation::Utf8Mb4UnicodeCi),
+            "utf8_general_ci" | "utf8mb4_general_ci" => Ok(Collation::Utf8Mb4GeneralCi),
+            "utf8mb4_bin" | "utf8_bin" | "ascii_bin" => Ok(Collation::Utf8Mb4Bin),
             "latin1_bin" => Ok(Collation::Latin1Bin),
             "binary" => Ok(Collation::Binary),
+            "utf8mb4_unicode_ci" | "utf8_unicode_ci" => Ok(Collation::Utf8Mb4UnicodeCi),
             "gbk_bin" => Ok(Collation::GbkBin),
             "gbk_chinese_ci" => Ok(Collation::GbkChineseCi),
-            _ => Err(DataTypeError::UnsupportedCollation { code: 0 }),
+            "utf8mb4_0900_ai_ci" => Ok(Collation::Utf8Mb40900AiCi),
+            "utf8mb4_0900_bin" => Ok(Collation::Utf8Mb40900Bin),
+            _ => Err(DataTypeError::UnsupportedCollationName {
+                name: name.to_string(),
+            }),
         }
     }
 
     pub fn is_bin_collation(&self) -> bool {
-        matches!(self, Collation::Utf8Mb4Bin | Collation::Latin1Bin)
+        matches!(
+            self,
+            Collation::Utf8Mb4Bin | Collation::Latin1Bin | Collation::Utf8Mb40900Bin
+        )
     }
 }
 
@@ -169,6 +189,7 @@ pub enum Charset {
     Gbk,
     Binary,
     Ascii,
+    Gb18030,
 }
 
 impl Charset {
@@ -180,6 +201,7 @@ impl Charset {
             "gbk" => Ok(Charset::Gbk),
             "binary" => Ok(Charset::Binary),
             "ascii" => Ok(Charset::Ascii),
+            "gb18030" => Ok(Charset::Gb18030),
             _ => Err(DataTypeError::UnsupportedCharset {
                 name: String::from(name),
             }),
@@ -347,6 +369,10 @@ pub trait FieldTypeAccessor {
                 .map(|col| col.is_bin_collation())
                 .unwrap_or(false)
                 || self.is_varchar_like())
+            && self
+                .collation()
+                .map(|col| col != Collation::Utf8Mb40900Bin)
+                .unwrap_or(false)
     }
 }
 
@@ -469,6 +495,7 @@ mod tests {
     use std::i32;
 
     use super::*;
+    use crate::builder::FieldTypeBuilder;
 
     fn field_types() -> Vec<FieldTypeTp> {
         vec![
@@ -548,13 +575,16 @@ mod tests {
             (83, Some(Collation::Utf8Mb4BinNoPadding)),
             (-83, Some(Collation::Utf8Mb4Bin)),
             (255, Some(Collation::Utf8Mb4BinNoPadding)),
-            (-255, None),
+            (-255, Some(Collation::Utf8Mb40900AiCi)),
+            (-309, Some(Collation::Utf8Mb40900Bin)),
             (i32::MAX, Some(Collation::Utf8Mb4BinNoPadding)),
             (i32::MIN, None),
             (-192, Some(Collation::Utf8Mb4UnicodeCi)),
             (-224, Some(Collation::Utf8Mb4UnicodeCi)),
             (-28, Some(Collation::GbkChineseCi)),
             (-87, Some(Collation::GbkBin)),
+            (-248, Some(Collation::Gb18030ChineseCi)),
+            (-249, Some(Collation::Gb18030Bin)),
         ];
 
         for (collate, expected) in cases {
@@ -580,6 +610,7 @@ mod tests {
             ("binary", Some(Charset::Binary)),
             ("latin1", Some(Charset::Latin1)),
             ("ascii", Some(Charset::Ascii)),
+            ("gb18030", Some(Charset::Gb18030)),
             ("somethingwrong", None),
         ];
 
@@ -594,6 +625,33 @@ mod tests {
             } else {
                 charset.unwrap_err();
             }
+        }
+    }
+
+    #[test]
+    fn test_need_restored_data() {
+        let cases = vec![
+            (FieldTypeTp::String, Collation::Binary, false),
+            (FieldTypeTp::VarString, Collation::Binary, false),
+            (FieldTypeTp::String, Collation::Utf8Mb4Bin, false),
+            (FieldTypeTp::VarString, Collation::Utf8Mb4Bin, true),
+            (FieldTypeTp::String, Collation::Utf8Mb4GeneralCi, true),
+            (FieldTypeTp::VarString, Collation::Utf8Mb4GeneralCi, true),
+            (FieldTypeTp::String, Collation::Utf8Mb4UnicodeCi, true),
+            (FieldTypeTp::VarString, Collation::Utf8Mb4UnicodeCi, true),
+            (FieldTypeTp::String, Collation::Utf8Mb40900AiCi, true),
+            (FieldTypeTp::VarString, Collation::Utf8Mb40900AiCi, true),
+            (FieldTypeTp::String, Collation::Utf8Mb40900Bin, false),
+            (FieldTypeTp::VarString, Collation::Utf8Mb40900Bin, false),
+            (FieldTypeTp::String, Collation::GbkBin, true),
+            (FieldTypeTp::VarString, Collation::GbkBin, true),
+            (FieldTypeTp::String, Collation::GbkChineseCi, true),
+            (FieldTypeTp::VarString, Collation::GbkChineseCi, true),
+        ];
+
+        for (tp, collation, result) in cases {
+            let ft = FieldTypeBuilder::new().tp(tp).collation(collation).build();
+            assert_eq!(ft.need_restored_data(), result)
         }
     }
 }

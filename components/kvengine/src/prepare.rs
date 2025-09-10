@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     iter::Iterator,
     ops::Deref,
     os::unix::fs::{FileExt, MetadataExt},
@@ -17,7 +17,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::mapref::entry::Entry;
-use file_system::{IoOp, IoType};
+use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
@@ -339,7 +339,6 @@ impl EngineCore {
             let fm = fm.clone();
             join_set.spawn_on(
                 Self::load_file_from_remote(
-                    self.shutdown_token.clone(),
                     self.dfs_load_limiter.clone(),
                     fs,
                     id,
@@ -368,7 +367,6 @@ impl EngineCore {
     }
 
     async fn load_file_from_remote(
-        shutdown_token: tokio_util::sync::CancellationToken,
         dfs_load_limiter: DfsLoadLimiter,
         fs: Arc<dyn dfs::Dfs>,
         id: u64,
@@ -410,18 +408,13 @@ impl EngineCore {
             (res, permit)
         };
 
-        tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => (),
-            (res, permit) = task => {
-                let _ = tx.send(res.map(|prepared| LoadRemoteResult {
-                    id,
-                    fm,
-                    prepared,
-                    permit,
-                }));
-            }
-        };
+        let (res, permit) = task.await;
+        let _ = tx.send(res.map(|prepared| LoadRemoteResult {
+            id,
+            fm,
+            prepared,
+            permit,
+        }));
     }
 
     fn recv_file_data(
@@ -539,7 +532,7 @@ impl EngineCore {
                 }
             }
         }
-        new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
+        new_l0s.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
         let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
         for cf in 0..NUM_CFS {
             let scf = &mut scf_builders.as_mut_slice()[cf];
@@ -577,7 +570,6 @@ impl EngineCore {
         file_path: &Path,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
-        let mut sync_time = start_time;
         let tmp_file_name = Self::tmp_file_path(file_path);
         if use_direct_io {
             let mut writer =
@@ -588,28 +580,25 @@ impl EngineCore {
         } else {
             let mut file = std::fs::File::create(&tmp_file_name)
                 .table_ctx(id, "write_local_file.create_tmp")?;
-            let mut start_off = 0;
-            let write_batch_size = 256 * 1024;
-            while start_off < data.len() {
-                self.rate_limiter
-                    .request(IoType::Compaction, IoOp::Write, write_batch_size);
-                let end_off = std::cmp::min(start_off + write_batch_size, data.len());
-                file.write_all(&data[start_off..end_off])
-                    .table_ctx(id, "write_local_file.write_tmp")?;
-                start_off = end_off;
+            let synced_data = file_system::write_all_with_rate_limiter(
+                &mut file,
+                data.chunk(),
+                &self.rate_limiter,
+                256 * 1024,
+            )
+            .table_ctx(id, "write_local_file.write_tmp")?;
+            if synced_data < data.len() {
+                file.sync_data()
+                    .table_ctx(id, "write_local_file.sync_tmp")?;
             }
-            sync_time = Instant::now_coarse();
-            file.sync_data()
-                .table_ctx(id, "write_local_file.sync_tmp")?;
         }
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         let end_time = Instant::now_coarse();
         let takes_msg = format!(
-            "{:?}(w:{:?},s:{:?},r:{:?})", // total(write,sync,rename)
+            "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
             end_time.saturating_duration_since(start_time),
-            sync_time.saturating_duration_since(start_time),
-            rename_time.saturating_duration_since(sync_time),
+            rename_time.saturating_duration_since(start_time),
             end_time.saturating_duration_since(rename_time)
         );
         info!(

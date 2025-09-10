@@ -47,7 +47,7 @@ pub fn like<C: Collator, CS: Charset>(
                 }
                 if let Some((_, toff)) = CS::decode_one(&target[tx..]) {
                     if let Ok(std::cmp::Ordering::Equal) =
-                        C::sort_compare(&target[tx..tx + toff], &pattern[px..px + poff])
+                        C::sort_compare(&target[tx..tx + toff], &pattern[px..px + poff], false)
                     {
                         tx += toff;
                         px += poff;

@@ -198,6 +198,11 @@ impl SchemaFile {
         self.core.tables.get(&table_id)
     }
 
+    pub fn contains_columnar_table(&self, table_id: i64) -> bool {
+        self.get_table(table_id)
+            .map_or(false, |schema| schema.with_columnar())
+    }
+
     pub fn iter_tables(&self) -> impl Iterator<Item = (/* table_id */ &i64, &Schema)> {
         self.core.tables.iter()
     }
@@ -224,11 +229,15 @@ impl SchemaFile {
         self.core.restore_version
     }
 
-    pub fn set_restore_version(self, restore_version: u64) -> Self {
+    pub fn set_restore_version_and_keyspace_id(
+        self,
+        restore_version: u64,
+        keyspace_id: u32,
+    ) -> Self {
         Self {
             core: Arc::new(SchemaFileCore {
                 file_id: self.core.file_id,
-                keyspace_id: self.core.keyspace_id,
+                keyspace_id,
                 version: self.core.version,
                 restore_version,
                 tables: self.core.tables.clone(),
@@ -425,6 +434,14 @@ impl SchemaFile {
                 }
             })
             .collect::<Vec<_>>()
+    }
+
+    pub fn tables_with_columnar(&self) -> Vec<i64> {
+        self.core
+            .tables
+            .iter()
+            .filter_map(|(&table_id, schema)| schema.with_columnar().then_some(table_id))
+            .collect()
     }
 
     // Note: This function return table id of regular & partitioned tables, but not

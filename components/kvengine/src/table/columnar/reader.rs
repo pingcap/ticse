@@ -800,7 +800,7 @@ impl ColumnarMvccReader {
         for ident in idents {
             let mgr = ia_mgr.clone();
             let task = async move {
-                mgr.prefetch_segment(ident.clone(), FileType::Columnar, keyspace_id, deadline)
+                mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None)
                     .await
             };
             tasks.push(tokio::spawn(task));
@@ -1497,15 +1497,43 @@ impl ColumnarRowTableReader {
                 return Err(table::Error::Other("invalid col id".to_string()));
             }
         }
+
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
             let col_buf = &mut block.columns[offset];
+
             if datums_map.contains_key(&col_id) {
                 Self::push_col_buf_with_row_v1_datum(
                     col_buf,
                     col_info,
                     datums_map.get(&col_id).unwrap(),
                 );
+            } else if !self.is_int_handle && get_primary_key(col_info) {
+                // get value from common handle
+                let mut common_handle =
+                    block.handles.get_not_null_value(block.handles.length() - 1);
+                for &pk_col_id in &self.schema.pk_col_ids {
+                    let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
+                    if pk_col_id == col_id {
+                        if let Err(e) =
+                            Self::push_col_buf_with_common_handle_datum(col_buf, col_info, datum)
+                        {
+                            error!(
+                                "decode_row_columns_v1 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, schema: {:?}",
+                                e,
+                                col_id,
+                                col_buf.col_id,
+                                col_info.get_tp(),
+                                offset,
+                                datum.len(),
+                                self.schema
+                            );
+                            return Err(table::Error::Other(e.to_string()));
+                        }
+                        break;
+                    }
+                    common_handle = remain;
+                }
             } else if let Some(default_val) = &self.default_vals[offset] {
                 col_buf.push_value(default_val);
             } else {
@@ -1525,6 +1553,7 @@ impl ColumnarRowTableReader {
                 return Err(table::Error::SchemaOutOfDate(err_info));
             }
         }
+
         let values = row_slice.values();
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
@@ -2043,6 +2072,10 @@ pub mod tests {
     }
 
     pub fn new_schema(table_id: i64, common_handle: bool) -> Schema {
+        new_schema_with_nullable(table_id, common_handle, true)
+    }
+
+    pub fn new_schema_with_nullable(table_id: i64, common_handle: bool, nullable: bool) -> Schema {
         let handle_column = if common_handle {
             new_common_handle_column_info()
         } else {
@@ -2054,6 +2087,9 @@ pub mod tests {
         let mut col_2 = new_column_info(2);
         col_2.set_tp(FieldTypeTp::VarChar as i32);
         col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        if !nullable {
+            col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        }
         let columns = vec![col_1, col_2];
         Schema::new(SchemaBuf::new(
             table_id,
@@ -2132,7 +2168,7 @@ pub mod tests {
         let mut rng = rand::thread_rng();
         let mut file_builder = ColumnarFileBuilder::new(
             file_id,
-            Some(version), // use version as l0_version for test
+            Some(version.into()), // use version as snap_version for test
             encryption_key.clone(),
         );
         let cf_tbl = CfTable::new();

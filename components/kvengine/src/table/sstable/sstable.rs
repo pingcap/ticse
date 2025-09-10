@@ -9,7 +9,6 @@ use std::{
     sync::Arc,
 };
 
-use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
@@ -57,7 +56,7 @@ impl fmt::Debug for SsTable {
             .field("tombs", &self.tombs)
             .field("max_ts", &self.max_ts)
             .field("kv_size", &self.kv_size)
-            .field("l0_version", &self.l0_version)
+            .field("snap_version", &self.snap_version)
             .field("is_sync", &self.is_sync())
             .finish()
     }
@@ -104,7 +103,7 @@ impl SsTable {
         &self,
         key: InnerKey<'_>,
         version: u64,
-        mut key_hash: u64,
+        key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
@@ -112,7 +111,6 @@ impl SsTable {
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
-        self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
@@ -134,14 +132,6 @@ impl SsTable {
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
         Value::decode(out_val_owner.as_slice())
-    }
-
-    fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
-        if let Some(keyspace_id) = self.keyspace_id {
-            let mut outer_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-            outer_key.extend_from_slice(key.deref());
-            *key_hash = farmhash::fingerprint64(&outer_key);
-        }
     }
 
     #[maybe_async::both]
@@ -293,10 +283,7 @@ pub struct SsTableCore {
     old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
-    pub l0_version: u64,
-    // Legacy table has key with keyspace_id prefix,
-    // We need to prepend it to perform bloom filter get.
-    pub keyspace_id: Option<u32>,
+    pub snap_version: SnapVersion,
 }
 
 pub enum SsTableProperty {
@@ -342,7 +329,7 @@ impl SsTableCore {
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut encryption_ver = 0;
-        let mut l0_version = 0;
+        let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
@@ -364,11 +351,10 @@ impl SsTableCore {
                 in_use_total_blob_size = LittleEndian::read_u64(val);
             } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_L0_VERSION {
-                l0_version = LittleEndian::read_u64(val);
+            } else if key == PROP_KEY_SNAP_VERSION {
+                snap_version = LittleEndian::read_u64(val).into();
             }
         }
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
         let core = Self {
             file,
             cache,
@@ -388,8 +374,7 @@ impl SsTableCore {
             old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
-            l0_version,
-            keyspace_id,
+            snap_version,
         };
         Ok(core)
     }
@@ -754,6 +739,7 @@ impl SsTableCore {
     }
 }
 
+// Used in sstable and blobtable.
 #[derive(Clone)]
 pub struct Index {
     common_prefix: Bytes,
@@ -763,13 +749,21 @@ pub struct Index {
 }
 
 impl Index {
-    pub(crate) fn new(mut data: Bytes) -> Result<Self> {
+    pub(crate) fn new(data: Bytes) -> Result<Self> {
+        Self::new_with_opts(data, BLOCK_ADDR_SIZE)
+    }
+
+    pub(crate) fn new_for_blob(data: Bytes) -> Result<Self> {
+        Self::new_with_opts(data, 4)
+    }
+
+    fn new_with_opts(mut data: Bytes, block_addr_size: usize) -> Result<Self> {
         let _checksum = data.get_u32_le();
         assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
         let num_blocks = data.get_u32_le() as usize;
         let block_key_offs = data.slice(..num_blocks * 4);
         data.advance(block_key_offs.len());
-        let block_addrs = data.slice(..num_blocks * BLOCK_ADDR_SIZE);
+        let block_addrs = data.slice(..num_blocks * block_addr_size);
         data.advance(block_addrs.len());
         let common_prefix_len = data.get_u16_le() as usize;
         let common_prefix = data.slice(..common_prefix_len);
@@ -791,6 +785,11 @@ impl Index {
     pub(crate) fn get_block_addr(&self, pos: usize) -> BlockAddress {
         let off = pos * BLOCK_ADDR_SIZE;
         BlockAddress::from_slice(&self.block_addrs[off..off + BLOCK_ADDR_SIZE])
+    }
+
+    pub(crate) fn get_block_addr_for_blob(&self, pos: usize) -> u32 {
+        let off = pos * 4;
+        LittleEndian::read_u32(&self.block_addrs[off..off + 4])
     }
 
     pub fn num_blocks(&self) -> usize {
@@ -904,8 +903,6 @@ fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
 #[serde(rename_all = "kebab-case")]
 pub enum BlockCacheType {
     #[default]
-    // TODO: clean up this after config migration.
-    #[serde(alias = "moka")]
     Quick = 1,
     None = 2,
 }
