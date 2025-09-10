@@ -6,15 +6,11 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
-use async_once_cell::OnceCell;
 use bytes::{Buf, Bytes};
-use futures::try_join;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tantivy::{query::QueryParser, DocSet, Index, TERMINATED};
 use tikv_util::codec::number::NumberEncoder;
-use tipb::FtsQueryInfo;
 use xorf::{BinaryFuse8, Filter};
 
 use crate::{
@@ -238,8 +234,7 @@ struct DedicatedFileCore<Info> {
     handle_block_accessor_cache: HandleBlockCache,
 
     // Tantivy index cache - Caches initialized tantivy Index.
-    tantivy_index_cache: OnceCell<tantivy::Index>,
-
+    // tantivy_index_cache: OnceCell<tantivy::Index>,
     additional_info: Info,
 }
 
@@ -487,8 +482,6 @@ impl<Info> DedicatedFile<Info> {
             footer,
             handle_block_checked: RwLock::new(vec![]),
             handle_block_accessor_cache: handle_cache,
-            // Initialize Tantivy index cache.
-            tantivy_index_cache: OnceCell::new(),
             additional_info,
         })))
     }
@@ -517,141 +510,6 @@ impl<Info> DedicatedFile<Info> {
     /// Get property block.
     pub fn props(&self) -> &ftspb::DedicatedFilePropertyBlock {
         &self.0.props
-    }
-
-    /// Full-text search function, using mmap and caching for efficient Tantivy
-    /// index queries.
-    ///
-    /// Search process:
-    /// 1. Try to get index from cache.
-    /// 2. If cache misses, mmap the Data Block, create a custom Directory, and
-    ///    initialize the index.
-    /// 3. Use the index to execute the query and return results.
-    ///
-    /// # Arguments
-    /// * `fts_query` - Full-text search query information.
-    /// * `score_result` - Vector to store the search results.
-    ///
-    /// # Returns
-    /// * `Ok(())` - Search successful.
-    pub async fn search(
-        &self,
-        fts_query: &FtsQueryInfo,
-        score_result: &mut Vec<ScoredResult>,
-    ) -> Result<()> {
-        let fts_index = self
-            .0
-            .tantivy_index_cache
-            .get_or_try_init(async { self.create_fts_index().await })
-            .await?;
-
-        let index_reader = fts_index.reader()?;
-        let searcher = index_reader.searcher();
-        let schema = fts_index.schema();
-        let field_body = schema.get_field("body")?;
-
-        // 1. use QueryParser to create query
-        let query_text = fts_query.get_query_text();
-        let query_parser = QueryParser::for_index(fts_index, vec![field_body]);
-        let query = query_parser.parse_query(query_text)?;
-
-        let filter = BitmapFilter::all_match();
-        score_result.clear();
-
-        // 2. handle score and no_score
-        let (enable_scoring, default_score) = match fts_query.get_query_type() {
-            tipb::FtsQueryType::FtsQueryTypeWithScore => (true, 0.0),
-            tipb::FtsQueryType::FtsQueryTypeNoScore => (false, 0.0),
-            _ => bail!(
-                "Unsupported FTS query type: {:?}",
-                fts_query.get_query_type()
-            ),
-        };
-
-        let weight = if enable_scoring {
-            query.weight(tantivy::query::EnableScoring::enabled_from_searcher(
-                &searcher,
-            ))?
-        } else {
-            query.weight(tantivy::query::EnableScoring::disabled_from_searcher(
-                &searcher,
-            ))?
-        };
-
-        // view all the segments.
-        for segment_reader in searcher.segment_readers() {
-            let mut docset = weight.scorer(segment_reader, 1.0)?;
-            loop {
-                let doc_id = docset.doc();
-                if doc_id == TERMINATED {
-                    break;
-                }
-
-                // use .get() to avoid panic
-                if filter.match_all
-                    || filter
-                        .match_partial
-                        .get(doc_id as usize)
-                        .map_or(false, |&v| v > 0)
-                {
-                    let score = if enable_scoring {
-                        docset.score()
-                    } else {
-                        default_score
-                    };
-                    score_result.push(ScoredResult { doc_id, score });
-                }
-                docset.advance();
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Creates an IndexReader - this method is called on a cache miss.
-    ///
-    /// Implementation steps:
-    /// 1. Mmap the entire Data Block.
-    /// 2. Create the custom MmapDirectory.
-    /// 3. Initialize the Tantivy Index.
-    /// 4. Create a Tantivy::Index.
-    async fn create_fts_index(&self) -> Result<tantivy::Index> {
-        // Step 1: Mmap the entire Data Block.
-        let footer = &self.0.footer;
-        let props = &self.0.props;
-        let data_block_start = footer.data_block_offset;
-        let tantivy_files = props.get_tantivy_files();
-
-        let (meta, managed, term, idx, pos, store, fast, fieldnorm) = try_join!(
-            get_tantivy_files_bytes(self, tantivy_files.get_meta(), data_block_start),
-            get_tantivy_files_bytes(self, tantivy_files.get_managed(), data_block_start),
-            get_tantivy_files_bytes(self, tantivy_files.get_term(), data_block_start),
-            get_tantivy_files_bytes(self, tantivy_files.get_idx(), data_block_start),
-            get_tantivy_files_bytes(self, tantivy_files.get_pos(), data_block_start),
-            get_tantivy_files_bytes(self, tantivy_files.get_store(), data_block_start),
-            get_tantivy_files_bytes(self, tantivy_files.get_fast(), data_block_start),
-            get_tantivy_files_bytes(self, tantivy_files.get_fieldnorm(), data_block_start),
-        )?;
-
-        // Step 2: Create the custom MmapDirectory.
-        let directory = MmapDirectory {
-            meta,
-            managed,
-            term,
-            idx,
-            pos,
-            store,
-            fast,
-            fieldnorm,
-        };
-
-        // Step 3: Initialize the Tantivy Index.
-        let mut index = Index::open(directory)?;
-
-        // Set the same tokenizers that were used during indexing
-        index.set_tokenizers(clara_fts::TOKENIZERS.clone());
-
-        Ok(index)
     }
 
     /// Check if this file stores the specified integer PK with version >
@@ -1056,23 +914,4 @@ fn has_newer_version<PK: Ord>(
 /// lifetime issues
 unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {
     std::mem::transmute::<&'b T, &'static T>(r)
-}
-
-async fn get_tantivy_files_bytes<Info>(
-    file: &DedicatedFile<Info>,
-    file_range: &ftspb::DedicatedFileFileRange,
-    data_block_start: u64,
-) -> Result<Bytes> {
-    if file_range.get_size() > 0 {
-        let file_offset = data_block_start + file_range.get_offset();
-        let file_size = file_range.get_size();
-        let (bytes, _) = file
-            .0
-            .file
-            .mmap_range(file_offset, file_size as usize)
-            .await?;
-        Ok(bytes)
-    } else {
-        Ok(Bytes::new())
-    }
 }

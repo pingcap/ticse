@@ -133,7 +133,6 @@ pub struct DedicatedFileBuilder<W: Write> {
     index_writer: Option<tantivy::IndexWriter>,
     field_body: Option<tantivy::schema::Field>,
     temp_dir: TempDir,
-    current_doc_size: usize,
 
     // State of the currently building Handle Block
     this_handle_block: CurrentHandleBlock,
@@ -171,7 +170,6 @@ impl<W: Write> DedicatedFileBuilder<W> {
             index_writer: None,
             field_body: None,
             temp_dir: TempDir::new()?,
-            current_doc_size: 0,
             this_handle_block: CurrentHandleBlock::default(),
         })
     }
@@ -185,16 +183,12 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let mut schema_builder = tantivy::schema::Schema::builder();
         let field_body = schema_builder.add_text_field(
             "body",
-            tantivy::schema::TextOptions::default()
-                .set_indexing_options(
-                    tantivy::schema::TextFieldIndexing::default()
-                        .set_tokenizer(tokenizer)
-                        .set_fieldnorms(true)
-                        .set_index_option(
-                            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
-                        ),
-                )
-                .set_stored(), // TODO: No need to store
+            tantivy::schema::TextOptions::default().set_indexing_options(
+                tantivy::schema::TextFieldIndexing::default()
+                    .set_tokenizer(tokenizer)
+                    .set_fieldnorms(true)
+                    .set_index_option(tantivy::schema::IndexRecordOption::WithFreqsAndPositions),
+            ),
         );
         let schema = schema_builder.build();
         let mut index = tantivy::Index::create_in_dir(self.temp_dir.path(), schema.clone())?;
@@ -208,15 +202,10 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
     /// Add a document to the FTS index.
     /// Returns the assigned document ID.
-    pub fn add_document(&mut self, doc: &str) -> Result<()> {
+    fn add_document(&mut self, doc: &str) -> Result<()> {
         use tantivy::doc;
         if let Some(index_writer) = self.index_writer.as_mut() {
             index_writer.add_document(doc!(self.field_body.unwrap() => doc))?;
-            self.current_doc_size += doc.len();
-            if self.current_doc_size >= FTS_IDNEX_WRITER_MAX_MEMORY_USAGE {
-                index_writer.commit()?;
-                self.current_doc_size = 0;
-            }
         } else {
             bail!("Index writer not initialized. Call init_index_writer first.");
         }
@@ -224,7 +213,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
     }
 
     /// Add an integer primary key (int PK).
-    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
+    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool, doc: &str) -> Result<()> {
         if !self.is_int_handle {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
@@ -283,11 +272,20 @@ impl<W: Write> DedicatedFileBuilder<W> {
             self.finish_handle_block()?;
         }
 
+        // add document to index.
+        self.add_document(doc)?;
+
         Ok(())
     }
 
     /// Add a common primary key (common PK).
-    pub fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
+    pub fn add_pk_common(
+        &mut self,
+        pk: &[u8],
+        version: u64,
+        is_delete: bool,
+        doc: &str,
+    ) -> Result<()> {
         if self.is_int_handle {
             bail!("Expected common PK, but file is configured for integer PK.");
         }
@@ -351,6 +349,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
         if is_new_pk && block.current_size >= self.options.handle_block_size {
             self.finish_handle_block()?;
         }
+
+        // add document to index.
+        self.add_document(doc)?;
 
         Ok(())
     }
@@ -441,19 +442,16 @@ impl<W: Write> DedicatedFileBuilder<W> {
             index_writer.commit()?;
             index_writer
         } else {
-            self.footer.data_block_offset = self.offset;
-            return Ok(());
+            bail!("expected a index writer to be initialized before writing data block");
         };
-        let index = index_writer.index();
-
-        let searchable_segment_ids = index.searchable_segment_ids()?;
-        let reader = index
-            .reader_builder()
-            .reload_policy(tantivy::ReloadPolicy::Manual)
-            .try_into()?;
-        reader.reload()?;
+        let searchable_segment_ids = {
+            let index = index_writer.index();
+            index.searchable_segment_ids()?
+        };
         if !searchable_segment_ids.is_empty() {
             index_writer.merge(&searchable_segment_ids).await?;
+            // A commit is necessary to publish the merge and delete old segments.
+            index_writer.commit()?;
         }
 
         let index = index_writer.index();
@@ -489,8 +487,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         self.footer.data_block_offset = self.offset;
 
         if tantivy_files.is_empty() {
-            // No FTS data to write.
-            return Ok(());
+            bail!("No tantivy files to write, please check add document in DedicatedFile Builder.");
         }
 
         let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
@@ -649,11 +646,12 @@ mod tests {
     // ==================== Error handling tests ====================
 
     #[test]
-    fn test_builder_error_int_pk_type_mismatch() {
+    fn test_builder_error_int_pk_type_mismatch() -> Result<()> {
         let mut builder = create_test_builder(true); // Integer PK mode
 
         // Trying to add common PK should fail
-        let result = builder.add_pk_common(b"common_pk", 100, false);
+        builder.init_index_writer("STANDARD_V1")?;
+        let result = builder.add_pk_common(b"common_pk", 100, false, "test doc_common_pk");
         assert!(result.is_err());
         assert!(
             result
@@ -661,6 +659,8 @@ mod tests {
                 .to_string()
                 .contains("Expected common PK, but file is configured for integer PK")
         );
+
+        Ok(())
     }
 
     #[test]
@@ -672,8 +672,9 @@ mod tests {
             checksum_type: ChecksumType::Crc32,
         };
         let mut builder = DedicatedFileBuilder::new(writer, options, true, lp_key.as_bytes())?;
+        builder.init_index_writer("STANDARD_V1")?;
         for i in 0..1000 {
-            builder.add_pk_int(100, 2000 - i as u64, false)?;
+            builder.add_pk_int(100, 2000 - i as u64, false, &format!("test doc_{}", i))?;
         }
 
         builder.finish_handle_block()?;
@@ -693,8 +694,14 @@ mod tests {
             checksum_type: ChecksumType::Crc32,
         };
         let mut builder = DedicatedFileBuilder::new(writer, options, false, lp_key.as_bytes())?;
+        builder.init_index_writer("STANDARD_V1")?;
         for i in 0..1000 {
-            builder.add_pk_common("common_bytes".as_bytes(), 2000 - i as u64, false)?;
+            builder.add_pk_common(
+                "common_bytes".as_bytes(),
+                2000 - i as u64,
+                false,
+                "test doc_common_common_bytes",
+            )?;
         }
 
         builder.finish_handle_block()?;
@@ -706,11 +713,12 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_error_common_pk_type_mismatch() {
+    fn test_builder_error_common_pk_type_mismatch() -> Result<()> {
         let mut builder = create_test_builder(false); // Common PK mode
 
         // Trying to add integer PK should fail
-        let result = builder.add_pk_int(123, 100, false);
+        let result = builder.add_pk_int(123, 100, false, "test doc_123");
+        builder.init_index_writer("STANDARD_V1")?;
         assert!(result.is_err());
         assert!(
             result
@@ -718,14 +726,16 @@ mod tests {
                 .to_string()
                 .contains("Expected integer PK, but file is configured for common PK")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_empty_common_pk() {
+    fn test_builder_error_empty_common_pk() -> Result<()> {
         let mut builder = create_test_builder(false);
+        builder.init_index_writer("STANDARD_V1")?;
 
         // Trying to add empty common PK should fail
-        let result = builder.add_pk_common(b"", 100, false);
+        let result = builder.add_pk_common(b"", 100, false, "test doc_common_common_bytes");
         assert!(result.is_err());
         assert!(
             result
@@ -733,28 +743,32 @@ mod tests {
                 .to_string()
                 .contains("Common PK cannot be empty")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_add_int_pk() {
+    fn test_builder_add_int_pk() -> Result<()> {
         let mut builder = create_test_builder(true);
+        builder.init_index_writer("STANDARD_V1")?;
 
-        let result = builder.add_pk_int(-100, 100, false);
+        let result = builder.add_pk_int(-100, 100, false, "test doc_-100");
         result.unwrap();
 
-        let result = builder.add_pk_int(100, 100, false);
+        let result = builder.add_pk_int(100, 100, false, "test doc_100");
         result.unwrap();
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_pk_order_int() {
+    fn test_builder_error_pk_order_int() -> Result<()> {
         let mut builder = create_test_builder(true);
+        builder.init_index_writer("STANDARD_V1")?;
 
         // Add first PK
-        builder.add_pk_int(200, 100, false).unwrap();
+        builder.add_pk_int(200, 100, false, "test doc_200").unwrap();
 
         // Trying to add smaller PK should fail
-        let result = builder.add_pk_int(100, 99, false);
+        let result = builder.add_pk_int(100, 99, false, "test doc_100");
         assert!(result.is_err());
         assert!(
             result
@@ -762,17 +776,21 @@ mod tests {
                 .to_string()
                 .contains("PKs must be added in ascending order")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_pk_order_common() {
+    fn test_builder_error_pk_order_common() -> Result<()> {
         let mut builder = create_test_builder(false);
+        builder.init_index_writer("STANDARD_V1")?;
 
         // Add first PK (larger in byte order)
-        builder.add_pk_common(b"zebra", 100, false).unwrap();
+        builder
+            .add_pk_common(b"zebra", 100, false, "test doc_zebra")
+            .unwrap();
 
         // Trying to add smaller PK in byte order should fail
-        let result = builder.add_pk_common(b"apple", 99, false);
+        let result = builder.add_pk_common(b"apple", 99, false, "test doc_apple");
         assert!(result.is_err());
         assert!(
             result
@@ -780,17 +798,19 @@ mod tests {
                 .to_string()
                 .contains("PKs must be added in ascending order")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_version_order() {
+    fn test_builder_error_version_order() -> Result<()> {
         let mut builder = create_test_builder(true);
+        builder.init_index_writer("STANDARD_V1")?;
 
         // Add first version
-        builder.add_pk_int(100, 200, false).unwrap();
+        builder.add_pk_int(100, 200, false, "test doc_100").unwrap();
 
         // Trying to add higher version for same PK should fail
-        let result = builder.add_pk_int(100, 300, false);
+        let result = builder.add_pk_int(100, 300, false, "test doc_100");
         assert!(result.is_err());
         assert!(
             result
@@ -798,6 +818,7 @@ mod tests {
                 .to_string()
                 .contains("Versions for the same PK must be added in descending order")
         );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -832,5 +853,36 @@ mod tests {
                     .contains("Logical partition key cannot be empty")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_builder_fts_index_segments() -> Result<()> {
+        let mut builder = create_test_builder(false);
+        builder.init_index_writer("STANDARD_V1")?;
+
+        // The index writer has a 15MB memory limit. We'll write 100MB of data
+        let num_docs = 100_000; // ~100MB if each doc is ~1KB
+        let doc_content = "a".repeat(1000); // 1000 bytes
+
+        for i in 0..num_docs {
+            let pk = format!("pk_{:08}", i);
+            builder.add_pk_common(pk.as_bytes(), (num_docs - i) as u64, false, &doc_content)?;
+        }
+
+        // will merge all segments into one segment.
+        builder.write_data_block().await?;
+
+        // After the merge, there should be only one segment.
+        // We can verify this by opening the index from the still-existing temp
+        // directory.
+        let index = tantivy::Index::open_in_dir(builder.temp_dir.path())?;
+        let segments_after_merge = index.searchable_segments()?;
+        assert_eq!(
+            segments_after_merge.len(),
+            1,
+            "Expected a single segment after merge"
+        );
+
+        Ok(())
     }
 }

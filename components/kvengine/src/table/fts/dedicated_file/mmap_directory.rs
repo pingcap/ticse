@@ -14,13 +14,13 @@ use tantivy::directory::{
     WritePtr,
 };
 
-/// MmapDirectory - A custom Tantivy Directory implementation.
+/// BytesDirectory - A custom Tantivy Directory implementation.
 ///
 /// This directory holds pre-sliced `Bytes` references into a single
 /// mmap'd data block for each of Tantivy's fixed file types.
 /// This is far more efficient than a HashMap for a small, fixed set of files.
 #[derive(Debug, Clone)]
-pub struct MmapDirectory {
+pub struct BytesDirectory {
     // Direct fields for each file type. This is far more efficient
     // than a HashMap for a small, fixed set of files.
     pub meta: Bytes,
@@ -33,7 +33,7 @@ pub struct MmapDirectory {
     pub fieldnorm: Bytes,
 }
 
-impl MmapDirectory {
+impl BytesDirectory {
     /// Gets the corresponding memory slice for a given file path.
     /// Supports Tantivy-generated filenames with hash prefixes.
     /// This method uses direct field access which is more efficient than
@@ -81,7 +81,7 @@ unsafe impl stable_deref_trait::StableDeref for BytesStableDeref {}
 /// MmapFileHandle - A FileHandle implementation based on a memory slice.
 #[derive(Debug)]
 struct MmapFileHandle {
-    data: Arc<Bytes>,
+    data: Bytes,
 }
 
 impl std::ops::Deref for MmapFileHandle {
@@ -124,15 +124,13 @@ impl Drop for DummyLock {
     }
 }
 
-impl Directory for MmapDirectory {
+impl Directory for BytesDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
         let data = self
             .get_file_bytes(path)
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?
             .clone();
-        Ok(Arc::new(MmapFileHandle {
-            data: Arc::new(data),
-        }))
+        Ok(Arc::new(MmapFileHandle { data }))
     }
 
     fn open_read(&self, path: &Path) -> Result<FileSlice, OpenReadError> {
@@ -201,8 +199,8 @@ mod tests {
     use super::*;
 
     /// Helper function to create test data for different file types
-    fn create_test_data() -> MmapDirectory {
-        MmapDirectory {
+    fn create_test_data() -> BytesDirectory {
+        BytesDirectory {
             meta: Bytes::from("meta.json content"),
             managed: Bytes::from(".managed.json content"),
             term: Bytes::from("segment.term content"),
@@ -232,7 +230,7 @@ mod tests {
     #[test]
     fn test_mmap_directory_empty_files() {
         // Test with empty files
-        let directory = MmapDirectory {
+        let directory = BytesDirectory {
             meta: Bytes::new(),
             managed: Bytes::new(),
             term: Bytes::new(),
@@ -257,7 +255,7 @@ mod tests {
     #[test]
     fn test_mmap_directory_partial_files() {
         // Test with only some file types
-        let directory = MmapDirectory {
+        let directory = BytesDirectory {
             meta: Bytes::from("meta content"),
             managed: Bytes::new(),
             term: Bytes::new(),
@@ -301,7 +299,7 @@ mod tests {
     #[test]
     fn test_exists_with_hash_prefixes() {
         // Create test data with hash prefixes
-        let directory = MmapDirectory {
+        let directory = BytesDirectory {
             meta: Bytes::new(),
             managed: Bytes::new(),
             term: Bytes::from("term content"),
@@ -434,7 +432,7 @@ mod tests {
     #[test]
     fn test_bounds_checking() {
         // Test with valid files only
-        let directory = MmapDirectory {
+        let directory = BytesDirectory {
             meta: Bytes::from("sma"),
             managed: Bytes::new(),
             term: Bytes::new(),
@@ -455,7 +453,7 @@ mod tests {
     #[test]
     fn test_zero_size_files() {
         // Test with empty and normal files
-        let directory = MmapDirectory {
+        let directory = BytesDirectory {
             meta: Bytes::new(),
             managed: Bytes::new(),
             term: Bytes::from("content"),
