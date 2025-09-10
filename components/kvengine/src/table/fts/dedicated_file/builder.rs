@@ -27,7 +27,6 @@ compile_error!(
     "DedicatedFile builder assumes a little-endian platform and can't be compiled on a big-endian platform."
 );
 
-pub const FTS_IDNEX_WRITER_MAX_MEMORY_USAGE: usize = 15 * 1024 * 1024;
 pub const HANDLE_BLOCK_MAX_SIZE: usize = 1024 * 1024;
 
 /// Options for building a `DedicatedFile`.
