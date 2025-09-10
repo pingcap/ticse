@@ -61,10 +61,12 @@ pub(crate) unsafe extern "C" fn ffi_kvstore_region_exists(
 pub(crate) unsafe extern "C" fn ffi_clear_fap_snapshot(
     arg1: *mut interfaces_ffi::EngineStoreServerWrap,
     region_id: u64,
+    state: u64,
 ) {
     let store = into_engine_store_server_wrap(arg1);
     debug!("ffi_clear_fap_snapshot clean";
-        "region_id" => region_id
+        "region_id" => region_id,
+        "state" => state,
     );
     (*store.engine_store_server)
         .tmp_fap_regions
@@ -104,11 +106,11 @@ pub(crate) unsafe extern "C" fn ffi_apply_fap_snapshot(
         .kvstore
         .get_mut(&region_id)
         .unwrap();
-    crate::write_snapshot_to_db_data(
-        &mut (*store.engine_store_server),
-        target_region,
-        String::from("fast-add-peer"),
-    );
+    // crate::write_snapshot_to_db_data(
+    //     &mut (*store.engine_store_server),
+    //     target_region,
+    //     String::from("fast-add-peer"),
+    // );
     1
 }
 
@@ -131,6 +133,10 @@ pub(crate) unsafe extern "C" fn ffi_fast_add_peer(
             status,
             apply_state: create_cpp_str(None),
             region: create_cpp_str(None),
+            shard_ver: 0,
+            inner_key: create_cpp_str(None),
+            enc_key: create_cpp_str(None),
+            txn_file_ref: create_cpp_str(None),
         };
     let from_store = (|| {
         fail::fail_point!("fap_mock_add_peer_from_id", |t| {
@@ -310,6 +316,10 @@ pub(crate) unsafe extern "C" fn ffi_fast_add_peer(
                 status: interfaces_ffi::FastAddPeerStatus::Ok,
                 apply_state: apply_state_ptr,
                 region: region_ptr,
+                shard_ver: 0,
+                inner_key: create_cpp_str(None),
+                enc_key: create_cpp_str(None),
+                txn_file_ref: create_cpp_str(None),
             });
         });
         if let Some(r) = ret {

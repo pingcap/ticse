@@ -318,6 +318,19 @@ unsafe extern "C" fn ffi_set_pb_msg_by_bytes(
     }
 }
 
+unsafe extern "C" fn ffi_abort_pre_handle_snapshot(
+    _: *mut interfaces_ffi::EngineStoreServerWrap,
+    _: u64,
+    _: u64,
+) {
+}
+unsafe extern "C" fn ffi_release_pre_handled_snapshot(
+    _: *mut interfaces_ffi::EngineStoreServerWrap,
+    _: interfaces_ffi::RawVoidPtr,
+    _: interfaces_ffi::RawCppPtrType,
+) {
+}
+
 pub fn gen_engine_store_server_helper(
     wrap: Pin<&EngineStoreServerWrap>,
 ) -> EngineStoreServerHelper {
@@ -368,6 +381,9 @@ pub fn gen_engine_store_server_helper(
             fn_is_ps_empty: Some(ffi_mockps_is_ps_empty),
             fn_handle_purge_ps: Some(ffi_mockps_handle_purge_ps),
         },
+        fn_abort_pre_handle_snapshot: Some(ffi_abort_pre_handle_snapshot),
+        fn_release_pre_handled_snapshot: Some(ffi_release_pre_handled_snapshot),
+        fn_get_lock_by_key: Some(ffi_get_lock_by_key),
     }
 }
 
@@ -585,7 +601,7 @@ unsafe extern "C" fn ffi_get_lock_by_key(
         Some(e) => {
             let cf_index = interfaces_ffi::ColumnFamilyType::Lock as usize;
             let value = e.data[cf_index].get(key.to_slice()).unwrap().as_ptr();
-             interfaces_ffi::CppStrWithView {
+            interfaces_ffi::CppStrWithView {
                 // hack
                 inner: interfaces_ffi::RawCppPtr {
                     ptr: std::ptr::null_mut(),
@@ -597,7 +613,7 @@ unsafe extern "C" fn ffi_get_lock_by_key(
                 },
             }
         }
-       None => interfaces_ffi::CppStrWithView {
+        None => interfaces_ffi::CppStrWithView {
             inner: interfaces_ffi::RawCppPtr {
                 ptr: std::ptr::null_mut(),
                 type_: 1,

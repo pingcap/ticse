@@ -61,23 +61,14 @@ pub fn create_tiflash_test_engine(
     let kv_path = dir.path().join(tikv::config::DEFAULT_ROCKSDB_SUB_DIR);
     let kv_path_str = kv_path.to_str().unwrap();
 
-    let kv_db_opt = cfg.rocksdb.build_opt(
-        &cfg.rocksdb.build_resources(env.clone()),
-        cfg.storage.engine,
-    );
+    let kv_db_opt = cfg.rocksdb.build_opt();
 
-    let cache = cfg
-        .storage
-        .block_cache
-        .build_shared_cache(cfg.storage.engine);
+    let cache = cfg.storage.block_cache.build_shared_cache();
     let raft_cfs_opt = cfg.raftdb.build_cf_opts(&cache);
 
-    let kv_cfs_opt = cfg.rocksdb.build_cf_opts(
-        &cfg.rocksdb.build_cf_resources(cache),
-        None,
-        cfg.storage.api_version(),
-        cfg.storage.engine,
-    );
+    let kv_cfs_opt = cfg
+        .rocksdb
+        .build_cf_opts(&cache, None, cfg.storage.api_version());
 
     let engine = engine_rocks::util::new_engine_opt(kv_path_str, kv_db_opt, kv_cfs_opt).unwrap();
     let engine = TiFlashEngine::from_rocks(engine);
@@ -85,7 +76,7 @@ pub fn create_tiflash_test_engine(
     let raft_path = dir.path().join("raft");
     let raft_path_str = raft_path.to_str().unwrap();
 
-    let raft_db_opt = cfg.raftdb.build_opt(env.clone(), None);
+    let raft_db_opt = cfg.raftdb.build_opt();
 
     let raft_engine =
         engine_rocks::util::new_engine_opt(raft_path_str, raft_db_opt, raft_cfs_opt).unwrap();

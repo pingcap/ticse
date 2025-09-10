@@ -7,7 +7,7 @@ use engine_store_ffi::ffi::{
     ProtoMsgBaseBuff,
 };
 
-use crate::utils::v1::*;
+use crate::proxy::*;
 
 #[derive(Default)]
 struct GcMonitor {

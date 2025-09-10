@@ -273,7 +273,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         truncated_state: &mut RaftTruncatedState,
         first_index: &mut u64,
     ) -> bool {
-        let cl = rlog::get_custom_log(req).unwrap();
+        let Some(cl) = rlog::get_custom_log(req) else {
+            return false;
+        };
         let tp = cl.get_type();
         let region_id = ob_ctx.region().get_id();
 

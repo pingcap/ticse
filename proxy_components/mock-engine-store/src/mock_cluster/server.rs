@@ -19,6 +19,10 @@ use engine_traits::{Engines, MiscExt};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, Error as GrpcError, Service};
 use grpcio_health::HealthService;
+use kvengine::{
+    table::sstable::BlockCache,
+    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
+};
 use kvproto::{
     deadlock::create_deadlock,
     debugpb::DebugClient,
@@ -423,7 +427,6 @@ impl ServerCluster {
             quota_limiter.clone(),
             self.pd_client.feature_gate().clone(),
             None,
-            None, // TODO resource_ctl
         )?;
         self.storages.insert(node_id, raft_engine);
 
@@ -455,6 +458,8 @@ impl ServerCluster {
             concurrency_manager.clone(),
             res_tag_factory,
             quota_limiter,
+            None,
+            security_mgr.clone(),
         );
         let copr_v2 = coprocessor_v2::Endpoint::new(&cfg.coprocessor_v2);
         let mut server = None;
@@ -484,6 +489,7 @@ impl ServerCluster {
             system,
             &server_cfg.value().clone(),
             Arc::new(VersionTrack::new(raft_store)),
+            &cfg.pd,
             cfg.storage.api_version(),
             Arc::clone(&self.pd_client),
             state,
@@ -546,6 +552,7 @@ impl ServerCluster {
             pd_endpoints: cfg.pd.endpoints.clone(),
             snap_handle_pool_size: cfg.proxy_cfg.raft_store.snap_handle_pool_size,
         };
+        let inmem_fs = Arc::new(kvengine::dfs::InMemFs::new());
         let tiflash_ob = engine_store_ffi::observer::TiFlashObserver::new(
             node_id,
             engines.kv.clone(),
@@ -555,6 +562,13 @@ impl ServerCluster {
             snap_mgr.clone(),
             packed_envs,
             DebugStruct::default(),
+            TxnChunkManager::new(
+                None,
+                inmem_fs,
+                BlockCache::None,
+                with_pool_size(8),
+                TxnChunkManagerConfig::default(),
+            ),
         );
         tiflash_ob.register_to(&mut coprocessor_host);
 
