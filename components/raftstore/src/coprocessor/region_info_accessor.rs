@@ -677,30 +677,18 @@ impl RegionInfoAccessor {
         end_key: &[u8],
         reverse: bool,
         limit: usize,
-    ) -> Result<Vec<RegionInfo>> {
-        let (tx, rx) = mpsc::channel();
+        callback: Callback<Vec<RegionInfo>>,
+    ) -> Result<()> {
         let msg = RegionInfoQuery::GetRegionsInRange {
             start_key: start_key.to_vec(),
             end_key: end_key.to_vec(),
             reverse,
             limit,
-            callback: Box::new(move |regions| {
-                if let Err(e) = tx.send(regions) {
-                    warn!("failed to send get_regions_in_range result: {:?}", e);
-                }
-            }),
+            callback,
         };
         self.scheduler
             .schedule(msg)
             .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
-            .and_then(|_| {
-                rx.recv().map_err(|e| {
-                    box_err!(
-                        "failed to receive get_regions_in_range result from region collector: {:?}",
-                        e
-                    )
-                })
-            })
     }
 }
 
@@ -777,8 +765,29 @@ impl RegionInfoProvider for RegionInfoAccessor {
     }
 
     fn get_regions_in_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Region>> {
-        self.sync_regions(start_key, end_key, false, 0)
-            .map(|region_infos| region_infos.into_iter().map(|info| info.region).collect())
+        let (tx, rx) = mpsc::channel();
+        self.sync_regions(
+            start_key,
+            end_key,
+            false,
+            0,
+            Box::new(move |region_infos| {
+                if let Err(e) = tx.send(
+                    region_infos
+                        .into_iter()
+                        .map(|region_info| region_info.region)
+                        .collect(),
+                ) {
+                    warn!("failed to send get_regions_in_range result: {:?}", e);
+                }
+            }),
+        )?;
+        rx.recv().map_err(|e| {
+            box_err!(
+                "failed to receive get_regions_in_range result from region collector: {:?}",
+                e
+            )
+        })
     }
 }
 

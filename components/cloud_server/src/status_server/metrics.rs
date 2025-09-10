@@ -6,7 +6,6 @@ make_auto_flush_static_metric! {
     pub label_enum StatusReqKind {
         sync_region,
         sync_region_by_id,
-        scan_regions,
         kvengine,
         rf_wal_chunk,
         rf_backup,

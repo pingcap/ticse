@@ -60,7 +60,7 @@ use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
-use raftstore::{RegionInfo, RegionInfoAccessor};
+use raftstore::{coprocessor::RegionInfoProvider, RegionInfo, RegionInfoAccessor};
 use rfengine::{
     load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, RAFT_TRUNCATED_STATE_KEY,
 };
@@ -148,24 +148,6 @@ struct SyncRegionRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct SyncRegionByIdRequest {
-    pub region_id: u64,
-    #[serde(default)]
-    pub debug: bool,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ScanRegionsRequest {
-    pub start: String,
-    pub end: String,
-    pub limit: usize,
-    pub reverse: bool,
-    pub debug: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct GetRegionByIdRequest {
     pub region_id: u64,
     #[serde(default)]
     pub debug: bool,
@@ -2221,72 +2203,11 @@ impl StatusServer {
         Ok(hyper::Response::new(Body::empty()))
     }
 
-    pub async fn handle_sync_region(
-        req: Request<Body>,
-        router: &RaftRouter,
-    ) -> hyper::Result<Response<Body>> {
-        let mut body = Vec::new();
-        req.into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
-
-        let SyncRegionRequest {
-            start,
-            end,
-            limit,
-            reverse,
-            debug,
-        } = match serde_json::from_slice::<SyncRegionRequest>(&body) {
-            Ok(req) => req,
-            Err(e) => {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid request body: {:?}", e),
-                ));
-            }
-        };
-
-        let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
-            (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
-            _ => {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid range: [{}, {})", start, end),
-                ));
-            }
-        };
-
-        let (callback, future) = paired_future_callback();
-        let store_msg = StoreMsg::SyncRegion {
-            start,
-            end,
-            limit,
-            reverse,
-            callback,
-        };
-        router.send_store_msg(store_msg);
-        match future.await {
-            Ok(resp) => {
-                let body = if debug {
-                    format!("{:?}", resp).into_bytes()
-                } else {
-                    resp.write_to_bytes().unwrap()
-                };
-                Ok(Response::new(body.into()))
-            }
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            )),
-        }
-    }
-
     pub async fn handle_sync_region_by_id(
         req: Request<Body>,
-        router: &RaftRouter,
+        pd_client: Arc<dyn PdClient>,
+        rfengine: RfEngine,
+        region_info_accessor: &RegionInfoAccessor,
     ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
@@ -2307,17 +2228,24 @@ impl StatusServer {
         };
 
         let (callback, future) = paired_future_callback();
-        let store_msg = StoreMsg::SyncRegionById {
-            region_id,
-            callback,
-        };
-        router.send_store_msg(store_msg);
+        if let Err(e) = region_info_accessor.find_region_by_id(region_id, callback) {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            ));
+        }
         match future.await {
             Ok(resp) => {
                 let body = if debug {
                     format!("{:?}", resp).into_bytes()
                 } else {
-                    resp.write_to_bytes().unwrap()
+                    Self::make_sync_region_resp(
+                        pd_client.get_cluster_id().unwrap(),
+                        rfengine.get_engine_id(),
+                        resp.as_slice(),
+                    )
+                    .write_to_bytes()
+                    .unwrap()
                 };
                 Ok(Response::new(body.into()))
             }
@@ -2328,7 +2256,7 @@ impl StatusServer {
         }
     }
 
-    pub async fn handle_scan_regions(
+    pub async fn handle_sync_region(
         req: Request<Body>,
         pd_client: Arc<dyn PdClient>,
         rfengine: RfEngine,
@@ -2342,7 +2270,7 @@ impl StatusServer {
             })
             .await?;
 
-        let ScanRegionsRequest {
+        let SyncRegionRequest {
             start,
             end,
             limit,
@@ -2373,10 +2301,17 @@ impl StatusServer {
             end.extend(GLOBAL_SHARD_END_KEY);
         }
         let end = encode_bytes(&end);
-        match region_info_accessor.sync_regions(&start, &end, reverse, limit) {
+        let (callback, future) = paired_future_callback();
+        if let Err(e) = region_info_accessor.sync_regions(&start, &end, reverse, limit, callback) {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            ));
+        }
+        match future.await {
             Ok(resp) => {
                 let body = if debug {
-                    format!("{:?}", resp).into_bytes()
+                    format!("{:#?}", resp).into_bytes()
                 } else {
                     Self::make_sync_region_resp(
                         pd_client.get_cluster_id().unwrap(),
@@ -2574,23 +2509,16 @@ impl StatusServer {
                                 Self::dump_region_meta(req, &ctx.router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
-                                let resp = Self::handle_sync_region_by_id(req, &ctx.router).await?;
+                                let resp = Self::handle_sync_region_by_id(req, ctx.stores_info.pd_client.clone(), ctx.rfengine.clone(),&ctx.region_info_accessor).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region_by_id
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 Ok(resp)
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                let resp = Self::handle_sync_region(req, &ctx.router).await?;
+                                let resp = Self::handle_sync_region(req, ctx.stores_info.pd_client.clone(), ctx.rfengine.clone(),&ctx.region_info_accessor).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region
-                                    .observe(start.saturating_elapsed().as_secs_f64());
-                                Ok(resp)
-                            }
-                            (Method::GET, path) if path.starts_with("/scan_regions") => {
-                                let resp = Self::handle_scan_regions(req, ctx.stores_info.pd_client.clone(), ctx.rfengine.clone(), &ctx.region_info_accessor).await?;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .scan_regions
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 Ok(resp)
                             }
