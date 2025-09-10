@@ -21,7 +21,7 @@ use tikv_util::{
     codec::number::{U32_SIZE, U64_SIZE},
     memory::{MemoryLimiter, MemoryLimiterGuard},
 };
-use tipb::{AnnQueryInfo, ColumnInfo};
+use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use txn_types::Lock;
 
 use crate::{
@@ -30,18 +30,20 @@ use crate::{
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
     table::{
-        blobtable::blobtable::BlobPrefetcher,
+        blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
             filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
             ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
         },
+        fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
-        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
+        Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
+        Value,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -81,6 +83,20 @@ impl Item<'_> {
             path: AccessPath::default(),
             phantom: Default::default(),
             owned_val: None,
+            owned_blob: None,
+        }
+    }
+
+    pub fn from_cached_value(cached: &ValueCacheValue) -> Self {
+        let um = UserMeta::new(cached.start_ts, cached.version);
+        let um_buf = um.to_array();
+        let buf = Value::encode_buf(0, &um_buf, cached.version, cached.value.chunk());
+        let val = Value::decode(&buf);
+        Self {
+            val,
+            path: Default::default(),
+            phantom: Default::default(),
+            owned_val: Some(buf),
             owned_blob: None,
         }
     }
@@ -180,7 +196,7 @@ impl SnapAccess {
         Ok((snap, mem_limiter_guard))
     }
 
-    async fn construct_memtables(
+    pub async fn construct_memtables(
         shard_id: u64,
         shard_ver: u64,
         mut mem_table_data: &[u8],
@@ -254,21 +270,22 @@ impl SnapAccess {
 
         let mut txn_file_refs = TxnFileRefs::default();
         box_try!(txn_file_refs.merge_from_bytes(msg_data));
-
-        let worker_pool = txn_chunk_manager.worker_pool().clone();
-        let txn_chunk_manager = txn_chunk_manager.clone();
-        let txn_files = worker_pool
-            .spawn_blocking(move || {
-                txn_chunk_manager.load_txn_files_from_refs(
-                    shard_id,
-                    shard_ver,
-                    txn_file_refs.get_txn_file_refs(),
-                    encryption_key,
-                )
-            })
-            .await
-            .unwrap()?;
-        mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
+        if !txn_file_refs.get_txn_file_refs().is_empty() {
+            let worker_pool = txn_chunk_manager.worker_pool().clone();
+            let txn_chunk_manager = txn_chunk_manager.clone();
+            let txn_files = worker_pool
+                .spawn_blocking(move || {
+                    txn_chunk_manager.load_txn_files_from_refs(
+                        shard_id,
+                        shard_ver,
+                        txn_file_refs.get_txn_file_refs(),
+                        encryption_key,
+                    )
+                })
+                .await
+                .unwrap()?;
+            mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
+        }
 
         debug_assert!(
             mem_data.is_empty(),
@@ -332,13 +349,10 @@ pub struct SnapAccessCore {
 
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
-        Self::new_from_shard_data(shard, shard.get_data())
-    }
-
-    pub(crate) fn new_from_shard_data(shard: &Shard, data: ShardData) -> Self {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
+        let data = shard.get_data();
         let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
@@ -462,7 +476,7 @@ impl SnapAccessCore {
         } else if CF_MANAGED[cf] && self.managed_ts != 0 {
             self.managed_ts
         } else if !CF_MANAGED[cf] {
-            self.get_mem_table_version()
+            self.get_mem_table_snap_version().into_inner()
         } else {
             u64::MAX
         }
@@ -754,8 +768,8 @@ impl SnapAccessCore {
         self.write_sequence
     }
 
-    pub fn get_mem_table_version(&self) -> u64 {
-        self.base_version + self.write_sequence
+    pub fn get_mem_table_snap_version(&self) -> SnapVersion {
+        SnapVersion::new(self.base_version, self.write_sequence)
     }
 
     pub fn get_start_key(&self) -> &[u8] {
@@ -778,16 +792,16 @@ impl SnapAccessCore {
         self.data.inner_end()
     }
 
+    pub fn clone_start_key(&self) -> Bytes {
+        self.data.outer_start.clone()
+    }
+
     pub fn clone_end_key(&self) -> Bytes {
         self.data.outer_end.clone()
     }
 
     pub fn get_inner_key_offset(&self) -> usize {
         self.data.inner_key_off
-    }
-
-    pub fn prepend_keyspace_id(&self) -> Option<u32> {
-        self.data.prepend_keyspace_id()
     }
 
     pub fn get_tag(&self) -> ShardTag {
@@ -947,7 +961,7 @@ impl SnapAccessCore {
             snap.set_schema_meta(schema_file.to_schema_meta());
         }
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
-        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version);
+        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version.into_inner());
         let vector_indexes = snap.mut_vector_indexes();
         for index in self.data.vector_indexes.get_all() {
             vector_indexes.push(index.to_vector_index_pb());
@@ -1001,17 +1015,8 @@ impl SnapAccessCore {
 
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
-
-        if txn_file_refs.get_txn_file_refs().is_empty() {
-            // For backward compatible.
-            // TODO: remove after all tikv-workers are upgraded.
-            mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
-            self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, false);
-            return mem_data;
-        }
-
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
-        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, true);
+        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
         mem_data
     }
@@ -1022,7 +1027,6 @@ impl SnapAccessCore {
         start_ts: u64,
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
-        encode_meta: bool,
     ) {
         let skl_iters = skls
             .iter()
@@ -1033,8 +1037,10 @@ impl SnapAccessCore {
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
+        // If start_ts is u64::MAX, it means all versions are needed.
+        let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
-            all_versions: false,
+            all_versions,
             reversed: false,
             read_ts: start_ts,
             key,
@@ -1046,30 +1052,39 @@ impl SnapAccessCore {
         };
 
         let mut rows = vec![];
+        // Save mvcc versions of the same key temporarily, and append to rows with
+        // reverse order.
+        let mut mvcc_rows = vec![];
+        let mut last_key = vec![];
         for (range_start, range_end) in ranges {
             mem_iterator.seek(range_start.chunk());
             while mem_iterator.valid() {
-                let key = mem_iterator.key();
-                if key >= range_end.chunk() {
+                let key = mem_iterator.key().to_vec();
+                if key.as_slice() >= range_end.chunk() {
                     break;
                 }
-                rows.push(table::Row {
-                    key: key.to_vec(),
+                if key != last_key {
+                    for _ in 0..mvcc_rows.len() {
+                        rows.push(mvcc_rows.pop().unwrap());
+                    }
+                }
+                mvcc_rows.push(table::Row {
+                    key: key.clone(),
                     user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
                     value: mem_iterator.val().to_vec(),
                 });
                 mem_iterator.next();
+                last_key = key;
             }
+        }
+        for _ in 0..mvcc_rows.len() {
+            rows.push(mvcc_rows.pop().unwrap());
         }
         let mem_size = bincode::serialized_size(&rows)
             .map_err(|e| Error::Other(e))
             .unwrap();
-        if encode_meta {
-            mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
-            mem_data.put_u64_le(mem_size);
-        } else {
-            mem_data.reserve(mem_size as usize);
-        }
+        mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
+        mem_data.put_u64_le(mem_size);
         bincode::serialize_into(mem_data, &rows).unwrap();
     }
 
@@ -1256,7 +1271,7 @@ impl SnapAccessCore {
             while txn_file_iter.valid() {
                 let mut val = vec![];
                 let txn_file_key = txn_file_iter.key();
-                let version = self.get_mem_table_version();
+                let version = self.get_mem_table_snap_version().into_inner();
                 let lock_val = self.get_value(
                     LOCK_CF,
                     txn_file_key,
@@ -1433,7 +1448,6 @@ impl SnapAccessCore {
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
         };
-
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
 
         let schema_to_read = if has_vector_distance_proj {
@@ -1441,6 +1455,72 @@ impl SnapAccessCore {
         } else {
             schema.clone()
         };
+        let mut readers = self.collect_column_row_readers(&schema_to_read);
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                let concat_reader = ColumnarConcatReader::new(
+                    &columnar_level.files,
+                    schema_to_read.clone(),
+                    filter_op.clone(),
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(concat_reader));
+            } else {
+                for col_file in &columnar_level.files {
+                    if !col_file.has_table(schema_to_read.table_id) {
+                        continue;
+                    }
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema_to_read.clone(),
+                        filter_op.clone(),
+                        self.encryption_key.clone(),
+                    );
+                    readers.push(Box::new(col_reader));
+                }
+            }
+        }
+        let mut merged_reader: Box<dyn ColumnarReader> =
+            Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
+        // As commented above, if vector distance projection is enabled,
+        // we will wrap a VectorDistanceProjector as the outside layer
+        // to produce a distance column from the vector column.
+        if has_vector_distance_proj {
+            merged_reader = Box::new(VectorDistanceProjector::new(
+                merged_reader,
+                schema.clone(),
+                ann_query.unwrap().clone(),
+            )?);
+        }
+
+        let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
+        Ok(Some(mvcc_reader))
+    }
+
+    /// `new_fts_columnar_mvcc_reader` will try to construct a reader in
+    /// columnar mode. If `None` is returned, normal tikv row reading will
+    /// be used.
+    /// In `FtsBruteForceReader`, the matching fts_col may be filtered to return
+    /// only the matching rows.
+    pub fn new_fts_columnar_mvcc_reader(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+        fts_query: Arc<FtsQueryInfo>,
+    ) -> Result<Option<FtsBruteForceReader>> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return Ok(None);
+        };
+
+        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+
+        // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
+        // FtsQueryTypeWithScore, we need to read the fts_col column to
+        // perform fts matching or calculate scores. Therefore, we need to
+        // insert fts_col at the end of the schema if fts_col does not exist.
+        let schema_to_read = FtsBruteForceReader::generate_inner_schema(&schema, &fts_query)?;
 
         let mut readers = self.collect_column_row_readers(&schema_to_read);
 
@@ -1469,22 +1549,16 @@ impl SnapAccessCore {
             }
         }
 
-        let mut merged_reader: Box<dyn ColumnarReader> =
+        let merged_reader: Box<dyn ColumnarReader> =
             Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
 
-        // As commented above, if vector distance projection is enabled,
-        // we will wrap a VectorDistanceProjector as the outside layer
-        // to produce a distance column from the vector column.
-        if has_vector_distance_proj {
-            merged_reader = Box::new(VectorDistanceProjector::new(
-                merged_reader,
-                schema.clone(),
-                ann_query.unwrap().clone(),
-            )?);
-        }
-
-        let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
-        Ok(Some(mvcc_reader))
+        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema_to_read, read_ts);
+        let fts_mvcc_reader = FtsBruteForceReader::new(
+            Box::new(inner_mvcc_reader),
+            schema.clone(),
+            fts_query.clone(),
+        )?;
+        Ok(Some(fts_mvcc_reader))
     }
 
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
@@ -1543,7 +1617,7 @@ impl SnapAccessCore {
         }
         if !self.data.col_levels.levels[2].files.is_empty() {
             // Make sure the l2_snap_version is set.
-            debug_assert!(self.data.col_levels.l2_snap_version > 0);
+            debug_assert!(self.data.col_levels.l2_snap_version.is_not_zero());
         }
 
         let Some(vector_index) = self.data.vector_indexes.get(table_id, index_id, col_id) else {
@@ -1676,16 +1750,24 @@ impl SnapAccessCore {
 
         let mut segments = vec![];
         let mut total_segments = 0;
-        let tables = self.get_overlap_async_tables(data_bound);
-        for t in tables {
+        let (sstables, blob_tables) = self.get_overlap_async_tables(data_bound);
+        for t in sstables {
             let (segs, total) = t.get_remote_segments(data_bound)?;
             segments.extend(segs.into_iter().map(|ident| (ident, FileType::Sst)));
+            total_segments += total;
+        }
+        for blob_table in blob_tables {
+            let (segs, total) = blob_table.get_remote_segments(data_bound)?;
+            segments.extend(segs.into_iter().map(|ident| (ident, FileType::Blob)));
             total_segments += total;
         }
         Ok((segments, total_segments))
     }
 
-    fn get_overlap_async_tables(&self, data_bound: DataBound<'_>) -> Vec<SsTable> {
+    fn get_overlap_async_tables(
+        &self,
+        data_bound: DataBound<'_>,
+    ) -> (Vec<SsTable>, Vec<BlobTable>) {
         let mut tables = vec![];
         for lh in &self.data.cfs[WRITE_CF].levels {
             let (left, right) = data_bound.get_overlap_data_sets(&lh.tables);
@@ -1695,7 +1777,47 @@ impl SnapAccessCore {
                 }
             }
         }
-        tables
+        let mut blob_tables = vec![];
+        for blob_table in self.data.blob_tbl_map.values() {
+            if !blob_table.is_sync() {
+                blob_tables.push(blob_table.clone());
+            }
+        }
+        (tables, blob_tables)
+    }
+
+    pub fn get_columnar_table_ids(&self) -> Vec<i64> {
+        self.data.columnar_table_ids.clone()
+    }
+
+    // validate_cached_value validate the cached value for the given inner_key and
+    // snap_version.
+    // By checking the mem tables with greater snap_version, we ensure the cached
+    // value is still valid.
+    // If there are newer values the newer values is returned.
+    // If there maybe newer values in the persisted tables, None is returned.
+    pub(crate) fn validate_cached_value(
+        &self,
+        inner_key: InnerKey<'_>,
+        snap_version: SnapVersion,
+        out_val_owner: &mut Vec<u8>,
+    ) -> Option<table::Value> {
+        for i in 0..self.data.mem_tbls.len() {
+            let cf_tbl = &self.data.mem_tbls[i];
+            let mem_tbl_snap_version = cf_tbl.get_snap_version();
+            if mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version < snap_version {
+                return Some(Value::new());
+            }
+            let tbl = cf_tbl.get_cf(WRITE_CF);
+            let v = tbl.get(inner_key, u64::MAX, out_val_owner);
+            if v.is_valid() {
+                return Some(v);
+            }
+        }
+        if self.data.persisted_version < snap_version {
+            return Some(Value::new());
+        }
+        None
     }
 
     // To ensure that async `SnapAccess` must be called by async methods.
@@ -1997,7 +2119,7 @@ mod tests {
         apply::create_snapshot_tables,
         context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
         dfs::{self, Dfs, InMemFs},
-        read::MEM_DATA_FORMAT_V1,
+        read::MEM_DATA_FORMAT_V2,
         shard::ShardDataBuilder,
         table::{
             self,
@@ -2123,8 +2245,14 @@ mod tests {
 
     fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
         prop_oneof![
-            (prop::collection::vec(1..MAX_I, 0..=20usize), any::<bool>())
-                .prop_map(|(batch, switch)| MemTableOp::WriteBatch(batch, switch)),
+            (
+                prop::collection::vec(1..MAX_I, 0..=20usize),
+                any::<bool>(),
+                0..5usize,
+            )
+                .prop_map(|(batch, switch, mvcc_count)| MemTableOp::WriteBatch(
+                    batch, switch, mvcc_count
+                )),
             (prop::collection::vec(1..MAX_I, 0..=20usize), any::<bool>())
                 .prop_map(|(batch, switch)| MemTableOp::WriteTxnFile(batch, switch)),
         ]
@@ -2175,7 +2303,6 @@ mod tests {
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
 
-            let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(is, _) if !is.is_empty()));
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
@@ -2217,10 +2344,8 @@ mod tests {
 
                 snap_access.build_mem_data(&outer_ranges, u64::MAX)
             };
-            if !has_txn_file {
-                let format_ver = mem_bin.as_slice().get_u32_le();
-                prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V1);
-            }
+            let format_ver = mem_bin.as_slice().get_u32_le();
+            prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V2);
 
             // Deserialize
             let snap_ctx = SnapCtx {
@@ -2258,22 +2383,26 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum MemTableOp {
-        WriteBatch(Vec<usize>, bool /* switch */),
+        WriteBatch(
+            Vec<usize>,
+            bool,  // switch
+            usize, // mvcc version count
+        ),
         WriteTxnFile(Vec<usize>, bool /* switch */),
     }
 
     #[derive(Default, Debug)]
     struct RefStore {
-        inner: BTreeMap<Bytes, String>,
+        inner: BTreeMap<(Bytes, u64), String>,
     }
 
     impl RefStore {
-        fn put(&mut self, key: OwnedInnerKey, val: String) {
-            self.inner.insert(key.into_inner(), val);
+        fn put(&mut self, key: OwnedInnerKey, ver: u64, val: String) {
+            self.inner.insert((key.into_inner(), ver), val);
         }
 
-        fn get_value(&self, key: InnerKey<'_>) -> Option<&String> {
-            self.inner.get(key.deref())
+        fn get_value(&self, key: InnerKey<'_>, ver: u64) -> Option<&String> {
+            self.inner.get(&(Bytes::copy_from_slice(key.deref()), ver))
         }
 
         fn new_in_ranges(&self, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) -> Self {
@@ -2281,8 +2410,11 @@ mod tests {
             for &(start, end) in ranges {
                 let start = Bytes::copy_from_slice(start.deref());
                 let end = Bytes::copy_from_slice(end.deref());
-                for (k, v) in self.inner.range::<Bytes, _>(&start..&end) {
-                    new_store.inner.insert(k.clone(), v.clone());
+                for ((k, ver), v) in self
+                    .inner
+                    .range::<(Bytes, u64), _>((start.clone(), 0)..(end, 0))
+                {
+                    new_store.inner.insert((k.clone(), *ver), v.clone());
                 }
             }
             new_store
@@ -2317,7 +2449,7 @@ mod tests {
             let user_meta = UserMeta::new(start_ts, commit_ts);
 
             match op {
-                MemTableOp::WriteBatch(is, switch) => {
+                MemTableOp::WriteBatch(is, switch, mvcc_count) => {
                     for i in is {
                         let key = kb.i_to_inner_key(i);
                         let val = kb.i_to_val(start_ts as usize + i);
@@ -2328,7 +2460,23 @@ mod tests {
                             commit_ts,
                             val.as_bytes(),
                         );
-                        ref_store.put(key, val);
+                        ref_store.put(key.clone(), commit_ts, val.clone());
+                        let mut start_ts = start_ts;
+                        let mut commit_ts = commit_ts;
+                        for _ in 0..mvcc_count {
+                            start_ts += 1;
+                            commit_ts += 1;
+                            let user_meta = UserMeta::new(start_ts, commit_ts);
+                            let val = kb.i_to_val(start_ts as usize + i);
+                            wb.put(
+                                key.as_ref(),
+                                0,
+                                &user_meta.to_array(),
+                                commit_ts,
+                                val.as_bytes(),
+                            );
+                            ref_store.put(key.clone(), commit_ts, val.clone());
+                        }
                     }
                     let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
                     mem_tbl.put_batch(&mut wb, None, WRITE_CF);
@@ -2354,7 +2502,7 @@ mod tests {
                                 OP_PUT,
                                 val.as_bytes(),
                             );
-                            ref_store.put(key, val);
+                            ref_store.put(key, commit_ts, val.clone());
                         }
                         let mut chunk_data = vec![];
                         builder.finish(&mut chunk_data);
@@ -2408,12 +2556,12 @@ mod tests {
             iter.seek(start);
             while iter.valid() && iter.key() < end {
                 count += 1;
-                let expect = ref_store.get_value(iter.key());
+                let expect = ref_store.get_value(iter.key(), iter.value().version);
                 prop_assert!(expect.is_some(), "key: {:?}", iter.key());
                 let val = iter.value();
                 prop_assert_eq!(val.get_value(), expect.unwrap().as_bytes());
 
-                iter.next();
+                iter.next_all_version();
             }
         }
         prop_assert_eq!(count, ref_store.len());

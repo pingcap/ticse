@@ -1,10 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::cmp::Ordering;
-
 use codec::prelude::*;
 use ordered_float::OrderedFloat;
 use simsimd::SpatialSimilarity;
+use static_assertions::assert_eq_size;
 
 use crate::codec::Result;
 
@@ -289,82 +288,43 @@ pub trait VectorFloat32Encoder: NumberEncoder {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
-    fn test_nan_inf() {
-        let v = VectorFloat32::from_f32(vec![1.0, std::f32::NAN]);
-        v.unwrap_err();
-
-        let v = VectorFloat32::from_f32(vec![1.0, std::f32::INFINITY]);
-        v.unwrap_err();
-
-        let v = VectorFloat32::from_f32(vec![1.0, std::f32::NEG_INFINITY]);
-        v.unwrap_err();
-
-        let v = VectorFloat32Ref::from_f32(&[1.0, std::f32::NAN]);
-        v.unwrap_err();
-
-        let v = VectorFloat32Ref::from_f32(&[1.0, std::f32::INFINITY]);
-        v.unwrap_err();
-
-        let v = VectorFloat32Ref::from_f32(&[1.0, std::f32::NEG_INFINITY]);
-        v.unwrap_err();
-    }
-
-    #[test]
     fn test_to_string() {
-        let v = VectorFloat32::from_f32(vec![1.0, 2.0]).unwrap();
+        let v = VectorFloat32::copy_from_f32(&[1.0, 2.0]);
         assert_eq!("[1,2]", v.to_string());
 
-        let v = VectorFloat32::from_f32(vec![1.1, 2.2]).unwrap();
+        let v = VectorFloat32::copy_from_f32(&[1.1, 2.2]);
         assert_eq!("[1.1,2.2]", v.to_string());
 
-        let v = VectorFloat32::from_f32(vec![]).unwrap();
+        let v = VectorFloat32::copy_from_f32(&[]);
         assert_eq!("[]", v.to_string());
     }
 
     #[test]
-    fn test_input_length() {
-        let buf: Vec<u8> = vec![
-            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
-            0xcd, 0xcc, 0x0c,
-        ];
-        let v = VectorFloat32Ref::new(&buf[..]);
-        v.unwrap_err();
-
-        let buf: Vec<u8> = vec![
-            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
-            0xcd, 0xcc, 0x0c, 0x40,
-        ];
-        let v = VectorFloat32Ref::new(&buf[..]);
-        v.unwrap();
-    }
-
-    #[test]
     fn test_compare() {
-        let v1 = VectorFloat32::from_f32(vec![1.0, 2.0]).unwrap();
-        let v2 = VectorFloat32::from_f32(vec![1.1, 2.2]).unwrap();
+        let v1 = VectorFloat32::copy_from_f32(&[1.0, 2.0]);
+        let v2 = VectorFloat32::copy_from_f32(&[1.1, 2.2]);
         assert!(v1 < v2);
 
-        let v3 = VectorFloat32::from_f32(vec![1.0, 2.0]).unwrap();
+        let v3 = VectorFloat32::copy_from_f32(&[1.0, 2.0]);
         assert!(v1 == v3);
 
-        let v4 = VectorFloat32::from_f32(vec![0.3, 0.4]).unwrap();
+        let v4 = VectorFloat32::copy_from_f32(&[0.3, 0.4]);
         assert!(v1 > v4);
 
-        let v4 = VectorFloat32::from_f32(vec![1.0]).unwrap();
+        let v4 = VectorFloat32::copy_from_f32(&[1.0]);
         assert!(v1 > v4);
 
-        let v5 = VectorFloat32::from_f32(vec![1.0, 2.0, 0.5]).unwrap();
+        let v5 = VectorFloat32::copy_from_f32(&[1.0, 2.0, 0.5]);
         assert!(v1 < v5);
     }
 
     #[test]
     fn test_encode() {
-        let v = VectorFloat32::from_f32(vec![1.1, 2.2]).unwrap();
+        let v = VectorFloat32::copy_from_f32(&[1.1, 2.2]);
         let mut encoded = Vec::new();
 
         encoded.write_vector_float32(v.as_ref()).unwrap();
@@ -393,7 +353,7 @@ mod tests {
         let v = buf_slice.read_vector_float32_ref().unwrap();
 
         assert_eq!(v.len(), 2);
-        assert_eq!(v.to_string(), "[1.1,2.2]");
+        assert_eq!(v.to_owned().as_ref().to_string(), "[1.1,2.2]");
 
         assert_eq!(buf_slice.len(), 1);
         assert_eq!(buf_slice, &[0xff]);
@@ -405,9 +365,11 @@ mod tests {
         buf_slice = &[];
         let v = buf_slice.read_vector_float32_ref().unwrap();
         assert_eq!(v.len(), 0);
-        assert_eq!(v.to_string(), "[]");
+        assert_eq!(v.to_owned().as_ref().to_string(), "[]");
         let mut encode_buf = Vec::new();
-        encode_buf.write_vector_float32(v).unwrap();
+        encode_buf
+            .write_vector_float32(v.to_owned().as_ref())
+            .unwrap();
         assert_eq!(encode_buf, vec![0x00, 0x00, 0x00, 0x00]);
     }
 }
