@@ -437,6 +437,7 @@ impl WorkerScaler {
                 return Err(Error::K8sError(e.to_string()));
             }
         }
+        return Err(Error::K8sError("create svc failed"));
 
         match self
             .create_svc(
