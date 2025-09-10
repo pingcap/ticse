@@ -863,12 +863,12 @@ fn parse_task_id_by_pod_name(pod_name: &str) -> String {
         // load-data-worker-1-1701753296955293956-139-0-0
         return format!("{}-{}-{}-{}", fields[3], fields[4], fields[5], fields[6]);
     } else if fields.len() == 9 {
-        //  load-data-worker-1-11701753296955293956-139--1-0
+        // load-data-worker-1-11701753296955293956-139--1-0
         return format!("{}-{}-{}--{}", fields[3], fields[4], fields[5], fields[7]);
     } else if fields.len() == 6 {
         return format!("{}-{}-{}-{}", fields[1], fields[2], fields[3], fields[4]);
     } else if fields.len() == 7 {
-        return format!("{}-{}-{}-{}", fields[1], fields[2], fields[3], fields[5]);
+        return format!("{}-{}-{}--{}", fields[1], fields[2], fields[3], fields[5]);
     }
     "".to_string()
 }
@@ -886,7 +886,7 @@ fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
     } else if fields.len() == 7 {
         return format!("{}-{}-{}-{}", fields[2], fields[3], fields[4], fields[5]);
     } else if fields.len() == 8 {
-        return format!("{}-{}-{}-{}", fields[2], fields[3], fields[4], fields[6]);
+        return format!("{}-{}-{}--{}", fields[2], fields[3], fields[4], fields[6]);
     }
     "".to_string()
 }
