@@ -423,7 +423,7 @@ impl StoreMeta {
     pub(crate) fn destroy_region(&mut self, region: &Region) {
         self.region_map.remove(region.id);
         self.readers.remove(&region.id);
-        self.region_read_progress.remove(region.id);
+        self.region_read_progress.remove(&region.id);
     }
 }
 
@@ -1630,6 +1630,7 @@ impl<'a> StoreMsgHandler<'a> {
             .lock()
             .unwrap()
             .set_region(region.clone(), &mut peer_fsm.peer, reason);
+        peer_fsm.peer.read_progress.update_leader_info(peer_fsm.peer.leader_id(), peer_fsm.peer.term(), peer_fsm.peer.region());
         for peer in region.take_peers().into_iter() {
             if peer_fsm.peer.peer_id() == peer.get_id() {
                 peer_fsm.peer.peer = peer.clone();
@@ -1962,7 +1963,7 @@ impl<'a> StoreMsgHandler<'a> {
             .lock()
             .unwrap()
             .region_read_progress
-            .remove(source.get_id())
+            .remove(&source.get_id())
             .unwrap();
         peer_fsm.peer.read_progress.merge_safe_ts(
             source_read_progress.safe_ts(),

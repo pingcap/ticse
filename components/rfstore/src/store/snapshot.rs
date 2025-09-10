@@ -54,6 +54,11 @@ impl RegionSnapshot {
     pub fn is_sync(&self) -> bool {
         self.snap.is_sync()
     }
+
+    #[inline]
+    pub fn get_applied_index(&self) -> u64 {
+        self.snap.get_write_sequence()
+    }
 }
 
 impl Clone for RegionSnapshot {

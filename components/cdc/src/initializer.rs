@@ -9,10 +9,8 @@ use std::{
 };
 
 use crossbeam::atomic::AtomicCell;
-use engine_rocks::{ReadPerfContext, ReadPerfInstant, PROP_MAX_TS};
-use engine_traits::KvEngine;
+use engine_rocks::{ReadPerfContext, ReadPerfInstant};
 use fail::fail_point;
-use keys::{data_end_key, data_key};
 use kvproto::{
     cdcpb::ChangeDataRequestKvApi,
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -31,7 +29,6 @@ use tikv::storage::{
     mvcc::CloudReader,
     txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner},
 };
-use tikv_kv::Iterator;
 use tikv_util::{
     box_err, debug, defer, error, info,
     sys::inspector::{self_thread_inspector, ThreadInspector},

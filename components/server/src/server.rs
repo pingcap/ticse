@@ -899,22 +899,22 @@ where
         // );
 
         // Create resolved ts worker
-        let rts_worker = if self.config.resolved_ts.enable {
-            let worker = Box::new(LazyWorker::new("resolved-ts"));
-            // Register the resolved ts observer
-            let resolved_ts_ob = resolved_ts::Observer::new(worker.scheduler());
-            resolved_ts_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-            // Register config manager for resolved ts worker
-            cfg_controller.register(
-                tikv::config::Module::ResolvedTs,
-                Box::new(resolved_ts::ResolvedTsConfigManager::new(
-                    worker.scheduler(),
-                )),
-            );
-            Some(worker)
-        } else {
-            None
-        };
+        // let rts_worker = if self.config.resolved_ts.enable {
+        //     let worker = Box::new(LazyWorker::new("resolved-ts"));
+        //     // Register the resolved ts observer
+        //     let resolved_ts_ob = resolved_ts::Observer::new(worker.scheduler());
+        //     resolved_ts_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+        //     // Register config manager for resolved ts worker
+        //     cfg_controller.register(
+        //         tikv::config::Module::ResolvedTs,
+        //         Box::new(resolved_ts::ResolvedTsConfigManager::new(
+        //             worker.scheduler(),
+        //         )),
+        //     );
+        //     Some(worker)
+        // } else {
+        //     None
+        // };
 
         let check_leader_runner = CheckLeaderRunner::new(
             engines.store_meta.clone(),
@@ -1161,20 +1161,20 @@ where
         // self.to_stop.push(cdc_worker);
 
         // Start resolved ts
-        if let Some(mut rts_worker) = rts_worker {
-            let rts_endpoint = resolved_ts::Endpoint::new(
-                &self.config.resolved_ts,
-                rts_worker.scheduler(),
-                self.router.clone(),
-                engines.store_meta.clone(),
-                self.pd_client.clone(),
-                self.concurrency_manager.clone(),
-                server.env(),
-                self.security_mgr.clone(),
-            );
-            rts_worker.start_with_timer(rts_endpoint);
-            self.to_stop.push(rts_worker);
-        }
+        // if let Some(mut rts_worker) = rts_worker {
+        //     let rts_endpoint = resolved_ts::Endpoint::new(
+        //         &self.config.resolved_ts,
+        //         rts_worker.scheduler(),
+        //         self.router.clone(),
+        //         engines.store_meta.clone(),
+        //         self.pd_client.clone(),
+        //         self.concurrency_manager.clone(),
+        //         server.env(),
+        //         self.security_mgr.clone(),
+        //     );
+        //     rts_worker.start_with_timer(rts_endpoint);
+        //     self.to_stop.push(rts_worker);
+        // }
 
         cfg_controller.register(
             tikv::config::Module::Raftstore,
