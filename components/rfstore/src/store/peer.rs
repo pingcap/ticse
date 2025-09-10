@@ -1398,6 +1398,7 @@ impl Peer {
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
+            self.on_leader_changed(ss.leader_id, self.term());
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
             ctx.global.coprocessor_host.on_role_change(
@@ -1414,8 +1415,25 @@ impl Peer {
                 .snapshot_not_ready_peers
                 .borrow_mut()
                 .clear();
+        } else if let Some(hs) = ready.hs() {
+            if hs.get_term() != self.get_store().raft_state.term {
+                self.on_leader_changed(self.leader_id(), hs.get_term());
+            }
         }
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
+    }
+
+    fn on_leader_changed(&mut self, leader_id: u64, term: u64) {
+        debug!(
+            "update leader info";
+            "region_id" => self.region_id,
+            "leader_id" => leader_id,
+            "term" => term,
+            "peer_id" => self.peer_id(),
+        );
+
+        self.read_progress
+            .update_leader_info(leader_id, term, self.region());
     }
 
     pub fn insert_peer_cache(&mut self, peer: metapb::Peer) {

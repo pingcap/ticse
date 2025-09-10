@@ -62,7 +62,7 @@ use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
         BlackList, Engines, LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem,
-        StoreMeta, StoreMsg, PENDING_MSG_CAP,
+        StoreMeta, StoreMsg, PENDING_MSG_CAP, CheckLeaderRunner,
     },
     CdcRaftRouter, RaftRouter, ServerRaftStoreRouter,
 };
@@ -155,6 +155,7 @@ pub struct TikvServer {
     lock_files: Vec<File>,
     concurrency_manager: ConcurrencyManager,
     env: Arc<Environment>,
+    check_leader_worker: Worker,
     background_worker: Worker,
     quota_limiter: Arc<QuotaLimiter>,
     io_rate_limiter: Arc<IoRateLimiter>,
@@ -378,6 +379,10 @@ impl TikvServer {
 
         init_keyspace_manager(pd_client.clone());
 
+        // Run check leader in a dedicate thread, because it is time sensitive
+        // and crucial to TiCDC replication lag.
+        let check_leader_worker = WorkerBuilder::new("check-leader").thread_count(1).create();
+
         info!("created tikv server");
         TikvServer {
             config,
@@ -397,6 +402,7 @@ impl TikvServer {
             lock_files: vec![],
             concurrency_manager,
             env,
+            check_leader_worker,
             background_worker,
             quota_limiter,
             io_rate_limiter,
@@ -786,6 +792,14 @@ impl TikvServer {
             Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
         );
 
+        let check_leader_runner = CheckLeaderRunner::new(
+            engines.store_meta.clone(),
+            self.coprocessor_host.clone().unwrap(),
+        );
+        let check_leader_scheduler = self
+            .check_leader_worker
+            .start("check-leader", check_leader_runner);
+
         let mut copr = coprocessor::Endpoint::new(
             &server_config.value(),
             cop_read_pool_handle,
@@ -813,6 +827,7 @@ impl TikvServer {
             self.env.clone(),
             unified_read_pool,
             debug_thread_pool,
+            check_leader_scheduler,
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
 

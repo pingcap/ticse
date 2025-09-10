@@ -38,7 +38,7 @@ use tokio::sync::Notify;
 
 use crate::{
     store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_KEYS},
-    CoprocessorHost, Error, RaftRouter, Result,
+    Error, RaftRouter, Result,
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
