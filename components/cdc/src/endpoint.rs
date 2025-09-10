@@ -22,7 +22,7 @@ use grpcio::Environment;
 use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
-        Compatibility as ErrorCompatibility, DuplicateRequest as ErrorDuplicateRequest,
+        DuplicateRequest as ErrorDuplicateRequest,
         Error as EventError, ResolvedTs,
     },
     kvrpcpb::ApiVersion,
@@ -728,7 +728,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
     }
 
     pub fn on_register(&mut self, mut request: ChangeDataRequest, mut downstream: Downstream) {
-        let api_version = self.api_version;
         let filter_loop = downstream.filter_loop;
 
         let region_id = request.region_id;
@@ -999,7 +998,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let mut advance = Advance::default();
         for region_id in regions {
             if let Some(d) = self.capture_regions.get_mut(&region_id) {
-                d.on_min_ts(min_ts, current_ts, &self.connections, &mut advance);
+                d.on_min_ts(min_ts, current_ts, &mut advance);
             }
         }
 
