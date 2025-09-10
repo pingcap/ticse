@@ -381,7 +381,11 @@ impl<'a> PrewriteMutation<'a> {
         Ok(LockStatus::Locked(min_commit_ts))
     }
 
+    // TODO: the write conflict processing still lacks readability. It is not
+    // obvious enough. Improve it later.
     /// Check for write conflicts in the EXTRA_CF and WRITE CF.
+    /// `need_load_data` implies checking `should_not_exist`.
+    /// Returns an error if there is any conflict.
     /// Returns the last version of write(PUT or DELETE) if it was loaded
     #[maybe_async::both]
     async fn check_write_conflicts<S: Snapshot>(
@@ -389,12 +393,12 @@ impl<'a> PrewriteMutation<'a> {
         reader: &mut SnapshotReader<S>,
         need_load_data: bool,
     ) -> Result<LastWrite> {
-        // Check EXTRA_CF using optimized single scan for cloud_reader
+        // Check EXTRA_CF first
         if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
             // Determine the threshold for newer conflict checking
             let max_allowed_write = Some(self.determine_conflict_check_params().0);
 
-            find_extra_cf_conflicts_for_prewrite(
+            find_extra_cf_conflict(
                 cloud_reader,
                 &self.key,
                 self.txn_props.start_ts,
@@ -433,6 +437,35 @@ impl<'a> PrewriteMutation<'a> {
         }
     }
 
+    fn handle_write_conflict(
+        &self,
+        write: &Write,
+        commit_ts: TimeStamp,
+        conflict_reason: Option<WriteConflictReason>,
+        check_ts: TimeStamp,
+    ) -> Result<()> {
+        match conflict_reason {
+            Some(reason) => {
+                MVCC_CONFLICT_COUNTER.prewrite_write_conflict.inc();
+                self.write_conflict_error(write, commit_ts, reason)
+            }
+            None => {
+                warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key";
+                    "key" => %self.key,
+                    "start_ts" => self.txn_props.start_ts,
+                    "for_update_ts" => self.txn_props.for_update_ts(),
+                    "check_ts" => check_ts,
+                    "conflicting start_ts" => write.start_ts,
+                    "conflicting commit_ts" => commit_ts);
+                Err(ErrorInner::PessimisticLockNotFound {
+                    start_ts: self.txn_props.start_ts,
+                    key: self.key.clone().into_raw()?,
+                }
+                .into())
+            }
+        }
+    }
+
     // Only check if there is any write conflict, but do not load the write record,
     // because the it conflict it finds may not be the latest one.
     // NOTE: the returned conflict may not be the latest one
@@ -443,40 +476,20 @@ impl<'a> PrewriteMutation<'a> {
     ) -> Result<()> {
         let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
-        let report_write_conflict = |write: Write, commit_ts: TimeStamp| -> Result<()> {
-            match conflict_reason {
-                Some(reason) => {
-                    MVCC_CONFLICT_COUNTER.prewrite_write_conflict.inc();
-                    self.write_conflict_error(&write, commit_ts, reason)
-                }
-                None => {
-                    warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key";
-                        "key" => %self.key,
-                        "start_ts" => self.txn_props.start_ts,
-                        "for_update_ts" => check_ts,
-                        "conflicting start_ts" => write.start_ts,
-                        "conflicting commit_ts" => commit_ts);
-                    Err(ErrorInner::PessimisticLockNotFound {
-                        start_ts: self.txn_props.start_ts,
-                        key: self.key.clone().into_raw()?,
-                    }
-                    .into())
-                }
-            }
-        };
-
         if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
             if let Some((commit_ts, write)) = cloud_reader
                 .get_newer_from_write_cf(&self.key, check_ts)
                 .await?
             {
-                report_write_conflict(write, commit_ts)?;
+                self.handle_write_conflict(&write, commit_ts, conflict_reason, check_ts)?;
             }
         }
 
         Ok(())
     }
 
+    // Check for write conflicts and load the last write record from WRITE CF.
+    // Also checks for the should_not_exist flag).
     #[maybe_async::both]
     async fn check_write_cf_conflict<S: Snapshot>(
         &mut self,
@@ -994,7 +1007,7 @@ async fn amend_pessimistic_lock<S: Snapshot>(
 }
 
 /// Helper function to check EXTRA CF conflicts for prewrite operations
-fn find_extra_cf_conflicts_for_prewrite(
+fn find_extra_cf_conflict(
     cloud_reader: &mut crate::storage::mvcc::CloudReader,
     key: &Key,
     start_ts: TimeStamp,
