@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io::Cursor, sync::Arc};
+use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 use anyhow::Result;
 
@@ -60,17 +60,16 @@ async fn test_finish_handle_block() -> Result<()> {
     let mut builder =
         builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp")?;
 
-    builder.init_index_writer("STANDARD_V1")?;
-
     // Add enough data to trigger handle block flushing
     // Each integer PK requires approximately 8 + 8 + 1 = 17 bytes (PK + version +
     // delete_mark) Plus other overhead, we add 100,000 PKs to exceed the
     // 1MB limit, ensuring multiple handle blocks are created
     for i in 0..1000 {
-        builder.add_pk_int(i, 1000, false, format!("test document_{}", i).as_str())?;
+        builder.add_pk_int(i, 1000, false)?;
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -161,18 +160,12 @@ async fn test_int_handle_newer_version() -> Result<()> {
     let mut builder =
         builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp")?;
 
-    builder.init_index_writer("STANDARD_V1")?;
-
     for i in 0..20 {
-        builder.add_pk_int(
-            100,
-            50 - i as u64,
-            false,
-            format!("test document_{}", i).as_str(),
-        )?;
+        builder.add_pk_int(100, 50 - i as u64, false)?;
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -189,14 +182,14 @@ async fn test_common_handle_newer_version() -> Result<()> {
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder =
         builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, false, b"test_lp")?;
-    builder.init_index_writer("STANDARD_V1")?;
 
     let handle = "handle_111";
     for i in 0..20 {
-        builder.add_pk_common(handle.as_bytes(), 50 - i as u64, false, handle)?; // version=100, delete_mark=false
+        builder.add_pk_common(handle.as_bytes(), 50 - i as u64, false)?; // version=100, delete_mark=false
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -218,16 +211,16 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         true,
         b"test_lp_mixed",
     )?;
-    builder.init_index_writer("STANDARD_V1")?;
 
     // Add mixed negative and positive integer PKs in ascending order
     // Range: -75000 to +74999 (total 150,000 PKs)
     // This ensures we have both negative and positive values
     for i in -75i64..75i64 {
-        builder.add_pk_int(i, 100, false, format!("test document_{}", i).as_str())?; // Mark every 1000th PK as deleted
+        builder.add_pk_int(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -293,19 +286,13 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         b"test_lp_checksum",
     )?;
 
-    builder.init_index_writer("STANDARD_V1")?;
-
     // Add some test data
     for i in 0..1000 {
-        builder.add_pk_int(
-            i,
-            10000 - i as u64,
-            i % 50 == 0,
-            format!("test document_{}", i).as_str(),
-        )?;
+        builder.add_pk_int(i, 10000 - i as u64, i % 50 == 0)?;
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     // Test Case 1: Handle Block Corruption
     {
@@ -383,15 +370,15 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         true, // Integer PK
         b"test_lp",
     )?;
-    builder.init_index_writer("STANDARD_V1")?;
 
     // Add enough data to create multiple handle blocks
     // With small block size, this should create several blocks
     for i in 0..1000 {
-        builder.add_pk_int(i, 200, false, format!("test document_{}", i).as_str())?;
+        builder.add_pk_int(i, 200, false)?;
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -447,17 +434,17 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         false, // Common Handle (string PK)
         b"test_lp",
     )?;
-    builder.init_index_writer("STANDARD_V1")?;
 
     // Add enough data to create multiple handle blocks
     // Use string PKs with consistent format for proper lexicographic ordering
     // Use fewer PKs but still enough to create multiple blocks
     for i in 0..10000 {
         let pk_str = format!("handle_{:08}", i); // e.g., "handle_00000000", "handle_00000001"
-        builder.add_pk_common(pk_str.as_bytes(), 200, false, pk_str.as_str())?;
+        builder.add_pk_common(pk_str.as_bytes(), 200, false)?;
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -509,13 +496,13 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder = builder::DedicatedFileBuilder::new(&mut buffer, options, true, b"test_lp")?;
-    builder.init_index_writer("STANDARD_V1")?;
 
     for i in 0..1000 {
-        builder.add_pk_int(i, 200, false, format!("test document_{}", i).as_str())?;
+        builder.add_pk_int(i, 200, false)?;
     }
 
-    builder.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder.finish(tantivy_files)?;
 
     let tester = IaFileTester::default();
     let ia_file = tester
@@ -548,13 +535,13 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder2 =
         builder::DedicatedFileBuilder::new(&mut buffer2, options, true, b"test_lp_2")?;
-    builder2.init_index_writer("STANDARD_V1")?;
 
     for i in 2000..3000 {
-        builder2.add_pk_int(i, 200, false, format!("test document_{}", i).as_str())?;
+        builder2.add_pk_int(i, 200, false)?;
     }
 
-    builder2.finish().await?;
+    let tantivy_files = BTreeMap::new();
+    builder2.finish(tantivy_files)?;
 
     let ia_file = tester
         .new_ia_file(

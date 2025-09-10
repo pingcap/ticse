@@ -11,7 +11,6 @@ use bytes::BufMut;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tempfile::TempDir;
 use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
@@ -129,11 +128,6 @@ pub struct DedicatedFileBuilder<W: Write> {
     pk_hashes: HashSet<u64>, // For building the final PK filter (deduplicated)
     props: ftspb::DedicatedFilePropertyBlock,
 
-    // FTS index writer
-    index_writer: Option<tantivy::IndexWriter>,
-    field_body: Option<tantivy::schema::Field>,
-    temp_dir: TempDir,
-
     // State of the currently building Handle Block
     this_handle_block: CurrentHandleBlock,
 }
@@ -167,53 +161,12 @@ impl<W: Write> DedicatedFileBuilder<W> {
             handle_index_block: ftspb::DedicatedFileHandleIndexBlock::new(),
             pk_hashes: HashSet::new(),
             props,
-            index_writer: None,
-            field_body: None,
-            temp_dir: TempDir::new()?,
             this_handle_block: CurrentHandleBlock::default(),
         })
     }
 
-    /// Initialize the FTS index writer.
-    pub fn init_index_writer(&mut self, tokenizer: &str) -> Result<()> {
-        if self.index_writer.is_some() {
-            bail!("Index writer already initialized");
-        }
-
-        let mut schema_builder = tantivy::schema::Schema::builder();
-        let field_body = schema_builder.add_text_field(
-            "body",
-            tantivy::schema::TextOptions::default().set_indexing_options(
-                tantivy::schema::TextFieldIndexing::default()
-                    .set_tokenizer(tokenizer)
-                    .set_fieldnorms(true)
-                    .set_index_option(tantivy::schema::IndexRecordOption::WithFreqsAndPositions),
-            ),
-        );
-        let schema = schema_builder.build();
-        let mut index = tantivy::Index::create_in_dir(self.temp_dir.path(), schema.clone())?;
-        index.set_tokenizers(clara_fts::TOKENIZERS.clone());
-        let index_writer: tantivy::IndexWriter = index.writer(FTS_IDNEX_WRITER_MAX_MEMORY_USAGE)?;
-
-        self.field_body = Some(field_body);
-        self.index_writer = Some(index_writer);
-        Ok(())
-    }
-
-    /// Add a document to the FTS index.
-    /// Returns the assigned document ID.
-    fn add_document(&mut self, doc: &str) -> Result<()> {
-        use tantivy::doc;
-        if let Some(index_writer) = self.index_writer.as_mut() {
-            index_writer.add_document(doc!(self.field_body.unwrap() => doc))?;
-        } else {
-            bail!("Index writer not initialized. Call init_index_writer first.");
-        }
-        Ok(())
-    }
-
     /// Add an integer primary key (int PK).
-    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool, doc: &str) -> Result<()> {
+    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
         if !self.is_int_handle {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
@@ -272,20 +225,11 @@ impl<W: Write> DedicatedFileBuilder<W> {
             self.finish_handle_block()?;
         }
 
-        // add document to index.
-        self.add_document(doc)?;
-
         Ok(())
     }
 
     /// Add a common primary key (common PK).
-    pub fn add_pk_common(
-        &mut self,
-        pk: &[u8],
-        version: u64,
-        is_delete: bool,
-        doc: &str,
-    ) -> Result<()> {
+    pub fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
         if self.is_int_handle {
             bail!("Expected common PK, but file is configured for integer PK.");
         }
@@ -349,9 +293,6 @@ impl<W: Write> DedicatedFileBuilder<W> {
         if is_new_pk && block.current_size >= self.options.handle_block_size {
             self.finish_handle_block()?;
         }
-
-        // add document to index.
-        self.add_document(doc)?;
 
         Ok(())
     }
@@ -433,122 +374,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
         Ok(())
     }
 
-    /// Builds and writes the data block containing Tantivy files if an index
-    /// was created.
-    async fn write_data_block(&mut self) -> Result<()> {
-        let index_writer = self.index_writer.take();
-
-        let mut index_writer = if let Some(mut index_writer) = index_writer {
-            index_writer.commit()?;
-            index_writer
-        } else {
-            bail!("expected a index writer to be initialized before writing data block");
-        };
-        let searchable_segment_ids = {
-            let index = index_writer.index();
-            index.searchable_segment_ids()?
-        };
-        if !searchable_segment_ids.is_empty() {
-            index_writer.merge(&searchable_segment_ids).await?;
-            // A commit is necessary to publish the merge and delete old segments.
-            index_writer.commit()?;
-        }
-
-        let index = index_writer.index();
-        let directory = index.directory();
-        let file_lists = directory.list_managed_files();
-        let mut tantivy_files = BTreeMap::new();
-        for file_path in file_lists {
-            let key = file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|name| match name {
-                    "meta.json" => Some("json0"),
-                    ".managed.json" => Some("json1"),
-                    s if s.ends_with(".term") => Some("term"),
-                    s if s.ends_with(".idx") => Some("idx"),
-                    s if s.ends_with(".pos") => Some("pos"),
-                    s if s.ends_with(".store") => Some("store"),
-                    s if s.ends_with(".fast") => Some("fast"),
-                    s if s.ends_with(".fieldnorm") => Some("fieldnorm"),
-                    _ => None,
-                });
-
-            if let Some(key) = key {
-                // Store only the file path, not the file content to maintain streaming design
-                let full_path = self.temp_dir.path().join(&file_path);
-                tantivy_files.insert(key.to_string(), full_path);
-            }
-        }
-
-        // Set data block offset in footer. This happens even if there are no tantivy
-        // files, in which case data_block_offset will equal the next block's
-        // offset.
-        self.footer.data_block_offset = self.offset;
-
-        if tantivy_files.is_empty() {
-            bail!("No tantivy files to write, please check add document in DedicatedFile Builder.");
-        }
-
-        let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
-        let data_block_start_offset = self.offset;
-
-        // Ensure files are written in a fixed order for deterministic reads.
-        let file_order = [
-            "json0", // meta.json
-            "json1", // .managed.json
-            "term",
-            "idx",
-            "pos",
-            "store",
-            "fast",
-            "fieldnorm",
-        ];
-        for name in file_order {
-            if let Some(full_path) = tantivy_files.get(name) {
-                let mut file_to_copy = std::fs::File::open(full_path)?;
-                let file_size = file_to_copy.metadata()?.len();
-
-                if file_size == 0 {
-                    bail!("Tantivy file {} is empty", name);
-                }
-
-                let mut range = ftspb::DedicatedFileFileRange::new();
-                range.set_offset(self.offset - data_block_start_offset);
-                range.set_size(file_size);
-
-                match name {
-                    "json0" => tantivy_props.set_meta(range),
-                    "json1" => tantivy_props.set_managed(range),
-                    "term" => tantivy_props.set_term(range),
-                    "idx" => tantivy_props.set_idx(range),
-                    "pos" => tantivy_props.set_pos(range),
-                    "store" => tantivy_props.set_store(range),
-                    "fast" => tantivy_props.set_fast(range),
-                    "fieldnorm" => tantivy_props.set_fieldnorm(range),
-                    _ => bail!("unmatched tantivy file type: {}", name),
-                }
-
-                // Use streaming copy to avoid loading entire file into memory
-                let written_bytes = std::io::copy(&mut file_to_copy, &mut self.writer)?;
-                self.offset += written_bytes;
-
-                // Align each file for mmap safety.
-                let padding = [0u8; 8];
-                let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
-                if pad_len > 0 {
-                    self.writer.write_all(&padding[..pad_len])?;
-                    self.offset += pad_len as u64;
-                }
-            }
-        }
-        self.props.set_tantivy_files(tantivy_props);
-        Ok(())
-    }
-
     /// Complete the build process, writing all remaining buffered data,
     /// metadata blocks, and footer. Returns the total file size.
-    pub async fn finish(mut self) -> Result<u64> {
+    pub fn finish(mut self, tantivy_files: BTreeMap<String, Vec<u8>>) -> Result<u64> {
         // Check if there's at least one PK
         if self.pk_hashes.is_empty() {
             bail!("At least one primary key is required to build DedicatedFile");
@@ -563,8 +391,53 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .handle_block_offsets
             .push(self.offset);
 
-        // Write the data block, which contains all Tantivy files.
-        self.write_data_block().await?;
+        // --- Write Data Block (containing all Tantivy files) ---
+        let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
+        let data_block_start_offset = self.offset;
+
+        // Set data block offset in footer
+        self.footer.data_block_offset = data_block_start_offset;
+
+        // Ensure files are written in fixed order for reading
+        let file_order = [
+            "json0", // meta.json
+            "json1", // .managed.json
+            "term",
+            "idx",
+            "pos",
+            "store",
+            "fast",
+            "fieldnorm",
+        ];
+        for name in file_order {
+            if let Some(data) = tantivy_files.get(name) {
+                let mut range = ftspb::DedicatedFileFileRange::new();
+                range.set_offset(self.offset - data_block_start_offset);
+                range.set_size(data.len() as u64);
+
+                match name {
+                    "json0" => tantivy_props.set_meta(range),
+                    "json1" => tantivy_props.set_managed(range),
+                    "term" => tantivy_props.set_term(range),
+                    "idx" => tantivy_props.set_idx(range),
+                    "pos" => tantivy_props.set_pos(range),
+                    "store" => tantivy_props.set_store(range),
+                    "fast" => tantivy_props.set_fast(range),
+                    "fieldnorm" => tantivy_props.set_fieldnorm(range),
+                    _ => bail!("match not exist file in tantivy meta files"),
+                }
+
+                self.writer.write_all(data)?;
+                self.offset += data.len() as u64;
+
+                // Align each file for mmap safety
+                let padding = [0u8; 8];
+                let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
+                self.writer.write_all(&padding[..pad_len])?;
+                self.offset += pad_len as u64;
+            }
+        }
+        self.props.set_tantivy_files(tantivy_props);
 
         // --- Write metadata blocks ---
         let mut meta_checksum = 0;
@@ -638,11 +511,6 @@ mod tests {
         DedicatedFileBuilder::new(writer, options, is_int_handle, lp_key.as_bytes()).unwrap()
     }
 
-    /// Finish building and return result size
-    async fn finish_builder(builder: DedicatedFileBuilder<Vec<u8>>) -> Result<u64> {
-        builder.finish().await
-    }
-
     // ==================== Error handling tests ====================
 
     #[test]
@@ -650,8 +518,8 @@ mod tests {
         let mut builder = create_test_builder(true); // Integer PK mode
 
         // Trying to add common PK should fail
-        builder.init_index_writer("STANDARD_V1")?;
-        let result = builder.add_pk_common(b"common_pk", 100, false, "test doc_common_pk");
+
+        let result = builder.add_pk_common(b"common_pk", 100, false);
         assert!(result.is_err());
         assert!(
             result
@@ -672,9 +540,9 @@ mod tests {
             checksum_type: ChecksumType::Crc32,
         };
         let mut builder = DedicatedFileBuilder::new(writer, options, true, lp_key.as_bytes())?;
-        builder.init_index_writer("STANDARD_V1")?;
+
         for i in 0..1000 {
-            builder.add_pk_int(100, 2000 - i as u64, false, &format!("test doc_{}", i))?;
+            builder.add_pk_int(100, 2000 - i as u64, false)?;
         }
 
         builder.finish_handle_block()?;
@@ -694,14 +562,9 @@ mod tests {
             checksum_type: ChecksumType::Crc32,
         };
         let mut builder = DedicatedFileBuilder::new(writer, options, false, lp_key.as_bytes())?;
-        builder.init_index_writer("STANDARD_V1")?;
+
         for i in 0..1000 {
-            builder.add_pk_common(
-                "common_bytes".as_bytes(),
-                2000 - i as u64,
-                false,
-                "test doc_common_common_bytes",
-            )?;
+            builder.add_pk_common("common_bytes".as_bytes(), 2000 - i as u64, false)?;
         }
 
         builder.finish_handle_block()?;
@@ -717,8 +580,8 @@ mod tests {
         let mut builder = create_test_builder(false); // Common PK mode
 
         // Trying to add integer PK should fail
-        let result = builder.add_pk_int(123, 100, false, "test doc_123");
-        builder.init_index_writer("STANDARD_V1")?;
+        let result = builder.add_pk_int(123, 100, false);
+
         assert!(result.is_err());
         assert!(
             result
@@ -732,10 +595,9 @@ mod tests {
     #[test]
     fn test_builder_error_empty_common_pk() -> Result<()> {
         let mut builder = create_test_builder(false);
-        builder.init_index_writer("STANDARD_V1")?;
 
         // Trying to add empty common PK should fail
-        let result = builder.add_pk_common(b"", 100, false, "test doc_common_common_bytes");
+        let result = builder.add_pk_common(b"", 100, false);
         assert!(result.is_err());
         assert!(
             result
@@ -749,12 +611,11 @@ mod tests {
     #[test]
     fn test_builder_add_int_pk() -> Result<()> {
         let mut builder = create_test_builder(true);
-        builder.init_index_writer("STANDARD_V1")?;
 
-        let result = builder.add_pk_int(-100, 100, false, "test doc_-100");
+        let result = builder.add_pk_int(-100, 100, false);
         result.unwrap();
 
-        let result = builder.add_pk_int(100, 100, false, "test doc_100");
+        let result = builder.add_pk_int(100, 100, false);
         result.unwrap();
         Ok(())
     }
@@ -762,13 +623,12 @@ mod tests {
     #[test]
     fn test_builder_error_pk_order_int() -> Result<()> {
         let mut builder = create_test_builder(true);
-        builder.init_index_writer("STANDARD_V1")?;
 
         // Add first PK
-        builder.add_pk_int(200, 100, false, "test doc_200").unwrap();
+        builder.add_pk_int(200, 100, false).unwrap();
 
         // Trying to add smaller PK should fail
-        let result = builder.add_pk_int(100, 99, false, "test doc_100");
+        let result = builder.add_pk_int(100, 99, false);
         assert!(result.is_err());
         assert!(
             result
@@ -782,15 +642,12 @@ mod tests {
     #[test]
     fn test_builder_error_pk_order_common() -> Result<()> {
         let mut builder = create_test_builder(false);
-        builder.init_index_writer("STANDARD_V1")?;
 
         // Add first PK (larger in byte order)
-        builder
-            .add_pk_common(b"zebra", 100, false, "test doc_zebra")
-            .unwrap();
+        builder.add_pk_common(b"zebra", 100, false).unwrap();
 
         // Trying to add smaller PK in byte order should fail
-        let result = builder.add_pk_common(b"apple", 99, false, "test doc_apple");
+        let result = builder.add_pk_common(b"apple", 99, false);
         assert!(result.is_err());
         assert!(
             result
@@ -804,13 +661,12 @@ mod tests {
     #[test]
     fn test_builder_error_version_order() -> Result<()> {
         let mut builder = create_test_builder(true);
-        builder.init_index_writer("STANDARD_V1")?;
 
         // Add first version
-        builder.add_pk_int(100, 200, false, "test doc_100").unwrap();
+        builder.add_pk_int(100, 200, false).unwrap();
 
         // Trying to add higher version for same PK should fail
-        let result = builder.add_pk_int(100, 300, false, "test doc_100");
+        let result = builder.add_pk_int(100, 300, false);
         assert!(result.is_err());
         assert!(
             result
@@ -821,12 +677,13 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_builder_error_finish_without_pks() {
+    #[test]
+    fn test_builder_error_finish_without_pks() -> Result<()> {
         let builder = create_test_builder(true);
 
         // Trying to finish build without adding any PKs should fail
-        let result = finish_builder(builder).await;
+        let tantivy_files = BTreeMap::new();
+        let result = builder.finish(tantivy_files);
         assert!(result.is_err());
         assert!(
             result
@@ -834,6 +691,8 @@ mod tests {
                 .to_string()
                 .contains("At least one primary key is required to build DedicatedFile")
         );
+
+        Ok(())
     }
 
     #[test]
@@ -853,36 +712,5 @@ mod tests {
                     .contains("Logical partition key cannot be empty")
             );
         }
-    }
-
-    #[tokio::test]
-    async fn test_builder_fts_index_segments() -> Result<()> {
-        let mut builder = create_test_builder(false);
-        builder.init_index_writer("STANDARD_V1")?;
-
-        // The index writer has a 15MB memory limit. We'll write 100MB of data
-        let num_docs = 100_000; // ~100MB if each doc is ~1KB
-        let doc_content = "a".repeat(1000); // 1000 bytes
-
-        for i in 0..num_docs {
-            let pk = format!("pk_{:08}", i);
-            builder.add_pk_common(pk.as_bytes(), (num_docs - i) as u64, false, &doc_content)?;
-        }
-
-        // will merge all segments into one segment.
-        builder.write_data_block().await?;
-
-        // After the merge, there should be only one segment.
-        // We can verify this by opening the index from the still-existing temp
-        // directory.
-        let index = tantivy::Index::open_in_dir(builder.temp_dir.path())?;
-        let segments_after_merge = index.searchable_segments()?;
-        assert_eq!(
-            segments_after_merge.len(),
-            1,
-            "Expected a single segment after merge"
-        );
-
-        Ok(())
     }
 }
