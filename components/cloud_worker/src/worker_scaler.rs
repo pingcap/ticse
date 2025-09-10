@@ -1046,6 +1046,7 @@ mod tests {
         let now_ts = now.timestamp();
 
         let mut worker_pod = WorkerPod::new(pod_name.clone());
+        worker_pod.init(task_id, &pod);
         assert_eq!(worker_pod.started_at, now_ts);
         assert_eq!(worker_pod.updated_at, now_ts);
         assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
@@ -1067,6 +1068,7 @@ mod tests {
 
         // worker pod is canceled if task is empty and expired.
         worker_pod = WorkerPod::new(pod_name.clone());
+        worker_pod.init(task_id, &pod);
         worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
@@ -1074,6 +1076,7 @@ mod tests {
         let mut task_states = LoadTaskStates::default();
         task_states.canceled = true;
         worker_pod = WorkerPod::new(pod_name.clone());
+        worker_pod.init(task_id, &pod);
         worker_pod.update_task_states(Some(vec![task_states]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
@@ -1082,6 +1085,7 @@ mod tests {
         let mut task_states = LoadTaskStates::default();
         task_states.finished = true;
         worker_pod = WorkerPod::new(pod_name.clone());
+        worker_pod.init(task_id, &pod);
         worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
         // worker pod is not canceled if task finished duration not exceed expire time.
         assert!(!worker_pod.canceled);
@@ -1091,6 +1095,7 @@ mod tests {
 
         // worker pod is canceled if not finished and no progress for a long time.
         worker_pod = WorkerPod::new(pod_name);
+        worker_pod.init(task_id, &pod);
         task_states = LoadTaskStates::default();
         task_states.created_files = 1;
         worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
