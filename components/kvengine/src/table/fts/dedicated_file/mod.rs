@@ -313,8 +313,7 @@ impl DedicatedFile<()> {
             // If the file start is far enough from the current segment start, create a new
             // segment.
             if file_start > current_segment_start
-                && (file_start >= current_segment_start + segment_size
-                    || segment_offsets.last() != Some(&file_start))
+                && file_start >= current_segment_start + segment_size
             {
                 segment_offsets.push(file_start);
                 current_segment_start = file_start;
