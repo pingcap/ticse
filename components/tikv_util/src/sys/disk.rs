@@ -90,7 +90,6 @@ pub fn get_disk_capacity(dir: impl AsRef<Path>) -> io::Result<u64> {
 
 /// get_disk_stats returns (total, available) disk space in bytes.
 pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
-    let mut total_spaces = vec![];
     let mut available_spaces = vec![];
 
     // It is possible that multiple dirs are created on the same device, in this
@@ -102,6 +101,7 @@ pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
         let count = device_count_map.entry(device_id).or_default();
         *count += 1;
     }
+    let mut total_space = 0;
     for dir in dirs {
         let m = dir.metadata()?;
         // We only calculate the device once.
@@ -109,16 +109,14 @@ pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
             let stat = fs2::statvfs(dir)?;
             // The same device shared by multiple dirs, we should divide the space by the
             // count.
-            let total_space_per_dir = stat.total_space() / count as u64;
+            total_space += stat.total_space();
             let available_space_per_dir = stat.available_space() / count as u64;
             for _ in 0..count {
-                total_spaces.push(total_space_per_dir);
                 available_spaces.push(available_space_per_dir);
             }
         }
     }
     let num_dirs = dirs.len() as u64;
-    let total_space = total_spaces.iter().min().unwrap() * num_dirs;
     let available_space = available_spaces.iter().min().unwrap() * num_dirs;
     Ok((total_space, available_space))
 }
