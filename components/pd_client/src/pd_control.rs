@@ -41,14 +41,15 @@ impl From<HttpClientError> for Error {
     fn from(err: HttpClientError) -> Self {
         match err {
             HttpClientError::Http(status, msg) => {
+                let msg = msg.trim_matches(&[' ', '\n', '\r', '"']);
                 if status == StatusCode::NOT_FOUND {
-                    Self::NotFound(msg)
+                    Self::NotFound(msg.to_string())
                 } else if let Some(inner_msg) = msg.strip_prefix("[PD:region:ErrRegionNotFound]") {
                     Self::RegionNotFound(inner_msg.to_string())
                 } else if let Some(inner_msg) = msg.strip_prefix("[PD:operator:ErrAddOperator]") {
                     Self::AddOperator(inner_msg.to_string())
                 } else {
-                    Self::PdError(msg)
+                    Self::PdError(msg.to_string())
                 }
             }
             err => Self::Http(err),
