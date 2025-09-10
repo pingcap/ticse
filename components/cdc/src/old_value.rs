@@ -2,13 +2,12 @@
 
 use getset::CopyGetters;
 use kvengine::WRITE_CF;
-use tikv::storage::{Cursor, CursorBuilder, ScanMode, Snapshot as EngineSnapshot, Statistics};
+use tikv::storage::{Snapshot as EngineSnapshot, Statistics};
 use tikv_kv::Snapshot;
 use tikv_util::{
     config::ReadableSize,
     lru::{LruCache, SizePolicy},
     time::Instant,
-    Either,
 };
 use txn_types::{Key, MutationType, OldValue, TimeStamp, Value};
 
@@ -183,7 +182,6 @@ fn get_value_from_kvengine(
 
 #[cfg(test)]
 mod tests {
-    use api_version::ApiV2;
     use cloud_server::mock_kv_engine::TestKvEngine;
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv::{
@@ -203,7 +201,7 @@ mod tests {
     ) {
         let raw_key = key.clone().into_raw().unwrap();
         let snapshot = kv_engine.get_shard(1).unwrap().new_snap_access();
-        
+
         let item = snapshot.get(WRITE_CF, &raw_key, ts - 1);
         match value {
             Some(v) => {
