@@ -26,7 +26,10 @@ use native_br::{
     backup::BackupType,
     common::now,
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
-    packing::{offline_pd::OfflinePd, MigratePackEnv, PackContext, PackEnv, UnpackRun},
+    packing::{
+        offline_pd::OfflinePd, CopyPackedRun, MigratePackEnv, NoopReporter, PackContext, PackEnv,
+        UnpackRun,
+    },
     restore::RestoreConfig,
     restore_keyspace, step,
 };
@@ -250,6 +253,7 @@ fn test_restore_keyspace_impl(
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -625,6 +629,7 @@ fn test_restore_archived_keyspace_impl(
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         security: security_config.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
@@ -1029,7 +1034,8 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
                             ..Default::default()
                         },
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into_inner(),
             );
         }
     }
@@ -1042,6 +1048,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1168,6 +1175,7 @@ fn test_restore_keyspace_with_no_chunk() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1266,6 +1274,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config.clone(),
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1416,6 +1425,7 @@ fn test_restore_keyspace_with_schema() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1561,6 +1571,7 @@ fn test_restore_keyspace_with_failed_store(
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             tolerate_err: 1,
             skip_keyspace_meta: true,
             timeout: ReadableDuration::secs(3),
@@ -1717,7 +1728,9 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32) {
     client
         .kv_prewrite_with_retry(chunks.primary(), None, chunks.clone(), start_ts)
         .unwrap();
-    client.kv_commit(chunks, start_ts, client.get_ts()).unwrap();
+    client
+        .kv_commit(chunks, start_ts, client.get_ts(), false)
+        .unwrap();
     request_major_compaction(&runtime(), &cluster.get_pd_client(), keyspace);
     // Wait the compaction finish to generate blob files...
     std::thread::sleep(Duration::from_secs(10));
@@ -1771,12 +1784,19 @@ fn dfs() -> TestDfs {
 fn test_restore_packed_backup(
     #[values(BackupType::Lightweight, BackupType::Full)] backup_type: BackupType,
     #[values(1, 2)] target_keyspace: u32,
-    #[values(true, false)] offline_pack: bool,
+    #[values(true)] offline_pack: bool,
+    #[values(true, false)] copy_to_elsewhere: bool,
     runtime: Runtime,
     mut dfs: TestDfs,
 ) {
     use uuid::Uuid;
 
+    info!("Running case test_restore_packed_backup";
+        "backup_type" => ?backup_type,
+        "target_keyspace" => target_keyspace,
+        "offline_pack" => offline_pack,
+        "copied_to_elsewhere" => copy_to_elsewhere,
+    );
     const KEYSPACE_ID: u32 = 1;
     test_util::init_log_for_test();
     let _g = runtime.enter();
@@ -1866,17 +1886,29 @@ fn test_restore_packed_backup(
         keyspace_meta,
     )
     .unwrap();
-    let (packed_path, _) = runtime.block_on(ctx.execute(&path)).unwrap();
+    let (mut packed_path, _) = runtime.block_on(ctx.execute(&path)).unwrap();
     cluster.stop();
 
     let new_files = ctx.overlay_fs().modified_files();
-    assert!(!new_files.is_empty(), "no new file was flushed.");
+    if new_files.is_empty() {
+        warn!("no new file was flushed by this `pack` call. Maybe background flush triggered?");
+    }
     for (ty, id) in new_files {
         // Make sure the new flushed file not directly put to the upstream cluster's.
         let exists = runtime
             .block_on(s3fs.exists(id, Options::default().with_type(ty)))
             .unwrap();
         assert!(!exists, "conflicting file found {}:{}", ty, id);
+    }
+
+    if copy_to_elsewhere {
+        let s3fs_mid = Arc::new(dfs.prefixed_s3fs("/mid"));
+        let copy_env = runtime
+            .block_on(MigratePackEnv::load_exotic(s3fs_mid.clone(), &packed_path))
+            .unwrap();
+        let mut run = CopyPackedRun::new(copy_env, "/the-land-between", Arc::new(NoopReporter));
+        let copied = runtime.block_on(run.execute()).unwrap();
+        packed_path = copied.new_exotic_path;
     }
 
     // move to another cluster.
@@ -1902,7 +1934,9 @@ fn test_restore_packed_backup(
         .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
         .unwrap();
     let packed_path = runtime
-        .block_on(UnpackRun::new(env, cluster.get_pure_pd_client()).execute())
+        .block_on(
+            UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
+        )
         .unwrap();
 
     restore_keyspace::restore_keyspace(

@@ -2,14 +2,14 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Display,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use chrono::Utc;
-use futures::{executor::block_on, stream::FuturesUnordered, TryStreamExt};
-use itertools::Itertools;
+use futures::{stream::FuturesUnordered, TryStreamExt};
 use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
     util::TxnFileRefPropertyHelper,
@@ -25,7 +25,7 @@ use rfenginepb::ClusterBackupMeta;
 use rfstore::store::PdIdAllocator;
 use security::SecurityConfig;
 use tempdir::TempDir;
-use tikv_util::{box_err, box_try, info};
+use tikv_util::{box_err, box_try, info, warn};
 use tokio::runtime::RuntimeFlavor;
 use uuid::Uuid;
 
@@ -33,7 +33,7 @@ use self::offline_pd::OfflinePd;
 use crate::{
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
-    common::create_pd_client,
+    common::{create_pd_client, PACKED_META_NAME_FORMAT},
     error::Error,
     lock::LockResolver,
     restore::RestoreConfig,
@@ -73,7 +73,7 @@ pub struct PackedBackupMeta {
     pub packed_content: PackedBackup,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum PackBackupStep {
     CreateAdHocKvEngine,
     ResolveLock,
@@ -81,20 +81,19 @@ pub enum PackBackupStep {
     CreateMeta,
 }
 
-pub trait ReportPackBackupStepTrait {
+pub struct NoopReporter;
+
+pub trait ReportPackBackupStepTrait: Send + Sync + 'static {
     fn report_step(&self, _step: PackBackupStep) {}
 }
 
-pub struct NopReportBackupStep;
-impl ReportPackBackupStepTrait for NopReportBackupStep {}
+impl ReportPackBackupStepTrait for NoopReporter {}
 
 pub fn pack_backup_with_cfg(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
     cfg: PackConfig,
 ) -> Result<PackedBackupMeta> {
     info!("Welcome to pack backup."; "cfg" => ?cfg);
-    let mut ctx = PackContext::create_from_config(&cfg)?;
-    ctx.set_reporter(reporter);
     // `ctx.execute` contains `load_tables_by_id` which is blocking.
     // If execute it in the dfs runtime, it may block the whole dfs runtime
     // which finally sticks the whole procedure.
@@ -102,8 +101,10 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let handle = runtime.handle().clone();
-    let (path, content) = handle.block_on(ctx.execute(&cfg.backup_name))?;
+    let mut ctx = PackContext::create_from_config(&cfg)?;
+    ctx.set_reporter(reporter);
+
+    let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
     Ok(PackedBackupMeta {
         copyable_path: path,
         packed_content: content,
@@ -123,7 +124,7 @@ pub struct PackEnv {
     pub reporter: Arc<dyn ReportPackBackupStepTrait>,
 }
 
-fn maybe_block_in_place<T>(f: impl FnOnce() -> T) -> T {
+pub fn maybe_block_in_place<T>(f: impl FnOnce() -> T) -> T {
     if let Ok(hnd) = tokio::runtime::Handle::try_current() {
         if hnd.runtime_flavor() == RuntimeFlavor::MultiThread {
             return tokio::task::block_in_place(f);
@@ -138,18 +139,26 @@ impl PackContext {
     }
 
     fn packed_backup_path(&self, backup_name: &str) -> String {
+        let now = Utc::now();
         packed_backup_prefixed(
             &self.dfs.base_fs().get_prefix(),
-            &format!("native/{backup_name}/packed.meta"),
+            &format!(
+                "native/{}/{}/{}.packed.meta",
+                backup_name,
+                self.keyspace_meta.name,
+                now.format(PACKED_META_NAME_FORMAT)
+            ),
         )
     }
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
         let dfs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
+        let hnd = dfs.get_runtime().handle();
 
-        let (backup_meta, archive_reader) = load_norm_backup_meta(&dfs, &config.backup_name)?;
+        let (backup_meta, archive_reader) =
+            hnd.block_on(load_norm_backup_meta(&dfs, &config.backup_name))?;
         let (pd_client, keyspace_meta) = if config.offline {
-            let pd_client = dfs.get_runtime().block_on(OfflinePd::new(
+            let pd_client = hnd.block_on(OfflinePd::new(
                 backup_meta.cluster_id,
                 backup_meta.keyspace_meta.clone(),
             ))?;
@@ -162,7 +171,7 @@ impl PackContext {
             let pd_client = Arc::new(create_pd_client(&config.security, &config.pd_config))
                 as Arc<dyn PdClient>;
             let pd_ctl = PdControl::new(config.pd_config.clone(), pd_client.get_security_mgr())?;
-            let keyspace_meta = block_on(pd_ctl.get_keyspace_by_name(&config.keyspace_name))?;
+            let keyspace_meta = hnd.block_on(pd_ctl.get_keyspace_by_name(&config.keyspace_name))?;
             (pd_client, keyspace_meta)
         };
 
@@ -203,7 +212,7 @@ impl PackContext {
             offline: config.offline,
             _temp_dir,
             restore_conf,
-            reporter: Arc::new(NopReportBackupStep),
+            reporter: Arc::new(NoopReporter),
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
     }
@@ -224,12 +233,15 @@ impl PackContext {
             )));
         }
 
-        let overlay_fs = Arc::new(OverlaidFs::new(env.dfs.clone(), env.tmpfs.clone()));
+        let overlay_fs = Arc::new(OverlaidFs::new(
+            Arc::clone(&env.dfs),
+            Arc::clone(&env.tmpfs),
+        ));
         let opt = BackupClusterOptions {
             cluster_meta: backup_meta.clone(),
             path: env.work_path,
             pd_client: env.pd_client.clone(),
-            dfs: env.dfs.clone(),
+            dfs: Arc::clone(&env.dfs),
             restore_conf: env.restore_conf,
             keyspace_id: keyspace_meta.id,
             target_keyspace_id: keyspace_meta.id,
@@ -237,7 +249,7 @@ impl PackContext {
             archiving: false,
             archive_reader,
             load_all_tables: false,
-            override_dfs: Some(overlay_fs.clone()),
+            override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: env.offline,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
@@ -372,6 +384,41 @@ pub struct MigratePackEnv {
 }
 
 impl MigratePackEnv {
+    pub fn get_packed_backup(&self) -> &PackedBackup {
+        &self.packed
+    }
+
+    pub fn get_file_copy_source(&self, file: &FileRef) -> String {
+        format!(
+            "{}/{}",
+            self.packed.content_bucket,
+            file.get_file_abs_path()
+        )
+    }
+
+    pub async fn save_patched_meta_to(
+        &self,
+        key: &str,
+        patch: impl FnOnce(&mut PackedBackup),
+    ) -> Result<()> {
+        let mut packed = self.packed.clone();
+        patch(&mut packed);
+        let data = protobuf::Message::write_to_bytes(&packed).unwrap();
+        self.dfs
+            .put_object(key.to_owned(), data.into(), key.to_owned())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn save_patched_meta_to_rel(
+        &self,
+        rel_key: &str,
+        patch: impl FnOnce(&mut PackedBackup),
+    ) -> Result<()> {
+        let key = packed_backup_prefixed(&self.dfs.get_prefix(), rel_key);
+        self.save_patched_meta_to(&key, patch).await
+    }
+
     pub async fn load_exotic(s3fs: Arc<S3Fs>, exotic_path: &str) -> Result<Self> {
         let uuid = Uuid::new_v4();
         let now = Utc::now();
@@ -384,22 +431,22 @@ impl MigratePackEnv {
         // origin meta is accessible from this context.
         s3fs.raw_copy_object(exotic_path, &tmp, None, None).await?;
         let packed_bytes = s3fs
-            .get_object(tmp, format!("temp({uuid})"), Default::default())
+            .get_object(tmp.clone(), format!("temp({uuid})"), Default::default())
             .await?;
         let mut packed = PackedBackup::new();
         box_try!(packed.merge_from_bytes(&packed_bytes));
+
+        // NOTE: actually, the tmp object won't be deleted but just tagged.
+        // Perhaps a lifecycle rule at the whole `tmp` prefix is fine enough...
+        if let Err(err) = s3fs.delete_object(tmp, format!("temp({uuid})")).await {
+            warn!("failed to delete tempfile during loading exotic packed backup."; "err" => ?err);
+        }
         Ok(Self {
             dfs: s3fs,
             packed,
             exotic_path: exotic_path.to_owned(),
         })
     }
-}
-
-pub struct UnpackRun {
-    menv: MigratePackEnv,
-    pd_client: Arc<dyn PdClient>,
-    id_remap: BTreeMap<u64, u64>,
 }
 
 pub struct RestorePackEnv<'a> {
@@ -439,23 +486,182 @@ impl<'a> RestorePackEnv<'a> {
     }
 }
 
-impl MigratePackEnv {
-    pub async fn save_current_meta_to(&self, rel_key: &str) -> Result<()> {
-        let data = protobuf::Message::write_to_bytes(&self.packed).unwrap();
-        let key = packed_backup_prefixed(&self.dfs.get_prefix(), rel_key);
-        self.dfs
-            .put_object(key, data.into(), rel_key.to_owned())
-            .await?;
-        Ok(())
+#[derive(Serialize, Debug)]
+#[serde(untagged)]
+pub enum CopyStep {
+    FetchMeta,
+    CopySst {
+        total: usize,
+        running: usize,
+        done: usize,
+    },
+    SaveMeta,
+}
+
+impl CopyStep {
+    pub fn stage_name(&self) -> &'static str {
+        match self {
+            CopyStep::FetchMeta => "FetchMeta",
+            CopyStep::CopySst { .. } => "CopySst",
+            CopyStep::SaveMeta => "SaveMeta",
+        }
     }
 }
 
+pub trait ReportCopyStepTrait: Send + Sync + 'static {
+    fn report_step(&self, _step: CopyStep) {}
+}
+
+impl ReportCopyStepTrait for NoopReporter {}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CopiedPackedBackup {
+    pub new_exotic_path: String,
+    pub files_copied: usize,
+}
+
+pub struct CopyPackedRun {
+    menv: MigratePackEnv,
+    target_prefix: String,
+    new_name: String,
+    reporter: Arc<dyn ReportCopyStepTrait>,
+}
+
+impl CopyPackedRun {
+    pub fn new(
+        menv: MigratePackEnv,
+        target_prefix: impl ToString,
+        reporter: Arc<dyn ReportCopyStepTrait>,
+    ) -> Self {
+        Self {
+            menv,
+            target_prefix: target_prefix.to_string(),
+            new_name: Utc::now().format("_meta/%Y%d%m/%H%M%S.meta").to_string(),
+            reporter,
+        }
+    }
+
+    fn prefixed(&self, pathlike: impl Display) -> String {
+        let cluster_id = self.menv.get_packed_backup().cluster_id;
+        format!(
+            "{}/{}/{}/{}",
+            self.menv.dfs.get_prefix().trim_matches('/'),
+            self.target_prefix.trim_matches('/'),
+            cluster_id,
+            pathlike
+        )
+    }
+
+    pub async fn execute(&mut self) -> Result<CopiedPackedBackup> {
+        let new_files = self.copy_ssts().await?;
+
+        self.reporter.report_step(CopyStep::SaveMeta);
+        let files_copied = new_files.len();
+        let new_meta_path = self.prefixed(&self.new_name);
+        let new_content_bucket = self.menv.dfs.get_bucket();
+        self.menv
+            .save_patched_meta_to(&new_meta_path, move |meta| {
+                meta.content_file_refs = new_files.into();
+                meta.content_bucket = new_content_bucket;
+            })
+            .await?;
+        let copied = CopiedPackedBackup {
+            new_exotic_path: format!("{}/{}", self.menv.dfs.get_bucket(), new_meta_path),
+            files_copied,
+        };
+        Ok(copied)
+    }
+
+    async fn copy_ssts(&self) -> Result<Vec<FileRef>> {
+        let max_conc = 128;
+        let mut futures = FuturesUnordered::new();
+        let mut new_files = vec![];
+        let total_ssts = self.menv.packed.content_file_refs.len();
+        for file in self.menv.packed.get_content_file_refs() {
+            self.reporter.report_step(CopyStep::CopySst {
+                total: total_ssts,
+                running: futures.len(),
+                done: new_files.len(),
+            });
+
+            if futures.len() > max_conc {
+                new_files.push(futures.try_next().await?.unwrap());
+            }
+
+            let source_key = self.menv.get_file_copy_source(file);
+            let file_key = self.menv.dfs.rel_file_key(
+                file.file_id,
+                FileType::from_u8(file.file_type as u8).unwrap_or(FileType::Sst),
+            );
+            let target_key = self.prefixed(file_key);
+            let mut new_file = file.clone();
+            futures.push(async move {
+                self.menv
+                    .dfs
+                    .raw_copy_object(&source_key, &target_key, None, None)
+                    .await?;
+                new_file.set_file_abs_path(target_key);
+                Result::Ok(new_file)
+            });
+        }
+
+        while let Some(file) = futures.try_next().await? {
+            new_files.push(file);
+            self.reporter.report_step(CopyStep::CopySst {
+                total: total_ssts,
+                running: futures.len(),
+                done: new_files.len(),
+            });
+        }
+
+        Ok(new_files)
+    }
+}
+
+#[derive(Serialize, Debug)]
+#[serde(untagged)]
+pub enum UnpackStep {
+    VerifyBackup { total: usize, finished: usize },
+    AllocateNewIds,
+    MoveTableFiles { total: usize, finished: usize },
+    WriteNewMeta,
+}
+
+impl UnpackStep {
+    pub fn stage_name(&self) -> &'static str {
+        match self {
+            UnpackStep::VerifyBackup { .. } => "VerifyBackup",
+            UnpackStep::AllocateNewIds => "AllocateNewIds",
+            UnpackStep::MoveTableFiles { .. } => "MoveTableFiles",
+            UnpackStep::WriteNewMeta => "WriteNewMeta",
+        }
+    }
+}
+
+pub trait ReportUnpackStepTrait: Send + Sync + 'static {
+    fn report_step(&self, _step: UnpackStep) {}
+}
+
+impl ReportUnpackStepTrait for NoopReporter {}
+
+pub struct UnpackRun {
+    menv: MigratePackEnv,
+    pd_client: Arc<dyn PdClient>,
+    id_remap: BTreeMap<u64, u64>,
+    reporter: Arc<dyn ReportUnpackStepTrait>,
+}
+
 impl UnpackRun {
-    pub fn new(env: MigratePackEnv, pd_client: Arc<dyn PdClient>) -> Self {
+    pub fn new(
+        env: MigratePackEnv,
+        pd_client: Arc<dyn PdClient>,
+        reporter: Arc<dyn ReportUnpackStepTrait>,
+    ) -> Self {
         Self {
             menv: env,
             pd_client,
             id_remap: BTreeMap::new(),
+            reporter,
         }
     }
 
@@ -467,26 +673,46 @@ impl UnpackRun {
             )));
         }
         self.unpack_ssts().await?;
-        // Set to the current cluster id.
-        // So we know the backup meta was deeply copied.
-        let packed = &mut self.menv.packed;
-        packed.set_cluster_id(self.pd_client.get_cluster_id()?);
-        packed.set_unpacked(true);
-        packed.set_unpacked_from(self.menv.exotic_path.clone());
-        packed.clear_content_file_refs();
 
         let packed_backup_name = Utc::now()
             .format("exotic/%Y%m%d/%H%M%S.packed.meta")
             .to_string();
-        self.menv.save_current_meta_to(&packed_backup_name).await?;
+        let cluster_id = self.pd_client.get_cluster_id()?;
+        self.menv
+            .save_patched_meta_to_rel(&packed_backup_name, |packed| {
+                // Set to the current cluster id.
+                // So we know the backup meta was deeply copied.
+                packed.set_cluster_id(cluster_id);
+                packed.set_unpacked(true);
+                packed.set_unpacked_from(self.menv.exotic_path.clone());
+                packed.clear_content_file_refs();
+            })
+            .await?;
         Ok(packed_backup_name)
     }
 
     pub async fn unpack_ssts(&mut self) -> Result<()> {
-        for chunk in &self.menv.packed.get_shards().iter().chunks(128) {
-            futures::future::try_join_all(chunk.map(|cs| self.verify_changeset_recoverable(cs)))
-                .await?;
+        let total = self.menv.packed.shards.len();
+        let mut finished = 0usize;
+        let max_conc = 128;
+        let mut futures = FuturesUnordered::new();
+        for cs in self.menv.packed.get_shards().iter() {
+            self.reporter
+                .report_step(UnpackStep::VerifyBackup { total, finished });
+            futures.push(self.verify_changeset_recoverable(cs));
+            if futures.len() >= max_conc {
+                futures.try_next().await?;
+                finished += 1;
+            }
         }
+        futures
+            .try_for_each(|()| {
+                finished += 1;
+                self.reporter
+                    .report_step(UnpackStep::VerifyBackup { total, finished });
+                futures::future::ok(())
+            })
+            .await?;
         self.move_files().await?;
         let mut shards = self.menv.packed.take_shards();
         for shard in shards.iter_mut() {
@@ -518,7 +744,10 @@ impl UnpackRun {
     async fn move_files(&mut self) -> Result<()> {
         let max_conc = 128;
         let mut futures = FuturesUnordered::new();
+        self.reporter.report_step(UnpackStep::AllocateNewIds);
         let new_ids = self.paged_allocate_new_ids().await?;
+        let total = self.menv.packed.content_file_refs.len();
+        let mut finished = 0usize;
 
         for (file, new_id) in self
             .menv
@@ -527,8 +756,11 @@ impl UnpackRun {
             .iter()
             .zip(new_ids.iter())
         {
+            self.reporter
+                .report_step(UnpackStep::MoveTableFiles { total, finished });
             if futures.len() > max_conc {
                 futures.try_next().await?;
+                finished += 1;
             }
             let source_key = format!(
                 "{}/{}",
@@ -555,7 +787,15 @@ impl UnpackRun {
             });
         }
 
-        futures.try_for_each(|()| futures::future::ok(())).await?;
+        futures
+            .try_for_each(|()| {
+                finished += 1;
+                self.reporter
+                    .report_step(UnpackStep::MoveTableFiles { total, finished });
+
+                futures::future::ok(())
+            })
+            .await?;
         Ok(())
     }
 
@@ -722,6 +962,10 @@ pub mod offline_pd {
         }
 
         pub fn keyspace_id(&self, keyspace: &str) -> Result<u32> {
+            fail::fail_point!("offline_pd::mock_get_keyspace_by_name", |_| {
+                let id: u32 = keyspace.strip_prefix("ks").unwrap().parse().unwrap();
+                Ok(id)
+            });
             self.etcd
                 .get(&keyspace_id_key(keyspace, self.cluster_id))
                 .ok_or_else(|| {

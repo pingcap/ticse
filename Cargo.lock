@@ -1975,6 +1975,7 @@ dependencies = [
  "serde_derive",
  "serde_ignored",
  "serde_json",
+ "serde_with",
  "slog",
  "slog-global",
  "slog-term",
@@ -4619,7 +4620,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#08fddd37b0f5526219ac9730c51d4689cf3b6d33"
+source = "git+https://github.com/pingcap/kvproto.git?rev=f08901d17bf4e86d7a1fd0159f5fb72285f21f60#f08901d17bf4e86d7a1fd0159f5fb72285f21f60"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -7360,6 +7361,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "memory_trace_macros",
  "online_config",
  "pd_client",
  "prometheus",
@@ -7379,6 +7381,8 @@ dependencies = [
  "slog-global",
  "slog-term",
  "sst_importer",
+ "strum 0.20.0",
+ "strum_macros 0.24.3",
  "tempfile",
  "test_pd_client",
  "test_util",
@@ -9071,6 +9075,8 @@ dependencies = [
  "crc32fast",
  "dashmap 4.0.2",
  "engine_traits",
+ "fail 0.5.0",
+ "file_system",
  "futures 0.3.28",
  "glob",
  "grpcio",
@@ -9982,6 +9988,7 @@ version = "0.1.0"
 dependencies = [
  "backtrace",
  "collections",
+ "concurrency_manager",
  "engine_panic",
  "engine_rocks",
  "engine_test",

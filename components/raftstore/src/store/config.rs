@@ -325,10 +325,18 @@ pub struct Config {
     #[online_config(hidden)]
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
+
+    /// The maximum batch size for raft worker.
+    pub raft_worker_max_batch_size: ReadableSize,
+
+    /// The minimum duration for IO worker to write data.
+    /// This is used to avoid too frequent writes to avoid write amplification.
+    pub io_worker_min_write_duration: ReadableDuration,
 }
 
 impl Default for Config {
     fn default() -> Config {
+        let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
         Config {
             prevote: true,
             raftdb_path: String::new(),
@@ -390,7 +398,11 @@ impl Default for Config {
             snap_generator_pool_size: 2,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             local_read_batch_size: 1024,
-            apply_batch_system: BatchSystemConfig::default(),
+            apply_batch_system: BatchSystemConfig {
+                pool_size: (num_cpus / 4).max(1),
+                low_priority_pool_size: (num_cpus / 4).max(1),
+                ..Default::default()
+            },
             store_batch_system: BatchSystemConfig::default(),
             store_io_pool_size: 0,
             store_io_notify_capacity: 40960,
@@ -437,6 +449,8 @@ impl Default for Config {
             unreachable_backoff: ReadableDuration::secs(10),
             // TODO: make its value reasonable
             check_peers_availability_interval: ReadableDuration::secs(30),
+            raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_min_write_duration: ReadableDuration::millis(1),
         }
     }
 }

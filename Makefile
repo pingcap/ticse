@@ -232,6 +232,22 @@ endif
 unportable_release:
 	ROCKSDB_SYS_PORTABLE=0 make release
 
+# An optimized build with jepsen-debug feature enabled for detailed logging
+# during testing and debugging scenarios.
+release-jepsen-debug: export TIKV_PROFILE=release
+ifeq ($(TIKV_FRAME_POINTER),1)
+release-jepsen-debug:
+	rustup component add rust-src
+	cargo build --release --no-default-features --features "${ENABLE_FEATURES} jepsen-debug" \
+		-Z build-std=core,std,alloc,proc_macro,test \
+		-Z unstable-options \
+		--target "${TIKV_BUILD_RUSTC_TARGET}" \
+		--out-dir "${CARGO_TARGET_DIR}/release"
+else
+release-jepsen-debug:
+	cargo build --release --no-default-features --features "${ENABLE_FEATURES} jepsen-debug"
+endif
+
 # An optimized build with jemalloc memory profiling enabled.
 prof_release:
 	ENABLE_FEATURES=mem-profiling make release
@@ -475,6 +491,7 @@ test-cloud-engine: pre-test
 		-p test_cloud_server -p test_pd_client \
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client -p api_version \
+		-p concurrency_manager \
 		--tests
 
 test-cloud-engine-integration: pre-test
