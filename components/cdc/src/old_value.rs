@@ -168,10 +168,7 @@ fn get_value_from_kvengine(
     );
     statistics.data.get += 1;
 
-    let mut keyspace_key =
-        api_version::ApiV2::get_keyspace_prefix_by_id(snapshot.get_keyspace_id());
-    keyspace_key.extend_from_slice(&key.into_raw().unwrap());
-    let item = snapshot.get(WRITE_CF, &keyspace_key, ts - 1);
+    let item = snapshot.get(WRITE_CF, &key.into_raw().unwrap(), ts - 1);
     let val = item.get_value();
     if val.is_empty() {
         None
@@ -184,21 +181,13 @@ fn get_value_from_kvengine(
 mod tests {
     use cloud_server::mock_kv_engine::TestKvEngine;
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
-    use tikv::{
-        storage::{txn::tests::*},
-    };
-
-    use crate::endpoint::tests::api_v2_key;
+    use tikv::storage::txn::tests::*;
 
     use super::*;
+    use crate::endpoint::tests::api_v2_key;
 
     #[track_caller]
-    fn must_get_eq(
-        kv_engine: &kvengine::Engine,
-        key: &Key,
-        ts: u64,
-        value: Option<Value>,
-    ) {
+    fn must_get_eq(kv_engine: &kvengine::Engine, key: &Key, ts: u64, value: Option<Value>) {
         let raw_key = key.clone().into_raw().unwrap();
         let snapshot = kv_engine.get_shard(1).unwrap().new_snap_access();
 
@@ -421,7 +410,12 @@ mod tests {
         for (k, v) in expected_results {
             println!("key: {:?}", String::from_utf8(k.to_vec()).unwrap());
             let enc_key = api_v2_key(k);
-            must_get_eq(&kv_engine, &Key::from_raw(&enc_key), 40, v.map(|v| v.to_vec()));
+            must_get_eq(
+                &kv_engine,
+                &Key::from_raw(&enc_key),
+                40,
+                v.map(|v| v.to_vec()),
+            );
         }
     }
 
