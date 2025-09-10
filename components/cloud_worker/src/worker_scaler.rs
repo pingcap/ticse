@@ -194,8 +194,7 @@ impl WorkerPod {
             if let Some(start) = &status.start_time {
                 worker_pod.started_at = start.0.timestamp();
                 worker_pod.updated_at = start.0.timestamp();
-                worker_pod.svc_name =
-                    new_worker_svc_name_by_pod_name(task_id, &pod_name);
+                worker_pod.svc_name = new_worker_svc_name_by_pod_name(task_id, &pod_name);
             }
         }
         worker_pod
@@ -208,8 +207,7 @@ impl WorkerPod {
             if let Some(start) = &status.start_time {
                 self.started_at = start.0.timestamp();
                 self.updated_at = start.0.timestamp();
-                self.svc_name =
-                    new_worker_svc_name_by_pod_name(task_id, &pod_name);
+                self.svc_name = new_worker_svc_name_by_pod_name(task_id, &pod_name);
             }
         }
     }
