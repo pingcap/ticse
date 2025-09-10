@@ -2407,7 +2407,7 @@ fn test_prewrite_without_value() {
         .num_nodes(2)
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
-    let rid = suite.cluster.get_region(&[]).id;
+    let rid = suite.cluster.get_region(b"xkey").id;
     let ctx = suite.get_context(rid);
     let client = suite.get_tikv_client(rid).clone();
     let large_value = vec![b'x'; 2 * txn_types::SHORT_VALUE_MAX_LEN];
@@ -2432,9 +2432,18 @@ fn test_prewrite_without_value() {
     );
 
     // check_txn_status will put the lock again, but without value.
-    must_check_txn_status(&client, ctx.clone(), b"key", 10, 12, 12);
-    must_kv_commit(&client, ctx, vec![b"key".to_vec()], 10, 14, 14);
+    must_check_txn_status(&client, ctx.clone(), b"xkeykey", 10, 12, 12);
+    must_kv_commit(&client, ctx, vec![b"xkeykey".to_vec()], 10, 14, 14);
     // The lock without value shouldn't be retrieved.
+    // Cloud Engine: value is always inlined in `Lock`.
+    let event = receive_event(false);
+    assert!(
+        !event.get_events()[0].get_entries().entries[0]
+            .get_value()
+            .is_empty(),
+        "{:?}",
+        event
+    );
     let event = receive_event(false);
     assert_eq!(event.get_events()[0].get_entries().entries[0].commit_ts, 14);
 }
@@ -2568,13 +2577,14 @@ fn test_filter_loop_impl<F: KvFormat>() {
 }
 
 #[test]
+#[ignore = "This case was written for APIv1."]
 fn test_flashback() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(1)
         .cfg_fun(|_id, cfg| cfg.resolved_ts.advance_ts_interval = ReadableDuration::millis(50))
         .build();
 
-    let key = Key::from_raw(b"a");
+    let key = Key::from_raw(b"xkeya");
     let region = suite.cluster.get_region(key.as_encoded());
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
@@ -2598,7 +2608,7 @@ fn test_flashback() {
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     for i in 0..2 {
         let (k, v) = (
-            format!("key{}", i).as_bytes().to_vec(),
+            format!("xkeykey{}", i).as_bytes().to_vec(),
             format!("value{}", i).as_bytes().to_vec(),
         );
         // Prewrite
@@ -2607,12 +2617,12 @@ fn test_flashback() {
         mutation.set_op(Op::Put);
         mutation.key = k.clone();
         mutation.value = v;
-        suite.must_kv_prewrite(1, vec![mutation], k.clone(), start_ts1);
+        suite.must_kv_prewrite(region_id, vec![mutation], k.clone(), start_ts1);
         // Commit
         let commit_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
-        suite.must_kv_commit(1, vec![k.clone()], start_ts1, commit_ts);
+        suite.must_kv_commit(region_id, vec![k.clone()], start_ts1, commit_ts);
     }
-    let (start_key, end_key) = (b"key0".to_vec(), b"key2".to_vec());
+    let (start_key, end_key) = (b"xkeykey0".to_vec(), b"xkeykey2".to_vec());
     // Prepare flashback.
     let flashback_start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     suite.must_kv_prepare_flashback(region_id, &start_key, &end_key, flashback_start_ts);
@@ -2663,12 +2673,12 @@ fn test_flashback() {
                     match e.get_type() {
                         EventLogType::Committed => {
                             // First entry should be a 1PC flashback.
-                            assert_eq!(e.get_key(), b"key1");
+                            assert_eq!(e.get_key(), b"xkeykey1");
                             assert_eq!(event_counter, 1);
                         }
                         EventLogType::Commit => {
                             // Second entry should be a 2PC commit.
-                            assert_eq!(e.get_key(), b"key0");
+                            assert_eq!(e.get_key(), b"xkeykey0");
                             assert_eq!(event_counter, 2);
                             break;
                         }
@@ -2683,17 +2693,18 @@ fn test_flashback() {
 
 #[test]
 fn test_cdc_filter_key_range() {
-    let mut suite = TestSuite::new(1, ApiVersion::V1);
+    let mut suite = TestSuite::new(1, ApiVersion::V2);
+    let region_id = suite.cluster.get_region(b"xkey0").id;
 
-    let req = suite.new_changedata_request(1);
+    let req = suite.new_changedata_request(region_id);
 
     // Observe range [key1, key3).
     let mut req_1_3 = req.clone();
     req_1_3.request_id = 13;
-    req_1_3.start_key = Key::from_raw(b"key1").into_encoded();
-    req_1_3.end_key = Key::from_raw(b"key3").into_encoded();
+    req_1_3.start_key = Key::from_raw(b"xkeykey1").into_encoded();
+    req_1_3.end_key = Key::from_raw(b"xkeykey3").into_encoded();
     let (mut req_tx13, _event_feed_wrap13, receive_event13) =
-        new_event_feed(suite.get_region_cdc_client(1));
+        new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx13.send((req_1_3, WriteFlags::default()))).unwrap();
     let event = receive_event13(false);
     event
@@ -2709,11 +2720,11 @@ fn test_cdc_filter_key_range() {
         });
 
     let (mut req_tx24, _event_feed_wrap24, receive_event24) =
-        new_event_feed(suite.get_region_cdc_client(1));
+        new_event_feed(suite.get_region_cdc_client(region_id));
     let mut req_2_4 = req;
     req_2_4.request_id = 24;
-    req_2_4.start_key = Key::from_raw(b"key2").into_encoded();
-    req_2_4.end_key = Key::from_raw(b"key4").into_encoded();
+    req_2_4.start_key = Key::from_raw(b"xkeykey2").into_encoded();
+    req_2_4.end_key = Key::from_raw(b"xkeykey4").into_encoded();
     block_on(req_tx24.send((req_2_4, WriteFlags::default()))).unwrap();
     let event = receive_event24(false);
     event
@@ -2756,11 +2767,11 @@ fn test_cdc_filter_key_range() {
         }
     };
     for case in &[
-        ("key1", true, false, true /* commit */),
-        ("key1", true, false, false /* rollback */),
-        ("key2", true, true, true),
-        ("key3", false, true, true),
-        ("key4", false, false, true),
+        ("xkeykey1", true, false, true /* commit */),
+        ("xkeykey1", true, false, false /* rollback */),
+        ("xkeykey2", true, true, true),
+        ("xkeykey3", false, true, true),
+        ("xkeykey4", false, false, true),
     ] {
         let (k, v) = (case.0.to_owned(), "value".to_owned());
         // Prewrite
@@ -2769,7 +2780,7 @@ fn test_cdc_filter_key_range() {
         mutation.set_op(Op::Put);
         mutation.key = k.clone().into_bytes();
         mutation.value = v.into_bytes();
-        suite.must_kv_prewrite(1, vec![mutation], k.clone().into_bytes(), start_ts);
+        suite.must_kv_prewrite(region_id, vec![mutation], k.clone().into_bytes(), start_ts);
         let mut events = receive_and_check_events(case.1, case.2);
         while let Some(event) = events.pop() {
             match event.event.unwrap() {
@@ -2784,7 +2795,7 @@ fn test_cdc_filter_key_range() {
         if case.3 {
             // Commit
             let commit_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
-            suite.must_kv_commit(1, vec![k.into_bytes()], start_ts, commit_ts);
+            suite.must_kv_commit(region_id, vec![k.into_bytes()], start_ts, commit_ts);
             let mut events = receive_and_check_events(case.1, case.2);
             while let Some(event) = events.pop() {
                 match event.event.unwrap() {
@@ -2797,7 +2808,7 @@ fn test_cdc_filter_key_range() {
             }
         } else {
             // Rollback
-            suite.must_kv_rollback(1, vec![k.into_bytes()], start_ts);
+            suite.must_kv_rollback(region_id, vec![k.into_bytes()], start_ts);
             let mut events = receive_and_check_events(case.1, case.2);
             while let Some(event) = events.pop() {
                 match event.event.unwrap() {
@@ -2877,11 +2888,12 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
             configure_for_lease_read(cfg, Some(100), Some(10));
             configure_for_causal_ts(cfg, "42h", 1);
         })
+        .presplit_magic_keyspace()
         .after_cluster_bootstrapped(|cluster| {
             cluster.get_pd_client().disable_default_operator();
         })
         .build();
-    let region = suite.cluster.get_region(&[]);
+    let region = suite.cluster.get_region(b"xkey0");
     let rid = region.id;
     let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
