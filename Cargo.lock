@@ -6883,6 +6883,7 @@ dependencies = [
  "merged_engine",
  "native_br",
  "nix 0.24.3",
+ "parking_lot 0.12.0",
  "pd_client",
  "resolved_ts",
  "rfengine",

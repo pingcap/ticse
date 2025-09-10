@@ -242,12 +242,17 @@ impl ServiceWorker {
         }
     }
 
+    /// `partial_content`:
+    /// - When `end_off == 0`, `partial_content` is true means that there is
+    ///   more epoches.
+    /// - When `end_off > 0`, `partial_content` is true means that `epoch_id`
+    ///   has more content after `end_off`.
     fn handle_dump(
         &mut self,
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        callback: Box<dyn FnOnce(crate::Result<(Bytes, bool)>) + Send>,
+        callback: Box<dyn FnOnce(Result<(Bytes, bool /* partial_content */)>) + Send>,
     ) {
         if let Some(writer) = self.async_wal_writer.as_ref() {
             let mut partial_content = false;
@@ -259,7 +264,7 @@ impl ServiceWorker {
                     store_id, epoch_id, start_off, end_off, writer.epoch_id, writer.file_off
                 );
                 error!("{}", msg);
-                callback(Err(crate::Error::Other(msg)));
+                callback(Err(Error::Other(msg)));
                 return;
             } else if epoch_id + 3 < writer.epoch_id {
                 // The epoch_id is too old and has been overwritten.
@@ -267,7 +272,7 @@ impl ServiceWorker {
                     "{}: handle dump: epoch is overwritten: epoch {} writer epoch {}",
                     store_id, epoch_id, writer.epoch_id
                 );
-                callback(Err(crate::Error::WalEpochOverwritten { epoch_id }));
+                callback(Err(Error::WalEpochOverwritten { epoch_id }));
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.
@@ -281,7 +286,17 @@ impl ServiceWorker {
                     file_meta.len()
                 }
             } else {
-                end_off
+                if writer.epoch_id == epoch_id {
+                    debug_assert!(end_off <= writer.file_off);
+                    partial_content = true;
+                    end_off.min(writer.file_off)
+                } else {
+                    let wal_file_name = wal_file_name(&writer.dir, epoch_id);
+                    let file_len = fs::metadata(wal_file_name).unwrap().len();
+                    debug_assert!(end_off <= file_len);
+                    partial_content = end_off < file_len;
+                    end_off.min(file_len)
+                }
             };
             info!(
                 "{}: dump latest wal epoch {} start_off {} end_off {} effective_end_off {} writer epoch {}",
