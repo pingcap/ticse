@@ -18,8 +18,8 @@ use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvproto::{
     cdcpb::{
-        Error as EventError, Event, EventEntries, EventLogType, EventRow,
-        EventRowOpType, Event_oneof_event,
+        Error as EventError, Event, EventEntries, EventLogType, EventRow, EventRowOpType,
+        Event_oneof_event,
     },
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb::{Region, RegionEpoch},
@@ -67,6 +67,14 @@ impl Default for DownstreamId {
     }
 }
 
+macro_rules! tracing {
+    ($($args:tt)+) => {{
+        if ::std::env::var("cse_cdc_enable_tracing").is_ok() {
+            ::tikv_util::info!($($args)+);
+        }
+    }};
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DownstreamState {
     /// It's just created and rejects change events and resolved timestamps.
@@ -93,7 +101,7 @@ pub(crate) fn on_init_downstream(s: &AtomicCell<DownstreamState>) -> bool {
         DownstreamState::Uninitialized,
         DownstreamState::Initializing,
     )
-        .is_ok()
+    .is_ok()
 }
 
 /// Should only be called when it's initializing or stopped. Return false if
@@ -706,8 +714,9 @@ impl Delegate {
                 return Err(Error::request(err_header));
             }
             if !request.has_admin_request() {
-                let is_one_pc = WriteBatchFlags::from_bits_truncate(request.get_header().get_flags())
-                    .contains(WriteBatchFlags::ONE_PC);
+                let is_one_pc =
+                    WriteBatchFlags::from_bits_truncate(request.get_header().get_flags())
+                        .contains(WriteBatchFlags::ONE_PC);
                 self.sink_data(
                     request.requests.into(),
                     is_one_pc,
@@ -737,10 +746,10 @@ impl Delegate {
             let row_size: usize;
             match entry {
                 Some(TxnEntry::Prewrite {
-                         default,
-                         lock,
-                         old_value,
-                     }) => {
+                    default,
+                    lock,
+                    old_value,
+                }) => {
                     if !observed_range.contains_encoded_key(&lock.0) {
                         continue;
                     }
@@ -753,10 +762,10 @@ impl Delegate {
                     row_size = row.key.len() + row.value.len() + row.old_value.len();
                 }
                 Some(TxnEntry::Commit {
-                         default,
-                         write,
-                         old_value,
-                     }) => {
+                    default,
+                    write,
+                    old_value,
+                }) => {
                     if !observed_range.contains_encoded_key(&write.0) {
                         continue;
                     }
@@ -858,8 +867,7 @@ impl Delegate {
     ) -> Result<()> {
         let mut downstreams = Vec::with_capacity(self.downstreams.len());
         for d in &mut self.downstreams {
-            if d.state.load().ready_for_change_events()
-            {
+            if d.state.load().ready_for_change_events() {
                 downstreams.push(d);
             }
         }
@@ -876,6 +884,11 @@ impl Delegate {
                 ..
             } in &mut entries
             {
+                tracing!(">>>>>>>> sink_downstream_tidb"; 
+                    "lock_count_modify" => *lock_count_modify, 
+                        "row" => ?v, 
+                        "range_start" => ?downstream.observed_range.start_key_encoded, 
+                        "range_end" => ?downstream.observed_range.end_key_encoded);
                 if !downstream.observed_range.contains_raw_key(&v.key) {
                     continue;
                 }
@@ -931,6 +944,7 @@ impl Delegate {
     }
 
     fn sink_txn_put(&mut self, mut put: PutRequest, rows: &mut RowsBuilder) -> Result<()> {
+        tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "req" => ?put);
         match put.cf.as_str() {
             "write" => {
                 let key = Key::from_encoded_slice(&put.key).truncate_ts().unwrap();
@@ -955,6 +969,7 @@ impl Delegate {
                     let start_ts = TimeStamp::from(row.v.start_ts);
                     row.lock_count_modify = self.pop_lock(key, start_ts)?;
                 }
+                tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "row" => ?row.v, "cf" => "write");
             }
             "lock" => {
                 let lock = Lock::parse(put.get_value()).unwrap();
@@ -972,11 +987,13 @@ impl Delegate {
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
                 let read_old_ts = std::cmp::max(for_update_ts, row.v.start_ts.into());
                 row.needs_old_value = Some(read_old_ts);
+                tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "row" => ?row.v, "cf" => "lock");
             }
             "" | "default" => {
                 let key = Key::from_encoded(put.take_key()).truncate_ts().unwrap();
                 let row = rows.txns_by_key.entry(key).or_default();
                 decode_default(put.take_value(), &mut row.v, &mut row.has_value);
+                tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "row" => ?row.v, "cf" => "default");
             }
             other => panic!("invalid cf {}", other),
         }
@@ -1062,7 +1079,7 @@ struct RowsBuilder {
     is_one_pc: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct RowInBuilding {
     v: EventRow,
     has_value: bool,
@@ -1127,6 +1144,7 @@ fn decode_write(
         make_overlapped_rollback(key, row);
         return false;
     }
+    tracing!(">>>>>>>>>>>>>>>>> decode_write"; "write" => ?write);
 
     let (op_type, r_type) = match write.write_type {
         WriteType::Put => (EventRowOpType::Put, EventLogType::Commit),
@@ -1240,7 +1258,7 @@ impl ObservedRange {
         if self.start_key_encoded.as_encoded() <= &region.start_key {
             if self.end_key_encoded.is_empty()
                 || (&region.end_key <= self.end_key_encoded.as_encoded()
-                && !region.end_key.is_empty())
+                    && !region.end_key.is_empty())
             {
                 // Observed range covers the region.
                 self.all_key_covered = true;
@@ -1544,7 +1562,7 @@ mod tests {
                 Key::from_raw(b"a").into_encoded(),
                 Key::from_raw(b"b").into_encoded(),
             )
-                .unwrap();
+            .unwrap();
             observed_range.update_region_key_range(&region);
             assert_eq!(observed_range.all_key_covered, case.2, "{:?}", case);
             assert!(
@@ -1580,7 +1598,7 @@ mod tests {
             Key::from_raw(b"b").into_encoded(),
             Key::from_raw(b"d").into_encoded(),
         )
-            .unwrap();
+        .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
         let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
@@ -1602,7 +1620,7 @@ mod tests {
                 0,
                 TimeStamp::zero(),
             )
-                .to_bytes();
+            .to_bytes();
             delegate.sink_txn_put(put, &mut rows_builder).unwrap();
         }
         assert_eq!(rows_builder.txns_by_key.len(), 5);
@@ -1641,7 +1659,7 @@ mod tests {
             Key::from_raw(b"a").into_encoded(),
             Key::from_raw(b"f").into_encoded(),
         )
-            .unwrap();
+        .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
         let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
