@@ -17,7 +17,7 @@ use engine_rocks::{config::BlobRunMode, RocksEngine, RocksSnapshot};
 use engine_test::raft::RaftTestEngine;
 use engine_traits::{
     CfNamesExt, Engines, Iterable, Peekable, RaftEngineDebug, RaftEngineReadOnly, TabletFactory,
-    CF_DEFAULT, CF_LOCK, CF_RAFT,
+    CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE,
 };
 use file_system::IoRateLimiter;
 use futures::executor::block_on;
@@ -56,7 +56,9 @@ use tikv::{
 };
 pub use tikv_util::store::{find_peer, new_learner_peer, new_peer};
 use tikv_util::{config::*, escape, time::ThreadReadId, worker::LazyWorker, HandyRwLock};
-use txn_types::{Key, Lock, LockType, ReqType, WriteRef, WriteType};
+use txn_types::{
+    Key, Lock, LockType, OldValues, ReqType, TimeStamp, TxnExtra, WriteRef, WriteType,
+};
 
 use crate::{Cluster, Config, RawEngine, ServerCluster, Simulator};
 
@@ -192,10 +194,6 @@ pub fn modifies_to_requests(data: &mut WriteData) -> CustomRequest {
     if data.extra.one_pc {
         build_one_pc(builder, modifies);
     } else {
-        info!(
-            "req type: {:?}, modifies: {:?}",
-            data.extra.req_type, modifies
-        );
         match data.extra.req_type {
             ReqType::PessimisticLock => build_pessimistic_lock(builder, modifies),
             ReqType::Prewrite => build_prewrite(builder, modifies),
@@ -449,6 +447,23 @@ fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     };
 }
 
+// Empty engine meta request to trigger compact log.
+pub fn new_engine_meta_request() -> CustomRequest {
+    let mut builder = CustomBuilder::new();
+    builder.set_change_set(kvenginepb::ChangeSet::default());
+    builder.set_type(rlog::TYPE_ENGINE_META);
+    builder.build()
+}
+
+pub fn new_compact_log_request_by_engine_meta(
+    region_id: u64,
+    epoch: RegionEpoch,
+) -> RaftCmdRequest {
+    let mut req = new_base_request(region_id, epoch, false);
+    req.set_custom_request(new_engine_meta_request());
+    req
+}
+
 pub fn new_request_from_modifies(
     region_id: u64,
     epoch: RegionEpoch,
@@ -456,19 +471,34 @@ pub fn new_request_from_modifies(
     read_quorum: bool,
 ) -> RaftCmdRequest {
     let mut req = new_base_request(region_id, epoch, read_quorum);
-    let mut write_data = WriteData::from_modifies(modifies);
-    write_data.set_req_type(ReqType::Prewrite);
+    let extra = TxnExtra {
+        one_pc: true,
+        req_type: ReqType::Prewrite,
+        for_flashback: false,
+        old_values: OldValues::default(),
+    };
+    let mut write_data = WriteData::from_modifies_with_extra(modifies, extra);
     let custom_req = modifies_to_requests(&mut write_data);
     req.set_custom_request(custom_req);
     req
 }
 
 pub fn new_put_cmd_modify(key: &[u8], value: &[u8]) -> Modify {
-    Modify::Put(CF_DEFAULT, Key::from_raw(key), value.to_vec())
+    new_put_cf_cmd_modify(CF_WRITE, key, value)
 }
 
 pub fn new_put_cf_cmd_modify(cf: &'static str, key: &[u8], value: &[u8]) -> Modify {
-    Modify::Put(cf, Key::from_raw(key), value.to_vec())
+    let start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
+    let write = txn_types::Write::new(WriteType::Put, start_ts, Some(value.to_vec()));
+    let mut key = Key::from_raw(key);
+    key.append_ts_inplace(start_ts);
+    let val = write.as_ref().to_bytes();
+    info!(
+        "new_put_cf_cmd_modify, key len: {}, val len: {}",
+        key.as_encoded().len(),
+        val.len()
+    );
+    Modify::Put(cf, key, val)
 }
 
 pub fn new_put_cmd(key: &[u8], value: &[u8]) -> Request {

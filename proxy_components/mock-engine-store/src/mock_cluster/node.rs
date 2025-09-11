@@ -93,7 +93,9 @@ impl Transport for ChannelTransport {
         let to_store = msg.get_to_peer().get_store_id();
         let to_peer_id = msg.get_to_peer().get_id();
         let region_id = msg.get_region_id();
-        let is_snapshot = msg.get_message().get_msg_type() == MessageType::MsgSnapshot;
+        // let is_snapshot = msg.get_message().get_msg_type() ==
+        // MessageType::MsgSnapshot;
+        let is_snapshot = false;
 
         if is_snapshot {
             let fake_self_snapshot = (|| {

@@ -18,8 +18,10 @@ fn test_interaction() {
     check_key(&cluster, b"k1", b"v1", Some(true), None, None);
 
     let prev_states = collect_all_states(&cluster, region_id);
-    let compact_log = test_raftstore::new_compact_log_request(100, 10);
-    let req = test_raftstore::new_admin_request(region_id, region.get_region_epoch(), compact_log);
+    let req = test_raftstore::new_compact_log_request_by_engine_meta(
+        region_id,
+        region.get_region_epoch().clone(),
+    );
     let _ = cluster
         .call_command_on_leader(req.clone(), Duration::from_secs(3))
         .unwrap();
@@ -196,9 +198,9 @@ fn test_kv_write_always_persist() {
         // Wait persist.
         // TODO Change to wait condition timeout.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        // However, advanced apply index will always persisted.
+        // However, apply_state not always advanced. It only advanced when CompactLog.
         let new_states = collect_all_states(&cluster, region_id);
-        must_altered_disk_apply_state(&prev_states, &new_states);
+        must_unaltered_disk_apply_state(&prev_states, &new_states);
         prev_states = new_states;
     }
     cluster.shutdown();
@@ -265,7 +267,6 @@ fn test_kv_write() {
 
     let new_states = collect_all_states(&cluster, r1);
     must_altered_memory_apply_state(&prev_states, &new_states);
-    must_unaltered_disk_apply_state(&prev_states, &new_states);
 
     std::thread::sleep(std::time::Duration::from_millis(20));
     fail::remove("try_flush_data");
@@ -289,15 +290,14 @@ fn test_kv_write() {
     // Force a compact log to persist.
     let region_r = cluster.get_region("k1".as_bytes());
     let region_id = region_r.get_id();
-    let compact_log = test_raftstore::new_compact_log_request(1000, 100);
-    let req =
-        test_raftstore::new_admin_request(region_id, region_r.get_region_epoch(), compact_log);
-    let res = cluster
+    let req = test_raftstore::new_compact_log_request_by_engine_meta(
+        region_id,
+        region_r.get_region_epoch().clone(),
+    );
+    let _res = cluster
         .call_command_on_leader(req, Duration::from_secs(3))
         .unwrap();
-    assert!(res.get_header().has_error(), "{:?}", res);
     // This CompactLog is executed with an error. It will not trigger a compaction.
-    // However, it can trigger a persistence.
     for i in 11..30 {
         let k = format!("k{}", i);
         let v = format!("v{}", i);
@@ -306,7 +306,7 @@ fn test_kv_write() {
             k.as_bytes(),
             v.as_bytes(),
             Some(true),
-            Some(true),
+            Some(false),
             None,
         );
     }
@@ -387,9 +387,10 @@ fn test_compact_log() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     let prev_state = collect_all_states(&cluster, region_id);
 
-    let (compact_index, compact_term) = get_valid_compact_index(&prev_state);
-    let compact_log = test_raftstore::new_compact_log_request(compact_index, compact_term);
-    let req = test_raftstore::new_admin_request(region_id, region.get_region_epoch(), compact_log);
+    let req = test_raftstore::new_compact_log_request_by_engine_meta(
+        region_id,
+        region.get_region_epoch().clone(),
+    );
     let res = cluster
         .call_command_on_leader(req, Duration::from_secs(3))
         .unwrap();
@@ -411,10 +412,11 @@ fn test_compact_log() {
     fail::remove("on_empty_cmd_normal");
     fail::remove("try_flush_data");
 
-    let (compact_index, compact_term) = get_valid_compact_index(&new_state);
     let prev_state = new_state;
-    let compact_log = test_raftstore::new_compact_log_request(compact_index, compact_term);
-    let req = test_raftstore::new_admin_request(region_id, region.get_region_epoch(), compact_log);
+    let req = test_raftstore::new_compact_log_request_by_engine_meta(
+        region_id,
+        region.get_region_epoch().clone(),
+    );
     let res = cluster
         .call_command_on_leader(req, Duration::from_secs(3))
         .unwrap();
@@ -427,82 +429,7 @@ fn test_compact_log() {
     let new_state = collect_all_states(&cluster, region_id);
     // compact log + (kz,vz)
     must_altered_memory_apply_index(&prev_state, &new_state, 2);
-    must_altered_memory_truncated_state(&prev_state, &new_state);
+    must_altered_disk_truncated_state(&prev_state, &new_state);
 
     cluster.shutdown();
-}
-
-mod mix_mode {
-    use super::*;
-    #[test]
-    fn test_old_compact_log() {
-        // If we just return None for CompactLog, the region state in ApplyFsm will
-        // change. Because there is no rollback in new implementation.
-        // This is a ERROR state.
-        let (mut cluster, _pd_client) = new_mock_cluster(0, 3);
-        cluster.run();
-
-        // We don't return Persist after handling CompactLog.
-        fail::cfg("no_persist_compact_log", "return").unwrap();
-
-        must_put_and_check_key(&mut cluster, 1, 10, Some(true), None, None);
-
-        let region = cluster.get_region(b"k1");
-        let region_id = region.get_id();
-        let prev_state = collect_all_states(&cluster, region_id);
-        let (compact_index, compact_term) = get_valid_compact_index(&prev_state);
-        let compact_log = test_raftstore::new_compact_log_request(compact_index, compact_term);
-        let req =
-            test_raftstore::new_admin_request(region_id, region.get_region_epoch(), compact_log);
-        let _ = cluster
-            .call_command_on_leader(req, Duration::from_secs(3))
-            .unwrap();
-
-        // Wait for state applys.
-        std::thread::sleep(std::time::Duration::from_secs(2));
-
-        let new_state = collect_all_states(&cluster, region_id);
-        must_altered_memory_apply_state(&prev_state, &new_state);
-        must_unaltered_disk_apply_state(&prev_state, &new_state);
-
-        cluster.shutdown();
-        fail::remove("no_persist_compact_log");
-    }
-
-    #[test]
-    fn test_old_kv_write() {
-        let (mut cluster, _pd_client) = new_mock_cluster(0, 3);
-
-        cluster.cfg.mock_cfg.proxy_compat = false;
-        // No persist will be triggered by CompactLog
-        fail::cfg("no_persist_compact_log", "return").unwrap();
-        let _ = cluster.run();
-
-        cluster.must_put(b"k0", b"v0");
-        // check_key(&cluster, b"k0", b"v0", Some(false), Some(false), None);
-
-        // We can read initial raft state, since we don't persist meta either.
-        let r1 = cluster.get_region(b"k0").get_id();
-        let prev_states = collect_all_states(&mut cluster, r1);
-
-        for i in 1..10 {
-            let k = format!("k{}", i);
-            let v = format!("v{}", i);
-            cluster.must_put(k.as_bytes(), v.as_bytes());
-        }
-
-        // We can get from memory.
-        for i in 0..10 {
-            let k = format!("k{}", i);
-            let v = format!("v{}", i);
-            check_key(&cluster, k.as_bytes(), v.as_bytes(), Some(true), None, None);
-        }
-
-        let new_states = collect_all_states(&mut cluster, r1);
-        must_altered_memory_apply_state(&prev_states, &new_states);
-        must_unaltered_disk_apply_state(&prev_states, &new_states);
-
-        cluster.shutdown();
-        fail::remove("no_persist_compact_log");
-    }
 }

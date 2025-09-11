@@ -6,6 +6,9 @@ use std::{
     sync::{atomic::Ordering, Mutex},
 };
 
+use keys::next_key;
+use txn_types::{Key, WriteRef};
+
 use super::{
     common::{
         interfaces_ffi::{PageAndCppStrWithView, PageStorageInterfaces},
@@ -94,12 +97,28 @@ impl EngineStoreServer {
         &self,
         region_id: u64,
         cf: interfaces_ffi::ColumnFamilyType,
-        key: &Vec<u8>,
-    ) -> Option<&Vec<u8>> {
+        raw_key: &Vec<u8>,
+    ) -> Option<&[u8]> {
         match self.kvstore.get(&region_id) {
             Some(region) => {
+                let key = Key::from_raw(raw_key);
+                let next_key = next_key(key.as_encoded());
                 let bmap = &region.data[cf as usize];
-                bmap.get(key)
+                info!(
+                    "get_mem, key len: {}, cf: {}, keys: {:?}",
+                    key.len(),
+                    cf as u8,
+                    bmap.keys()
+                );
+                bmap.range(key.as_encoded().to_vec()..next_key.to_vec())
+                    .take_while(|(k, _)| {
+                        k.len() > 8 && &k[..k.len() - 8] == key.as_encoded().as_slice()
+                    })
+                    .last()
+                    .map(|(_, v)| {
+                        let write = WriteRef::parse(v).unwrap();
+                        write.short_value.unwrap()
+                    })
             }
             None => None,
         }

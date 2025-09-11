@@ -9,7 +9,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Arc, Mutex,
+        Arc,
     },
     u64,
 };
@@ -27,7 +27,6 @@ use kvengine::{
     util::{TxnFileLocks, TxnFileRefPropertyHelper},
     ENCRYPTION_KEY, TXN_FILE_REF,
 };
-use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::{self, Region},
     raft_serverpb::{
@@ -492,18 +491,20 @@ where
             return false;
         }
 
-        let mut snap_data = RaftSnapshotData::default();
-        if let Err(e) = snap_data.merge_from_bytes(snap.get_data()) {
-            error!(
-                "failed to decode snapshot, it may be corrupted";
-                "region_id" => self.region.get_id(),
-                "peer_id" => self.peer_id,
-                "err" => ?e,
-            );
-            STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER.decode.inc();
-            return false;
-        }
-        let snap_epoch = snap_data.get_region().get_region_epoch();
+        let (region, _) = match decode_snap_data(snap.get_data()) {
+            Ok((region, cs)) => (region, cs),
+            Err(e) => {
+                error!(
+                    "failed to decode snapshot, it may be corrupted";
+                    "region_id" => self.region.get_id(),
+                    "peer_id" => self.peer_id,
+                    "err" => ?e,
+                );
+                STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER.decode.inc();
+                return false;
+            }
+        };
+        let snap_epoch = region.get_region_epoch();
         let latest_epoch = self.region().get_region_epoch();
         if snap_epoch.get_conf_ver() < latest_epoch.get_conf_ver() {
             info!(
@@ -1167,8 +1168,10 @@ pub fn do_snapshot<E>(
 where
     E: KvEngine,
 {
-    debug!(
-        "begin to generate a snapshot";
+    // NOTE: proxy never do snapshot. This is an empty snapshot in cse format for
+    // testing.
+    info!(
+        "begin to generate a fake snapshot for testing";
         "region_id" => region_id,
     );
 
@@ -1213,15 +1216,33 @@ where
         .mut_metadata()
         .set_conf_state(util::conf_state_from_region(region_state.get_region()));
     // Set snapshot data.
-    let mut s = mgr.get_snapshot_for_building(&key)?;
-    let snap_data = s.build(
-        engine,
-        &kv_snap,
-        region_state.get_region(),
-        allow_multi_files_snapshot,
-        for_balance,
-    )?;
-    snapshot.set_data(snap_data.write_to_bytes()?.into());
+    // let mut s = mgr.get_snapshot_for_building(&key)?;
+    // let snap_data = s.build(
+    //     engine,
+    //     &kv_snap,
+    //     region_state.get_region(),
+    //     allow_multi_files_snapshot,
+    //     for_balance,
+    // )?;
+    let mut change_set: kvenginepb::ChangeSet = Default::default();
+    let region = region_state.get_region();
+    debug!("do_snapshot region: {:?}", region);
+    {
+        let index = apply_state.get_applied_index();
+        // use tikv_util::codec::bytes::decode_bytes;
+        // let mut enc_start_key = region.get_start_key();
+        // let mut enc_end_key = region.get_end_key();
+        // let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
+        // let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
+        change_set.set_shard_id(region_id);
+        change_set.set_sequence(index);
+        let snap = change_set.mut_snapshot();
+        // snap.set_outer_start(start_key.to_vec());
+        // snap.set_outer_end(end_key.to_vec());
+        snap.set_data_sequence(index);
+    }
+    let snap_data = encode_snap_data(&region, &change_set);
+    snapshot.set_data(snap_data);
 
     Ok(snapshot)
 }
