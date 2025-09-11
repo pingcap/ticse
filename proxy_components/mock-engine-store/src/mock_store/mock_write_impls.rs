@@ -356,13 +356,6 @@ impl EngineStoreServerWrap {
                 let _data = &mut region.data[cf_index as usize];
                 match tp {
                     interfaces_ffi::WriteCmdType::Put => {
-                        info!("write_kv_in_mem";
-                            "k" => ?&k[..k.len()],
-                            "v" => ?&v[..v.len()],
-                            "region_id" => region_id,
-                            "node_id" => server.id,
-                            "cf_index" => cf_index,
-                        );
                         write_kv_in_mem(region.as_mut(), cf_index as usize, k, v);
                     }
                     interfaces_ffi::WriteCmdType::Del => {

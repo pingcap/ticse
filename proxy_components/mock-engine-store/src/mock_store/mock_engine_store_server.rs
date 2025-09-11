@@ -102,15 +102,9 @@ impl EngineStoreServer {
         match self.kvstore.get(&region_id) {
             Some(region) => {
                 let key = Key::from_raw(raw_key);
-                let next_key = next_key(key.as_encoded());
+                let next_key = Key::from_raw(&next_key(raw_key));
                 let bmap = &region.data[cf as usize];
-                info!(
-                    "get_mem, key len: {}, cf: {}, keys: {:?}",
-                    key.len(),
-                    cf as u8,
-                    bmap.keys()
-                );
-                bmap.range(key.as_encoded().to_vec()..next_key.to_vec())
+                bmap.range(key.as_encoded().to_vec()..next_key.as_encoded().to_vec())
                     .take_while(|(k, _)| {
                         k.len() > 8 && &k[..k.len() - 8] == key.as_encoded().as_slice()
                     })
