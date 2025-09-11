@@ -38,22 +38,14 @@ use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
     storage::Statistics,
 };
-use tikv_util::{debug, defer, error, impl_display_as_debug, info, memory::MemoryQuota, mpsc::bounded, slow_log, sys::thread::ThreadBuildWrapper, time::{Instant, Limiter, SlowTimer}, timer::SteadyTimer, trace, warn, worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler}};
+use tikv_util::{debug, defer, error, impl_display_as_debug, info, memory::MemoryQuota, mpsc::bounded, slow_log, sys::thread::ThreadBuildWrapper, time::{Instant, Limiter, SlowTimer}, timer::SteadyTimer, warn, worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler}};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
-use crate::{
-    channel::{CdcEvent, SendError},
-    delegate::{on_init_downstream, Delegate, Downstream, DownstreamId, DownstreamState, MiniLock},
-    initializer::Initializer,
-    metrics::*,
-    old_value::{OldValueCache, OldValueCallback},
-    service::{Conn, ConnId, RequestId},
-    CdcObserver, Error,
-};
+use crate::{channel::{CdcEvent, SendError}, delegate::{on_init_downstream, Delegate, Downstream, DownstreamId, DownstreamState, MiniLock}, initializer::Initializer, metrics::*, old_value::{OldValueCache, OldValueCallback}, service::{Conn, ConnId, RequestId}, tracing, CdcObserver, Error};
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
 
@@ -367,7 +359,7 @@ impl Advance {
             resolved_ts.request_id = req_id.0;
             *resolved_ts.mut_regions() = regions;
 
-            trace!(">>>>>>>>>>>>>>> send resolved ts"; "conn_id" => ?conn.get_id(),
+            tracing!(">>>>>>>>>>>>>>> send resolved ts"; "conn_id" => ?conn.get_id(),
                 "regions" => ?resolved_ts.get_regions(), "resolved_ts" => ?resolved_ts);
             let res = conn
                 .get_sink()
