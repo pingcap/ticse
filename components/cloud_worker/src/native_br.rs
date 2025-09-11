@@ -1266,11 +1266,11 @@ pub mod v1x {
         backup::{backup_file_full_path, IncrementalBackupFile},
         common::get_all_incremental_backups,
         packing::{
-            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
-            ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
-            UnpackStep,
+            offline_pd::OfflinePd, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
+            PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
+            ReportUnpackStepTrait, UnpackRun, UnpackStep,
         },
-        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
+        restore_keyspace::{self, load_norm_backup_meta, ReportRestoreStepTrait, RestoreStep},
     };
     use pd_client::pd_control::{KeyspaceMeta, PdControl};
     use protobuf::Message;
@@ -2359,7 +2359,9 @@ pub mod v1x {
 
         let backup = backups.into_iter().next().unwrap();
         let backup_name = backup_file_full_path(s3.get_prefix(), backup.name().to_owned(), None);
-        let keyspaces = load_keyspaces(&ctx.br).await?;
+        let (backup_meta, _) = load_norm_backup_meta(&s3, backup.name()).await?;
+        let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;
+        let keyspaces = offline_pd.get_all_keyspaces()?;
         let details = fetch_backup_details(&s3, &backup_name, &keyspaces).await?;
         let target_ts = TimeStamp::compose(point_in_time.naive_utc().timestamp_millis() as _, 0);
         if details.safe_ts > target_ts.into_inner() {
