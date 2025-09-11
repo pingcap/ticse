@@ -1689,7 +1689,7 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    pub async fn trigger_columnar_major_compaction_from_sst(
+    pub(crate) async fn trigger_columnar_major_compaction_from_sst(
         &self,
         shard: &Shard,
         table_ids: (Vec<i64>, Vec<i64>),
@@ -2093,7 +2093,7 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    pub async fn trigger_vector_index_update(
+    pub(crate) async fn trigger_vector_index_update(
         &self,
         shard: &Shard,
         table_id: i64,
@@ -2193,7 +2193,7 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    pub fn handle_compact_response(&self, cs: pb::ChangeSet) {
+    pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
     }
 }
