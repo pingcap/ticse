@@ -23,12 +23,13 @@ use crate::{
 };
 
 mod builder;
-mod mmap_directory;
+mod bytes_directory;
+
 #[cfg(test)]
 mod test;
 
 pub use builder::*;
-pub use mmap_directory::*;
+pub use bytes_directory::*;
 
 /// Magic number for FTS DedicatedFile format
 pub const FTS_DEDICATED_FILE_MAGIC: u32 = 0xFEE74B2F;
@@ -40,33 +41,10 @@ pub const FTS_DEDICATED_FILE_FORMAT_V1: u8 = 0x1;
 pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
 
 // TODO List:
-// 1. Modify the parameters of the search function to avoid word segmentation
-//    for each query
-// 2. Currently, DedicatedFile mmaps the tantivy index data in .xxx files, which
+// 1. Currently, DedicatedFile mmaps the tantivy index data in .xxx files, which
 //    ultimately results in the entire index data being downloaded. This
 //    requires more refined handling of on-demand download requirements.
-// 3. Add integrity check for DedicatedFile's data block.
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScoredResult {
-    pub doc_id: u32,
-    pub score: f32,
-}
-
-#[derive(Debug)]
-pub struct BitmapFilter<'a> {
-    pub match_all: bool,
-    pub match_partial: &'a [u8],
-}
-
-impl<'a> BitmapFilter<'a> {
-    pub fn all_match() -> Self {
-        Self {
-            match_all: true,
-            match_partial: &[],
-        }
-    }
-}
+// 2. Add integrity check for DedicatedFile's data block.
 
 /// Footer has a fixed size and is always located at the end of the file.
 /// The footer size cannot be changed.
@@ -211,6 +189,14 @@ impl DedicatedFileFooter {
             prop_offset,
             magic,
         })
+    }
+
+    /// Returns the starting offset of the metadata blocks in the PackedFile
+    /// indicated by this footer.
+    ///
+    /// As undex Block is the first metadata block, its offset is returned.
+    pub fn metadata_offset(&self) -> u64 {
+        self.handle_index_block_offset
     }
 }
 
@@ -379,7 +365,7 @@ impl DedicatedFile<()> {
 
         let file_size = file.size();
         let footer_start = file_size - FTS_DEDICATED_FILE_FOOTER_SIZE as u64;
-        let meta_start = footer.handle_index_block_offset;
+        let meta_start = footer.metadata_offset();
         let meta_len = footer_start - meta_start;
         let meta_data = file.read_table_meta(meta_start, meta_len as usize)?;
         meta_checksum = footer.checksum_type.append(meta_checksum, &meta_data);
@@ -522,11 +508,12 @@ impl<Info> DedicatedFile<Info> {
             return Ok(false);
         }
 
+        let mut pk_key = [0u8; 8];
+        codec::number::NumberCodec::encode_i64(&mut pk_key[..], pk);
+
         // 2. Find Handle Block that might contain this PK in Handle index block
         let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self
-            .find_handle_block_index((pk as u64 ^ 0x8000_0000_0000_0000).to_be_bytes().as_slice())?
-        {
+        let block_idx = match self.find_handle_block_index(&pk_key)? {
             Some(idx) => idx,
             None => return Ok(false),
         };

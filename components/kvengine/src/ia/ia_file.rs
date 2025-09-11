@@ -258,7 +258,7 @@ impl IaFile {
         let footer = PackedFileFooter::unmarshal(&footer_data)
             .map_err(|e| Error::IaMgr(format!("{id} failed to unmarshal footer: {}", e)))?;
 
-        let table_meta_off = footer.index_block_offset as u64;
+        let table_meta_off = footer.metadata_offset();
         let meta_size = table_meta_file.size();
         let total_file_size = table_meta_off + meta_size;
 
@@ -300,7 +300,7 @@ impl IaFile {
         let footer = DedicatedFileFooter::unmarshal(&footer_data)
             .map_err(|e| Error::IaMgr(format!("{id} failed to unmarshal footer: {}", e)))?;
 
-        let table_meta_off = footer.handle_index_block_offset;
+        let table_meta_off = footer.metadata_offset();
         let meta_size = table_meta_file.size();
         let total_file_size = table_meta_off + meta_size;
 

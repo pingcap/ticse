@@ -58,6 +58,16 @@ impl MergedFileAsDirectory {
             }),
         })
     }
+
+    pub fn from_bytes(b: bytes::Bytes) -> Result<Self> {
+        let decoder = MergedFileDecoder::from_bytes(b)?;
+        Ok(Self {
+            inner: Arc::new(MergedFileAsDirectoryInner {
+                debug_tag: "<RamBuffer>".to_owned(),
+                decoder,
+            }),
+        })
+    }
 }
 
 struct DummyLock;
