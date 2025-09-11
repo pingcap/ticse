@@ -2203,11 +2203,9 @@ impl StatusServer {
         Ok(hyper::Response::new(Body::empty()))
     }
 
-    pub async fn handle_sync_region_by_id(
+    async fn handle_sync_region_by_id(
         req: Request<Body>,
-        pd_client: Arc<dyn PdClient>,
-        rfengine: RfEngine,
-        region_info_accessor: &RegionInfoAccessor,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
@@ -2228,7 +2226,10 @@ impl StatusServer {
         };
 
         let (callback, future) = paired_future_callback();
-        if let Err(e) = region_info_accessor.find_region_by_id(region_id, callback) {
+        if let Err(e) = ctx
+            .region_info_accessor
+            .find_region_by_id(region_id, callback)
+        {
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Internal Server Error {}", e),
@@ -2240,8 +2241,8 @@ impl StatusServer {
                     format!("{:?}", resp).into_bytes()
                 } else {
                     Self::make_sync_region_resp(
-                        pd_client.get_cluster_id().unwrap(),
-                        rfengine.get_engine_id(),
+                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                        ctx.rfengine.get_engine_id(),
                         resp.as_slice(),
                     )
                     .write_to_bytes()
@@ -2256,11 +2257,9 @@ impl StatusServer {
         }
     }
 
-    pub async fn handle_sync_region(
+    async fn handle_sync_region(
         req: Request<Body>,
-        pd_client: Arc<dyn PdClient>,
-        rfengine: RfEngine,
-        region_info_accessor: &RegionInfoAccessor,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
@@ -2302,7 +2301,10 @@ impl StatusServer {
         }
         let end = encode_bytes(&end);
         let (callback, future) = paired_future_callback();
-        if let Err(e) = region_info_accessor.sync_regions(&start, &end, reverse, limit, callback) {
+        if let Err(e) = ctx
+            .region_info_accessor
+            .get_regions_in_range_opt(&start, &end, reverse, limit, callback)
+        {
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Internal Server Error {}", e),
@@ -2314,8 +2316,8 @@ impl StatusServer {
                     format!("{:#?}", resp).into_bytes()
                 } else {
                     Self::make_sync_region_resp(
-                        pd_client.get_cluster_id().unwrap(),
-                        rfengine.get_engine_id(),
+                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                        ctx.rfengine.get_engine_id(),
                         &resp,
                     )
                     .write_to_bytes()
@@ -2509,14 +2511,14 @@ impl StatusServer {
                                 Self::dump_region_meta(req, &ctx.router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
-                                let resp = Self::handle_sync_region_by_id(req, ctx.stores_info.pd_client.clone(), ctx.rfengine.clone(),&ctx.region_info_accessor).await?;
+                                let resp = Self::handle_sync_region_by_id(req, ctx.as_ref()).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region_by_id
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 Ok(resp)
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                let resp = Self::handle_sync_region(req, ctx.stores_info.pd_client.clone(), ctx.rfengine.clone(),&ctx.region_info_accessor).await?;
+                                let resp = Self::handle_sync_region(req, ctx.as_ref()).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region
                                     .observe(start.saturating_elapsed().as_secs_f64());

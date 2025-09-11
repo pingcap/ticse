@@ -161,12 +161,18 @@ impl Display for RegionInfoQuery {
                 write!(f, "FindRegionById(region_id: {})", region_id)
             }
             RegionInfoQuery::GetRegionsInRange {
-                start_key, end_key, ..
+                start_key,
+                end_key,
+                reverse,
+                limit,
+                ..
             } => write!(
                 f,
-                "GetRegionsInRange(start_key: {}, end_key: {})",
+                "GetRegionsInRange(start_key: {}, end_key: {}, reverse: {}, limit: {})",
                 &log_wrappers::Value::key(start_key),
-                &log_wrappers::Value::key(end_key)
+                &log_wrappers::Value::key(end_key),
+                reverse,
+                limit
             ),
             RegionInfoQuery::DebugDump(_) => write!(f, "DebugDump"),
         }
@@ -494,10 +500,10 @@ impl RegionCollector {
             if RangeKey::from_start_key(region_info.region.get_start_key().to_vec()) > end_key {
                 break;
             }
+            regions.push(region_info.clone());
             if limit > 0 && regions.len() >= limit {
                 break;
             }
-            regions.push(region_info.clone());
         }
         if reverse {
             regions.reverse();
@@ -671,7 +677,7 @@ impl RegionInfoAccessor {
         rx.recv().unwrap()
     }
 
-    pub fn sync_regions(
+    pub fn get_regions_in_range_opt(
         &self,
         start_key: &[u8],
         end_key: &[u8],
@@ -766,7 +772,7 @@ impl RegionInfoProvider for RegionInfoAccessor {
 
     fn get_regions_in_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Region>> {
         let (tx, rx) = mpsc::channel();
-        self.sync_regions(
+        self.get_regions_in_range_opt(
             start_key,
             end_key,
             false,
