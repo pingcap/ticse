@@ -312,9 +312,7 @@ impl DedicatedFile<()> {
         for &file_start in &tantivy_file_boundaries {
             // If the file start is far enough from the current segment start, create a new
             // segment.
-            if file_start > current_segment_start
-                && file_start >= current_segment_start + segment_size
-            {
+            if file_start >= current_segment_start + segment_size {
                 segment_offsets.push(file_start);
                 current_segment_start = file_start;
             }
@@ -527,9 +525,9 @@ impl<Info> DedicatedFile<Info> {
 
         // 2. Find Handle Block that might contain this PK in Handle index block
         let handle_index = self.get_handle_index_block()?;
-        let mut key = Vec::with_capacity(64);
-        key.encode_i64(pk).unwrap();
-        let block_idx = match self.find_handle_block_index(key.as_slice())? {
+        let block_idx = match self
+            .find_handle_block_index((pk as u64 ^ 0x8000_0000_0000_0000).to_be_bytes().as_slice())?
+        {
             Some(idx) => idx,
             None => return Ok(false),
         };
