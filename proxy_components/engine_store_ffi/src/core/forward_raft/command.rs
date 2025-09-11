@@ -444,6 +444,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         // update apply_state
         apply_state.set_applied_index(index);
 
+        fail::fail_point!("on_post_exec_normal_end", |e| {
+            e.unwrap().parse::<bool>().unwrap()
+        });
         // `false` means no need to persist apply_state
         false
     }

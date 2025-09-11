@@ -198,9 +198,9 @@ fn test_kv_write_always_persist() {
         // Wait persist.
         // TODO Change to wait condition timeout.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        // However, apply_state not always advanced. It only advanced when CompactLog.
+        // However, advanced apply index will always persisted.
         let new_states = collect_all_states(&cluster, region_id);
-        must_unaltered_disk_apply_state(&prev_states, &new_states);
+        must_altered_disk_apply_state(&prev_states, &new_states);
         prev_states = new_states;
     }
     cluster.shutdown();
@@ -267,6 +267,7 @@ fn test_kv_write() {
 
     let new_states = collect_all_states(&cluster, r1);
     must_altered_memory_apply_state(&prev_states, &new_states);
+    must_unaltered_disk_apply_state(&prev_states, &new_states);
 
     std::thread::sleep(std::time::Duration::from_millis(20));
     fail::remove("try_flush_data");
@@ -294,10 +295,15 @@ fn test_kv_write() {
         region_id,
         region_r.get_region_epoch().clone(),
     );
-    let _res = cluster
+    let res = cluster
         .call_command_on_leader(req, Duration::from_secs(3))
         .unwrap();
-    // This CompactLog is executed with an error. It will not trigger a compaction.
+    info!(
+        "Send ENGINE_META commnad to trigger CompactLog, response: {:?}",
+        res
+    );
+    // This CompactLog is trigger by ENGINE_META message.
+    // However, it can trigger a persistence.
     for i in 11..30 {
         let k = format!("k{}", i);
         let v = format!("v{}", i);
@@ -306,7 +312,7 @@ fn test_kv_write() {
             k.as_bytes(),
             v.as_bytes(),
             Some(true),
-            Some(false),
+            Some(true),
             None,
         );
     }
