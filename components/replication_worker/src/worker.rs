@@ -921,8 +921,16 @@ impl ReplicationWorker {
                 target.offset
             }
         };
-        let next_epoch_offset =
-            |epoch: u32| -> (u32 /* epoch_id */, u64 /* start_off */) { (epoch + 1, 0) };
+        let next_epoch_offset = |epoch: u32,
+                                 end_off: u64,
+                                 rotated: bool|
+         -> (u32 /* next_epoch */, u64 /* next_start_off */) {
+            if rotated {
+                (epoch + 1, 0)
+            } else {
+                (epoch, end_off)
+            }
+        };
 
         let security_mgr = self.ctx.pd.get_security_mgr();
         let mut epoch = store_progress.epoch;
@@ -933,8 +941,8 @@ impl ReplicationWorker {
                 "start" => start_off, "end" => end_off);
 
             if store.is_none() || epoch <= near_overwritten_epoch(target.epoch) {
-                self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
-                (epoch, start_off) = next_epoch_offset(epoch);
+                let rotated = self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
                 continue;
             }
 
@@ -952,8 +960,8 @@ impl ReplicationWorker {
             let (status, data) =
                 block_on(send_request_to_store(req, &http_client, FETCH_WAL_TIMEOUT))?;
             if status == StatusCode::GONE {
-                self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
-                (epoch, start_off) = next_epoch_offset(epoch);
+                let rotated = self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
                 continue;
             }
             if !status.is_success() {
@@ -974,7 +982,7 @@ impl ReplicationWorker {
                 self.merged_engine
                     .rotate_wal(store_id, epoch, start_off + data_len as u64)?;
             }
-            (epoch, start_off) = next_epoch_offset(epoch);
+            (epoch, start_off) = next_epoch_offset(epoch, end_off, rotate);
         }
         Ok(())
     }
@@ -985,7 +993,7 @@ impl ReplicationWorker {
         epoch_id: u32,
         start_off: u64,
         target: StoreProgress,
-    ) -> Result<()> {
+    ) -> Result<bool /* rotated */> {
         info!("update_store_wal_from_s3"; "store" => store_id,
             "epoch" => epoch_id, "start" => start_off, "target" => %target);
         let collect_ctx = CollectWalChunksContext {
@@ -1009,15 +1017,16 @@ impl ReplicationWorker {
         if epoch_id < target.epoch {
             debug_assert!(has_last_chunk);
         }
+        let rotate = has_last_chunk;
         let wal_data = assemble_wal_chunks(chunks)?.freeze();
         let end_off = wal_data.len() as u64;
         let remained_wal_data = wal_data.slice((start_off as usize)..);
         self.merged_engine
             .update_wal(store_id, epoch_id, start_off, remained_wal_data)?;
-        if has_last_chunk {
+        if rotate {
             self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
         }
-        Ok(())
+        Ok(rotate)
     }
 
     fn report_store_to_pd(pd_client: &Arc<dyn PdClient>, store_id: u64) {
