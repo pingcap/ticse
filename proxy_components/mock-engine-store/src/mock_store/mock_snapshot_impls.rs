@@ -118,27 +118,26 @@ pub unsafe extern "C" fn ffi_pre_handle_snapshot(
         },
     );
 
-    // Not support read snapshot files.
-    // for i in 0..snaps.len {
-    //     let snapshot = snaps.views.add(i as usize);
-    //     let view = &*(snapshot as *mut interfaces_ffi::SSTView);
-    //     let mut sst_reader = SSTReader::new(proxy_helper, view);
+    for i in 0..snaps.len {
+        let snapshot = snaps.views.add(i as usize);
+        let view = &*(snapshot as *mut interfaces_ffi::SSTView);
+        let mut sst_reader = SSTReader::new(proxy_helper, view);
 
-    //     while sst_reader.remained() {
-    //         let key = sst_reader.key();
-    //         let value = sst_reader.value();
+        while sst_reader.remained() {
+            let key = sst_reader.key();
+            let value = sst_reader.value();
 
-    //         let cf_index = (*snapshot).type_ as u8;
-    //         write_kv_in_mem(
-    //             region.as_mut(),
-    //             cf_index as usize,
-    //             key.to_slice(),
-    //             value.to_slice(),
-    //         );
+            let cf_index = (*snapshot).type_ as u8;
+            write_kv_in_mem(
+                region.as_mut(),
+                cf_index as usize,
+                key.to_slice(),
+                value.to_slice(),
+            );
 
-    //         sst_reader.next();
-    //     }
-    // }
+            sst_reader.next();
+        }
+    }
     {
         region.set_applied(index, term);
         region.apply_state.mut_truncated_state().set_index(index);
