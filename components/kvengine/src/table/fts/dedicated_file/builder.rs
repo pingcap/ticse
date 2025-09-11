@@ -11,10 +11,23 @@ use bytes::BufMut;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
 use super::DedicatedFileFooter;
 use crate::{codecutil::next_aligned_offset, table::ChecksumType};
+
+// warning:
+// bytemuck::cast_slice converts the data based on the platform's default
+// big-endian and small-endian order. DedicatedFile is read in
+// little-endian order, so we need to ensure that the system defaults to
+// little-endian storage.
+#[cfg(not(target_endian = "little"))]
+compile_error!(
+    "DedicatedFile builder assumes a little-endian platform and can't be compiled on a big-endian platform."
+);
+
+pub const HANDLE_BLOCK_MAX_SIZE: usize = 1024 * 1024;
 
 /// Options for building a `DedicatedFile`.
 pub struct DedicatedFileBuilderOptions {
@@ -28,7 +41,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 1024 * 1024, // 1 MiB
+            handle_block_size: HANDLE_BLOCK_MAX_SIZE, // 1 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }
@@ -56,7 +69,7 @@ struct CurrentHandleBlock {
     pk_count: u32,
 
     // State for checking order
-    last_pk_int: i64,
+    last_pk_int: Option<i64>,
     last_pk_common: Vec<u8>,
     last_version: u64,
 
@@ -75,7 +88,7 @@ impl CurrentHandleBlock {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
-        self.last_pk_int = 0;
+        self.last_pk_int = None;
         self.last_pk_common.clear(); // Reuse buffer instead of setting to None
         self.last_version = 0;
         self.serialized_buf.clear();
@@ -157,11 +170,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
 
-        let pk_bytes = pk.to_be_bytes();
-
         // Check ordering constraints
         if self.this_handle_block.pk_count > 0 {
-            let last_pk_int = self.this_handle_block.last_pk_int;
+            let last_pk_int = self.this_handle_block.last_pk_int.unwrap();
 
             if pk < last_pk_int {
                 bail!(
@@ -174,13 +185,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
             if pk == last_pk_int && version >= self.this_handle_block.last_version {
                 bail!("Versions for the same PK must be added in descending order.");
             }
-        }
-
-        // If this is the first PK in the block, record it as start_key
-        if self.this_handle_block.pk_count == 0 {
-            self.this_handle_block
-                .start_key
-                .extend_from_slice(&pk_bytes);
+        } else {
+            // This is the first PK in the block, record it as start_key
+            self.this_handle_block.start_key.encode_i64(pk)?;
         }
 
         let block = &mut self.this_handle_block;
@@ -197,15 +204,23 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
-        // Update state for order checking
-        block.last_pk_int = pk;
+        // Determine if the current PK is different from the previous one.
+        let is_new_pk = block.last_pk_int.map_or(true, |last| pk != last);
+
+        // Update the state for the next call's order check.
+        block.last_pk_int = Some(pk);
         block.last_version = version;
 
-        // Collect hashes for file-level PK filter (automatically deduplicated)
-        self.pk_hashes.insert(farmhash::fingerprint64(&pk_bytes));
+        // If it's a new, unique PK, add its hash to the set for the file's PK filter.
+        // This is only done once per unique PK because the input is sorted.
+        if is_new_pk {
+            self.pk_hashes.insert(pk as u64);
+        }
 
-        // If the block becomes large enough, flush it
-        if block.current_size >= self.options.handle_block_size {
+        // A handle block can only be flushed after all versions of a PK have been
+        // added. Therefore, we can only consider flushing if we've just
+        // processed a new PK.
+        if is_new_pk && block.current_size >= self.options.handle_block_size {
             self.finish_handle_block()?;
         }
 
@@ -235,10 +250,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
             if pk == last_pk_common && version >= self.this_handle_block.last_version {
                 bail!("Versions for the same PK must be added in descending order.");
             }
-        }
-
-        // If this is the first PK in the block, record it as start_key
-        if self.this_handle_block.pk_count == 0 {
+        } else {
+            // This is the first PK in the block, record it as start_key
             self.this_handle_block.start_key.extend_from_slice(pk);
             self.this_handle_block.pk_common_offsets.push(0); // First offset is always 0
         }
@@ -260,16 +273,23 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
-        // Update state for order checking - reuse buffer instead of allocating new Vec
+        // Determine if the current PK is different from the previous one.
+        let is_new_pk = block.last_pk_common.is_empty() || pk != block.last_pk_common.as_slice();
+
+        // If it's a new, unique PK, add its hash to the set for the file's PK filter.
+        if is_new_pk {
+            self.pk_hashes.insert(farmhash::fingerprint64(pk));
+        }
+
+        // Update the state for the next call's order check.
         block.last_pk_common.clear();
         block.last_pk_common.extend_from_slice(pk);
         block.last_version = version;
 
-        // Collect hashes for file-level PK filter (automatically deduplicated)
-        self.pk_hashes.insert(farmhash::fingerprint64(pk));
-
-        // If the block becomes large enough, flush it
-        if block.current_size >= self.options.handle_block_size {
+        // A handle block can only be flushed after all versions of a PK have been
+        // added. Therefore, we can only consider flushing if we've just
+        // processed a new PK.
+        if is_new_pk && block.current_size >= self.options.handle_block_size {
             self.finish_handle_block()?;
         }
 
@@ -327,6 +347,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         } else {
             buf.put_slice(&block.pk_common_data);
         }
+        Self::write_align_padding(buf, 8);
 
         // 9. Checksum (u32) - checksum of all above fields
         let checksum = self.options.checksum_type.checksum(buf);
@@ -363,15 +384,11 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // Flush the last Handle Block (if it has data)
         self.finish_handle_block()?;
 
-        // Add the final offset to handle_block_offsets to ensure N+1 length
-        // This represents the end of the last handle block
+        // Add the final offset to handle_block_offsets to ensure N+1 length.
+        // This represents the end of the last handle block.
         self.handle_index_block
             .handle_block_offsets
             .push(self.offset);
-
-        // Note: handle_block_offsets should have N+1 elements where N is the number of
-        // handle blocks This allows for proper range calculation: [start_i,
-        // start_{i+1}) for each block
 
         // --- Write Data Block (containing all Tantivy files) ---
         let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
@@ -477,8 +494,6 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use anyhow::Result;
 
     use super::*;
@@ -495,19 +510,14 @@ mod tests {
         DedicatedFileBuilder::new(writer, options, is_int_handle, lp_key.as_bytes()).unwrap()
     }
 
-    /// Finish building and return result size
-    fn finish_builder(builder: DedicatedFileBuilder<Vec<u8>>) -> Result<u64> {
-        let tantivy_files = BTreeMap::new(); // Empty Tantivy files
-        builder.finish(tantivy_files)
-    }
-
     // ==================== Error handling tests ====================
 
     #[test]
-    fn test_builder_error_int_pk_type_mismatch() {
+    fn test_builder_error_int_pk_type_mismatch() -> Result<()> {
         let mut builder = create_test_builder(true); // Integer PK mode
 
         // Trying to add common PK should fail
+
         let result = builder.add_pk_common(b"common_pk", 100, false);
         assert!(result.is_err());
         assert!(
@@ -516,14 +526,61 @@ mod tests {
                 .to_string()
                 .contains("Expected common PK, but file is configured for integer PK")
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_common_pk_type_mismatch() {
+    fn test_builder_same_int_handle_in_one_handle_block() -> Result<()> {
+        let lp_key = "test_lp";
+        let writer = Vec::new();
+        let options = DedicatedFileBuilderOptions {
+            handle_block_size: 1024, // 1 KB
+            checksum_type: ChecksumType::Crc32,
+        };
+        let mut builder = DedicatedFileBuilder::new(writer, options, true, lp_key.as_bytes())?;
+
+        for i in 0..1000 {
+            builder.add_pk_int(100, 2000 - i as u64, false)?;
+        }
+
+        builder.finish_handle_block()?;
+
+        // same handle shoule be in one handle block.
+        assert_eq!(builder.handle_index_block.handle_block_start_key.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_same_common_handle_in_one_handle_block() -> Result<()> {
+        let lp_key = "test_lp";
+        let writer = Vec::new();
+        let options = DedicatedFileBuilderOptions {
+            handle_block_size: 1024, // 1 KB
+            checksum_type: ChecksumType::Crc32,
+        };
+        let mut builder = DedicatedFileBuilder::new(writer, options, false, lp_key.as_bytes())?;
+
+        for i in 0..1000 {
+            builder.add_pk_common("common_bytes".as_bytes(), 2000 - i as u64, false)?;
+        }
+
+        builder.finish_handle_block()?;
+
+        // same handle shoule be in one handle block.
+        assert_eq!(builder.handle_index_block.handle_block_start_key.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_error_common_pk_type_mismatch() -> Result<()> {
         let mut builder = create_test_builder(false); // Common PK mode
 
         // Trying to add integer PK should fail
         let result = builder.add_pk_int(123, 100, false);
+
         assert!(result.is_err());
         assert!(
             result
@@ -531,10 +588,11 @@ mod tests {
                 .to_string()
                 .contains("Expected integer PK, but file is configured for common PK")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_empty_common_pk() {
+    fn test_builder_error_empty_common_pk() -> Result<()> {
         let mut builder = create_test_builder(false);
 
         // Trying to add empty common PK should fail
@@ -546,10 +604,11 @@ mod tests {
                 .to_string()
                 .contains("Common PK cannot be empty")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_add_int_pk() {
+    fn test_builder_add_int_pk() -> Result<()> {
         let mut builder = create_test_builder(true);
 
         let result = builder.add_pk_int(-100, 100, false);
@@ -557,10 +616,11 @@ mod tests {
 
         let result = builder.add_pk_int(100, 100, false);
         result.unwrap();
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_pk_order_int() {
+    fn test_builder_error_pk_order_int() -> Result<()> {
         let mut builder = create_test_builder(true);
 
         // Add first PK
@@ -575,10 +635,11 @@ mod tests {
                 .to_string()
                 .contains("PKs must be added in ascending order")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_pk_order_common() {
+    fn test_builder_error_pk_order_common() -> Result<()> {
         let mut builder = create_test_builder(false);
 
         // Add first PK (larger in byte order)
@@ -593,10 +654,11 @@ mod tests {
                 .to_string()
                 .contains("PKs must be added in ascending order")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_version_order() {
+    fn test_builder_error_version_order() -> Result<()> {
         let mut builder = create_test_builder(true);
 
         // Add first version
@@ -611,14 +673,16 @@ mod tests {
                 .to_string()
                 .contains("Versions for the same PK must be added in descending order")
         );
+        Ok(())
     }
 
     #[test]
-    fn test_builder_error_finish_without_pks() {
+    fn test_builder_error_finish_without_pks() -> Result<()> {
         let builder = create_test_builder(true);
 
         // Trying to finish build without adding any PKs should fail
-        let result = finish_builder(builder);
+        let tantivy_files = BTreeMap::new();
+        let result = builder.finish(tantivy_files);
         assert!(result.is_err());
         assert!(
             result
@@ -626,6 +690,8 @@ mod tests {
                 .to_string()
                 .contains("At least one primary key is required to build DedicatedFile")
         );
+
+        Ok(())
     }
 
     #[test]
