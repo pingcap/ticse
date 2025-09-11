@@ -4615,7 +4615,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/yujuncen/kvproto?branch=add-dfs-stat#4cc908942f4df4c2363cf4c414aca6d0e664f9cb"
+source = "git+https://github.com/pingcap/kvproto.git?rev=f08901d17bf4e86d7a1fd0159f5fb72285f21f60#f08901d17bf4e86d7a1fd0159f5fb72285f21f60"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
