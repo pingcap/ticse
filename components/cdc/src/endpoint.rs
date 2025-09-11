@@ -38,17 +38,7 @@ use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
     storage::Statistics,
 };
-use tikv_util::{
-    debug, defer, error, impl_display_as_debug, info,
-    memory::MemoryQuota,
-    mpsc::bounded,
-    slow_log,
-    sys::thread::ThreadBuildWrapper,
-    time::{Instant, Limiter, SlowTimer},
-    timer::SteadyTimer,
-    warn,
-    worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler},
-};
+use tikv_util::{debug, defer, error, impl_display_as_debug, info, memory::MemoryQuota, mpsc::bounded, slow_log, sys::thread::ThreadBuildWrapper, time::{Instant, Limiter, SlowTimer}, timer::SteadyTimer, trace, warn, worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler}};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::Semaphore,
@@ -377,6 +367,8 @@ impl Advance {
             resolved_ts.request_id = req_id.0;
             *resolved_ts.mut_regions() = regions;
 
+            trace!(">>>>>>>>>>>>>>> send resolved ts"; "conn_id" => ?conn.get_id(),
+                "regions" => ?resolved_ts.get_regions(), "resolved_ts" => ?resolved_ts);
             let res = conn
                 .get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false);
@@ -1085,7 +1077,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             } else {
                 CDC_RESOLVED_TS_ADVANCE_METHOD.set(0);
                 resolve_by_raft(regions, min_ts, cdc_handle).await
-            };          
+            };
             leader_resolver_tx.send(leader_resolver).unwrap();
             if !regions.is_empty() {
                 match scheduler.schedule(Task::MinTs {
