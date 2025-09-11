@@ -362,7 +362,7 @@ fn range_error(
 }
 
 /// DeltaScanner scans a key range and yields all MVCC versions of each key
-/// after `start_ts` with representing:
+/// after (but excluded) `start_ts` with representing:
 /// - committed versions (from Write CF) as `TxnEntry::Commit` (including
 ///   deletes),
 /// - uncommitted prewrite locks (from Lock CF) as `TxnEntry::Prewrite`.
@@ -623,7 +623,7 @@ impl CloudDeltaScanner {
                 self.stats.processed_size += key_len + val_len;
 
                 // Is this even possible...?
-                if user_meta.commit_ts < self.start_ts {
+                if user_meta.commit_ts <= self.start_ts {
                     debug!("delta scanner get a commit record less than start_ts";
                         "key" => log_wrappers::Value::key(key.as_encoded()),
                         "user_meta" => ?user_meta,
