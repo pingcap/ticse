@@ -10,7 +10,7 @@ use std::{
     collections::{
         hash_map::Entry as HashMapEntry, HashMap as StdHashMap, HashSet as StdHashSet, VecDeque,
     },
-    fs, mem, ops,
+    fmt, fs, mem, ops,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -151,6 +151,16 @@ pub struct StoreProgress {
     pub store_id: u64,
     pub epoch: u32,
     pub offset: u64,
+}
+
+impl fmt::Display for StoreProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{{ store: {}, epoch: {}, offset: {} }}",
+            self.store_id, self.epoch, self.offset
+        )
+    }
 }
 
 impl PartialOrd for StoreProgress {

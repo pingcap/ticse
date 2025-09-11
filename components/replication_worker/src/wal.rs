@@ -25,6 +25,7 @@ pub(crate) struct WalProgressTargets {
 
 impl WalProgressTargets {
     pub(crate) fn push_back(&self, target: (TimeStamp, StoreWalProgresses)) {
+        // TODO: limit the queue length.
         self.queue.lock().push_back(target);
     }
 
@@ -40,17 +41,17 @@ impl WalProgressTargets {
 pub(crate) struct WalProgressFetcher {
     pd: Arc<dyn PdClient>,
     timeout: Duration,
-    http_client: HttpClient,
     thread_pool: tokio::runtime::Handle,
+    http_client: HttpClient,
 }
 
 impl WalProgressFetcher {
     pub(crate) fn run(
         pd: Arc<dyn PdClient>,
-        interval: Duration,
-        targets: WalProgressTargets,
         timeout: Duration,
         thread_pool: tokio::runtime::Handle,
+        targets: WalProgressTargets,
+        interval: Duration,
     ) {
         let fetcher = Arc::new(Self::new(pd, timeout, thread_pool.clone()));
         thread_pool.spawn(async move {
@@ -155,10 +156,14 @@ impl WalProgressFetcher {
         let (status, data) = send_request_to_store(req, &self.http_client, self.timeout).await?;
         if !status.is_success() {
             let err_str = String::from_utf8_lossy(&data);
-            return Err(box_err!("{}", err_str));
+            return Err(box_err!("track_store_wal_progress: {}", err_str));
         }
         let progress: WalProgress = serde_json::from_slice(&data).map_err(|e| -> Error {
-            box_err!("decode wal progress from store {} failed: {}", store.id, e)
+            box_err!(
+                "track_store_wal_progress: decode error: {}, store {}",
+                e,
+                store.id
+            )
         })?;
         debug_assert_ne!(progress.offset, 0); // 0 will be conflict with "read to end" during dump WAL.
         Ok(StoreProgress {
