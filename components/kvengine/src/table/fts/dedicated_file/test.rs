@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 use anyhow::Result;
+use tikv_util::codec::number::NumberEncoder;
 
 use super::*;
 use crate::{
