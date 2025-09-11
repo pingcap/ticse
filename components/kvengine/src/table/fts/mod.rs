@@ -1,5 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod cache;
 mod dedicated_file;
 mod layer;
 mod packedfile;
@@ -7,6 +8,7 @@ mod packedfile;
 #[cfg(test)]
 mod test_util;
 
+pub use cache::*;
 pub use dedicated_file::*;
 pub use layer::*;
 pub use packedfile::*;

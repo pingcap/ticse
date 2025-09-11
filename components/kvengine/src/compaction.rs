@@ -2244,6 +2244,7 @@ fn load_table_files_from_local(
             FileType::VectorIndex => new_vector_index_filename(id),
             FileType::Blob => new_blob_filename(id),
             FileType::FtsPackedFile => new_fts_packed_filename(id),
+            FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
         };
         let file_path = local_dir.join(file_name);
         match LocalFile::open(id, file_path, None, false) {
