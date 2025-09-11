@@ -15,11 +15,8 @@ use test_cloud_server::{must_wait, must_wait_result, oss::prepare_dfs};
 use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
     codec::bytes::encode_bytes,
-   
-    config::{{ReadableDuration, ReadableSize},
-    ReadableSize},
+    config::{ReadableDuration, ReadableSize},
     info,
-   
     time::Instant,
 };
 
