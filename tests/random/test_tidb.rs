@@ -905,10 +905,32 @@ pub(crate) fn get_tidb_conn_params(
     tc.tidb.conn_params(tidb_idx)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectTidbOptions {
+    pub statements_log_level: log::LevelFilter,
+}
+
+impl Default for ConnectTidbOptions {
+    fn default() -> Self {
+        Self {
+            statements_log_level: log::LevelFilter::Debug,
+        }
+    }
+}
+
+impl ConnectTidbOptions {
+    pub(crate) fn log_statements() -> Self {
+        Self {
+            statements_log_level: log::LevelFilter::Info,
+        }
+    }
+}
+
 async fn connect_tidb_impl(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
+    tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
     let params = get_tidb_conn_params(tc, keyspace_manager, keyspace_id);
     let mut opts = sqlx::mysql::MySqlConnectOptions::new()
@@ -916,7 +938,7 @@ async fn connect_tidb_impl(
         .port(params.port)
         .username(&params.user)
         .database("test");
-    opts.log_statements(log::LevelFilter::Info)
+    opts.log_statements(tidb_opts.statements_log_level)
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
@@ -925,10 +947,11 @@ async fn connect_tidb_impl(
         .unwrap()
 }
 
-pub(crate) async fn connect_tidb(
+pub(crate) async fn connect_tidb_opts(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
+    tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
     lazy_static::lazy_static! {
         static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
@@ -937,11 +960,19 @@ pub(crate) async fn connect_tidb(
     match POOLS.entry(keyspace_id) {
         DashMapEntry::Occupied(entry) => entry.get().clone(),
         DashMapEntry::Vacant(entry) => {
-            let pool = connect_tidb_impl(tc, keyspace_manager, keyspace_id).await;
+            let pool = connect_tidb_impl(tc, keyspace_manager, keyspace_id, tidb_opts).await;
             entry.insert(pool.clone());
             pool
         }
     }
+}
+
+pub(crate) async fn connect_tidb(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    keyspace_id: u32,
+) -> sqlx::MySqlPool {
+    connect_tidb_opts(tc, keyspace_manager, keyspace_id, Default::default()).await
 }
 
 pub(crate) struct TidbTableSchema {

@@ -20,8 +20,7 @@ use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::{ReadableDuration, ReadableSize},
-    info,
-    logger::set_log_level,
+    info, logger,
     time::Instant,
 };
 
@@ -38,7 +37,10 @@ const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
 #[test]
 fn test_random_replication() {
     init_logger();
-    set_log_level(slog::Level::Debug);
+    // Log level is controlled by "RUST_LOG". The log level here should not be
+    // higher than "RUST_LOG".
+    // TODO: auto adjust log level according to "RUST_LOG".
+    logger::set_log_level(slog::Level::Debug);
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -94,7 +96,12 @@ fn test_random_replication() {
     let db_names = collect_db_names(&switches);
 
     info!("create table");
-    let pool = runtime.block_on(connect_tidb(&tc, &keyspace_manager, KEYSPACE_ID));
+    let pool = runtime.block_on(connect_tidb_opts(
+        &tc,
+        &keyspace_manager,
+        KEYSPACE_ID,
+        ConnectTidbOptions::log_statements(),
+    ));
     let table_name = "rep_table";
     let create_table = format!(
         "create table `test`.`{table_name}` (id int primary key, col_i int, col_s varchar(1024))"

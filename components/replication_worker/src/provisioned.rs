@@ -345,6 +345,6 @@ pub mod local_provider {
     #[derive(Default, Serialize)]
     #[serde(rename_all = "kebab-case")]
     struct TidbConfigSecurity {
-        enable_sem: bool, // Disable "sem" to enable update `mysql.tidb`.
+        enable_sem: bool, // Disable "sem" to update `mysql.tidb`.
     }
 }
