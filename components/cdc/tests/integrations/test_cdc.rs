@@ -125,8 +125,12 @@ fn test_cdc_basic() {
         .unwrap();
 
     // request again.
+    let region_id2 = suite.cluster.pd_client().get_region(b"xkey0").unwrap().id;
     let req = suite.new_changedata_request(region_id);
-    let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
+    let (mut req_tx, resp_rx) = suite
+        .get_region_cdc_client(region_id2)
+        .event_feed()
+        .unwrap();
     event_feed_wrap.replace(Some(resp_rx));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     let mut events = receive_event(false).events.to_vec();
@@ -157,7 +161,7 @@ fn test_cdc_basic() {
     sleep_ms(200);
     scheduler
         .schedule(Task::Validate(Validate::Region(
-            region_id,
+            region_id2,
             Box::new(|delegate| {
                 assert!(delegate.is_none());
             }),
@@ -1495,7 +1499,6 @@ fn test_old_value_1pc_impl<F: KvFormat>() {
 }
 
 #[test]
-#[ignore = "old value cache seems disabled by current implementation. `engine.get` was used."]
 fn test_old_value_cache_hit() {
     test_kv_format_impl!(test_old_value_cache_hit_impl<ApiV2>);
 }
@@ -1650,8 +1653,6 @@ fn test_old_value_cache_hit_impl<F: KvFormat>() {
 }
 
 #[test]
-#[ignore = "old value cache seems disabled by current implementation. `engine.get` was used. \
-    also it seems TiKV filters all events out in this case."]
 fn test_old_value_cache_hit_pessimistic() {
     test_kv_format_impl!(test_old_value_cache_hit_pessimistic_impl<ApiV2>);
 }
@@ -1659,7 +1660,7 @@ fn test_old_value_cache_hit_pessimistic() {
 fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
     let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region_id = suite.cluster.get_region(b"xk").id;
+    let region_id = suite.cluster.get_region(b"xkey0").id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -1677,7 +1678,7 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
 
     // Insert a value in pessimistic txn.
     let mut m3 = Mutation::default();
-    let k3 = b"xk3".to_vec();
+    let k3 = b"xkeyxk3".to_vec();
     m3.set_op(Op::PessimisticLock);
     m3.key = k3.clone();
     suite.must_acquire_pessimistic_lock(
@@ -1704,6 +1705,9 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
     m3.set_op(Op::Put);
     m3.value = b"v1".to_vec();
     suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 10.into(), 10.into());
+    // Current implementation emits an empty entry when encountering a `pessimistic`
+    // lock...
+    let mut events = receive_event(false).events.to_vec();
     let mut events = receive_event(false).events.to_vec();
     match events.remove(0).event.unwrap() {
         Event_oneof_event::Entries(mut es) => {
@@ -1742,7 +1746,7 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
 
     // Update a value in pessimistic txn.
     let mut m3 = Mutation::default();
-    let k3 = b"xk3".to_vec();
+    let k3 = b"xkeyxk3".to_vec();
     m3.set_op(Op::PessimisticLock);
     m3.key = k3.clone();
     suite.must_acquire_pessimistic_lock(
@@ -1769,6 +1773,9 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
     m3.set_op(Op::Put);
     m3.value = b"v2".to_vec();
     suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 20.into(), 20.into());
+    // Current implementation emits an empty entry when encountering a `pessimistic`
+    // lock...
+    let mut events = receive_event(false).events.to_vec();
     let mut events = receive_event(false).events.to_vec();
     match events.remove(0).event.unwrap() {
         Event_oneof_event::Entries(mut es) => {
@@ -1809,6 +1816,7 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
 }
 
 #[test]
+#[ignore = "packet filtering wasn't supported yet (TODO!)"]
 fn test_region_created_replicate() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(2)
@@ -1816,13 +1824,18 @@ fn test_region_created_replicate() {
         .build();
 
     let region = suite.cluster.get_region(&[]);
-    suite
-        .cluster
-        .must_transfer_leader(region.id, new_peer(2, 2));
+    let leader = suite.cluster.leader_of_region(region.id).unwrap();
+    let transfee = region
+        .peers
+        .iter()
+        .find(|p| p.id != leader.id)
+        .cloned()
+        .unwrap();
+    suite.cluster.must_transfer_leader(region.id, transfee);
     suite
         .cluster
         .pd_client()
-        .must_remove_peer(region.id, new_peer(1, 1));
+        .must_remove_peer(region.id, leader);
 
     let recv_filter = Box::new(
         RegionPacketFilter::new(region.get_id(), 1)
@@ -2155,15 +2168,22 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
 // to another store and then changed back, a follower would not get a new
 // SoftState.
 #[test]
+#[ignore = "packet filtering wasn't supported yet (TODO!)"]
 fn test_term_change() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(3)
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
     let region = suite.cluster.get_region(&[]);
-    suite
-        .cluster
-        .must_transfer_leader(region.id, new_peer(2, 2));
+    let leader = suite.cluster.leader_of_region(region.id).unwrap();
+    let transfee = region
+        .peers
+        .iter()
+        .find(|p| p.id != leader.id)
+        .cloned()
+        .unwrap();
+
+    suite.cluster.must_transfer_leader(region.id, transfee);
     // Simulate network partition.
     let recv_filter =
         Box::new(RegionPacketFilter::new(region.get_id(), 1).direction(Direction::Recv));
