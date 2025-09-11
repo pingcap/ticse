@@ -245,8 +245,8 @@ impl ServiceWorker {
     /// `partial_content`:
     /// - When `end_off == 0`, `partial_content` is true means that there is
     ///   more epoches.
-    /// - When `end_off > 0`, `partial_content` is true means that `epoch_id`
-    ///   has more content after `end_off`.
+    /// - When `end_off > 0`, `partial_content` is true means that the epoch (of
+    ///   `epoch_id`) has more content after `end_off`.
     fn handle_dump(
         &mut self,
         epoch_id: u32,
@@ -254,7 +254,7 @@ impl ServiceWorker {
         end_off: u64,
         callback: Box<dyn FnOnce(Result<(Bytes, bool /* partial_content */)>) + Send>,
     ) {
-        if let Some(writer) = self.async_wal_writer.as_ref() {
+        let res = if let Some(writer) = self.async_wal_writer.as_ref() {
             let mut partial_content = false;
             let store_id = self.get_engine_id();
             // Check the WAL chunk meta is valid.
@@ -304,7 +304,7 @@ impl ServiceWorker {
                 store_id, epoch_id, start_off, end_off, effective_end_off, writer.epoch_id,
             );
             match dump_wal_chunk(&writer.dir, epoch_id, start_off, effective_end_off) {
-                Ok(chunk) => callback(Ok((chunk, partial_content))),
+                Ok(chunk) => Ok((chunk, partial_content)),
                 Err(err) => {
                     let msg = format!(
                         "{}: dump wal chunk epoch {} start_off {} end_off {} failed {:?}",
@@ -315,24 +315,26 @@ impl ServiceWorker {
                         err
                     );
                     error!("{}", msg);
-                    callback(Err(Error::Other(msg)));
+                    Err(Error::Other(msg))
                 }
             }
         } else {
-            callback(Err(Error::AsyncWriterDisabled));
-        }
+            Err(Error::AsyncWriterDisabled)
+        };
+        callback(res);
     }
 
     fn handle_get_progress(&mut self, callback: Box<dyn FnOnce(Result<WalProgress>) + Send>) {
-        if let Some(writer) = &self.async_wal_writer {
+        let res = if let Some(writer) = &self.async_wal_writer {
             let progress = WalProgress {
                 epoch: writer.epoch_id,
                 offset: writer.file_off,
             };
-            callback(Ok(progress));
+            Ok(progress)
         } else {
-            callback(Err(Error::AsyncWriterDisabled));
-        }
+            Err(Error::AsyncWriterDisabled)
+        };
+        callback(res);
     }
 
     fn handle_flush(&mut self) {

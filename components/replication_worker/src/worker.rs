@@ -275,10 +275,10 @@ impl ReplicationWorker {
 
         WalProgressFetcher::run(
             self.ctx.pd.clone(),
-            self.config.sync_interval.0,
-            self.wal_progress_targets.clone(),
             TRACK_WAL_PROGRESS_TIMEOUT,
             self.runtime.handle().clone(),
+            self.wal_progress_targets.clone(),
+            self.config.sync_interval.0,
         );
 
         loop {
@@ -889,7 +889,7 @@ impl ReplicationWorker {
             };
             let store = stores.iter().find(|s| s.id == store_id);
             if let Err(err) = self.update_store_wal(store_id, store, target) {
-                warn!("failed to update store wal: {:?}", err; "store" => store_id);
+                warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
                 errors.push(err);
             }
         }
@@ -907,7 +907,7 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let store_progress = self.merged_engine.get_or_insert_store_progress(store_id);
         info!("update_store_wal";
-            "store" => store_id, "current" => ?store_progress, "target" => ?target);
+            "store" => store_id, "current" => %store_progress, "target" => %target);
         if store_progress >= target {
             debug!("update_store_wal: store is up-to-date"; "store" => store_id);
             return Ok(());
@@ -986,8 +986,8 @@ impl ReplicationWorker {
         start_off: u64,
         target: StoreProgress,
     ) -> Result<()> {
-        info!("update store wal from s3"; "store" => store_id,
-            "epoch" => epoch_id, "start" => start_off, "target" => ?target);
+        info!("update_store_wal_from_s3"; "store" => store_id,
+            "epoch" => epoch_id, "start" => start_off, "target" => %target);
         let collect_ctx = CollectWalChunksContext {
             pd_client: self.ctx.pd.clone(),
             dfs: self.ctx.fs.clone(),
