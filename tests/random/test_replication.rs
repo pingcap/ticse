@@ -18,7 +18,10 @@ use test_cloud_server::{
 };
 use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
-    codec::bytes::encode_bytes, config::ReadableDuration, info, logger, time::Instant,
+    codec::bytes::encode_bytes,
+    config::{ReadableDuration, ReadableSize},
+    info, logger,
+    time::Instant,
 };
 
 use crate::{test_tidb::*, *};
