@@ -58,28 +58,8 @@ impl Query {
         &self.0.info
     }
 
-    pub fn tantivy_query(&self) -> &Box<dyn tantivy::query::Query + 'static> {
+    pub fn tantivy_query(&self) -> &(dyn tantivy::query::Query + 'static) {
         &self.0.tantivy_query
-    }
-
-    /// Creates a new query for searching without scoring.
-    #[cfg(test)]
-    pub fn new_no_score(query_text: &str, tokenizer: &str) -> Result<Self> {
-        let mut info = tipb::FtsQueryInfo::new();
-        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        info.set_query_text(query_text.to_string());
-        info.set_query_tokenizer(tokenizer.to_string());
-        Self::new(info)
-    }
-
-    /// Creates a new query for searching with scoring.
-    #[cfg(test)]
-    pub fn new_with_score(query_text: &str, tokenizer: &str) -> Result<Self> {
-        let mut info = tipb::FtsQueryInfo::new();
-        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
-        info.set_query_text(query_text.to_string());
-        info.set_query_tokenizer(tokenizer.to_string());
-        Self::new(info)
     }
 }
 
@@ -88,5 +68,66 @@ impl std::convert::TryFrom<tipb::FtsQueryInfo> for Query {
 
     fn try_from(info: tipb::FtsQueryInfo) -> Result<Self> {
         Self::new(info)
+    }
+}
+
+pub mod test_util {
+
+    use super::Query;
+
+    pub const DEFAULT_FTS_TOP_K: u32 = 10;
+    pub const DEFAULT_FTS_COLUMN_ID: i64 = 130;
+    pub const DEFAULT_FTS_INDEX_ID: i64 = 42;
+    pub const DEFAULT_FTS_TOKENIZER: &str = "STANDARD_V1";
+
+    pub struct PlainFtsQueryInfo {
+        pub query: String,
+        pub top_k: u32,
+        pub column_id: i64,
+        pub index_id: i64,
+        pub tokenizer: String,
+    }
+
+    impl Default for PlainFtsQueryInfo {
+        fn default() -> Self {
+            Self {
+                query: String::new(),
+                top_k: DEFAULT_FTS_TOP_K,
+                column_id: DEFAULT_FTS_COLUMN_ID,
+                index_id: DEFAULT_FTS_INDEX_ID,
+                tokenizer: DEFAULT_FTS_TOKENIZER.to_string(),
+            }
+        }
+    }
+
+    impl PlainFtsQueryInfo {
+        pub fn as_query_info(&self) -> tipb::FtsQueryInfo {
+            let mut info = tipb::FtsQueryInfo::new();
+            info.set_query_text(self.query.clone());
+            info.set_top_k(self.top_k);
+            info.set_index_id(self.index_id);
+            info.set_query_tokenizer(self.tokenizer.clone());
+
+            // Create a ColumnInfo for the column_id
+            let mut column_info = tipb::ColumnInfo::new();
+            column_info.set_column_id(self.column_id);
+            info.mut_columns().push(column_info);
+
+            info
+        }
+    }
+
+    /// Creates a new query for searching with scoring.
+    pub fn make_scored_query(plain_info: &PlainFtsQueryInfo) -> Query {
+        let mut info = plain_info.as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        Query::new(info).unwrap()
+    }
+
+    /// Creates a new query for searching without scoring.
+    pub fn make_unscored_query(plain_info: &PlainFtsQueryInfo) -> Query {
+        let mut info = plain_info.as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        Query::new(info).unwrap()
     }
 }

@@ -13,6 +13,9 @@ use xorf::BinaryFuse8;
 use super::PackedFileFooter;
 use crate::{codecutil::next_aligned_offset, table::ChecksumType};
 
+#[cfg(not(target_endian = "little"))]
+compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
+
 /// Options for building a `PackedFile`.
 pub struct PackedFileBuilderOptions {
     /// The target size of data blocks. A block can be larger if a single

@@ -102,11 +102,7 @@ impl IndexReader {
     /// The returned documents do not have a pre-defined order.
     ///
     /// The returned score field is always 1.0.
-    pub fn search_no_score(
-        &self,
-        query: &crate::Query,
-        results: &mut Vec<ScoredResult>,
-    ) -> Result<()> {
+    fn search_no_score(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
         results.clear();
 
         let searcher = self.index_reader.searcher();
@@ -150,11 +146,7 @@ impl IndexReader {
     ///
     /// TODO: This function should be improved to not return scores, but return
     /// score primitives so that the caller could join multiple scores.
-    pub fn search_scored(
-        &self,
-        query: &crate::Query,
-        results: &mut Vec<ScoredResult>,
-    ) -> Result<()> {
+    fn search_scored(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
         results.clear();
 
         let searcher = self.index_reader.searcher();
@@ -224,11 +216,10 @@ mod tests {
     use paste::paste;
 
     use super::*;
-    use crate::{IndexWriterInMemory, IndexWriterOnDisk};
-
-    fn create_query_for_test(query_text: &str, tokenizer: &str) -> crate::Query {
-        crate::Query::new_no_score(query_text, tokenizer).unwrap()
-    }
+    use crate::{
+        query::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo},
+        IndexWriterInMemory, IndexWriterOnDisk,
+    };
 
     fn assert_doc_ids_eq(results: &[ScoredResult], expected_doc_ids: &[u32]) {
         let doc_ids: Vec<u32> = results.iter().map(|r| r.doc_id).collect();
@@ -285,20 +276,36 @@ mod tests {
         // normalization, tokenization, etc.
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score(
-            &create_query_for_test("popular", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert_doc_ids_eq(&results, &[0]);
-        reader.search_no_score(
-            &create_query_for_test("people", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "people".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert_doc_ids_eq(&results, &[1]);
-        reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert_doc_ids_eq(&results, &[0, 3]);
-        reader.search_no_score(
-            &create_query_for_test("furina", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "furina".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert!(results.is_empty());
@@ -337,20 +344,36 @@ mod tests {
         // normalization, tokenization, etc.
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score(
-            &create_query_for_test("popular", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert_doc_ids_eq(&results, &[0]);
-        reader.search_no_score(
-            &create_query_for_test("people", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "people".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert_doc_ids_eq(&results, &[2]);
-        reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert_doc_ids_eq(&results, &[0, 6]);
-        reader.search_no_score(
-            &create_query_for_test("furina", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "furina".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert!(results.is_empty());
@@ -380,8 +403,12 @@ mod tests {
         let w = get_writer()?;
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score(
-            &create_query_for_test("popular", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert!(results.is_empty());
@@ -400,14 +427,29 @@ mod tests {
         // Empty query should not match any document.
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score(&create_query_for_test("", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
 
-        reader.search_no_score(&create_query_for_test("  ", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "  ".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
 
-        reader.search_no_score(
-            &create_query_for_test("foobar", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "foobar".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert!(results.is_empty());
@@ -423,7 +465,13 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert_doc_ids_eq(&results, &[0, 3]);
     });
 
@@ -441,7 +489,13 @@ mod tests {
         let reader = finalize(w)?;
 
         let mut results = Vec::new();
-        reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert_doc_ids_eq(&results, &[2, 7]);
     });
 
@@ -455,7 +509,13 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert_doc_ids_eq(&results, &[0, 3]);
     });
 
@@ -469,7 +529,13 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert_doc_ids_eq(&results, &[0, 3]);
     });
 
@@ -480,7 +546,13 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        let r = reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results);
+        let r = reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        );
         assert!(r.is_ok());
         assert_doc_ids_eq(&results, &[0]);
     });
@@ -499,8 +571,13 @@ mod tests {
             let reader = finalize(w)?;
             let mut results = Vec::new();
 
-            let r =
-                reader.search_no_score(&create_query_for_test("can", "STANDARD_V1"), &mut results);
+            let r = reader.search(
+                &make_unscored_query(&PlainFtsQueryInfo {
+                    query: "can".to_string(),
+                    ..Default::default()
+                }),
+                &mut results,
+            );
             assert!(r.is_ok());
             assert_doc_ids_eq(&results, &[1]);
         }
@@ -546,8 +623,11 @@ mod tests {
         let reader = finalize(w)?;
         let mut r = Vec::new();
 
-        reader.search_scored(
-            &crate::Query::new_with_score("machine learning", "STANDARD_V1")?,
+        reader.search(
+            &make_scored_query(&PlainFtsQueryInfo {
+                query: "machine learning".to_string(),
+                ..Default::default()
+            }),
             &mut r,
         )?;
         r.sort_by_key(|result| OrderedFloat(-result.score));
@@ -563,8 +643,11 @@ mod tests {
         let reader = finalize(w)?;
         let mut r = Vec::new();
 
-        reader.search_scored(
-            &crate::Query::new_with_score("machine learning", "STANDARD_V1")?,
+        reader.search(
+            &make_scored_query(&PlainFtsQueryInfo {
+                query: "machine learning".to_string(),
+                ..Default::default()
+            }),
             &mut r,
         )?;
         r.sort_by_key(|result| OrderedFloat(-result.score));
@@ -613,13 +696,20 @@ mod tests {
 
         let reader = IndexReader::new_mmap(dir_guard.path().join("test.index").to_str().unwrap())?;
         let mut results = Vec::new();
-        reader.search_no_score(
-            &create_query_for_test("popular", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert!(results.is_empty());
-        reader.search_no_score(
-            &create_query_for_test("people", "STANDARD_V1"),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "people".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
         assert_doc_ids_eq(&results, &[0]);
@@ -659,15 +749,35 @@ mod tests {
         let reader = IndexReader::new_memory(w.finalize()?)?;
 
         let mut results = Vec::new();
-        reader.search_no_score(&create_query_for_test("中国", "MULTILINGUAL_V1"), &mut results)?;
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "中国".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
         assert_doc_ids_eq(&results, &[1, 9]);
-        reader.search_no_score(&create_query_for_test("年", "MULTILINGUAL_V1"), &mut results)?;
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "年".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
         assert_doc_ids_eq(&results, &[12]);
-        reader.search_no_score(&create_query_for_test("今年", "MULTILINGUAL_V1"), &mut results)?;
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "今年".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
         assert_doc_ids_eq(&results, &[6]);
-        reader.search_no_score(&create_query_for_test("报道图片", "MULTILINGUAL_V1"), &mut results)?;
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "报道图片".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
         assert_doc_ids_eq(&results, &[4]);
-        reader.search_no_score(&create_query_for_test("中国年", "MULTILINGUAL_V1"), &mut results)?;
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "中国年".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
         assert_doc_ids_eq(&results, &[1, 9, 12]);
 
         Ok(())
