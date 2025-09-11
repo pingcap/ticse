@@ -287,6 +287,8 @@ impl<W: Write> PackedFileBuilder<W> {
     }
 
     /// Sets the Tantivy index data for the current logical partition.
+    /// Index data is supposed to be built by `clara_fts::IndexWriterInMemory`
+    /// or `clara_fts::IndexWriterOnDisk`.
     pub fn set_tantivy_index(&mut self, data: &[u8]) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before setting index data.");

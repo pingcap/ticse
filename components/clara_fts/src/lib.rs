@@ -20,6 +20,9 @@ extern crate test;
 
 mod tantivy_compat;
 
+mod query;
+pub use query::*;
+
 mod directory;
 pub use directory::*;
 mod index_writer;
@@ -31,3 +34,6 @@ pub use tokenizer::*;
 
 mod brute_searcher;
 pub use brute_searcher::*;
+
+/// Body field. This is the only field we use.
+const FIELD_BODY: tantivy::schema::Field = tantivy::schema::Field::from_field_id(0);

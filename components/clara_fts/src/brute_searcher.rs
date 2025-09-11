@@ -249,7 +249,8 @@ mod tests {
         let buffer = index_writer.finalize()?;
         let index_reader = crate::IndexReader::new_memory(buffer)?;
         let mut results = Vec::new();
-        index_reader.search_no_score(query, &crate::BitmapFilter::all_match(), &mut results)?;
+        let query_obj = crate::Query::new_no_score(query, "STANDARD_V1")?;
+        index_reader.search_no_score(&query_obj, &mut results)?;
         Ok(!results.is_empty())
     }
 
@@ -328,7 +329,8 @@ mod tests {
         let buffer = index_writer.finalize()?;
         let index_reader = crate::IndexReader::new_memory(buffer)?;
         let mut results_index = Vec::new();
-        index_reader.search_scored(query, &crate::BitmapFilter::all_match(), &mut results_index)?;
+        let query_obj = crate::Query::new_with_score(query, "STANDARD_V1")?;
+        index_reader.search_scored(&query_obj, &mut results_index)?;
 
         let mut searcher = BruteScoredSearcher::new("STANDARD_V1", query)?;
         for doc in SCORE_SAMPLE_DOCS {
@@ -454,14 +456,10 @@ mod benches {
         let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
 
         let mut results = Vec::new();
+        let query_obj = crate::Query::new_with_score("sewing machine", "STANDARD_V1").unwrap();
+
         b.iter(|| {
-            idx_reader
-                .search_scored(
-                    "sewing machine",
-                    &crate::BitmapFilter::all_match(),
-                    &mut results,
-                )
-                .unwrap();
+            idx_reader.search_scored(&query_obj, &mut results).unwrap();
             let matches = results.len();
             black_box(matches);
             assert_eq!(4, matches);
@@ -474,6 +472,8 @@ mod benches {
         let data = prepare_bench_data();
 
         let mut results = Vec::new();
+        let query_obj = crate::Query::new_with_score("sewing machine", "STANDARD_V1").unwrap();
+
         b.iter(|| {
             let mut idx_writer = crate::index_writer::TantivyIndexWriter::new(
                 "STANDARD_V1",
@@ -485,13 +485,7 @@ mod benches {
             }
             let idx = idx_writer.finalize().unwrap();
             let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
-            idx_reader
-                .search_scored(
-                    "sewing machine",
-                    &crate::BitmapFilter::all_match(),
-                    &mut results,
-                )
-                .unwrap();
+            idx_reader.search_scored(&query_obj, &mut results).unwrap();
             let matches = results.len();
             black_box(matches);
             assert_eq!(4, matches);
