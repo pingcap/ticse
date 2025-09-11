@@ -93,8 +93,6 @@ async fn test_finish_handle_block() -> Result<()> {
 
     // Verify the handle_block_offsets array
     let handle_block_offsets = &handle_index_block.handle_block_offsets;
-    println!("Handle block offsets count: {}", handle_block_offsets.len());
-    println!("Handle block offsets: {:?}", handle_block_offsets);
 
     // Since we added 100,000 PKs, each approximately 17 bytes, plus overhead,
     // the total data size is approximately 1.7MB. Therefore, multiple handle blocks
@@ -144,11 +142,6 @@ async fn test_finish_handle_block() -> Result<()> {
             block_size
         );
     }
-
-    println!(
-        "Successfully verified {} handle blocks",
-        handle_block_offsets.len()
-    );
 
     Ok(())
 }
@@ -234,9 +227,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         (50i64, "large positive"),
     ];
 
-    for (handle_value, description) in test_cases {
-        println!("Testing {} handle: {}", description, handle_value);
-
+    for (handle_value, _description) in test_cases {
         let result = dedicated_file
             .has_newer_version_int(handle_value, 40, 100)
             .await?;
@@ -246,9 +237,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
     // Test boundary cases
     let boundary_cases = vec![(-75i64, "minimum value"), (74i64, "maximum value")];
 
-    for (handle_value, description) in boundary_cases {
-        println!("Testing boundary case {}: {}", description, handle_value);
-
+    for (handle_value, _description) in boundary_cases {
         let result = dedicated_file
             .has_newer_version_int(handle_value, 40, 100)
             .await?;
@@ -258,19 +247,13 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
     // Test out-of-range cases
     let out_of_range_cases = vec![(-1000i64, "below minimum"), (1000i64, "above maximum")];
 
-    for (handle_value, description) in out_of_range_cases {
-        println!(
-            "Testing out-of-range case {}: {}",
-            description, handle_value
-        );
-
+    for (handle_value, _description) in out_of_range_cases {
         let result = dedicated_file
             .has_newer_version_int(handle_value, 40, 100)
             .await?;
         assert!(!result);
     }
 
-    println!("🎉 All mixed negative/positive integer handle tests passed!");
     Ok(())
 }
 
