@@ -14,14 +14,11 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 
 /// IndexReader reads index file for full text searching.
 pub struct IndexReader {
     index_reader: tantivy::IndexReader,
-    query_tokenizer: tantivy::tokenizer::TextAnalyzer,
-
-    field_body: tantivy::schema::Field,
 }
 
 impl IndexReader {
@@ -34,30 +31,13 @@ impl IndexReader {
     pub fn from_tantivy_index(index: tantivy::Index) -> Result<Self> {
         let index_reader = index.reader()?;
         let schema = index.schema();
-        let field_body = schema.get_field("body")?;
-
-        let tokenizer = {
-            let name = {
-                let field_body_type = schema.get_field_entry(field_body).field_type();
-                if let tantivy::schema::FieldType::Str(body_option) = field_body_type {
-                    let options = body_option
-                        .get_indexing_options()
-                        .ok_or_else(|| anyhow!("Unexpected field body not indexed"))?;
-                    options.tokenizer()
-                } else {
-                    bail!("Unexpected field type for body");
-                }
-            };
-            crate::tokenizer::TOKENIZERS
-                .get(name)
-                .ok_or_else(|| anyhow!("Tokenizer not found: {}", name))?
-        };
-
-        Ok(Self {
-            index_reader,
-            query_tokenizer: tokenizer,
-            field_body,
-        })
+        {
+            let field_body = schema.get_field("body")?;
+            if field_body.field_id() != crate::FIELD_BODY.field_id() {
+                bail!("Unexpected field id for body");
+            }
+        }
+        Ok(Self { index_reader })
     }
 
     /// Creates a new `IndexReader` from index file.
@@ -74,6 +54,12 @@ impl IndexReader {
         Self::new(directory)
     }
 
+    /// Creates a new `IndexReader` from a byte buffer which holds the index.
+    pub fn new_bytes(index_buffer: bytes::Bytes) -> Result<Self> {
+        let directory = crate::MergedFileAsDirectory::from_bytes(index_buffer)?;
+        Self::new(directory)
+    }
+
     /// Returns the stored content for a doc id.
     pub fn get(&self, doc_id: u32, result: &mut String) -> Result<()> {
         // TODO: Performance is not measured, possibly need to improve.
@@ -81,7 +67,7 @@ impl IndexReader {
         let searcher = self.index_reader.searcher();
         let doc = searcher.doc::<tantivy::TantivyDocument>(tantivy::DocAddress::new(0, doc_id))?;
         let value = doc
-            .get_first(self.field_body)
+            .get_first(crate::FIELD_BODY)
             .ok_or_else(|| anyhow::anyhow!("No value for doc_id={}", doc_id))?;
         match value {
             tantivy::schema::OwnedValue::Str(s) => {
@@ -100,44 +86,23 @@ impl IndexReader {
         Ok(result)
     }
 
-    /// Build a "Should" boolean query for the given query string.
-    /// Unlike query parser, for texts like "我失败了" (after segmentation
-    /// 我/失败/了), it's semantic is "我" OR "失败" OR "了", while in the
-    /// Tantivy's query parser it will be "我" AND "失败" AND "了", which is not
-    /// what we want.
-    ///
-    /// // TODO: Extract into a standalone function so that the query can be
-    /// reused for different segments.
-    fn build_query(&self, query: &str) -> Result<Box<dyn tantivy::query::Query + 'static>> {
-        use tantivy::query::*;
-        let mut tokenizer = self.query_tokenizer.clone();
-        let mut token_stream = tokenizer.token_stream(query);
-        let mut subqueries = vec![];
-        token_stream.process(&mut |token| {
-            let term = tantivy::Term::from_field_text(self.field_body, &token.text);
-            let term_query = TermQuery::new(term, tantivy::schema::IndexRecordOption::WithFreqs);
-            let boxed: Box<dyn Query + 'static> = Box::new(term_query);
-            subqueries.push((Occur::Should, boxed));
-        });
-        let query = BooleanQuery::new(subqueries);
-        Ok(Box::new(query))
+    /// Searches the index for documents matching the query.
+    /// If the document is not matching at all, it will not be returned.
+    /// The returned documents do not have a pre-defined order.
+    pub fn search(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
+        match query.info().get_query_type() {
+            tipb::FtsQueryType::FtsQueryTypeNoScore => self.search_no_score(query, results),
+            tipb::FtsQueryType::FtsQueryTypeWithScore => self.search_scored(query, results),
+            _ => bail!("Unsupported query type {:?}", query.info().get_query_type()),
+        }
     }
 
     /// Searches the index for documents matching the query without scoring.
     /// If the document is not matching at all, it will not be returned.
     /// The returned documents do not have a pre-defined order.
     ///
-    /// Parameters use simple primitive types for FFI compatibility.
-    ///
-    /// # Arguments
-    ///
-    /// * `filter_bitmap` - Filter each result.
-    pub fn search_no_score(
-        &self,
-        query: &str,
-        filter: &BitmapFilter<'_>,
-        results: &mut Vec<u32>,
-    ) -> Result<()> {
+    /// The returned score field is always 1.0.
+    fn search_no_score(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
         results.clear();
 
         let searcher = self.index_reader.searcher();
@@ -146,21 +111,12 @@ impl IndexReader {
             bail!("Expected 1 segment, got {}", segment_readers.len());
         }
 
-        if !filter.match_all {
-            let docs_in_segment = segment_readers[0].max_doc();
-            if (docs_in_segment as usize) != filter.match_partial.len() {
-                bail!(
-                    "Invalid bitmap filter, expected length {}, got {}",
-                    docs_in_segment,
-                    filter.match_partial.len()
-                );
-            }
-        }
-
-        let query = self.build_query(query)?;
-        let weight = query.weight(tantivy::query::EnableScoring::disabled_from_searcher(
-            &searcher,
-        ))?;
+        let weight =
+            query
+                .tantivy_query()
+                .weight(tantivy::query::EnableScoring::disabled_from_searcher(
+                    &searcher,
+                ))?;
 
         // Note: We use a different impl compare as the simple one to allow early stop:
         //     weight.for_each_no_score(&segment_readers[0], &mut |docs| {
@@ -169,28 +125,16 @@ impl IndexReader {
         let mut docset = weight.scorer(&segment_readers[0], 1.0)?;
         results.reserve(docset.size_hint() as usize);
 
-        if filter.match_all {
-            // Fast path, no filtering is applied
-            let mut buffer = [0u32; tantivy::COLLECT_BLOCK_BUFFER_LEN];
-            loop {
-                let filled_n = docset.fill_buffer(&mut buffer);
-                results.extend_from_slice(&buffer[..filled_n]);
-                if filled_n < tantivy::COLLECT_BLOCK_BUFFER_LEN {
-                    break;
-                }
+        loop {
+            let docid = docset.doc();
+            if docid == tantivy::TERMINATED {
+                break;
             }
-        } else {
-            // Slow path: filter rows one by one
-            loop {
-                let docid = docset.doc();
-                if docid == tantivy::TERMINATED {
-                    break;
-                }
-                if filter.match_partial[docid as usize] > 0 {
-                    results.push(docid);
-                }
-                docset.advance();
-            }
+            results.push(ScoredResult {
+                doc_id: docid,
+                score: 1.0,
+            });
+            docset.advance();
         }
 
         Ok(())
@@ -200,20 +144,9 @@ impl IndexReader {
     /// If the document is not matching at all, it will not be returned.
     /// The returned documents do not have a pre-defined order.
     ///
-    /// Parameters use simple primitive types for FFI compatibility.
-    ///
     /// TODO: This function should be improved to not return scores, but return
     /// score primitives so that the caller could join multiple scores.
-    ///
-    /// # Arguments
-    ///
-    /// * `filter_bitmap` - Filter each result.
-    pub fn search_scored(
-        &self,
-        query: &str,
-        filter: &BitmapFilter<'_>,
-        results: &mut Vec<ScoredResult>,
-    ) -> Result<()> {
+    fn search_scored(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
         results.clear();
 
         let searcher = self.index_reader.searcher();
@@ -222,51 +155,26 @@ impl IndexReader {
             bail!("Expected 1 segment, got {}", segment_readers.len());
         }
 
-        if !filter.match_all {
-            let docs_in_segment = segment_readers[0].max_doc();
-            if (docs_in_segment as usize) != filter.match_partial.len() {
-                bail!(
-                    "Invalid bitmap filter, expected length {}, got {}",
-                    docs_in_segment,
-                    filter.match_partial.len()
-                );
-            }
-        }
-
-        let query = self.build_query(query)?;
-        let weight = query.weight(tantivy::query::EnableScoring::enabled_from_searcher(
-            &searcher,
-        ))?;
+        let weight =
+            query
+                .tantivy_query()
+                .weight(tantivy::query::EnableScoring::enabled_from_searcher(
+                    &searcher,
+                ))?;
 
         let mut docset = weight.scorer(&segment_readers[0], 1.0)?;
         results.reserve(docset.size_hint() as usize);
 
-        if filter.match_all {
-            loop {
-                let docid = docset.doc();
-                if docid == tantivy::TERMINATED {
-                    break;
-                }
-                results.push(ScoredResult {
-                    doc_id: docid,
-                    score: docset.score(),
-                });
-                docset.advance();
+        loop {
+            let docid = docset.doc();
+            if docid == tantivy::TERMINATED {
+                break;
             }
-        } else {
-            loop {
-                let docid = docset.doc();
-                if docid == tantivy::TERMINATED {
-                    break;
-                }
-                if filter.match_partial[docid as usize] > 0 {
-                    results.push(ScoredResult {
-                        doc_id: docid,
-                        score: docset.score(),
-                    });
-                }
-                docset.advance();
-            }
+            results.push(ScoredResult {
+                doc_id: docid,
+                score: docset.score(),
+            });
+            docset.advance();
         }
 
         Ok(())
@@ -279,7 +187,7 @@ pub struct BitmapFilter<'a> {
     pub match_partial: &'a [u8],
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ScoredResult {
     pub doc_id: u32,
     pub score: f32,
@@ -308,7 +216,15 @@ mod tests {
     use paste::paste;
 
     use super::*;
-    use crate::{IndexWriterInMemory, IndexWriterOnDisk};
+    use crate::{
+        query::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo},
+        IndexWriterInMemory, IndexWriterOnDisk,
+    };
+
+    fn assert_doc_ids_eq(results: &[ScoredResult], expected_doc_ids: &[u32]) {
+        let doc_ids: Vec<u32> = results.iter().map(|r| r.doc_id).collect();
+        assert_eq!(doc_ids, expected_doc_ids);
+    }
 
     macro_rules! write_read_test {
         ($test_name:ident, $get_writer:ident, $finalize:ident, $body:expr) => {
@@ -360,13 +276,38 @@ mod tests {
         // normalization, tokenization, etc.
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score("popular", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![0]);
-        reader.search_no_score("people", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![1]);
-        reader.search_no_score("can", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![0, 3]);
-        reader.search_no_score("furina", &BitmapFilter::all_match(), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[0]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "people".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[1]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[0, 3]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "furina".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
 
         assert_eq!(
@@ -403,13 +344,38 @@ mod tests {
         // normalization, tokenization, etc.
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score("popular", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![0]);
-        reader.search_no_score("people", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![2]);
-        reader.search_no_score("can", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![0, 6]);
-        reader.search_no_score("furina", &BitmapFilter::all_match(), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[0]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "people".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[2]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[0, 6]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "furina".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
 
         assert_eq!(
@@ -437,7 +403,14 @@ mod tests {
         let w = get_writer()?;
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score("popular", &BitmapFilter::all_match(), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
     });
 
@@ -454,13 +427,31 @@ mod tests {
         // Empty query should not match any document.
         let reader = finalize(w)?;
         let mut results = Vec::new();
-        reader.search_no_score("", &BitmapFilter::all_match(), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
 
-        reader.search_no_score("  ", &BitmapFilter::all_match(), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "  ".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
 
-        reader.search_no_score("foobar", &BitmapFilter::all_match(), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "foobar".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
     });
 
@@ -474,12 +465,14 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        reader.search_no_score(
-            "can",
-            &BitmapFilter::partial_match(&[0, 1, 0, 1]),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
-        assert_eq!(results, vec![3]);
+        assert_doc_ids_eq(&results, &[0, 3]);
     });
 
     write_read_test!(test_filter_partial_match_with_null, get_writer, finalize, {
@@ -496,33 +489,14 @@ mod tests {
         let reader = finalize(w)?;
 
         let mut results = Vec::new();
-        reader.search_no_score(
-            "can",
-            &BitmapFilter::partial_match(&[1, 1, 0, 0, 0, 0, 0, 0]),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
-        assert!(results.is_empty());
-
-        reader.search_no_score(
-            "can",
-            &BitmapFilter::partial_match(&[1, 1, 1, 0, 0, 0, 0, 0]),
-            &mut results,
-        )?;
-        assert_eq!(results, vec![2]);
-
-        reader.search_no_score(
-            "can",
-            &BitmapFilter::partial_match(&[1, 1, 1, 0, 1, 1, 1, 0]),
-            &mut results,
-        )?;
-        assert_eq!(results, vec![2]);
-
-        reader.search_no_score(
-            "can",
-            &BitmapFilter::partial_match(&[1, 1, 1, 0, 0, 0, 0, 1]),
-            &mut results,
-        )?;
-        assert_eq!(results, vec![2, 7]);
+        assert_doc_ids_eq(&results, &[2, 7]);
     });
 
     write_read_test!(test_filter_none_match, get_writer, finalize, {
@@ -535,12 +509,14 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        reader.search_no_score(
-            "can",
-            &BitmapFilter::partial_match(&[0, 0, 0, 0]),
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
             &mut results,
         )?;
-        assert!(results.is_empty());
+        assert_doc_ids_eq(&results, &[0, 3]);
     });
 
     write_read_test!(test_filter_all_match, get_writer, finalize, {
@@ -553,8 +529,14 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        reader.search_no_score("can", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![0, 3]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[0, 3]);
     });
 
     write_read_test!(test_filter_partial_match_length, get_writer, finalize, {
@@ -564,14 +546,15 @@ mod tests {
         let reader = finalize(w)?;
         let mut results = Vec::new();
 
-        let r = reader.search_no_score("can", &BitmapFilter::partial_match(&[]), &mut results);
-        assert!(r.is_err());
-
-        let r = reader.search_no_score("can", &BitmapFilter::partial_match(&[0]), &mut results);
+        let r = reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "can".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        );
         assert!(r.is_ok());
-
-        let r = reader.search_no_score("can", &BitmapFilter::partial_match(&[0, 0]), &mut results);
-        assert!(r.is_err());
+        assert_doc_ids_eq(&results, &[0]);
     });
 
     write_read_test!(
@@ -583,27 +566,20 @@ mod tests {
             w.add_null()?;
             w.add_document("Being too popular can be such a hassle")?;
 
-            // There are 2 documents including the null, so the filter length should be 2.
+            // There are 2 documents including the null.
 
             let reader = finalize(w)?;
             let mut results = Vec::new();
 
-            let r = reader.search_no_score("can", &BitmapFilter::partial_match(&[]), &mut results);
-            assert!(r.is_err());
-
-            let r = reader.search_no_score("can", &BitmapFilter::partial_match(&[0]), &mut results);
-            assert!(r.is_err());
-
-            let r =
-                reader.search_no_score("can", &BitmapFilter::partial_match(&[0, 0]), &mut results);
-            assert!(r.is_ok());
-
-            let r = reader.search_no_score(
-                "can",
-                &BitmapFilter::partial_match(&[0, 0, 0]),
+            let r = reader.search(
+                &make_unscored_query(&PlainFtsQueryInfo {
+                    query: "can".to_string(),
+                    ..Default::default()
+                }),
                 &mut results,
             );
-            assert!(r.is_err());
+            assert!(r.is_ok());
+            assert_doc_ids_eq(&results, &[1]);
         }
     );
 
@@ -647,7 +623,13 @@ mod tests {
         let reader = finalize(w)?;
         let mut r = Vec::new();
 
-        reader.search_scored("machine learning", &BitmapFilter::all_match(), &mut r)?;
+        reader.search(
+            &make_scored_query(&PlainFtsQueryInfo {
+                query: "machine learning".to_string(),
+                ..Default::default()
+            }),
+            &mut r,
+        )?;
         r.sort_by_key(|result| OrderedFloat(-result.score));
         let rows = r.iter().map(|result| result.doc_id).collect::<Vec<_>>();
         assert_eq!(rows, vec![2, 0, 6, 1, 3, 4, 5, 9]);
@@ -661,32 +643,16 @@ mod tests {
         let reader = finalize(w)?;
         let mut r = Vec::new();
 
-        reader.search_scored(
-            "machine learning",
-            &BitmapFilter::partial_match(&[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        reader.search(
+            &make_scored_query(&PlainFtsQueryInfo {
+                query: "machine learning".to_string(),
+                ..Default::default()
+            }),
             &mut r,
         )?;
         r.sort_by_key(|result| OrderedFloat(-result.score));
         let rows = r.iter().map(|result| result.doc_id).collect::<Vec<_>>();
         assert_eq!(rows, vec![2, 0, 6, 1, 3, 4, 5, 9]);
-
-        reader.search_scored(
-            "machine learning",
-            &BitmapFilter::partial_match(&[0, 0, 0, 1, 1, 1, 1, 1, 1, 1]),
-            &mut r,
-        )?;
-        r.sort_by_key(|result| OrderedFloat(-result.score));
-        let rows = r.iter().map(|result| result.doc_id).collect::<Vec<_>>();
-        assert_eq!(rows, vec![6, 3, 4, 5, 9]);
-
-        reader.search_scored(
-            "machine learning",
-            &BitmapFilter::partial_match(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            &mut r,
-        )?;
-        r.sort_by_key(|result| OrderedFloat(-result.score));
-        let rows = r.iter().map(|result| result.doc_id).collect::<Vec<_>>();
-        assert!(rows.is_empty());
     });
 
     #[test]
@@ -730,10 +696,23 @@ mod tests {
 
         let reader = IndexReader::new_mmap(dir_guard.path().join("test.index").to_str().unwrap())?;
         let mut results = Vec::new();
-        reader.search_no_score("popular", &BitmapFilter::all_match(), &mut results)?;
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "popular".to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         assert!(results.is_empty());
-        reader.search_no_score("people", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![0]);
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "people".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert_doc_ids_eq(&results, &[0]);
 
         Ok(())
     }
@@ -770,16 +749,36 @@ mod tests {
         let reader = IndexReader::new_memory(w.finalize()?)?;
 
         let mut results = Vec::new();
-        reader.search_no_score("中国", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![1, 9]);
-        reader.search_no_score("年", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![12]);
-        reader.search_no_score("今年", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![6]);
-        reader.search_no_score("报道图片", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![4]);
-        reader.search_no_score("中国年", &BitmapFilter::all_match(), &mut results)?;
-        assert_eq!(results, vec![1, 9, 12]);
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "中国".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
+        assert_doc_ids_eq(&results, &[1, 9]);
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "年".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
+        assert_doc_ids_eq(&results, &[12]);
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "今年".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
+        assert_doc_ids_eq(&results, &[6]);
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "报道图片".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
+        assert_doc_ids_eq(&results, &[4]);
+        reader.search(&make_unscored_query(&PlainFtsQueryInfo {
+            query: "中国年".to_string(),
+            tokenizer: "MULTILINGUAL_V1".to_string(),
+            ..Default::default()
+        }), &mut results)?;
+        assert_doc_ids_eq(&results, &[1, 9, 12]);
 
         Ok(())
     }

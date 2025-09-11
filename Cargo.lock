@@ -1328,6 +1328,7 @@ name = "clara_fts"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "bytes",
  "charabia",
  "fastrand 2.3.0",
  "flate2",
@@ -1343,6 +1344,7 @@ dependencies = [
  "tantivy",
  "tantivy-tokenizer-api",
  "tempfile",
+ "tipb",
 ]
 
 [[package]]

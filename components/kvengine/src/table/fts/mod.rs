@@ -3,7 +3,7 @@
 mod cache;
 mod dedicated_file;
 mod layer;
-mod packedfile;
+mod packed_file;
 
 #[cfg(test)]
 mod test_util;
@@ -11,4 +11,4 @@ mod test_util;
 pub use cache::*;
 pub use dedicated_file::*;
 pub use layer::*;
-pub use packedfile::*;
+pub use packed_file::*;

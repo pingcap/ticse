@@ -637,9 +637,7 @@ struct PackedFileLpCore {
 
     pk_filter: BinaryFuse8, // The underlying storage is still entry_data, sharing same lifecycle.
 
-    #[allow(unused)]
     tantivy_index_data: Bytes,
-    // tantivy_index_cache: TtlCache<clara_fts::IndexReader>,
 }
 
 impl PackedFileLp {
@@ -771,6 +769,11 @@ impl PackedFileLp {
     /// Returns whether the primary key is int.
     pub fn is_pk_int(&self) -> bool {
         self.0.is_pk_int
+    }
+
+    /// Returns the Tantivy index data of this LogicalPartition.
+    pub fn tantivy_index_data(&self) -> &Bytes {
+        &self.0.tantivy_index_data
     }
 
     /// Returns the approximate memory size of this LP.

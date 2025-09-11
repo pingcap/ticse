@@ -13,6 +13,9 @@ use xorf::BinaryFuse8;
 use super::PackedFileFooter;
 use crate::{codecutil::next_aligned_offset, table::ChecksumType};
 
+#[cfg(not(target_endian = "little"))]
+compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
+
 /// Options for building a `PackedFile`.
 pub struct PackedFileBuilderOptions {
     /// The target size of data blocks. A block can be larger if a single
@@ -287,6 +290,8 @@ impl<W: Write> PackedFileBuilder<W> {
     }
 
     /// Sets the Tantivy index data for the current logical partition.
+    /// Index data is supposed to be built by `clara_fts::IndexWriterInMemory`
+    /// or `clara_fts::IndexWriterOnDisk`.
     pub fn set_tantivy_index(&mut self, data: &[u8]) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before setting index data.");

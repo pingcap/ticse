@@ -15,7 +15,7 @@
 use std::{fs, path::PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use tantivy::schema::{Field, Schema};
+use tantivy::schema::Schema;
 
 use crate::MergedFileFromDirectory;
 
@@ -23,7 +23,6 @@ static INDEX_IMMEDIATE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 pub struct TantivyIndexWriter {
     index_writer: tantivy::SingleSegmentIndexWriter,
-    field_body: Field,
 }
 
 impl TantivyIndexWriter {
@@ -42,20 +41,20 @@ impl TantivyIndexWriter {
                 )
                 .set_stored(), // TODO: No need to store
         );
+        if field_body.field_id() != crate::FIELD_BODY.field_id() {
+            bail!("Unexpected field id for body");
+        }
         let schema = schema_builder.build();
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(crate::tokenizer::TOKENIZERS.clone())
             .schema(schema)
             .single_segment_index_writer(dir, 32_000_000_000)?;
-        Ok(Self {
-            index_writer,
-            field_body,
-        })
+        Ok(Self { index_writer })
     }
 
     pub fn add_document(&mut self, body: &str) -> Result<()> {
         self.index_writer
-            .add_document(tantivy::doc!( self.field_body => body ))?;
+            .add_document(tantivy::doc!(crate::FIELD_BODY => body))?;
         Ok(())
     }
 
