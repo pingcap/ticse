@@ -54,8 +54,11 @@ fn raw_key_for_entry(entry: &TxnEntry) -> Vec<u8> {
     match entry {
         TxnEntry::Commit { .. } => entry.to_key().unwrap().into_raw().unwrap(),
         TxnEntry::Prewrite {
-            lock: (raw_key, _), ..
-        } => raw_key.clone(),
+            lock: (lock_key, _),
+            ..
+        } => Key::from_encoded_slice(lock_key.as_slice())
+            .into_raw()
+            .unwrap(),
     }
 }
 
@@ -170,6 +173,7 @@ fn to_sorted_sets_from_seq(actual_seqs: &HashMap<Vec<u8>, SeqAgg>) -> HashMap<Ve
 
 // Shared verification: compare sets (commit/prewrite) and, optionally, verify
 // per-key commit sequence (newest->oldest) and old_value semantics.
+#[track_caller]
 fn verify_scan(
     actual_seqs: &HashMap<Vec<u8>, SeqAgg>,
     expected_sets: &HashMap<Vec<u8>, EntryAgg>,
