@@ -194,7 +194,7 @@ pub(crate) struct Proposal {
     pub must_pass_epoch_check: bool,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct ApplyMsgs {
     pub(crate) msgs: Vec<ApplyMsg>,
 }
@@ -208,10 +208,6 @@ impl ApplyMsgs {
             ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
             _ => None,
         }
-    }
-
-    pub fn msgs(&self) -> &[ApplyMsg] {
-        &self.msgs
     }
 }
 
@@ -355,7 +351,7 @@ impl Applier {
         self.apply_state
     }
 
-    fn tag(&self) -> PeerTag {
+    pub(crate) fn tag(&self) -> PeerTag {
         let id_ver = RegionIdVer::new(self.region.id, self.region.get_region_epoch().version);
         PeerTag::new(self.peer.store_id, id_ver)
     }

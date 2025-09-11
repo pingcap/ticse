@@ -120,7 +120,7 @@ impl PeerMsg {
 }
 
 #[derive(Debug)]
-pub enum ApplyMsg {
+pub(crate) enum ApplyMsg {
     Apply(MsgApply),
     Registration(MsgRegistration),
     PendingSplit(kvenginepb::ChangeSet),
@@ -155,27 +155,6 @@ pub enum ApplyMsg {
     },
     ResumeTxnFile(u64 /* commit index */),
     TriggerRefreshShardStates,
-}
-
-impl ApplyMsg {
-    pub fn region_id(&self) -> Option<u64> {
-        match self {
-            ApplyMsg::Apply(_) => None,
-            ApplyMsg::Registration(m) => Some(m.region.id),
-            ApplyMsg::PendingSplit(cs) => Some(cs.shard_id),
-            ApplyMsg::ApplyChangeSet(cs) => Some(cs.shard_id),
-            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.shard_id),
-            ApplyMsg::PrepareMerge => None,
-            ApplyMsg::PrepareCommitMerge { .. } => None,
-            ApplyMsg::ResumeCommitMerge { .. } => None,
-            ApplyMsg::PrepareRollbackMerge(_) => None,
-            ApplyMsg::UnsafeDestroy { region_id } => Some(*region_id),
-            ApplyMsg::CheckSwitchMemTable { region_id } => Some(*region_id),
-            ApplyMsg::PrepareTxnFile { .. } => None,
-            ApplyMsg::ResumeTxnFile(_) => None,
-            ApplyMsg::TriggerRefreshShardStates => None,
-        }
-    }
 }
 
 pub enum StoreMsg {

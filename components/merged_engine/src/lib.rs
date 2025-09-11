@@ -453,7 +453,7 @@ impl MergedEngine {
                         .unwrap_or_default();
                 let region_version = region_state.get_region().get_region_epoch().get_version();
                 let tag = ShardTag::new(store.store_id, IdVer::new(region_id, region_version));
-                info!(
+                debug!(
                     "{} recover_from_backup: new_region: {:?}",
                     tag,
                     region_state.get_region()
@@ -576,6 +576,11 @@ impl MergedEngine {
                 continue;
             }
             let region_state = rfstore::store::load_last_peer_state(merged_raft, peer_id).unwrap();
+            debug!(
+                "{} recover_from_merged_raft_engine: new_region: {:?}",
+                ShardTag::from_region(None, region_state.get_region()),
+                region_state.get_region(),
+            );
             let region_version = region_state.get_region().get_region_epoch().get_version();
             let raft_state =
                 rfstore::store::load_peer_raft_state(merged_raft, peer_id, region_version).unwrap();
@@ -583,15 +588,6 @@ impl MergedEngine {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
                     .unwrap_or_default();
-            let tag = ShardTag::new(
-                merged_raft.get_engine_id(),
-                IdVer::from_region(region_state.get_region()),
-            );
-            info!(
-                "{} recover_from_merged_raft_engine: new_region: {:?}",
-                tag,
-                region_state.get_region()
-            );
             let region_progress = region_progresses
                 .entry(region_id)
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
@@ -784,19 +780,16 @@ impl MergedEngine {
                             info!("{} update_wal: no peer state in wb", tag);
                             continue;
                         };
+                        debug!(
+                            "{} update_wal: new_region: {:?}",
+                            ShardTag::from_region(None, region_local_state.get_region()),
+                            region_local_state.get_region(),
+                        );
+
                         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
                             region_local_state.get_region().get_start_key(),
                         )
                         .unwrap_or_default();
-                        let tag = ShardTag::new(
-                            store_id,
-                            IdVer::from_region(region_local_state.get_region()),
-                        );
-                        info!(
-                            "{} update_wal: new_region: {:?}",
-                            tag,
-                            region_local_state.get_region()
-                        );
                         e.insert(RegionProgress::new(keyspace_id, region_id))
                     }
                 };
@@ -882,11 +875,7 @@ impl MergedEngine {
         };
         let updated_regions: Vec<u64> = self.updated_regions.drain().collect();
         self.sync_merged_for_regions(&mut ctx, &updated_regions)?;
-        self.handle_prepared_msgs(
-            PeerTag::new(self.merged_store_id(), RegionIdVer::new(0, 0)),
-            &mut ctx,
-        );
-        self.check_dropped_apply_msgs(&ctx.apply_msgs);
+        self.handle_prepared_msgs(&mut ctx);
         self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
         self.destroy_regions(&mut ctx);
         if !ctx.raft_wb.is_empty() {
@@ -956,7 +945,7 @@ impl MergedEngine {
         let progress = self.region_progresses.get_mut(&updated_region).unwrap();
         let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
         let high: u64 = progress.commit_index + 1;
-        info!("{} sync_merged: {} -> {}", tag, low, high);
+        debug!("{} sync_merged: {} -> {}", tag, low, high);
         if low >= high {
             return Ok(SyncRegionResult::Finished);
         }
@@ -1072,7 +1061,7 @@ impl MergedEngine {
         let shard = self.kv.get_shard(updated_region);
         if shard.is_none() {
             // shard is not in the keyspace range, skip apply.
-            info!("{} sync_merged_for_regions: skip apply", tag);
+            debug!("{} sync_merged_for_regions: skip apply", tag);
             preprocessor.sync_region();
             return Ok(res);
         }
@@ -1084,7 +1073,7 @@ impl MergedEngine {
             .or_insert_with(|| Self::new_applier(&shard, preprocessor_ref, low - 1));
         ctx.build_apply_msg_for_replication(entries);
         ctx.pre_ctx
-            .handle_apply_msgs_for_replication(tag, applier, ctx.apply_ctx);
+            .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
         // We keep waiting for paused region because later region may depend on it.
         while applier.is_paused() {
             let msgs = if let Some(msgs) = ctx.prepared_msgs.remove(&updated_region) {
@@ -1111,15 +1100,14 @@ impl MergedEngine {
                 }
                 vec![(id, peer_msg)]
             };
-            Self::apply_prepared_msgs(tag, ctx, applier, msgs);
+            Self::apply_prepared_msgs(ctx, applier, msgs);
         }
-        // ctx.handle_apply_msgs_for_replication(tag, applier, apply_ctx);
         preprocessor.sync_region();
 
         Ok(res)
     }
 
-    fn handle_prepared_msgs(&mut self, tag: PeerTag, ctx: &mut SyncRegionsContext<'_>) {
+    fn handle_prepared_msgs(&mut self, ctx: &mut SyncRegionsContext<'_>) {
         let msg_count = self.peer_receiver.len();
         for _ in 0..msg_count {
             let (id, peer_msg) = self.peer_receiver.recv().unwrap();
@@ -1134,7 +1122,7 @@ impl MergedEngine {
             let Some(applier) = self.appliers.get_mut(&region_id) else {
                 continue;
             };
-            Self::apply_prepared_msgs(tag, ctx, applier, msgs);
+            Self::apply_prepared_msgs(ctx, applier, msgs);
         }
     }
 
@@ -1206,7 +1194,6 @@ impl MergedEngine {
     }
 
     fn apply_prepared_msgs(
-        tag: PeerTag,
         ctx: &mut SyncRegionsContext<'_>,
         applier: &mut Applier,
         msgs: Vec<(u64, Box<PeerMsg>)>,
@@ -1215,20 +1202,7 @@ impl MergedEngine {
             ctx.build_prepared_msg_for_replication(msg);
         }
         ctx.pre_ctx
-            .handle_apply_msgs_for_replication(tag, applier, ctx.apply_ctx);
-    }
-
-    fn check_dropped_apply_msgs(&self, apply_msgs: &ApplyMsgs) {
-        for msg in apply_msgs.msgs() {
-            if let Some(region_id) = msg.region_id() {
-                if let Some(shard) = self.kv.get_shard(region_id) {
-                    warn!("{} apply msg dropped: {:?}", shard.tag(), msg);
-                    debug_assert!(false);
-                    continue;
-                }
-            }
-            warn!("apply msg dropped: {:?}", msg; "store" => self.merged_store_id());
-        }
+            .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
     }
 }
 

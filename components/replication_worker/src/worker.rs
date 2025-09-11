@@ -443,7 +443,7 @@ impl ReplicationWorker {
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
-            Self::report_region_to_rep_pd_by_id(merged_store_id, &raft, &pd_client, region_id);
+            Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
         }
         let states = task_svc.get_states_mut();
         let req_body = match states.feeds.entry(changefeed_id) {
@@ -822,7 +822,6 @@ impl ReplicationWorker {
     ) {
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
-        let store_id = kv.get_engine_id();
         loop {
             let start = Instant::now();
             let keyspace_shards = kv.get_keyspace_shards(keyspace_id).unwrap_or_default();
@@ -838,12 +837,11 @@ impl ReplicationWorker {
                     continue;
                 };
                 let mut region = region_local_state.take_region();
-                let ori_region = region.clone();
-                let tag = ShardTag::new(store_id, IdVer::from_region(&region));
+                let tag = ShardTag::from_region(None, &region);
 
                 region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
                 region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
-                info!("{} report_region", tag; "region" => ?region, "ori" => ?ori_region);
+                debug!("{} report_region", tag; "region" => ?region);
 
                 let leader = region.get_peers()[0].clone();
                 let mut stats = RegionStat::default();
@@ -1056,7 +1054,6 @@ impl ReplicationWorker {
     }
 
     fn report_region_to_rep_pd_by_id(
-        store_id: u64,
         raft: &RfEngine,
         rep_pd_cli: &Arc<dyn PdClient>,
         region_id: u64,
@@ -1064,15 +1061,11 @@ impl ReplicationWorker {
         let Some(rep_region) = Self::get_region_for_rep(raft, region_id) else {
             return;
         };
-        Self::report_region_to_rep_pd(store_id, rep_pd_cli, rep_region);
+        Self::report_region_to_rep_pd(rep_pd_cli, rep_region);
     }
 
-    fn report_region_to_rep_pd(
-        store_id: u64,
-        rep_pd_cli: &Arc<dyn PdClient>,
-        region: metapb::Region,
-    ) {
-        let tag = ShardTag::new(store_id, IdVer::from_region(&region));
+    fn report_region_to_rep_pd(rep_pd_cli: &Arc<dyn PdClient>, region: metapb::Region) {
+        let tag = ShardTag::from_region(None, &region);
         info!("{} report_region_to_rep_pd: {:?}", tag, region);
         let leader = region.get_peers()[0].clone();
         let mut stats = RegionStat::default();
@@ -1347,7 +1340,7 @@ impl ReplicationWorker {
         let mut sink_err_requests: Vec<(RequestKey, cdc::Error)> = vec![];
 
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            info!("{} handle_applied: region delegate not found, skip", tag);
+            debug!("{} handle_applied: region delegate not found, skip", tag);
             return sink_err_requests;
         };
 
@@ -1442,16 +1435,11 @@ impl ReplicationWorker {
                 }
                 Some((_, Some(task_ctx))) => {
                     let pd_client = task_ctx.get_pd_client();
-                    Self::report_region_to_rep_pd(
-                        self.merged_store_id(),
-                        &pd_client,
-                        rep_region.clone(),
-                    );
+                    Self::report_region_to_rep_pd(&pd_client, rep_region.clone());
                     if admin.has_splits() {
                         let split = admin.get_splits();
                         for req in split.get_requests() {
                             Self::report_region_to_rep_pd_by_id(
-                                self.merged_store_id(),
                                 &raft,
                                 &pd_client,
                                 req.get_new_region_id(),

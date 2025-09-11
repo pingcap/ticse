@@ -1077,6 +1077,21 @@ impl ShardTag {
             id_ver: IdVer::new(req.shard_id, req.shard_ver),
         }
     }
+
+    // Get `engine_id` from first peer when it is None.
+    pub fn from_region(engine_id: Option<u64>, region: &kvproto::metapb::Region) -> Self {
+        let engine_id = engine_id.unwrap_or_else(|| {
+            region
+                .get_peers()
+                .first()
+                .map(|p| p.store_id)
+                .unwrap_or_default()
+        });
+        Self::new(
+            engine_id,
+            IdVer::new(region.id, region.get_region_epoch().version),
+        )
+    }
 }
 
 impl Display for ShardTag {
@@ -1115,10 +1130,6 @@ impl IdVer {
 
     pub fn from_change_set(cs: &kvenginepb::ChangeSet) -> Self {
         Self::new(cs.shard_id, cs.shard_ver)
-    }
-
-    pub fn from_region(region: &kvproto::metapb::Region) -> Self {
-        Self::new(region.id, region.get_region_epoch().version)
     }
 }
 
