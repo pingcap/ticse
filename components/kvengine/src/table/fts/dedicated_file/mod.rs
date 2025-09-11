@@ -10,7 +10,6 @@ use bytes::{Buf, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tikv_util::codec::number::NumberEncoder;
 use xorf::{BinaryFuse8, Filter};
 
 use crate::{
