@@ -927,7 +927,7 @@ impl ReplicationWorker {
         let security_mgr = self.ctx.pd.get_security_mgr();
         let mut epoch = store_progress.epoch;
         let mut start_off = store_progress.offset;
-        while epoch <= target.epoch {
+        while (epoch, start_off) < (target.epoch, target.offset) {
             let end_off = get_end_off(epoch);
             debug!("update_store_wal"; "store" => store_id, "epoch" => epoch,
                 "start" => start_off, "end" => end_off);
