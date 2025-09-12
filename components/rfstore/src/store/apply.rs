@@ -2798,10 +2798,12 @@ fn to_request(
             let user_meta = UserMeta::from_slice(user_meta);
             let has_default = entry.val_len >= u8::MAX as u32;
             if has_default {
+                let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+                key.extend_from_slice(entry.key(buf));
                 let mut default_req = Request::default();
                 let mut default_put_req = PutRequest::default();
-                let default_key =
-                    Key::from_raw(entry.key(buf)).append_ts(user_meta.start_ts.into());
+                let default_key = Key::from_raw(&key).append_ts(user_meta.start_ts.into());
+
                 default_put_req.set_key(default_key.into_encoded());
                 default_put_req.set_value(entry.value(buf).to_vec());
                 default_req.set_cmd_type(CmdType::Put);
