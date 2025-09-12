@@ -15,4 +15,32 @@ lazy_static! {
         &["status"]
     )
     .unwrap();
+
+    // Raft entry fetches categorized by kind: async, sync, fallback, invalid, unused
+    pub static ref RAFT_ENTRY_FETCHES_VEC: IntCounterVec = register_int_counter_vec!(
+        "rfstore_raft_entry_fetches_total",
+        "Number of raft entry fetches by type",
+        &["kind"]
+    )
+    .unwrap();
+
+    // Duration of async raft entry fetch tasks from schedule to result consumption
+    pub static ref RAFT_ENTRY_FETCH_TASK_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_raft_entry_fetch_task_duration_seconds",
+        "Duration of async raft entry fetch tasks",
+        vec![
+            0.001, 0.005, 0.01, 0.025, 0.05,
+            0.1, 0.25, 0.5, 1.0, 2.5,
+            5.0, 10.0
+        ]
+    )
+    .unwrap();
+
+    // Entry cache warm-up events: started/finished
+    pub static ref ENTRY_CACHE_WARMUP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "rfstore_entry_cache_warmup_total",
+        "Entry cache warm-up events",
+        &["status"] // started | finished
+    )
+    .unwrap();
 }

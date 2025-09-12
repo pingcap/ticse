@@ -50,6 +50,7 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
+    RaftlogFetched(crate::store::worker::FetchedLogs),
 }
 
 impl PeerMsg {
@@ -66,6 +67,16 @@ impl PeerMsg {
             PeerMsg::RaftCommand(cmd) => {
                 if cmd.request.has_custom_request() {
                     return cmd.request.get_custom_request().data.len();
+                }
+                0
+            }
+            PeerMsg::RaftlogFetched(res) => {
+                if let Ok(ents) = &res.logs.ents {
+                    let mut size = 0;
+                    for entry in ents.iter() {
+                        size += entry.data.len();
+                    }
+                    return size;
                 }
                 0
             }

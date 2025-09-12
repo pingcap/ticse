@@ -1,6 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Instant;
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -15,7 +17,7 @@ use protobuf::Message;
 use raft::{GetEntriesContext, Ready, StorageError};
 use raft_proto::{
     eraftpb,
-    eraftpb::{ConfState, HardState},
+    eraftpb::{ConfState, HardState, Entry},
 };
 use raft_serverpb::RegionLocalState;
 use raftstore::store::{util, util::conf_state_from_region};
@@ -23,11 +25,12 @@ use rfengine::{
     self, raft_state_key, region_state_key, KV_ENGINE_META_KEY, RAFT_STATE_KEY_BYTE,
     RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX,
 };
-use tikv_util::{box_err, debug, info};
+use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
 
 use crate::{
     errors::*,
     store::{
+        worker::ReadTask,
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
         TERM_KEY,
     },
@@ -49,6 +52,43 @@ pub const JOB_STATUS_CANCELLING: usize = 2;
 pub const JOB_STATUS_CANCELLED: usize = 3;
 pub const JOB_STATUS_FINISHED: usize = 4;
 pub const JOB_STATUS_FAILED: usize = 5;
+
+/// Result of an async raft log fetch operation, similar to raftstore's RaftlogFetchResult
+#[derive(PartialEq)]
+pub struct RaftlogFetchResult {
+    pub ents: raft::Result<Vec<Entry>>,
+    // because entries may be empty, so store the original low index that the task issued
+    pub low: u64,
+    // the original max size that the task issued
+    pub max_size: u64,
+    // if the ents hit max_size
+    pub hit_size_limit: bool,
+    // the times that async fetch have already tried
+    pub tried_cnt: usize,
+    // the term when the task issued
+    pub term: u64,
+}
+
+impl std::fmt::Debug for RaftlogFetchResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // avoid dumping entries content
+        f.debug_struct("RaftlogFetchResult")
+            .field("low", &self.low)
+            .field("max_size", &self.max_size)
+            .field("hit_size_limit", &self.hit_size_limit)
+            .field("tried_cnt", &self.tried_cnt)
+            .field("term", &self.term)
+            .finish()
+    }
+}
+
+/// State of async fetch request
+#[derive(Debug)]
+pub enum RaftlogFetchState {
+    // The Instant records the start time of the fetching.
+    Fetching(Instant),
+    Fetched(Box<RaftlogFetchResult>),
+}
 
 /// Possible status returned by `check_applying_snap`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,6 +147,12 @@ pub(crate) struct PeerStorage {
     /// requesting snapshot peers to set their progress to probe manually
     /// due to raft-rs's implementation.
     pub(crate) snapshot_not_ready_peers: RefCell<HashSet<u64>>,
+    
+    /// Read scheduler for async raft log fetching
+    read_scheduler: Scheduler<ReadTask>,
+    
+    /// Async fetch results storage
+    async_fetch_results: RefCell<HashMap<u64, RaftlogFetchState>>,
 }
 
 impl raft::Storage for PeerStorage {
@@ -135,20 +181,85 @@ impl raft::Storage for PeerStorage {
         low: u64,
         high: u64,
         max_size: impl Into<Option<u64>>,
-        _: GetEntriesContext,
+        context: GetEntriesContext,
     ) -> raft::Result<Vec<eraftpb::Entry>> {
         self.check_range(low, high)?;
         let mut ents = Vec::with_capacity((high - low) as usize);
         if low == high {
             return Ok(ents);
         }
+        
+        let max_size_bytes = max_size.into().map(|x| x as usize);
+        
+        // Check if async read is requested and possible
+        if context.can_async() {
+            // Check if this would require disk I/O by trying a quick fetch
+            let peer_id = self.peer_id;
+            match self.engines.raft.fetch_raft_entries_to(
+                peer_id,
+                low,
+                high,
+                max_size_bytes,
+                &mut ents,
+                Some(context),
+            ) {
+                Ok(_count) => {
+                    // Entries were already in memory, return them
+                    return Ok(ents);
+                }
+                Err(rfengine::Error::AsyncFetch(async_info)) => {
+                    // Entries require disk I/O, submit async task with detailed fetch info
+                    let term = self.raft_state.get_hard_state().get_term();
+                    info!(
+                        "peer {}: handling async fetch request - {}",
+                        self.peer_id, async_info
+                    );
+                    let task = ReadTask::FetchLogs {
+                        region_id: async_info.region_id,
+                        context,
+                        low: async_info.low,
+                        high: async_info.high,
+                        max_size: async_info.max_size.unwrap_or(usize::MAX),
+                        tried_cnt: 0,
+                        term,
+                    };
+                    match self.read_scheduler.schedule(task) {
+                        Ok(()) => {
+                            // Successfully submitted async task
+                            info!(
+                                "peer {}: async task scheduled for disk fetch [{},{})",
+                                self.peer_id, async_info.disk_fetch_low, async_info.disk_fetch_high
+                            );
+                            return Err(raft::Error::Store(StorageError::LogTemporarilyUnavailable));
+                        }
+                        Err(e) => {
+                            warn!(
+                                "failed to schedule async read task, falling back to sync";
+                                "region_id" => async_info.region_id,
+                                "peer_id" => self.peer_id,
+                                "async_info" => %async_info,
+                                "error" => ?e,
+                            );
+                            // Fall through to sync fetch
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Other errors, convert and return
+                    return Err(e.into());
+                }
+            }
+        }
+        
+        // Sync fetch (either requested or fallback)
         let peer_id = self.peer_id;
         self.engines.raft.fetch_raft_entries_to(
             peer_id,
             low,
             high,
-            max_size.into().map(|x| x as usize),
+            max_size_bytes,
             &mut ents,
+            None, // Sync fetch, no context needed
         )?;
         Ok(ents)
     }
@@ -237,6 +348,7 @@ impl PeerStorage {
         region: metapb::Region,
         peer_id: u64,
         store_id: u64,
+        read_scheduler: Scheduler<ReadTask>,
     ) -> Result<PeerStorage> {
         let raft_state = init_raft_state(&engines.raft, peer_id, &region)?;
         let apply_state = init_apply_state(&engines.kv, &region);
@@ -266,6 +378,8 @@ impl PeerStorage {
             restored_snapshot: None,
             on_apply_snapshot_msgs: vec![],
             snapshot_not_ready_peers: RefCell::default(),
+            read_scheduler,
+            async_fetch_results: RefCell::new(HashMap::default()),
         })
     }
 
@@ -563,6 +677,49 @@ impl PeerStorage {
         let exported_key = meta.get_property(ENCRYPTION_KEY)?;
         let mgr = self.engines.kv.get_master_key();
         Some(mgr.decrypt_encryption_key(exported_key.chunk()).unwrap())
+    }
+
+    /// Clean async fetch result for a given low index
+    pub fn clean_async_fetch_res(&mut self, low: u64) {
+        self.async_fetch_results.borrow_mut().remove(&low);
+    }
+
+    /// Update async fetch result for a given low index
+    pub fn update_async_fetch_res(&mut self, low: u64, res: Option<Box<RaftlogFetchResult>>) {
+        // Avoid borrow conflict by checking and updating in one borrow
+        let should_update = {
+            let fetch_results = self.async_fetch_results.borrow();
+            matches!(fetch_results.get(&low), Some(RaftlogFetchState::Fetching(_)))
+        };
+        
+        if should_update {
+            let mut fetch_results = self.async_fetch_results.borrow_mut();
+            if let Some(res) = res {
+                fetch_results.insert(low, RaftlogFetchState::Fetched(res));
+            } else {
+                fetch_results.remove(&low);
+            }
+        }
+    }
+
+    /// Get the number of async fetch results (for testing)
+    #[cfg(test)]
+    pub fn async_fetch_results_len(&self) -> usize {
+        self.async_fetch_results.borrow().len()
+    }
+
+    /// Check if async fetch result exists for given low index (for testing)
+    #[cfg(test)]
+    pub fn has_async_fetch_result(&self, low: u64) -> bool {
+        self.async_fetch_results.borrow().contains_key(&low)
+    }
+
+    /// Set up fetching state for testing
+    #[cfg(test)]
+    pub fn set_fetching_state(&mut self, low: u64) {
+        self.async_fetch_results
+            .borrow_mut()
+            .insert(low, RaftlogFetchState::Fetching(Instant::now()));
     }
 }
 
