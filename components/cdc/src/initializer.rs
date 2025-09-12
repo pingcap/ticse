@@ -47,7 +47,7 @@ use crate::{
     endpoint::Deregister,
     metrics::*,
     service::{ConnId, RequestId},
-    Error, Result, Task,
+    Error, Result, Task, tracing,
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -224,7 +224,7 @@ impl Initializer {
         }
         if self.observed_range.end_key_encoded.is_empty()
             || self.observed_range.end_key_encoded.as_encoded() >= &region.end_key
-            && !region.end_key.is_empty()
+                && !region.end_key.is_empty()
         {
             end_key = Key::from_encoded_slice(&region.end_key);
         } else {
@@ -407,6 +407,7 @@ impl Initializer {
 
     async fn sink_scan_events(&mut self, entries: Vec<Option<TxnEntry>>, done: bool) -> Result<()> {
         let mut barrier = None;
+        tracing!(">>>>>>>>> sink_scan_events::entries"; "events" => ?entries);
         let mut events = Delegate::convert_to_grpc_events(
             self.region_id,
             self.request_id,
@@ -414,6 +415,7 @@ impl Initializer {
             self.filter_loop,
             &self.observed_range,
         )?;
+        tracing!(">>>>>>>>> sink_scan_events"; "events" => ?events);
         if done {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             events.push(CdcEvent::Barrier(Some(cb)));
@@ -503,7 +505,7 @@ mod tests {
     };
 
     use cloud_server::mock_kv_engine::TestKvEngine;
-    use engine_traits::{MiscExt, CF_WRITE, CF_DEFAULT};
+    use engine_traits::{MiscExt, CF_DEFAULT, CF_WRITE};
     use futures::{executor::block_on, StreamExt};
     use kvproto::{
         cdcpb::{EventLogType, Event_oneof_event},
@@ -531,8 +533,10 @@ mod tests {
     use tokio::runtime::{Builder, Runtime};
 
     use super::*;
-    use crate::{txn_source::TxnSource, endpoint::tests::{MockCdcRaftRouter, api_v2_key}};
-
+    use crate::{
+        endpoint::tests::{api_v2_key, MockCdcRaftRouter},
+        txn_source::TxnSource,
+    };
 
     struct ReceiverRunnable<T: Display + Send> {
         tx: Sender<T>,
@@ -621,7 +625,7 @@ mod tests {
             Key::from_raw(&api_v2_key(&[b'k', 0])).into_encoded(),
             Key::from_raw(&api_v2_key(&[b'k', 90])).into_encoded(),
         )
-            .unwrap();
+        .unwrap();
 
         // Pessimistic locks should not be tracked
         for i in 1..=10 {
@@ -951,7 +955,6 @@ mod tests {
 
         worker.stop();
     }
-
 
     #[test]
     fn test_initialize_scan_range() {
