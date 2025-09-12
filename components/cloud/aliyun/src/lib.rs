@@ -31,7 +31,7 @@ pub struct ChainProvider {
 }
 
 impl ChainProvider {
-    pub fn push<P>(&mut self, p: P) 
+    pub fn push<P>(&mut self, p: P)
     where
         P: ProvideAwsCredentials + Send + Sync + 'static,
     {
@@ -42,7 +42,7 @@ impl ChainProvider {
 #[async_trait]
 impl ProvideAwsCredentials for ChainProvider {
     async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-        for  p in self.providers.iter() {
+        for p in self.providers.iter() {
             match p.credentials().await {
                 Ok(c) => return Ok(c),
                 Err(_) => {
