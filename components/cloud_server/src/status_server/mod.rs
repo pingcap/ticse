@@ -40,7 +40,7 @@ use hyper::{
 use kvengine::{
     dfs::FileType,
     table::{BoundedDataSet, InnerKey, SnapVersion},
-    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
+    IdVer, ShardStatsLite, ShardTag, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{
     coprocessor::DelegateResponse,
@@ -831,20 +831,15 @@ impl StatusServer {
         if let Ok(id) = u64::from_str(last) {
             // get all shard state in given keyspace id.
             if path.starts_with("/kvengine/keyspace") {
-                let range = ApiV2::get_txn_keyspace_range(id as u32);
-                match Self::get_covered_shards_by_range(Some(range), engine) {
-                    Ok(shards) => {
-                        let states: Vec<ShardStats> =
-                            shards.iter().map(|s| s.get_stats()).collect();
-                        res = serde_json::to_string_pretty(&states);
-                    }
-                    Err(e) => {
-                        return Ok(make_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            e.to_string(),
-                        ));
-                    }
+                let keyspace_shard_ids = engine.get_keyspace_shards(id as u32).unwrap_or_default();
+                let mut shard_stats_lite: Vec<ShardStatsLite> = vec![];
+                for shard_id in keyspace_shard_ids {
+                    let Some(shard) = engine.get_shard(shard_id) else {
+                        continue;
+                    };
+                    shard_stats_lite.push(shard.get_stats().into());
                 }
+                res = serde_json::to_string_pretty(&shard_stats_lite);
             } else {
                 let shard_stats = engine.get_shard_stat(id);
                 res = serde_json::to_string_pretty(&shard_stats);
@@ -1907,39 +1902,6 @@ impl StatusServer {
                 format!("Internal Server Error {}", e),
             ),
         })
-    }
-
-    fn get_covered_shards_by_range(
-        range: Option<(Vec<u8>, Vec<u8>)>,
-        engine: &kvengine::Engine,
-    ) -> Result<Vec<Arc<Shard>>> {
-        let shards = engine.get_all_shard_id_vers();
-        let mut partial_covered_shard = None;
-        let ret: Vec<Arc<Shard>> = shards
-            .into_iter()
-            .filter_map(|s| engine.get_shard(s.id))
-            .filter(|s| {
-                if range.is_none() {
-                    return true;
-                }
-                let range = range.as_ref().unwrap();
-                let full_cover = s.outer_start >= range.0 && s.outer_end <= range.1;
-                if !full_cover && s.outer_start < range.1 && s.outer_end > range.0 {
-                    partial_covered_shard = Some(s.clone());
-                }
-                full_cover
-            })
-            .collect();
-        if let Some(s) = partial_covered_shard {
-            return Err(box_err!(
-                "Shard {} [{:?}-{:?}) is partial covered by range {:?}",
-                s.tag(),
-                s.outer_start,
-                s.outer_end,
-                range
-            ));
-        }
-        Ok(ret)
     }
 
     async fn get_restore_shard_request(

@@ -28,7 +28,7 @@ use kvengine::{
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
     FilePrepareType, IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats,
-    ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
+    ShardStatsLite, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -37,7 +37,7 @@ use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
 use rfengine::RfEngine;
-use rfenginepb::ClusterBackupMeta;
+use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::{
     load_raft_engine_meta, parse_raft_cmd, rlog, state::RaftState, ApplyMsgs, PdIdAllocator,
     PeerTag, PreprocessContext, RegionIdVer, StoreMsg,
@@ -59,8 +59,8 @@ use crate::{
     },
     common::{
         collect_snapshot_meta_rlog_files, load_peer_raft_state, now, replay_wal_logs,
-        retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter, ReplayWalLogsContext,
-        StorePeer, TableFile,
+        retain_sst_files, send_request_to_store, send_request_to_store_with_retry, RawRegion,
+        RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
     },
     error::{
         Error,
@@ -752,9 +752,14 @@ impl BackupCluster {
             };
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_meta.stores.len());
         let mut msg_count = 0;
-
+        let skip_stores =
+            cluster.get_skip_stores_for_keyspace(cluster_meta.get_stores(), keyspace_id);
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
+            if skip_stores.contains(&store_id) {
+                info!("Keyspace {} skip store {}", cluster.tag(), store_id);
+                continue;
+            }
             let tag = format!("{tag}:{store_id}");
             let store_config = cluster.generate_store_config(store_id);
 
@@ -838,6 +843,79 @@ impl BackupCluster {
 
     pub fn tag(&self) -> &str {
         &self.tag
+    }
+
+    // If store doesn't contain any data of the keyspace, we do not need to load the
+    // store.
+    fn get_skip_stores_for_keyspace(
+        &self,
+        store_backup_metas: &[StoreBackupMeta],
+        keyspace_id: u32,
+    ) -> Vec<u64> {
+        let mut stores = HashMap::default();
+        for store in store_backup_metas {
+            let Ok(store) = self.pd_client.get_store(store.store_id) else {
+                // The store may be removed. assume it contains the keyspace.
+                continue;
+            };
+            stores.insert(store.id, store);
+        }
+        let start_time = Instant::now();
+        let mut skip_stores = vec![];
+        for store in stores.values() {
+            if self.skip_store_for_keyspace(store, keyspace_id) {
+                skip_stores.push(store.clone());
+                break;
+            }
+        }
+        if start_time.saturating_elapsed() > Duration::from_secs(60) {
+            // It takes too long to check the keyspace on store, the result may be invalid.
+            return vec![];
+        }
+        let Ok(gc_safe_point) = self
+            .dfs
+            .get_runtime()
+            .block_on(self.pd_client.get_gc_safe_point_v2(keyspace_id))
+        else {
+            // Can not get gc_safe_point, do not skip any store.
+            return vec![];
+        };
+        if self.truncate_ts < gc_safe_point {
+            // We restore to an old timestamp, can not skip because the store may contain
+            // some data needed to restore.
+            return vec![];
+        }
+        // verify again that the skipped stores do not contain the keyspace.
+        // in extreme case, as we do not check at the same time, in the middle of the
+        // check, the shards moved around and escaped the check.
+        skip_stores.retain(|skip_store| self.skip_store_for_keyspace(skip_store, keyspace_id));
+        skip_stores.iter().map(|store| store.id).collect()
+    }
+
+    fn skip_store_for_keyspace(&self, store: &metapb::Store, keyspace_id: u32) -> bool {
+        let runtime = self.dfs.get_runtime();
+        let security_mgr = self.pd_client.get_security_mgr();
+        let timeout = Duration::from_secs(5);
+        let res = runtime.block_on(async move {
+            let uri = security_mgr
+                .build_uri(format!(
+                    "{}/kvengine/keyspace/{}",
+                    store.status_address, keyspace_id,
+                ))
+                .unwrap();
+            let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
+            let resp_bytes =
+                send_request_to_store_with_retry(req, store, security_mgr.as_ref(), timeout)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .ok()?;
+            let stats: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)
+                .map_err(|e| e.to_string())
+                .ok()?;
+            Some(stats.len())
+        });
+        // Only skip when store successfully returns 0 shard stats.
+        res == Some(0)
     }
 
     fn setup_raft_engine_for_lightweight(

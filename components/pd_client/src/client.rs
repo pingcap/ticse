@@ -1107,6 +1107,38 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> PdFuture<u64> {
+        let timer = Instant::now();
+
+        let mut req = pdpb::GetGcSafePointV2Request::default();
+        req.set_keyspace_id(keyspace_id);
+        req.set_header(self.header());
+
+        let executor = move |client: &Client, req: pdpb::GetGcSafePointV2Request| {
+            let handler = {
+                let inner = client.inner.rl();
+                inner
+                    .client_stub
+                    .get_gc_safe_point_v2_async_opt(&req, call_option_inner(&inner))
+                    .unwrap_or_else(|e| {
+                        panic!("fail to request PD {} err {:?}", "get_gc_safe_point", e)
+                    })
+            };
+            Box::pin(async move {
+                let resp = handler.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["get_gc_safe_point"])
+                    .observe(duration_to_sec(timer.saturating_elapsed()));
+                check_resp_header(resp.get_header())?;
+                Ok(resp.get_safe_point())
+            }) as PdFuture<_>
+        };
+
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         self.get_store_and_stats(store_id).map_ok(|x| x.1).boxed()
     }

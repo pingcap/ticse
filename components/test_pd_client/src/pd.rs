@@ -1952,6 +1952,10 @@ impl PdClient for TestPdClient {
         Box::pin(ok(safe_point))
     }
 
+    fn get_gc_safe_point_v2(&self, _: u32) -> PdFuture<u64> {
+        self.get_gc_safe_point()
+    }
+
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         let cluster = self.cluster.rl();
         let stats = cluster.store_stats.get(&store_id);
