@@ -1129,6 +1129,10 @@ impl NativeBrManager {
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
             2,
         );
+        info!(
+            "native_br: restore concurrency limit: {}",
+            restore_concurrency
+        );
         let mut context = BrContext {
             pd_client,
             s3fs,
