@@ -3,7 +3,7 @@
 use std::{
     ops::{Add, Deref, Sub},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc,
     },
     time::{Duration, Instant},
@@ -53,7 +53,7 @@ impl ReadLimiterCore {
         let timeout = config.limiter_timeout.0;
         let stats_interval = config.limiter_stats_interval.0;
         Self {
-            enabled: AtomicBool::from(config.enabled),
+            enabled: AtomicBool::from(config.get_read_enabled()),
             timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
@@ -378,5 +378,105 @@ impl KeyspaceReadLimiter {
 
     fn update_max_wait_time(&self, max_wait_time: Duration) {
         self.max_wait_time.store(max_wait_time);
+    }
+}
+
+#[derive(Clone)]
+pub struct TransferLeaderLimiter {
+    pub(crate) core: Arc<TransferLeaderLimiterCore>,
+}
+
+pub struct TransferLeaderLimiterCore {
+    pub(crate) enabled: AtomicBool,
+    rate_limiter: tikv_util::time::Limiter,
+    last_time: AtomicTime,
+    stats_interval: AtomicDuration,
+    last_rate: AtomicU64,
+}
+
+impl Deref for TransferLeaderLimiter {
+    type Target = TransferLeaderLimiterCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl TransferLeaderLimiterCore {
+    pub fn new(config: Config) -> Self {
+        let rate_limiter =
+            <tikv_util::time::Limiter>::builder(config.max_transfer_leader_per_second as f64)
+                .build();
+        Self {
+            enabled: AtomicBool::from(config.get_transfer_leader_enabled()),
+            last_time: AtomicTime::new(Instant::now(), TimeUnit::Millisecond),
+            stats_interval: AtomicDuration::new(
+                config.limiter_stats_interval.0,
+                TimeUnit::Millisecond,
+            ),
+            rate_limiter,
+            last_rate: AtomicU64::default(),
+        }
+    }
+}
+
+impl TransferLeaderLimiter {
+    pub fn new(config: Config) -> Self {
+        Self {
+            core: Arc::new(TransferLeaderLimiterCore::new(config)),
+        }
+    }
+
+    pub(crate) fn update_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Relaxed);
+    }
+
+    pub(crate) fn get_enabled(&self) -> bool {
+        self.enabled.load(Relaxed)
+    }
+
+    pub(crate) fn update_stats_interval(&self, stats_interval: Duration) {
+        self.stats_interval.store(stats_interval);
+    }
+
+    pub(crate) fn update_limit(&self, speed_limit: f64) {
+        self.rate_limiter.set_speed_limit(speed_limit);
+        self.update_statistics();
+    }
+
+    pub fn allow(&self) -> bool {
+        if !self.get_enabled() {
+            return true;
+        }
+        let dur = self.rate_limiter.consume_duration(1);
+        let res = if dur < MIN_WAIT_TIME_INTERVAL {
+            true
+        } else {
+            self.rate_limiter.unconsume(1);
+            false
+        };
+        self.update_statistics(); // TODO： Remove this line after implementing dynamic speed adjustment.
+        res
+    }
+
+    fn update_statistics(&self) {
+        let last_time = self.last_time.load();
+        let dur = last_time.elapsed();
+        if dur < self.stats_interval.load() {
+            return;
+        }
+        self.last_time.store(Instant::now());
+        let transfer_leader = self.rate_limiter.total_bytes_consumed() as f64;
+        self.rate_limiter.reset_statistics();
+        let rate = transfer_leader / dur.as_secs_f64();
+        info!("resource control update_statistics dur {:?}", dur;
+            "transfer_leader" => transfer_leader,
+            "rate" => rate,
+        );
+        self.last_rate.store(rate as u64, Relaxed)
+    }
+
+    pub fn rate(&self) -> u64 {
+        self.last_rate.load(Relaxed)
     }
 }
