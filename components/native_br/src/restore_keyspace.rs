@@ -42,7 +42,7 @@ use rfstore::store::{
     load_raft_engine_meta, parse_raft_cmd, rlog, state::RaftState, ApplyMsgs, PdIdAllocator,
     PeerTag, PreprocessContext, RegionIdVer, StoreMsg,
 };
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
@@ -852,23 +852,29 @@ impl BackupCluster {
         store_backup_metas: &[StoreBackupMeta],
         keyspace_id: u32,
     ) -> Vec<u64> {
-        let mut stores = HashMap::default();
-        for store in store_backup_metas {
-            let Ok(store) = self.pd_client.get_store(store.store_id) else {
-                // The store may be removed. assume it contains the keyspace.
+        let runtime = self.dfs.get_runtime().handle();
+        let start_time = Instant::now();
+        let mut join_handles = vec![];
+        for store_backup_meta in store_backup_metas {
+            let store_id = store_backup_meta.store_id;
+            let pd_client = self.pd_client.clone();
+            let handle = runtime.spawn(async move {
+                let store = pd_client.get_store_async(store_id).await.ok()?;
+                let sec_mgr = pd_client.get_security_mgr();
+                Self::get_keyspace_shard_count_in_store(sec_mgr, store, keyspace_id).await
+            });
+            join_handles.push(handle);
+        }
+        let mut skip_stores = vec![];
+        for handle in join_handles {
+            let Ok(Some((store, count))) = runtime.block_on(handle) else {
                 continue;
             };
-            stores.insert(store.id, store);
-        }
-        let start_time = Instant::now();
-        let mut skip_stores = vec![];
-        for store in stores.values() {
-            if self.skip_store_for_keyspace(store, keyspace_id) {
-                skip_stores.push(store.clone());
-                break;
+            if count == 0 {
+                skip_stores.push(store);
             }
         }
-        if start_time.saturating_elapsed() > Duration::from_secs(60) {
+        if start_time.saturating_elapsed() > Duration::from_secs(30) {
             // It takes too long to check the keyspace on store, the result may be invalid.
             return vec![];
         }
@@ -888,34 +894,42 @@ impl BackupCluster {
         // verify again that the skipped stores do not contain the keyspace.
         // in extreme case, as we do not check at the same time, in the middle of the
         // check, the shards moved around and escaped the check.
-        skip_stores.retain(|skip_store| self.skip_store_for_keyspace(skip_store, keyspace_id));
+        skip_stores.retain(|skip_store| {
+            let sec_mgr = self.pd_client.get_security_mgr();
+            let res = runtime
+                .block_on(Self::get_keyspace_shard_count_in_store(
+                    sec_mgr,
+                    skip_store.clone(),
+                    keyspace_id,
+                ))
+                .map(|(_, count)| count);
+            res == Some(0)
+        });
         skip_stores.iter().map(|store| store.id).collect()
     }
 
-    fn skip_store_for_keyspace(&self, store: &metapb::Store, keyspace_id: u32) -> bool {
-        let runtime = self.dfs.get_runtime();
-        let security_mgr = self.pd_client.get_security_mgr();
-        let timeout = Duration::from_secs(5);
-        let res = runtime.block_on(async move {
-            let uri = security_mgr
-                .build_uri(format!(
-                    "{}/kvengine/keyspace/{}",
-                    store.status_address, keyspace_id,
-                ))
-                .unwrap();
-            let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
-            let resp_bytes =
-                send_request_to_store_with_retry(req, store, security_mgr.as_ref(), timeout)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .ok()?;
-            let stats: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)
+    async fn get_keyspace_shard_count_in_store(
+        security_mgr: Arc<SecurityManager>,
+        store: metapb::Store,
+        keyspace_id: u32,
+    ) -> Option<(metapb::Store, usize)> {
+        let timeout = Duration::from_secs(10);
+        let uri = security_mgr
+            .build_uri(format!(
+                "{}/kvengine/keyspace/{}",
+                store.status_address, keyspace_id,
+            ))
+            .unwrap();
+        let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
+        let resp_bytes =
+            send_request_to_store_with_retry(req, &store, security_mgr.as_ref(), timeout)
+                .await
                 .map_err(|e| e.to_string())
                 .ok()?;
-            Some(stats.len())
-        });
-        // Only skip when store successfully returns 0 shard stats.
-        res == Some(0)
+        let stats: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| e.to_string())
+            .ok()?;
+        Some((store, stats.len()))
     }
 
     fn setup_raft_engine_for_lightweight(
