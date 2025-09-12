@@ -1789,6 +1789,7 @@ impl Applier {
                     tag, err, txn_file_ref, entry_index
                 );
             }
+            fail_point!("after_load_local_txn_files");
             router.send(
                 region_id,
                 PeerMsg::PrepareTxnFileResult {

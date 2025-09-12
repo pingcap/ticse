@@ -17,6 +17,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::mapref::entry::Entry;
+use fail::fail_point;
 use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
@@ -250,6 +251,11 @@ impl EngineCore {
             );
         }
         cs.schema_file = schema_file;
+
+        (|| {
+            fail_point!("after_load_local_files", cs.flush.is_some(), |_| {});
+        })();
+
         Ok(cs)
     }
 
