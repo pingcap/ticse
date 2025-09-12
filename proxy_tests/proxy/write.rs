@@ -18,10 +18,7 @@ fn test_interaction() {
     check_key(&cluster, b"k1", b"v1", Some(true), None, None);
 
     let prev_states = collect_all_states(&cluster, region_id);
-    let req = test_raftstore::new_compact_log_request_by_engine_meta(
-        region_id,
-        region.get_region_epoch().clone(),
-    );
+    let req = test_raftstore::new_request_engine_meta(region_id, region.get_region_epoch().clone());
     let _ = cluster
         .call_command_on_leader(req.clone(), Duration::from_secs(3))
         .unwrap();
@@ -291,10 +288,8 @@ fn test_kv_write() {
     // Force a compact log to persist.
     let region_r = cluster.get_region("k1".as_bytes());
     let region_id = region_r.get_id();
-    let req = test_raftstore::new_compact_log_request_by_engine_meta(
-        region_id,
-        region_r.get_region_epoch().clone(),
-    );
+    let req =
+        test_raftstore::new_request_engine_meta(region_id, region_r.get_region_epoch().clone());
     let res = cluster
         .call_command_on_leader(req, Duration::from_secs(3))
         .unwrap();
@@ -393,10 +388,7 @@ fn test_compact_log() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     let prev_state = collect_all_states(&cluster, region_id);
 
-    let req = test_raftstore::new_compact_log_request_by_engine_meta(
-        region_id,
-        region.get_region_epoch().clone(),
-    );
+    let req = test_raftstore::new_request_engine_meta(region_id, region.get_region_epoch().clone());
     let res = cluster
         .call_command_on_leader(req, Duration::from_secs(3))
         .unwrap();
@@ -419,10 +411,7 @@ fn test_compact_log() {
     fail::remove("try_flush_data");
 
     let prev_state = new_state;
-    let req = test_raftstore::new_compact_log_request_by_engine_meta(
-        region_id,
-        region.get_region_epoch().clone(),
-    );
+    let req = test_raftstore::new_request_engine_meta(region_id, region.get_region_epoch().clone());
     let res = cluster
         .call_command_on_leader(req, Duration::from_secs(3))
         .unwrap();

@@ -455,10 +455,7 @@ pub fn new_engine_meta_request() -> CustomRequest {
     builder.build()
 }
 
-pub fn new_compact_log_request_by_engine_meta(
-    region_id: u64,
-    epoch: RegionEpoch,
-) -> RaftCmdRequest {
+pub fn new_request_engine_meta(region_id: u64, epoch: RegionEpoch) -> RaftCmdRequest {
     let mut req = new_base_request(region_id, epoch, false);
     req.set_custom_request(new_engine_meta_request());
     req
