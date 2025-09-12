@@ -21,6 +21,7 @@ use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
+use fail::fail_point;
 use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
@@ -836,6 +837,218 @@ impl EngineCore {
         self.send_compact_msg(CompactMsg::UnblockKeyspace);
     }
 
+    // Track pending (newly created) files from a changeset that have been
+    // preprocessed but not yet applied. This helps prevent mistakenly deleting
+    // files that are still being processed.
+    //
+    // Note: Some old files may also be tracked (e.g., files that are moved down),
+    // but it's harmless —— no correctness or performance affects.
+    pub fn track_unapplied_pending_files(
+        &self,
+        shard_id: u64,
+        seq: u64,
+        file_type: PendingFileType,
+        file_ids: Vec<u64>,
+    ) -> Option<()> {
+        if file_ids.is_empty() {
+            return Some(());
+        }
+
+        let shard = self.get_shard(shard_id)?;
+
+        let mut pending_files = shard.unapplied_pending_files.write().unwrap();
+        pending_files.insert(
+            seq,
+            PendingFileInfo {
+                file_type,
+                file_ids,
+            },
+        );
+
+        Some(())
+    }
+
+    // Untrack unapplied pending txn chunk files
+    pub fn cleanup_unapplied_pending_files(
+        &self,
+        shard: &Shard,
+        seq: u64,
+        file_type: PendingFileType,
+    ) {
+        let mut pending_files = shard.unapplied_pending_files.write().unwrap();
+        if pending_files.is_empty() {
+            return;
+        }
+        fail_point!("before_cleanup_unapplied_pending_files", |_| {});
+
+        // Collect entries to remove (all entries with seq <= current_seq and same type)
+        let to_remove: Vec<u64> = pending_files
+            .range(..=seq)
+            .filter(|(_, info)| info.file_type == file_type)
+            .map(|(seq, _)| *seq)
+            .collect();
+
+        debug!(
+            "cleanup unapplied pending files: seq -> files: {:?}",
+            to_remove
+                .iter()
+                .map(|seq| format!(
+                    "{} -> {:?}",
+                    seq,
+                    pending_files.get(seq).map(|info| &info.file_ids)
+                ))
+                .collect::<Vec<_>>()
+        );
+
+        // Remove collected entries
+        for seq in to_remove {
+            pending_files.remove(&seq);
+        }
+    }
+
+    pub fn collect_pending_files(cs: &kvenginepb::ChangeSet) -> Vec<u64> {
+        let mut new_file_ids = Vec::new();
+        // Collect new file IDs based on changeset type
+        if cs.has_flush() {
+            let flush = cs.get_flush();
+            if flush.has_l0_create() {
+                new_file_ids.push(flush.get_l0_create().id);
+            }
+            // Handle the flush-split-l0 case.
+            for l0 in flush.get_l0_creates() {
+                new_file_ids.push(l0.id);
+            }
+        } else if cs.has_compaction() {
+            let comp = cs.get_compaction();
+            // Track all new files in compaction
+            for tbl in comp.get_table_creates() {
+                new_file_ids.push(tbl.id);
+            }
+            for blob_table in comp.get_blob_tables() {
+                new_file_ids.push(blob_table.id);
+            }
+        } else if cs.has_major_compaction() {
+            let comp = cs.get_major_compaction();
+            for create in comp.get_sstable_change().get_table_creates() {
+                new_file_ids.push(create.id);
+            }
+            for create in comp.get_new_blob_tables() {
+                new_file_ids.push(create.id);
+            }
+        } else if cs.has_ingest_files() {
+            let ingest_files = cs.get_ingest_files();
+            for tbl in ingest_files.get_table_creates() {
+                new_file_ids.push(tbl.id);
+            }
+            for l0_tbl in ingest_files.get_l0_creates() {
+                new_file_ids.push(l0_tbl.id);
+            }
+            for blob_tbl in ingest_files.get_blob_creates() {
+                new_file_ids.push(blob_tbl.id);
+            }
+        } else if cs.has_initial_flush() {
+            // For initial flush, all files in the changeset are new
+            let initial_flush = cs.get_initial_flush();
+            for tbl in initial_flush.get_table_creates() {
+                new_file_ids.push(tbl.id);
+            }
+            for l0_tbl in initial_flush.get_l0_creates() {
+                new_file_ids.push(l0_tbl.id);
+            }
+            for blob_tbl in initial_flush.get_blob_creates() {
+                new_file_ids.push(blob_tbl.id);
+            }
+        } else if cs.has_columnar_compaction() {
+            let comp = cs.get_columnar_compaction();
+            let col_change = comp.get_columnar_change();
+            for col_create in col_change.get_columnar_creates() {
+                new_file_ids.push(col_create.get_id());
+            }
+        } else if cs.has_destroy_range() {
+            // destroy_range can create new files when compacting to remove deleted data
+            let tc = cs.get_destroy_range();
+            for tbl in tc.get_table_creates() {
+                new_file_ids.push(tbl.id);
+            }
+            for col_create in tc.get_columnar_creates() {
+                new_file_ids.push(col_create.get_id());
+            }
+        } else if cs.has_truncate_ts() {
+            // truncate_ts can create new files when compacting to remove old data
+            let tc = cs.get_truncate_ts();
+            for tbl in tc.get_table_creates() {
+                new_file_ids.push(tbl.id);
+            }
+            for col_create in tc.get_columnar_creates() {
+                new_file_ids.push(col_create.get_id());
+            }
+        } else if cs.has_trim_over_bound() {
+            // trim_over_bound can create new files when compacting to remove out-of-bound
+            // data
+            let tc = cs.get_trim_over_bound();
+            for tbl in tc.get_table_creates() {
+                new_file_ids.push(tbl.id);
+            }
+            for col_create in tc.get_columnar_creates() {
+                new_file_ids.push(col_create.get_id());
+            }
+        } else if cs.has_update_vector_index() {
+            // update_vector_index can create new vector index files
+            let uvi = cs.get_update_vector_index();
+            for vec_file in uvi.get_added() {
+                new_file_ids.push(vec_file.get_id());
+            }
+        } else if cs.has_update_schema_meta() {
+            // update_schema_meta creates schema files
+            let schema_meta = cs.get_update_schema_meta();
+            new_file_ids.push(schema_meta.get_file_id());
+        } else if cs.has_snapshot() || cs.has_restore_shard() {
+            // snapshot creates files when loading a shard state (e.g., during replica
+            // addition)
+            // Region merge also uses snapshot.
+            //
+            // restore_shard creates files when restoring a shard from backup
+            let snap = if cs.has_snapshot() {
+                cs.get_snapshot()
+            } else {
+                cs.get_restore_shard()
+            };
+            for tbl in snap.get_table_creates() {
+                new_file_ids.push(tbl.id);
+            }
+            for l0_tbl in snap.get_l0_creates() {
+                new_file_ids.push(l0_tbl.id);
+            }
+            for blob_tbl in snap.get_blob_creates() {
+                new_file_ids.push(blob_tbl.id);
+            }
+            for col_create in snap.get_columnar_creates() {
+                new_file_ids.push(col_create.get_id());
+            }
+        } else {
+            // Check if this is a property changeset (doesn't create files)
+            let is_property_changeset = !cs.get_property_key().is_empty();
+
+            // Assert if we have a changeset type that creates files but we haven't handled
+            // it
+            // Use assert! instead of debug_assert! to catch the issue in the release
+            // testing. Because this is not a performance-critical path, using assert! is
+            // acceptable.
+            assert!(
+                is_property_changeset
+                    // Split doesn't create files.
+                    || cs.has_split()
+                    // shard_delete is an useless field as of 2025/09/12.
+                    || cs.get_shard_delete()
+                    // clear_columnar doesn't create files, only clears them
+                    || cs.get_clear_columnar(),
+                "unhandled changeset type that might create files: {:?}",
+                cs
+            );
+        }
+        new_file_ids
+    }
+
     // meta_committed should be called when a change set is committed in the raft
     // group.
     // Return `None` when the shard is not found.
@@ -1233,5 +1446,265 @@ mod tests {
 
         free_tx.send(FreeMemMsg::Stop).unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_collect_pending_files() {
+        // Test flush changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut flush = kvenginepb::changeset::Flush::default();
+        let mut l0_create = kvenginepb::changeset::L0Create::default();
+        l0_create.set_id(101);
+        flush.set_l0_create(l0_create);
+
+        // Add multiple L0 creates
+        let mut l0_creates = Vec::new();
+        let mut l0_create2 = kvenginepb::changeset::L0Create::default();
+        l0_create2.set_id(102);
+        l0_creates.push(l0_create2);
+        flush.set_l0_creates(l0_creates.into());
+
+        cs.set_flush(flush);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![101, 102]);
+
+        // Test compaction changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut comp = kvenginepb::changeset::Compaction::default();
+
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(201);
+        table_creates.push(table1);
+        comp.set_table_creates(table_creates.into());
+
+        let mut blob_tables = Vec::new();
+        let mut blob1 = kvenginepb::changeset::BlobCreate::default();
+        blob1.set_id(202);
+        blob_tables.push(blob1);
+        comp.set_blob_tables(blob_tables.into());
+
+        cs.set_compaction(comp);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![201, 202]);
+
+        // Test major compaction changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut major_comp = kvenginepb::changeset::MajorCompaction::default();
+
+        let mut sst_change = kvenginepb::changeset::TableChange::default();
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(301);
+        table_creates.push(table1);
+        sst_change.set_table_creates(table_creates.into());
+        major_comp.set_sstable_change(sst_change);
+
+        let mut blob_tables = Vec::new();
+        let mut blob1 = kvenginepb::changeset::BlobCreate::default();
+        blob1.set_id(302);
+        blob_tables.push(blob1);
+        major_comp.set_new_blob_tables(blob_tables.into());
+
+        cs.set_major_compaction(major_comp);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![301, 302]);
+
+        // Test ingest files changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut ingest = kvenginepb::changeset::IngestFiles::default();
+
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(401);
+        table_creates.push(table1);
+        ingest.set_table_creates(table_creates.into());
+
+        let mut l0_creates = Vec::new();
+        let mut l0_create = kvenginepb::changeset::L0Create::default();
+        l0_create.set_id(402);
+        l0_creates.push(l0_create);
+        ingest.set_l0_creates(l0_creates.into());
+
+        let mut blob_creates = Vec::new();
+        let mut blob1 = kvenginepb::changeset::BlobCreate::default();
+        blob1.set_id(403);
+        blob_creates.push(blob1);
+        ingest.set_blob_creates(blob_creates.into());
+
+        cs.set_ingest_files(ingest);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![401, 402, 403]);
+
+        // Test initial flush changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut initial_flush = kvenginepb::changeset::Snapshot::default();
+
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(501);
+        table_creates.push(table1);
+        initial_flush.set_table_creates(table_creates.into());
+
+        let mut l0_creates = Vec::new();
+        let mut l0_create = kvenginepb::changeset::L0Create::default();
+        l0_create.set_id(502);
+        l0_creates.push(l0_create);
+        initial_flush.set_l0_creates(l0_creates.into());
+
+        let mut blob_creates = Vec::new();
+        let mut blob1 = kvenginepb::changeset::BlobCreate::default();
+        blob1.set_id(503);
+        blob_creates.push(blob1);
+        initial_flush.set_blob_creates(blob_creates.into());
+
+        cs.set_initial_flush(initial_flush);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![501, 502, 503]);
+
+        // Test columnar compaction changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut col_comp = kvenginepb::changeset::ColumnarCompaction::default();
+        let mut col_change = kvenginepb::changeset::TableChange::default();
+
+        let mut col_creates = Vec::new();
+        let mut col_create = kvenginepb::changeset::ColumnarCreate::default();
+        col_create.set_id(601);
+        col_creates.push(col_create);
+        col_change.set_columnar_creates(col_creates.into());
+        col_comp.set_columnar_change(col_change);
+
+        cs.set_columnar_compaction(col_comp);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![601]);
+
+        // Test destroy range changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut destroy_range = kvenginepb::changeset::TableChange::default();
+
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(701);
+        table_creates.push(table1);
+        destroy_range.set_table_creates(table_creates.into());
+
+        let mut col_creates = Vec::new();
+        let mut col_create = kvenginepb::changeset::ColumnarCreate::default();
+        col_create.set_id(702);
+        col_creates.push(col_create);
+        destroy_range.set_columnar_creates(col_creates.into());
+
+        cs.set_destroy_range(destroy_range);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![701, 702]);
+
+        // Test truncate ts changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut truncate_ts = kvenginepb::changeset::TableChange::default();
+
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(801);
+        table_creates.push(table1);
+        truncate_ts.set_table_creates(table_creates.into());
+
+        let mut col_creates = Vec::new();
+        let mut col_create = kvenginepb::changeset::ColumnarCreate::default();
+        col_create.set_id(802);
+        col_creates.push(col_create);
+        truncate_ts.set_columnar_creates(col_creates.into());
+
+        cs.set_truncate_ts(truncate_ts);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![801, 802]);
+
+        // Test trim over bound changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut trim_over_bound = kvenginepb::changeset::TableChange::default();
+
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(901);
+        table_creates.push(table1);
+        trim_over_bound.set_table_creates(table_creates.into());
+
+        let mut col_creates = Vec::new();
+        let mut col_create = kvenginepb::changeset::ColumnarCreate::default();
+        col_create.set_id(902);
+        col_creates.push(col_create);
+        trim_over_bound.set_columnar_creates(col_creates.into());
+
+        cs.set_trim_over_bound(trim_over_bound);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![901, 902]);
+
+        // Test update vector index changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut update_vector_index = kvenginepb::changeset::UpdateVectorIndex::default();
+
+        let mut added = Vec::new();
+        let mut vec_file = kvenginepb::changeset::VectorIndexFile::default();
+        vec_file.set_id(1001);
+        added.push(vec_file);
+        update_vector_index.set_added(added.into());
+
+        cs.set_update_vector_index(update_vector_index);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![1001]);
+
+        // Test update schema meta changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut update_schema_meta = kvenginepb::changeset::SchemaMeta::default();
+        update_schema_meta.set_file_id(1101);
+
+        cs.set_update_schema_meta(update_schema_meta);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![1101]);
+
+        // Test snapshot changeset
+        let mut cs = kvenginepb::ChangeSet::default();
+        let mut snapshot = kvenginepb::changeset::Snapshot::default();
+
+        let mut table_creates = Vec::new();
+        let mut table1 = kvenginepb::changeset::TableCreate::default();
+        table1.set_id(1201);
+        table_creates.push(table1);
+        snapshot.set_table_creates(table_creates.into());
+
+        let mut l0_creates = Vec::new();
+        let mut l0_create = kvenginepb::changeset::L0Create::default();
+        l0_create.set_id(1202);
+        l0_creates.push(l0_create);
+        snapshot.set_l0_creates(l0_creates.into());
+
+        let mut blob_creates = Vec::new();
+        let mut blob1 = kvenginepb::changeset::BlobCreate::default();
+        blob1.set_id(1203);
+        blob_creates.push(blob1);
+        snapshot.set_blob_creates(blob_creates.into());
+
+        let mut col_creates = Vec::new();
+        let mut col_create = kvenginepb::changeset::ColumnarCreate::default();
+        col_create.set_id(1204);
+        col_creates.push(col_create);
+        snapshot.set_columnar_creates(col_creates.into());
+
+        cs.set_snapshot(snapshot);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, vec![1201, 1202, 1203, 1204]);
+
+        // Test property changeset (shouldn't collect any files)
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_property_key("test_property".to_string());
+        cs.set_property_value(vec![1, 2, 3]);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, Vec::<u64>::new());
+
+        // Test split changeset (shouldn't collect any files)
+        let mut cs = kvenginepb::ChangeSet::default();
+        let split = kvenginepb::changeset::Split::default();
+        cs.set_split(split);
+        let file_ids = EngineCore::collect_pending_files(&cs);
+        assert_eq!(file_ids, Vec::<u64>::new());
     }
 }

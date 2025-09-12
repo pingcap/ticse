@@ -17,7 +17,8 @@ use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     encryption_key_from_shard_properties, set_shard_property, table::InnerKey,
-    util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
+    util::PropertiesHelper, EngineCore, PendingFileType, ShardMeta, ENCRYPTION_KEY,
+    ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -2025,7 +2026,10 @@ impl<'a> PreprocessRef<'a> {
                 check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
             }
         }
-        if let Some(kv) = ctx.kv.as_ref() {
+        fail_point!("before_track_files_in_preprocess_change_set", |_| {
+            Ok(())
+        });
+        if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
         }
@@ -2034,6 +2038,15 @@ impl<'a> PreprocessRef<'a> {
                 return Err(err);
             }
             return Ok(());
+        }
+        if let Some(kv) = ctx.kv {
+            let pending_files = EngineCore::collect_pending_files(&cs);
+            kv.track_unapplied_pending_files(
+                shard_meta.id,
+                cs.get_sequence(),
+                PendingFileType::ChangeSet,
+                pending_files,
+            );
         }
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
@@ -2528,6 +2541,7 @@ impl<'a> PreprocessRef<'a> {
         let txn_file_ref = custom_data.get_txn_file_ref()?;
 
         let shard_meta = self.shard_meta();
+        let shard_id = shard_meta.id;
         if shard_meta.ver != txn_file_ref.shard_ver {
             warn!(
                 "{} preprocess txn file ref: shard meta version not match", self.tag();
@@ -2549,10 +2563,26 @@ impl<'a> PreprocessRef<'a> {
             return Ok(());
         }
         let kv = ctx.kv.unwrap();
+
+        kv.track_unapplied_pending_files(
+            shard_id,
+            entry.index,
+            PendingFileType::TxnFile,
+            txn_file_ref.get_chunk_ids().to_vec(),
+        );
+
         let chunk_manager = kv.get_txn_chunk_manager();
-        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
+        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
+        (|| {
+            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
+                all_chunks_exist = false;
+            })
+        })();
+        if all_chunks_exist {
             return Ok(());
         }
+
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,

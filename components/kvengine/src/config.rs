@@ -92,6 +92,10 @@ pub struct Config {
     /// concurrency per core for loading dfs files.
     pub dfs_load_concurrency_per_core: usize,
 
+    /// File TTL in seconds for idle file expiration. Default is 1800s (30
+    /// minutes).
+    pub file_ttl: u64,
+
     pub checksum_type: ChecksumType,
 
     pub block_cache_type: BlockCacheType,
@@ -141,6 +145,7 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             read_columnar: false,
+            file_ttl: 1800, // 1800s, i.e., 30 minutes
         }
     }
 }
