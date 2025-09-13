@@ -114,9 +114,9 @@ pub mod local_provider {
             Self {
                 keyspace_id,
                 data_dir,
-                pd_bin_path: std::env::var("REP_PD_BIN").unwrap(),
+                pd_bin_path: std::env::var("PD_BIN").unwrap(),
                 cdc_bin_path: std::env::var("CDC_BIN").unwrap(),
-                tidb_bin_path: std::env::var("REP_TIDB_BIN").unwrap_or_default(),
+                tidb_bin_path: std::env::var("TIDB_BIN").unwrap_or_default(),
                 base_port,
                 pd_child: None,
                 cdc_child: None,
@@ -303,11 +303,20 @@ pub mod local_provider {
 
         pub async fn wait_tidb_healthy(&self, timeout: Duration) -> Result<()> {
             let status_url = Self::local_proc_url(self.local_tidb_status_port());
-            let tidb_ctl = TidbControl::new(status_url, self.security_mgr.clone(), true);
+            let tidb_ctl = Arc::new(
+                RestfulClient::new("tidb-ctl", vec![status_url], self.security_mgr.clone())
+                    .unwrap(),
+            );
             try_wait_result_async(
                 || {
                     let tidb_ctl = tidb_ctl.clone();
-                    Box::pin(async move { tidb_ctl.health().await })
+                    Box::pin(async move {
+                        match tidb_ctl.get::<TidbHealth>("health").await {
+                            Ok(health) if health.status == "up" => Ok(()),
+                            Ok(_) => Err("TiDB is not healthy".into()),
+                            Err(e) => Err(format!("failed to get TiDB health: {:?}", e)),
+                        }
+                    })
                 },
                 timeout,
                 || Duration::from_millis(200),
@@ -317,10 +326,6 @@ pub mod local_provider {
         }
     }
 
-    // TODO: Reuse codes of test_cloud_server::tidb.
-    const TIDB_HEALTH_PATH: &str = "health";
-    const TIDB_STATUS_PATH: &str = "status";
-
     // Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.1-keyspace/server/health_handler.go
     // {"status":"up","token":"keyspace_a"}
     #[derive(Default, Deserialize, Debug)]
@@ -328,68 +333,6 @@ pub mod local_provider {
     struct TidbHealth {
         status: String, // "up" or "down"
         token: String,  // keyspace name
-    }
-
-    // Ref: https://github.com/pingcap/tidb/blob/v8.5.2/pkg/server/http_status.go#L563
-    #[derive(Default, Deserialize, Debug)]
-    #[serde(default)]
-    struct TidbStatus {
-        version: String,
-        status: TidbStatusDetail,
-    }
-
-    #[derive(Default, Deserialize, Debug)]
-    #[serde(default)]
-    struct TidbStatusDetail {
-        init_stats_percentage: f64,
-    }
-
-    /// TidbControl provides access to HTTP APIs of TiDB, which are not included
-    /// in gRPC interface. It's also expected to act like the tool
-    /// `tidb-ctl`.
-    #[derive(Clone)]
-    pub struct TidbControl {
-        client: RestfulClient,
-        next_gen: bool,
-    }
-
-    impl TidbControl {
-        pub fn new(endpoint: String, security_mgr: Arc<SecurityManager>, next_gen: bool) -> Self {
-            let client = RestfulClient::new("tidb-ctl", vec![endpoint], security_mgr).unwrap();
-            Self { client, next_gen }
-        }
-
-        pub async fn health(&self) -> Result<()> {
-            if !self.next_gen {
-                self.query_health().await
-            } else {
-                self.query_status().await
-            }
-        }
-
-        async fn query_health(&self) -> Result<()> {
-            let resp = self.client.get::<TidbHealth>(TIDB_HEALTH_PATH).await;
-            match resp {
-                Ok(health) if health.status == "up" => {
-                    info!("tidb-ctl: health: {:?}", health);
-                    Ok(())
-                }
-                Ok(health) => Err(box_err!("tidb-ctl: unhealthy: {:?}", health)),
-                Err(e) => Err(box_err!("tidb-ctl: check healthy failed: {:?}", e)),
-            }
-        }
-
-        async fn query_status(&self) -> Result<()> {
-            let resp = self.client.get::<TidbStatus>(TIDB_STATUS_PATH).await;
-            match resp {
-                Ok(status) if status.status.init_stats_percentage >= 90.0 => {
-                    info!("tidb-ctl: status: {:?}", status);
-                    Ok(())
-                }
-                Ok(status) => Err(box_err!("tidb-ctl: not ready: {:?}", status)),
-                Err(e) => Err(box_err!("tidb-ctl: check status failed: {:?}", e)),
-            }
-        }
     }
 
     #[derive(Default, Serialize)]

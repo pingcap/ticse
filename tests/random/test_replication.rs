@@ -27,6 +27,7 @@ use tikv_util::{
 use crate::{test_tidb::*, *};
 
 const TEST_DURATION: Duration = Duration::from_secs(120);
+const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const KEYSPACE_ID: u32 = 1;
 const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(3);
@@ -62,7 +63,7 @@ fn test_random_replication() {
     let rep_dir_copy = rep_dir.to_path_buf();
     let local_provider_task = runtime.spawn_blocking(move || {
         let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000);
-        local_provider.start(Duration::from_secs(60));
+        local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
         local_provider
     });
 
