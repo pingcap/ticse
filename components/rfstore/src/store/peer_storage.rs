@@ -853,10 +853,9 @@ pub(crate) fn write_raft_state(
 // load_engine_meta will get the meta and merge meta diffs.
 pub fn load_engine_meta(
     raft: &rfengine::RfEngine,
-    _store_id: u64,
+    store_id: u64,
     peer_id: u64,
 ) -> Option<ShardMeta> {
-    let store_id = raft.get_engine_id();
     let shard_meta_bin = raft.get_state(peer_id, KV_ENGINE_META_KEY)?;
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
