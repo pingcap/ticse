@@ -1188,8 +1188,13 @@ impl DynamicColumnWorkload {
     /// Generate a random column definition (only INT or VARCHAR)
     fn generate_column_def(&self, column_name: &str) -> String {
         let mut rng = rand::thread_rng();
-        let column_types = ["INT", "VARCHAR(50)"];
-        let column_type = column_types[rng.gen_range(0..column_types.len())];
+        // column_name has prefix "col_int_" or "col_varchar_", choose column type by
+        // prefix.
+        let column_type = if column_name.starts_with("col_int_") {
+            "INT"
+        } else {
+            "VARCHAR(50)"
+        };
 
         let has_default = rng.gen_bool(0.5); // 50% chance to have default value
 
