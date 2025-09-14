@@ -1202,9 +1202,12 @@ impl DynamicColumnWorkload {
             let default_value = match column_type {
                 "INT" => rng.gen_range(-100..100).to_string(),
                 "VARCHAR(50)" => format!("'{}'", random_str(&mut rng, 10, true)),
-                _ => "NULL".to_string(),
+                _ => unreachable!(),
             };
-            format!("{} {} DEFAULT {}", column_name, column_type, default_value)
+            format!(
+                "{} {} DEFAULT {} NOT NULL",
+                column_name, column_type, default_value
+            )
         } else {
             format!("{} {}", column_name, column_type)
         }
@@ -1306,6 +1309,44 @@ impl DynamicColumnWorkload {
         // Remove from tracking list
         let mut columns = self.current_dynamic_columns.lock().await;
         columns.retain(|col| col != column_name);
+
+        Ok(())
+    }
+
+    /// Check if a column is NOT NULL
+    async fn is_column_not_null(&self, column_name: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS 
+             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' AND COLUMN_NAME = '{}'",
+            COLUMNAR_DB_NAME, DYNAMIC_TABLE_NAME, column_name
+        );
+
+        let row = sqlx::query(&sql).fetch_one(&self.pool).await?;
+        let is_nullable: String = row.get("IS_NULLABLE");
+        Ok(is_nullable == "NO")
+    }
+
+    /// Modify a column from NOT NULL to NULLABLE
+    async fn modify_column_to_nullable(&self, column_name: &str) -> Result<()> {
+        let tag = format!("dynamic-column-{}", self.keyspace_id);
+
+        // Determine column type based on name prefix
+        let column_type = if column_name.starts_with("col_int_") || column_name == "base_int_col" {
+            "INT"
+        } else {
+            "VARCHAR(50)"
+        };
+
+        let sql = format!(
+            "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` MODIFY COLUMN {} {} NULL",
+            column_name, column_type
+        );
+
+        info!("{} modifying column to nullable: {}", tag, sql);
+        sqlx::query(&sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("Failed to modify column {} to nullable", column_name))?;
 
         Ok(())
     }
@@ -1492,7 +1533,7 @@ impl DynamicColumnWorkload {
         info!("{} insert/delete workload exit", tag; "dur" => ?start_time.saturating_elapsed());
     }
 
-    /// Column management workload loop - randomly add or drop columns
+    /// Column management workload loop - randomly add, drop, or modify columns
     async fn run_column_management_workload(&self) {
         let tag = format!("dynamic-column-mgmt-{}", self.keyspace_id);
         let start_time = Instant::now();
@@ -1504,64 +1545,116 @@ impl DynamicColumnWorkload {
                 cols.clone()
             };
 
-            // Randomly decide whether to add or drop a column
-            let should_add = if current_columns.is_empty() {
-                // If no columns exist, we must add one
-                true
-            } else if current_columns.len() >= 10 {
-                // If too many columns exist, we must drop one
-                false
-            } else {
-                // Otherwise, randomly choose
-                let add_chance = rand::random::<usize>() % 10;
-                // 60% chance to add, 40% chance to drop
-                add_chance < 6
-            };
+            // Generate random number to decide operation type
+            let operation_chance = rand::random::<usize>() % 100;
 
-            if should_add {
-                // Add a new column
-                column_counter += 1;
-                let column_name = if column_counter % 2 == 1 {
-                    format!("col_int_{}", column_counter)
-                } else {
-                    format!("col_varchar_{}", column_counter)
-                };
+            if operation_chance < 10 && !current_columns.is_empty() {
+                // 10% chance: Check and modify the last column to nullable
+                let last_column = &current_columns[current_columns.len() - 1];
 
                 info!(
-                    "{} cycle {}: adding column {} (current columns: {})",
+                    "{} cycle {}: checking nullable status of last column {} (current columns: {})",
                     tag,
                     column_counter,
-                    column_name,
+                    last_column,
                     current_columns.len()
                 );
 
-                match self.add_column(&column_name).await {
-                    Ok(_) => {
-                        info!("{} successfully added column {}", tag, column_name);
+                match self.is_column_not_null(last_column).await {
+                    Ok(true) => {
+                        // Column is NOT NULL, modify it to nullable
+                        info!(
+                            "{} last column {} is NOT NULL, modifying to nullable",
+                            tag, last_column
+                        );
+                        match self.modify_column_to_nullable(last_column).await {
+                            Ok(_) => {
+                                info!(
+                                    "{} successfully modified column {} to nullable",
+                                    tag, last_column
+                                );
+                            }
+                            Err(err) => {
+                                error!(
+                                    "{} failed to modify column {} to nullable: {}",
+                                    tag, last_column, err
+                                );
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        info!(
+                            "{} last column {} is already nullable, no action needed",
+                            tag, last_column
+                        );
                     }
                     Err(err) => {
-                        error!("{} failed to add column {}: {}", tag, column_name, err);
+                        error!(
+                            "{} failed to check nullable status of column {}: {}",
+                            tag, last_column, err
+                        );
                     }
                 }
             } else {
-                // Drop an existing column
-                let column_idx = rand::random::<usize>() % current_columns.len();
-                let column_to_drop = &current_columns[column_idx];
+                // 90% chance: Normal add/drop operations
+                let should_add = if current_columns.is_empty() {
+                    // If no columns exist, we must add one
+                    true
+                } else if current_columns.len() >= 10 {
+                    // If too many columns exist, we must drop one
+                    false
+                } else {
+                    // Otherwise, randomly choose (adjust probabilities for remaining 90%)
+                    let add_chance = rand::random::<usize>() % 10;
+                    // 60% chance to add, 30% chance to drop within the 90%
+                    add_chance < 6
+                };
 
-                info!(
-                    "{} cycle {}: dropping column {} (current columns: {})",
-                    tag,
-                    column_counter,
-                    column_to_drop,
-                    current_columns.len()
-                );
+                if should_add {
+                    // Add a new column
+                    column_counter += 1;
+                    let column_name = if column_counter % 2 == 1 {
+                        format!("col_int_{}", column_counter)
+                    } else {
+                        format!("col_varchar_{}", column_counter)
+                    };
 
-                match self.drop_column(column_to_drop).await {
-                    Ok(_) => {
-                        info!("{} successfully dropped column {}", tag, column_to_drop);
+                    info!(
+                        "{} cycle {}: adding column {} (current columns: {})",
+                        tag,
+                        column_counter,
+                        column_name,
+                        current_columns.len()
+                    );
+
+                    match self.add_column(&column_name).await {
+                        Ok(_) => {
+                            info!("{} successfully added column {}", tag, column_name);
+                        }
+                        Err(err) => {
+                            error!("{} failed to add column {}: {}", tag, column_name, err);
+                        }
                     }
-                    Err(err) => {
-                        error!("{} failed to drop column {}: {}", tag, column_to_drop, err);
+                } else {
+                    // Drop an existing column
+                    let column_idx = rand::random::<usize>() % current_columns.len();
+                    let column_to_drop = &current_columns[column_idx];
+
+                    info!(
+                        "{} cycle {}: dropping column {} (current columns: {})",
+                        tag,
+                        column_counter,
+                        column_to_drop,
+                        current_columns.len()
+                    );
+
+                    match self.drop_column(column_to_drop).await {
+                        Ok(_) => {
+                            info!("{} successfully dropped column {}", tag, column_to_drop);
+                        }
+                        Err(err) => {
+                            error!("{} failed to drop column {}: {}", tag, column_to_drop, err);
+                        }
                     }
                 }
             }
