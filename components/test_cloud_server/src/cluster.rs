@@ -296,6 +296,18 @@ impl ServerCluster {
         &self.confs
     }
 
+    pub fn get_any_node_config(&self) -> Option<&TikvConfig> {
+        self.confs.values().next()
+    }
+
+    pub fn get_mem_table_size(&self) -> ReadableSize {
+        self.get_any_node_config()
+            .unwrap()
+            .rocksdb
+            .writecf
+            .write_buffer_size
+    }
+
     pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
         self.confs.insert(node_id, conf);
     }
@@ -922,6 +934,7 @@ impl ServerCluster {
                 txn_chunk_target_block_size: TXN_CHUNK_TARGET_BLOCK_SIZE,
                 cop_block_cache_size: opts.cop_block_cache_size,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
+                cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
                 native_br: NativeBrConfig {
                     backup_interval: ReadableDuration(backup_interval),
@@ -1335,6 +1348,7 @@ pub fn new_test_config(
     config.server.grpc_concurrency = 2;
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
+    config.server.cop_max_resp_size = ReadableSize::kb(256);
     config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
@@ -1354,9 +1368,12 @@ pub fn new_test_config(
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+    // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",
+    // base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
-    config.kvengine.value_cache_capacity = 0.into();
+    config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
+    config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1563,6 +1580,17 @@ impl TryWaiter {
             panic!("{}", fail_msg());
         }
     }
+
+    pub fn must_wait_result<T, E, F, FnMsg>(&self, f: F, fail_msg: FnMsg)
+    where
+        E: std::fmt::Debug,
+        F: FnMut() -> Result<T, E>,
+        FnMsg: FnOnce() -> String,
+    {
+        if let Err(err) = self.try_wait_result(f) {
+            panic!("{}: {:?}", fail_msg(), err);
+        }
+    }
 }
 
 #[track_caller]
@@ -1665,6 +1693,15 @@ where
     F: FnMut() -> std::result::Result<T, E>,
 {
     TryWaiter::timeout(seconds).try_wait_result(f)
+}
+
+pub fn must_wait_result<F, T, E, FnMsg>(f: F, seconds: usize, fail_msg: FnMsg)
+where
+    E: std::fmt::Debug,
+    F: FnMut() -> Result<T, E>,
+    FnMsg: FnOnce() -> String,
+{
+    TryWaiter::timeout(seconds).must_wait_result(f, fail_msg);
 }
 
 #[derive(Default, Debug)]

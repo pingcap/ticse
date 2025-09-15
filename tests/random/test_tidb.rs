@@ -3,7 +3,7 @@
 use std::{
     io::Write as _,
     ops::Div,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -169,12 +169,14 @@ fn test_random_with_tidb() {
     let running = Running::new_start();
     let async_handles = start_workloads(
         &tc,
+        pd_client.clone(),
         &keyspace_manager,
         &switches,
         &runtime,
         &tables,
         running.clone(),
     );
+    assert!(!async_handles.is_empty(), "no workload to run");
 
     // Main loop.
     let start_time = Instant::now();
@@ -389,6 +391,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
         conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
+        conf.rfengine.wal_secondary_dir = Path::new(&conf.rfengine.wal_sync_dir)
+            .with_file_name("wal2")
+            .to_string_lossy()
+            .to_string();
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
@@ -465,6 +471,7 @@ pub(crate) fn start_components(
         let tc = tc.clone();
         let columnar_switch_on = switches.columnar_switch_on;
         let enable_tiflash_write_node = switches.enable_tiflash_write_node;
+        let gc_lifetime = switches.tidb_gc_lifetime.clone();
         runtime.spawn(async move {
             tc.start_tidb(
                 INITIAL_KEYSPACE_COUNT as u16,
@@ -475,7 +482,7 @@ pub(crate) fn start_components(
                     txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
                     txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
                     gc_interval: TIDB_GC_INTERVAL.to_owned(),
-                    gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
+                    gc_lifetime,
                     tiflash_disaggregated_mode: columnar_switch_on,
                     enable_tiflash_write_node,
                 },
@@ -660,8 +667,25 @@ pub(crate) async fn collect_tables(
     tables.into_iter().map(|t| Arc::new(t)).collect()
 }
 
+pub(crate) fn collect_db_names(switches: &Switches) -> Vec<String> {
+    let mut db_names = vec![];
+    if switches.tpc_switch_on {
+        for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+            db_names.push(db_name_by_tpc_idx(tpc_idx));
+        }
+    }
+    if switches.jepsen_switch_on {
+        db_names.push(BANK_DB_NAME.into());
+    }
+    if switches.unique_workload_switch_on {
+        db_names.push(UNIQUE_DB_NAME.into());
+    }
+    db_names
+}
+
 pub(crate) fn start_workloads(
     tc: &TidbCluster,
+    pd_client: Arc<dyn PdClient>,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
     runtime: &Runtime,
@@ -705,6 +729,7 @@ pub(crate) fn start_workloads(
     if switches.columnar_switch_on {
         async_handles.push(runtime.spawn(run_columnar_workload(
             tc.clone(),
+            pd_client.clone(),
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
             running.clone(),
@@ -722,7 +747,6 @@ pub(crate) fn start_workloads(
         )));
     }
 
-    assert!(!async_handles.is_empty(), "no workload to run");
     if switches.restart_tso_svc {
         async_handles.push(spawn_restart_tso_svc(
             tc.clone(),
@@ -868,23 +892,53 @@ pub(crate) fn spawn_restart_tso_svc(
     tokio::spawn(task)
 }
 
-async fn connect_tidb_impl(
+pub(crate) fn get_tidb_conn_params(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
-) -> sqlx::MySqlPool {
+) -> ConnParams {
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
         .name();
     let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
-    let params = tc.tidb.conn_params(tidb_idx);
+    tc.tidb.conn_params(tidb_idx)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectTidbOptions {
+    pub statements_log_level: log::LevelFilter,
+}
+
+impl Default for ConnectTidbOptions {
+    fn default() -> Self {
+        Self {
+            statements_log_level: log::LevelFilter::Debug,
+        }
+    }
+}
+
+impl ConnectTidbOptions {
+    pub(crate) fn log_statements() -> Self {
+        Self {
+            statements_log_level: log::LevelFilter::Info,
+        }
+    }
+}
+
+async fn connect_tidb_impl(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    keyspace_id: u32,
+    tidb_opts: ConnectTidbOptions,
+) -> sqlx::MySqlPool {
+    let params = get_tidb_conn_params(tc, keyspace_manager, keyspace_id);
     let mut opts = sqlx::mysql::MySqlConnectOptions::new()
         .host(&params.host)
         .port(params.port)
         .username(&params.user)
         .database("test");
-    opts.log_statements(log::LevelFilter::Debug)
+    opts.log_statements(tidb_opts.statements_log_level)
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
@@ -893,10 +947,11 @@ async fn connect_tidb_impl(
         .unwrap()
 }
 
-pub(crate) async fn connect_tidb(
+pub(crate) async fn connect_tidb_opts(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
+    tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
     lazy_static::lazy_static! {
         static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
@@ -905,11 +960,19 @@ pub(crate) async fn connect_tidb(
     match POOLS.entry(keyspace_id) {
         DashMapEntry::Occupied(entry) => entry.get().clone(),
         DashMapEntry::Vacant(entry) => {
-            let pool = connect_tidb_impl(tc, keyspace_manager, keyspace_id).await;
+            let pool = connect_tidb_impl(tc, keyspace_manager, keyspace_id, tidb_opts).await;
             entry.insert(pool.clone());
             pool
         }
     }
+}
+
+pub(crate) async fn connect_tidb(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    keyspace_id: u32,
+) -> sqlx::MySqlPool {
+    connect_tidb_opts(tc, keyspace_manager, keyspace_id, Default::default()).await
 }
 
 pub(crate) struct TidbTableSchema {
@@ -996,6 +1059,7 @@ pub(crate) struct Switches {
     pub enable_tiflash_write_node: bool,
     pub enable_value_cache: bool,
     pub tidb_next_gen: bool,
+    pub tidb_gc_lifetime: String, // ReadableDuration, e.g. "90s".
 }
 
 impl Switches {
@@ -1018,13 +1082,13 @@ impl Switches {
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
-        // Async commit is not compatible with check backup ts by now.
-        let txn_check_backup_ts = !async_commit_switch_on && env_switch("TXN_CHECK_BACKUP_TS");
+        let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_kv_engine_meta_diff = env_switch(ENABLE_KV_ENGINE_META_DIFF_ENV_KEY);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
         let enable_tiflash_write_node = env_switch(ENABLE_TIFLASH_WRITE_NODE_ENV_KEY);
-        let enable_value_cache = env_switch_opt("ENABLE_VALUE_CACHE", 0);
+        let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let tidb_next_gen = env_switch_opt("TIDB_NEXT_GEN", 0);
+        let tidb_gc_lifetime = env_param("TIDB_GC_LIFETIME", TIDB_GC_LIFETIME.to_string());
 
         Self {
             remote_cop_min_block_size,
@@ -1045,6 +1109,7 @@ impl Switches {
             enable_tiflash_write_node,
             enable_value_cache,
             tidb_next_gen,
+            tidb_gc_lifetime,
         }
     }
 }

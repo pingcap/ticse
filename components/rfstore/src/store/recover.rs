@@ -6,7 +6,9 @@ use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-use kvengine::{collect_snap_lock_txn_file_refs, Engine, FilePrepareType, Shard, ShardMeta};
+use kvengine::{
+    collect_snap_lock_txn_file_refs, table::SnapVersion, Engine, FilePrepareType, Shard, ShardMeta,
+};
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
@@ -262,7 +264,7 @@ impl RecoverHandler {
                     // children to copy.
                     ctx.engine.switch_mem_table(
                         shard,
-                        meta.base_version + ctx.exec_log_index,
+                        SnapVersion::new(meta.base_version, ctx.exec_log_index),
                         true,
                         ctx.exec_log_index,
                     );
@@ -296,6 +298,9 @@ impl RecoverHandler {
             }
             applier.apply_state.applied_index = ctx.exec_log_index;
             applier.apply_state.applied_index_term = ctx.exec_log_term;
+        }
+        if let Some(last_entry) = entries.last() {
+            shard.update_write_sequence_on_recover(last_entry.index);
         }
         Ok(())
     }

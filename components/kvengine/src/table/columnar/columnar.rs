@@ -11,16 +11,19 @@ use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use crate::table::{
-    columnar::builder::{
-        TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-        PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+    columnar::{
+        builder::{
+            TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
+            PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+        },
+        PROP_KEY_ESTIMATED_KV_SIZE,
     },
     file::File,
     parse_prop_data,
     schema_file::Schema,
     search,
     sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
-    BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
+    BoundedDataSet, DataBound, InnerKey, SnapVersion, LZ4_COMPRESSION,
 };
 
 pub const HANDLE_COL_ID: i32 = -1;
@@ -656,8 +659,9 @@ impl ColumnarFile {
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
         let mut max_version = 0;
-        let mut l0_version = None;
+        let mut snap_version = None;
         let mut encryption_ver = 0;
+        let mut estimated_kv_size = 0;
         let property_offset = table_offsets_offset - footer.properties_size as u64;
         let property_buf =
             file.read_table_meta(property_offset, footer.properties_size as usize)?;
@@ -671,9 +675,11 @@ impl ColumnarFile {
             } else if key == PROP_KEY_MAX_VERSION {
                 max_version = val.get_u64_le();
             } else if key == PROP_KEY_SNAP_VERSION {
-                l0_version = Some(val.get_u64_le());
+                snap_version = Some(val.get_u64_le().into());
             } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = val.get_u32_le();
+            } else if key == PROP_KEY_ESTIMATED_KV_SIZE {
+                estimated_kv_size = val.get_u64_le() as usize;
             }
             prop_remain = remain;
         }
@@ -694,10 +700,11 @@ impl ColumnarFile {
                 smallest_key,
                 biggest_key,
                 max_version,
-                l0_version,
+                snap_version,
                 tables,
                 encryption_ver,
                 index_offset,
+                estimated_kv_size,
             }),
         })
     }
@@ -748,8 +755,8 @@ impl ColumnarFile {
         self.core.max_version
     }
 
-    pub fn get_l0_version(&self) -> Option<u64> {
-        self.core.l0_version
+    pub fn get_snap_version(&self) -> Option<SnapVersion> {
+        self.core.snap_version
     }
 
     pub fn size(&self) -> u64 {
@@ -762,6 +769,10 @@ impl ColumnarFile {
 
     pub fn get_encryption_ver(&self) -> u32 {
         self.core.encryption_ver
+    }
+
+    pub fn get_estimated_kv_size(&self) -> usize {
+        self.core.estimated_kv_size
     }
 
     pub fn to_columnar_create(&self, lvl: usize) -> ColumnarCreate {
@@ -786,10 +797,11 @@ struct ColumnarFileCore {
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
     max_version: u64,
-    l0_version: Option<u64>,
+    snap_version: Option<SnapVersion>,
     tables: HashMap<i64, Arc<TableMeta>>,
     encryption_ver: u32,
     index_offset: u32,
+    estimated_kv_size: usize,
 }
 
 pub struct ColumnBuffer {
@@ -983,8 +995,16 @@ impl ColumnBuffer {
             }
         }
         if self.nullable {
-            self.nulls
-                .extend_from_slice(&other.nulls[row_offset..row_end_offset]);
+            // `self` is create from schema, `other` is create from table_meta with old
+            // schema. Old schema in table_meta maybe not nullable. In this case, we should
+            // extend the nulls with 0.
+            if other.nullable {
+                self.nulls
+                    .extend_from_slice(&other.nulls[row_offset..row_end_offset]);
+            } else {
+                self.nulls
+                    .resize(self.nulls.len() + row_end_offset - row_offset, 0);
+            }
         }
     }
 
@@ -1585,9 +1605,9 @@ impl ColumnarLevel {
     pub(crate) fn sort(&mut self) {
         if self.level < 2 {
             self.files.sort_by(|a, b| {
-                let a_l0_version = a.get_l0_version().unwrap();
-                let b_l0_version = b.get_l0_version().unwrap();
-                b_l0_version.cmp(&a_l0_version)
+                let a_snap_version = a.get_snap_version().unwrap();
+                let b_snap_version = b.get_snap_version().unwrap();
+                b_snap_version.cmp(&a_snap_version)
             })
         } else {
             self.files
@@ -1600,7 +1620,7 @@ impl ColumnarLevel {
 pub(crate) struct ColumnarLevels {
     pub(crate) unconverted_l0s: Vec<L0Table>,
     pub(crate) levels: Vec<ColumnarLevel>,
-    pub(crate) l2_snap_version: u64,
+    pub(crate) l2_snap_version: SnapVersion,
 }
 
 impl ColumnarLevels {
@@ -1612,7 +1632,7 @@ impl ColumnarLevels {
                 ColumnarLevel::new(1),
                 ColumnarLevel::new(2),
             ],
-            l2_snap_version: 0,
+            l2_snap_version: SnapVersion::zero(),
         }
     }
 

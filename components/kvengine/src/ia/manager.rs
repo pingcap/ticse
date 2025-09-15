@@ -76,7 +76,7 @@ impl<'a> ReadAt<'a> {
         self.offset + self.buf.len() as u64
     }
 
-    fn read_from_segment_bytes(&mut self, ident: &FileSegmentIdent, seg_data: &Bytes) {
+    fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, seg_data: &Bytes) {
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
             start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
@@ -104,7 +104,7 @@ impl<'a> ReadAt<'a> {
 #[derive(Default, Clone, Debug)]
 pub struct QueueOptions {
     /// It means in memory when `path` is `None`.
-    pub path: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
     pub cap: i64,
 }
 
@@ -187,12 +187,12 @@ impl IaManager {
         runtime: WorkerPool,
     ) -> Result<Self> {
         assert!(
-            opts.small_queue.path.is_none(),
+            opts.small_queue.paths.is_empty(),
             "small queue must be in memory"
         );
 
         info!("create IA manager"; "opts" => ?opts);
-        let main_store = new_local_store(opts.main_queue.path.clone(), opts.fd_cache_capacity);
+        let main_store = new_local_store(opts.main_queue.paths.clone(), opts.fd_cache_capacity);
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
@@ -282,7 +282,7 @@ impl IaManagerCore {
     }
 
     fn init(&self) -> Result<()> {
-        if let Some(path) = self.main_store.path() {
+        if let Some(path) = self.main_store.main_paths().first() {
             match Manifest::read_from_path(path) {
                 Ok(Some(manifest)) => {
                     self.init_from_manifest(&manifest);
@@ -314,7 +314,7 @@ impl IaManagerCore {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
-                    .set_segment_data(ident.clone(), FileSegmentData::InStore);
+                    .set_segment_data(ident, FileSegmentData::InStore);
                 self.fifo.read(ident, true)?;
             }
         }
@@ -329,6 +329,7 @@ impl IaManagerCore {
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
         read_at: &mut ReadAt<'_>,
+        dfs: Option<&dyn Dfs>,
     ) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
@@ -353,16 +354,16 @@ impl IaManagerCore {
             }
             debug!("read segment finished"; "ident" => %ident, "elapsed" => ?elapsed, "cache_hit" => cache_hit);
         };
-        if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
+        if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
             on_finish(true);
             return Ok(());
         }
 
         let data = {
-            let _loading_guard = self.loading_segments.get_locked(ident.clone()).await;
+            let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
-            if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
+            if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
                 on_finish(true);
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
@@ -370,29 +371,30 @@ impl IaManagerCore {
             }
 
             let data = self
-                .read_segment_from_remote(&ident, ftype, keyspace_id, deadline)
+                .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
                 .await?;
             self.segments
-                .set_segment_data(ident.clone(), FileSegmentData::InMem(data.clone()));
+                .set_segment_data(ident, FileSegmentData::InMem(data.clone()));
 
             self.loading_segments.remove(&ident);
 
             data
         };
 
-        self.fifo.read(ident.clone(), false)?;
+        self.fifo.read(ident, false)?;
 
-        read_at.read_from_segment_bytes(&ident, &data);
+        read_at.read_from_segment_bytes(ident, &data);
         on_finish(false);
         Ok(())
     }
 
     async fn read_segment_from_remote(
         &self,
-        ident: &FileSegmentIdent,
+        ident: FileSegmentIdent,
         ftype: FileType,
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
+        dfs: Option<&dyn Dfs>,
     ) -> Result<Bytes> {
         let _permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
@@ -400,18 +402,19 @@ impl IaManagerCore {
                 "acquire concurrency permit timeout: {ident}"
             )));
         }
+        let dfs = dfs.unwrap_or_else(|| self.fs.deref());
 
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
-        let _enter = self.fs.get_runtime().enter();
-        Ok(self.fs.read_file(ident.file_id, opts).await?)
+        let _enter = dfs.get_runtime().enter();
+        Ok(dfs.read_file(ident.file_id, opts).await?)
     }
 
     fn read_segment_from_cache(
         &self,
-        ident: &FileSegmentIdent,
+        ident: FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         let segment_data = try_some!(self.segments.get_segment(ident));
@@ -424,7 +427,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.fifo.read(ident.clone(), false)?;
+            self.fifo.read(ident, false)?;
         }
         Ok(res)
     }
@@ -432,7 +435,7 @@ impl IaManagerCore {
     // Note: when `read_at.buf` is empty, the existence of segment is not checked.
     fn read_segment_from_local_store(
         &self,
-        ident: &FileSegmentIdent,
+        ident: FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
@@ -457,11 +460,11 @@ impl IaManagerCore {
     // Note: It's possible that the segment is of `SegmentData::InStore` but
     // actually not existed. In such condition this method will still return
     // true.
-    pub fn is_segment_cached(&self, ident: &FileSegmentIdent) -> bool {
+    pub fn is_segment_cached(&self, ident: FileSegmentIdent) -> bool {
         self.segments.get_segment(ident).is_some()
     }
 
-    pub fn segment_cached_position(&self, ident: &FileSegmentIdent) -> FileSegmentPosition {
+    pub fn segment_cached_position(&self, ident: FileSegmentIdent) -> FileSegmentPosition {
         match self.segments.get_segment(ident) {
             Some(FileSegmentData::InMem(_)) => FileSegmentPosition::InMem,
             Some(FileSegmentData::InStore) => FileSegmentPosition::InStore,
@@ -475,6 +478,7 @@ impl IaManagerCore {
         ftype: FileType,
         keyspace_id: u32,
         deadline: Deadline,
+        dfs: Option<&dyn Dfs>,
     ) -> Result<()> {
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, false);
@@ -484,6 +488,7 @@ impl IaManagerCore {
             Some(keyspace_id),
             Some(deadline),
             &mut read_at,
+            dfs,
         )
         .await
     }
@@ -492,10 +497,11 @@ impl IaManagerCore {
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
+        dfs: Option<&dyn Dfs>,
     ) -> Result<SegmentHandle> {
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, true);
-        self.read_segment(ident.clone(), ftype, None, None, &mut read_at)
+        self.read_segment(ident, ftype, None, None, &mut read_at, dfs)
             .await?;
         let handle = read_at.segment_handle.unwrap();
         debug!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
@@ -531,12 +537,12 @@ impl IaManagerCore {
         }
     }
 
-    pub fn contains_segment(&self, ident: &FileSegmentIdent) -> bool {
+    pub fn contains_segment(&self, ident: FileSegmentIdent) -> bool {
         self.segments.contains(ident)
     }
 
-    pub fn main_store_path(&self) -> Option<&Path> {
-        self.main_store.path()
+    pub fn main_store_paths(&self) -> &[PathBuf] {
+        self.main_store.main_paths()
     }
 
     pub fn access_table_meta(&self, file_id: u64) -> bool /* should_set_mtime */ {
@@ -609,7 +615,7 @@ impl IaManagerCore {
     }
 
     fn persist_manifest(&self) {
-        let Some(path) = self.main_store.path() else {
+        let Some(path) = self.main_store.main_paths().first() else {
             return;
         };
 
@@ -686,7 +692,7 @@ impl IaManager {
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
         for (ident, segment) in local_segments {
-            let queue_item = self.fifo.get_item(ident.clone()).await.unwrap();
+            let queue_item = self.fifo.get_item(ident).await.unwrap();
             segments.push((ident, segment, queue_item));
         }
         segments
@@ -731,23 +737,23 @@ impl SegmentDataContext {
     }
 
     #[inline]
-    pub(crate) fn get_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+    pub(crate) fn get_segment_data(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         self.segments.get_segment(ident)
     }
 
     #[inline]
-    pub(crate) fn remove_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+    pub(crate) fn remove_segment_data(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         self.segments.remove(ident)
     }
 
     #[inline]
-    pub(crate) fn remove_from_main_store(&self, ident: &FileSegmentIdent) -> Result<Option<()>> {
+    pub(crate) fn remove_from_main_store(&self, ident: FileSegmentIdent) -> Result<Option<()>> {
         self.main_store
             .remove(ident.file_id, &ident.local_filename())
     }
 
     #[inline]
-    pub(crate) fn save_to_main_store(&self, ident: &FileSegmentIdent, bytes: Bytes) -> Result<()> {
+    pub(crate) fn save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) -> Result<()> {
         self.main_store
             .save(ident.file_id, &ident.local_filename(), bytes)
     }

@@ -6,9 +6,11 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes};
+use kvproto::raft_serverpb::RegionLocalState;
+use protobuf::Message;
 use raft_proto::eraftpb;
 
-use crate::{log_batch::RaftLogOp, PeerMeta};
+use crate::{log_batch::RaftLogOp, PeerMeta, REGION_META_KEY_PREFIX};
 
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
 #[derive(Default)]
@@ -23,37 +25,41 @@ impl WriteBatch {
         }
     }
 
-    pub(crate) fn get_peer(&mut self, peer_id: u64, region_id: u64) -> &mut PeerBatch {
+    pub(crate) fn get_peer_mut(&mut self, peer_id: u64, region_id: u64) -> &mut PeerBatch {
         self.peers
             .entry(peer_id)
             .or_insert_with(|| PeerBatch::new(peer_id, region_id))
     }
 
-    pub fn append_raft_log(&mut self, peer_id: u64, region_id: u64, entry: &eraftpb::Entry) {
-        let op = RaftLogOp::new(entry);
-        self.get_peer(peer_id, region_id).append_raft_log(op);
+    pub(crate) fn get_peer(&self, peer_id: u64) -> Option<&PeerBatch> {
+        self.peers.get(&peer_id)
     }
 
-    pub fn truncate_raft_log(&mut self, peer_id: u64, region_id: u64, index: u64) {
-        self.get_peer(peer_id, region_id).truncate(index);
+    pub fn append_raft_log(&mut self, peer_id: u64, region_id: u64, entry: &eraftpb::Entry) -> i64 /* delta_encoded_len */
+    {
+        let op = RaftLogOp::new(entry);
+        self.get_peer_mut(peer_id, region_id).append_raft_log(op)
+    }
+
+    pub fn truncate_raft_log(&mut self, peer_id: u64, region_id: u64, index: u64) -> i64 /* delta_encoded_len */
+    {
+        self.get_peer_mut(peer_id, region_id).truncate(index)
     }
 
     pub fn set_state(&mut self, peer_id: u64, region_id: u64, key: &[u8], val: &[u8]) {
-        self.get_peer(peer_id, region_id).set_state(key, val);
+        self.get_peer_mut(peer_id, region_id).set_state(key, val);
     }
 
-    pub fn get_state(&mut self, peer_id: u64, region_id: u64, key: &[u8]) -> Option<&[u8]> {
-        self.get_peer(peer_id, region_id).get_state(key)
+    pub fn get_state(&self, peer_id: u64, key: &[u8]) -> Option<&[u8]> {
+        self.get_peer(peer_id)?.get_state(key)
     }
 
-    pub fn get_latest_state(
-        &mut self,
-        peer_id: u64,
-        region_id: u64,
-        key_prefix: &[u8],
-    ) -> Option<&[u8]> {
-        self.get_peer(peer_id, region_id)
-            .get_latest_state(key_prefix)
+    pub fn get_latest_state(&self, peer_id: u64, key_prefix: &[u8]) -> Option<&[u8]> {
+        self.get_peer(peer_id)?.get_latest_state(key_prefix)
+    }
+
+    pub fn get_latest_peer_state(&self, peer_id: u64) -> Option<RegionLocalState> {
+        self.get_peer(peer_id)?.get_latest_peer_state()
     }
 
     pub fn get_truncated_idx(&self, peer_id: u64) -> Option<u64> {
@@ -109,7 +115,13 @@ impl WriteBatch {
     }
 
     pub fn estimated_size(&self) -> usize {
-        self.peers.values().map(|b| b.estimated_size()).sum()
+        self.peers.values().map(|b| b.raft_logs_encoded_len).sum()
+    }
+
+    /// Convert `WriteBatch` into a vector of `PeerBatch` to make the iteration
+    /// deterministic.
+    pub(crate) fn into_vector(self) -> Vec<PeerBatch> {
+        self.peers.into_values().collect()
     }
 }
 
@@ -118,6 +130,7 @@ pub(crate) struct PeerBatch {
     pub(crate) peer_id: u64,
     pub(crate) meta: PeerMeta,
     pub(crate) raft_logs: VecDeque<RaftLogOp>,
+    pub(crate) raft_logs_encoded_len: usize,
 }
 
 impl Deref for PeerBatch {
@@ -139,17 +152,24 @@ impl PeerBatch {
             peer_id,
             meta: PeerMeta::new(region_id),
             raft_logs: Default::default(),
+            raft_logs_encoded_len: 0,
         }
     }
 
-    pub(crate) fn truncate(&mut self, idx: u64) {
+    pub(crate) fn truncate(&mut self, idx: u64) -> i64 /* delta_encoded_len */ {
         if idx < self.truncated_idx {
-            return;
+            return 0;
         }
+        let origin_encoded_len = self.raft_logs_encoded_len as i64;
+
         while let Some(true) = self.raft_logs.front().map(|l| l.index <= idx) {
-            self.raft_logs.pop_front();
+            if let Some(old) = self.raft_logs.pop_front() {
+                self.raft_logs_encoded_len -= old.encoded_len();
+            }
         }
         self.truncated_idx = idx;
+
+        self.raft_logs_encoded_len as i64 - origin_encoded_len
     }
 
     pub fn set_state(&mut self, key: &[u8], val: &[u8]) {
@@ -169,7 +189,16 @@ impl PeerBatch {
             .map(|(_, v)| v.chunk())
     }
 
-    pub fn append_raft_log(&mut self, op: RaftLogOp) {
+    pub fn get_latest_peer_state(&self) -> Option<RegionLocalState> {
+        let bin = self.get_latest_state(REGION_META_KEY_PREFIX)?;
+        let mut region_local_state = RegionLocalState::new();
+        region_local_state.merge_from_bytes(bin).unwrap();
+        Some(region_local_state)
+    }
+
+    pub fn append_raft_log(&mut self, op: RaftLogOp) -> i64 /* delta_encoded_len */ {
+        let origin_encoded_len = self.raft_logs_encoded_len as i64;
+
         debug_assert!(
             self.truncated_idx < op.index,
             "{} {}",
@@ -177,7 +206,9 @@ impl PeerBatch {
             op.index
         );
         while let Some(true) = self.raft_logs.back().map(|l| l.index + 1 != op.index) {
-            self.raft_logs.pop_back();
+            if let Some(old) = self.raft_logs.pop_back() {
+                self.raft_logs_encoded_len -= old.encoded_len();
+            }
         }
         debug_assert!(
             self.raft_logs.is_empty()
@@ -187,7 +218,10 @@ impl PeerBatch {
                     .map(|l| l.index + 1 == op.index)
                     .unwrap()
         );
+        self.raft_logs_encoded_len += op.encoded_len();
         self.raft_logs.push_back(op);
+
+        self.raft_logs_encoded_len as i64 - origin_encoded_len
     }
 
     pub fn merge(&mut self, other: PeerBatch) {
@@ -206,13 +240,7 @@ impl PeerBatch {
             len += 2 /* key_len */ + key.len() + 4 /* val_len */ + val.len();
         }
         len += self.raft_logs.len() * 4 /* log_end_offset */;
-        self.raft_logs
-            .iter()
-            .fold(len, |acc, l| acc + l.encoded_len())
-    }
-
-    pub(crate) fn estimated_size(&self) -> usize {
-        self.raft_logs.iter().map(|l| l.encoded_len()).sum()
+        len + self.raft_logs_encoded_len
     }
 
     ///  +-----------+-------------+-----------------+---------------+--------------+--------------+-----------------+------------+-------------------+--------------+-----+------------------+-----+--------------+-----+
@@ -269,6 +297,7 @@ impl PeerBatch {
             let end_index = log_index_buf.get_u32_le() as usize;
             let log_op = RaftLogOp::decode(&buf[start_index..end_index]);
             start_index = end_index;
+            batch.raft_logs_encoded_len += log_op.encoded_len();
             batch.raft_logs.push_back(log_op);
         }
         batch

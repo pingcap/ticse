@@ -39,19 +39,28 @@ use hyper::{
 };
 use kvengine::{
     dfs::FileType,
-    table::{BoundedDataSet, InnerKey},
+    table::{BoundedDataSet, InnerKey, SnapVersion},
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
-use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
+use kvproto::{
+    coprocessor::DelegateResponse,
+    errorpb, metapb,
+    metapb::BucketStats,
+    pdpb,
+    pdpb::{Peers, SyncRegionResponse},
+    raft_serverpb::StoreIdent,
+};
 use online_config::OnlineConfig;
 use openssl::{
     ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
     x509::X509,
 };
+use pd_client::PdClient;
 use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
+use raftstore::{coprocessor::RegionInfoProvider, RegionInfo, RegionInfoAccessor};
 use rfengine::{
     load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, RAFT_TRUNCATED_STATE_KEY,
 };
@@ -72,20 +81,25 @@ use tikv::{
     storage::CloudStore,
 };
 use tikv_util::{
-    codec::bytes::decode_bytes,
-    config::ReadableSize,
+    codec::bytes::{decode_bytes, encode_bytes},
+    config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
+    store::find_peer,
     sys::thread::ThreadBuildWrapper,
-    time::Instant,
+    time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::{Builder, Runtime},
-    sync::oneshot::{self, Receiver, Sender},
+    sync::{
+        oneshot::{self, Receiver, Sender},
+        Semaphore,
+    },
+    task::JoinSet,
 };
 use tokio_openssl::SslStream;
 use txn_types::TsSet;
@@ -110,6 +124,10 @@ const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
 
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
+// Maximum TTL when fail to get stores info from PD.
+const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -147,6 +165,8 @@ pub struct StatusServer {
     kvengine: kvengine::Engine,
     rfengine: rfengine::RfEngine,
     concurrency_manager: ConcurrencyManager,
+    pd_client: Arc<dyn PdClient>,
+    region_info_accessor: RegionInfoAccessor,
 }
 
 impl StatusServer {
@@ -158,6 +178,8 @@ impl StatusServer {
         kvengine: kvengine::Engine,
         rfengine: rfengine::RfEngine,
         concurrency_manager: ConcurrencyManager,
+        pd_client: Arc<dyn PdClient>,
+        region_info_accessor: RegionInfoAccessor,
     ) -> Result<Self> {
         let thread_pool = Builder::new_multi_thread()
             .enable_all()
@@ -180,6 +202,8 @@ impl StatusServer {
             kvengine,
             rfengine,
             concurrency_manager,
+            pd_client,
+            region_info_accessor,
         })
     }
 
@@ -911,15 +935,21 @@ impl StatusServer {
 
     async fn ingest_files(
         req: Request<Body>,
-        router: &RaftRouter,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let cs = Self::get_change_set_request(req).await?;
-        let tag = tag_from_cs(engine, &cs);
+        let tag = tag_from_cs(&ctx.kvengine, &cs);
         info!("[{}] receive ingest_files request: {:?}", tag, cs);
 
-        if let Err(errpb) = check_available_space(engine) {
+        if let Err(errpb) = check_available_space(&ctx.kvengine) {
             warn!("[{}] reject ingest files, low space", tag);
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                errpb.write_to_bytes().unwrap(),
+            ));
+        }
+        if let Err(errpb) = check_follower_available_space(ctx, cs.shard_id, cs.shard_ver).await {
+            warn!("[{}] reject ingest files, follower low space", tag; "err" => ?errpb);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 errpb.write_to_bytes().unwrap(),
@@ -930,7 +960,7 @@ impl StatusServer {
         let callback = Callback::write(Box::new(move |res| {
             cb(res);
         }));
-        router.send_casual_msg(
+        ctx.router.send_casual_msg(
             cs.get_shard_id(),
             CasualMessage::IngestFiles { cs, callback },
         );
@@ -1241,7 +1271,7 @@ impl StatusServer {
     }
 
     // URI: /major_compact?major_compact=xxx[&keyspace_id=xxx[&table_id=xxx]][&
-    // region_id=xxx]
+    // region_id=xxx][&columnar=true]
     // Note: return 404 when no match region is found.
     async fn major_compact(
         req: Request<Body>,
@@ -1269,6 +1299,9 @@ impl StatusServer {
         let region_id = query_pairs.get("region_id");
         let keyspace_id = query_pairs.get("keyspace_id");
         let table_id = query_pairs.get("table_id");
+        let columnar = query_pairs
+            .get("columnar")
+            .map_or(false, |s| bool::from_str(s).unwrap_or(false));
 
         let target_regions = if let Some(region_id) = region_id {
             let region_id = match u64::from_str(region_id) {
@@ -1333,6 +1366,7 @@ impl StatusServer {
                 *region_id,
                 CasualMessage::MajorCompact {
                     major_compact,
+                    columnar,
                     callback,
                 },
             );
@@ -1513,7 +1547,7 @@ impl StatusServer {
             // 3. At this moment, we should be able to know all versions to wait, including
             // those writable memtables (they have a version after switch).
             for (region_id, memtable) in writable_memtables {
-                let v = memtable.get_version();
+                let v = memtable.get_snap_version();
                 info!(
                     "ManualFlush: region {} writable memtable is switched, will wait for version {}",
                     region_id, v
@@ -1526,8 +1560,8 @@ impl StatusServer {
             .values()
             .max()
             .copied()
-            .unwrap_or(0);
-        if max_version_to_wait == 0 {
+            .unwrap_or(SnapVersion::zero());
+        if max_version_to_wait.is_zero() {
             info!(
                 "ManualFlush: skipped, no memtable to wait on regions: {:?}",
                 target_regions
@@ -1580,7 +1614,7 @@ impl StatusServer {
                 }
                 // Keep this region only if it's flushed version has not reached
                 // what we want.
-                shard.get_snap_version() < *version
+                shard.get_persisted_snap_version() < *version
             });
             if wait_versions_by_regions.is_empty() {
                 break;
@@ -1630,9 +1664,11 @@ impl StatusServer {
         )
     }
 
+    const DFS_FILE_READ_CONCURRENCY: usize = 64;
+
     async fn handle_dfs_file_read(
         req: Request<Body>,
-        engine: kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let id_opt = Self::get_dfs_file_id(&req);
         if id_opt.is_none() {
@@ -1640,28 +1676,61 @@ impl StatusServer {
         }
         let id = id_opt.unwrap();
         let (file_type, start_off, end_off) = Self::get_dfs_read_args(&req);
-        let (callback, future) = paired_future_callback();
-        std::thread::spawn(move || {
-            let res = match file_type {
+        let handle_res = tokio::runtime::Handle::try_current();
+        if let Err(handle_err) = handle_res {
+            error!("Failed to get tokio runtime handle: {:?}", handle_err);
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to get tokio runtime handle",
+            ));
+        }
+        let _permit = match ctx.dfs_file_read_semaphore.try_acquire() {
+            Err(_) => {
+                warn!("too many concurrent DFS file read requests");
+                return Ok(make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "too many concurrent DFS file read requests",
+                ));
+            }
+            Ok(permit) => permit,
+        };
+        let start = Instant::now_coarse();
+        let handle = handle_res.unwrap();
+        let engine = ctx.kvengine.clone();
+        let spawn_res = handle
+            .spawn_blocking(move || match file_type {
                 FileType::TxnChunk => {
                     debug_assert_eq!(start_off, 0);
                     engine.get_txn_chunk_manager().read_local_chunk(id)
                 }
                 _ => engine.read_local_file(id, file_type, start_off, end_off),
-            };
-            callback(res);
-        });
-        let res = future.await.unwrap();
-        Ok(match res {
-            Ok(data) => Response::builder()
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .body(Body::from(data))
-                .unwrap(),
-            Err(err) => make_response(
+            })
+            .await;
+        if let Err(handle_err) = spawn_res {
+            error!("Failed to execute blocking task: {:?}", handle_err);
+            return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", err),
-            ),
-        })
+                "failed to execute blocking task",
+            ));
+        }
+        let read_res = spawn_res.unwrap();
+        if let Err(read_err) = read_res {
+            error!("Failed to read file: {:?}", read_err);
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read file {:?}", read_err),
+            ));
+        }
+        info!(
+            "read local dfs file {} takes {:?}",
+            id,
+            start.saturating_elapsed()
+        );
+        let data = read_res.unwrap();
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(data))
+            .unwrap())
     }
 
     async fn handle_dfs_file_create(
@@ -1803,6 +1872,43 @@ impl StatusServer {
         })
     }
 
+    async fn rfengine_track_wal_progress(
+        req: Request<Body>,
+        engine: &RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let _track_req: TrackWalProgressRequest = match serde_json::from_slice(&body) {
+            Ok(track_req) => track_req,
+            Err(err) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("bad request {}", err),
+                ));
+            }
+        };
+        // TODO: use track_req.ts to track async commit locks.
+
+        let (callback, future) = paired_future_callback();
+        engine.get_wal_progress(callback);
+
+        Ok(match future.await {
+            Ok(resp) => match resp {
+                Ok(progress) => Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from(serde_json::to_string(&progress).unwrap()))
+                    .unwrap(),
+                Err(err) => {
+                    error!("rfengine_track_wal_progress error: {:?}", err);
+                    make_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{}", err))
+                }
+            },
+            Err(e) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            ),
+        })
+    }
+
     fn get_covered_shards_by_range(
         range: Option<(Vec<u8>, Vec<u8>)>,
         engine: &kvengine::Engine,
@@ -1854,17 +1960,24 @@ impl StatusServer {
 
     async fn restore_shard(
         req: Request<Body>,
-        router: &RaftRouter,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let accept_pb = req.headers().is_accept_protobuf();
         let req = Self::get_restore_shard_request(req).await?;
-        let tag = tag_from_cs(engine, &req.cs);
+        let tag = tag_from_cs(&ctx.kvengine, &req.cs);
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", tag, req);
 
-        if let Err(errpb) = check_available_space(engine) {
+        if let Err(errpb) = check_available_space(&ctx.kvengine) {
             warn!("[{}] reject restore shard, low space", tag; "err" => ?errpb);
+            return Ok(make_errpb_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &errpb,
+                accept_pb,
+            ));
+        }
+        if let Err(errpb) = check_follower_available_space(ctx, shard_id, req.cs.shard_ver).await {
+            warn!("[{}] reject restore shard, follower low space", tag; "err" => ?errpb);
             return Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &errpb,
@@ -1876,7 +1989,7 @@ impl StatusServer {
         let callback = Callback::write(Box::new(move |res| {
             cb(res);
         }));
-        router.send_casual_msg(
+        ctx.router.send_casual_msg(
             req.cs.get_shard_id(),
             CasualMessage::RestoreShard {
                 cs: req.cs,
@@ -1904,7 +2017,7 @@ impl StatusServer {
                 accept_pb,
             ))
         } else {
-            let stat = engine.get_shard_stat(shard_id);
+            let stat = ctx.kvengine.get_shard_stat(shard_id);
             let resp = RestoreShardResponse {
                 shard_id,
                 restore_bytes: stat.kv_size,
@@ -1971,8 +2084,8 @@ impl StatusServer {
     /// Clear columnar data of the specified keyspace or shard.
     ///
     /// If keyspace_id is 0, clear all columnar data of all shards.
-    /// POST /clear_columnar?
-    /// [keyspace_id=xxx][shard_id=1][confirm_all=true|false]
+    /// POST /clear_columnar?[restore_version=xxxx]
+    /// [&keyspace_id=xxx][&shard_id=1][&confirm_all=true|false]
     async fn handle_clear_columnar(
         req: Request<Body>,
         router: &RaftRouter,
@@ -1983,6 +2096,8 @@ impl StatusServer {
         if !query_pairs.contains_key("keyspace_id") && !query_pairs.contains_key("shard_id") {
             return Ok(bad_request_resp("keyspace_id or shard_id not found"));
         }
+        // If restore_version is not set, do no update the restore version.
+        let restore_version = get_uint_param(&query_pairs, "restore_version");
         let mut shard_ids = vec![];
         if query_pairs.contains_key("keyspace_id") {
             let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
@@ -2027,7 +2142,10 @@ impl StatusServer {
             let region_id_vers = res.unwrap();
             for region_id_ver in region_id_vers {
                 shard_ids.push(region_id_ver.id());
-                router.send_casual_msg(region_id_ver.id(), CasualMessage::ClearColumnar);
+                router.send_casual_msg(
+                    region_id_ver.id(),
+                    CasualMessage::ClearColumnar { restore_version },
+                );
             }
         } else {
             let shard_id = match get_uint_param(&query_pairs, "shard_id") {
@@ -2037,7 +2155,7 @@ impl StatusServer {
                 }
             };
             shard_ids.push(shard_id);
-            router.send_casual_msg(shard_id, CasualMessage::ClearColumnar);
+            router.send_casual_msg(shard_id, CasualMessage::ClearColumnar { restore_version });
         }
 
         Ok(Response::new(Body::from(format!(
@@ -2122,72 +2240,9 @@ impl StatusServer {
         Ok(hyper::Response::new(Body::empty()))
     }
 
-    pub async fn handle_sync_region(
+    async fn handle_sync_region_by_id(
         req: Request<Body>,
-        router: &RaftRouter,
-    ) -> hyper::Result<Response<Body>> {
-        let mut body = Vec::new();
-        req.into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
-
-        let SyncRegionRequest {
-            start,
-            end,
-            limit,
-            reverse,
-            debug,
-        } = match serde_json::from_slice::<SyncRegionRequest>(&body) {
-            Ok(req) => req,
-            Err(e) => {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid request body: {:?}", e),
-                ));
-            }
-        };
-
-        let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
-            (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
-            _ => {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid range: [{}, {})", start, end),
-                ));
-            }
-        };
-
-        let (callback, future) = paired_future_callback();
-        let store_msg = StoreMsg::SyncRegion {
-            start,
-            end,
-            limit,
-            reverse,
-            callback,
-        };
-        router.send_store_msg(store_msg);
-        match future.await {
-            Ok(resp) => {
-                let body = if debug {
-                    format!("{:?}", resp).into_bytes()
-                } else {
-                    resp.write_to_bytes().unwrap()
-                };
-                Ok(Response::new(body.into()))
-            }
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            )),
-        }
-    }
-
-    pub async fn handle_sync_region_by_id(
-        req: Request<Body>,
-        router: &RaftRouter,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
@@ -2208,17 +2263,27 @@ impl StatusServer {
         };
 
         let (callback, future) = paired_future_callback();
-        let store_msg = StoreMsg::SyncRegionById {
-            region_id,
-            callback,
-        };
-        router.send_store_msg(store_msg);
+        if let Err(e) = ctx
+            .region_info_accessor
+            .find_region_by_id(region_id, callback)
+        {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            ));
+        }
         match future.await {
             Ok(resp) => {
                 let body = if debug {
                     format!("{:?}", resp).into_bytes()
                 } else {
-                    resp.write_to_bytes().unwrap()
+                    Self::make_sync_region_resp(
+                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                        ctx.rfengine.get_engine_id(),
+                        resp.as_slice(),
+                    )
+                    .write_to_bytes()
+                    .unwrap()
                 };
                 Ok(Response::new(body.into()))
             }
@@ -2227,6 +2292,124 @@ impl StatusServer {
                 format!("Internal Server Error {}", e),
             )),
         }
+    }
+
+    async fn handle_sync_region(
+        req: Request<Body>,
+        ctx: &StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+
+        let SyncRegionRequest {
+            start,
+            end,
+            limit,
+            reverse,
+            debug,
+        } = match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {:?}", e),
+                ));
+            }
+        };
+
+        let (start, mut end) = match (hex::decode(&start), hex::decode(&end)) {
+            (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
+            _ => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid range: [{}, {})", start, end),
+                ));
+            }
+        };
+
+        let start = encode_bytes(&start);
+        if end.is_empty() {
+            end.extend(GLOBAL_SHARD_END_KEY);
+        }
+        let end = encode_bytes(&end);
+        let (callback, future) = paired_future_callback();
+        if let Err(e) = ctx
+            .region_info_accessor
+            .get_regions_in_range_opt(&start, &end, reverse, limit, callback)
+        {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            ));
+        }
+        match future.await {
+            Ok(resp) => {
+                let body = if debug {
+                    format!("{:#?}", resp).into_bytes()
+                } else {
+                    Self::make_sync_region_resp(
+                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                        ctx.rfengine.get_engine_id(),
+                        &resp,
+                    )
+                    .write_to_bytes()
+                    .unwrap()
+                };
+                Ok(Response::new(body.into()))
+            }
+            Err(e) => Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            )),
+        }
+    }
+
+    fn make_sync_region_resp(
+        cluster_id: u64,
+        store_id: u64,
+        region_infos: &[RegionInfo],
+    ) -> SyncRegionResponse {
+        let cap = region_infos.len();
+        let mut resp_regions = Vec::with_capacity(cap);
+        let mut resp_stats = Vec::with_capacity(cap);
+        let mut resp_leaders = Vec::with_capacity(cap);
+        let mut resp_buckets = Vec::with_capacity(cap);
+        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(cap);
+        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(cap);
+        for info in region_infos {
+            let region = &info.region;
+            resp_regions.push(region.clone());
+            // The stats are used along with region, we need to push a default one if not
+            // found.
+            let region_stat = pdpb::RegionStat::new();
+            let down_peers = pdpb::PeersStats::new();
+            let pending_peers = Peers::new();
+            resp_stats.push(region_stat);
+            resp_down_peers.push(down_peers);
+            resp_pending_peers.push(pending_peers);
+            let leader_peer = find_peer(region, store_id).cloned().unwrap_or_default();
+            resp_leaders.push(leader_peer);
+            let mut bucket = metapb::Buckets::new();
+            bucket.set_region_id(region.id);
+            bucket.set_version(info.buckets.version);
+            bucket.set_keys(info.buckets.keys.clone().into());
+            bucket.set_stats(BucketStats::new());
+            resp_buckets.push(bucket);
+        }
+        let mut resp = SyncRegionResponse::new();
+        resp.mut_header().set_cluster_id(cluster_id);
+        resp.set_regions(resp_regions.into());
+        resp.set_region_leaders(resp_leaders.into());
+        resp.set_region_stats(resp_stats.into());
+        resp.set_buckets(resp_buckets.into());
+        resp.set_down_peers(resp_down_peers.into());
+        resp.set_pending_peers(resp_pending_peers.into());
+        resp
     }
 
     fn handle_get_metrics(
@@ -2268,6 +2451,10 @@ impl StatusServer {
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
+            dfs_file_read_semaphore: Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY),
+            stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
+            thread_pool: self.thread_pool.handle().clone(),
+            region_info_accessor: self.region_info_accessor.clone(),
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -2361,14 +2548,14 @@ impl StatusServer {
                                 Self::dump_region_meta(req, &ctx.router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
-                                let resp = Self::handle_sync_region_by_id(req, &ctx.router).await?;
+                                let resp = Self::handle_sync_region_by_id(req, ctx.as_ref()).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region_by_id
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 Ok(resp)
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                let resp = Self::handle_sync_region(req, &ctx.router).await?;
+                                let resp = Self::handle_sync_region(req, ctx.as_ref()).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2412,8 +2599,15 @@ impl StatusServer {
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
+                            (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
+                                let res = Self::rfengine_track_wal_progress(req, &ctx.rfengine).await;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .rf_track_wal_progress
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                res
+                            }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
-                                let res = Self::restore_shard(req, &ctx.router, &ctx.kvengine).await;
+                                let res = Self::restore_shard(req, &ctx).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .restore_shard
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2423,7 +2617,7 @@ impl StatusServer {
                                 Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
-                                let res = Self::ingest_files(req, &ctx.router, &ctx.kvengine).await;
+                                let res = Self::ingest_files(req, &ctx).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .ingest_files
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2452,7 +2646,7 @@ impl StatusServer {
                                 Self::handle_build_columnar(req, &ctx.kvengine).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
-                                Self::handle_dfs_file_read(req, ctx.kvengine.clone()).await
+                                Self::handle_dfs_file_read(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_create(req, ctx.kvengine.clone()).await
@@ -2460,7 +2654,7 @@ impl StatusServer {
                             (Method::GET | Method::POST, path) if path.starts_with("/recovery/") => {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, &ctx.kvengine, data_dir).await
-                            },
+                            }
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         }
                     })
@@ -2526,6 +2720,10 @@ struct StatusContext {
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
+    dfs_file_read_semaphore: Semaphore,
+    stores_info: Arc<StoresInfo>,
+    thread_pool: tokio::runtime::Handle,
+    region_info_accessor: RegionInfoAccessor,
 }
 
 // To unify TLS/Plain connection usage in start_serve function
@@ -2785,19 +2983,167 @@ fn check_available_space(
     engine: &kvengine::Engine,
 ) -> std::result::Result<(), kvproto::errorpb::Error> {
     if engine.is_low_space() {
-        let disk_full = kvproto::errorpb::DiskFull {
-            store_id: vec![engine.get_engine_id()],
-            reason: format!(
+        Err(make_errpb_disk_full(
+            vec![engine.get_engine_id()],
+            format!(
                 "available space is low: {}",
                 ReadableSize(engine.available_space()).as_mb_f64()
             ),
-            ..Default::default()
-        };
-        let mut errpb = kvproto::errorpb::Error::default();
-        errpb.set_disk_full(disk_full);
-        Err(errpb)
+        ))
     } else {
         Ok(())
+    }
+}
+
+async fn check_follower_available_space(
+    ctx: &StatusContext,
+    region_id: u64,
+    region_ver: u64,
+) -> std::result::Result<(), errorpb::Error> {
+    let (cb, fut) = paired_future_callback();
+    ctx.router.send_store_msg(StoreMsg::GetRegionById {
+        region_id,
+        callback: cb,
+    });
+    let region = fut
+        .await
+        .map_err(|e| {
+            // Return not leader to let caller retry.
+            make_errpb_not_leader(
+                region_id,
+                None,
+                format!("failed to get region {}: {}", region_id, e),
+            )
+        })?
+        .ok_or_else(|| make_errpb_region_not_found(region_id))?;
+    if region.get_region_epoch().version != region_ver {
+        return Err(make_errpb_epoch_not_match(region));
+    }
+
+    let current_store_id = ctx.kvengine.get_engine_id();
+    let followers = region
+        .get_peers()
+        .iter()
+        .filter(|p| p.store_id != current_store_id && p.role != metapb::PeerRole::Learner);
+    let mut join_set = JoinSet::new();
+    for follower in followers {
+        let stores_info = ctx.stores_info.clone();
+        let store_id = follower.store_id;
+        join_set.spawn_on(
+            async move {
+                stores_info
+                    .get_store_stats(store_id)
+                    .await
+                    .map(|stats| (store_id, stats))
+            },
+            &ctx.thread_pool,
+        );
+    }
+
+    let low_space_threshold = ctx.cfg_controller.get_current().storage.low_space_threshold;
+
+    let mut disk_full_stores = vec![];
+    let mut disk_full_stores_available_size = vec![];
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok((store_id, stats))) => {
+                if is_store_low_space(stats, low_space_threshold) {
+                    disk_full_stores.push(store_id);
+                    disk_full_stores_available_size.push(ReadableSize(stats.available).as_mb_f64());
+                }
+            }
+            Ok(Err(pd_err)) => {
+                // Return not leader to make caller retry.
+                return Err(make_errpb_not_leader(
+                    region_id,
+                    None,
+                    format!("failed to get store stats: {:?}", pd_err),
+                ));
+            }
+            Err(e) => {
+                // Return not leader to make caller retry.
+                return Err(make_errpb_not_leader(
+                    region_id,
+                    None,
+                    format!("failed to get store stats: {}", e),
+                ));
+            }
+        }
+    }
+
+    if disk_full_stores.is_empty() {
+        Ok(())
+    } else {
+        Err(make_errpb_disk_full(
+            disk_full_stores,
+            format!(
+                "available space is low: {:?}",
+                disk_full_stores_available_size
+            ),
+        ))
+    }
+}
+
+fn is_store_low_space(stats: StoreStatsLite, low_space_threshold: AbsoluteOrPercentSize) -> bool {
+    fail::fail_point!("is_store_low_space", |_| true);
+
+    stats.available <= low_space_threshold.absolute(stats.capacity)
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct StoreStatsLite {
+    update_time_secs: u64,
+    capacity: u64,
+    available: u64,
+}
+
+type StoresStatsCache =
+    papaya::HashMap<u64 /* self */, Arc<tokio::sync::Mutex<StoreStatsLite>>>;
+
+struct StoresInfo {
+    pd_client: Arc<dyn PdClient>,
+    cache: StoresStatsCache,
+}
+
+impl StoresInfo {
+    fn new(pd_client: Arc<dyn PdClient>) -> Self {
+        Self {
+            pd_client,
+            cache: StoresStatsCache::default(),
+        }
+    }
+
+    async fn get_store_stats(&self, store_id: u64) -> pd_client::Result<StoreStatsLite> {
+        let stats_lite = self
+            .cache
+            .pin()
+            .get_or_insert_with(store_id, Default::default)
+            .clone();
+        let mut stats_lite = stats_lite.lock_owned().await;
+
+        let now = UnixSecs::now().into_inner();
+        if stats_lite.update_time_secs + STORES_INFO_CACHE_TTL.as_secs() > now {
+            return Ok(*stats_lite);
+        }
+
+        let stats = match self.pd_client.get_store_stats_async(store_id).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                if stats_lite.update_time_secs + STORES_INFO_CACHE_MAX_TTL.as_secs() > now {
+                    warn!("get_store_stats failed, use stale cache"; "store" => store_id, "err" => ?e);
+                    return Ok(*stats_lite);
+                } else {
+                    error!("get_store_stats failed"; "store" => store_id, "err" => ?e);
+                    return Err(e);
+                }
+            }
+        };
+
+        stats_lite.update_time_secs = now;
+        stats_lite.capacity = stats.capacity;
+        stats_lite.available = stats.available;
+        info!("get_store_stats"; "store" => store_id, "stats" => ?stats_lite);
+        Ok(*stats_lite)
     }
 }
 
@@ -2823,6 +3169,13 @@ pub struct TruncateTsConfig {
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
 }
 
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TrackWalProgressRequest {
+    pub ts: u64,
+}
+
 fn estimate_backup_size_by(
     engine: &kvengine::Engine,
     result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
@@ -2838,4 +3191,43 @@ fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTa
         engine.get_engine_id(),
         IdVer::new(cs.shard_id, cs.shard_ver),
     )
+}
+
+fn make_errpb_not_leader(
+    region_id: u64,
+    leader: Option<metapb::Peer>,
+    msg: String,
+) -> errorpb::Error {
+    let mut errpb = errorpb::Error::default();
+    errpb.set_message(msg);
+    errpb.mut_not_leader().set_region_id(region_id);
+    if let Some(leader) = leader {
+        errpb.mut_not_leader().set_leader(leader);
+    }
+    errpb
+}
+
+fn make_errpb_region_not_found(region_id: u64) -> errorpb::Error {
+    let mut errpb = errorpb::Error::default();
+    errpb.mut_region_not_found().set_region_id(region_id);
+    errpb
+}
+
+fn make_errpb_epoch_not_match(region: metapb::Region) -> errorpb::Error {
+    let mut errpb = errorpb::Error::default();
+    errpb
+        .mut_epoch_not_match()
+        .set_current_regions(vec![region].into());
+    errpb
+}
+
+fn make_errpb_disk_full(stores_id: Vec<u64>, reason: String) -> errorpb::Error {
+    let disk_full = errorpb::DiskFull {
+        store_id: stores_id,
+        reason,
+        ..Default::default()
+    };
+    let mut errpb = errorpb::Error::default();
+    errpb.set_disk_full(disk_full);
+    errpb
 }

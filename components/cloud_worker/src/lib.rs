@@ -50,7 +50,7 @@ use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
 #[cfg(feature = "testexport")]
 pub use schema_manager::get_keyspace_stats_from_store;
 pub use schema_manager::{
-    broadcast_schema_update_to_all_stores, SchemaManager, SchemaManagerConfig,
+    broadcast_schema_update_to_all_stores, SchemaManager, SchemaManagerConfig, SchemaMgrContext,
 };
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
@@ -168,6 +168,26 @@ fn start_server(
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
 ) -> (ServerFuture, Arc<server::Context>) {
+    tikv_util::init_task_local_sync(|| {
+        start_server_impl(
+            config,
+            config_file_path,
+            thread_pool,
+            hyper_runtime,
+            pd,
+            running_ctl,
+        )
+    })
+}
+
+fn start_server_impl(
+    config: Config,
+    config_file_path: Option<PathBuf>,
+    thread_pool: Arc<Runtime>,
+    hyper_runtime: Arc<Runtime>,
+    pd: Arc<dyn PdClient>,
+    running_ctl: &RunningController,
+) -> (ServerFuture, Arc<server::Context>) {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
 
@@ -276,12 +296,12 @@ fn start_server(
     // is hold in async context, we will meet the panic of dropping tokio
     // runtime in async context.
     let txn_chunk_manager = TxnChunkManager::new(
-        None,
+        vec![],
         s3fs.clone(),
         block_cache.clone(),
         None,
         thread_pool.handle().clone().into(),
-        config.txn_chunk_manager,
+        config.txn_chunk_manager.clone(),
     );
 
     let replication_scheduler = if config.replication_worker.enabled {
@@ -294,7 +314,7 @@ fn start_server(
         )
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
-            thread::spawn(move || replication_worker.run());
+            thread::spawn(move || tikv_util::init_task_local_sync(|| replication_worker.run()));
             scheduler
         })
         .map_err(|e| {
@@ -306,7 +326,13 @@ fn start_server(
     };
     let meta_file_cache_size = config.cop_block_cache_size.0 / 4;
     let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
+    let http_client = Arc::new(
+        security_mgr
+            .http_client(hyper::Client::builder())
+            .expect("create http client failed"),
+    );
     let ctx = Arc::new(server::Context {
+        config: config.clone(),
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
@@ -326,13 +352,15 @@ fn start_server(
         ia_ctx,
         read_columnar: config.read_columnar,
         meta_file_cache,
+        http_client,
+        remote_cache_ttl: config.cop_remote_dfs_cache_ttl.0,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
     if config.schema_manager.enabled {
         let schema_manager = SchemaManager::new(
-            ctx.clone(),
+            Arc::new(ctx.clone().into()),
             security_mgr.clone(),
             config.security.clone(),
             config.schema_manager.clone(),
@@ -431,7 +459,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("create segment path failed: {err:?}"))?;
         let mut opts = config
             .ia
-            .to_manager_options(segment_path)
+            .to_manager_options(vec![segment_path])
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
 
@@ -441,7 +469,7 @@ fn create_ia_ctx(
         let meta_path = ia_path.join("meta");
         fs::create_dir_all(&meta_path)
             .map_err(|err| format!("create meta path failed: {err:?}"))?;
-        Ok(IaCtx::Enabled(ia_mgr, Arc::new(meta_path)))
+        Ok(IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path])))
     } else {
         Ok(IaCtx::Disabled)
     }
@@ -449,11 +477,8 @@ fn create_ia_ctx(
 
 fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
     if let IaCtx::Enabled(ia_mgr, meta_path) = ia_ctx {
-        let mut local_gc_runner = LocalGcRunner::new(
-            config.local_gc.clone(),
-            ia_mgr.clone(),
-            meta_path.as_ref().clone(),
-        );
+        let mut local_gc_runner =
+            LocalGcRunner::new(config.local_gc.clone(), ia_mgr.clone(), meta_path.clone());
         thread::spawn(move || local_gc_runner.run(running));
     }
 }
@@ -734,6 +759,10 @@ pub struct Config {
     pub cop_block_cache_size: ReadableSize,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
     pub cop_block_size: ReadableSize,
+    // Used to determine if the file is expired on the remote dfs cache.
+    pub cop_remote_dfs_cache_ttl: ReadableDuration,
+    // When the coprocessor response reached this value, we update paging_size to return early.
+    pub cop_max_resp_size: ReadableSize,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,
     pub report_wru: bool,
@@ -792,6 +821,8 @@ impl Default for Config {
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
             cop_block_size: ReadableSize::kb(32),
+            cop_remote_dfs_cache_ttl: ReadableDuration::minutes(10),
+            cop_max_resp_size: ReadableSize::mb(32),
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,

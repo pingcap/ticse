@@ -22,13 +22,14 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use native_br::{
-    common::{create_pd_client, get_all_stores_except_tiflash},
+    common::create_pd_client,
     error::{Error, Result},
 };
-use pd_client::RpcClient;
+use pd_client::{util::get_all_stores_except_tiflash, RpcClient};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 use tokio::sync::{mpsc::Sender, Mutex, Semaphore};
+
 /// DFS GC Rules:
 ///
 /// * For files with last modified time later than (now -
@@ -91,7 +92,8 @@ pub struct DfsGcArgs {
     pub start_time_safe_interval: ReadableDuration,
 
     /// File types whitelist, only files with these file types will be GCed.
-    /// Use `,` to separate multiple file types. E.g. "sst,txn".
+    /// Use `,` to separate multiple file types.
+    /// E.g. "sst,txn,blob,col,schema,vec".
     #[clap(long, value_delimiter = ',', default_value = "sst")]
     pub file_types_whitelist: Vec<String>,
 

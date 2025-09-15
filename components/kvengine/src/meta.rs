@@ -3,6 +3,7 @@
 use std::{
     cmp::max,
     collections::{HashMap, HashSet},
+    fmt,
     iter::Iterator,
 };
 
@@ -21,9 +22,11 @@ use util::TxnFileRefExt as _;
 use super::*;
 use crate::{
     dfs::FileType,
-    table::{BoundedDataSet, DataBound, InnerKey},
-    table_id::{get_table_id_from_data_bound, merge_columnar_table_ids},
-    util::{TxnFileLocks, TxnFileRefPropertyHelper},
+    table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
+    table_id::{
+        get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
+    },
+    util::{is_matched_vector_index, is_same_vector_index, TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
 #[derive(Default, Clone, Debug)]
@@ -57,7 +60,7 @@ pub struct ShardMeta {
     pub columnar_table_ids: Vec<i64>,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
-    pub columnar_l2_snap_version: u64,
+    pub columnar_l2_snap_version: SnapVersion,
 
     /// The following are memory-based field(s).
     ///
@@ -72,6 +75,29 @@ pub struct ShardMeta {
     /// * On restore from backup: replay raft logs from applied index (instead
     ///   of preprocessed index). See `BackupCluster::preprocess_shard`.
     pub(crate) txn_file_locks: TxnFileLocks,
+}
+
+impl fmt::Display for ShardMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardMeta")
+            .field("tag", &self.tag())
+            .field("range", &self.range)
+            .field("inner_key_off", &self.inner_key_off)
+            .field("seq", &self.seq)
+            .field("files", &self.files.len())
+            .field("properties", &self.properties)
+            .field("base_ver", &self.base_version)
+            .field("data_seq", &self.data_sequence)
+            .field("max_ts", &self.max_ts)
+            .field("parent", &self.parent.is_some())
+            .field("schema", &self.schema)
+            .field("columnar_table_ids", &self.columnar_table_ids.len())
+            .field("unconverted_l0s", &self.unconverted_l0s.len())
+            .field("vector_indexes", &self.vector_indexes.len())
+            .field("columnar_l2_snap_version", &self.columnar_l2_snap_version)
+            .field("txn_file_locks", &self.txn_file_locks.len())
+            .finish()
+    }
 }
 
 impl ShardMeta {
@@ -102,7 +128,7 @@ impl ShardMeta {
             max_ts: snap.max_ts,
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
-            columnar_l2_snap_version: snap.columnar_l2_snap_version,
+            columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
             txn_file_locks,
             ..Default::default()
         };
@@ -354,8 +380,8 @@ impl ShardMeta {
             self.apply_update_vector_index(cs.get_update_vector_index());
             return;
         }
-        if cs.get_clear_columnar() {
-            self.clear_columnar();
+        if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
+            self.clear_columnar(cs);
             return;
         }
         // NOTE: Used for shard meta persist by diff.
@@ -559,11 +585,20 @@ impl ShardMeta {
         }
         if cs.has_update_schema_meta() {
             let schema_version = cs.get_update_schema_meta().get_version();
-            if schema_version <= self.schema.file_ver() {
+            let cur_ver = self.schema.file_ver();
+            let valid = self.schema.is_valid();
+            let is_duplicated = if valid {
+                cur_ver >= schema_version
+            } else {
+                cur_ver > schema_version
+            };
+            if is_duplicated {
                 info!(
-                    "{} skip duplicated update schema meta version {}",
+                    "{} skip duplicated update schema meta version {}, cur_ver: {}, valid: {}",
                     self.tag(),
-                    schema_version
+                    schema_version,
+                    cur_ver,
+                    valid
                 );
                 return true;
             }
@@ -836,6 +871,9 @@ impl ShardMeta {
         for blob_tbl in ingest_files.get_blob_creates() {
             self.add_file(blob_tbl.id, FileMeta::from_blob_table(blob_tbl));
         }
+        if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
+            self.columnar_table_ids.retain(|id| *id != table_id);
+        }
     }
 
     fn apply_properties(&mut self, props: &pb::Properties) {
@@ -982,8 +1020,9 @@ impl ShardMeta {
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
         if comp.target_level == 2 {
-            self.columnar_l2_snap_version = comp.snap_version;
+            self.columnar_l2_snap_version = comp.snap_version.into();
         }
+
         let col_change = comp.get_columnar_change();
         for col_create in col_change.get_columnar_creates() {
             self.files.insert(
@@ -1011,6 +1050,7 @@ impl ShardMeta {
             self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
             self.vector_indexes.clear();
+            self.schema.clear(self.schema.restore_ver());
         } else {
             self.columnar_table_ids
                 .extend_from_slice(comp.get_columnar_table_ids());
@@ -1027,14 +1067,17 @@ impl ShardMeta {
                 self.unconverted_l0s.clear();
             }
         }
+        if comp.get_is_manual_major_compaction() {
+            self.del_property(MANUAL_MAJOR_COMPACTION);
+        }
     }
 
     pub fn apply_update_vector_index(&mut self, update_vec_idx: &pb::UpdateVectorIndex) {
-        if let Some(old_idx) = self.vector_indexes.iter_mut().find(|vec_idx| {
-            vec_idx.table_id == update_vec_idx.table_id
-                && vec_idx.index_id == update_vec_idx.index_id
-                && vec_idx.col_id == update_vec_idx.col_id
-        }) {
+        if let Some(old_idx) = self
+            .vector_indexes
+            .iter_mut()
+            .find(|vec_idx| is_matched_vector_index(vec_idx, update_vec_idx))
+        {
             let mut old_files = old_idx.take_files().into_vec();
             old_files.retain(|f| !update_vec_idx.removed.contains(&f.id));
             old_files.extend_from_slice(update_vec_idx.get_added());
@@ -1071,11 +1114,21 @@ impl ShardMeta {
         }
     }
 
-    pub fn clear_columnar(&mut self) {
-        info!("{} shard_meta apply clear_columnar", self.tag());
-        self.schema.clear();
+    pub fn clear_columnar(&mut self, cs: &pb::ChangeSet) {
+        let restore_version = if cs.has_clear_columnar_with_restore_version() {
+            cs.get_clear_columnar_with_restore_version()
+                .get_restore_version()
+        } else {
+            self.schema.restore_ver()
+        };
+        info!(
+            "{} shard_meta apply clear_columnar, restore_version: {:?}",
+            self.tag(),
+            restore_version
+        );
+        self.schema.clear(restore_version);
         self.columnar_table_ids.clear();
-        self.columnar_l2_snap_version = 0;
+        self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.files.retain(|_, fm| {
@@ -1116,7 +1169,7 @@ impl ShardMeta {
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
-        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version);
+        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
@@ -1176,11 +1229,16 @@ impl ShardMeta {
             .get_all_chunk_ids()
     }
 
-    pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
+    pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>, u32)> {
         let mut blob_files = vec![];
         for (id, file) in &self.files {
             if file.file_type == FileType::Blob {
-                blob_files.push((*id, file.smallest.to_vec(), file.biggest.to_vec()));
+                blob_files.push((
+                    *id,
+                    file.smallest.to_vec(),
+                    file.biggest.to_vec(),
+                    file.table_meta_off,
+                ));
             }
         }
         blob_files
@@ -1347,16 +1405,22 @@ impl ShardMeta {
                 .iter()
                 .any(|&id| id >= min_table_id && id <= max_table_id)
         });
+        // Source or target shard may has pending columnar major compaction, after merge
+        // the columnar_table_ids will not contains the table. If columnar_table_ids is
+        // empty, we should also clear the unconverted_l0s.
+        if columnar_table_ids.is_empty() {
+            self.unconverted_l0s.clear();
+        }
         self.vector_indexes
             .retain(|vec| columnar_table_ids.contains(&vec.table_id));
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
-        if let Some(old_idx) = self.vector_indexes.iter_mut().find(|v| {
-            v.table_id == vec_idx.table_id
-                && v.index_id == vec_idx.table_id
-                && v.col_id == vec_idx.col_id
-        }) {
+        if let Some(old_idx) = self
+            .vector_indexes
+            .iter_mut()
+            .find(|v| is_same_vector_index(v, vec_idx))
+        {
             let old_file_ids: HashSet<u64> = old_idx.files.iter().map(|f| f.id).collect();
             for file in vec_idx.files.iter() {
                 if !old_file_ids.contains(&file.id) {
@@ -1468,7 +1532,7 @@ pub struct FileMeta {
     // Available ONLY for SST level 0.
     pub l0_size: u32,
 
-    // Available ONLY for SST (level 1+) & Columnar.
+    // Available ONLY for SST (level 1+) & Columnar & VectorIndex & Blob.
     pub table_meta_off: u32,
 }
 
@@ -1526,6 +1590,7 @@ impl FileMeta {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
             FileType::Columnar => true,
             FileType::VectorIndex => true,
+            FileType::Blob => true,
             _ => false,
         }
     }
@@ -1578,7 +1643,7 @@ impl FileMeta {
             table.get_smallest(),
             table.get_biggest(),
             0,
-            0,
+            table.get_meta_offset(),
         )
     }
 
@@ -1735,10 +1800,9 @@ impl SchemaFileMeta {
         self.schema_restore_ver = schema_restore_ver;
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self, reset_restore_version: u64) {
         self.schema_file_id = 0;
-        self.schema_file_ver = 0;
-        self.schema_restore_ver = 0;
+        self.schema_restore_ver = reset_restore_version;
     }
 
     pub fn to_snapshot(&self, snap: &mut pb::Snapshot) {
@@ -2129,6 +2193,158 @@ mod tests {
             let meta = make_meta(&existed_files);
             let overlap = meta.check_overlap_for_load_data(&ingest_files);
             assert_eq!(overlap, expected, "case {}", idx);
+        }
+    }
+
+    #[test]
+    fn test_merge_vector_index() {
+        let make_vector_index_file =
+            |id: u64, smallest: &[u8], biggest: &[u8]| -> kvenginepb::VectorIndexFile {
+                let mut file = kvenginepb::VectorIndexFile::new();
+                file.set_id(id);
+                file.set_smallest(smallest.to_vec());
+                file.set_biggest(biggest.to_vec());
+                file.set_meta_offset(100);
+                file
+            };
+
+        let make_vector_index = |table_id: i64,
+                                 index_id: i64,
+                                 col_id: i64,
+                                 files: Vec<kvenginepb::VectorIndexFile>|
+         -> VectorIndex {
+            let mut vec_idx = VectorIndex::new();
+            vec_idx.set_table_id(table_id);
+            vec_idx.set_index_id(index_id);
+            vec_idx.set_col_id(col_id);
+            vec_idx.set_files(files.into());
+            vec_idx
+        };
+
+        // Test case 1: Merge files into existing vector index
+        {
+            let mut meta = ShardMeta::default();
+
+            // Add initial vector index with files [1, 2]
+            let initial_files = vec![
+                make_vector_index_file(1, b"key1", b"key2"),
+                make_vector_index_file(2, b"key3", b"key4"),
+            ];
+            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
+            meta.vector_indexes.push(initial_vec_idx);
+
+            // Merge new files [2, 3] (file 2 already exists, file 3 is new)
+            let new_files = vec![
+                make_vector_index_file(2, b"key3", b"key4"), // duplicate
+                make_vector_index_file(3, b"key5", b"key6"), // new
+            ];
+            let new_vec_idx = make_vector_index(100, 1, 10, new_files);
+
+            meta.merge_vector_index(&new_vec_idx);
+
+            // Verify: should have 1 vector index with files [1, 2, 3]
+            assert_eq!(meta.vector_indexes.len(), 1);
+            let merged_idx = &meta.vector_indexes[0];
+            assert_eq!(merged_idx.table_id, 100);
+            assert_eq!(merged_idx.index_id, 1);
+            assert_eq!(merged_idx.col_id, 10);
+            assert_eq!(merged_idx.files.len(), 3);
+
+            let file_ids: std::collections::HashSet<u64> =
+                merged_idx.files.iter().map(|f| f.id).collect();
+            assert!(file_ids.contains(&1));
+            assert!(file_ids.contains(&2));
+            assert!(file_ids.contains(&3));
+        }
+
+        // Test case 2: Add new vector index (no matching existing index)
+        {
+            let mut meta = ShardMeta::default();
+
+            // Add initial vector index
+            let initial_files = vec![make_vector_index_file(1, b"key1", b"key2")];
+            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
+            meta.vector_indexes.push(initial_vec_idx);
+
+            // Add new vector index with different table_id
+            let new_files = vec![make_vector_index_file(4, b"key7", b"key8")];
+            let new_vec_idx = make_vector_index(200, 1, 10, new_files);
+
+            meta.merge_vector_index(&new_vec_idx);
+
+            // Verify: should have 2 vector indexes
+            assert_eq!(meta.vector_indexes.len(), 2);
+
+            // Find the new index
+            let new_idx = meta
+                .vector_indexes
+                .iter()
+                .find(|idx| idx.table_id == 200)
+                .unwrap();
+            assert_eq!(new_idx.index_id, 1);
+            assert_eq!(new_idx.col_id, 10);
+            assert_eq!(new_idx.files.len(), 1);
+            assert_eq!(new_idx.files[0].id, 4);
+        }
+
+        // Test case 3: Add new vector index with different index_id
+        {
+            let mut meta = ShardMeta::default();
+
+            // Add initial vector index
+            let initial_files = vec![make_vector_index_file(1, b"key1", b"key2")];
+            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
+            meta.vector_indexes.push(initial_vec_idx);
+
+            // Add new vector index with different index_id
+            let new_files = vec![make_vector_index_file(5, b"key9", b"key10")];
+            let new_vec_idx = make_vector_index(100, 2, 10, new_files);
+
+            meta.merge_vector_index(&new_vec_idx);
+
+            // Verify: should have 2 vector indexes
+            assert_eq!(meta.vector_indexes.len(), 2);
+
+            // Find the new index
+            let new_idx = meta
+                .vector_indexes
+                .iter()
+                .find(|idx| idx.index_id == 2)
+                .unwrap();
+            assert_eq!(new_idx.table_id, 100);
+            assert_eq!(new_idx.col_id, 10);
+            assert_eq!(new_idx.files.len(), 1);
+            assert_eq!(new_idx.files[0].id, 5);
+        }
+
+        // Test case 4: Add new vector index with different col_id
+        {
+            let mut meta = ShardMeta::default();
+
+            // Add initial vector index
+            let initial_files = vec![make_vector_index_file(1, b"key1", b"key2")];
+            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
+            meta.vector_indexes.push(initial_vec_idx);
+
+            // Add new vector index with different col_id
+            let new_files = vec![make_vector_index_file(6, b"key11", b"key12")];
+            let new_vec_idx = make_vector_index(100, 1, 20, new_files);
+
+            meta.merge_vector_index(&new_vec_idx);
+
+            // Verify: should have 2 vector indexes
+            assert_eq!(meta.vector_indexes.len(), 2);
+
+            // Find the new index
+            let new_idx = meta
+                .vector_indexes
+                .iter()
+                .find(|idx| idx.col_id == 20)
+                .unwrap();
+            assert_eq!(new_idx.table_id, 100);
+            assert_eq!(new_idx.index_id, 1);
+            assert_eq!(new_idx.files.len(), 1);
+            assert_eq!(new_idx.files[0].id, 6);
         }
     }
 }

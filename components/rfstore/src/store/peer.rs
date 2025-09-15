@@ -42,7 +42,7 @@ use raft_proto::{
 };
 use raftstore::{
     coprocessor,
-    coprocessor::{RegionChangeReason, RoleChange},
+    coprocessor::{RegionChangeEvent, RegionChangeReason, RoleChange},
     store::{
         local_metrics::*,
         metrics::*,
@@ -240,6 +240,8 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_columnar_size: u64,
+    pub approximate_columnar_kv_size: u64,
 }
 
 pub struct ProposedAdminCmd {
@@ -1445,7 +1447,8 @@ impl Peer {
                 return;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
-            let mut bucket_size = ctx.cfg.region_bucket_size.0;
+            let origin_bucket_size = ctx.cfg.region_bucket_size.0;
+            let mut bucket_size = origin_bucket_size;
             if shard.has_vector_index() {
                 // increase the bucket size to better serve vector index.
                 bucket_size *= 2;
@@ -1453,7 +1456,9 @@ impl Peer {
             let estimated_size = shard.get_estimated_size();
             let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
-            if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
+            if let Some(keys) =
+                shard.get_evenly_split_keys(expected_bucket_count as usize, origin_bucket_size)
+            {
                 bucket_keys.extend(
                     keys.into_iter()
                         .map(|k| Key::from_raw(k.chunk()).into_encoded()),
@@ -1485,7 +1490,8 @@ impl Peer {
                 estimated_size
             );
             let stats = new_bucket_write_stats(&bucket_meta);
-            let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
+            let bucket_meta = Arc::new(bucket_meta);
+            let bucket_stat = BucketStat::new(bucket_meta.clone(), stats);
             self.bucket_version = bucket_stat.meta.version;
             self.buckets = Some(bucket_stat);
             let readers = ctx.global.readers.pin();
@@ -1496,6 +1502,11 @@ impl Peer {
                 ));
                 Arc::new(new_reader)
             });
+            ctx.global.coprocessor_host.on_region_changed(
+                self.region(),
+                RegionChangeEvent::UpdateBuckets(bucket_meta),
+                self.get_role(),
+            );
         }
     }
 
@@ -1521,6 +1532,8 @@ impl Peer {
             approximate_size: self.peer_stat.approximate_size,
             approximate_keys: self.peer_stat.approximate_keys,
             approximate_kv_size: self.peer_stat.approximate_kv_size,
+            approximate_columnar_size: self.peer_stat.approximate_columnar_size,
+            approximate_columnar_kv_size: self.peer_stat.approximate_columnar_kv_size,
             replication_status: None,
             bucket_stat,
         });
@@ -2174,7 +2187,7 @@ impl<'a> PreprocessRef<'a> {
                     // raft_wb too.
                     || ctx
                         .raft_wb
-                        .get_state(new_peer_id, new_region.id, KV_ENGINE_META_KEY)
+                        .get_state(new_peer_id, KV_ENGINE_META_KEY)
                         .is_some()
                 {
                     info!(
@@ -2299,8 +2312,12 @@ impl<'a> PreprocessRef<'a> {
         // proposed before proposing conf change, but it make things complicated.
         // Another way is make conf change also check region version, but this is not
         // backward compatible.
-        let conf_version = region.get_region_epoch().get_conf_ver() + 1;
-        region.mut_region_epoch().set_conf_ver(conf_version);
+        // Change conf version only when there are multiple peers, to meet the
+        // requirement of merged engine which has no conf change.
+        if region.get_peers().len() > 1 {
+            let conf_version = region.get_region_epoch().get_conf_ver() + 1;
+            region.mut_region_epoch().set_conf_ver(conf_version);
+        }
         let mut merge_state = MergeState::default();
         merge_state.set_target(prepare_merge.get_target().to_owned());
         merge_state.set_commit(entry.index);
@@ -2348,7 +2365,6 @@ impl<'a> PreprocessRef<'a> {
         let initial_flush_seq = new_meta.seq;
 
         new_meta.rollback_merge(entry.index);
-        new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
         ctx.apply_msgs
             .msgs
@@ -2413,7 +2429,7 @@ impl<'a> PreprocessRef<'a> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
     ) {
-        let (cmd, _) = parse_conf_change_cmd(entry, &self.tag());
+        let (cmd, _) = parse_conf_change_cmd(entry, self.tag());
         if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
             warn!("preprocess pending conf change failed {:?}", err);
             return;
@@ -3097,11 +3113,15 @@ impl Peer {
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
+            let pending_conf_index = self.raft_group.raft.pending_conf_index;
+            let applied_index = self.get_store().applied_index();
             info!(
                 "reject transfer leader due to pending conf change";
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
                 "peer" => ?peer,
+                "pending_conf_index" => pending_conf_index,
+                "applied_index" => applied_index,
             );
             return false;
         }
@@ -3447,7 +3467,13 @@ impl Peer {
             match req.get_admin_request().get_cmd_type() {
                 AdminCmdType::Split | AdminCmdType::BatchSplit => {
                     if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
-                        info!("there is a pending conf change, try later"; "region" => self.tag());
+                        let pending_conf_index = self.raft_group.raft.pending_conf_index;
+                        let applied_index = self.get_store().applied_index();
+                        info!("there is a pending conf change, try later";
+                            "region" => self.tag(),
+                            "pending_conf_index" => pending_conf_index,
+                            "applied_index" => applied_index,
+                        );
                         return Err(box_err!(PENDING_CONF_CHANGE_ERR_MSG));
                     }
                     ctx.insert(ProposalContext::PRE_PROCESS);
@@ -3651,10 +3677,14 @@ impl Peer {
         }
 
         if self.raft_group.raft.has_pending_conf() {
+            let pending_conf_index = self.raft_group.raft.pending_conf_index;
+            let applied_index = self.raft_group.raft.raft_log.applied;
             info!(
                 "there is a pending conf change, try later";
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
+                "pending_conf_index" => pending_conf_index,
+                "applied_index" => applied_index,
             );
             return Err(box_err!(
                 "{} there is a pending conf change, try later",
@@ -4101,7 +4131,7 @@ impl<'a> PreprocessRef<'a> {
         self.peer.get_id()
     }
 
-    fn tag(&self) -> PeerTag {
+    pub fn tag(&self) -> PeerTag {
         PeerTag::new(self.store_id(), RegionIdVer::from_region(self.region))
     }
 

@@ -56,7 +56,7 @@ impl fmt::Debug for SsTable {
             .field("tombs", &self.tombs)
             .field("max_ts", &self.max_ts)
             .field("kv_size", &self.kv_size)
-            .field("l0_version", &self.l0_version)
+            .field("snap_version", &self.snap_version)
             .field("is_sync", &self.is_sync())
             .finish()
     }
@@ -284,7 +284,7 @@ pub struct SsTableCore {
     old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
-    pub l0_version: u64,
+    pub snap_version: SnapVersion,
 }
 
 pub enum SsTableProperty {
@@ -331,7 +331,7 @@ impl SsTableCore {
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut encryption_ver = 0;
-        let mut l0_version = 0;
+        let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
@@ -355,8 +355,8 @@ impl SsTableCore {
                 in_use_total_blob_size = LittleEndian::read_u64(val);
             } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_L0_VERSION {
-                l0_version = LittleEndian::read_u64(val);
+            } else if key == PROP_KEY_SNAP_VERSION {
+                snap_version = LittleEndian::read_u64(val).into();
             }
         }
         let core = Self {
@@ -379,7 +379,7 @@ impl SsTableCore {
             old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
-            l0_version,
+            snap_version,
         };
         Ok(core)
     }
@@ -744,6 +744,7 @@ impl SsTableCore {
     }
 }
 
+// Used in sstable and blobtable.
 #[derive(Clone)]
 pub struct Index {
     common_prefix: Bytes,
@@ -753,13 +754,21 @@ pub struct Index {
 }
 
 impl Index {
-    pub(crate) fn new(mut data: Bytes) -> Result<Self> {
+    pub(crate) fn new(data: Bytes) -> Result<Self> {
+        Self::new_with_opts(data, BLOCK_ADDR_SIZE)
+    }
+
+    pub(crate) fn new_for_blob(data: Bytes) -> Result<Self> {
+        Self::new_with_opts(data, 4)
+    }
+
+    fn new_with_opts(mut data: Bytes, block_addr_size: usize) -> Result<Self> {
         let _checksum = data.get_u32_le();
         assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
         let num_blocks = data.get_u32_le() as usize;
         let block_key_offs = data.slice(..num_blocks * 4);
         data.advance(block_key_offs.len());
-        let block_addrs = data.slice(..num_blocks * BLOCK_ADDR_SIZE);
+        let block_addrs = data.slice(..num_blocks * block_addr_size);
         data.advance(block_addrs.len());
         let common_prefix_len = data.get_u16_le() as usize;
         let common_prefix = data.slice(..common_prefix_len);
@@ -781,6 +790,11 @@ impl Index {
     pub(crate) fn get_block_addr(&self, pos: usize) -> BlockAddress {
         let off = pos * BLOCK_ADDR_SIZE;
         BlockAddress::from_slice(&self.block_addrs[off..off + BLOCK_ADDR_SIZE])
+    }
+
+    pub(crate) fn get_block_addr_for_blob(&self, pos: usize) -> u32 {
+        let off = pos * 4;
+        LittleEndian::read_u32(&self.block_addrs[off..off + 4])
     }
 
     pub fn num_blocks(&self) -> usize {

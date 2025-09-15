@@ -138,7 +138,7 @@ pub(crate) fn print_l0_table(l0: &L0Table) {
     println!("  tombs: {}", l0.tombs());
     println!("  entries_write_cf: {}", l0.entries_write_cf());
     println!("  kv_size: {}", l0.kv_size());
-    println!("  version: {}", l0.version());
+    println!("  version: {}", l0.snap_version());
     println!(
         "  smallest: {}",
         log_wrappers::hex_encode_upper(l0.smallest().deref())
@@ -173,7 +173,6 @@ pub(crate) fn print_blob_table(blob: &BlobTable) {
     );
     println!("  total_blob_size: {}", blob.total_blob_size());
     println!("  compression_tp: {}", blob.compression_tp());
-    println!("  compression_lvl: {}", blob.compression_lvl());
     println!("  min_blob_size: {}", blob.min_blob_size());
 }
 
