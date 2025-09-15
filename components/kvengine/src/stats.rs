@@ -497,7 +497,7 @@ pub struct LevelStatsLite {
     pub lv2plus_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
     // The followings are for LOCK_CF & level 1+ only.
-    pub lv1plus_max_lock_ts: u64,
+    pub lv1plus_min_max_lock_ts: u64,
     // The following are for EXTRA_CF & level 1 only.
     pub lv1_max_extra_ts: u64,
     // The following is for WRITE_CF & EXTRA_CF
@@ -521,8 +521,12 @@ impl LevelStatsLite {
             self.columnar_size += other.columnar_size;
             self.columnar_kv_size += other.columnar_kv_size;
         } else if cf == LOCK_CF {
-            self.lv1plus_max_lock_ts =
-                cmp::max(self.lv1plus_max_lock_ts, other.lv1plus_max_lock_ts);
+            if other.lv1plus_min_max_lock_ts > 0
+                && (self.lv1plus_min_max_lock_ts == 0
+                    || self.lv1plus_min_max_lock_ts > other.lv1plus_min_max_lock_ts)
+            {
+                self.lv1plus_min_max_lock_ts = other.lv1plus_min_max_lock_ts;
+            }
         } else if cf == EXTRA_CF {
             self.lv1_max_extra_ts = cmp::max(self.lv1_max_extra_ts, other.lv1_max_extra_ts);
         }
@@ -938,7 +942,7 @@ mod tests {
             lv2plus_max_ts: 50,
             lv2plus_tombs: 1000,
             lv2plus_entries_write_cf: 1500,
-            lv1plus_max_lock_ts: 80,
+            lv1plus_min_max_lock_ts: 80,
             lv1_max_extra_ts: 30,
             max_ts: 100,
             columnar_size: 30000,
@@ -960,7 +964,7 @@ mod tests {
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
                 lv2plus_entries_write_cf: 3000,
-                lv1plus_max_lock_ts: 80,
+                lv1plus_min_max_lock_ts: 80,
                 lv1_max_extra_ts: 30,
                 max_ts: 110,
                 columnar_size: 60000,
@@ -969,7 +973,7 @@ mod tests {
 
         stats2.max_ts = 120;
         stats2.lv2plus_max_ts = 70;
-        stats2.lv1plus_max_lock_ts = 90;
+        stats2.lv1plus_min_max_lock_ts = 90;
         stats1.add(&stats2, LOCK_CF);
         assert_eq!(
             stats1,
@@ -983,7 +987,7 @@ mod tests {
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
-                lv1plus_max_lock_ts: 90,        // unchanged
+                lv1plus_min_max_lock_ts: 90,    // unchanged
                 lv1_max_extra_ts: 30,           // unchanged
                 max_ts: 110,                    // unchanged
                 columnar_size: 60000,
@@ -1004,7 +1008,7 @@ mod tests {
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
-                lv1plus_max_lock_ts: 90,        // unchanged
+                lv1plus_min_max_lock_ts: 90,    // unchanged
                 lv1_max_extra_ts: 30,           // unchanged
                 max_ts: 130,
                 columnar_size: 60000,
@@ -1026,7 +1030,7 @@ mod tests {
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
-                lv1plus_max_lock_ts: 90,        // unchanged
+                lv1plus_min_max_lock_ts: 90,    // unchanged
                 lv1_max_extra_ts: 30,           // unchanged
                 max_ts: 130,                    // unchanged
                 columnar_size: 70000,

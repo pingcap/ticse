@@ -73,6 +73,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: MajorCompactionType,
     pub(crate) storage_class_spec: StorageClassSpec,
+    pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
 }
 
 impl ShardPendingOperations {
@@ -83,6 +84,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: MajorCompactionType::Disable,
             storage_class_spec: StorageClassSpec::default(),
+            gc_lock_files: HashMap::new(),
         }
     }
 }
@@ -122,7 +124,7 @@ pub struct Shard {
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
 
     // Used for gc lock cf files.
-    pub(crate) lv1plus_max_lock_ts: AtomicU64, // the max_ts of lock cf sst files.
+    pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
 
     // Used for gc extra cf files.
     pub(crate) lv1_max_extra_ts: AtomicU64, // the max_ts of extra cf sst files.
@@ -263,7 +265,7 @@ impl Shard {
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
             lv2plus_entries_write_cf: Default::default(),
-            lv1plus_max_lock_ts: Default::default(),
+            lv1plus_min_lock_file_max_ts: Default::default(),
             lv1_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
@@ -666,7 +668,10 @@ impl Shard {
             &self.lv2plus_entries_write_cf,
             lv_stats.lv2plus_entries_write_cf,
         );
-        store_u64(&self.lv1plus_max_lock_ts, lv_stats.lv1plus_max_lock_ts);
+        store_u64(
+            &self.lv1plus_min_lock_file_max_ts,
+            lv_stats.lv1plus_min_max_lock_ts,
+        );
         store_u64(&self.lv1_max_extra_ts, lv_stats.lv1_max_extra_ts);
 
         data.refresh_for_limiter(&self.tag());
@@ -1457,10 +1462,10 @@ impl Shard {
         {
             return false;
         }
-        if gc_lock_extra && self.check_need_gc_lock_file(safe_ts) {
+        if gc_lock_extra && self.check_need_gc_extra_file(safe_ts) {
             return true;
         }
-        if gc_lock_extra && self.check_need_gc_extra_file(safe_ts) {
+        if gc_lock_extra && self.check_need_gc_lock_file(safe_ts) {
             return true;
         }
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
@@ -1501,15 +1506,8 @@ impl Shard {
     }
 
     fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {
-        let lv1plus_max_lock_ts = self.lv1plus_max_lock_ts.load(Ordering::Relaxed);
-        if lv1plus_max_lock_ts == 0 {
-            return false;
-        }
-        let sst_max_ts = self.get_sst_max_ts();
-        let now_ts = TimeStamp::now().into_inner();
-        if sst_max_ts.saturating_sub(lv1plus_max_lock_ts) < now_ts.saturating_sub(safe_ts) {
-            // If the max_sst_ts is not new enough, it means the lock may be used to recover
-            // raft log on restart, so we don't trigger gc lock file.
+        let lv1plus_max_lock_ts = self.lv1plus_min_lock_file_max_ts.load(Ordering::Relaxed);
+        if lv1plus_max_lock_ts == 0 || lv1plus_max_lock_ts > safe_ts {
             return false;
         }
         let mut priority = self.compaction_priority.write().unwrap();
@@ -2380,14 +2378,12 @@ impl ShardDataCore {
                         stats.lv2plus_entries_write_cf += tbl.entries as u64;
                     }
                 } else if cf == LOCK_CF {
-                    // For legacy file, the max_lock_ts is zero, we use file id instead.
-                    // TODO: use tbl.max_lock_ts directly after all old lock files are GCed.
-                    let max_lock_ts = if tbl.max_lock_ts == 0 {
-                        tbl.id()
-                    } else {
-                        tbl.max_lock_ts
-                    };
-                    stats.lv1plus_max_lock_ts = cmp::max(stats.lv1plus_max_lock_ts, max_lock_ts);
+                    let max_lock_ts = tbl.get_max_lock_ts();
+                    if stats.lv1plus_min_max_lock_ts == 0
+                        || stats.lv1plus_min_max_lock_ts > max_lock_ts
+                    {
+                        stats.lv1plus_min_max_lock_ts = max_lock_ts;
+                    }
                 } else if cf == EXTRA_CF {
                     stats.lv1_max_extra_ts = cmp::max(stats.lv1_max_extra_ts, tbl.max_ts);
                 }

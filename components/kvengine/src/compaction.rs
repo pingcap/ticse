@@ -39,7 +39,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{
     backoff::ExponentialBackoff, box_err, retry::sleep_async, sys::thread::ThreadBuildWrapper,
-    time::Instant,
+    time::Instant, HandyRwLock,
 };
 use tokio::sync::mpsc;
 
@@ -1167,51 +1167,68 @@ impl Engine {
     }
 
     pub(crate) fn trigger_gc_lock_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
-        let data = shard.get_data();
         let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
+        let data = shard.get_data();
+        let lock_cf_files = data.get_cf(LOCK_CF);
+        let mut pending_gc_lock_files = vec![];
+        for lvl in lock_cf_files.levels.iter() {
+            for tbl in lvl.tables.iter() {
+                if tbl.get_max_lock_ts() < safe_ts {
+                    pending_gc_lock_files.push(tbl.id());
+                }
+            }
+        }
+        let mut ready_gc_lock_files = vec![];
+        if data.all_persisted() {
+            ready_gc_lock_files = pending_gc_lock_files;
+        } else {
+            let snap_version = data.persisted_version;
+            let mut guard = shard.pending_ops.wl();
+            for gc_lock_cf_file in pending_gc_lock_files {
+                match guard.gc_lock_files.entry(gc_lock_cf_file) {
+                    Entry::Occupied(old_file) => {
+                        if *old_file.get() < snap_version {
+                            // The shard has been flushed after the lock file added to the pending
+                            // gc list. It will not be used for recovery, so we can safely remove
+                            // it.
+                            ready_gc_lock_files.push(gc_lock_cf_file);
+                            info!("add new ready {}", gc_lock_cf_file);
+                            old_file.remove();
+                        }
+                    }
+                    Entry::Vacant(e) => {
+                        info!("add new pending {}", gc_lock_cf_file);
+                        e.insert(snap_version);
+                    }
+                }
+            }
+        }
+        if ready_gc_lock_files.is_empty() {
+            return Ok(None);
+        }
         let mut cs = new_change_set(shard.id, shard.ver);
         let comp = cs.mut_compaction();
-        let lock_cf = &data.cfs[LOCK_CF];
         comp.cf = LOCK_CF as i32;
         comp.level = 1;
         let mut gc_count = 0;
-        let lock_level2 = lock_cf.get_level(2);
-        let sst_max_ts = shard.get_sst_max_ts();
-        let now_sub_safe_ts = txn_types::TimeStamp::now()
-            .into_inner()
-            .saturating_sub(safe_ts);
-        for tbl in lock_level2.tables.iter() {
-            if Self::lock_file_safe_to_gc(tbl, now_sub_safe_ts, sst_max_ts) {
-                comp.mut_bottom_deletes().push(tbl.id());
-                gc_count += 1;
-            }
-        }
-        if gc_count < lock_level2.tables.len() {
-            // Not all level 2 lock files can be GCed,
-            // we can not proceed to gc level 1 because level 1 would be tombstones.
-            if comp.bottom_deletes.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(cs));
-        }
-        for tbl in lock_cf.get_level(1).tables.iter() {
-            if Self::lock_file_safe_to_gc(tbl, now_sub_safe_ts, sst_max_ts) {
-                comp.mut_top_deletes().push(tbl.id());
-                gc_count += 1;
+        let lock_cf = &data.cfs[LOCK_CF];
+        for lvl in &lock_cf.levels {
+            for tbl in lvl.tables.iter() {
+                if ready_gc_lock_files.contains(&tbl.id()) {
+                    if lvl.level == 1 {
+                        comp.mut_top_deletes().push(tbl.id());
+                    } else {
+                        comp.mut_bottom_deletes().push(tbl.id());
+                    }
+                    gc_count += 1;
+                }
             }
         }
         if gc_count == 0 {
             return Ok(None);
         }
+        info!("trigger gc lock file {:?}", cs);
         Ok(Some(cs))
-    }
-
-    fn lock_file_safe_to_gc(lock_tbl: &SsTable, now_sub_safe_ts: u64, max_sst_ts: u64) -> bool {
-        let mut lock_max_ts = lock_tbl.max_lock_ts;
-        if lock_max_ts == 0 {
-            lock_max_ts = lock_tbl.id();
-        }
-        max_sst_ts.saturating_sub(lock_max_ts) > now_sub_safe_ts
     }
 
     pub(crate) fn trigger_gc_extra_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {

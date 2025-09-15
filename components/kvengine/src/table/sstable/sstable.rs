@@ -722,6 +722,16 @@ impl SsTableCore {
         self.encryption_ver
     }
 
+    pub fn get_max_lock_ts(&self) -> u64 {
+        // For legacy file, the max_lock_ts is zero, we use file id instead.
+        // TODO: use tbl.max_lock_ts directly after all old lock files are GCed.
+        if self.max_lock_ts > 0 {
+            self.max_lock_ts
+        } else {
+            self.file.id()
+        }
+    }
+
     #[inline]
     fn validate_checksum_with_fix(&self, data: &[u8]) -> Result<()> {
         validate_checksum_with_fix(
