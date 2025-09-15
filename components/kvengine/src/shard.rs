@@ -125,7 +125,7 @@ pub struct Shard {
     pub(crate) lv1plus_max_lock_ts: AtomicU64, // the max_ts of lock cf sst files.
 
     // Used for gc extra cf files.
-    pub(crate) lv1_max_extra_ts: AtomicU64, // the max_ts of lock cf sst files.
+    pub(crate) lv1_max_extra_ts: AtomicU64, // the max_ts of extra cf sst files.
 
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
@@ -1449,7 +1449,7 @@ impl Shard {
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    pub fn check_need_gc_tombstones(&self, safe_ts: u64) -> bool {
+    pub fn check_need_gc_tombstones(&self, safe_ts: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -1457,10 +1457,10 @@ impl Shard {
         {
             return false;
         }
-        if self.check_need_gc_lock_file(safe_ts) {
+        if gc_lock_extra && self.check_need_gc_lock_file(safe_ts) {
             return true;
         }
-        if self.check_need_gc_extra_file(safe_ts) {
+        if gc_lock_extra && self.check_need_gc_extra_file(safe_ts) {
             return true;
         }
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
