@@ -1351,7 +1351,7 @@ fn test_cdc_1pc() {
 
 fn test_cdc_1pc_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let region_id = suite.cluster.get_region(b"xkey0").id;
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
@@ -1370,8 +1370,8 @@ fn test_cdc_1pc_impl<F: KvFormat>() {
             other => panic!("unknown event {:?}", other),
         });
 
-    let (k1, v1) = (b"xk1", b"v1");
-    let (k2, v2) = (b"xk2", &[0u8; 512]);
+    let (k1, v1) = (b"xkeyxk1", b"v1");
+    let (k2, v2) = (b"xkeyxk2", &[0u8; 512]);
 
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
