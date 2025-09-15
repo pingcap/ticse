@@ -7,7 +7,7 @@ use kvengine::{
     table::memtable::WriteBatchEntry, IdVer, ShardTag, SnapAccess, UserMeta, WriteBatch, LOCK_CF,
     WRITE_CF,
 };
-use kvproto::{cdcpb, cdcpb::Event, raft_cmdpb::AdminRequest};
+use kvproto::{cdcpb, raft_cmdpb::AdminRequest};
 use log_wrappers::Value as LogValue;
 use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
@@ -27,7 +27,8 @@ pub struct CdcApplyObserver {
 
 #[derive(Default)]
 pub struct RegionEvents {
-    pub events: Vec<(cdcpb::Event, u64 /* region_version */)>,
+    pub region_version: Option<u64>,
+    pub events: Vec<cdcpb::Event>,
     pub tracked_locks: Vec<(Vec<u8>, u64)>,
 }
 
@@ -73,8 +74,17 @@ impl CdcApplyObserver {
         let mut events = RegionEvents::default();
         for handle in handles {
             let mut event_builder = handle.await.expect("task panic");
-            let (event, region_version) = event_builder.build();
-            events.events.push((event, region_version));
+
+            let region_ver = events
+                .region_version
+                .get_or_insert(event_builder.region_version);
+            debug_assert_eq!(
+                *region_ver, event_builder.region_version,
+                "{}:{} region version changed",
+                region_id, region_ver,
+            );
+
+            events.events.push(event_builder.build_event());
             events.tracked_locks.extend(event_builder.tracked_locks);
         }
         // Note: `sender` should be unbounded.
@@ -262,12 +272,12 @@ impl EventBuilder {
         }
     }
 
-    fn build(&mut self) -> (Event, u64 /* region_version */) {
+    fn build_event(&mut self) -> cdcpb::Event {
         let mut event = cdcpb::Event::default();
         event.index = self.index;
         event.region_id = self.snap_access.get_id();
         event.mut_entries().set_entries(self.rows.take_entries());
-        (event, self.region_version)
+        event
     }
 }
 

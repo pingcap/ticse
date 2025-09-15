@@ -263,7 +263,7 @@ fn test_apply_observer() {
     match msg {
         replication_worker::CdcMsg::Applied { region_events, .. } => {
             let mut i = 0;
-            for (event, _) in &region_events.events {
+            for event in &region_events.events {
                 for row in event.get_entries().get_entries() {
                     if row.get_type() == kvproto::cdcpb::EventLogType::Committed {
                         let trim_keyspace_key = i_to_key(i)[4..].to_vec();

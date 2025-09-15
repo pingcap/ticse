@@ -1345,17 +1345,20 @@ impl ReplicationWorker {
         };
 
         for (req_key, req_info) in delegate.requests.iter_mut() {
+            if let Some(region_ver) = region_events.region_version {
+                debug_assert_eq!(
+                    region_ver, req_info.region_version,
+                    "{} version not match: {:?}",
+                    tag, region_events.events
+                );
+            }
+
             let Some(conn) = self.conns.get(&req_key.conn_id) else {
                 warn!("{} handle_applied: conn not found, skip", tag;
                     "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
                 continue;
             };
-            'EVENTS_LOOP: for (event, region_version) in &region_events.events {
-                debug_assert_eq!(
-                    *region_version, req_info.region_version,
-                    "{} version not match: {:?}",
-                    tag, event
-                );
+            'EVENTS_LOOP: for event in &region_events.events {
                 let mut event_to_send = Event::new();
                 event_to_send.set_request_id(req_key.request_id.into_inner());
                 event_to_send.set_region_id(region_id);
