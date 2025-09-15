@@ -60,10 +60,9 @@ impl CdcApplyObserver {
     }
 
     async fn flush_region(&mut self, region_id: u64) {
-        let Some(handles) = self.join_handles.remove(&region_id) else {
-            return;
+        if let Some(handles) = self.join_handles.remove(&region_id) {
+            Self::flush_region_impl(region_id, handles, self.sender.clone()).await;
         };
-        Self::flush_region_impl(region_id, handles, self.sender.clone()).await;
     }
 
     async fn flush_region_impl(
@@ -71,15 +70,18 @@ impl CdcApplyObserver {
         handles: Vec<JoinHandle<EventBuilder>>,
         sender: Sender<CdcMsg>,
     ) {
+        debug_assert!(!handles.is_empty());
+
         let mut events = RegionEvents::default();
         for (idx, handle) in handles.into_iter().enumerate() {
             let mut event_builder = handle.await.expect("task panic");
 
             if idx == 0 {
-                events.region_version = event_builder.region_version;
+                events.region_version = event_builder.region_version();
             } else {
                 debug_assert_eq!(
-                    events.region_version, event_builder.region_version,
+                    events.region_version,
+                    event_builder.region_version(),
                     "region version changed, region_id: {}",
                     region_id,
                 );
@@ -113,7 +115,8 @@ impl ApplyObserver for CdcApplyObserver {
     fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch) {
         let write_cf = wb.get_cf(WRITE_CF);
         let snap_access = self.kv.get_snap_access(region_id).unwrap();
-        let mut event_builder = EventBuilder::new(snap_access, log_index, region_version);
+        debug_assert_eq!(snap_access.get_version(), region_version);
+        let mut event_builder = EventBuilder::new(snap_access, log_index);
         write_cf.iterate(|entry, buf| {
             event_builder.add_row(entry, buf);
         });
@@ -132,7 +135,7 @@ impl ApplyObserver for CdcApplyObserver {
         &mut self,
         region_id: u64,
         region_version: u64,
-        _log_index: u64,
+        log_index: u64,
         admin: &AdminRequest,
     ) {
         if admin.has_splits()
@@ -142,7 +145,7 @@ impl ApplyObserver for CdcApplyObserver {
         {
             let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
             self.runtime.clone().block_on(self.flush_region(region_id));
-            info!("{} on apply admin {:?}", tag, admin);
+            info!("{} on apply admin {:?}", tag, admin; "log_index" => log_index);
             let msg = CdcMsg::AppliedAdmin {
                 region_id,
                 region_version,
@@ -162,20 +165,22 @@ impl ApplyObserver for CdcApplyObserver {
 struct EventBuilder {
     snap_access: SnapAccess,
     index: u64,
-    region_version: u64,
     rows: cdcpb::EventEntries,
     tracked_locks: Vec<(Vec<u8>, u64)>,
 }
 
 impl EventBuilder {
-    fn new(snap_access: SnapAccess, index: u64, region_version: u64) -> Self {
+    fn new(snap_access: SnapAccess, index: u64) -> Self {
         Self {
             snap_access,
             index,
-            region_version,
             rows: cdcpb::EventEntries::default(),
             tracked_locks: Vec::new(),
         }
+    }
+
+    fn region_version(&self) -> u64 {
+        self.snap_access.get_version()
     }
 
     fn add_row(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
