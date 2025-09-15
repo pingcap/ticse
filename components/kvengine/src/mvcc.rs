@@ -1,7 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+use txn_types::TimeStamp;
 
 pub const WRITE_CF: usize = 0;
 pub const LOCK_CF: usize = 1;
@@ -12,6 +14,7 @@ pub const USER_META_FORMAT_V1: u8 = 1;
 // format(1) + start_ts(8) + commit_ts(8)
 pub const USER_META_SIZE: usize = 1 + std::mem::size_of::<UserMeta>();
 
+// TODO: replace all ts(u64) with standard TimeStamp in txn_type.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
 pub struct UserMeta {
     pub start_ts: u64,
@@ -48,8 +51,13 @@ impl UserMeta {
 }
 
 pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
-    let mut buf = BytesMut::with_capacity(key.len() + 8);
+    // Attention: make the encoding format of txn key consistent with the
+    // implementation in TiKV, the format should be `[raw_key +
+    // <BigEndian>::(!ts)]`.
+    //
+    // Ref: https://github.com/tikv/tikv/blob/1deb3a135dc41c3ca227e3d5a29712526b492a4c/components/tikv_util/src/codec/number.rs#L73.
+    let mut buf = vec![];
     buf.extend_from_slice(key);
-    buf.put_u64(start_ts.reverse_bits());
-    buf.freeze()
+    ApiV2::append_ts_on_encoded_bytes(&mut buf, TimeStamp::new(start_ts));
+    buf.into()
 }
