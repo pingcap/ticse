@@ -16,7 +16,7 @@ use std::{
 use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
 use file_system::{IoRateLimitMode, IoRateLimiter};
@@ -25,11 +25,12 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
+    encryption_key_from_shard_properties,
     ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
     IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -88,6 +89,9 @@ const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
+
+const PACKED_STORE_ID: u64 = 0;
+const PACKED_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
@@ -1005,8 +1009,6 @@ impl BackupCluster {
             override_dfs: None,
         };
 
-        const PACKED_STORE_ID: u64 = 0;
-        const PACKED_PEER_ID: u64 = 0;
         let shards = packed_backup
             .shards
             .iter()
@@ -1054,7 +1056,7 @@ impl BackupCluster {
         }
 
         cluster.setup_kv_engine_with(
-            PACKED_STORE_ID,
+            None,
             &cluster.generate_store_config(PACKED_STORE_ID),
             NoopRecovery,
         )?;
@@ -1196,15 +1198,17 @@ impl BackupCluster {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-        self.setup_kv_engine_with(store_id, &conf, recoverer)
+        self.setup_kv_engine_with(Some(store_id), &conf, recoverer)
     }
 
     fn setup_kv_engine_with(
         &mut self,
-        store_id: u64,
+        store_id: Option<u64>,
         conf: &TikvConfig,
         recoverer: impl kvengine::RecoverHandler + 'static,
     ) -> Result<()> {
+        let restoring_packed_backup = store_id.is_none();
+        let store_id = store_id.unwrap_or(PACKED_STORE_ID);
         if self.kv_engine.is_none() {
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -1232,13 +1236,11 @@ impl BackupCluster {
                 self.pd_client.get_security_mgr(),
             )?;
 
-            let encryption_key = self.get_keyspace_exported_encryption_key().map(|exported| {
-                kv_engine
-                    .get_master_key()
-                    .decrypt_encryption_key(&exported)
-                    .unwrap()
-            });
-
+            let encryption_key = encryption_key_from_shard_properties(
+                &self.get_sorted_shard(0).meta.get_properties_pb(),
+                kv_engine.get_encryption_key_manager(),
+                &kv_engine.get_master_key(),
+            );
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let shards = mem::take(&mut self.shards);
@@ -1279,6 +1281,11 @@ impl BackupCluster {
 
             let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
                 None
+            } else if restoring_packed_backup {
+                // As a packed backup contains a full ready snapshot,
+                // no need to preprocess it before put it to the cluster.
+                let load_no_table = |_, _: &_| false;
+                Some(Arc::new(load_no_table))
             } else {
                 // Load the following tables from DFS:
                 // 1. Tables of shards need truncate, to get the `max_ts`.
@@ -2328,7 +2335,9 @@ impl BackupCluster {
                 );
             }
 
-            if let Some(encryption_key) = self.get_keyspace_exported_encryption_key() {
+            if let Some(encryption_meta) = self.get_keyspace_exported_encryption_meta() {
+                meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());
+            } else if let Some(encryption_key) = self.get_keyspace_exported_encryption_key() {
                 meta.set_property(ENCRYPTION_KEY, encryption_key.as_slice());
             }
             let mut properties_helper =
@@ -2498,6 +2507,13 @@ impl BackupCluster {
             .map(|x| x.to_vec())
     }
 
+    fn get_keyspace_exported_encryption_meta(&self) -> Option<Vec<u8>> {
+        self.get_sorted_shard(0)
+            .meta
+            .get_property(ENCRYPTION_META_KEY)
+            .map(|x| x.to_vec())
+    }
+
     fn tolerated_err(&self) -> usize {
         self.tolerated_err
     }
@@ -2510,6 +2526,7 @@ impl BackupCluster {
             .dfs
             .get_runtime()
             .block_on(self.security_conf.new_master_key());
+        let encryption_manager = Arc::new(EncryptionKeyManager::new());
         let mut decryption_buf = Vec::new();
 
         for store_id in self.get_all_stores_id() {
@@ -2519,12 +2536,11 @@ impl BackupCluster {
 
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
-
-                let encryption_key =
-                    kvengine::get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(
-                        |exported_key| master_key.decrypt_encryption_key(&exported_key).unwrap(),
-                    );
-
+                let encryption_key = encryption_key_from_shard_properties(
+                    snap.get_properties(),
+                    encryption_manager.clone(),
+                    &master_key,
+                );
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));
