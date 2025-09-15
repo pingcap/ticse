@@ -11,7 +11,8 @@ use kvproto::{cdcpb, cdcpb::Event, raft_cmdpb::AdminRequest};
 use log_wrappers::Value as LogValue;
 use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-use tikv_util::{debug, error, info};
+use tikv_util::{error, info, mpsc::Sender, trace};
+use tokio::task::JoinHandle;
 use txn_types::{Lock, LockType};
 
 use crate::CdcMsg;
@@ -19,10 +20,9 @@ use crate::CdcMsg;
 pub struct CdcApplyObserver {
     store_id: u64,
     kv: kvengine::Engine,
-    sender: tikv_util::mpsc::Sender<CdcMsg>,
-    region_events: HashMap<u64, RegionEvents>,
+    sender: Sender<CdcMsg>,
     runtime: tokio::runtime::Handle,
-    join_handles: Vec<tokio::task::JoinHandle<EventBuilder>>,
+    join_handles: HashMap<u64 /* region_id */, Vec<JoinHandle<EventBuilder>>>,
 }
 
 #[derive(Default)]
@@ -34,7 +34,7 @@ pub struct RegionEvents {
 impl CdcApplyObserver {
     pub fn new(
         kv: kvengine::Engine,
-        sender: tikv_util::mpsc::Sender<CdcMsg>,
+        sender: Sender<CdcMsg>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
         let store_id = kv.get_engine_id();
@@ -42,23 +42,58 @@ impl CdcApplyObserver {
             store_id,
             kv,
             sender,
-            region_events: HashMap::default(),
             runtime,
-            join_handles: Vec::new(),
+            join_handles: HashMap::default(),
         }
     }
 
-    fn send_msg(
-        sender: &tikv_util::mpsc::Sender<CdcMsg>,
-        region_id: u64,
-        region_events: RegionEvents,
-    ) {
+    fn send_applied_msg(sender: &Sender<CdcMsg>, region_id: u64, region_events: RegionEvents) {
         let msg = CdcMsg::Applied {
             region_id,
             region_events,
         };
         if let Err(e) = sender.send(msg) {
-            error!("send cdc event failed"; "error" => ?e);
+            // Should happen only on stop.
+            error!("send cdc event failed"; "region" => region_id, "error" => ?e);
+        }
+    }
+
+    async fn flush_region(&mut self, region_id: u64) {
+        let Some(handles) = self.join_handles.remove(&region_id) else {
+            return;
+        };
+        Self::flush_region_impl(region_id, handles, self.sender.clone()).await;
+    }
+
+    async fn flush_region_impl(
+        region_id: u64,
+        handles: Vec<JoinHandle<EventBuilder>>,
+        sender: Sender<CdcMsg>,
+    ) {
+        let mut events = RegionEvents::default();
+        for handle in handles {
+            let mut event_builder = handle.await.expect("task panic");
+            let (event, region_version) = event_builder.build();
+            events.events.push((event, region_version));
+            events.tracked_locks.extend(event_builder.tracked_locks);
+        }
+        // Note: `sender` should be unbounded.
+        Self::send_applied_msg(&sender, region_id, events);
+    }
+
+    async fn flush_all(&mut self) {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (region_id, handles) in self.join_handles.drain() {
+            let sender = self.sender.clone();
+            join_set.spawn_on(
+                async move {
+                    Self::flush_region_impl(region_id, handles, sender).await;
+                },
+                &self.runtime,
+            );
+        }
+        while let Some(res) = join_set.join_next().await {
+            res.expect("task panic");
         }
     }
 }
@@ -79,7 +114,7 @@ impl ApplyObserver for CdcApplyObserver {
             event_builder.fetch_old_values().await;
             event_builder
         });
-        self.join_handles.push(handle);
+        self.join_handles.entry(region_id).or_default().push(handle);
     }
 
     fn on_apply_admin(
@@ -95,9 +130,7 @@ impl ApplyObserver for CdcApplyObserver {
             || admin.has_rollback_merge()
         {
             let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
-            if let Some(region_events) = self.region_events.remove(&region_id) {
-                Self::send_msg(&self.sender, region_id, region_events);
-            }
+            self.runtime.clone().block_on(self.flush_region(region_id));
             info!("{} on apply admin {:?}", tag, admin);
             let msg = CdcMsg::AppliedAdmin {
                 region_id,
@@ -111,24 +144,7 @@ impl ApplyObserver for CdcApplyObserver {
     }
 
     fn flush(&mut self) {
-        for handle in self.join_handles.drain(..) {
-            let Ok(mut event_builder) = self.runtime.block_on(handle) else {
-                error!("Failed to join event builder task");
-                continue;
-            };
-            let (event, region_version) = event_builder.build();
-            let events = self
-                .region_events
-                .entry(event.region_id)
-                .or_insert_with(|| RegionEvents::default());
-            events.events.push((event, region_version));
-            events
-                .tracked_locks
-                .extend_from_slice(&event_builder.tracked_locks);
-        }
-        for (region_id, region_events) in self.region_events.drain() {
-            Self::send_msg(&self.sender, region_id, region_events);
-        }
+        self.runtime.clone().block_on(self.flush_all());
     }
 }
 
@@ -171,7 +187,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        debug!("{} add_row", self.snap_access.get_tag();
+        trace!("{} add_row", self.snap_access.get_tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "start_ts" => user_meta.start_ts,
@@ -189,7 +205,7 @@ impl EventBuilder {
         if entry.value(buf).is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
 
-            debug!("{} add_lock (untrack)", self.snap_access.get_tag();
+            trace!("{} add_lock (untrack)", self.snap_access.get_tag();
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "log_index" => self.index,
@@ -199,7 +215,7 @@ impl EventBuilder {
         let lock = Lock::parse(entry.value(buf)).unwrap();
         self.tracked_locks
             .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
-        debug!("{} add_lock", self.snap_access.get_tag();
+        trace!("{} add_lock", self.snap_access.get_tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "lock.ts" => lock.ts,
