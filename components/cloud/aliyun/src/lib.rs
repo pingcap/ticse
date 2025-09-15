@@ -391,11 +391,13 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
     Ok(auto_refreshing_provider)
 }
 
-pub async fn decrypt_master_key(cypher_text_blob: &str) -> Result<Vec<u8>, CredentialsError> {
-    let credential_provider = AssumeRoleWithOidcProvider::new()?;
+pub async fn decrypt_master_key(
+    cypher_text_blob: &str,
+    region: &str,
+) -> Result<Vec<u8>, CredentialsError> {
+    let credential_provider = new_credential_provider()?;
     let cred = credential_provider.credentials().await?;
-    let resp =
-        decrypt_key_with_credential(cypher_text_blob, &cred, &credential_provider.region).await?;
+    let resp = decrypt_key_with_credential(cypher_text_blob, &cred, region).await?;
     base64::decode(resp.plaintext).map_err(|_| CredentialsError::new("failed to decode base64"))
 }
 
