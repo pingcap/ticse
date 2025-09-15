@@ -169,6 +169,8 @@ impl CloudReader {
             // Protective check: panic if we find a key prefixed by raw_key with wrong
             // length (implies possible interleaving)
             if extra_iter.key().len() != raw_key.len() + 8 {
+                // TODO: before go to production, downgrade this level. We hope it panics in
+                // tests.
                 panic!(
                     "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {:?}, Found key: {:?}",
                     raw_key.len(),
