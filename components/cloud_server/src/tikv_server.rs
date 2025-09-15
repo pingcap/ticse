@@ -268,7 +268,7 @@ impl TikvServer {
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
-            dfs.clone(),
+            dfs,
             io_rate_limiter.clone(),
             store_limiter,
             master_key,

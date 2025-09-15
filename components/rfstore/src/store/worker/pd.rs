@@ -554,20 +554,17 @@ impl PdRunner {
 
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
         let f = async move {
-            let ids;
-            match resp.await {
-                Ok(mut resp) => {
-                    ids = resp.take_ids().into();
-                }
+            let ids = match resp.await {
+                Ok(mut resp) => resp.take_ids().into(),
                 Err(e) => {
-                    ids = vec![];
                     warn!(
                         "ask batch split failed";
                         "region" => tag,
                         "err" => ?e,
                     );
+                    return;
                 }
-            }
+            };
 
             let encryption_metas =
                 match prepare_and_persist_encryption_metas(&pd_client, dfs, &encryption_cfgs).await
