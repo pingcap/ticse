@@ -10,6 +10,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use aws_sdk_s3::Client as AwsClient;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage, ObjectStorageV2};
@@ -87,10 +88,19 @@ impl S3Fs {
 
     #[cfg(any(test, feature = "testexport"))]
     pub fn new_for_test(rusoto_s3c: rusoto_core::Client, bucket: String, prefix: String) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("test-s3-client")
+            .build()
+            .unwrap();
+        let aws_config =
+            runtime.block_on(aws_config::defaults(aws_config::BehaviorVersion::latest()).load());
+        let aws_s3c = AwsClient::new(&aws_config);
         Self {
             core: Arc::new(S3FsCore::new_with_s3_client(
+                runtime,
                 rusoto_s3c,
-                None,
+                aws_s3c,
                 "".to_string(),
                 "local".to_string(),
                 bucket,
@@ -110,7 +120,7 @@ impl Deref for S3Fs {
 
 pub struct S3FsCore {
     rusoto_s3c: rusoto_core::Client,
-    aws_s3c: Option<aws_sdk_s3::Client>,
+    aws_s3c: aws_sdk_s3::Client,
     hostname: String,
     region: Region,
     bucket: String,
@@ -203,6 +213,13 @@ impl S3FsCore {
             let http_client = HttpClient::from_connector_with_config(http_connector, config);
             rusoto_core::Client::new_with(providers.rusoto, http_client)
         };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("s3-client")
+            .with_sys_hooks()
+            .build()
+            .unwrap();
 
         let aws_s3c = {
             let aws_client = aws::new_http_client();
@@ -215,29 +232,25 @@ impl S3FsCore {
                 loader = loader.endpoint_url(endpoint.clone());
             }
             loader = loader.http_client(aws_client);
-            let sdk_config = futures::executor::block_on(loader.load());
+            let sdk_config = runtime.block_on(loader.load());
             let builder = aws_sdk_s3::config::Builder::from(&sdk_config);
             aws_sdk_s3::Client::from_conf(builder.build())
         };
 
-        Self::new_with_s3_client(rusoto_s3c, Some(aws_s3c), endpoint, region, bucket, prefix)
+        Self::new_with_s3_client(
+            runtime, rusoto_s3c, aws_s3c, endpoint, region, bucket, prefix,
+        )
     }
 
     pub fn new_with_s3_client(
+        runtime: Runtime,
         rusoto_s3c: rusoto_core::Client,
-        aws_s3c: Option<aws_sdk_s3::Client>,
+        aws_s3c: aws_sdk_s3::Client,
         endpoint: String,
         region: String,
         bucket: String,
         mut prefix: String,
     ) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("s3-client")
-            .with_sys_hooks()
-            .build()
-            .unwrap();
         if prefix.is_empty() {
             prefix.push_str("default")
         }
@@ -729,12 +742,8 @@ impl S3FsCore {
         full_key: &str,
         dst_path: impl AsRef<Path>,
     ) -> crate::dfs::Result<()> {
-        let client = self
+        let resp = self
             .aws_s3c
-            .as_ref()
-            .expect("download object only supports the official AWS SDK (aws_sdk_s3)");
-
-        let resp = client
             .get_object()
             .bucket(&self.bucket)
             .key(full_key)
