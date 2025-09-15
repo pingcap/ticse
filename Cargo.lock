@@ -91,7 +91,6 @@ dependencies = [
  "aws",
  "base64 0.13.0",
  "chrono",
- "cloud_encryption",
  "http",
  "hyper",
  "hyper-tls",
@@ -1190,15 +1189,30 @@ dependencies = [
 name = "cloud_encryption"
 version = "0.1.0"
 dependencies = [
+ "aliyun",
+ "aws",
+ "base64 0.13.0",
  "bytes",
+ "cloud",
+ "dashmap 5.1.0",
  "derive_more",
+ "fxhash",
  "hmac",
+ "kvenginepb",
+ "kvproto",
  "openssl",
+ "protobuf",
  "rand 0.8.5",
  "serde",
  "serde_derive",
  "serde_json",
  "sha2",
+ "slog",
+ "slog-global",
+ "strum 0.25.0",
+ "thiserror",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2887,9 +2901,9 @@ dependencies = [
 
 [[package]]
 name = "heck"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2540771e65fc8cb83cd6e8a237f70c319bd5c29f78ed1084ba5d50eeac86f7f9"
+checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
 
 [[package]]
 name = "hermit-abi"
@@ -3388,7 +3402,7 @@ dependencies = [
  "futures 0.3.30",
  "grpcio",
  "protobuf",
- "protobuf-build 0.14.0",
+ "protobuf-build",
  "raft-proto",
 ]
 
@@ -4968,7 +4982,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8b442418ea0822409d9e7d047cbf1e7e9e1760b172bf9982cf29d517c93511"
 dependencies = [
  "bytes",
- "heck 0.4.0",
+ "heck 0.4.1",
  "itertools 0.10.0",
  "lazy_static",
  "log",
@@ -5031,24 +5045,12 @@ dependencies = [
 
 [[package]]
 name = "protobuf-build"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fb3c02f54ecaf12572c1a60dbdb36b1f8f713a16105881143f2be84cca5bbe3"
-dependencies = [
- "bitflags 1.3.2",
- "grpcio-compiler",
- "protobuf",
- "protobuf-codegen",
- "regex",
-]
-
-[[package]]
-name = "protobuf-build"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c852d9625b912c3e50480cdc701f60f49890b5d7ad46198dd583600f15e7c6ec"
 dependencies = [
  "bitflags 1.3.2",
+ "grpcio-compiler",
  "protobuf",
  "protobuf-codegen",
  "protobuf-src",
@@ -5421,7 +5423,7 @@ source = "git+https://github.com/tikv/raft-rs?branch=master#1fd05e000fb094015507
 dependencies = [
  "bytes",
  "protobuf",
- "protobuf-build 0.15.1",
+ "protobuf-build",
 ]
 
 [[package]]
@@ -7043,6 +7045,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "strum"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "290d54ea6f91c969195bdbcd7442c8c2a2ba87da8bf60a7ee86a235d4bc1e125"
+dependencies = [
+ "strum_macros 0.25.3",
+]
+
+[[package]]
 name = "strum_macros"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7060,11 +7071,24 @@ version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4faebde00e8ff94316c01800f9054fd2ba77d30d9e922541913051d1d978918b"
 dependencies = [
- "heck 0.4.0",
+ "heck 0.4.1",
  "proc-macro2",
  "quote",
  "rustversion",
  "syn 1.0.103",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23dc1fa9ac9c169a78ba62f0b841814b7abae11bdd047b9c58f893439e309ea0"
+dependencies = [
+ "heck 0.4.1",
+ "proc-macro2",
+ "quote",
+ "rustversion",
+ "syn 2.0.71",
 ]
 
 [[package]]
@@ -8090,7 +8114,7 @@ dependencies = [
  "futures 0.3.30",
  "grpcio",
  "protobuf",
- "protobuf-build 0.14.0",
+ "protobuf-build",
 ]
 
 [[package]]
@@ -9032,9 +9056,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.1.0"
+version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cbac2ed2ba24cc90f5e06485ac8c7c1e5449fe8911aef4d8877218af021a5b8"
+checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 
 [[package]]
 name = "zipf"

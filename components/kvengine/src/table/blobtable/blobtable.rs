@@ -112,13 +112,10 @@ impl BlobTable {
         let mut data_slice = &data.chunk()[BLOB_ENTRY_META_SIZE..];
         if let Some(encryption_key) = &encryption_key {
             decryption_buf.clear();
-            encryption_key.decrypt(
-                data_slice,
-                self.id(),
-                blob_ref.offset,
-                self.encryption_ver,
-                decryption_buf,
-            );
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .unwrap();
+            encryption_key.decrypt(data_slice, self.id(), blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
         }
         if self.footer.compression_type != NO_COMPRESSION {
@@ -156,11 +153,13 @@ impl BlobTable {
         if let Some(encryption_key) = &encryption_key {
             if need_decrypt {
                 decryption_buf.clear();
+                let encryption_key = encryption_key
+                    .switch_if_header_mismatch(self.encryption_ver)
+                    .unwrap();
                 encryption_key.decrypt(
                     data_slice,
                     self.id(),
                     blob_ref.offset,
-                    self.encryption_ver,
                     decryption_buf,
                 );
                 data_slice = decryption_buf;
@@ -358,13 +357,14 @@ impl BlobPrefetcher {
         let meta_slice = &data[..BLOB_ENTRY_META_SIZE];
         let mut data_slice = &data[BLOB_ENTRY_META_SIZE..];
         if let Some(encryption_key) = &self.encryption_key {
-            let encryption_ver = blob_table.encryption_ver;
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(blob_table.encryption_ver)
+                .unwrap();
             self.decryption_buffer.clear();
             encryption_key.decrypt(
                 data_slice,
                 blob_table.id(),
                 blob_ref.offset,
-                encryption_ver,
                 &mut self.decryption_buffer,
             );
             data_slice = &self.decryption_buffer;
