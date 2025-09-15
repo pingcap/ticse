@@ -1345,13 +1345,12 @@ impl ReplicationWorker {
         };
 
         for (req_key, req_info) in delegate.requests.iter_mut() {
-            if let Some(region_ver) = region_events.region_version {
-                debug_assert_eq!(
-                    region_ver, req_info.region_version,
-                    "{} version not match: {:?}",
-                    tag, region_events.events
-                );
-            }
+            let tag = tag.with_region_version(req_info.region_version);
+            debug_assert_eq!(
+                region_events.region_version, req_info.region_version,
+                "{} version not match, events: {:?}",
+                tag, region_events.events,
+            );
 
             let Some(conn) = self.conns.get(&req_key.conn_id) else {
                 warn!("{} handle_applied: conn not found, skip", tag;

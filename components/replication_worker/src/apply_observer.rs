@@ -27,7 +27,7 @@ pub struct CdcApplyObserver {
 
 #[derive(Default)]
 pub struct RegionEvents {
-    pub region_version: Option<u64>,
+    pub region_version: u64,
     pub events: Vec<cdcpb::Event>,
     pub tracked_locks: Vec<(Vec<u8>, u64)>,
 }
@@ -72,17 +72,18 @@ impl CdcApplyObserver {
         sender: Sender<CdcMsg>,
     ) {
         let mut events = RegionEvents::default();
-        for handle in handles {
+        for (idx, handle) in handles.into_iter().enumerate() {
             let mut event_builder = handle.await.expect("task panic");
 
-            let region_ver = events
-                .region_version
-                .get_or_insert(event_builder.region_version);
-            debug_assert_eq!(
-                *region_ver, event_builder.region_version,
-                "{}:{} region version changed",
-                region_id, region_ver,
-            );
+            if idx == 0 {
+                events.region_version = event_builder.region_version;
+            } else {
+                debug_assert_eq!(
+                    events.region_version, event_builder.region_version,
+                    "region version changed, region_id: {}",
+                    region_id,
+                );
+            }
 
             events.events.push(event_builder.build_event());
             events.tracked_locks.extend(event_builder.tracked_locks);

@@ -1092,6 +1092,11 @@ impl ShardTag {
             IdVer::new(region.id, region.get_region_epoch().version),
         )
     }
+
+    pub fn with_region_version(mut self, region_ver: u64) -> Self {
+        self.id_ver.ver = region_ver;
+        self
+    }
 }
 
 impl Display for ShardTag {
