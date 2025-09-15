@@ -91,10 +91,15 @@ impl S3Fs {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("test-s3-client")
+            .enable_all()
             .build()
             .unwrap();
-        let aws_config =
-            runtime.block_on(aws_config::defaults(aws_config::BehaviorVersion::latest()).load());
+        let http_client = aws::new_http_client();
+        let aws_config = runtime.block_on(
+            aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client)
+                .load(),
+        );
         let aws_s3c = AwsClient::new(&aws_config);
         Self {
             core: Arc::new(S3FsCore::new_with_s3_client(
