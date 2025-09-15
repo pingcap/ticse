@@ -424,6 +424,7 @@ fn test_compact_log() {
     let new_state = collect_all_states(&cluster, region_id);
     // compact log + (kz,vz)
     must_altered_memory_apply_index(&prev_state, &new_state, 2);
+    must_altered_memory_truncated_state(&prev_state, &new_state);
     must_altered_disk_truncated_state(&prev_state, &new_state);
 
     cluster.shutdown();

@@ -462,6 +462,12 @@ unsafe extern "C" fn ffi_try_flush_data(
         }
         b
     });
+
+    // Update truncated state in memory.
+    let state = &mut region.apply_state;
+    state.mut_truncated_state().set_index(index);
+    state.mut_truncated_state().set_term(term);
+
     write_to_db_data(
         &mut (*store.engine_store_server),
         region,
