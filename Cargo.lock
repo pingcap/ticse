@@ -7326,6 +7326,7 @@ dependencies = [
  "grpcio",
  "grpcio-health",
  "keys",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log_wrappers",

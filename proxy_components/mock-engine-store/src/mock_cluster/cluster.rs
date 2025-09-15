@@ -11,7 +11,7 @@ use std::{
 use collections::{HashMap, HashSet};
 use encryption::DataKeyManager;
 // mock cluster
-use engine_traits::{Engines, KvEngine, CF_DEFAULT};
+use engine_traits::{Engines, KvEngine, CF_DEFAULT, CF_WRITE};
 use file_system::IoRateLimiter;
 use futures::executor::block_on;
 use kvproto::{
@@ -652,19 +652,19 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
 
     pub fn shutdown(&mut self) {
         debug!("about to shutdown cluster");
-        // let keys = match self.sim.read() {
-        //     Ok(s) => s.get_node_ids(),
-        //     Err(_) => {
-        //         safe_panic!("failed to acquire read lock");
-        //         // Leave the resource to avoid double panic.
-        //         return;
-        //     }
-        // };
-        // for id in keys {
-        //     self.stop_node(id);
-        // }
-        // self.leaders.clear();
-        // self.store_metas.clear();
+        let keys = match self.sim.read() {
+            Ok(s) => s.get_node_ids(),
+            Err(_) => {
+                safe_panic!("failed to acquire read lock");
+                // Leave the resource to avoid double panic.
+                return;
+            }
+        };
+        for id in keys {
+            self.stop_node(id);
+        }
+        self.leaders.clear();
+        self.store_metas.clear();
         debug!("all nodes are shut down.");
     }
 
@@ -863,7 +863,7 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
     }
 
     pub fn must_put(&mut self, key: &[u8], value: &[u8]) {
-        self.must_put_cf(CF_DEFAULT, key, value);
+        self.must_put_cf(CF_WRITE, key, value);
     }
 
     pub fn must_put_cf(&mut self, cf: &'static str, key: &[u8], value: &[u8]) {
@@ -873,7 +873,7 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> result::Result<(), PbError> {
-        self.batch_put(key, vec![new_put_cf_cmd_modify(CF_DEFAULT, key, value)])
+        self.batch_put(key, vec![new_put_cf_cmd_modify(CF_WRITE, key, value)])
             .map(|_| ())
     }
 

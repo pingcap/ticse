@@ -2,11 +2,13 @@
 use std::{sync::Arc, thread, time::Duration};
 
 use encryption::DataKeyManager;
-use engine_traits::{Engines, Peekable};
+use engine_traits::{Engines, IterOptions, Iterable, Iterator, Peekable, CF_WRITE};
 use file_system::IoRateLimiter;
+use keys::next_key;
 use raftstore::store::RaftRouter;
 use tempfile::TempDir;
-use tikv_util::{debug, escape};
+use tikv_util::{debug, escape, info, keybuilder::KeyBuilder};
+use txn_types::{Key, WriteRef};
 
 use crate::{cluster_ext::ClusterExt, Cluster, Config, Simulator, TiFlashEngine};
 
@@ -113,18 +115,76 @@ pub fn must_get(engine: &engine_rocks::RocksEngine, cf: &str, key: &[u8], value:
     )
 }
 
+fn range_kvs(
+    engine: &engine_rocks::RocksEngine,
+    cf: &str,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut kvs = Vec::new();
+    let mut iter = engine.iterator_opt(cf, IterOptions::default()).unwrap();
+    iter.seek(start_key).unwrap();
+    while iter.valid().unwrap() {
+        if iter.key() >= end_key {
+            break;
+        }
+        kvs.push((iter.key().to_vec(), iter.value().to_vec()));
+        iter.next().unwrap();
+    }
+    kvs
+}
+pub fn must_get_txn_key(
+    engine: &engine_rocks::RocksEngine,
+    cf: &str,
+    raw_key: &[u8],
+    value: Option<&[u8]>,
+) {
+    let key = Key::from_raw(raw_key);
+    let next_key = Key::from_raw(&next_key(raw_key));
+    for _ in 1..300 {
+        let kvs = range_kvs(
+            engine,
+            cf,
+            &keys::data_key(key.as_encoded()),
+            &keys::data_key(next_key.as_encoded()),
+        );
+        let res = kvs
+            .iter()
+            .take_while(|(k, _)| k.len() > 9 && &k[1..k.len() - 8] == key.as_encoded().as_slice())
+            .last()
+            .map(|(_, v)| {
+                let write = WriteRef::parse(v).unwrap();
+                write.short_value.unwrap()
+            });
+        if let (Some(value), Some(res)) = (value, res.as_ref()) {
+            if value == &res[..] {
+                return;
+            }
+        }
+        if value.is_none() && res.is_none() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "can't get value {:?} for key {}",
+        value.map(escape),
+        log_wrappers::hex_encode_upper(raw_key)
+    )
+}
+
 pub fn must_get_equal(engine: &engine_rocks::RocksEngine, key: &[u8], value: &[u8]) {
-    must_get(engine, "default", key, Some(value));
+    must_get_txn_key(engine, CF_WRITE, key, Some(value));
 }
 
 pub fn must_get_none(engine: &engine_rocks::RocksEngine, key: &[u8]) {
-    must_get(engine, "default", key, None);
+    must_get_txn_key(engine, CF_WRITE, key, None);
 }
 
 pub fn must_get_cf_equal(engine: &engine_rocks::RocksEngine, cf: &str, key: &[u8], value: &[u8]) {
-    must_get(engine, cf, key, Some(value));
+    must_get_txn_key(engine, cf, key, Some(value));
 }
 
 pub fn must_get_cf_none(engine: &engine_rocks::RocksEngine, cf: &str, key: &[u8]) {
-    must_get(engine, cf, key, None);
+    must_get_txn_key(engine, cf, key, None);
 }

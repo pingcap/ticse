@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use collections::HashMap;
-use mock_engine_store::ThreadInfoJealloc;
+use mock_engine_store::{ClusterExt, ThreadInfoJealloc};
 use more_asserts::assert_gt;
 use proxy_ffi::jemalloc_utils::{get_allocatep_on_thread_start, get_deallocatep_on_thread_start};
 

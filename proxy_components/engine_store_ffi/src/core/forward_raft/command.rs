@@ -1,9 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{convert::TryInto, ops::Deref};
+use std::ops::Deref;
 
-use api_version::{ApiV2, KeyMode, KvFormat};
-use cloud_encryption::EncryptionKey;
-use engine_traits::Peekable;
+use api_version::ApiV2;
 use kvengine::{
     table::{InnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_LOCK},
     Iterator, UserMeta,
@@ -19,54 +17,6 @@ use txn_types::TimeStamp;
 use crate::core::{common::*, ProxyForwarder};
 
 impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
-    fn handle_ingest_sst_for_engine_store(
-        &self,
-        ob_region: &Region,
-        ssts: &Vec<engine_traits::SstMetaInfo>,
-        index: u64,
-        term: u64,
-    ) -> EngineStoreApplyRes {
-        let mut ssts_wrap = vec![];
-        let mut sst_views = vec![];
-
-        info!("begin handle ingest sst";
-            "region" => ?ob_region,
-            "index" => index,
-            "term" => term,
-        );
-
-        for sst in ssts {
-            let sst = &sst.meta;
-            if sst.get_cf_name() == engine_traits::CF_LOCK {
-                panic!("should not ingest sst of lock cf");
-            }
-
-            // We still need this to filter error ssts.
-            if let Err(e) = check_sst_for_ingestion(sst, ob_region) {
-                error!(?e;
-                 "proxy ingest fail";
-                 "sst" => ?sst,
-                 "region" => ?ob_region,
-                );
-                break;
-            }
-
-            ssts_wrap.push((
-                self.sst_importer.get_path(sst),
-                name_to_cf(sst.get_cf_name()),
-            ));
-        }
-
-        for (path, cf) in &ssts_wrap {
-            sst_views.push((path.to_str().unwrap().as_bytes(), *cf));
-        }
-
-        self.engine_store_server_helper.handle_ingest_sst(
-            sst_views,
-            RaftCmdHeader::new(ob_region.get_id(), index, term),
-        )
-    }
-
     fn handle_error_apply(
         &self,
         ob_region: &Region,
@@ -95,25 +45,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     ) -> bool {
         match req.get_cmd_type() {
             AdminCmdType::CompactLog => {
-                if !self.engine_store_server_helper.try_flush_data(
-                    ob_region.get_id(),
-                    false,
-                    false,
-                    index,
-                    term,
-                ) {
-                    info!("can't flush data, filter CompactLog";
-                        "region_id" => ?ob_region.get_id(),
-                        "region_epoch" => ?ob_region.get_region_epoch(),
-                        "index" => index,
-                        "term" => term,
-                        "compact_index" => req.get_compact_log().get_compact_index(),
-                        "compact_term" => req.get_compact_log().get_compact_term(),
-                    );
-                    return true;
-                }
-                // Otherwise, we can exec CompactLog, without later rolling
-                // back.
+                // There is no CompactLog in next-gen.
+                warn!("AdminCmdType CompactLog is not supported in next-gen, skip");
+                return true;
             }
             AdminCmdType::ComputeHash | AdminCmdType::VerifyHash => {
                 // We can't support.
@@ -159,13 +93,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         match cmd_type {
             AdminCmdType::CompactLog | AdminCmdType::ComputeHash | AdminCmdType::VerifyHash => {
                 info!(
-                    "observe useless admin command";
+                    "observe useless admin command, skip";
                     "region_id" => region_id,
                     "peer_id" => region_state.peer_id,
                     "term" => cmd.term,
                     "index" => cmd.index,
                     "type" => ?cmd_type,
                 );
+                return false;
             }
             _ => {
                 info!(
@@ -509,6 +444,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         // update apply_state
         apply_state.set_applied_index(index);
 
+        fail::fail_point!("on_post_exec_normal_end", |e| {
+            e.unwrap().parse::<bool>().unwrap()
+        });
         // `false` means no need to persist apply_state
         false
     }

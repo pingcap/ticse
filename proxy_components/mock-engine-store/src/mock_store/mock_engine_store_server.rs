@@ -6,6 +6,9 @@ use std::{
     sync::{atomic::Ordering, Mutex},
 };
 
+use keys::next_key;
+use txn_types::{Key, WriteRef};
+
 use super::{
     common::{
         interfaces_ffi::{PageAndCppStrWithView, PageStorageInterfaces},
@@ -94,12 +97,22 @@ impl EngineStoreServer {
         &self,
         region_id: u64,
         cf: interfaces_ffi::ColumnFamilyType,
-        key: &Vec<u8>,
-    ) -> Option<&Vec<u8>> {
+        raw_key: &Vec<u8>,
+    ) -> Option<&[u8]> {
         match self.kvstore.get(&region_id) {
             Some(region) => {
+                let key = Key::from_raw(raw_key);
+                let next_key = Key::from_raw(&next_key(raw_key));
                 let bmap = &region.data[cf as usize];
-                bmap.get(key)
+                bmap.range(key.as_encoded().to_vec()..next_key.as_encoded().to_vec())
+                    .take_while(|(k, _)| {
+                        k.len() > 8 && &k[..k.len() - 8] == key.as_encoded().as_slice()
+                    })
+                    .last()
+                    .map(|(_, v)| {
+                        let write = WriteRef::parse(v).unwrap();
+                        write.short_value.unwrap()
+                    })
             }
             None => None,
         }
@@ -449,6 +462,12 @@ unsafe extern "C" fn ffi_try_flush_data(
         }
         b
     });
+
+    // Update truncated state in memory.
+    let state = &mut region.apply_state;
+    state.mut_truncated_state().set_index(index);
+    state.mut_truncated_state().set_term(term);
+
     write_to_db_data(
         &mut (*store.engine_store_server),
         region,
