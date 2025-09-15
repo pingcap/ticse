@@ -421,11 +421,16 @@ impl S3FsCore {
             FileType::VectorIndex => {
                 format!("vec/{:02x}/{:016x}.vec", idx, file_id)
             }
+<<<<<<< HEAD
             FileType::FtsPackedFile => {
                 format!("fts/{:02x}/{:016x}.ftspack", idx, file_id)
             }
             FileType::FtsDedicatedFile => {
                 format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
+=======
+            FileType::EncryptionDict => {
+                format!("encryption/{:02x}/{:016x}.dict", idx, file_id)
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
             }
         }
     }
@@ -450,11 +455,19 @@ impl S3FsCore {
             FileType::VectorIndex => {
                 format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
             }
+<<<<<<< HEAD
             FileType::FtsPackedFile => {
                 format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
             }
             FileType::FtsDedicatedFile => {
                 format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
+=======
+            FileType::EncryptionDict => {
+                format!(
+                    "{}/encryption/{:02x}/{:016x}.dict",
+                    self.prefix, idx, file_id
+                )
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
             }
         }
     }

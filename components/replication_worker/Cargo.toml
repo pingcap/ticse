@@ -12,9 +12,14 @@ api_version = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 cdc = { workspace = true }
+<<<<<<< HEAD
 chrono = { workspace = true }
 cloud_server = { workspace = true }
 collections = { workspace = true }
+=======
+chrono = "0.4"
+cloud_encryption = { workspace = true }
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 dashmap = "5"
 engine_traits = { workspace = true }
 futures = { workspace = true }

@@ -143,7 +143,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .build()
             .unwrap(),
     );
-
+    let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let running_ctl = RunningController::default();
     let (server, ctx, svc_handles) = start_server(
         config,
@@ -152,6 +152,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         hyper_runtime.clone(),
         pd,
         &running_ctl,
+        encryption_key_manager,
     );
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     if cfg!(unix) {
@@ -184,6 +185,7 @@ fn start_server(
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
+<<<<<<< HEAD
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     tikv_util::init_task_local_sync(|| {
         start_server_impl(
@@ -206,6 +208,10 @@ fn start_server_impl(
     running_ctl: &RunningController,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     apply_redact_info_log(&config.security);
+=======
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+) -> (ServerFuture, Arc<server::Context>) {
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
 
@@ -281,6 +287,7 @@ fn start_server_impl(
         worker_scaler_opt,
         config.worker_scaler.clone(),
         load_data_config,
+        encryption_key_manager.clone(),
     ));
 
     let native_br_data_dir = PathBuf::from(&config.data_dir).join("native_br");
@@ -365,7 +372,11 @@ fn start_server_impl(
             config.data_dir.clone(),
             config.security.clone(),
             config.replication_worker.clone(),
+<<<<<<< HEAD
             thread_pool.clone(),
+=======
+            encryption_key_manager.clone(),
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         )
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
@@ -403,6 +414,7 @@ fn start_server_impl(
         rep_scheduler,
         txn_chunk_handler,
         master_key,
+        encryption_key_manager,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         block_cache,
@@ -580,6 +592,7 @@ pub struct CloudWorker {
     close_tx: oneshot::Sender<()>,
     close_rx: Option<oneshot::Receiver<()>>,
     running_ctl: RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 impl CloudWorker {
@@ -605,7 +618,11 @@ impl CloudWorker {
                 .build()
                 .unwrap(),
         );
+<<<<<<< HEAD
         let (close_tx, close_rx) = oneshot::channel();
+=======
+        let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         CloudWorker {
             config,
             config_file_path,
@@ -618,6 +635,7 @@ impl CloudWorker {
             close_tx,
             close_rx: Some(close_rx),
             running_ctl: RunningController::default(),
+            encryption_key_manager,
         }
     }
 
@@ -635,6 +653,7 @@ impl CloudWorker {
             self.hyper_runtime.clone(),
             self.pd.clone(),
             &self.running_ctl,
+            self.encryption_key_manager.clone(),
         );
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);

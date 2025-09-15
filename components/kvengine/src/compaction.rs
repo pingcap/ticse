@@ -14,7 +14,9 @@ use std::{
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{
+    current_data_key_from_encryption_meta_bytes, EncryptionKey, EncryptionKeyManager, MasterKey,
+};
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
@@ -141,7 +143,12 @@ pub struct CompactionClient {
     pub(crate) checksum_type: ChecksumType,
     allow_fallback_local: bool,
     master_key: MasterKey,
+<<<<<<< HEAD
     local_dirs: Vec<PathBuf>,
+=======
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    local_dir: PathBuf,
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
     columnar_meta_cache: ColumnarMetaCache,
@@ -156,6 +163,7 @@ impl CompactionClient {
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
         master_key: MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
         security_mgr: Arc<SecurityManager>,
         local_dirs: Vec<PathBuf>,
         for_restore: bool,
@@ -174,7 +182,12 @@ impl CompactionClient {
             allow_fallback_local,
             id_allocator,
             master_key,
+<<<<<<< HEAD
             local_dirs,
+=======
+            encryption_key_manager,
+            local_dir,
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
             for_restore,
             columnar_meta_cache,
         }
@@ -252,14 +265,22 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
-        let encryption_key = if req.exported_encryption_key.is_empty() {
-            None
-        } else {
+        let encryption_key = if !req.exported_encryption_meta.is_empty() {
+            Some(
+                current_data_key_from_encryption_meta_bytes(
+                    self.encryption_key_manager.clone(),
+                    &req.exported_encryption_meta,
+                )
+                .unwrap(),
+            )
+        } else if !req.exported_encryption_key.is_empty() {
             Some(
                 self.master_key
                     .decrypt_encryption_key(&req.exported_encryption_key)
                     .unwrap(),
             )
+        } else {
+            None
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),
@@ -397,6 +418,7 @@ pub struct CompactionRequest {
     #[serde(alias = "gc-safe-point")]
     pub safe_ts: u64,
     pub exported_encryption_key: Vec<u8>,
+    pub exported_encryption_meta: Vec<u8>,
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
@@ -1076,6 +1098,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = shard
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
         self.new_compact_request(
             shard.engine_id,
@@ -1084,6 +1111,7 @@ impl Engine {
             shard.range.clone(),
             inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -1093,6 +1121,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = meta
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         self.new_compact_request(
             meta.engine_id,
             meta.id,
@@ -1100,6 +1133,7 @@ impl Engine {
             meta.range.clone(),
             meta.inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -1111,6 +1145,7 @@ impl Engine {
         range: ShardRange,
         inner_key_off: usize,
         exported_encryption_key: Vec<u8>,
+        exported_encryption_meta: Vec<u8>,
     ) -> CompactionRequest {
         CompactionRequest {
             engine_id,
@@ -1124,6 +1159,7 @@ impl Engine {
             compactor_version: self.opts.compaction_request_version,
             safe_ts: self.get_keyspace_gc_safepoint_v2(range.keyspace_id),
             exported_encryption_key,
+            exported_encryption_meta,
             input_size: 0,
         }
     }
@@ -3539,8 +3575,12 @@ fn load_table_files_from_local(
             FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
             FileType::VectorIndex => new_vector_index_filename(id),
             FileType::Blob => new_blob_filename(id),
+<<<<<<< HEAD
             FileType::FtsPackedFile => new_fts_packed_filename(id),
             FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
+=======
+            FileType::EncryptionDict => new_encryption_dict_filename(id),
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         };
         let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);
@@ -3656,6 +3696,7 @@ async fn load_blob_tables(
     Ok(blob_tables)
 }
 
+<<<<<<< HEAD
 pub struct CompactionCtx {
     pub req: Arc<CompactionRequest>,
     pub dfs: Arc<dyn dfs::Dfs>,
@@ -3666,6 +3707,113 @@ pub struct CompactionCtx {
     pub local_dirs: Vec<PathBuf>,
     pub for_restore: bool,
     pub columnar_meta_cache: ColumnarMetaCache,
+=======
+pub async fn handle_remote_compaction(
+    thread_pool: tokio::runtime::Handle,
+    dfs: Arc<dyn dfs::Dfs>,
+    comp_req: CompactionRequest,
+    compression_lvl: i32,
+    checksum_type: ChecksumType,
+    id_allocator: Arc<dyn IdAllocator>,
+    master_key: MasterKey,
+    memory_limiter: MemoryLimiter,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
+        warn!(
+            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
+            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
+        );
+        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
+        return Ok(hyper::Response::builder()
+            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
+            .body(err_str.into())
+            .unwrap());
+    }
+
+    debug_assert!(
+        comp_req.input_size > 0,
+        "input_size not set: {:?}",
+        comp_req
+    );
+    let request_size = comp_req.input_size * 2; // The memory usage is 2x input size for both reading and writing.
+    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
+        Ok(guard) => guard,
+        Err(exceeded_size) => {
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
+            warn!("{} memory limit exceeded", comp_req.get_tag();
+                "request_size" => request_size, "exceeded" => exceeded_size,
+                "limiter" => ?memory_limiter);
+            let body = hyper::Body::from("memory limit exceeded");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
+
+    let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        Some(
+            current_data_key_from_encryption_meta_bytes(
+                encryption_key_manager,
+                &comp_req.exported_encryption_meta,
+            )
+            .unwrap(),
+        )
+    } else if !comp_req.exported_encryption_key.is_empty() {
+        Some(
+            master_key
+                .decrypt_encryption_key(&comp_req.exported_encryption_key)
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let ctx = CompactionCtx {
+        req: Arc::new(comp_req),
+        dfs,
+        compression_lvl,
+        id_allocator,
+        encryption_key,
+        local_dir: None,
+        for_restore: false,
+        checksum_type,
+    };
+    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
+        tikv_util::set_current_region(ctx.req.shard_id);
+        let _guard = mem_limiter_guard;
+        local_compact(&ctx).await
+    }));
+    match task.await {
+        Ok(Ok(cs)) => {
+            let data = cs.write_to_bytes().unwrap();
+            Ok(hyper::Response::builder()
+                .status(200)
+                .body(data.into())
+                .unwrap())
+        }
+        err @ Err(_) | err @ Ok(Err(_)) => {
+            let err_str = format!("{:?}", err);
+            error!("compaction failed {}", err_str);
+            let body = hyper::Body::from(err_str);
+            Ok(hyper::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body)
+                .unwrap())
+        }
+    }
+}
+
+pub(crate) struct CompactionCtx {
+    pub(crate) req: Arc<CompactionRequest>,
+    pub(crate) dfs: Arc<dyn dfs::Dfs>,
+    pub(crate) compression_lvl: i32,
+    pub(crate) checksum_type: ChecksumType,
+    pub(crate) id_allocator: Arc<dyn IdAllocator>,
+    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) local_dir: Option<PathBuf>,
+    for_restore: bool,
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 }
 
 fn merge_table_change(

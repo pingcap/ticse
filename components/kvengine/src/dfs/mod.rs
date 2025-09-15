@@ -365,8 +365,12 @@ pub enum FileType {
     Columnar = 3,
     Blob = 4,
     VectorIndex = 5,
+<<<<<<< HEAD
     FtsPackedFile = 6,
     FtsDedicatedFile = 7,
+=======
+    EncryptionDict = 6,
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 }
 
 impl FileType {
@@ -378,8 +382,12 @@ impl FileType {
             3 => Some(FileType::Columnar),
             4 => Some(FileType::Blob),
             5 => Some(FileType::VectorIndex),
+<<<<<<< HEAD
             6 => Some(FileType::FtsPackedFile),
             7 => Some(FileType::FtsDedicatedFile),
+=======
+            6 => Some(FileType::EncryptionDict),
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
             _ => None,
         }
     }
@@ -392,8 +400,12 @@ impl FileType {
             FileType::Columnar => "col",
             FileType::Blob => "blob",
             FileType::VectorIndex => "vec",
+<<<<<<< HEAD
             FileType::FtsPackedFile => "ftspack",
             FileType::FtsDedicatedFile => "ftsded",
+=======
+            FileType::EncryptionDict => "encdict",
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         }
     }
 
@@ -405,8 +417,12 @@ impl FileType {
             FileType::Columnar => ColumnarFileFooter::compute_size(),
             FileType::Blob => BlobTable::footer_size(),
             FileType::VectorIndex => unimplemented!(), // TODO
+<<<<<<< HEAD
             FileType::FtsPackedFile => PackedFileFooter::footer_size(),
             FileType::FtsDedicatedFile => DedicatedFileFooter::footer_size(),
+=======
+            FileType::EncryptionDict => unimplemented!(), // TODO
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         }
     }
 }
@@ -478,11 +494,16 @@ impl LocalFs {
     pub fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
         self.dir.join(self.vector_index_filename(file_id))
     }
+<<<<<<< HEAD
     pub fn local_ftspack_file_path(&self, file_id: u64) -> PathBuf {
         self.dir.join(self.ftspack_filename(file_id))
     }
     pub fn local_ftsdedicated_file_path(&self, file_id: u64) -> PathBuf {
         self.dir.join(self.ftsdedicated_filename(file_id))
+=======
+    pub fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.encryption_dict_filename(file_id))
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     }
     pub fn sst_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.sst", file_id))
@@ -496,11 +517,16 @@ impl LocalFs {
     pub fn vector_index_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.vec", file_id))
     }
+<<<<<<< HEAD
     pub fn ftsdedicated_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.ftsded", file_id))
     }
     pub fn ftspack_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.ftspack", file_id))
+=======
+    pub fn encryption_dict_filename(&self, file_id: u64) -> PathBuf {
+        PathBuf::from(format!("{:016x}.dict", file_id))
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
@@ -525,8 +551,12 @@ impl LocalFs {
             FileType::Columnar => self.local_columnar_file_path(file_id),
             FileType::Blob => self.local_blob_file_path(file_id),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
+<<<<<<< HEAD
             FileType::FtsPackedFile => self.local_ftspack_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_ftsdedicated_file_path(file_id),
+=======
+            FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         }
     }
 }

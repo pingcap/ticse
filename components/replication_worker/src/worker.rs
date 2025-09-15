@@ -179,7 +179,11 @@ impl ReplicationWorker {
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
+<<<<<<< HEAD
         runtime: Arc<tokio::runtime::Runtime>,
+=======
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
@@ -196,7 +200,11 @@ impl ReplicationWorker {
             security_config: Arc::new(security),
             config: config.merged_engine.clone(),
             master_key,
+<<<<<<< HEAD
             force_stop: force_stop.clone(),
+=======
+            encryption_key_manager,
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         };
         let http_client = ctx
             .pd

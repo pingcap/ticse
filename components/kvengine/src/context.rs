@@ -34,6 +34,7 @@ pub struct SnapCtx {
     pub ia_ctx: IaCtx,
     pub prepare_type: PrepareType,
     pub read_columnar: bool,
+<<<<<<< HEAD
     pub meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub columnar_meta_cache: ColumnarMetaCache,
 }
@@ -56,6 +57,9 @@ impl quick_cache::Weighter<u64, Arc<dyn File>> for MetaFileCacheWeighter {
     fn weight(&self, _: &u64, value: &Arc<dyn File>) -> u64 {
         value.mem_size() + 8 // 8 bytes for the key
     }
+=======
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 }
 
 #[derive(Clone, Copy, PartialEq)]

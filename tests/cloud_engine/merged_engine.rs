@@ -87,7 +87,13 @@ fn test_merged_engine_once() {
             ..Default::default()
         },
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
+<<<<<<< HEAD
         force_stop: Default::default(),
+=======
+        encryption_key_manager: cluster
+            .get_kvengine(node_ids[0])
+            .get_encryption_key_manager(),
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     };
     let mut merged_engine = MergedEngine::new(
         ctx.clone(),

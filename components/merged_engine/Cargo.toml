@@ -45,5 +45,9 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tikv = { workspace = true }
 tikv_util = { workspace = true }
+<<<<<<< HEAD
 txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+=======
+tokio = { version = "1.5", features = ["full"] }
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))

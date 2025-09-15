@@ -87,6 +87,7 @@ pub(crate) struct Context {
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
@@ -134,7 +135,11 @@ impl Context {
             ia_ctx: self.ia_ctx.clone(),
             prepare_type,
             read_columnar: self.read_columnar,
+<<<<<<< HEAD
             meta_file_cache: self.meta_file_cache.clone(),
+=======
+            encryption_key_manager: self.encryption_key_manager.clone(),
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         }
     }
 }
@@ -285,7 +290,22 @@ async fn handle_compaction_internal(
 
     let handle_start = Instant::now_coarse();
     let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
+<<<<<<< HEAD
     let resp = execute_remote_compaction(ctx, comp_req, allocator).await;
+=======
+    let resp = kvengine::handle_remote_compaction(
+        ctx.thread_pool.clone(),
+        ctx.s3fs.clone(),
+        comp_req,
+        ctx.compression_lvl,
+        ctx.checksum_type,
+        allocator,
+        ctx.master_key.clone(),
+        ctx.memory_limiter.clone(),
+        ctx.encryption_key_manager.clone(),
+    )
+    .await;
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 
     if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
         // Record processing time histogram

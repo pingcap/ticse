@@ -11,8 +11,12 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
+<<<<<<< HEAD
 use fail::fail_point;
 use kvengine::{ENCRYPTION_KEY, ShardMeta};
+=======
+use kvengine::{encryption_key_from_shard_properties, ShardMeta};
+>>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -878,9 +882,11 @@ impl PeerStorage {
 
     pub(crate) fn get_encryption_key(&self) -> Option<EncryptionKey> {
         let meta = self.shard_meta.as_ref()?;
-        let exported_key = meta.get_property(ENCRYPTION_KEY)?;
-        let mgr = self.engines.kv.get_master_key();
-        Some(mgr.decrypt_encryption_key(exported_key.chunk()).unwrap())
+        encryption_key_from_shard_properties(
+            &meta.get_properties_pb(),
+            self.engines.kv.get_encryption_key_manager(),
+            &self.engines.kv.get_master_key(),
+        )
     }
 
     /// Clean async fetch result for a given low index
