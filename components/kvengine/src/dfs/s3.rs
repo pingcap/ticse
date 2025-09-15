@@ -159,6 +159,26 @@ impl rusoto_credential::ProvideAwsCredentials for BoxedRusotoProvider {
     }
 }
 
+fn run_async_on_fresh_thread<Fut, T>(fut: Fut) -> T
+where
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio current-thread runtime");
+
+        let out = rt.block_on(fut);
+        let _ = tx.send(out);
+    });
+
+    rx.recv().expect("async thread panicked or was killed")
+}
+
 impl S3FsCore {
     fn build_provider(endpoint: String, key_id: String, secret_key: String) -> CredProviders {
         let rusoto: RusotoProvider = if !key_id.is_empty() {
@@ -237,7 +257,7 @@ impl S3FsCore {
                 loader = loader.endpoint_url(endpoint.clone());
             }
             loader = loader.http_client(aws_client);
-            let sdk_config = runtime.block_on(loader.load());
+            let sdk_config = run_async_on_fresh_thread(loader.load());
             let builder = aws_sdk_s3::config::Builder::from(&sdk_config);
             aws_sdk_s3::Client::from_conf(builder.build())
         };
