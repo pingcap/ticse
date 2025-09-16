@@ -210,6 +210,14 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
+    //
+    pub fn set_region_info_accessor_for_test(
+        &mut self,
+        region_info_accessor: Option<RegionInfoAccessor>,
+    ) {
+        self.region_info_accessor = region_info_accessor;
+    }
+
     pub fn set_remote_url(
         &mut self,
         remote_worker_url: String,
@@ -2942,7 +2950,7 @@ mod tests {
     }
 
     #[test]
-    fn test_secondary_snap_store_accessor_locate_region_by_key() {
+    fn test_extra_snap_store_accessor_locate_region_by_key() {
         set_tls_engine(TestEngineBuilder::new().build().unwrap());
         defer! {
             unsafe {destroy_tls_engine::<RocksEngine>()}
@@ -3241,9 +3249,10 @@ mod tests {
         let ri_accessor = RegionInfoAccessor::new_with_regions_for_test(vec![]);
         let store_accessor =
             ExtraSnapStoreAccessor::<RocksEngine>::new(def_req.into(), Some(ri_accessor)).unwrap();
-        let storage_accessor = dag::SecondaryStorageAccessor::<
-            ExtraSnapStoreAccessor<RocksEngine>,
-        >::from_store_accessor(store_accessor);
+        let storage_accessor =
+            dag::ExtraStorageAccessor::<ExtraSnapStoreAccessor<RocksEngine>>::from_store_accessor(
+                store_accessor,
+            );
 
         let result = block_on(
             storage_accessor.get_local_region_storage(
