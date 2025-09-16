@@ -1167,6 +1167,11 @@ impl Engine {
     }
 
     pub(crate) fn trigger_gc_lock_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+        if !shard.get_initial_flushed() {
+            // For commit merge, the persisted_version may increased by source region and do
+            // not ensure that all the commit entry for the lock files has been flushed.
+            return Ok(None);
+        }
         let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
         let data = shard.get_data();
         let lock_cf_files = data.get_cf(LOCK_CF);
@@ -1182,12 +1187,18 @@ impl Engine {
         if data.all_persisted() {
             ready_gc_lock_files = pending_gc_lock_files;
         } else {
-            let snap_version = data.persisted_version;
+            let mem_max_snap_ver = data
+                .mem_tbls
+                .iter()
+                .map(|m| m.get_snap_version())
+                .max()
+                .unwrap_or_default();
+            let new_snap_version = mem_max_snap_ver.max(data.persisted_version);
             let mut guard = shard.pending_ops.wl();
             for gc_lock_cf_file in pending_gc_lock_files {
                 match guard.gc_lock_files.entry(gc_lock_cf_file) {
                     Entry::Occupied(old_file) => {
-                        if *old_file.get() < snap_version {
+                        if *old_file.get() < data.persisted_version {
                             // The shard has been flushed after the lock file added to the pending
                             // gc list. It will not be used for recovery, so we can safely remove
                             // it.
@@ -1198,7 +1209,7 @@ impl Engine {
                     }
                     Entry::Vacant(e) => {
                         info!("add new pending {}", gc_lock_cf_file);
-                        e.insert(snap_version);
+                        e.insert(new_snap_version);
                     }
                 }
             }
