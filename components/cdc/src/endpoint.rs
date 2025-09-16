@@ -1176,7 +1176,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
 
 impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer for Endpoint<T, S> {
     fn on_timeout(&mut self) {
-        CDC_ENDPOINT_PENDING_TASKS.set(self.scheduler.pending_tasks() as _);
         CDC_CAPTURED_REGION_COUNT.set(self.capture_regions.len() as i64);
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["unresolved"])
