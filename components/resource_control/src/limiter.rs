@@ -3,7 +3,7 @@
 use std::{
     ops::{Add, Deref, Sub},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, Ordering::Relaxed},
         Arc,
     },
     time::{Duration, Instant},
@@ -118,9 +118,9 @@ impl ReadLimiter {
             .entry(keyspace_id)
             .and_modify(|(ts, keyspace_read_limiter)| {
                 *ts = instant;
-                keyspace_read_limiter.set_speed_limit(req_speed_limit, bytes_speed_limit);
                 keyspace_read_limiter.update_stats_interval(self.stats_interval.load());
                 keyspace_read_limiter.update_max_wait_time(self.max_wait_time.load());
+                keyspace_read_limiter.set_speed_limit(req_speed_limit, bytes_speed_limit);
             })
             .or_insert_with(|| {
                 let keyspace_read_limiter = KeyspaceReadLimiter::new(
@@ -171,6 +171,7 @@ pub struct KeyspaceReadLimiterCore {
     keyspace_id: u32,
     req_limiter: tikv_util::time::Limiter,
     bytes_limiter: tikv_util::time::Limiter,
+    waiting_cnt: AtomicI64,
     allowed_time: AtomicTime, // Requests after the allowed time do not need to wait.
     last_time: AtomicTime,
     stats_interval: AtomicDuration,
@@ -194,6 +195,7 @@ impl KeyspaceReadLimiterCore {
             keyspace_id,
             req_limiter,
             bytes_limiter,
+            waiting_cnt: AtomicI64::default(),
             allowed_time: AtomicTime::new(start, TimeUnit::Microsecond),
             last_time: AtomicTime::new(start, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
@@ -270,6 +272,7 @@ impl KeyspaceReadLimiter {
     }
 
     pub async fn wait(&self) -> Duration {
+        self.waiting_cnt.fetch_add(1, Relaxed);
         let mut wait_time = Duration::default();
         loop {
             let dur = self.wait_time();
@@ -278,10 +281,18 @@ impl KeyspaceReadLimiter {
             }
             tokio::time::sleep(dur).await;
             wait_time = wait_time.add(dur);
-            if wait_time >= self.max_wait_time.load() {
+            let avg_wait_time = Duration::from_secs_f64(
+                self.allowed_time
+                    .load()
+                    .duration_since(Instant::now())
+                    .as_secs_f64()
+                    / self.waiting_cnt.load(Relaxed) as f64,
+            );
+            if wait_time >= avg_wait_time.min(self.max_wait_time.load()) {
                 break;
             }
         }
+        self.waiting_cnt.fetch_add(-1, Relaxed);
         wait_time
     }
 
