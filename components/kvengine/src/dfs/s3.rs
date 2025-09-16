@@ -243,7 +243,7 @@ impl S3FsCore {
         config.read_buf_size(256 * 1024);
         config.pool_idle_timeout(Some(options.pool_idle_timeout.0));
         let endpoint = if endpoint.is_empty() {
-            format!("https://s3.{}.amazonaws.com", region.as_str())
+            format!("http://s3.{}.amazonaws.com", region.as_str())
         } else {
             endpoint
         };
