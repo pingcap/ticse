@@ -31,7 +31,6 @@ static CONNECTION_ID_ALLOC: AtomicUsize = AtomicUsize::new(0);
 
 // CDC connection monitoring constants in seconds
 const CDC_WATCHDOG_CHECK_INTERVAL_SECS: u64 = 2;
-const CDC_IDLE_WARNING_THRESHOLD_SECS: u64 = 60;
 const CDC_IDLE_DEREGISTER_THRESHOLD_SECS: u64 = 60 * 20; // 20 minutes
 const CDC_MEMORY_QUOTA_ABORT_THRESHOLD: f64 = 0.999;
 
@@ -395,15 +394,6 @@ impl Service {
                     }
                     _ = interval.next() => {
                         let elapsed = last_flush_time.load().elapsed();
-
-                        // Check if last flush was more than the warning threshold
-                        if elapsed > Duration::from_secs(CDC_IDLE_WARNING_THRESHOLD_SECS) {
-                            warn!("cdc connection idle too long";
-                                  "downstream" => peer.clone(),
-                                  "conn_id" => ?conn_id,
-                                  "seconds_since_last_flush" => elapsed.as_secs());
-                        }
-
                         let _idle_threshold = CDC_IDLE_DEREGISTER_THRESHOLD_SECS;
 
                         #[cfg(feature = "failpoints")]
