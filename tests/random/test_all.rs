@@ -135,6 +135,7 @@ fn test_random_all() {
         dfs_conf.s3_bucket,
     );
 
+    info!("new dfs");
     // Start workloads & schedulers.
     let mut handles = vec![
         spawn_merge(cluster.new_scheduler(), true),

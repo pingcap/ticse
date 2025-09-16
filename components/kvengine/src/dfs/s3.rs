@@ -87,20 +87,13 @@ impl S3Fs {
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub fn new_for_test(rusoto_s3c: rusoto_core::Client, bucket: String, prefix: String) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("test-s3-client")
-            .enable_all()
-            .build()
-            .unwrap();
-        let http_client = aws::new_http_client();
-        let aws_config = runtime.block_on(
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .http_client(http_client)
-                .load(),
-        );
-        let aws_s3c = AwsClient::new(&aws_config);
+    pub fn new_for_test(
+        runtime: Runtime,
+        rusoto_s3c: rusoto_core::Client,
+        aws_s3c: AwsClient,
+        bucket: String,
+        prefix: String,
+    ) -> Self {
         Self {
             core: Arc::new(S3FsCore::new_with_s3_client(
                 runtime,
@@ -1584,19 +1577,123 @@ fn parse_content_range<S: AsRef<str>>(content_range: Option<S>) -> Option<u64> {
 pub mod test_util {
     use std::sync::{Arc, Mutex};
 
+    use aws_sdk_s3::{config::Region, error::ConnectorError, Client as AwsS3Client};
+    use aws_smithy_runtime_api::{
+        box_error::BoxError,
+        client::{
+            http::{
+                http_client_fn, HttpConnector as SmithyHttpConnectorTrait, HttpConnectorFuture,
+                HttpConnectorSettings, SharedHttpClient, SharedHttpConnector,
+            },
+            orchestrator::{HttpRequest, HttpResponse},
+            runtime_components::RuntimeComponents,
+        },
+    };
+    use aws_smithy_types::body::SdkBody;
+    use http::{Response as HttpResp, StatusCode as HttpStatus};
+    use http_body_util::BodyExt;
     use rusoto_core::signature::SignedRequest;
     use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
     use crate::dfs::S3Fs;
 
+    #[derive(Debug)]
     struct State {
         created: bool,
         file_data: Vec<u8>,
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     struct S3TestDispatcher {
         state: Arc<Mutex<State>>,
+    }
+
+    fn cx<E>(e: E) -> ConnectorError
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        ConnectorError::other(BoxError::from(e), None)
+    }
+    fn cx_poison() -> ConnectorError {
+        cx(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "state mutex poisoned",
+        ))
+    }
+
+    impl SmithyHttpConnectorTrait for S3TestDispatcher {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let state = self.state.clone();
+            let method = request.method().to_string();
+            let mut req = request;
+            let fut = async move {
+                let res = match method.as_str() {
+                    "PUT" => {
+                        let buf = req
+                            .body_mut()
+                            .collect()
+                            .await
+                            .map_err(|e| ConnectorError::io(e))?
+                            .to_bytes()
+                            .to_vec();
+                        {
+                            let mut st: std::sync::MutexGuard<'_, State> =
+                                state.lock().map_err(|_| cx_poison())?;
+                            st.created = true;
+                            st.file_data = buf;
+                        }
+
+                        HttpResp::builder()
+                            .status(HttpStatus::OK)
+                            .body(SdkBody::empty())
+                    }
+                    "HEAD" => {
+                        let created = {
+                            let st: std::sync::MutexGuard<'_, State> =
+                                state.lock().map_err(|_| cx_poison())?;
+                            st.created
+                        };
+
+                        if created {
+                            HttpResp::builder()
+                                .status(HttpStatus::OK)
+                                .body(SdkBody::empty())
+                        } else {
+                            HttpResp::builder()
+                                .status(HttpStatus::NOT_FOUND)
+                                .body(SdkBody::from("Not Found"))
+                        }
+                    }
+                    "GET" => {
+                        let (created, data) = {
+                            let st: std::sync::MutexGuard<'_, State> =
+                                state.lock().map_err(|_| cx_poison())?;
+                            (st.created, st.file_data.clone())
+                        };
+                        if created {
+                            HttpResp::builder()
+                                .status(HttpStatus::OK)
+                                .body(SdkBody::from(data))
+                        } else {
+                            HttpResp::builder()
+                                .status(HttpStatus::NOT_FOUND)
+                                .body(SdkBody::from("Not Found"))
+                        }
+                    }
+                    _ => HttpResp::builder()
+                        .status(HttpStatus::OK)
+                        .body(SdkBody::empty()),
+                };
+                let http_res = res.map_err(cx)?;
+                let status = http_res.status().into();
+                let body = http_res.into_body();
+
+                let smithy_res: HttpResponse = HttpResponse::new(status, body);
+                Ok::<HttpResponse, ConnectorError>(smithy_res)
+            };
+
+            HttpConnectorFuture::new(fut)
+        }
     }
 
     impl rusoto_core::request::DispatchSignedRequest for S3TestDispatcher {
@@ -1659,14 +1756,50 @@ pub mod test_util {
         }
     }
 
+    fn make_shared_http_client(dispatcher: S3TestDispatcher) -> SharedHttpClient {
+        http_client_fn(
+            move |_settings: &HttpConnectorSettings,
+                  _rc: &RuntimeComponents|
+                  -> SharedHttpConnector {
+                SharedHttpConnector::new(dispatcher.clone())
+            },
+        )
+    }
+
     pub fn new_test_s3fs(file_data: &[u8]) -> S3Fs {
         let state = Arc::new(Mutex::new(State {
             created: false,
             file_data: file_data.to_vec(),
         }));
         let dispatcher = S3TestDispatcher { state };
-        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
-        S3Fs::new_for_test(s3c, "shard-db".into(), "prefix".into())
+        let rusoto_s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher.clone());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("test-s3-client")
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let base = runtime.block_on(
+            aws_config::defaults(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .load(),
+        );
+
+        let conf = aws_sdk_s3::config::Builder::from(&base)
+            .http_client(make_shared_http_client(dispatcher))
+            .force_path_style(true)
+            .build();
+
+        let aws_s3c = AwsS3Client::from_conf(conf);
+        S3Fs::new_for_test(
+            runtime,
+            rusoto_s3c,
+            aws_s3c,
+            "shard-db".into(),
+            "prefix".into(),
+        )
     }
 }
 
