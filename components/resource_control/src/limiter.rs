@@ -489,7 +489,6 @@ impl TransferLeaderLimiter {
 /// Ensures smooth execution by rejecting requests if they arrive too early.
 ///
 /// - rate_bytes_per_sec: throughput in bytes/sec
-/// - burst_bytes: max burst allowed before rejection
 pub struct UniformLimiter {
     rate_bytes_per_sec: AtomicU64,
     allowed_time: AtomicTime,
