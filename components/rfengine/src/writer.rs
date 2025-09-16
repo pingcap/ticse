@@ -409,6 +409,7 @@ impl WalWriter {
         if self.should_rotate() {
             while !self.safe_to_rotate() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
+                ENGINE_WAL_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(1.0);
                 warn!("epoch {} is not safe to rotate", self.epoch_id);
             }
             self.rotate()?;
@@ -418,6 +419,7 @@ impl WalWriter {
         }
         if let Some(duration) = self.need_throttle() {
             std::thread::sleep(duration);
+            ENGINE_WAL_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         }
 
         let timer = Instant::now();
