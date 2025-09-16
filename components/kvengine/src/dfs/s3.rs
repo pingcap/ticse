@@ -232,6 +232,9 @@ impl S3FsCore {
             FileType::VectorIndex => {
                 format!("vec/{:02x}/{:016x}.vec", idx, file_id)
             }
+            FileType::EncryptionDict => {
+                format!("encryption/{:02x}/{:016x}.dict", idx, file_id)
+            }
         }
     }
 
@@ -255,6 +258,12 @@ impl S3FsCore {
             }
             FileType::VectorIndex => {
                 format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
+            }
+            FileType::EncryptionDict => {
+                format!(
+                    "{}/encryption/{:02x}/{:016x}.dict",
+                    self.prefix, idx, file_id
+                )
             }
         }
     }
@@ -619,9 +628,7 @@ impl S3FsCore {
         } else {
             format!("/{}/{}", &self.bucket, key)
         };
-        let mut req = SignedRequest::new(method, "s3", &self.region, &path);
-        req.scheme = Some("http".to_string());
-        req
+        SignedRequest::new(method, "s3", &self.region, &path)
     }
 
     fn new_tagging_request(&self, method: &str, key: &str) -> SignedRequest {
