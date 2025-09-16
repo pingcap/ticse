@@ -227,7 +227,7 @@ impl ResourceSubscriber for ReadSubscriber {
 
 pub struct TransferLeaderSubscriberData {
     pub(crate) config: Config,
-    pub(crate) max_transfer_leader: f64,
+    pub(crate) max_transfer_leader: u64,
     pub(crate) severity_threshold: SeverityThreshold,
     #[allow(dead_code)]
     pub(crate) transfer_leader_severity: Severity,
@@ -252,7 +252,7 @@ impl TransferLeaderSubscriberData {
     pub fn update_config(&mut self, new_config: &Config) {
         let window_secs = new_config.window_size.as_secs_f64();
         self.max_transfer_leader =
-            new_config.max_read_bytes_per_core_per_second.0 as f64 * window_secs;
+            (new_config.max_read_bytes_per_core_per_second.0 as f64 * window_secs) as u64;
         self.severity_threshold = SeverityThreshold::from_config(new_config);
         if self.config.get_transfer_leader_enabled() != new_config.get_transfer_leader_enabled() {
             self.transfer_leader_limiter
@@ -264,7 +264,7 @@ impl TransferLeaderSubscriberData {
         }
         if self.config.max_transfer_leader_per_second != new_config.max_transfer_leader_per_second {
             self.transfer_leader_limiter
-                .update_limit(new_config.max_transfer_leader_per_second as f64);
+                .update_limit(new_config.max_transfer_leader_per_second);
         }
         self.config = new_config.clone()
     }

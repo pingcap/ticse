@@ -3,7 +3,7 @@
 use std::{
     ops::{Add, Deref, Sub},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed},
         Arc,
     },
     time::{Duration, Instant},
@@ -388,7 +388,7 @@ pub struct TransferLeaderLimiter {
 
 pub struct TransferLeaderLimiterCore {
     pub(crate) enabled: AtomicBool,
-    rate_limiter: tikv_util::time::Limiter,
+    rate_limiter: UniformLimiter,
     last_time: AtomicTime,
     stats_interval: AtomicDuration,
     last_rate: AtomicU64,
@@ -404,9 +404,7 @@ impl Deref for TransferLeaderLimiter {
 
 impl TransferLeaderLimiterCore {
     pub fn new(config: Config) -> Self {
-        let rate_limiter =
-            <tikv_util::time::Limiter>::builder(config.max_transfer_leader_per_second as f64)
-                .build();
+        let rate_limiter = UniformLimiter::new(config.max_transfer_leader_per_second);
         Self {
             enabled: AtomicBool::from(config.get_transfer_leader_enabled()),
             last_time: AtomicTime::new(Instant::now(), TimeUnit::Millisecond),
@@ -439,7 +437,7 @@ impl TransferLeaderLimiter {
         self.stats_interval.store(stats_interval);
     }
 
-    pub(crate) fn update_limit(&self, speed_limit: f64) {
+    pub(crate) fn update_limit(&self, speed_limit: u64) {
         self.rate_limiter.set_speed_limit(speed_limit);
         self.update_statistics();
     }
@@ -448,15 +446,10 @@ impl TransferLeaderLimiter {
         if !self.get_enabled() {
             return true;
         }
-        let dur = self.rate_limiter.consume_duration(1);
-        let res = if dur < MIN_WAIT_TIME_INTERVAL {
-            true
-        } else {
-            self.rate_limiter.unconsume(1);
-            false
-        };
+        let allow = self.rate_limiter.allow(1);
+
         self.update_statistics(); // TODO： Remove this line after implementing dynamic speed adjustment.
-        res
+        allow
     }
 
     fn update_statistics(&self) {
@@ -478,5 +471,126 @@ impl TransferLeaderLimiter {
 
     pub fn rate(&self) -> u64 {
         self.last_rate.load(Relaxed)
+    }
+}
+
+/// Lock-free, non-blocking, uniform rate limiter.
+/// Ensures smooth execution by rejecting requests if they arrive too early.
+///
+/// - rate_bytes_per_sec: throughput in bytes/sec
+/// - burst_bytes: max burst allowed before rejection
+pub struct UniformLimiter {
+    rate_bytes_per_sec: AtomicU64,
+    allowed_time: AtomicTime,
+    total_bytes_consumed: AtomicU64,
+}
+
+impl UniformLimiter {
+    pub fn new(rate_bytes_per_sec: u64) -> Self {
+        assert!(rate_bytes_per_sec > 0);
+        let base = Instant::now();
+        Self {
+            rate_bytes_per_sec: AtomicU64::new(rate_bytes_per_sec),
+            allowed_time: AtomicTime::new(base, TimeUnit::Nanosecond),
+            total_bytes_consumed: AtomicU64::default(),
+        }
+    }
+
+    fn bytes_to_dur(rate_bytes_per_sec: u64, bytes: u64) -> Duration {
+        let secs: f64 = if rate_bytes_per_sec == 0 || bytes == 0 {
+            0.0
+        } else {
+            bytes as f64 / rate_bytes_per_sec as f64
+        };
+        Duration::from_secs_f64(secs)
+    }
+
+    /// Dynamically changes the speed limit. The new limit applies to all clones
+    /// of this instance.
+    pub fn set_speed_limit(&self, speed_limit: u64) {
+        debug_assert!(speed_limit > 0, "speed limit must be positive");
+        self.rate_bytes_per_sec.store(speed_limit, Relaxed);
+    }
+
+    /// Non-blocking check. Returns true if request can proceed immediately,
+    /// false if it arrives too early (would break uniform pacing).
+    pub fn allow(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        self.total_bytes_consumed
+            .fetch_add(bytes, Ordering::Relaxed);
+        let now = Instant::now();
+        let duration = UniformLimiter::bytes_to_dur(self.rate_bytes_per_sec.load(Relaxed), bytes);
+        let mut allowed = self.allowed_time.load();
+        loop {
+            if now < allowed {
+                // Too early, must reject to maintain smoothness
+                return false;
+            }
+            let scheduled_end = allowed.add(duration).max(now.sub(duration));
+            match self.allowed_time.compare_exchange(allowed, scheduled_end) {
+                Some(current) => {
+                    allowed = current;
+                }
+                None => {
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Obtains the total number of bytes consumed by this limiter so far.
+    ///
+    /// If more than `usize::MAX` bytes have been consumed, the count will wrap
+    /// around.
+    pub fn total_bytes_consumed(&self) -> usize {
+        self.total_bytes_consumed.load(Ordering::Relaxed) as usize
+    }
+
+    /// Resets the total number of bytes consumed to 0.
+    pub fn reset_statistics(&self) {
+        self.total_bytes_consumed.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread::sleep;
+
+    use super::*;
+
+    #[test]
+    fn test_uniform_limiter() {
+        let limiter = UniformLimiter::new(1000); // ~1000 bytes/sec
+
+        // First request should pass.
+        assert!(limiter.allow(100));
+
+        // Immediate second request likely rejected (too soon).
+        assert!(!limiter.allow(100));
+
+        // After enough time passes, allow again.
+        sleep(Duration::from_millis(100));
+        assert!(limiter.allow(100));
+
+        sleep(Duration::from_millis(100));
+        assert!(limiter.allow(200));
+
+        // Request rejected due to insufficient wait time.
+        sleep(Duration::from_millis(100));
+        assert!(!limiter.allow(100));
+
+        // After enough time passes, allow again.
+        sleep(Duration::from_millis(100));
+        assert!(limiter.allow(100));
+
+        assert!(!limiter.allow(100));
+        sleep(Duration::from_millis(100));
+
+        for i in 10..30 {
+            assert!(limiter.allow(i));
+            sleep(Duration::from_millis(i));
+        }
     }
 }
