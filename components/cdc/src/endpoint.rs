@@ -804,14 +804,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             }
         };
 
-        let observe_id = delegate.handle.id;
-        info!("cdc register region";
-            "region_id" => region_id,
-            "conn_id" => ?conn.get_id(),
-            "req_id" => ?request_id,
-            "observe_id" => ?observe_id,
-            "downstream_id" => ?downstream_id);
-
         let observed_range = downstream.observed_range.clone();
         let downstream_state = downstream.get_state();
         let sched = self.scheduler.clone();
@@ -826,6 +818,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             }
             return;
         }
+
+        let observe_id = delegate.handle.id;
         if is_new_delegate {
             // The region has never been registered.
             // Subscribe the change events of the region.
@@ -884,6 +878,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             }
             drop(release_scan_task_counter);
         });
+        info!("cdc register region"; "observe_id" => ?observe_id, "downstream_id" => ?downstream_id,
+            "region_id" => region_id, "req_id" => ?request_id, "conn_id" => ?conn.get_id());
     }
 
     pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
