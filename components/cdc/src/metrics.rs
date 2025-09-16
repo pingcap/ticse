@@ -72,10 +72,6 @@ make_auto_flush_static_metric! {
 }
 
 lazy_static! {
-    pub static ref CDC_ENDPOINT_PENDING_TASKS: IntGauge = register_int_gauge!(
-        "tikv_cdc_endpoint_pending_tasks",
-        "CDC endpoint pending tasks"
-    ).unwrap();
     pub static ref CDC_RESOLVED_TS_GAP_HISTOGRAM: Histogram = register_histogram!(
         "tikv_cdc_resolved_ts_gap_seconds",
         "Bucketed histogram of the gap between cdc resolved ts and current tso",
@@ -91,6 +87,7 @@ lazy_static! {
     pub static ref CDC_SCAN_SINK_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "tikv_cdc_scan_sink_duration_seconds",
         "Bucketed histogram of cdc async scan sink time duration",
+        exponential_buckets(0.005, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref CDC_SCAN_LONG_DURATION_REGIONS : IntGauge = register_int_gauge!(
@@ -220,19 +217,12 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref CDC_RAW_OUTLIER_RESOLVED_TS_GAP: Histogram = register_histogram!(
-        "tikv_cdc_raw_outlier_resolved_ts_gap_seconds",
-        "Bucketed histogram of the gap between cdc raw outlier resolver_ts and current tso",
-        exponential_buckets(1.0, 2.0, 15).unwrap() // outlier threshold is 60s by default.
-    )
-    .unwrap();
-
     pub static ref CDC_ROCKSDB_PERF_COUNTER_STATIC: PerfCounter =
         auto_flush_from!(CDC_ROCKSDB_PERF_COUNTER, PerfCounter);
 
     pub static ref CDC_EVENTS_PENDING_DURATION: Histogram = register_histogram!(
         "tikv_cdc_events_pending_duration",
-        "Pending duration for all events, in milliseconds",
+        "Pending duration for all events, in seconds",
         exponential_buckets(0.01, 2.0, 17).unwrap(),
     )
     .unwrap();
