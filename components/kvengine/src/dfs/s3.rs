@@ -114,7 +114,7 @@ pub struct S3FsCore {
     prefix: String,
     runtime: tokio::runtime::Runtime,
     virtual_host: bool,
-    // `hyper` uses https by default, but cse uses http as default protocol.
+    // `rusoto` uses https by default, but cse uses http as default protocol.
     // this marker indicates the original endpoint has no protocol hence http should be used.
     use_http: bool,
 }
