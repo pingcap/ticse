@@ -190,6 +190,7 @@ impl WorkerPod {
         let mut worker_pod = Self::default();
         worker_pod.name = pod.name_any();
         if let Some(status) = &pod.status {
+            info!("new worker pods for {}, status {:?}", task_id, status);
             if let Some(start) = &status.start_time {
                 worker_pod.started_at = start.0.timestamp();
                 worker_pod.updated_at = start.0.timestamp();
