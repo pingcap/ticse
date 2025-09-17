@@ -16,7 +16,7 @@ use std::{
 use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
 use file_system::{IoRateLimitMode, IoRateLimiter};
@@ -25,11 +25,12 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
+    encryption_key_from_shard_properties,
     ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
     IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -49,7 +50,7 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    backoff::ExponentialBackoff, box_err, box_try, http::CONTENT_TYPE_PROTOBUF,
+    backoff::ExponentialBackoff, box_err, box_try, defer, http::CONTENT_TYPE_PROTOBUF,
     merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
     sys::thread::StdThreadBuildWrapper, time::Instant, HandyRwLock,
 };
@@ -72,6 +73,7 @@ use crate::{
         Result,
     },
     lock::LockResolver,
+    metrics,
     packing::RestorePackEnv,
     restore::RestoreConfig,
     step,
@@ -87,6 +89,9 @@ const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
+
+const PACKED_STORE_ID: u64 = 0;
+const PACKED_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
@@ -210,8 +215,13 @@ pub async fn load_norm_backup_meta(
                 backup_name.to_owned(),
                 err
             );
-            let backup_file =
-                get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
+            let Some(backup_file) =
+                get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned())
+            else {
+                // The key cannot be parsed as an periodical backup. Skip it.
+                return Err(Error::DfsError(dfs::Error::NoSuchKey(err)));
+            };
+
             let backup_date = backup_file.created_at().date_naive();
             let archive_reader = ArchiveReader::new_async(s3fs.clone(), &backup_date).await?;
             let backup_meta = archive_reader
@@ -999,8 +1009,6 @@ impl BackupCluster {
             override_dfs: None,
         };
 
-        const PACKED_STORE_ID: u64 = 0;
-        const PACKED_PEER_ID: u64 = 0;
         let shards = packed_backup
             .shards
             .iter()
@@ -1048,7 +1056,7 @@ impl BackupCluster {
         }
 
         cluster.setup_kv_engine_with(
-            PACKED_STORE_ID,
+            None,
             &cluster.generate_store_config(PACKED_STORE_ID),
             NoopRecovery,
         )?;
@@ -1189,15 +1197,17 @@ impl BackupCluster {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-        self.setup_kv_engine_with(store_id, &conf, recoverer)
+        self.setup_kv_engine_with(Some(store_id), &conf, recoverer)
     }
 
     fn setup_kv_engine_with(
         &mut self,
-        store_id: u64,
+        store_id: Option<u64>,
         conf: &TikvConfig,
         recoverer: impl kvengine::RecoverHandler + 'static,
     ) -> Result<()> {
+        let restoring_packed_backup = store_id.is_none();
+        let store_id = store_id.unwrap_or(PACKED_STORE_ID);
         if self.kv_engine.is_none() {
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -1225,13 +1235,11 @@ impl BackupCluster {
                 self.pd_client.get_security_mgr(),
             )?;
 
-            let encryption_key = self.get_keyspace_exported_encryption_key().map(|exported| {
-                kv_engine
-                    .get_master_key()
-                    .decrypt_encryption_key(&exported)
-                    .unwrap()
-            });
-
+            let encryption_key = encryption_key_from_shard_properties(
+                &self.get_sorted_shard(0).meta.get_properties_pb(),
+                kv_engine.get_encryption_key_manager(),
+                &kv_engine.get_master_key(),
+            );
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let shards = mem::take(&mut self.shards);
@@ -1272,6 +1280,11 @@ impl BackupCluster {
 
             let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
                 None
+            } else if restoring_packed_backup {
+                // As a packed backup contains a full ready snapshot,
+                // no need to preprocess it before put it to the cluster.
+                let load_no_table = |_, _: &_| false;
+                Some(Arc::new(load_no_table))
             } else {
                 // Load the following tables from DFS:
                 // 1. Tables of shards need truncate, to get the `max_ts`.
@@ -2105,13 +2118,33 @@ impl BackupCluster {
             if idx > 0 && key_in_shard(target_region.get_start_key(), get_backup_shard(idx - 1)) {
                 idx -= 1;
             }
+            let target_inner_begin = InnerKey::from_outer_key(target_region.get_start_key());
             let target_inner_end = InnerKey::from_outer_end_key(target_region.get_end_key());
             let mut aligned_shards_id = vec![];
             while idx < sorted_backup_shards_id.len()
                 && get_backup_shard(idx).inner_start() < target_inner_end
             {
-                aligned_shards_id.push(sorted_backup_shards_id[idx]);
+                // When retrying, some of regions may be filtered out.
+                // In this scenario, we need to advance the cursor of `backup` to the first
+                // region actually overlapping with target.
+                //
+                // An example: without this `if`, the shard `a` will be mistakenly added to
+                // `backup_shards_id` when processing the target region `b`.
+                //
+                // Backup Shards  |-------|--a--|----|--...
+                // Target Regions |-----|----|     |----b---|
+                //                            ^^^^^ filtered out by preivous restore.
+                if get_backup_shard(idx).inner_end() > target_inner_begin {
+                    aligned_shards_id.push(sorted_backup_shards_id[idx]);
+                }
                 idx += 1;
+            }
+
+            if aligned_shards_id.len() > 1 {
+                warn!("unaligned backup shard and region.";
+                    "region" => ?target_region,
+                    "aligned_shards_id" => ?aligned_shards_id,
+                );
             }
 
             aligned_regions.push(AlignedRegion {
@@ -2301,7 +2334,9 @@ impl BackupCluster {
                 );
             }
 
-            if let Some(encryption_key) = self.get_keyspace_exported_encryption_key() {
+            if let Some(encryption_meta) = self.get_keyspace_exported_encryption_meta() {
+                meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());
+            } else if let Some(encryption_key) = self.get_keyspace_exported_encryption_key() {
                 meta.set_property(ENCRYPTION_KEY, encryption_key.as_slice());
             }
             let mut properties_helper =
@@ -2471,6 +2506,13 @@ impl BackupCluster {
             .map(|x| x.to_vec())
     }
 
+    fn get_keyspace_exported_encryption_meta(&self) -> Option<Vec<u8>> {
+        self.get_sorted_shard(0)
+            .meta
+            .get_property(ENCRYPTION_META_KEY)
+            .map(|x| x.to_vec())
+    }
+
     fn tolerated_err(&self) -> usize {
         self.tolerated_err
     }
@@ -2483,6 +2525,7 @@ impl BackupCluster {
             .dfs
             .get_runtime()
             .block_on(self.security_conf.new_master_key());
+        let encryption_manager = Arc::new(EncryptionKeyManager::new());
         let mut decryption_buf = Vec::new();
 
         for store_id in self.get_all_stores_id() {
@@ -2492,12 +2535,11 @@ impl BackupCluster {
 
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
-
-                let encryption_key =
-                    kvengine::get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(
-                        |exported_key| master_key.decrypt_encryption_key(&exported_key).unwrap(),
-                    );
-
+                let encryption_key = encryption_key_from_shard_properties(
+                    snap.get_properties(),
+                    encryption_manager.clone(),
+                    &master_key,
+                );
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));
@@ -2856,10 +2898,18 @@ fn restore_snapshots(
                 disk_full_stores.extend(stores_id);
             }
             Err(e) if is_error_retryable(&e) => {
-                info!("{} request_restore_snapshot error: {:?}, retry", tag, e);
+                let range = (
+                    InnerKey::from_outer_key(&start),
+                    InnerKey::from_outer_end_key(&end),
+                );
+                info!("{} request_restore_snapshot error: {:?}, retry", tag, e; "range" => ?range);
             }
             Err(e) => {
-                error!("{} request_restore_snapshot error: {:?}", tag, e);
+                let range = (
+                    InnerKey::from_outer_key(&start),
+                    InnerKey::from_outer_end_key(&end),
+                );
+                error!("{} request_restore_snapshot error: {:?}", tag, e; "range" => ?range);
                 return Err(e);
             }
         }
@@ -2889,6 +2939,7 @@ async fn request_restore_snapshot(
     let mut last_err = None;
     let mut retry_cnt = 0;
     let start_time = Instant::now();
+    defer! { metrics::NATIVE_BR_RESTORE_SNAPSHOT_REQUEST_SECS.observe(start_time.saturating_elapsed_secs()) }
     'retry: while start_time.saturating_elapsed() < timeout {
         retry_cnt += 1;
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
@@ -2898,6 +2949,8 @@ async fn request_restore_snapshot(
                 warn!("{}:{}: {:?}", cs.shard_id, cs.shard_ver, e);
                 last_err = Some(e);
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                metrics::NATIVE_BR_RESTORE_ERROR
+                    .with_label_values(&["restore_snapshot::pd_reigon_not_found_or_no_leader"]);
                 continue 'retry;
             }
         };
@@ -2905,6 +2958,8 @@ async fn request_restore_snapshot(
         let region_ver = region.get_region_epoch().get_version();
         let shard_ver = cs.get_shard_ver();
         if region_ver != shard_ver {
+            metrics::NATIVE_BR_RESTORE_ERROR
+                .with_label_values(&["restore_snapshot::pd_epoch_not_match"]);
             return Err(Error::RegionVerNotMatch {
                 expected: shard_ver,
                 actual: region_ver,
@@ -2923,14 +2978,19 @@ async fn request_restore_snapshot(
         match send_request_to_store(req, &store, security_mgr.as_ref(), timeout / 2).await {
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
+                metrics::NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES.inc_by(resp.restore_bytes);
                 debug!("{} request_restore_snapshot succeed", tag);
                 return Ok(resp);
             }
             Err(Error::HttpPbError(status, mut err)) => {
                 warn!("{} request_restore_snapshot failed: {:?}", tag, err);
                 let sleep_dur = if err.has_disk_full() {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::store_disk_full"]);
                     return Err(Error::StoreDiskFull(err.take_disk_full().take_store_id()));
                 } else if err.has_epoch_not_match() {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::epoch_not_match"]);
                     return Err(Error::RegionVerNotMatch {
                         expected: shard_ver,
                         actual: err
@@ -2940,8 +3000,13 @@ async fn request_restore_snapshot(
                             .map_or(0, |r| r.get_region_epoch().get_version()),
                     });
                 } else if err.has_not_leader() && err.get_not_leader().has_leader() {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::not_leader"]);
                     Duration::from_millis(50)
                 } else {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::unknown_http"]);
+                    warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
                 tokio::time::sleep(sleep_dur).await;
@@ -2954,6 +3019,8 @@ async fn request_restore_snapshot(
                     tag, e, region, leader
                 );
                 warn!("{}", err_msg);
+                metrics::NATIVE_BR_RESTORE_ERROR
+                    .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
@@ -3299,6 +3366,24 @@ mod tests {
             vec![ b"3",    b"32",            b"34",  b"36", b"37", b"38", b"39", b"4"],
             vec![ b"3",    b"32",   b"33",   b"34",  b"36",                      b"4"],
             vec![vec![0], vec![1], vec![1], vec![2],         vec![3,4,5,6]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![b"2", b"25", b"41",               b"51", b"55"],
+                vec!                    [b"42", b"5"],
+                vec![vec![2]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![b"1", b"11", b"2", b"25",       b"41", b"5"],
+                vec![                          b"4",        b"5"],
+                vec![vec![3, 4]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![b"1", b"11", b"2", b"25", b"4", b"41", b"5"],
+                vec![                          b"4",        b"5"],
+                vec![vec![4, 5]],
             ),
         ];
 

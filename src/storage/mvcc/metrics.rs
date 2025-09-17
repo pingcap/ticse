@@ -31,9 +31,13 @@ make_static_metric! {
     pub label_enum MvccPrewriteAssertionPerfKind {
         none,
         write_loaded,
-        non_data_version_reload,
         write_not_loaded_reload,
         write_not_loaded_skip
+    }
+
+    pub label_enum CommitCommandKind {
+        normal,
+        txn_file,
     }
 
     pub struct MvccConflictCounterVec: IntCounter {
@@ -57,6 +61,10 @@ make_static_metric! {
             non_retry_req,
             retry_req,
         },
+    }
+
+    pub struct MvccCommitRejectByBackupTsCounterVec: IntCounter {
+        "type" => CommitCommandKind,
     }
 }
 
@@ -116,6 +124,21 @@ lazy_static! {
             MvccPrewriteRequestAfterCommitCounterVec,
             "tikv_storage_mvcc_prewrite_request_after_commit_counter",
             "Counter of prewrite requests of already-committed transactions that are determined by checking TxnStatucCache",
+            &["type"]
+        )
+        .unwrap()
+    };
+    pub static ref EXTRA_CF_SCAN_ITERATIONS: Histogram = register_histogram!(
+        "tikv_storage_extra_cf_scan_iterations",
+        "Histogram of iterations needed to scan EXTRA_CF for conflict detection",
+        exponential_buckets(1.0, 2.0, 25).unwrap()
+    )
+    .unwrap();
+    pub static ref MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC: MvccCommitRejectByBackupTsCounterVec = {
+        register_static_int_counter_vec!(
+            MvccCommitRejectByBackupTsCounterVec,
+            "tikv_storage_mvcc_commit_reject_by_backup_ts",
+            "Counter of commit commands rejected by backup_ts",
             &["type"]
         )
         .unwrap()

@@ -49,7 +49,7 @@ fn test_opt_commit_single_new_key() {
 
     let commit_ts = client.get_ts();
     client
-        .kv_commit(txn_muts.clone(), start_ts, commit_ts)
+        .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
         .expect("Commit failed for T1");
 
     // Assert
@@ -110,7 +110,7 @@ fn test_opt_commit_single_existing_key_overwrite() {
 
     let t1_commit_ts = client.get_ts();
     client
-        .kv_commit(t1_txn_muts, t1_start_ts, t1_commit_ts)
+        .kv_commit(t1_txn_muts, t1_start_ts, t1_commit_ts, false)
         .expect("Commit failed for T1");
 
     // Assert
@@ -166,7 +166,7 @@ fn test_opt_commit_multi_key_same_region() {
 
     let commit_ts = client.get_ts();
     client
-        .kv_commit(txn_muts, start_ts, commit_ts)
+        .kv_commit(txn_muts, start_ts, commit_ts, false)
         .expect("Commit failed for T1");
 
     // Assert
@@ -192,6 +192,8 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Arrange
     let k1 = i_to_key(41);
@@ -333,6 +335,8 @@ fn test_opt_rollback_explicitly_after_prewrite() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     let k1 = i_to_key(61);
     let v1_t1 = i_to_val(611);

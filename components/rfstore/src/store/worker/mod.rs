@@ -8,6 +8,8 @@ pub mod schema;
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     gc::{GcRunner, GcTask},
-    pd::{FlowStatsReporter, HeartbeatTask, PdRunner, PdTask},
+    pd::{
+        prepare_and_persist_encryption_metas, FlowStatsReporter, HeartbeatTask, PdRunner, PdTask,
+    },
     schema::{SchemaRunner, SchemaTask},
 };
