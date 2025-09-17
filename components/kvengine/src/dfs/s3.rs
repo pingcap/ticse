@@ -100,6 +100,8 @@ impl S3Fs {
                 rusoto_s3c,
                 aws_s3c,
                 "".to_string(),
+                false,
+                "".to_string(),
                 "local".to_string(),
                 bucket,
                 prefix,
@@ -239,39 +241,6 @@ impl S3FsCore {
             .build()
             .unwrap();
 
-        let aws_s3c = {
-            let aws_client = aws::new_http_client();
-            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .credentials_provider(providers.aws);
-            if !region.is_empty() {
-                loader = loader.region(aws_config::Region::new(region.clone()));
-            }
-            if !endpoint.is_empty() {
-                loader = loader.endpoint_url(endpoint.clone());
-            }
-            loader = loader.http_client(aws_client);
-            let sdk_config = run_async_on_fresh_thread(loader.load());
-            let builder = aws_sdk_s3::config::Builder::from(&sdk_config);
-            aws_sdk_s3::Client::from_conf(builder.build())
-        };
-
-        Self::new_with_s3_client(
-            runtime, rusoto_s3c, aws_s3c, endpoint, region, bucket, prefix,
-        )
-    }
-
-    pub fn new_with_s3_client(
-        runtime: Runtime,
-        rusoto_s3c: rusoto_core::Client,
-        aws_s3c: aws_sdk_s3::Client,
-        endpoint: String,
-        region: String,
-        bucket: String,
-        mut prefix: String,
-    ) -> Self {
-        if prefix.is_empty() {
-            prefix.push_str("default")
-        }
         let no_schema_endpoint = endpoint
             .find("://")
             .map(|p| &endpoint[p + 3..])
@@ -284,6 +253,52 @@ impl S3FsCore {
         } else {
             no_schema_endpoint.to_string()
         };
+        info!("hostname {:}, virtual {}", hostname, virtual_host);
+
+        let aws_s3c = {
+            let aws_client = aws::new_http_client();
+            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .credentials_provider(providers.aws);
+            if !region.is_empty() {
+                loader = loader.region(aws_config::Region::new(region.clone()));
+            }
+            if !endpoint.is_empty() {
+                loader = loader.endpoint_url(endpoint.clone());
+            }
+            loader = loader.http_client(aws_client);
+            let sdk_config = run_async_on_fresh_thread(loader.load());
+            let builder =
+                aws_sdk_s3::config::Builder::from(&sdk_config).force_path_style(!virtual_host);
+            aws_sdk_s3::Client::from_conf(builder.build())
+        };
+
+        Self::new_with_s3_client(
+            runtime,
+            rusoto_s3c,
+            aws_s3c,
+            hostname,
+            virtual_host,
+            endpoint,
+            region,
+            bucket,
+            prefix,
+        )
+    }
+
+    pub fn new_with_s3_client(
+        runtime: Runtime,
+        rusoto_s3c: rusoto_core::Client,
+        aws_s3c: aws_sdk_s3::Client,
+        hostname: String,
+        virtual_host: bool,
+        endpoint: String,
+        region: String,
+        bucket: String,
+        mut prefix: String,
+    ) -> Self {
+        if prefix.is_empty() {
+            prefix.push_str("default")
+        }
         let region = Region::Custom {
             name: region,
             endpoint,
@@ -1235,11 +1250,12 @@ impl ObjectStorageV2 for S3Fs {
 
         let s = futures::stream::iter(items.into_iter().map(move |(key, _)| {
             let s3fs = s3fs.clone();
-            let dest_path = dest_dir.as_ref().join(&key);
+            let full_key = format!("{}/{}", s3fs.prefix, key);
+            let dest_path = dest_dir.as_ref().join(&s3fs.bucket).join(&full_key);
             let dest_path_str = dest_path.to_string_lossy().into_owned();
 
             async move {
-                match s3fs.download_object(&key, &dest_path_str).await {
+                match s3fs.download_object(&full_key, &dest_path_str).await {
                     Ok(_) => Ok((key, dest_path)),
                     Err(err) => Err(err),
                 }

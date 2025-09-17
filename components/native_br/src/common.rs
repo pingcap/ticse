@@ -840,7 +840,7 @@ fn collect_all_chunk_files(
         downloaded
             .into_iter()
             .map(|(key, path)| {
-                info!("collect wal chunk file {} epoch {} on disk", key, epoch_id);
+                info!("collect wal chunk file {} epoch {} to disk", key, epoch_id);
                 (key, ChunkData::OnDisk(path))
             })
             .collect()
@@ -874,12 +874,20 @@ fn replay_wal_chunks_from_disk(
 ) -> Result<()> {
     let files_len = chunks_file_path.len();
     info!(
-        "{} replay {} wal chunk file for epoch {} first",
+        "{} replay {} wal chunk file for epoch {} first from disk",
         tag, files_len, epoch_id
     );
     // replay all previous chunks from disk
-    ctx.rf_engine
-        .replay_wal_file_from_disk(chunks_file_path, ctx.full_restore)?;
+    ctx.rf_engine.replay_wal_file_from_disk(
+        chunks_file_path.clone(),
+        epoch_id,
+        ctx.full_restore,
+    )?;
+
+    info!(
+        "{} replayed {} wal chunk file for epoch {} from disk",
+        tag, files_len, epoch_id
+    );
 
     if backup_epoch == epoch_id && last_chunk.is_some() {
         ctx.rf_engine.replay_wal_file(
@@ -894,6 +902,18 @@ fn replay_wal_chunks_from_disk(
         "{} replay {} wal chunk file for epoch {}",
         tag, files_len, epoch_id
     );
+
+    for path in &chunks_file_path {
+        if let Err(e) = std::fs::remove_file(path) {
+            warn!("failed to remove temp wal chunk file {:?}: {}", path, e);
+        }
+    }
+
+    info!(
+        "{} cleanup {} wal chunk file for epoch {}",
+        tag, files_len, epoch_id
+    );
+
     Ok(())
 }
 

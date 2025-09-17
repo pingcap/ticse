@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{BufReader, Read},
+    io::{BufReader, Cursor, Read},
     path::PathBuf,
 };
 
@@ -11,6 +11,7 @@ use tikv_util::error;
 
 use crate::{
     compact_worker::wal_file_name,
+    decompress_lz4,
     write_batch::PeerBatch,
     writer::{DmaBuffer, WalHeader, BATCH_HEADER_SIZE},
     ChunkHeader, CompressionType, Error, Result, WriteBatch,
@@ -39,8 +40,23 @@ fn open_file_with_decompression(path: &PathBuf) -> Result<Box<dyn Read>> {
     match header.compression_type {
         CompressionType::NoCompression => Ok(Box::new(reader)),
         CompressionType::Lz4Compression => {
-            let decoder = lz4::Decoder::new(reader)?;
-            Ok(Box::new(decoder))
+            let meta_len = reader.get_ref().metadata()?.len() as usize;
+            let compressed_len = meta_len.checked_sub(ChunkHeader::len()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "file shorter than header",
+                )
+            })?;
+
+            // at most load one chunk size into memory
+            let mut compressed = Vec::with_capacity(compressed_len);
+            reader
+                .take(compressed_len as u64)
+                .read_to_end(&mut compressed)?;
+
+            let decompressed = decompress_lz4(&compressed)?;
+
+            Ok(Box::new(Cursor::new(decompressed)))
         }
     }
 }
@@ -57,11 +73,11 @@ impl WalIterator {
         }
     }
 
-    pub fn new_from_chunks_file(files: Vec<PathBuf>) -> Self {
+    pub fn new_from_chunks_file(files: Vec<PathBuf>, epoch_id: u32) -> Self {
         Self {
             dir: PathBuf::new(),
             chunks_file: files,
-            epoch_id: 0,
+            epoch_id,
             buf: BytesMut::new(),
             offset: 0,
             in_mem_reader: None,
@@ -96,22 +112,21 @@ impl WalIterator {
     where
         F: FnMut(Bytes, u64),
     {
-        let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_iterator() {
+        let mut buf_reader: Box<dyn Read> = if self.in_mem_iterator() {
             self.in_mem_reader.take().unwrap()
         } else if !self.chunks_file.is_empty() {
-            let readers = self
-                .chunks_file
-                .clone()
-                .into_iter()
-                .map(|p| open_file_with_decompression(&p))
-                .collect::<Result<Vec<_>>>()?;
+            let mut it = self.chunks_file.clone().into_iter();
 
-            let mut it = readers.into_iter();
-            let first = it
+            let first_path = it
                 .next()
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no file"))?;
 
-            it.fold(first, |acc, r| Box::new(acc.chain(r)) as Box<dyn Read>)
+            let first = open_file_with_decompression(&first_path)?;
+
+            it.fold(first as Box<dyn Read>, |acc, p| {
+                let r = open_file_with_decompression(&p).expect("failed to open chunk");
+                Box::new(acc.chain(r)) as Box<dyn Read>
+            })
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
             let fd = fs::File::open(filename)?;

@@ -150,15 +150,16 @@ impl RfEngineCore {
         Ok((it.offset, async_offset))
     }
 
-    // `replay_wal_file` replay a wal chunk data to rfengine. It's used for
-    // lightweight restoration to recover a `BackupCluster` from an previous
+    // `replay_wal_file_from_disk` replay a wal chunk file to rfengine. It's used
+    // for lightweight restoration to recover a `BackupCluster` from an previous
     // snapshot.
     pub fn replay_wal_file_from_disk(
         &self,
         wal_chunk_path: Vec<PathBuf>,
+        epoch_id: u32,
         full_restore: bool,
     ) -> Result<()> {
-        let mut it = WalIterator::new_from_chunks_file(wal_chunk_path);
+        let mut it = WalIterator::new_from_chunks_file(wal_chunk_path, epoch_id);
         it.iterate_batch(|data, _| {
             let mut wb = WriteBatch::new();
             WalIterator::iterate_peer_batch(data, |peer_batch| {
