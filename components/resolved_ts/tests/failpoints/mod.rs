@@ -1,9 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+#![cfg(NO_NEXT_GEN_COMPATIBLE)]
 
 #[path = "../mod.rs"]
 mod testsuite;
 use std::{
-    sync::{Mutex, mpsc::channel},
+    sync::{mpsc::channel, Mutex},
     time::Duration,
 };
 

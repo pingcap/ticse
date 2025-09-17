@@ -673,8 +673,7 @@ fn execute_single_operation(
                     info!("prewrite failed: {:?}", e);
                     ExpectedResult::Fail
                 }
-            };
-            result
+            }
         }
         TestOperation::Commit {
             start_ts,

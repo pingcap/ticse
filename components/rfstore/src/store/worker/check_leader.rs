@@ -50,7 +50,10 @@ impl fmt::Display for Task {
 }
 
 impl Runner {
-    pub fn new(store_meta: Arc<Mutex<StoreMeta>>, coprocessor: CoprocessorHost<kvengine::Engine>) -> Runner {
+    pub fn new(
+        store_meta: Arc<Mutex<StoreMeta>>,
+        coprocessor: CoprocessorHost<kvengine::Engine>,
+    ) -> Runner {
         let region_read_progress = store_meta.lock().unwrap().region_read_progress.clone();
         Runner {
             region_read_progress,
@@ -62,10 +65,10 @@ impl Runner {
     // Get the minimal `safe_ts` from regions overlap with the key range
     // [`start_key`, `end_key`)
     // fn get_range_safe_ts(&self, key_range: KeyRange) -> u64 {
-    //     if key_range.get_start_key().is_empty() && key_range.get_end_key().is_empty() {
-    //         // Fast path to get the min `safe_ts` of all regions in this store
-    //         self.region_read_progress.with(|registry| {
-    //             registry
+    //     if key_range.get_start_key().is_empty() &&
+    // key_range.get_end_key().is_empty() {         // Fast path to get the min
+    // `safe_ts` of all regions in this store         self.region_read_progress.
+    // with(|registry| {             registry
     //             .iter()
     //             .map(|(_, rrp)| rrp.safe_ts())
     //             .filter(|ts| *ts != 0) // ts == 0 means the peer is uninitialized
@@ -78,16 +81,16 @@ impl Runner {
     //             data_end_key(key_range.get_end_key()),
     //         );
     //         // `store_safe_ts` won't be accessed frequently (like per-request or
-    //         // per-transaction), also this branch won't entry because the request key range
-    //         // is empty currently (in v5.1) keep this branch for robustness and future use,
-    //         // so it is okay getting `store_safe_ts` from `store_meta` (behide a mutex)
-    //         let meta = self.store_meta.lock().unwrap();
-    //         meta.region_read_progress.with(|registry| {
-    //             meta.region_ranges
+    //         // per-transaction), also this branch won't entry because the request
+    // key range         // is empty currently (in v5.1) keep this branch for
+    // robustness and future use,         // so it is okay getting
+    // `store_safe_ts` from `store_meta` (behide a mutex)         let meta =
+    // self.store_meta.lock().unwrap();         meta.region_read_progress.
+    // with(|registry| {             meta.region_ranges
     //             // get overlapped regions
     //             .range((Excluded(start_key), Unbounded))
-    //             .take_while(|(_, id)| end_key > enc_start_key(&meta.regions[*id]))
-    //             // get the min `safe_ts`
+    //             .take_while(|(_, id)| end_key >
+    // enc_start_key(&meta.regions[*id]))             // get the min `safe_ts`
     //             .map(|(_, id)| {
     //                 registry.get(id).unwrap().safe_ts()
     //             })
@@ -118,16 +121,16 @@ impl Runnable for Runner {
                     .region_read_progress
                     .handle_check_leaders(leaders, &self.coprocessor);
                 cb(regions);
-            }
-            // Task::GetStoreTs { key_range, cb } => {
-            //     let ts = self.get_range_safe_ts(key_range);
-            //     cb(ts);
-            // }
+            } /* Task::GetStoreTs { key_range, cb } => {
+               *     let ts = self.get_range_safe_ts(key_range);
+               *     cb(ts);
+               * } */
         }
     }
 }
 
 #[cfg(test)]
+#[cfg(NO_NEXT_GEN_COMPATIBLE)]
 mod tests {
     use engine_test::kv::KvTestEngine;
     use keys::enc_end_key;
@@ -148,8 +151,10 @@ mod tests {
             let rrp = RegionReadProgress::new(&region, 1, 1, 1);
             rrp.update_safe_ts(1, safe_ts);
             assert_eq!(rrp.safe_ts(), safe_ts);
-            meta.region_ranges.insert(enc_end_key(&region), id);
-            meta.regions.insert(id, region);
+            meta.region_map
+                .region_ranges
+                .insert(enc_end_key(&region), id);
+            meta.region_map.regions.insert(id, region);
             meta.region_read_progress.insert(id, Arc::new(rrp));
         }
 

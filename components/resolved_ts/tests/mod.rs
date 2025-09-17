@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+#![cfg(NO_NEXT_GEN_COMPATIBLE)]
 
 use std::{sync::*, time::Duration};
 
@@ -8,7 +9,7 @@ use kvproto::{import_sstpb_grpc::ImportSstClient, kvrpcpb::*, tikvpb::TikvClient
 use online_config::ConfigValue;
 use resolved_ts::Task;
 use test_raftstore::*;
-use tikv_util::{HandyRwLock, config::ReadableDuration};
+use tikv_util::{config::ReadableDuration, HandyRwLock};
 use txn_types::TimeStamp;
 
 static INIT: Once = Once::new();

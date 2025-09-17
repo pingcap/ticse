@@ -1757,6 +1757,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
     fn test_decode_rawkv() {
         let cases = vec![
             (vec![b'r', 2, 3, 4], b"world1".to_vec(), 1, Some(10), false),

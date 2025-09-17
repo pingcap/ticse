@@ -11,10 +11,9 @@ pub(super) mod txn;
 use std::{error, io};
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
-use kvengine::{WRITE_CF, SnapAccess};
+use kvengine::{SnapAccess, WRITE_CF};
 use kvproto::kvrpcpb::{self, Assertion, IsolationLevel};
 use thiserror::Error;
-use tikv_kv::Snapshot;
 use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_panic_mark};
 pub use txn_types::{
     Key, Lock, LockType, Mutation, TimeStamp, Value, Write, WriteRef, WriteType,
@@ -447,11 +446,10 @@ pub mod tests {
     use super::*;
     use crate::storage::kv::{Engine, ScanMode, SnapContext, Snapshot, WriteData};
 
-    pub fn write<E: Engine>(engine: &E, ctx: &Context, data: WriteData) {
+    pub fn write<E: Engine>(engine: &E, ctx: &Context, data: impl Into<WriteData>) {
+        let data = data.into();
         if !data.modifies.is_empty() {
-            engine
-                .write(ctx, data)
-                .unwrap();
+            engine.write(ctx, data).unwrap();
         }
     }
 
@@ -651,7 +649,7 @@ pub mod tests {
             let k = Key::from_raw(key).append_ts(commit_ts.into());
             snapshot.get_cf(CF_WRITE, &k).unwrap().unwrap()
         };
-        
+
         let write = WriteRef::parse(&v).unwrap();
         assert_eq!(write.start_ts, start_ts.into());
         assert_eq!(write.write_type, tp);
@@ -686,11 +684,17 @@ pub mod tests {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         if let Some(snap) = snapshot.get_kvengine_snap() {
             let ts = commit_ts.into().into_inner();
-            let item: kvengine::read::Item = snap.core.get(WRITE_CF, key, ts);
+            let item: kvengine::read::Item<'_> = snap.core.get(WRITE_CF, key, ts);
             // kvengine's get return the value whose commit_ts <= target ts.
             if !item.get_value().is_empty() {
                 let meta = kvengine::UserMeta::from_slice(item.user_meta());
-                assert!(meta.commit_ts < ts, "commit ts: {}, item ts: {}, value: {:?}", ts, meta.commit_ts, item.get_value());
+                assert!(
+                    meta.commit_ts < ts,
+                    "commit ts: {}, item ts: {}, value: {:?}",
+                    ts,
+                    meta.commit_ts,
+                    item.get_value()
+                );
             }
         } else {
             let k = Key::from_raw(key).append_ts(commit_ts.into());

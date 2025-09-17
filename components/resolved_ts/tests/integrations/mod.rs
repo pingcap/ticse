@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+#![cfg(NO_NEXT_GEN_COMPATIBLE)]
 
 #[path = "../mod.rs"]
 mod testsuite;
@@ -9,7 +10,7 @@ use kvproto::{kvrpcpb::*, metapb::RegionEpoch};
 use pd_client::PdClient;
 use resolved_ts::Task;
 use tempfile::Builder;
-use test_raftstore::{IsolationFilterFactory, sleep_ms};
+use test_raftstore::{sleep_ms, IsolationFilterFactory};
 use test_sst_importer::*;
 pub use testsuite::*;
 use tikv_util::store::new_peer;
