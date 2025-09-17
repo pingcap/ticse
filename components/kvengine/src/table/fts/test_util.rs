@@ -5,10 +5,7 @@ use std::{fs, path::PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clara_fts::MergedFileFromDirectory;
-use tantivy::{
-    schema::{Field, Schema, FAST, INDEXED},
-    IndexSettings, IndexSortByField, Order,
-};
+use tantivy::schema::*;
 
 use crate::table::fts::{
     DedicatedFileFooter, PackedFileFooter, FTS_DEDICATED_FILE_FOOTER_SIZE,
@@ -44,9 +41,17 @@ pub struct TantivyIndexWriter {
 }
 
 impl TantivyIndexWriter {
-    pub fn new(tokenizer_name: &str, dir: Box<dyn tantivy::Directory>) -> Result<Self> {
+    pub fn new(
+        tokenizer_name: &str,
+        dir: Box<dyn tantivy::Directory>,
+        is_common: bool,
+    ) -> Result<Self> {
         let mut schema_builder = Schema::builder();
-        let field_pk = schema_builder.add_i64_field("pk_dummy", FAST | INDEXED);
+        let field_pk = if !is_common {
+            schema_builder.add_i64_field("pk_dummy", FAST)
+        } else {
+            schema_builder.add_bytes_field("pk_dummy", FAST)
+        };
         let field_body = schema_builder.add_text_field(
             "body",
             tantivy::schema::TextOptions::default().set_indexing_options(
@@ -58,18 +63,9 @@ impl TantivyIndexWriter {
         );
         let schema = schema_builder.build();
 
-        let settings = IndexSettings {
-            sort_by_field: Some(IndexSortByField {
-                field: "pk_dummy".to_string(),
-                order: Order::Asc,
-            }),
-            ..Default::default()
-        };
-
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(clara_fts::TOKENIZERS.clone())
             .schema(schema)
-            .settings(settings) // ordered by pk_dummy
             .single_segment_index_writer(dir, 32_000_000_000)?;
         Ok(Self {
             index_writer,
@@ -79,6 +75,12 @@ impl TantivyIndexWriter {
     }
 
     pub fn add_document(&mut self, pk: i64, body: &str) -> Result<()> {
+        self.index_writer
+            .add_document(tantivy::doc!( self.field_pk => pk, self.field_body => body ))?;
+        Ok(())
+    }
+
+    pub fn add_common_document(&mut self, pk: &[u8], body: &str) -> Result<()> {
         self.index_writer
             .add_document(tantivy::doc!( self.field_pk => pk, self.field_body => body ))?;
         Ok(())
@@ -106,7 +108,7 @@ impl IndexWriterOnDisk {
     /// If the index file already exists, it will be overwritten.
     /// Immediate index files will be all stored on disk before merging into a
     /// single file.
-    pub fn new(tokenizer_name: &str, index_path: &str) -> Result<Self> {
+    pub fn new(tokenizer_name: &str, index_path: &str, is_common: bool) -> Result<Self> {
         let immediate_path = PathBuf::from(format!(
             "{}-immediate-{}-{}-{}",
             index_path,
@@ -132,7 +134,7 @@ impl IndexWriterOnDisk {
             index_path: PathBuf::from(index_path),
             index_immediate_path: immediate_path,
             merging_directory: Some(merging_dir),
-            internal_writer: Some(TantivyIndexWriter::new(tokenizer_name, dir)?),
+            internal_writer: Some(TantivyIndexWriter::new(tokenizer_name, dir, is_common)?),
         })
     }
 
@@ -144,6 +146,13 @@ impl IndexWriterOnDisk {
             .as_mut()
             .ok_or_else(|| anyhow!("IndexWriterOnDisk is already finalized"))?
             .add_document(pk, body)
+    }
+
+    pub fn add_common_document(&mut self, pk: &[u8], body: &str) -> Result<()> {
+        self.internal_writer
+            .as_mut()
+            .ok_or_else(|| anyhow!("IndexWriterOnDisk is already finalized"))?
+            .add_common_document(pk, body)
     }
 
     /// Adds a null document to the index, which will also occupy an ID.
@@ -199,12 +208,12 @@ pub struct IndexWriterInMemory {
 impl IndexWriterInMemory {
     /// Creates a new `IndexWriterInMemory` for in-memory index. The index will
     /// be stored in memory and will not be persisted to disk.
-    pub fn new(tokenizer_name: &str) -> Result<Self> {
+    pub fn new(tokenizer_name: &str, is_common: bool) -> Result<Self> {
         let merging_dir = clara_fts::MergedFileFromRamDirectory::new();
         let dir = merging_dir.directory().box_clone();
         Ok(Self {
             merging_directory: Some(merging_dir),
-            internal_writer: Some(TantivyIndexWriter::new(tokenizer_name, dir)?),
+            internal_writer: Some(TantivyIndexWriter::new(tokenizer_name, dir, is_common)?),
         })
     }
 
@@ -219,6 +228,16 @@ impl IndexWriterInMemory {
             .as_mut()
             .unwrap()
             .add_document(pk, body)
+    }
+
+    pub fn add_common_document(&mut self, pk: &[u8], body: &str) -> Result<()> {
+        if self.internal_writer.is_none() {
+            bail!("IndexWriterInMemory is already finalized");
+        }
+        self.internal_writer
+            .as_mut()
+            .unwrap()
+            .add_common_document(pk, body)
     }
 
     /// Adds a null document to the index, which will also occupy an ID.
