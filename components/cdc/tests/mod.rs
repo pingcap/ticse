@@ -225,6 +225,7 @@ impl CloudTestSuiteBuilder {
             after_bootstrap_hook(&mut svc_ext);
         }
 
+        let pd_client = svc_ext.get_pd_client();
         test_util::init_log_for_test();
 
         TestSuite {
@@ -234,6 +235,7 @@ impl CloudTestSuiteBuilder {
             tikv_cli: Default::default(),
             cdc_cli: Default::default(),
             concurrency_managers,
+            pd_client,
             env: Arc::new(Environment::new(1)),
         }
     }
@@ -489,6 +491,7 @@ pub struct TestSuite {
     pub cluster: TestCluster,
     pub endpoints: HashMap<u64, Scheduler<Task>>,
     pub obs: HashMap<u64, CdcObserver>,
+    pub pd_client: Arc<TestPdClient>,
     tikv_cli: HashMap<u64, TikvClient>,
     cdc_cli: HashMap<u64, ChangeDataClient>,
     concurrency_managers: HashMap<u64, ConcurrencyManager>,
