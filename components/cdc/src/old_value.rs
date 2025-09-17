@@ -2,8 +2,7 @@
 
 use getset::CopyGetters;
 use kvengine::WRITE_CF;
-use tikv::storage::{Snapshot as EngineSnapshot, Statistics};
-use tikv_kv::Snapshot;
+use tikv::storage::Statistics;
 use tikv_util::{
     config::ReadableSize,
     lru::{LruCache, SizePolicy},

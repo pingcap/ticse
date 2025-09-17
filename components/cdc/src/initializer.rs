@@ -86,6 +86,7 @@ pub(crate) struct Initializer {
     pub(crate) max_scan_batch_bytes: usize,
     pub(crate) max_scan_batch_size: usize,
 
+    #[allow(dead_code)]
     pub(crate) ts_filter_ratio: f64,
     pub(crate) filter_loop: bool,
 }
@@ -503,27 +504,21 @@ mod tests {
     };
 
     use cloud_server::mock_kv_engine::TestKvEngine;
-    use engine_traits::{MiscExt, CF_DEFAULT, CF_WRITE};
     use futures::{executor::block_on, StreamExt};
     use kvproto::{
         cdcpb::{ChangeDataRequestKvApi, EventLogType, Event_oneof_event},
         errorpb::Error as ErrorHeader,
     };
     use raftstore::coprocessor::ObserveHandle;
-    use rfstore::{CdcRaftRouter, RaftRouter};
-    use test_raftstore::MockRaftStoreRouter;
-    use tikv::{
-        config::DbConfig,
-        storage::{
-            kv::Engine,
-            txn::tests::{
-                must_acquire_pessimistic_lock, must_commit, must_prewrite_delete,
-                must_prewrite_put, must_prewrite_put_with_txn_soucre,
-            },
+    use rfstore::RaftRouter;
+    use tikv::storage::{
+        kv::Engine,
+        txn::tests::{
+            must_acquire_pessimistic_lock, must_commit, must_prewrite_delete, must_prewrite_put,
+            must_prewrite_put_with_txn_soucre,
         },
     };
     use tikv_util::{
-        config::ReadableSize,
         memory::MemoryQuota,
         sys::thread::ThreadBuildWrapper,
         worker::{LazyWorker, Runnable},
@@ -561,7 +556,7 @@ mod tests {
         fetch_limit: usize,
         buffer: usize,
         _engine: Option<kvengine::Engine>,
-        kv_api: ChangeDataRequestKvApi,
+        _kv_api: ChangeDataRequestKvApi,
         filter_loop: bool,
     ) -> (
         LazyWorker<Task>,
@@ -919,8 +914,8 @@ mod tests {
         let (mut worker, pool, mut initializer, _rx, _drain) =
             mock_initializer(total_bytes, total_bytes, buffer, None, kv_api, false);
 
-        let (raft_tx, raft_rx) = tikv_util::mpsc::unbounded();
-        let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
+        let (raft_tx, _raft_rx) = tikv_util::mpsc::unbounded();
+        let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
         let raft_router = RaftRouter::new(raft_tx, store_tx);
         let cdc_handle = MockCdcRaftRouter::new(raft_router.clone());
 

@@ -2,7 +2,6 @@
 
 use std::{
     env,
-    iter::Iterator,
     ops::Deref,
     path::Path,
     sync::{atomic::AtomicU64, Arc},
@@ -13,19 +12,15 @@ use std::{
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use async_trait::async_trait;
-use cloud_encryption::{MasterKey};
+use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use security::SecurityManager;
 use tempfile::TempDir;
-use tikv_util::{mpsc};
+use tikv_util::mpsc;
 use util::test_util::KeyBuilder;
 
-use crate::{
-    dfs::InMemFs,
-    limiter::StoreLimiter,
-    *,
-};
+use crate::{dfs::InMemFs, limiter::StoreLimiter, *};
 
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
@@ -127,7 +122,6 @@ pub fn new_test_engine_opt(
         applier_tx,
     )
 }
-
 
 #[derive(Clone)]
 struct TestMetaChangeListener {
@@ -443,13 +437,4 @@ fn new_test_options(
     opts.enable_inner_key_offset = enable_inner_key_off;
     opts.read_columnar = true;
     opts
-}
-
-fn i_to_key(i: i32, min_blob_size: u32) -> String {
-    if min_blob_size > 0 {
-        // 3 -> strlen("key")
-        format!("key{:0>1$}", i, min_blob_size as usize - 3)
-    } else {
-        format!("key{:0>1$}", i, 6)
-    }
 }

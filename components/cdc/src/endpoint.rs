@@ -15,15 +15,13 @@ use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::atomic::AtomicCell;
-use engine_traits::KvEngine;
 use fail::fail_point;
 use futures::compat::Future01CompatExt;
 use grpcio::Environment;
 use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
-        DuplicateRequest as ErrorDuplicateRequest,
-        Error as EventError, ResolvedTs,
+        DuplicateRequest as ErrorDuplicateRequest, Error as EventError, ResolvedTs,
     },
     kvrpcpb::ApiVersion,
     metapb::Region,
@@ -38,14 +36,32 @@ use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
     storage::Statistics,
 };
-use tikv_util::{debug, defer, error, impl_display_as_debug, info, memory::MemoryQuota, mpsc::bounded, slow_log, sys::thread::ThreadBuildWrapper, time::{Instant, Limiter, SlowTimer}, timer::SteadyTimer, warn, worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler}};
+use tikv_util::{
+    debug, defer, error, impl_display_as_debug, info,
+    memory::MemoryQuota,
+    mpsc::bounded,
+    slow_log,
+    sys::thread::ThreadBuildWrapper,
+    time::{Instant, Limiter, SlowTimer},
+    timer::SteadyTimer,
+    warn,
+    worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler},
+};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
-use crate::{channel::{CdcEvent, SendError}, delegate::{on_init_downstream, Delegate, Downstream, DownstreamId, DownstreamState, MiniLock}, initializer::Initializer, metrics::*, old_value::{OldValueCache, OldValueCallback}, service::{Conn, ConnId, RequestId}, tracing, CdcObserver, Error};
+use crate::{
+    channel::{CdcEvent, SendError},
+    delegate::{on_init_downstream, Delegate, Downstream, DownstreamId, DownstreamState, MiniLock},
+    initializer::Initializer,
+    metrics::*,
+    old_value::{OldValueCache, OldValueCallback},
+    service::{Conn, ConnId, RequestId},
+    tracing, CdcObserver, Error,
+};
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
 
@@ -403,6 +419,7 @@ pub struct Endpoint<T, S> {
 
     config: CdcConfig,
     resolved_ts_config: ResolvedTsConfig,
+    #[allow(dead_code)]
     api_version: ApiVersion,
 
     // Incremental scan stuffs.
@@ -1244,36 +1261,36 @@ impl TxnExtraScheduler for CdcTxnExtraScheduler {
 
 #[cfg(test)]
 pub mod tests {
-    use std::{ops::{Deref, DerefMut}, sync::{Arc, Mutex}};
+    use std::{
+        ops::{Deref, DerefMut},
+        sync::{Arc, Mutex},
+    };
 
     use engine_rocks::RocksEngine;
     use futures::executor::block_on;
     use kvproto::{
-        cdcpb::{ChangeDataRequestKvApi, Header, Event, Event_oneof_event},
+        cdcpb::{Event_oneof_event, Header},
         errorpb::Error as ErrorHeader,
     };
-    use raftstore::store::{RegionReadProgressRegistry, fsm::ChangeObserver};
+    use raftstore::store::fsm::ChangeObserver;
     use rfstore::{
         errors::{Error as RfStoreError, Result as RaftStoreResult},
-        router::{CdcRaftRouter, RaftRouter, RaftStoreRouter},
-        store::{msg::CasualMessage, PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
+        router::{CdcRaftRouter, RaftRouter},
+        store::{PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
     };
     use test_pd_client::TestPdClient;
-    use tikv::{
-        server::DEFAULT_CLUSTER_ID,
-        storage::{kv::Engine, TestEngineBuilder},
-    };
+    use tikv::server::DEFAULT_CLUSTER_ID;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
         worker::{dummy_scheduler, ReceiverWrapper},
     };
 
+    use super::*;
     use crate::{
         channel,
         delegate::{post_init_downstream, ObservedRange},
         recv_timeout,
     };
-    use super::*;
 
     pub fn api_v2_key(raw_key: &[u8]) -> Vec<u8> {
         use api_version::ApiV2;
@@ -1314,7 +1331,8 @@ pub mod tests {
             if !self.regions.lock().unwrap().contains(&region_id) {
                 return Err(RfStoreError::RegionNotFound(region_id, None));
             }
-            self.router.capture_change(region_id, region_epoch, change_observer, callback)
+            self.router
+                .capture_change(region_id, region_epoch, change_observer, callback)
         }
 
         fn check_leadership(
@@ -1332,6 +1350,8 @@ pub mod tests {
         cdc_handle: MockCdcRaftRouter,
         task_rx: ReceiverWrapper<Task>,
         raft_rx: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
+        #[allow(dead_code)]
+        store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
     }
 
@@ -1377,7 +1397,7 @@ pub mod tests {
 
     fn mock_endpoint_with_ts_provider(
         cfg: &CdcConfig,
-        engine: Option<RocksEngine>,
+        _engine: Option<RocksEngine>,
         api_version: ApiVersion,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {
@@ -1618,9 +1638,9 @@ pub mod tests {
 
         for _ in 0..5 {
             if let Ok(Some(Task::Deregister(Deregister::Downstream {
-                                                err: Some(Error::Request(err)),
-                                                ..
-                                            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
+                err: Some(Error::Request(err)),
+                ..
+            }))) = suite.task_rx.recv_timeout(Duration::from_secs(1))
             {
                 assert!(!err.has_server_is_busy());
             }
@@ -1758,7 +1778,8 @@ pub mod tests {
 
         // Drop CaptureChange message, it should cause scan task failure.
         let timeout = Duration::from_millis(100);
-        // because next-gen all raft msg shares the same channel, we should drain msg for all regions.
+        // because next-gen all raft msg shares the same channel, we should drain msg
+        // for all regions.
         for id in [1, 101] {
             let (rid, _) = suite.raft_rx.recv_timeout(timeout).unwrap();
             assert_eq!(rid, id);
@@ -2266,7 +2287,7 @@ pub mod tests {
             &mut conn_rxs.get_mut(0).unwrap().drain(),
             Duration::from_millis(100),
         )
-            .unwrap_err();
+        .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2],
@@ -2280,7 +2301,7 @@ pub mod tests {
             &mut conn_rxs.get_mut(1).unwrap().drain(),
             Duration::from_millis(100),
         )
-            .unwrap_err();
+        .unwrap_err();
 
         suite.run(Task::MinTs {
             regions: vec![1, 2, 3],
