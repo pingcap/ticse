@@ -319,28 +319,23 @@ mod tests {
     }
 
     #[test]
-    fn read_lz4_file_returns_decompressed_payload() {
-        let payload = b"The quick brown fox jumps over the lazy dog".to_vec();
+    fn read_lz4_block_file_returns_decompressed_payload() {
+        use std::io::{Read, Write};
 
-        let mut compressed = Vec::new();
-        {
-            let mut enc = lz4::EncoderBuilder::new()
-                .level(4)
-                .build(&mut compressed)
-                .expect("lz4 encoder");
-            enc.write_all(&payload).expect("write payload");
-            let (_out, res) = enc.finish();
-            res.expect("finish lz4");
-        }
+        use tempfile::NamedTempFile;
+
+        let payload = b"hello wal chunk".to_vec();
+
+        let compressed = lz4::block::compress(&payload, None, /* include_size */ true)
+            .expect("lz4 block compress");
 
         let header = make_header_bytes(CompressionType::Lz4Compression);
-
         let mut file_data = header.clone();
         file_data.extend_from_slice(&compressed);
 
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(&file_data).unwrap();
-        file.flush().unwrap();
+        let mut file = NamedTempFile::new().expect("tmp file");
+        file.write_all(&file_data).expect("write file");
+        file.flush().expect("flush file");
         let path = file.path().to_path_buf();
 
         let mut reader =

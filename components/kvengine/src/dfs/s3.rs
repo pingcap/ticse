@@ -10,7 +10,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use aws_sdk_s3::Client as AwsClient;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage, ObjectStorageV2};
