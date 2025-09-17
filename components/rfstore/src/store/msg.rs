@@ -100,6 +100,7 @@ impl PeerMsg {
             PeerMsg::PrepareCommitMergeResult(..) => 10,
             PeerMsg::PrepareTxnFileResult { .. } => 11,
             PeerMsg::Persisted(_) => 12,
+            PeerMsg::RaftlogFetched(_) => 13,
         }
     }
 }

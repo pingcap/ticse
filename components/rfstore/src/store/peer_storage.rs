@@ -192,11 +192,11 @@ impl raft::Storage for PeerStorage {
         // Check if async read is requested and possible
         if context.can_async() {
             // Check if there's already an async fetch in progress for this low index
-            if let Some(RaftlogFetchState::Fetching(_)) = self.async_fetch_results.borrow().get(&low) {
+            if let Some(RaftlogFetchState::Fetching(_)) =
+                self.async_fetch_results.borrow().get(&low)
+            {
                 // Already an async fetch in flight
-                return Err(raft::Error::Store(
-                    StorageError::LogTemporarilyUnavailable,
-                ));
+                return Err(raft::Error::Store(StorageError::LogTemporarilyUnavailable));
             }
 
             // Check if this would require disk I/O by trying a quick fetch
@@ -228,10 +228,9 @@ impl raft::Storage for PeerStorage {
                     match self.read_scheduler.schedule(task) {
                         Ok(()) => {
                             // Record the fetching state
-                            self.async_fetch_results.borrow_mut().insert(
-                                low, 
-                                RaftlogFetchState::Fetching(Instant::now())
-                            );
+                            self.async_fetch_results
+                                .borrow_mut()
+                                .insert(low, RaftlogFetchState::Fetching(Instant::now()));
                             // Successfully submitted async task
                             return Err(raft::Error::Store(
                                 StorageError::LogTemporarilyUnavailable,
