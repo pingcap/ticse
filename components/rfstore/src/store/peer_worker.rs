@@ -13,8 +13,8 @@ use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use raftstore::store::{
     metrics::{
-        STORE_WRITE_RAFTDB_DURATION_HISTOGRAM, STORE_WRITE_SEND_DURATION_HISTOGRAM,
-        STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+        STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
+        STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
     },
     util,
 };
@@ -743,7 +743,9 @@ impl IoWorker {
         let end_time = tikv_util::time::Instant::now();
         let handle_time = end_time.saturating_duration_since(timer);
         if self.min_write_duration > handle_time {
-            std::thread::sleep(self.min_write_duration - handle_time);
+            let duration = self.min_write_duration - handle_time;
+            std::thread::sleep(duration);
+            STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         }
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
