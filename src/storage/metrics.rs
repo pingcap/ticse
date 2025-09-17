@@ -634,10 +634,4 @@ lazy_static! {
         "Statistics of size and capacity of txn status cache (represented in count of entries)",
         &["type"]
     ).unwrap();
-
-    pub static ref SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_scheduler_background_pool_running_tasks",
-        "Number of running tasks in the scheduler background pool"
-    )
-    .unwrap();
 }
