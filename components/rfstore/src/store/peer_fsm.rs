@@ -53,7 +53,6 @@ use txn_types::{Key, WriteBatchFlags};
 use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask};
 use crate::{
     store::{
-        worker::FetchedLogs,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -63,12 +62,13 @@ use crate::{
         peer::{Peer, StaleState},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
-        MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        util as _util,
+        worker::FetchedLogs,
+        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
+        MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
+        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -1993,11 +1993,17 @@ impl<'a> PeerMsgHandler<'a> {
             .push(ApplyMsg::ResumeTxnFile(entry_index));
     }
 
-    /// Handle completion of async raft log fetch, similar to raftstore's implementation
-    pub(crate) fn on_raft_log_fetched(&mut self, context: GetEntriesContext, res: Box<RaftlogFetchResult>) {
+    /// Handle completion of async raft log fetch, similar to raftstore's
+    /// implementation
+    pub(crate) fn on_raft_log_fetched(
+        &mut self,
+        context: GetEntriesContext,
+        res: Box<RaftlogFetchResult>,
+    ) {
         let low = res.low;
-        
-        // If the peer is not the leader anymore or is being destroyed, ignore the result.
+
+        // If the peer is not the leader anymore or is being destroyed, ignore the
+        // result.
         if !self.peer.is_leader() || self.peer.pending_remove {
             self.peer.mut_store().clean_async_fetch_res(low);
             return;
@@ -2010,13 +2016,11 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         // Update async fetch result
-        self.peer
-            .mut_store()
-            .update_async_fetch_res(low, Some(res));
-        
+        self.peer.mut_store().update_async_fetch_res(low, Some(res));
+
         // Notify the raft group that entries have been fetched
         self.peer.raft_group.on_entries_fetched(context);
-        
+
         // Clean the async fetch result immediately after use to free memory
         self.peer.mut_store().clean_async_fetch_res(low);
 

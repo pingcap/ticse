@@ -2544,7 +2544,14 @@ impl BackupCluster {
 
                 let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
                 rf_engine
-                    .fetch_raft_entries_to(shard.peer_id, low_idx, high_idx, None, &mut entries, None)
+                    .fetch_raft_entries_to(
+                        shard.peer_id,
+                        low_idx,
+                        high_idx,
+                        None,
+                        &mut entries,
+                        None,
+                    )
                     .map_err(|e| -> Error {
                         box_err!(
                             "{} entries unavailable err: {:?}, low: {}, high {}",

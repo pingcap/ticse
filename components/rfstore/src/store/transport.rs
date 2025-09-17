@@ -6,7 +6,10 @@ use dyn_clone::DynClone;
 use kvproto::raft_serverpb::RaftMessage;
 
 use crate::{
-    store::{CasualMessage, PeerMsg, RaftCommand, StoreMsg, worker::{AsyncReadNotifier, FetchedLogs}},
+    store::{
+        worker::{AsyncReadNotifier, FetchedLogs},
+        CasualMessage, PeerMsg, RaftCommand, StoreMsg,
+    },
     RaftRouter, Result,
 };
 

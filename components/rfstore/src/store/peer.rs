@@ -528,7 +528,13 @@ impl Peer {
             return Err(box_err!("invalid peer id"));
         }
 
-        let ps = PeerStorage::new(engines, region.clone(), peer.get_id(), store_id, read_scheduler)?;
+        let ps = PeerStorage::new(
+            engines,
+            region.clone(),
+            peer.get_id(),
+            store_id,
+            read_scheduler,
+        )?;
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();

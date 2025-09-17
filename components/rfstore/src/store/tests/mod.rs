@@ -117,10 +117,13 @@ fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFs
     let read_worker = tikv_util::worker::Worker::new("test-read-worker");
     let read_scheduler = read_worker.start(
         "test-read-worker",
-        crate::store::worker::ReadRunner::new(engines.raft.clone(), RaftRouter::new(
-            tikv_util::mpsc::unbounded().0,
-            tikv_util::mpsc::unbounded().0,
-        )),
+        crate::store::worker::ReadRunner::new(
+            engines.raft.clone(),
+            RaftRouter::new(
+                tikv_util::mpsc::unbounded().0,
+                tikv_util::mpsc::unbounded().0,
+            ),
+        ),
     );
     PeerFsm::create(1, &Config::default(), engines, region, read_scheduler)
 }
@@ -149,15 +152,15 @@ fn new_test_raft_ctx(
         pd_scheduler.unwrap_or_else(|| LazyWorker::new("test-pd-worker").scheduler());
     let gc_worker = LazyWorker::new("test-gc-worker");
     let schema_worker = LazyWorker::new("test-schema-worker");
-    
+
     let (peer_sender, _) = tikv_util::mpsc::unbounded();
     let (store_sender, _) = tikv_util::mpsc::unbounded();
     let router = RaftRouter::new(peer_sender, store_sender);
-    
+
     let read_worker = tikv_util::worker::Worker::new("test-read-worker");
     let read_scheduler = read_worker.start(
-        "test-read-worker", 
-        crate::store::worker::ReadRunner::new(engines.raft.clone(), router.clone())
+        "test-read-worker",
+        crate::store::worker::ReadRunner::new(engines.raft.clone(), router.clone()),
     );
 
     let trans = MockTransport::new();

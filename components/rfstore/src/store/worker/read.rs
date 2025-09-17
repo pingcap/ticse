@@ -2,10 +2,11 @@
 
 use std::fmt;
 
-use crate::store::peer_storage::RaftlogFetchResult;
 use raft::GetEntriesContext;
 use rfengine::RfEngine;
 use tikv_util::worker::Runnable;
+
+use crate::store::peer_storage::RaftlogFetchResult;
 
 /// Task for async raft log reading.
 pub enum ReadTask {
@@ -23,8 +24,17 @@ pub enum ReadTask {
 impl fmt::Display for ReadTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ReadTask::FetchLogs { region_id, low, high, .. } => {
-                write!(f, "FetchLogs(region_id={}, range=[{}, {}))", region_id, low, high)
+            ReadTask::FetchLogs {
+                region_id,
+                low,
+                high,
+                ..
+            } => {
+                write!(
+                    f,
+                    "FetchLogs(region_id={}, range=[{}, {}))",
+                    region_id, low, high
+                )
             }
         }
     }
