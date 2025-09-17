@@ -122,7 +122,7 @@ fn test_connections_register_impl<F: KvFormat>() {
     // Region info
     let region = suite.cluster.get_region(&[]);
     // Prewrite
-    let start_ts = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.key = k.clone().into_bytes();

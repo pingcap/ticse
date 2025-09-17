@@ -143,6 +143,7 @@ impl ConcurrencyManager {
             ActionOnInvalidMaxTs::Panic,
             None,
             DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+            false,
         )
     }
 

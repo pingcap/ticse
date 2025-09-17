@@ -37,8 +37,6 @@ use raftstore::{
         util::{self, is_initial_msg, is_region_initialized},
         RegionReadProgressRegistry,
         metrics::RaftEventDurationType,
-        util,
-        util::{is_initial_msg, is_region_initialized},
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};

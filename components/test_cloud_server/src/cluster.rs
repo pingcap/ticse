@@ -12,7 +12,7 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use causal_ts::CausalTsProviderImpl;
-use cloud_server::{TestExport, TikvServer};
+use cloud_server::TikvServer;
 use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
@@ -36,7 +36,7 @@ use log_wrappers::Value;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
-    CoprocessorHost, RaftStoreRouter,
+    RaftStoreRouter,
 };
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;

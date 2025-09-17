@@ -47,7 +47,7 @@ use crate::{
     endpoint::Deregister,
     metrics::*,
     service::{ConnId, RequestId},
-    Error, Result, Task, tracing,
+    tracing, Error, Result, Task,
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -607,7 +607,6 @@ mod tests {
             max_scan_batch_size: 1024,
 
             ts_filter_ratio: 1.0, // always enable it.
-            kv_api,
             filter_loop,
         };
 

@@ -830,6 +830,7 @@ fn test_serde_custom_tikv_config() {
         enable: true,
         advance_ts_interval: ReadableDuration::secs(5),
         scan_lock_pool_size: 1,
+        ..Default::default()
     };
     value.causal_ts = CausalTsConfig {
         renew_interval: ReadableDuration::millis(100),

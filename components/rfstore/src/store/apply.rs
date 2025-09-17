@@ -18,14 +18,12 @@ use cloud_encryption::EncryptionKey;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    encode_extra_txn_status_key, get_shard_property, mvcc,
+    encode_extra_txn_status_key, encryption_key_from_shard_properties, get_shard_property, mvcc,
     table::{memtable::WriteBatchEntry, InnerKey},
     util::PropertiesHelper,
-    ChangeSet, Engine, Shard, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY, EXTRA_CF, LOCK_CF,
-    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, WRITE_CF,
-    encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc, table::InnerKey,
-    util::PropertiesHelper, ChangeSet, Engine, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
+    ChangeSet, Engine, Shard, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
     ENCRYPTION_META_KEY, EXTRA_CF, LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
+    WRITE_CF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -2108,7 +2106,7 @@ impl Applier {
     }
 
     pub(crate) fn update_memory_trace(&mut self, event: &mut TraceEvent) {
-        let pending_cmds = self.pending_cmds.heap_size();
+        let pending_cmds = self.pending_cmds.approximate_heap_size();
         let task = ApplyMemoryTrace { pending_cmds };
 
         if let Some(e) = self.trace.reset(task) {
@@ -2941,6 +2939,8 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
     }
     let trimmed_key = &key[..PREFIX_LEN];
     trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+}
+
 mod memtrace {
     use memory_trace_macros::MemoryTraceHelper;
     use tikv_util::memory::HeapSize;
@@ -2956,7 +2956,7 @@ mod memtrace {
     }
 
     impl HeapSize for PendingCmdQueue {
-        fn heap_size(&self) -> usize {
+        fn approximate_heap_size(&self) -> usize {
             self.normals.capacity() * mem::size_of::<PendingCmd>()
         }
     }

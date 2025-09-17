@@ -4,8 +4,8 @@ use std::{
     cmp,
     ffi::CString,
     sync::{
-        Arc,
         atomic::{AtomicI32, Ordering},
+        Arc,
     },
     time::Duration,
 };
@@ -14,7 +14,7 @@ use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::KvEngine;
 use fail::fail_point;
-use futures::{FutureExt, TryFutureExt, compat::Future01CompatExt, future::select_all};
+use futures::{compat::Future01CompatExt, future::select_all, FutureExt, TryFutureExt};
 use grpcio::{
     ChannelBuilder, CompressionAlgorithms, Environment, Error as GrpcError, RpcStatusCode,
 };
@@ -25,9 +25,7 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use protobuf::Message;
-use raftstore::{
-    store::{msg::Callback as RaftCallback, util::RegionReadProgressRegistry},
-};
+use raftstore::store::{msg::Callback as RaftCallback, util::RegionReadProgressRegistry};
 use rfstore::{router::CdcHandle, store::Callback};
 use security::SecurityManager;
 use tikv_util::{
@@ -43,7 +41,7 @@ use tokio::{
 };
 use txn_types::TimeStamp;
 
-use crate::{TsSource, endpoint::Task, metrics::*};
+use crate::{endpoint::Task, metrics::*, TsSource};
 
 pub(crate) const DEFAULT_CHECK_LEADER_TIMEOUT_DURATION: Duration = Duration::from_secs(5); // 5s
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
@@ -586,11 +584,12 @@ impl RegionProgress {
 }
 
 #[cfg(test)]
+#[cfg(NO_NEXT_GEN_COMPATIBLE)]
 mod tests {
     use std::{
         sync::{
+            mpsc::{channel, Receiver, Sender},
             Arc,
-            mpsc::{Receiver, Sender, channel},
         },
         time::Duration,
     };

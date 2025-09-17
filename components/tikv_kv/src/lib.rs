@@ -270,6 +270,12 @@ pub struct WriteData {
     pub backup_ts_checked: Option<TrackedBackupTs>,
 }
 
+impl From<Vec<Modify>> for WriteData {
+    fn from(modifies: Vec<Modify>) -> Self {
+        Self::from_modifies(modifies)
+    }
+}
+
 impl WriteData {
     pub fn new(
         modifies: Vec<Modify>,

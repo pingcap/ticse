@@ -23,7 +23,6 @@ use kvproto::{
     raft_cmdpb::RaftCmdRequest,
 };
 use kvenginepb::EncryptionMeta;
-use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
 use protobuf::Message;
 use raft_proto::eraftpb;
 use slog::{Key, Record, Serializer};
