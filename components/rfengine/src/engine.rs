@@ -719,7 +719,8 @@ impl RfEngineCore {
         region_to_peer
     }
 
-    // Get a single raft entry by peer_id and index.
+    // This is used in test only.
+    #[cfg(test)]
     pub fn get_raft_entry(&self, peer_id: u64, index: u64) -> Option<Entry> {
         let peer_data_ref = self.peers.get(&peer_id)?;
         let data = peer_data_ref.read().unwrap();
@@ -744,12 +745,12 @@ impl RfEngineCore {
     pub fn fetch_raft_entries_to(
         &self,
         peer_id: u64,
-        low: u64,                // inclusive
-        high: u64,               // exclusive
-        max_size: Option<usize>, // size limit of fetched entries
+        low: u64,
+        high: u64,
+        max_size: Option<usize>,
         buf: &mut Vec<Entry>,
-        context: Option<raft::GetEntriesContext>, // Optional context for async behavior
-    ) -> crate::Result<usize> /* entry count */ {
+        context: Option<raft::GetEntriesContext>,
+    ) -> crate::Result<usize> {
         if high <= low {
             return Ok(0);
         }
@@ -777,20 +778,20 @@ impl RfEngineCore {
         // is a special case where all raft entries have been offloaded.
         let first_idx_in_mem = peer_data.raft_logs.first_index();
         let need_read_from_disk = first_idx_in_mem == 0 || low < first_idx_in_mem;
-        
+
         if need_read_from_disk {
             info!(
                 "peer {}: fetch_raft_entries_to entries [{},{}), first_idx_in_mem: {}",
                 peer_id, low, high, first_idx_in_mem
             );
-            
+
             // Calculate the range that needs to be read from disk
             let (disk_fetch_low, disk_fetch_high) = if first_idx_in_mem == 0 {
                 (low, high)
             } else {
                 (low, first_idx_in_mem.min(high))
             };
-            
+
             // Generate read plan for the disk fetch
             let read_plan = generate_rlog_read_plan(
                 self.peer_rlog_files
@@ -800,7 +801,7 @@ impl RfEngineCore {
                 disk_fetch_low,
                 disk_fetch_high,
             )?;
-            
+
             // Check if we should handle this asynchronously
             if let Some(ctx) = &context {
                 if ctx.can_async() {
@@ -811,21 +812,18 @@ impl RfEngineCore {
                         low,
                         high,
                         max_size,
-                        disk_fetch_low,
-                        disk_fetch_high,
-                        first_idx_in_mem,
                         region_id: peer_data.region_id,
                     };
-                    
+
                     info!(
-                        "peer {}: async read requested - {}", 
+                        "peer {}: async read requested - {}",
                         peer_id, async_fetch_info
                     );
-                    
+
                     return Err(crate::Error::AsyncFetch(async_fetch_info));
                 }
             }
-            
+
             // Synchronous disk read path
             let mut expected_idx = disk_fetch_low;
             for (range, peer_file) in read_plan {
@@ -878,9 +876,7 @@ impl RfEngineCore {
         if need_read_from_mem {
             let start = low.max(first_idx_in_mem);
             for i in start..high {
-                let entry = peer_data
-                    .get(i)
-                    .ok_or(crate::Error::EntriesUnavailable)?;
+                let entry = peer_data.get(i).ok_or(crate::Error::EntriesUnavailable)?;
                 total_size += entry.compute_size() as usize;
                 buf.push(entry);
                 if max_size.map_or(false, |s| total_size >= s) {

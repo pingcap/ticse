@@ -47,16 +47,14 @@ pub use writer::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Information about an async fetch request that needs to be handled by upper layer
+/// Information about an async fetch request that needs to be handled by upper
+/// layer
 #[derive(Debug, Clone)]
 pub struct AsyncFetchInfo {
     pub peer_id: u64,
     pub low: u64,
     pub high: u64,
     pub max_size: Option<usize>,
-    pub disk_fetch_low: u64,
-    pub disk_fetch_high: u64,
-    pub first_idx_in_mem: u64,
     pub region_id: u64,
 }
 
@@ -64,9 +62,8 @@ impl std::fmt::Display for AsyncFetchInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "AsyncFetch(peer_id={}, region_id={}, range=[{},{}), disk_range=[{},{}), first_in_mem={})",
-            self.peer_id, self.region_id, self.low, self.high, 
-            self.disk_fetch_low, self.disk_fetch_high, self.first_idx_in_mem
+            "AsyncFetch(peer_id={}, region_id={}, range=[{},{}))",
+            self.peer_id, self.region_id, self.low, self.high,
         )
     }
 }
