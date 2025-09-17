@@ -459,7 +459,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
         })
         .map(|_| ());
-        self.storage.get_scheduler().force_spawn(task, 0);
+        let _ = self
+            .storage
+            .get_scheduler()
+            .get_sched_pool(CommandPri::Low)
+            .pool
+            .spawn(task);
     }
 
     fn coprocessor_stream(

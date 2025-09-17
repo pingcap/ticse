@@ -25,7 +25,7 @@ pub struct StorageConfigManger<E: Engine, K: KvEngine, L: LockManager> {
     shared_block_cache: bool,
     ttl_checker_scheduler: Scheduler<TtlCheckerTask>,
     flow_controller: Arc<FlowController>,
-    _scheduler: TxnScheduler<E, L>,
+    scheduler: TxnScheduler<E, L>,
     concurrency_manager: ConcurrencyManager,
 }
 
@@ -46,7 +46,7 @@ impl<E: Engine, K: KvEngine, L: LockManager> StorageConfigManger<E, K, L> {
             shared_block_cache,
             ttl_checker_scheduler,
             flow_controller,
-            _scheduler: scheduler,
+            scheduler,
             concurrency_manager,
         }
     }
@@ -88,6 +88,9 @@ impl<EK: Engine, K: KvEngine, L: LockManager> ConfigManager for StorageConfigMan
                 );
                 self.flow_controller.enable(enable);
             }
+        } else if let Some(v) = change.get("scheduler_worker_pool_size") {
+            let pool_size: usize = v.into();
+            self.scheduler.scale_pool_size(pool_size);
         }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
             let limiter = match get_io_rate_limiter() {
