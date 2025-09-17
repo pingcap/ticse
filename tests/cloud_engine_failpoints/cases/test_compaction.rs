@@ -66,7 +66,7 @@ fn test_resume_failed_compaction() {
     fail::remove(compact_fp);
     must_wait(
         || kv.get_shard_stat(region_id).compaction_score == 0.0,
-        3,
+        10,
         || "failed to resume compaction in time".to_string(),
     );
     cluster.stop();

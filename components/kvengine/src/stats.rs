@@ -136,8 +136,7 @@ impl super::Engine {
             }
             if shard.compacting {
                 engine_stats.num_compacting_shards += 1;
-            }
-            if shard.compaction_score > 1.0 {
+            } else if shard.compaction_score > 1.0 {
                 engine_stats.num_pending_compaction_shards += 1;
             }
             if shard.flushed {

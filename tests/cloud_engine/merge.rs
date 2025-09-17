@@ -59,7 +59,6 @@ fn test_region_merge_isolated_peer() {
         alloc_node_id(),
     ];
     let update_conf_fn = |_, conf: &mut TikvConfig| {
-        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
     };
