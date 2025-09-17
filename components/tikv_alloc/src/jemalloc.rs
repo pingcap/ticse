@@ -395,6 +395,14 @@ mod profiling {
                 index,
             ),
         );
+        println!(
+            "[Debugging] <<insert individual arena>>, thread_name: {}, arena_index: {}",
+            std::thread::current()
+                .name()
+                .unwrap_or("unknown")
+                .to_string(),
+            index
+        );
         Ok(())
     }
 
@@ -428,6 +436,10 @@ mod profiling {
                         e
                     )));
                 }
+                println!(
+                    "[Debugging] <<use shared arena>>, shared_prefix: {}, arena_index: {}",
+                    &shared_prefix, index
+                );
             }
         } else {
             // Create new arena if the shared prefix is new. This thread is the first
@@ -435,6 +447,10 @@ mod profiling {
             // leader of this prefix.
             let index = allocate_exclusive_arena()?;
             shared_thread_arena_map.insert(shared_prefix.clone(), index);
+            println!(
+                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
+                &shared_prefix, index
+            );
             // Adds it to the arena map with its thread id.
             super::THREAD_ARENA_MAP
                 .lock()
