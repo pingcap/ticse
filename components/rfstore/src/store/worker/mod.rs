@@ -7,7 +7,9 @@ pub mod schema;
 
 pub use self::{
     gc::{GcRunner, GcTask},
-    pd::{FlowStatsReporter, HeartbeatTask, PdRunner, PdTask},
+    pd::{
+        prepare_and_persist_encryption_metas, FlowStatsReporter, HeartbeatTask, PdRunner, PdTask,
+    },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
 };

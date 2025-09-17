@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     iter::Iterator,
     ops::Deref,
     os::unix::fs::{FileExt, MetadataExt},
@@ -17,7 +17,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::mapref::entry::Entry;
-use file_system::{IoOp, IoType};
+use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClass;
@@ -173,8 +173,12 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
+            encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                self.encryption_key_manager.clone(),
+                &self.master_key,
+            );
+
             let sc = StorageClass::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
             );
@@ -427,7 +431,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             false,
-            shard.encryption_key.clone(),
+            shard.get_encryption_key().clone(),
         )?;
 
         // level 0
@@ -477,6 +481,7 @@ impl EngineCore {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
                     new_vec_indexes.add_index_file(vec_idx_file);
                 }
+                FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
             }
         }
         new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -516,7 +521,7 @@ impl EngineCore {
         use_direct_io: bool,
         file_path: PathBuf,
     ) -> Result<()> {
-        let start = Instant::now();
+        let start_time = Instant::now_coarse();
         let tmp_file_name = self.tmp_file_path(id);
         if use_direct_io {
             let mut writer =
@@ -527,25 +532,32 @@ impl EngineCore {
         } else {
             let mut file = std::fs::File::create(&tmp_file_name)
                 .table_ctx(id, "write_local_file.create_tmp")?;
-            let mut start_off = 0;
-            let write_batch_size = 256 * 1024;
-            while start_off < data.len() {
-                self.rate_limiter
-                    .request(IoType::Compaction, IoOp::Write, write_batch_size);
-                let end_off = std::cmp::min(start_off + write_batch_size, data.len());
-                file.write_all(&data[start_off..end_off])
-                    .table_ctx(id, "write_local_file.write_tmp")?;
-                start_off = end_off;
+            let synced_data = file_system::write_all_with_rate_limiter(
+                &mut file,
+                data.chunk(),
+                &self.rate_limiter,
+                256 * 1024,
+            )
+            .table_ctx(id, "write_local_file.write_tmp")?;
+            if synced_data < data.len() {
+                file.sync_data()
+                    .table_ctx(id, "write_local_file.sync_tmp")?;
             }
-            file.sync_data()
-                .table_ctx(id, "write_local_file.sync_tmp")?;
         }
+        let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        let end_time = Instant::now_coarse();
+        let takes_msg = format!(
+            "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
+            end_time.saturating_duration_since(start_time),
+            rename_time.saturating_duration_since(start_time),
+            end_time.saturating_duration_since(rename_time)
+        );
         info!(
             "write local file {} size: {} takes {:?}",
             id,
             data.len(),
-            start.saturating_elapsed()
+            takes_msg
         );
         Ok(())
     }
@@ -651,6 +663,7 @@ impl EngineCore {
             FileType::Columnar => self.local_columnar_file_path(file_id),
             FileType::TxnChunk => panic!("TxnChunk files are managed by TxnChunkManager"),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
+            FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
         }
     }
 
@@ -672,6 +685,12 @@ impl EngineCore {
 
     pub(crate) fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
         self.opts.local_dir.join(new_vector_index_filename(file_id))
+    }
+
+    pub(crate) fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
+        self.opts
+            .local_dir
+            .join(new_encryption_dict_filename(file_id))
     }
 
     fn tmp_file_path(&self, file_id: u64) -> PathBuf {
