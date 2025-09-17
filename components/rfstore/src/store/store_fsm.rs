@@ -166,7 +166,7 @@ impl RaftBatchSystem {
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
         };
-        let mut region_peers = self.load_peers(&ctx, &mut *store_meta.lock().unwrap())?;
+        let mut region_peers = self.load_peers(&ctx, &mut store_meta.lock().unwrap())?;
         let readers = store_meta.lock().unwrap().readers.clone();
         for peer_fsm in &region_peers {
             let peer = peer_fsm.get_peer();
@@ -419,7 +419,7 @@ impl StoreMeta {
             .insert(region_id, ReadDelegate::from_peer(peer));
         peer.set_region(
             self.cop_host.as_ref().unwrap(),
-            &mut *self.readers.get_mut(&region.id).unwrap(),
+            &mut self.readers.get_mut(&region.id).unwrap(),
             region,
             reason,
         );
@@ -1973,7 +1973,7 @@ impl<'a> StoreMsgHandler<'a> {
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let ctx = &mut self.ctx.raft_ctx;
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, ctx);
-        handler.on_check_merge(&mut *store_meta);
+        handler.on_check_merge(&mut store_meta);
     }
 
     fn on_commit_merge_result(&mut self, merge_index: u64, region: Region, source: Region) {

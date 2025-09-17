@@ -12,12 +12,12 @@ use pd_client::PdClient;
 use raft::eraftpb::MessageType;
 use test_pd_client::PdClientExt;
 use test_raftstore::*;
-use tikv::server::DEFAULT_CLUSTER_ID;
+
 use tikv_util::{config::ReadableDuration, HandyRwLock};
 use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
-    new_event_feed, new_event_feed_v2, CloudTestSuiteBuilder, TestSuite, TestSuiteBuilder,
+    new_event_feed, new_event_feed_v2, CloudTestSuiteBuilder, TestSuite,
 };
 
 #[test]
@@ -1707,7 +1707,7 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
     suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 10.into(), 10.into());
     // Current implementation emits an empty entry when encountering a `pessimistic`
     // lock...
-    let mut events = receive_event(false).events.to_vec();
+    let _events = receive_event(false).events.to_vec();
     let mut events = receive_event(false).events.to_vec();
     match events.remove(0).event.unwrap() {
         Event_oneof_event::Entries(mut es) => {
@@ -1775,7 +1775,7 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
     suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 20.into(), 20.into());
     // Current implementation emits an empty entry when encountering a `pessimistic`
     // lock...
-    let mut events = receive_event(false).events.to_vec();
+    let _events = receive_event(false).events.to_vec();
     let mut events = receive_event(false).events.to_vec();
     match events.remove(0).event.unwrap() {
         Event_oneof_event::Entries(mut es) => {

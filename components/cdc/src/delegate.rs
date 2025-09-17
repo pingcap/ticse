@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvproto::{
@@ -44,7 +44,7 @@ use crate::{
     endpoint::Advance,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
-    service::{Conn, ConnId, RequestId},
+    service::{ConnId, RequestId},
     txn_source::TxnSource,
     Error, Result,
 };

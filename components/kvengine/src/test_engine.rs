@@ -1,12 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     env,
     iter::Iterator,
     ops::Deref,
     path::Path,
-    rc::Rc,
     sync::{atomic::AtomicU64, Arc},
     thread,
     time::Duration,

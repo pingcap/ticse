@@ -11,11 +11,7 @@ use std::{
 use crossbeam::atomic::AtomicCell;
 use engine_rocks::{ReadPerfContext, ReadPerfInstant};
 use fail::fail_point;
-use kvproto::{
-    cdcpb::ChangeDataRequestKvApi,
-    kvrpcpb::ExtraOp as TxnExtraOp,
-    metapb::{Region, RegionEpoch},
-};
+use kvproto::metapb::{Region, RegionEpoch};
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use rfstore::{
     router::CdcHandle,
@@ -32,7 +28,7 @@ use tikv::storage::{
 use tikv_util::{
     box_err, debug, defer, error, info,
     sys::inspector::{self_thread_inspector, ThreadInspector},
-    time::{duration_to_sec, Instant, Limiter},
+    time::{Instant, Limiter},
     warn,
     worker::Scheduler,
 };
@@ -224,7 +220,7 @@ impl Initializer {
         }
         if self.observed_range.end_key_encoded.is_empty()
             || self.observed_range.end_key_encoded.as_encoded() >= &region.end_key
-            && !region.end_key.is_empty()
+                && !region.end_key.is_empty()
         {
             end_key = Key::from_encoded_slice(&region.end_key);
         } else {
@@ -510,7 +506,7 @@ mod tests {
     use engine_traits::{MiscExt, CF_DEFAULT, CF_WRITE};
     use futures::{executor::block_on, StreamExt};
     use kvproto::{
-        cdcpb::{EventLogType, Event_oneof_event},
+        cdcpb::{ChangeDataRequestKvApi, EventLogType, Event_oneof_event},
         errorpb::Error as ErrorHeader,
     };
     use raftstore::coprocessor::ObserveHandle;
@@ -626,7 +622,7 @@ mod tests {
             Key::from_raw(&api_v2_key(&[b'k', 0])).into_encoded(),
             Key::from_raw(&api_v2_key(&[b'k', 90])).into_encoded(),
         )
-            .unwrap();
+        .unwrap();
 
         // Pessimistic locks should not be tracked
         for i in 1..=10 {

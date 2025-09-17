@@ -11,14 +11,14 @@ use causal_ts::CausalTsProvider;
 use cdc::{recv_timeout, CdcObserver, Delegate, Task, Validate};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
-use engine_rocks::RocksEngine;
+
 use futures::executor::block_on;
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
     Environment, MetadataBuilder,
 };
 use kvproto::{
-    cdcpb::{create_change_data, ChangeDataClient, ChangeDataEvent, ChangeDataRequest},
+    cdcpb::{ChangeDataClient, ChangeDataEvent, ChangeDataRequest},
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
     metapb::RegionEpoch,
     tikvpb::TikvClient,
@@ -31,16 +31,14 @@ use test_cloud_server::{alloc_node_id_vec, ServerClusterExt};
 use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
 use tikv::{
-    config::{CdcConfig, ResolvedTsConfig, TikvConfig},
-    server::DEFAULT_CLUSTER_ID,
+    config::{CdcConfig, TikvConfig},
 };
 use tikv_util::{
     config::ReadableDuration,
-    memory::MemoryQuota,
-    worker::{Builder, LazyWorker, Runnable, Scheduler},
+    worker::{Runnable, Scheduler},
     HandyRwLock,
 };
-use txn_types::{Key, TimeStamp};
+use txn_types::{TimeStamp};
 static INIT: Once = Once::new();
 
 pub fn init() {
@@ -143,6 +141,12 @@ pub struct CloudTestSuiteBuilder {
     cfg_fun: Box<dyn Fn(u16, &mut TikvConfig)>,
     num_nodes: usize,
     after_cluster_bootstraped: Vec<Box<dyn Fn(&mut ServerClusterExt)>>,
+}
+
+impl Default for CloudTestSuiteBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CloudTestSuiteBuilder {
@@ -409,7 +413,7 @@ impl TestCluster {
                 loop {
                     let cur_leader = block_on(pdc.get_region_leader_by_id(region_id)).unwrap();
 
-                    if let Some((ref region, ref cur_leader)) = cur_leader {
+                    if let Some((ref _region, ref cur_leader)) = cur_leader {
                         if cur_leader.get_id() == leader.get_id()
                             && cur_leader.get_store_id() == leader.get_store_id()
                         {
@@ -432,7 +436,7 @@ impl TestCluster {
     pub fn api_version(&self) -> ApiVersion {
         match self {
             TestCluster::Tikv(c) => c.cfg.storage.api_version(),
-            TestCluster::CloudEngine(c) => ApiVersion::V2,
+            TestCluster::CloudEngine(_c) => ApiVersion::V2,
         }
     }
 

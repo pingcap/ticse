@@ -4,13 +4,12 @@ use std::{
     cmp::min,
     collections::HashMap,
     fmt,
-    marker::PhantomData,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::KvEngine;
+
 use futures::channel::oneshot::{Receiver, Sender, channel};
 use grpcio::Environment;
 use kvproto::{kvrpcpb::LeaderInfo, metapb::Region, raft_cmdpb::AdminCmdType};
@@ -870,7 +869,7 @@ where
         if regions.is_empty() {
             return;
         }
-        let now = tikv_util::time::Instant::now_coarse();
+        let _now = tikv_util::time::Instant::now_coarse();
         for region_id in regions.iter() {
             if let Some(observe_region) = self.regions.get_mut(region_id) {
                 if let ResolverStatus::Ready = observe_region.resolver_status {

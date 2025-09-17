@@ -1332,7 +1332,6 @@ pub mod tests {
         cdc_handle: MockCdcRaftRouter,
         task_rx: ReceiverWrapper<Task>,
         raft_rx: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
-        store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
     }
 
