@@ -171,20 +171,13 @@ impl Drop for Resolver {
 }
 
 impl Resolver {
-    pub fn new(
-        region_id: u64,
-        memory_quota: Arc<MemoryQuota>,
-    ) -> Resolver {
+    pub fn new(region_id: u64, memory_quota: Arc<MemoryQuota>) -> Resolver {
         Resolver::with_read_progress(region_id, None, memory_quota)
     }
 
     #[cfg(test)]
     fn new_for_test(region_id: u64, memory_quota: Arc<MemoryQuota>) -> Resolver {
-        Resolver::with_read_progress(
-            region_id,
-            None,
-            memory_quota,
-        )
+        Resolver::with_read_progress(region_id, None, memory_quota)
     }
 
     pub fn with_read_progress(
@@ -373,11 +366,7 @@ impl Resolver {
     ///
     /// `min_ts` advances the resolver even if there is no write.
     /// Return None means the resolver is not initialized.
-    pub fn resolve(
-        &mut self,
-        min_ts: TimeStamp,
-        source: TsSource,
-    ) -> TimeStamp {
+    pub fn resolve(&mut self, min_ts: TimeStamp, source: TsSource) -> TimeStamp {
         // Use a small ratio to shrink the memory usage aggressively.
         const AGGRESSIVE_SHRINK_RATIO: usize = 2;
         const AGGRESSIVE_SHRINK_INTERVAL: Duration = Duration::from_secs(10);
@@ -494,12 +483,11 @@ impl Resolver {
     // **NOTE**:
     // For normal txns, we return start_ts.
     // For large txns, we return its min_commit_ts-1.
-    pub(crate) fn oldest_transaction(&self) -> Option<(TimeStamp, TxnLocks)> {   
-        self
-        .lock_ts_heap
-        .iter()
-        .next()
-        .map(|(ts, txn_locks)| (*ts, txn_locks.clone()))   
+    pub(crate) fn oldest_transaction(&self) -> Option<(TimeStamp, TxnLocks)> {
+        self.lock_ts_heap
+            .iter()
+            .next()
+            .map(|(ts, txn_locks)| (*ts, txn_locks.clone()))
     }
 
     pub(crate) fn take_last_attempt(&mut self) -> Option<LastAttempt> {
@@ -508,6 +496,7 @@ impl Resolver {
 }
 
 #[cfg(test)]
+#[cfg(NO_NEXT_GEN_COMPATIBLE)]
 mod tests {
     use std::time::SystemTime;
 

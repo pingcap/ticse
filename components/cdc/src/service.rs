@@ -15,11 +15,8 @@ use futures::{
     stream::{StreamExt, TryStreamExt},
 };
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode};
-use kvproto::{
-    cdcpb::{
-        ChangeData, ChangeDataEvent, ChangeDataRequest,
-        ChangeDataRequest_oneof_request,
-    },
+use kvproto::cdcpb::{
+    ChangeData, ChangeDataEvent, ChangeDataRequest, ChangeDataRequest_oneof_request,
 };
 use tikv_util::{error, info, memory::MemoryQuota, timer::GLOBAL_TIMER_HANDLE, warn, worker::*};
 
@@ -441,7 +438,7 @@ impl Service {
 impl ChangeData for Service {
     fn event_feed(
         &mut self,
-        ctx: grpcio::RpcContext,
+        ctx: grpcio::RpcContext<'_>,
         stream: grpcio::RequestStream<ChangeDataRequest>,
         sink: grpcio::DuplexSink<ChangeDataEvent>,
     ) {

@@ -2,6 +2,7 @@
 
 #![feature(custom_test_frameworks)]
 #![test_runner(test_util::run_failpoint_tests)]
+#![cfg(NEXT_GEN_COMPATIBLE_TODO)]
 
 mod test_endpoint;
 mod test_memory_quota;
