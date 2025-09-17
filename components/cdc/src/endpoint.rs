@@ -632,8 +632,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     conn.iter_downstreams(|_, region_id, downstream_id, _| {
                         self.deregister_downstream(region_id, downstream_id, None);
                     });
-                } else {
-                    info!("cdc connection already deregistered"; "conn_id" => ?conn_id);
+                    info!("cdc connection deregistered"; "conn_id" => ?conn_id);
                 }
             }
             Deregister::Request {
@@ -645,9 +644,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                         let err = Some(Error::Other("region not found".into()));
                         self.deregister_downstream(region_id, downstream, err);
                     }
-                } else {
-                    info!("cdc connection already deregistered for request deregister"; 
-                    "request_id" => ?request_id, "conn_id" => ?conn_id);
                 }
             }
             Deregister::Region {
@@ -660,9 +656,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                         let err = Some(Error::Other("region not found".into()));
                         self.deregister_downstream(region_id, downstream, err);
                     }
-                } else {
-                    info!("cdc connection already deregistered for region deregister";
-                      "request_id" => ?request_id, "region_id" => region_id, "conn_id" => ?conn_id);
                 }
             }
             Deregister::Downstream {
@@ -811,14 +804,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             }
         };
 
-        let observe_id = delegate.handle.id;
-        info!("cdc register region";
-            "region_id" => region_id,
-            "conn_id" => ?conn.get_id(),
-            "req_id" => ?request_id,
-            "observe_id" => ?observe_id,
-            "downstream_id" => ?downstream_id);
-
         let observed_range = downstream.observed_range.clone();
         let downstream_state = downstream.get_state();
         let sched = self.scheduler.clone();
@@ -833,6 +818,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             }
             return;
         }
+
+        let observe_id = delegate.handle.id;
         if is_new_delegate {
             // The region has never been registered.
             // Subscribe the change events of the region.
@@ -891,6 +878,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             }
             drop(release_scan_task_counter);
         });
+        info!("cdc register region"; "observe_id" => ?observe_id, "downstream_id" => ?downstream_id,
+            "region_id" => region_id, "req_id" => ?request_id, "conn_id" => ?conn.get_id());
     }
 
     pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
@@ -1080,7 +1069,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     Ok(_) | Err(ScheduleError::Stopped(_)) => (),
                     // Must schedule `MinTS` event otherwise resolved ts can not
                     // advance normally.
-                    Err(err) => panic!("failed to schedule min ts event, error: {:?}", err),
+                    Err(err) => panic!("cdc failed to schedule min ts event, error: {:?}", err),
                 }
             }
         };
@@ -1187,7 +1176,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
 
 impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer for Endpoint<T, S> {
     fn on_timeout(&mut self) {
-        CDC_ENDPOINT_PENDING_TASKS.set(self.scheduler.pending_tasks() as _);
         CDC_CAPTURED_REGION_COUNT.set(self.capture_regions.len() as i64);
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["unresolved"])

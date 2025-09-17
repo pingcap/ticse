@@ -10,10 +10,7 @@ use std::{
 
 use collections::{HashMap, HashMapEntry};
 use crossbeam::atomic::AtomicCell;
-use futures::{
-    compat::Stream01CompatExt,
-    stream::{StreamExt, TryStreamExt},
-};
+use futures::{compat::Stream01CompatExt, stream::{StreamExt, TryStreamExt}, SinkExt};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode};
 use kvproto::cdcpb::{
     ChangeData, ChangeDataEvent, ChangeDataRequest, ChangeDataRequest_oneof_request,
@@ -31,7 +28,6 @@ static CONNECTION_ID_ALLOC: AtomicUsize = AtomicUsize::new(0);
 
 // CDC connection monitoring constants in seconds
 const CDC_WATCHDOG_CHECK_INTERVAL_SECS: u64 = 2;
-const CDC_IDLE_WARNING_THRESHOLD_SECS: u64 = 60;
 const CDC_IDLE_DEREGISTER_THRESHOLD_SECS: u64 = 60 * 20; // 20 minutes
 const CDC_MEMORY_QUOTA_ABORT_THRESHOLD: f64 = 0.999;
 
@@ -279,11 +275,11 @@ impl Service {
 
         if let Err(e) = self.scheduler.schedule(Task::OpenConn { conn }) {
             let peer = ctx.peer();
-            error!("cdc connection initiate failed"; "downstream" => ?peer, "error" => ?e);
+            error!("cdc connection initiate failed"; "error" => ?e, "downstream" => ?peer, "conn_id" => ?conn_id);
             ctx.spawn(async move {
                 let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", e));
                 if let Err(e) = sink.fail(status).await {
-                    error!("cdc failed to send error"; "downstream" => ?peer, "error" => ?e);
+                    error!("cdc failed to send error"; "error" => ?e, "downstream" => ?peer, "conn_id" => ?conn_id);
                 }
             });
             return;
@@ -338,8 +334,13 @@ impl Service {
                 result = event_drain.forward(&mut sink, Some(&last_flush_time_for_forward)) => {
                     if let Err(e) = result {
                         warn!("cdc send failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
+                        let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN,  format!("{:?}", e));
+                        sink.fail(status).await.unwrap_or_else(|e| {
+                            error!("cdc failed to send error"; "error" => ?e, "conn_id" => ?conn_id);
+                        });
                     } else {
                         info!("cdc send closed"; "downstream" => peer, "conn_id" => ?conn_id);
+                        let _ = sink.close().await;
                     }
                     // Send signal when eventDrain.forward exits
                     let _ = forward_exit_tx.send(());
@@ -390,15 +391,6 @@ impl Service {
                     }
                     _ = interval.next() => {
                         let elapsed = last_flush_time.load().elapsed();
-
-                        // Check if last flush was more than the warning threshold
-                        if elapsed > Duration::from_secs(CDC_IDLE_WARNING_THRESHOLD_SECS) {
-                            warn!("cdc connection idle too long";
-                                  "downstream" => peer.clone(),
-                                  "conn_id" => ?conn_id,
-                                  "seconds_since_last_flush" => elapsed.as_secs());
-                        }
-
                         let _idle_threshold = CDC_IDLE_DEREGISTER_THRESHOLD_SECS;
 
                         #[cfg(feature = "failpoints")]

@@ -364,7 +364,7 @@ pub struct Drain {
 }
 
 impl<'a> Drain {
-    pub fn drain(&'a mut self) -> impl Stream<Item = (CdcEvent, usize)> + 'a {
+    pub fn drain(&'a mut self) -> impl Stream<Item=(CdcEvent, usize)> + 'a {
         let observed = (&mut self.unbounded_receiver).map(|x| (x.created, x.event, x.size));
         let scaned = (&mut self.bounded_receiver).filter_map(|x| {
             if x.truncated.load(Ordering::Acquire) {
@@ -375,7 +375,7 @@ impl<'a> Drain {
         });
 
         stream::select(scaned, observed).map(|(start, mut event, size)| {
-            CDC_EVENTS_PENDING_DURATION.observe(start.saturating_elapsed_secs() * 1000.0);
+            CDC_EVENTS_PENDING_DURATION.observe(start.saturating_elapsed_secs());
             if let CdcEvent::Barrier(ref mut barrier) = event {
                 if let Some(barrier) = barrier.take() {
                     // Unset barrier when it is received.
@@ -394,7 +394,7 @@ impl<'a> Drain {
         last_flush_time: Option<&crossbeam::atomic::AtomicCell<std::time::Instant>>,
     ) -> Result<(), E>
     where
-        S: futures::Sink<(ChangeDataEvent, WriteFlags), Error = E> + Unpin,
+        S: futures::Sink<(ChangeDataEvent, WriteFlags), Error=E> + Unpin,
     {
         let total_event_bytes = CDC_GRPC_ACCUMULATE_MESSAGE_BYTES.with_label_values(&["event"]);
         let total_resolved_ts_bytes =
@@ -454,6 +454,7 @@ impl Drop for Drain {
         self.unbounded_receiver.close();
         let start = Instant::now();
         let mut total_bytes = 0;
+        let conn_id = self.conn_id;
         let mut drain = Box::pin(async move {
             let conn_id = self.conn_id;
             let memory_quota = self.memory_quota.clone();
@@ -462,13 +463,13 @@ impl Drop for Drain {
                 total_bytes += bytes;
             }
             memory_quota.free(total_bytes);
-            info!("drop Drain finished, free memory"; "conn_id" => ?conn_id,
-                "freed_bytes" => total_bytes, "inuse_bytes" => memory_quota.in_use());
+            info!("cdc drop Drain finished, free memory"; "freed_bytes" => total_bytes,
+                "inuse_bytes" => memory_quota.in_use(), "conn_id" => ?conn_id);
         });
         block_on(&mut drain);
         let takes = start.saturating_elapsed();
         if takes >= Duration::from_millis(200) {
-            warn!("drop Drain too slow"; "takes" => ?takes);
+            warn!("cdc drop Drain too slow"; "takes" => ?takes, "conn_id" => ?conn_id);
         }
     }
 }
@@ -476,7 +477,7 @@ impl Drop for Drain {
 #[allow(clippy::result_unit_err)]
 pub fn recv_timeout<S, I>(s: &mut S, dur: std::time::Duration) -> Result<Option<I>, ()>
 where
-    S: Stream<Item = I> + Unpin,
+    S: Stream<Item=I> + Unpin,
 {
     block_on_timeout(s.next(), dur)
 }
@@ -553,13 +554,13 @@ mod tests {
         send(CdcEvent::Barrier(Some(Box::new(move |()| {
             btx1.send(()).unwrap();
         }))))
-        .unwrap();
+            .unwrap();
         send(CdcEvent::ResolvedTs(Default::default())).unwrap();
         let (btx2, brx2) = mpsc::channel();
         send(CdcEvent::Barrier(Some(Box::new(move |()| {
             btx2.send(()).unwrap();
         }))))
-        .unwrap();
+            .unwrap();
 
         let mut drain = rx.drain();
         brx1.recv_timeout(Duration::from_millis(100)).unwrap_err();
