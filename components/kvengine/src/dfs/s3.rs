@@ -127,6 +127,9 @@ pub struct S3FsCore {
     prefix: String,
     runtime: tokio::runtime::Runtime,
     virtual_host: bool,
+    // `rusoto` uses https by default, but cse uses http as default protocol.
+    // this marker indicates the original endpoint has no protocol hence http should be used.
+    use_http: bool,
 }
 
 type RusotoProvider = Arc<dyn rusoto_credential::ProvideAwsCredentials + Send + Sync>;
@@ -217,7 +220,7 @@ impl S3FsCore {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
         let endpoint = if endpoint.is_empty() {
-            format!("https://s3.{}.amazonaws.com", region.as_str())
+            format!("http://s3.{}.amazonaws.com", region.as_str())
         } else {
             endpoint
         };
@@ -253,7 +256,6 @@ impl S3FsCore {
         } else {
             no_schema_endpoint.to_string()
         };
-        info!("hostname {:}, virtual {}", hostname, virtual_host);
 
         let aws_s3c = {
             let aws_client = aws::new_http_client();
@@ -299,6 +301,7 @@ impl S3FsCore {
         if prefix.is_empty() {
             prefix.push_str("default")
         }
+        let use_http = !endpoint.starts_with("https://");
         let region = Region::Custom {
             name: region,
             endpoint,
@@ -312,6 +315,7 @@ impl S3FsCore {
             prefix,
             runtime,
             virtual_host,
+            use_http,
         }
     }
 
@@ -732,7 +736,11 @@ impl S3FsCore {
         } else {
             format!("/{}/{}", &self.bucket, key)
         };
-        SignedRequest::new(method, "s3", &self.region, &path)
+        let mut req = SignedRequest::new(method, "s3", &self.region, &path);
+        if self.use_http {
+            req.scheme = Some("http".to_string());
+        }
+        req
     }
 
     fn new_tagging_request(&self, method: &str, key: &str) -> SignedRequest {
