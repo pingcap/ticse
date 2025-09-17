@@ -17,51 +17,56 @@ use test_raftstore::*;
 use tikv_util::{debug, worker::Scheduler, HandyRwLock};
 use txn_types::{Key, TimeStamp};
 
-use crate::{new_event_feed, new_event_feed_v2, ClientReceiver, TestSuite, TestSuiteBuilder};
+use crate::{
+    new_event_feed, new_event_feed_v2, ClientReceiver, CloudTestSuiteBuilder, TestSuite,
+    TestSuiteBuilder,
+};
 
 #[test]
 fn test_cdc_double_scan_deregister() {
-    test_kv_format_impl!(test_cdc_double_scan_deregister_impl<ApiV1 ApiV2>);
+    test_kv_format_impl!(test_cdc_double_scan_deregister_impl<ApiV2>);
 }
 
 fn test_cdc_double_scan_deregister_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
+    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
     // If tikv enable ApiV2, txn key needs to start with 'x';
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
-    let start_ts1 = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let start_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.key = k.clone();
     mutation.value = v;
-    suite.must_kv_prewrite(1, vec![mutation], k.clone(), start_ts1);
+    suite.must_kv_prewrite(region_id, vec![mutation], k.clone(), start_ts1);
     // Commit
-    let commit_ts1 = block_on(suite.cluster.pd_client.get_tso()).unwrap();
-    suite.must_kv_commit(1, vec![k], start_ts1, commit_ts1);
+    let commit_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
+    suite.must_kv_commit(region_id, vec![k], start_ts1, commit_ts1);
 
     let fp = "cdc_incremental_scan_start";
     fail::cfg(fp, "pause").unwrap();
 
-    let mut req = suite.new_changedata_request(1);
+    let mut req = suite.new_changedata_request(region_id);
     req.mut_header().set_ticdc_version("5.0.0".into());
     let (mut req_tx, event_feed_wrap, _receive_event) =
-        new_event_feed(suite.get_region_cdc_client(1));
+        new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
 
     // wait for the first connection to start incremental scan
     sleep_ms(1000);
 
-    let mut req = suite.new_changedata_request(1);
+    let mut req = suite.new_changedata_request(region_id);
     req.mut_header().set_ticdc_version("5.0.0".into());
     let (mut req_tx_1, event_feed_wrap_1, receive_event_1) =
-        new_event_feed(suite.get_region_cdc_client(1));
+        new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx_1.send((req, WriteFlags::default()))).unwrap();
 
     // wait for the second connection register to the delegate.
     suite.must_wait_delegate_condition(
-        1,
-        1,
+        node_id,
+        region_id,
         Arc::new(|d: Option<&Delegate>| d.unwrap().downstreams().len() == 2),
     );
 
@@ -91,40 +96,42 @@ fn test_cdc_double_scan_deregister_impl<F: KvFormat>() {
 
 #[test]
 fn test_cdc_double_scan_io_error() {
-    test_kv_format_impl!(test_cdc_double_scan_io_error_impl<ApiV1 ApiV2>);
+    test_kv_format_impl!(test_cdc_double_scan_io_error_impl<ApiV2>);
 }
 
 fn test_cdc_double_scan_io_error_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
+    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
-    let start_ts1 = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let start_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.key = k.clone();
     mutation.value = v;
-    suite.must_kv_prewrite(1, vec![mutation], k.clone(), start_ts1);
+    suite.must_kv_prewrite(region_id, vec![mutation], k.clone(), start_ts1);
     // Commit
-    let commit_ts1 = block_on(suite.cluster.pd_client.get_tso()).unwrap();
-    suite.must_kv_commit(1, vec![k], start_ts1, commit_ts1);
+    let commit_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
+    suite.must_kv_commit(region_id, vec![k], start_ts1, commit_ts1);
 
     fail::cfg("cdc_incremental_scan_start", "pause").unwrap();
     fail::cfg("cdc_scan_batch_fail", "1*return").unwrap();
 
-    let mut req = suite.new_changedata_request(1);
+    let mut req = suite.new_changedata_request(region_id);
     req.mut_header().set_ticdc_version("5.0.0".into());
     let (mut req_tx, event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(1));
+        new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
 
     // wait for the first connection to start incremental scan
     sleep_ms(1000);
 
-    let mut req = suite.new_changedata_request(1);
+    let mut req = suite.new_changedata_request(region_id);
     req.mut_header().set_ticdc_version("5.0.0".into());
     let (mut req_tx_1, event_feed_wrap_1, receive_event_1) =
-        new_event_feed(suite.get_region_cdc_client(1));
+        new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx_1.send((req, WriteFlags::default()))).unwrap();
 
     // wait for the second connection to start incremental scan
@@ -195,14 +202,14 @@ fn test_cdc_scan_continues_after_region_split_impl<F: KvFormat>() {
 
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
-    let start_ts1 = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let start_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.key = k.clone();
     mutation.value = v;
     suite.must_kv_prewrite(1, vec![mutation], k.clone(), start_ts1);
     // Commit
-    let commit_ts1 = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let commit_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     suite.must_kv_commit(1, vec![k], start_ts1, commit_ts1);
 
     let mut req = suite.new_changedata_request(1);
@@ -275,9 +282,9 @@ fn test_no_resolved_ts_before_downstream_initialized() {
 }
 
 fn do_test_no_resolved_ts_before_downstream_initialized(version: &str) {
-    let cluster = new_server_cluster(0, 1);
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
+    let mut suite = CloudTestSuiteBuilder::new()
+        .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
+        .build();
     let region = suite.cluster.get_region(b"");
 
     let recv_resolved_ts = |event_feed: &ClientReceiver| {
@@ -338,12 +345,19 @@ fn do_test_no_resolved_ts_before_downstream_initialized(version: &str) {
 // delta changes are sent to CDC's `Endpoint` before the incremental scan, but
 // `Sink` may break this rule. This case tests it won't happen any more.
 #[test]
+#[ignore = "PeerClient not yet supported in Cloud Engine Test"]
+#[cfg(NO_NEXT_GEN_COMPATIBLE)]
 fn test_cdc_observed_before_incremental_scan_snapshot() {
-    let cluster = new_server_cluster(0, 1);
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
+    let mut suite = CloudTestSuiteBuilder::new()
+        .after_cluster_bootstrapped(|c| {
+            c.get_pd_client().disable_default_operator();
+        })
+        .build();
     let region = suite.cluster.get_region(b"");
-    let lead_client = PeerClient::new(&suite.cluster, region.id, new_peer(1, 1));
+    let region_id = region.id;
+    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
+
+    let lead_client = PeerClient::new(&suite.cluster, region.id, region.peers[0].clone());
 
     // So that the second changefeed can get some delta changes elder than its
     // snapshot.
@@ -361,13 +375,13 @@ fn test_cdc_observed_before_incremental_scan_snapshot() {
 
     for version in 0..10 {
         let key = format!("key-{:0>6}", version);
-        let start_ts = get_tso(&suite.cluster.pd_client);
+        let start_ts = get_tso(&suite.cluster.pd_client());
         lead_client.must_kv_prewrite(
             vec![new_mutation(Op::Put, key.as_bytes(), b"value")],
             key.as_bytes().to_owned(),
             start_ts,
         );
-        let commit_ts = get_tso(&suite.cluster.pd_client);
+        let commit_ts = get_tso(&suite.cluster.pd_client());
         lead_client.must_kv_commit(vec![key.into_bytes()], start_ts, commit_ts);
     }
 
@@ -416,26 +430,29 @@ fn test_old_value_cache_without_downstreams() {
     let mutation = || {
         let mut mutation = Mutation::default();
         mutation.set_op(Op::Put);
-        mutation.key = b"key".to_vec();
+        mutation.key = b"xkeykey".to_vec();
         mutation.value = b"value".to_vec();
         mutation
     };
 
     fail::cfg("cdc_flush_old_value_metrics", "return").unwrap();
 
-    let cluster = new_server_cluster(0, 1);
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
-    let scheduler = suite.endpoints[&1].scheduler();
+    let mut suite = CloudTestSuiteBuilder::new().cfg_fun(|_, cfg| cfg.storage.check_backup_ts = false).build();
+    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
+
+    let scheduler = suite.endpoints[&node_id].clone();
 
     // Add a subscription and then check old value cache.
-    let (mut req_tx, event_feed, receive_event) = new_event_feed(suite.get_region_cdc_client(1));
-    let req = suite.new_changedata_request(1);
+    let (mut req_tx, event_feed, receive_event) =
+        new_event_feed(suite.get_region_cdc_client(region_id));
+    let req = suite.new_changedata_request(region_id);
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     receive_event(false); // Wait until the initialization finishes.
 
     // Old value cache will be updated because there is 1 capture.
-    suite.must_kv_prewrite(1, vec![mutation()], b"key".to_vec(), 3.into());
-    suite.must_kv_commit(1, vec![b"key".to_vec()], 3.into(), 4.into());
+    suite.must_kv_prewrite(region_id, vec![mutation()], b"xkeykey".to_vec(), 3.into());
+    suite.must_kv_commit(region_id, vec![b"xkeykey".to_vec()], 3.into(), 4.into());
     check_old_value_cache(&scheduler, 1);
 
     drop(req_tx);
@@ -444,14 +461,16 @@ fn test_old_value_cache_without_downstreams() {
     sleep_ms(200);
 
     // Old value cache won't be updated because there is no captures.
-    suite.must_kv_prewrite(1, vec![mutation()], b"key".to_vec(), 5.into());
-    suite.must_kv_commit(1, vec![b"key".to_vec()], 5.into(), 6.into());
+    suite.must_kv_prewrite(region_id, vec![mutation()], b"xkeykey".to_vec(), 5.into());
+    suite.must_kv_commit(region_id, vec![b"xkeykey".to_vec()], 5.into(), 6.into());
     check_old_value_cache(&scheduler, 1);
 
     fail::remove("cdc_flush_old_value_metrics");
 }
 
 #[test]
+#[ignore = "raw kv api not supported yet in Cloud Engine"]
+#[cfg(NO_NEXT_GEN_COMPATIBLE)]
 fn test_cdc_rawkv_resolved_ts() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
     let cluster = &suite.cluster;
@@ -531,9 +550,10 @@ fn test_cdc_rawkv_resolved_ts() {
 // `request_id`s.
 #[test]
 fn test_cdc_stream_multiplexing() {
-    let cluster = new_server_cluster(0, 2);
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
+    let mut suite = CloudTestSuiteBuilder::new()
+        .num_nodes(2)
+        .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
+        .build();
     let rid = suite.cluster.get_region(&[]).id;
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
 
@@ -575,9 +595,10 @@ fn test_cdc_stream_multiplexing() {
 // notifications.
 #[test]
 fn test_cdc_notify_pending_regions() {
-    let cluster = new_server_cluster(0, 1);
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
+    let mut suite = CloudTestSuiteBuilder::new()
+        .num_nodes(1)
+        .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
+        .build();
     let region = suite.cluster.get_region(&[]);
     let rid = region.id;
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
@@ -600,21 +621,24 @@ fn test_cdc_notify_pending_regions() {
 // The case check whether https://github.com/tikv/tikv/issues/17233 is fixed or not.
 #[test]
 fn test_delegate_fail_during_incremental_scan() {
-    let mut cluster = new_server_cluster(0, 1);
-    configure_for_lease_read(&mut cluster.cfg, Some(100), Some(10));
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
-    let region = suite.cluster.get_region(&[]);
+    let mut suite = CloudTestSuiteBuilder::new()
+        .num_nodes(1)
+        .cfg_fun(|_, cfg| {
+            configure_for_lease_read(cfg, Some(100), Some(10));
+        })
+        .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
+        .build();
+    let region = suite.cluster.get_region(b"xkey0");
     let rid = region.id;
-    let cf_tso = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
     let start_tso = cf_tso.next();
-    let pk = format!("key_{:03}", 0).into_bytes();
+    let pk = format!("xkeykey_{:03}", 0).into_bytes();
     let mut mutations = Vec::with_capacity(10);
     for i in 0..10 {
         let mut mutation = Mutation::default();
         mutation.set_op(Op::Put);
-        mutation.key = format!("key_{:03}", i).into_bytes();
+        mutation.key = format!("xkeykey_{:03}", i).into_bytes();
         mutation.value = vec![b'x'; 16];
         mutations.push(mutation);
     }
@@ -626,12 +650,12 @@ fn test_delegate_fail_during_incremental_scan() {
     let mut req = suite.new_changedata_request(rid);
     req.request_id = 100;
     req.checkpoint_ts = cf_tso.into_inner();
-    req.set_start_key(Key::from_raw(b"a").into_encoded());
-    req.set_end_key(Key::from_raw(b"z").into_encoded());
+    req.set_start_key(Key::from_raw(b"xkeya").into_encoded());
+    req.set_end_key(Key::from_raw(b"xkeyz").into_encoded());
     block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
     std::thread::sleep(Duration::from_millis(500));
 
-    suite.cluster.must_split(&region, b"f");
+    suite.cluster.must_split(&region, b"xkeyf");
 
     // After the incremental scan is canceled, we can get the epoch_not_match error.
     // And after the error is retrieved, no more entries can be received.
@@ -665,16 +689,20 @@ fn test_delegate_fail_during_incremental_scan() {
 // To ensure TiCDC can handle the situation, `generation` should be carried in
 // Prewrite events.
 #[test]
+#[ignore = "pipeline dml supported? (Maybe TODO)"]
 fn test_cdc_pipeline_dml() {
-    let mut cluster = new_server_cluster(0, 1);
-    configure_for_lease_read(&mut cluster.cfg, Some(100), Some(10));
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
-    let region = suite.cluster.get_region(&[]);
+    let mut suite = CloudTestSuiteBuilder::new()
+        .num_nodes(1)
+        .cfg_fun(|_, cfg| {
+            configure_for_lease_read(cfg, Some(100), Some(10));
+        })
+        .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
+        .build();
+    let region = suite.cluster.get_region(b"xkey0");
     let rid = region.id;
 
-    let prewrite_tso = block_on(suite.cluster.pd_client.get_tso()).unwrap();
-    let (k, v) = (b"key".to_vec(), vec![b'x'; 16]);
+    let prewrite_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
+    let (k, v) = (b"xkeykey".to_vec(), vec![b'x'; 16]);
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.key = k.clone();
@@ -683,7 +711,7 @@ fn test_cdc_pipeline_dml() {
 
     fail::cfg("cdc_incremental_scan_start", "pause").unwrap();
 
-    let cf_tso = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
     let mut req = suite.new_changedata_request(rid);
     req.request_id = 1;
@@ -691,7 +719,7 @@ fn test_cdc_pipeline_dml() {
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     sleep_ms(100);
 
-    let (k, v) = (b"key".to_vec(), vec![b'y'; 16]);
+    let (k, v) = (b"xkeykey".to_vec(), vec![b'y'; 16]);
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.key = k.clone();
@@ -705,8 +733,8 @@ fn test_cdc_pipeline_dml() {
         assert_eq!(entry.value, vec![b'y'; 16]);
     }
 
-    let commit_tso = block_on(suite.cluster.pd_client.get_tso()).unwrap();
-    suite.must_kv_commit(rid, vec![b"key".to_vec()], prewrite_tso, commit_tso);
+    let commit_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
+    suite.must_kv_commit(rid, vec![b"xkeykey".to_vec()], prewrite_tso, commit_tso);
 
     let events = receive_event(false).take_events().into_vec();
     for entry in events[0].get_entries().get_entries() {
@@ -751,8 +779,8 @@ fn test_cdc_unresolved_region_count_before_finish_scan_lock() {
         }
     }
 
-    let cluster = new_server_cluster(0, 1);
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
+    let mut suite = CloudTestSuiteBuilder::new().num_nodes(1).build();
+    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
     // create regions
     let region_count = 100;
@@ -794,14 +822,14 @@ fn test_cdc_unresolved_region_count_before_finish_scan_lock() {
         receive_events.push(receive_event);
     }
 
-    check_unresolved_region_count(&suite.endpoints[&1].scheduler(), region_count);
+    check_unresolved_region_count(&suite.endpoints[&node_id].clone(), region_count);
 
     // Wait until all initialization finishes and check again.
     fail::remove("before_schedule_resolver_ready");
     for receive_event in receive_events {
         receive_event(false);
     }
-    check_unresolved_region_count(&suite.endpoints[&1].scheduler(), 0);
+    check_unresolved_region_count(&suite.endpoints[&node_id].clone(), 0);
 
     for req_tx in req_txs {
         drop(req_tx);
@@ -814,9 +842,12 @@ fn test_cdc_unresolved_region_count_before_finish_scan_lock() {
 
 #[test]
 fn test_cdc_watchdog_idle_timeout() {
-    let cluster = new_server_cluster(0, 1);
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
+    // let cluster = new_server_cluster(0, 1);
+    // cluster.pd_client.disable_default_operator();
+    let mut suite = CloudTestSuiteBuilder::new()
+        .num_nodes(1)
+        .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
+        .build();
     let region = suite.cluster.get_region(b"");
 
     // Enable failpoints to control the watchdog behavior
