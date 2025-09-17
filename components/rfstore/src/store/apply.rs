@@ -12,16 +12,16 @@ use std::{
     vec::Drain,
 };
 
-use api_version::{api_v2::is_whole_keyspace_range, ApiV2, KvFormat};
+use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    encode_extra_txn_status_key, encryption_key_from_shard_properties, get_shard_property, mvcc,
+    encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
     table::{memtable::WriteBatchEntry, InnerKey},
     util::PropertiesHelper,
-    ChangeSet, Engine, Shard, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
+    ChangeSet, Engine, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
     ENCRYPTION_META_KEY, EXTRA_CF, LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
     WRITE_CF,
 };
@@ -46,7 +46,7 @@ use raft::{
 };
 use raft_proto::eraftpb;
 use raftstore::{
-    coprocessor::{Cmd, CmdBatch, CmdObserveInfo, Coprocessor, CoprocessorHost, ObserveHandle},
+    coprocessor::{Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle},
     store::{
         fsm::{metrics::*, ChangeObserver, ObserverType},
         metrics::*,
@@ -1144,7 +1144,7 @@ impl Applier {
         // });
         let index = entry.get_index();
         let term = entry.get_term();
-        let (mut cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
+        let (cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
         let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
         self.handle_apply_result(ctx, resp, &result, true);
         match result {

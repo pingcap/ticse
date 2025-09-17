@@ -415,7 +415,7 @@ impl std::fmt::Debug for DeltaEntry {
             } => f
                 .debug_struct("Lock")
                 .field("lock", lock)
-                .field("raw_key", &log_wrappers::Value::key(&raw_key))
+                .field("raw_key", &log_wrappers::Value::key(raw_key))
                 .field("old_value", old_value)
                 .finish(),
         }

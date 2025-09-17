@@ -10,7 +10,6 @@ use kvproto::metapb;
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, backup::BackupType, common::send_request_to_store};
 use pd_client::PdClient;
-use raftstore::coprocessor::CoprocessorHost;
 use rand::Rng;
 use rfstore::store::{load_raft_engine_meta, ApplyContext};
 use security::{GetSecurityManager, SecurityManager};

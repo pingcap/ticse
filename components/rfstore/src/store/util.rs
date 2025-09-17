@@ -1,13 +1,12 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     fmt,
     fmt::{Debug, Display, Formatter},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering, Ordering::Relaxed},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc,
     },
     time::Duration,
 };
@@ -17,25 +16,22 @@ use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
+use kvenginepb::EncryptionMeta;
 use kvproto::{
-    kvrpcpb::{self, LeaderInfo},
-    metapb::{self, Peer, PeerRole, Region, RegionEpoch},
+    metapb::{self},
     raft_cmdpb::RaftCmdRequest,
 };
-use kvenginepb::EncryptionMeta;
 use protobuf::Message;
 use raft_proto::eraftpb;
 use slog::{Key, Record, Serializer};
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
-    debug, error, info,
-    store::find_peer_by_id,
+    debug, error,
     sys::thread::Pid,
     time::{Instant, InstantExt},
     timer::GLOBAL_TIMER_HANDLE,
 };
-use tokio::sync::Notify;
 
 use crate::{
     store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_METAS},
@@ -46,8 +42,6 @@ use crate::{
 /// be changed. The reason is the same as `admin_cmd_epoch_lookup`.
 pub static NORMAL_REQ_CHECK_VER: bool = true;
 pub static NORMAL_REQ_CHECK_CONF_VER: bool = false;
-
-const INVALID_TIMESTAMP: u64 = u64::MAX;
 
 pub fn check_region_epoch(
     req: &RaftCmdRequest,

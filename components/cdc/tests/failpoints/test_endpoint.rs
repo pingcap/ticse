@@ -7,19 +7,18 @@ use std::{
 };
 
 use api_version::{test_kv_format_impl, KvFormat};
-use causal_ts::CausalTsProvider;
+
 use cdc::{recv_timeout, Delegate, OldValueCache, Task, Validate};
 use futures::{executor::block_on, sink::SinkExt};
-use grpcio::{ChannelBuilder, Environment, WriteFlags};
-use kvproto::{cdcpb::*, kvrpcpb::*, tikvpb_grpc::TikvClient};
+use grpcio::{WriteFlags};
+use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use test_raftstore::*;
-use tikv_util::{debug, worker::Scheduler, HandyRwLock};
-use txn_types::{Key, TimeStamp};
+use tikv_util::{debug, worker::Scheduler};
+use txn_types::{Key};
 
 use crate::{
     new_event_feed, new_event_feed_v2, ClientReceiver, CloudTestSuiteBuilder, TestSuite,
-    TestSuiteBuilder,
 };
 
 #[test]
@@ -103,7 +102,7 @@ fn test_cdc_double_scan_io_error_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
     let region_id = suite.cluster.get_region(b"xkey0").id;
-    let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
+    let _node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
     let start_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
