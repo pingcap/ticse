@@ -408,6 +408,7 @@ mod tests {
         assert_eq!(limiter.used(), 0);
     }
 
+    #[test]
     fn test_memory_quota() {
         let quota = MemoryQuota::new(100);
         quota.alloc(10).unwrap();

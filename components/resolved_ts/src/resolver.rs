@@ -176,6 +176,7 @@ impl Resolver {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     fn new_for_test(region_id: u64, memory_quota: Arc<MemoryQuota>) -> Resolver {
         Resolver::with_read_progress(region_id, None, memory_quota)
     }
@@ -437,10 +438,12 @@ impl Resolver {
     /// Logs the txns with min start_ts or min_commit_ts. Search from
     /// `lower_bound`. Normal txns are logged with start_ts.
     /// Large txns are logged with min_commit_ts.
+    #[allow(dead_code)]
     pub(crate) fn log_locks(&self, lower_bound: u64) {
         self.log_min_lock(lower_bound.into());
     }
 
+    #[allow(dead_code)]
     fn log_min_lock(&self, lower_bound: TimeStamp) {
         if let Some((start_ts, txn_locks)) = self.lock_ts_heap.range(lower_bound..).next() {
             info!(

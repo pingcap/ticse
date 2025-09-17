@@ -4,30 +4,18 @@ mod test_columnar;
 mod test_txn_file;
 
 use std::{
-    collections::HashMap,
-    env,
-    iter::Iterator,
-    path::Path,
-    rc::Rc,
-    sync::{Arc},
-    thread,
-    time::Duration,
-    u64, vec,
+    collections::HashMap, env, iter::Iterator, path::Path, rc::Rc, sync::Arc, thread,
+    time::Duration, u64, vec,
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
-
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
-
 use kvenginepb as pb;
 use rand::prelude::*;
 use rstest::rstest;
-
-
 use tikv_util::{mpsc, time::Instant};
 use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
-
 
 use crate::{
     table::{
@@ -1138,6 +1126,7 @@ impl Splitter {
     }
 }
 
+#[allow(dead_code)]
 fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(1);
@@ -1159,6 +1148,7 @@ fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     cs
 }
 
+#[allow(dead_code)]
 fn new_test_options(
     path: impl AsRef<Path>,
     enable_inner_key_off: bool,

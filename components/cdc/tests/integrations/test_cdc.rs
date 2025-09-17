@@ -10,15 +10,11 @@ use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
-use test_pd_client::PdClientExt;
 use test_raftstore::*;
-
 use tikv_util::{config::ReadableDuration, HandyRwLock};
 use txn_types::{Key, Lock, LockType, TimeStamp};
 
-use crate::{
-    new_event_feed, new_event_feed_v2, CloudTestSuiteBuilder, TestSuite,
-};
+use crate::{new_event_feed, new_event_feed_v2, CloudTestSuiteBuilder, TestSuite};
 
 #[test]
 fn test_cdc_basic() {
