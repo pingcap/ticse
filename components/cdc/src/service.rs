@@ -466,6 +466,7 @@ impl ChangeData for Service {
 }
 
 #[cfg(feature = "failpoints")]
+#[allow(unused_imports)]
 async fn sleep_before_drain_change_event() {
     use std::time::{Duration, Instant};
 

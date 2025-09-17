@@ -37,6 +37,7 @@ use crate::modifies_to_requests;
 enum Task {
     Write(WriteData, Callback<()>),
     Snapshot(oneshot::Sender<RegionSnapshot>),
+    #[allow(dead_code)]
     Pause(Duration),
 }
 
@@ -101,6 +102,7 @@ impl Runnable for Runner {
 #[derive(Clone)]
 pub struct TestKvEngine {
     pub engine: kvengine::Engine,
+    #[allow(dead_code)]
     applier: Arc<Mutex<TestApplier>>,
     sched: Scheduler<Task>,
     extras: Arc<Mutex<EngineExtras>>,

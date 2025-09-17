@@ -206,11 +206,11 @@ impl RegionChangeObserver for CdcObserver {
 mod tests {
     use std::time::Duration;
 
-    use engine_rocks::RocksEngine;
+    
     use kvengine::test_engine::new_test_engine;
     use kvproto::metapb::Region;
     use raftstore::coprocessor::RoleChange;
-    use tikv::storage::kv::TestEngineBuilder;
+    
     use tikv_util::{store::new_peer, worker::dummy_scheduler};
     use txn_types::{ReqType, TxnExtra, TxnExtraScheduler};
 

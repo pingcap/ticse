@@ -15,7 +15,6 @@ use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::atomic::AtomicCell;
-use engine_traits::KvEngine;
 use fail::fail_point;
 use futures::compat::Future01CompatExt;
 use grpcio::Environment;
@@ -420,6 +419,7 @@ pub struct Endpoint<T, S> {
 
     config: CdcConfig,
     resolved_ts_config: ResolvedTsConfig,
+    #[allow(dead_code)]
     api_version: ApiVersion,
 
     // Incremental scan stuffs.
@@ -1269,20 +1269,17 @@ pub mod tests {
     use engine_rocks::RocksEngine;
     use futures::executor::block_on;
     use kvproto::{
-        cdcpb::{ChangeDataRequestKvApi, Event, Event_oneof_event, Header},
+        cdcpb::{Event_oneof_event, Header},
         errorpb::Error as ErrorHeader,
     };
-    use raftstore::store::{fsm::ChangeObserver, RegionReadProgressRegistry};
+    use raftstore::store::fsm::ChangeObserver;
     use rfstore::{
         errors::{Error as RfStoreError, Result as RaftStoreResult},
-        router::{CdcRaftRouter, RaftRouter, RaftStoreRouter},
-        store::{msg::CasualMessage, PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
+        router::{CdcRaftRouter, RaftRouter},
+        store::{PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
     };
     use test_pd_client::TestPdClient;
-    use tikv::{
-        server::DEFAULT_CLUSTER_ID,
-        storage::{kv::Engine, TestEngineBuilder},
-    };
+    use tikv::server::DEFAULT_CLUSTER_ID;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
         worker::{dummy_scheduler, ReceiverWrapper},
@@ -1353,6 +1350,8 @@ pub mod tests {
         cdc_handle: MockCdcRaftRouter,
         task_rx: ReceiverWrapper<Task>,
         raft_rx: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
+        #[allow(dead_code)]
+        store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
     }
 
@@ -1398,7 +1397,7 @@ pub mod tests {
 
     fn mock_endpoint_with_ts_provider(
         cfg: &CdcConfig,
-        engine: Option<RocksEngine>,
+        _engine: Option<RocksEngine>,
         api_version: ApiVersion,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {

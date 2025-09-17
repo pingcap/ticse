@@ -1126,6 +1126,7 @@ impl Splitter {
     }
 }
 
+#[allow(dead_code)]
 fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(1);
@@ -1147,6 +1148,7 @@ fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     cs
 }
 
+#[allow(dead_code)]
 fn new_test_options(
     path: impl AsRef<Path>,
     enable_inner_key_off: bool,

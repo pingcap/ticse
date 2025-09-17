@@ -2,7 +2,6 @@
 
 use std::{
     env,
-    iter::Iterator,
     ops::Deref,
     path::Path,
     sync::{atomic::AtomicU64, Arc},
@@ -438,13 +437,4 @@ fn new_test_options(
     opts.enable_inner_key_offset = enable_inner_key_off;
     opts.read_columnar = true;
     opts
-}
-
-fn i_to_key(i: i32, min_blob_size: u32) -> String {
-    if min_blob_size > 0 {
-        // 3 -> strlen("key")
-        format!("key{:0>1$}", i, min_blob_size as usize - 3)
-    } else {
-        format!("key{:0>1$}", i, 6)
-    }
 }
