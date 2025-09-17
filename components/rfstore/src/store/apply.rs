@@ -208,6 +208,14 @@ impl ApplyMsgs {
             _ => None,
         }
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.msgs.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.msgs.clear();
+    }
 }
 
 pub(crate) struct ApplyBatch {
@@ -420,6 +428,10 @@ impl Applier {
 
     pub fn region_id(&self) -> u64 {
         self.region.get_id()
+    }
+
+    pub fn region_version(&self) -> u64 {
+        self.region.get_region_epoch().version
     }
 
     pub(crate) fn commit_lock(
@@ -774,7 +786,7 @@ impl Applier {
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
-            observer.on_apply(self.region_id(), log_index, wb);
+            observer.on_apply(self.region_id(), self.region_version(), log_index, wb);
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -914,7 +926,7 @@ impl Applier {
 
     pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
         parse_raft_cmd(
-            &self.tag(),
+            self.tag(),
             entry,
             self.encryption_key.as_ref(),
             &mut self.decryption_buf,
@@ -1056,7 +1068,7 @@ impl Applier {
         // ApplyResult::Yield
         // });
         let index = entry.get_index();
-        let (cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
+        let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
         let (resp, result) = self.apply_raft_log(ctx, &cmd);
         self.handle_apply_result(ctx, resp, &result, true);
         match result {
@@ -1150,7 +1162,11 @@ impl Applier {
         let mut region = self.region.clone();
         let epoch = region.mut_region_epoch();
         epoch.version += 1;
-        epoch.conf_ver += 1;
+        // Change conf version only when there are multiple peers, to meet the
+        // requirement of merged engine which has no conf change.
+        if self.region.get_peers().len() > 1 {
+            epoch.conf_ver += 1;
+        }
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .prepare_merge
             .observe(duration_to_sec(star_time.saturating_elapsed()));
@@ -2183,7 +2199,7 @@ pub(crate) fn build_split_pb(
 
 pub(crate) fn parse_conf_change_cmd(
     entry: &eraftpb::Entry,
-    tag: &PeerTag,
+    tag: PeerTag,
 ) -> (RaftCmdRequest, ConfChangeV2) {
     let (index, _) = (entry.get_index(), entry.get_term());
     let conf_change: ConfChangeV2 = match entry.get_entry_type() {
@@ -2360,7 +2376,7 @@ pub(crate) struct ApplyRouter {}
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
-    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);
+    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch);
 
     fn on_apply_admin(
         &mut self,

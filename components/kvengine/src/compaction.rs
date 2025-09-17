@@ -6,7 +6,7 @@ use std::{
     hash::Hash,
     iter::Iterator as StdIterator,
     ops::{Deref, Sub},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
@@ -15,6 +15,7 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
+use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
@@ -39,7 +40,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{
     backoff::ExponentialBackoff, box_err, retry::sleep_async, sys::thread::ThreadBuildWrapper,
-    time::Instant,
+    time::Instant, HandyRwLock,
 };
 use tokio::sync::mpsc;
 
@@ -58,6 +59,7 @@ use crate::{
             GLOBAL_COMMON_HANDLE_END,
         },
         file::{File, InMemFile, LocalFile},
+        get_local_dir,
         schema_file::SchemaFile,
         sstable::{self, builder::TableBuilderOptions, BlockCache, L0Builder, SsTable},
         vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
@@ -128,7 +130,7 @@ pub struct CompactionClient {
     pub(crate) checksum_type: ChecksumType,
     allow_fallback_local: bool,
     master_key: MasterKey,
-    local_dir: PathBuf,
+    local_dirs: Vec<PathBuf>,
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
 }
@@ -143,7 +145,7 @@ impl CompactionClient {
         id_allocator: Arc<dyn IdAllocator>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
-        local_dir: PathBuf,
+        local_dirs: Vec<PathBuf>,
         for_restore: bool,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
@@ -159,7 +161,7 @@ impl CompactionClient {
             allow_fallback_local,
             id_allocator,
             master_key,
-            local_dir,
+            local_dirs,
             for_restore,
         }
     }
@@ -252,7 +254,7 @@ impl CompactionClient {
             checksum_type: self.checksum_type,
             id_allocator: self.id_allocator.clone(),
             encryption_key,
-            local_dir: Some(self.local_dir.clone()),
+            local_dirs: self.local_dirs.clone(),
             for_restore: self.for_restore,
         };
         let req = &ctx.req;
@@ -601,6 +603,9 @@ impl Engine {
             return None;
         }
         store_bool(&shard.compacting, true);
+        fail_point!("kvengine_compact", |_| Some(Err(
+            FallbackLocalCompactorDisabled
+        )));
         match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { .. }) => self.trigger_l0_compaction(&shard).await,
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
@@ -614,6 +619,8 @@ impl Engine {
             Some(CompactionPriority::TrimOverBound) => {
                 self.trim_over_bound(&shard).await.transpose()
             }
+            Some(CompactionPriority::GcLockFile) => self.trigger_gc_lock_file(&shard).transpose(),
+            Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
             Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard).await,
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 self.trigger_columnar_l0_compaction(&shard).await
@@ -1161,6 +1168,104 @@ impl Engine {
             }
         }
         None
+    }
+
+    pub(crate) fn trigger_gc_lock_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+        if !shard.get_initial_flushed() {
+            // For commit merge, the persisted_version may increased by source region and do
+            // not ensure that all the commit entry for the lock files has been flushed.
+            return Ok(None);
+        }
+        let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
+        let data = shard.get_data();
+        let lock_cf_files = data.get_cf(LOCK_CF);
+        let mut pending_gc_lock_files = vec![];
+        for lvl in lock_cf_files.levels.iter() {
+            for tbl in lvl.tables.iter() {
+                if tbl.get_max_lock_ts() < safe_ts {
+                    pending_gc_lock_files.push(tbl.id());
+                }
+            }
+        }
+        let tag = shard.tag();
+        let mut ready_gc_lock_files = vec![];
+        if data.all_persisted() {
+            ready_gc_lock_files = pending_gc_lock_files;
+        } else {
+            let mem_max_snap_ver = data
+                .mem_tbls
+                .iter()
+                .map(|m| m.get_snap_version())
+                .max()
+                .unwrap_or_default();
+            let new_snap_version = mem_max_snap_ver.max(data.persisted_version);
+            let mut guard = shard.pending_ops.wl();
+            for gc_lock_cf_file in pending_gc_lock_files {
+                match guard.gc_lock_files.entry(gc_lock_cf_file) {
+                    Entry::Occupied(old_file) => {
+                        if *old_file.get() < data.persisted_version {
+                            // The shard has been flushed after the lock file added to the pending
+                            // gc list. It will not be used for recovery, so we can safely remove
+                            // it.
+                            ready_gc_lock_files.push(gc_lock_cf_file);
+                            info!("{} add new ready {}", tag, gc_lock_cf_file);
+                            old_file.remove();
+                        }
+                    }
+                    Entry::Vacant(e) => {
+                        info!("{} add new pending {}", tag, gc_lock_cf_file);
+                        e.insert(new_snap_version);
+                    }
+                }
+            }
+        }
+        if ready_gc_lock_files.is_empty() {
+            return Ok(None);
+        }
+        let mut cs = new_change_set(shard.id, shard.ver);
+        let comp = cs.mut_compaction();
+        comp.cf = LOCK_CF as i32;
+        comp.level = 1;
+        let mut gc_count = 0;
+        let lock_cf = &data.cfs[LOCK_CF];
+        for lvl in &lock_cf.levels {
+            for tbl in lvl.tables.iter() {
+                if ready_gc_lock_files.contains(&tbl.id()) {
+                    if lvl.level == 1 {
+                        comp.mut_top_deletes().push(tbl.id());
+                    } else {
+                        comp.mut_bottom_deletes().push(tbl.id());
+                    }
+                    gc_count += 1;
+                }
+            }
+        }
+        if gc_count == 0 {
+            return Ok(None);
+        }
+        info!("{} trigger gc lock file {:?}", tag, cs);
+        Ok(Some(cs))
+    }
+
+    pub(crate) fn trigger_gc_extra_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+        let data = shard.get_data();
+        let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
+        let mut cs = new_change_set(shard.id, shard.ver);
+        let comp = cs.mut_compaction();
+        comp.cf = EXTRA_CF as i32;
+        comp.level = 1;
+        let extra_cf = &data.cfs[EXTRA_CF];
+        let extra_level = extra_cf.get_level(1);
+        for tbl in extra_level.tables.iter() {
+            if tbl.max_ts < safe_ts {
+                comp.mut_top_deletes().push(tbl.id());
+            }
+        }
+        if comp.get_top_deletes().is_empty() {
+            info!("{} no extra files to gc", shard.tag());
+            return Ok(None);
+        }
+        Ok(Some(cs))
     }
 
     pub(crate) async fn trigger_l0_compaction(
@@ -1791,7 +1896,7 @@ impl Engine {
                     .iter()
                     .map(|t| t.snap_version())
                     .max()
-                    .unwrap_or(shard.get_persisted_snap_version());
+                    .unwrap_or(data.persisted_version);
             }
             2
         } else {
@@ -2113,41 +2218,60 @@ impl Engine {
                 .unwrap_or_default(),
             shard.get_columnar_snap_version(),
         );
-        let schema_file = data.schema_file.as_ref()?;
-        let table_schema = schema_file.get_table(table_id)?;
-        table_schema
-            .vector_indexes
-            .iter()
-            .find(|idx| idx.index_id == index_id && idx.col_id == col_id)?;
-        let mut remove_file_ids = vec![];
-        let old_idx_snap_ver =
-            if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id, col_id) {
-                if rebuild {
-                    for file in &old_vec_idx.files {
-                        remove_file_ids.push(file.file_id());
-                    }
-                    SnapVersion::zero()
-                } else {
-                    old_vec_idx.snap_version()
-                }
-            } else {
-                SnapVersion::zero()
-            };
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            warn!(
+                "{} no schema file found, skip trigger_vector_index_update",
+                tag
+            );
+            return None;
+        };
+        let vector_index_removed = if let Some(table_schema) = schema_file.get_table(table_id) {
+            !table_schema
+                .vector_indexes
+                .iter()
+                .any(|idx| idx.index_id == index_id && idx.col_id == col_id)
+        } else {
+            true
+        };
         let mut col_file_ids = vec![];
         let mut total_size = 0;
-        for col_lvl in &data.col_levels.levels {
-            for col_file in &col_lvl.files {
-                let col_snap_version = col_file.get_snap_version().unwrap_or(1.into());
-                if col_file.has_table(table_id) && col_snap_version > old_idx_snap_ver {
-                    let f = col_file.get_file();
-                    col_file_ids.push((f.id(), col_lvl.level as u32));
-                    total_size += f.size();
+        let mut req = self.new_compact_request_with_shard(shard);
+        let mut remove_file_ids = vec![];
+        // If the vector index is not in the schema, we need to remove the vector index.
+        if vector_index_removed {
+            if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id, col_id) {
+                for file in &old_vec_idx.files {
+                    // The vector index will be removed from vector_indexes if all files of the
+                    // vector index are removed.
+                    remove_file_ids.push(file.file_id());
+                }
+            }
+        } else {
+            let old_idx_snap_ver =
+                if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id, col_id) {
+                    if rebuild {
+                        for file in &old_vec_idx.files {
+                            remove_file_ids.push(file.file_id());
+                        }
+                        SnapVersion::zero()
+                    } else {
+                        old_vec_idx.snap_version()
+                    }
+                } else {
+                    SnapVersion::zero()
+                };
+            for col_lvl in &data.col_levels.levels {
+                for col_file in &col_lvl.files {
+                    let col_snap_version = col_file.get_snap_version().unwrap_or(1.into());
+                    if col_file.has_table(table_id) && col_snap_version > old_idx_snap_ver {
+                        let f = col_file.get_file();
+                        col_file_ids.push((f.id(), col_lvl.level as u32));
+                        total_size += f.size();
+                    }
                 }
             }
         }
-        let mut req = self.new_compact_request_with_shard(shard);
-        req.input_size = total_size;
-        req.compaction_tp = CompactionType::VectorIndex(VectorIndexUpdate {
+        let vector_index_update = VectorIndexUpdate {
             table_id,
             index_id,
             col_id,
@@ -2156,7 +2280,20 @@ impl Engine {
             col_file_ids,
             remove_file_ids,
             vector_index_build_opts: self.opts.vector_index_build_options,
-        });
+        };
+        if vector_index_removed {
+            info!(
+                "{} trigger vector index removed in local, table_id: {}, index_id: {}, col_id: {}",
+                tag, table_id, index_id, col_id
+            );
+            let mut cs = pb::ChangeSet::default();
+            cs.set_shard_id(shard.id);
+            cs.set_shard_ver(shard.ver);
+            cs.set_update_vector_index(vector_index_update.to_pb_without_added());
+            return Some(Ok(cs));
+        }
+        req.compaction_tp = CompactionType::VectorIndex(vector_index_update);
+        req.input_size = total_size;
         info!("{} trigger vector index update", tag; "total_size" => total_size);
         Some(self.comp_client.compact(req).await)
     }
@@ -2183,6 +2320,8 @@ pub(crate) enum CompactionPriority {
     DestroyRange,
     TruncateTs,
     TrimOverBound,
+    GcLockFile,
+    GcExtraFile,
     L0ToColumnar,
     ColumnarL0 {
         score: f64,
@@ -2215,6 +2354,8 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => f64::MAX,
             CompactionPriority::TruncateTs => f64::MAX,
             CompactionPriority::TrimOverBound => f64::MAX,
+            CompactionPriority::GcLockFile => 1.5,
+            CompactionPriority::GcExtraFile => 1.5,
             CompactionPriority::L0ToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
@@ -2232,6 +2373,8 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => -1,
             CompactionPriority::TruncateTs => -1,
             CompactionPriority::TrimOverBound => -1,
+            CompactionPriority::GcLockFile => -1,
+            CompactionPriority::GcExtraFile => -1,
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
@@ -2249,6 +2392,8 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => -1,
             CompactionPriority::TruncateTs => -1,
             CompactionPriority::TrimOverBound => -1,
+            CompactionPriority::GcLockFile => 1,
+            CompactionPriority::GcExtraFile => 2,
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
@@ -2321,15 +2466,15 @@ async fn load_table_files(
     tbl_ids: &[u64],
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
-    local_dir: Option<&PathBuf>,
+    local_dirs: &[PathBuf],
     for_restore: bool,
 ) -> Result<Vec<Arc<dyn File>>> {
-    if local_dir.is_none() {
+    if local_dirs.is_empty() {
         return load_table_files_from_dfs(tbl_ids, fs, opts).await;
     }
 
     let (mut files_loaded, files_failed) =
-        load_table_files_from_local(tbl_ids, local_dir.unwrap(), for_restore, opts);
+        load_table_files_from_local(tbl_ids, local_dirs, for_restore, opts);
     if !files_failed.is_empty() {
         files_loaded.extend(load_table_files_from_dfs(&files_failed, fs, opts).await?);
     }
@@ -2338,7 +2483,7 @@ async fn load_table_files(
 
 fn load_table_files_from_local(
     tbl_ids: &[u64],
-    local_dir: &Path,
+    local_dirs: &[PathBuf],
     for_restore: bool,
     opts: dfs::Options,
 ) -> (
@@ -2356,6 +2501,7 @@ fn load_table_files_from_local(
             FileType::VectorIndex => new_vector_index_filename(id),
             FileType::Blob => new_blob_filename(id),
         };
+        let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);
         match LocalFile::open(id, file_path, None, false) {
             Ok(f) => files_loaded.push(Arc::new(f)),
@@ -2472,7 +2618,7 @@ pub struct CompactionCtx {
     pub checksum_type: ChecksumType,
     pub id_allocator: Arc<dyn IdAllocator>,
     pub encryption_key: Option<EncryptionKey>,
-    pub local_dir: Option<PathBuf>,
+    pub local_dirs: Vec<PathBuf>,
     pub for_restore: bool,
 }
 
@@ -2663,7 +2809,7 @@ async fn compact_destroy_range(
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        &ctx.local_dirs,
         ctx.for_restore,
     )
     .await?
@@ -2809,7 +2955,7 @@ async fn compact_destroy_range_for_columnar(
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?
@@ -2822,7 +2968,7 @@ async fn compact_destroy_range_for_columnar(
             &[schema_file_id.unwrap()],
             dfs.clone(),
             dfs::Options::default().with_type(FileType::Schema),
-            ctx.local_dir.as_ref(),
+            ctx.local_dirs.as_ref(),
             false,
         )
         .await?
@@ -2938,7 +3084,7 @@ async fn compact_truncate_ts(
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?
@@ -3074,7 +3220,7 @@ async fn compact_truncate_ts_for_columnar(
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?
@@ -3087,7 +3233,7 @@ async fn compact_truncate_ts_for_columnar(
             &[schema_file_id.unwrap()],
             dfs.clone(),
             dfs::Options::default().with_type(FileType::Schema),
-            ctx.local_dir.as_ref(),
+            ctx.local_dirs.as_ref(),
             false,
         )
         .await?
@@ -3196,7 +3342,7 @@ async fn compact_trim_over_bound(
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?
@@ -3328,7 +3474,7 @@ async fn compact_trim_over_bound_for_columnar(
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?
@@ -3341,7 +3487,7 @@ async fn compact_trim_over_bound_for_columnar(
             &[schema_file_id.unwrap()],
             dfs.clone(),
             dfs::Options::default().with_type(FileType::Schema),
-            ctx.local_dir.as_ref(),
+            ctx.local_dirs.as_ref(),
             false,
         )
         .await?
@@ -3533,7 +3679,8 @@ fn persist_blob_table(
 ) {
     let buf = builder.finish();
     let (smallest, biggest) = builder.smallest_biggest_key();
-    let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec());
+    let meta_off = builder.meta_offset() as u32;
+    let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), meta_off);
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
         let _ = tx
@@ -3608,6 +3755,9 @@ async fn compact_for_cf(
         checksum_tp,
         ctx.encryption_key.clone(),
     );
+    if cf == LOCK_CF {
+        sst_builder.set_is_lock_cf();
+    }
     let mut cur_blob_table_id = 0;
     // Owns the decompressed blob value while reading from the orginal blob
     // table, to reduce the memory re-allocation.
@@ -3622,6 +3772,7 @@ async fn compact_for_cf(
                 config.compression_type,
                 compression_lvl,
                 config.min_blob_size,
+                config.block_size,
                 ctx.encryption_key.clone(),
             ),
         ))
@@ -3672,7 +3823,7 @@ async fn compact_for_cf(
                             bt_builder,
                             tx.clone(),
                             fs.clone(),
-                            opts,
+                            opts.with_type(FileType::Blob),
                         );
                         cur_blob_table_id = id_allocator.alloc_id().await;
                         bt_builder.reset(cur_blob_table_id);
@@ -3738,7 +3889,6 @@ async fn compact_for_cf(
                         false
                     };
                     if blob_table.compression_tp() != bt_config.compression_type
-                        || blob_table.compression_lvl() != compression_lvl
                         || blob_table.min_blob_size() != bt_config.min_blob_size
                     {
                         need_recompress_blob = true;
@@ -3804,7 +3954,13 @@ async fn compact_for_cf(
     if let Some((_, bt_builder)) = &mut blob_table_builder {
         if !bt_builder.is_empty() {
             cnt += 1;
-            persist_blob_table(cur_blob_table_id, bt_builder, tx, fs.clone(), opts);
+            persist_blob_table(
+                cur_blob_table_id,
+                bt_builder,
+                tx,
+                fs.clone(),
+                opts.with_type(FileType::Blob),
+            );
         }
     }
     let mut errors = vec![];
@@ -3839,7 +3995,7 @@ async fn l0_compact(
         &l0_compaction.l0_tables,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?;
@@ -3864,7 +4020,7 @@ async fn l0_compact(
             l1_ids,
             fs.clone(),
             opts,
-            ctx.local_dir.as_ref(),
+            ctx.local_dirs.as_ref(),
             ctx.for_restore,
         )
         .await?;
@@ -3917,7 +4073,7 @@ async fn l1_plus_compact(
         &l1_plus_compaction.upper_level,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?;
@@ -3927,7 +4083,7 @@ async fn l1_plus_compact(
         &l1_plus_compaction.lower_level,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?;
@@ -3976,7 +4132,7 @@ async fn major_compact(
         &major_compaction.l0_tables,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?;
@@ -4012,7 +4168,7 @@ async fn major_compact(
                     table_ids,
                     fs.clone(),
                     opts,
-                    ctx.local_dir.as_ref(),
+                    ctx.local_dirs.as_ref(),
                     ctx.for_restore,
                 )
                 .await?;
@@ -4072,7 +4228,6 @@ async fn compact_table_for_columnar(
     let mut res = reader
         .read_block(&mut block, columnar_config.pack_max_row_count)
         .await?;
-    let mut row_count = 0;
     let mut tbl_builder = ColumnarTableBuilder::new(
         schema.clone(),
         *columnar_config,
@@ -4082,24 +4237,23 @@ async fn compact_table_for_columnar(
     );
     let mut block_offset = 0;
     while res > 0 {
-        row_count += res;
         block_offset = tbl_builder.append_block(&block, block_offset);
+        let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
+        if estimated_size > columnar_config.max_columnar_table_size {
+            file_builder.add_table(tbl_builder);
+            *cnt += 1;
+            persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
+            file_builder.reset(id_allocator.alloc_id().await);
+            tbl_builder = ColumnarTableBuilder::new(
+                schema.clone(),
+                *columnar_config,
+                ctx.encryption_key.clone(),
+                file_builder.file_id,
+                target_lvl,
+            );
+        }
         if block_offset < block.length() {
             res = block.length() - block_offset;
-            let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
-            if estimated_size > columnar_config.max_columnar_table_size {
-                file_builder.add_table(tbl_builder);
-                *cnt += 1;
-                persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
-                file_builder.reset(id_allocator.alloc_id().await);
-                tbl_builder = ColumnarTableBuilder::new(
-                    schema.clone(),
-                    *columnar_config,
-                    ctx.encryption_key.clone(),
-                    file_builder.file_id,
-                    target_lvl,
-                );
-            }
         } else {
             block.reset();
             block_offset = 0;
@@ -4108,7 +4262,7 @@ async fn compact_table_for_columnar(
                 .await?;
         }
     }
-    if row_count > 0 {
+    if !tbl_builder.is_empty() {
         file_builder.add_table(tbl_builder);
     }
     Ok(())
@@ -4207,7 +4361,7 @@ async fn columnar_major_compact_for_add_tables(
         &major_compaction.l0_tables,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?;
@@ -4224,7 +4378,7 @@ async fn columnar_major_compact_for_add_tables(
             table_ids,
             fs.clone(),
             opts,
-            ctx.local_dir.as_ref(),
+            ctx.local_dirs.as_ref(),
             ctx.for_restore,
         )
         .await?;
@@ -4283,7 +4437,7 @@ async fn columnar_major_compact_for_clear_tables(
         &file_ids,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?;
@@ -4402,7 +4556,7 @@ async fn columnar_major_compact(
         &[major_compaction.schema_file_id],
         fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?
@@ -4501,7 +4655,7 @@ async fn convert_row_file_to_columnar_file(
         &l0_ids,
         ctx.dfs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         ctx.for_restore,
     )
     .await?;
@@ -4609,7 +4763,7 @@ async fn compact_columnar_l0_files(
         &[columnar_compaction.schema_file_id],
         fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?
@@ -4641,7 +4795,7 @@ async fn compact_columnar_l0_files(
         &col_file_ids,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?;
@@ -4752,7 +4906,7 @@ async fn compact_columnar_l1_files(
         &[columnar_compaction.schema_file_id],
         fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?
@@ -4779,7 +4933,7 @@ async fn compact_columnar_l1_files(
         &l1_col_file_ids,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?;
@@ -4800,7 +4954,7 @@ async fn compact_columnar_l1_files(
         &l2_col_file_ids,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?;
@@ -4913,7 +5067,7 @@ async fn compact_all_columnar_files(
         &[columnar_compaction.schema_file_id],
         fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?
@@ -4947,7 +5101,7 @@ async fn compact_all_columnar_files(
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for (&level, tbl_ids) in &col_file_ids {
             let tbl_files =
-                load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dir.as_ref(), false).await?;
+                load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
             let mut tbls = files_to_columnar_tables(tbl_files);
             if level < 2 {
                 for tbl in &tbls {
@@ -5035,7 +5189,7 @@ async fn update_vector_index(
         &[update_vec_idx.schema_file_id],
         fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?
@@ -5043,6 +5197,7 @@ async fn update_vector_index(
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
     let full_schema = schema_file.get_table(update_vec_idx.table_id).unwrap();
+    let mut ret = update_vec_idx.to_pb_without_added();
     let vec_idx_def = full_schema
         .vector_indexes
         .iter()
@@ -5070,7 +5225,7 @@ async fn update_vector_index(
         &col_file_ids,
         fs.clone(),
         opts,
-        ctx.local_dir.as_ref(),
+        ctx.local_dirs.as_ref(),
         false,
     )
     .await?;
@@ -5091,7 +5246,6 @@ async fn update_vector_index(
         );
         readers.push(Box::new(reader));
     }
-    let mut ret = update_vec_idx.to_pb_without_added();
     if readers.is_empty() {
         info!("update vector index result {:?}", ret);
         return Ok(ret);

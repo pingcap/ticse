@@ -1,20 +1,79 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::mem;
+use std::{fmt, mem};
 
-use cdc::{CdcEvent, Conn, ConnId};
+use cdc::{CdcEvent, Conn, ConnId, Sink};
 use collections::HashMap;
+use kvengine::{table::SnapVersion, IdVer, ShardTag};
 use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use resolved_ts::Resolver;
-use tikv_util::{debug, warn};
+use tikv_util::{debug, error, info, warn};
 use txn_types::TimeStamp;
 
-use crate::{error::Result, util::build_request_range};
+use crate::{error::Result, util::build_request_range, Error};
+
+/// An identifier of a ChangeDataRequest.
+///
+/// - ChangeDataRequest from the same changefeed on different connections or
+///   different regions has the same RequestId.
+/// - Different ChangeDataRequest on different TiCDC instances can have the same
+///   RequestId.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct RequestId(u64);
+
+impl RequestId {
+    pub fn into_inner(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for RequestId {
+    fn from(id: u64) -> Self {
+        RequestId(id)
+    }
+}
+
+impl fmt::Debug for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+// Different connection (from different TiCDC instances) can have the same
+// RequestId. So use (ConnId, RequestId) to make it unique.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct RequestKey {
+    pub conn_id: ConnId,
+    pub request_id: RequestId,
+}
+
+impl RequestKey {
+    pub fn new(conn_id: ConnId, request_id: RequestId) -> Self {
+        Self {
+            conn_id,
+            request_id,
+        }
+    }
+}
+
+impl fmt::Debug for RequestKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("conn", &self.conn_id.into_inner())
+            .field("request", &self.request_id)
+            .finish()
+    }
+}
 
 /// Information about a ChangeDataRequest.
 pub(crate) struct RequestInfo {
-    pub(crate) conn_id: ConnId,
     pub(crate) region_version: u64,
     pub(crate) start_key: Vec<u8>,
     pub(crate) end_key: Vec<u8>,
@@ -31,11 +90,11 @@ impl RequestInfo {
 
 #[derive(Default)]
 pub(crate) struct RegionRequests {
-    inner: HashMap<u64 /* request_id */, RequestInfo>,
+    inner: HashMap<RequestKey, RequestInfo>,
 }
 
 impl std::ops::Deref for RegionRequests {
-    type Target = HashMap<u64, RequestInfo>;
+    type Target = HashMap<RequestKey, RequestInfo>;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -50,11 +109,10 @@ impl std::ops::DerefMut for RegionRequests {
 
 impl RegionRequests {
     pub(crate) fn add(&mut self, request: &cdcpb::ChangeDataRequest, conn_id: ConnId) {
-        let request_id = request.get_request_id();
+        let request_id: RequestId = request.get_request_id().into();
         let region_version = request.get_region_epoch().get_version();
         let (start_key, end_key) = build_request_range(request);
         let request_info = RequestInfo {
-            conn_id,
             region_version,
             start_key,
             end_key,
@@ -62,7 +120,8 @@ impl RegionRequests {
             initialized: false,
             pending_events: vec![],
         };
-        self.inner.insert(request_id, request_info);
+        self.inner
+            .insert(RequestKey::new(conn_id, request_id), request_info);
     }
 }
 
@@ -73,25 +132,33 @@ pub(crate) enum PendingLock {
 
 pub(crate) enum RegionResolver {
     Resolver(Resolver),
-    Pending { locks: Vec<PendingLock>, bytes: u64 },
+    Pending {
+        locks: Vec<PendingLock>,
+        bytes: u64,
+        snap_version: SnapVersion,
+    },
 }
 
 impl RegionResolver {
-    pub(crate) fn new_pending() -> Self {
+    pub(crate) fn new_pending(snap_version: SnapVersion) -> Self {
         RegionResolver::Pending {
             locks: vec![],
             bytes: 0,
+            snap_version,
         }
     }
 
-    fn is_pending(&self) -> bool {
-        matches!(self, RegionResolver::Pending { .. })
+    fn is_pending_with_snap_version(&self, expect_snap_version: SnapVersion) -> bool {
+        match self {
+            RegionResolver::Pending { snap_version, .. } => *snap_version == expect_snap_version,
+            _ => false,
+        }
     }
 
     pub fn track_lock(&mut self, start_ts: TimeStamp, key: Vec<u8>) -> Result<()> {
         match self {
             RegionResolver::Resolver(resolver) => resolver.track_lock(start_ts, key, None),
-            RegionResolver::Pending { locks, bytes } => {
+            RegionResolver::Pending { locks, bytes, .. } => {
                 // TODO: handle OOM.
                 *bytes =
                     bytes.saturating_add(key.len() as u64 + mem::size_of::<TimeStamp>() as u64);
@@ -104,7 +171,7 @@ impl RegionResolver {
     pub fn untrack_lock(&mut self, key: &[u8]) -> Result<()> {
         match self {
             RegionResolver::Resolver(resolver) => resolver.untrack_lock(key, None),
-            RegionResolver::Pending { locks, bytes } => {
+            RegionResolver::Pending { locks, bytes, .. } => {
                 *bytes = bytes.saturating_add(key.len() as u64);
                 locks.push(PendingLock::Untrack { key: key.to_vec() });
             }
@@ -157,20 +224,24 @@ impl RegionResolver {
 
 /// A CDC delegate of a region.
 pub(crate) struct RegionDelegate {
-    pub(crate) keyspace_id: u32,
+    pub(crate) merged_store_id: u64,
     pub(crate) region_id: u64,
     pub(crate) requests: RegionRequests,
     pub(crate) resolver: Option<RegionResolver>,
 }
 
 impl RegionDelegate {
-    pub(crate) fn new(keyspace_id: u32, region_id: u64) -> Self {
+    pub(crate) fn new(merged_store_id: u64, region_id: u64) -> Self {
         Self {
-            keyspace_id,
+            merged_store_id,
             region_id,
             requests: RegionRequests::default(),
             resolver: None,
         }
+    }
+
+    fn tag(&self) -> ShardTag {
+        ShardTag::new(self.merged_store_id, IdVer::new(self.region_id, 0))
     }
 
     pub(crate) fn broadcast_error(&self, error: cdcpb::Error, conns: &HashMap<ConnId, Conn>) {
@@ -178,34 +249,98 @@ impl RegionDelegate {
             region_id: self.region_id,
             ..Default::default()
         };
-        for (&request_id, req_info) in self.requests.iter() {
-            let Some(conn) = conns.get(&req_info.conn_id) else {
+        for req_key in self.requests.keys() {
+            let Some(conn) = conns.get(&req_key.conn_id) else {
                 continue;
             };
 
-            event.set_request_id(request_id);
+            event.set_request_id(req_key.request_id.into_inner());
             event.set_error(error.clone());
             if let Err(err) = conn
                 .get_sink()
                 .unbounded_send(CdcEvent::Event(event.clone()), true)
             {
-                warn!("{} failed to send error event", self.region_id;
-                    "keyspace" => self.keyspace_id,
-                    "conn" => ?req_info.conn_id,
-                    "request" => request_id,
+                warn!("{} failed to send error event", self.tag();
+                    "conn" => ?req_key.conn_id,
+                    "request" => %req_key.request_id,
                     "err" => ?err);
             }
         }
     }
 
-    pub(crate) fn handle_scan_locks(&mut self, locks: Vec<(Vec<u8>, TimeStamp)>) {
-        let pending_resolver = self.resolver.take().unwrap_or_else(|| {
-            panic!("{} handle_scan_locks: resolver is None", self.region_id);
-        });
-        if !pending_resolver.is_pending() {
-            panic!("{} handle_scan_locks: resolver not pending", self.region_id);
+    pub(crate) fn handle_scan_locks(
+        &mut self,
+        locks: Vec<(Vec<u8>, TimeStamp)>,
+        snap_version: SnapVersion,
+    ) {
+        let Some(cur_resolver) = self.resolver.take() else {
+            // For the case when first scan failed then receive a second one.
+            // As pending locks are dropped, the result can not be used.
+            warn!("{} handle_scan_locks: drop scan result", self.tag());
+            return;
+        };
+        if cur_resolver.is_pending_with_snap_version(snap_version) {
+            let resolver = cur_resolver.to_resolver(self.region_id, locks);
+            self.resolver = Some(resolver);
+        } else {
+            info!("{} handle_scan_locks: drop stale scan result", self.tag(); "snap_version" => snap_version);
         }
-        let resolver = pending_resolver.to_resolver(self.region_id, locks);
-        self.resolver = Some(resolver);
+    }
+
+    pub(crate) fn handle_scan_locks_error(
+        &mut self,
+        err: &Error,
+        snap_version: SnapVersion,
+        conns: &HashMap<ConnId, Conn>,
+    ) {
+        if self
+            .resolver
+            .as_ref()
+            .is_some_and(|r| r.is_pending_with_snap_version(snap_version))
+        {
+            error!("{} handle_scan_locks: failed", self.tag(); "err" => ?err);
+            self.resolver = None;
+
+            let mut cdc_err = cdcpb::Error::default();
+            cdc_err
+                .mut_server_is_busy()
+                .set_reason(format!("scan locks failed: {:?}", err));
+            self.broadcast_error(cdc_err, conns);
+        } else {
+            info!("{} handle_scan_locks: drop stale scan error", self.tag(); "snap_version" => snap_version, "err" => ?err);
+        }
+    }
+
+    pub(crate) fn unsubscribe(
+        &mut self,
+        conn_id: ConnId,
+        request_id: RequestId,
+        sink: Option<&Sink>,
+        err_event: Option<cdcpb::Error>,
+    ) {
+        if self
+            .requests
+            .remove(&RequestKey::new(conn_id, request_id))
+            .is_none()
+        {
+            return;
+        }
+
+        if let Some(sink) = sink {
+            let err_event = err_event.unwrap_or_else(|| {
+                let mut e = cdcpb::Error::new();
+                e.mut_region_not_found().set_region_id(self.region_id);
+                e
+            });
+            let event = cdcpb::Event {
+                region_id: self.region_id,
+                request_id: request_id.into_inner(),
+                event: Some(cdcpb::Event_oneof_event::Error(err_event)),
+                ..Default::default()
+            };
+            if let Err(e) = sink.unbounded_send(CdcEvent::Event(event), true) {
+                warn!("{} unsubscribe: send event failed", self.tag(); "request" => %request_id, "err" => ?e);
+            }
+        }
     }
 }

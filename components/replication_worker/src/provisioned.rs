@@ -89,10 +89,10 @@ pub mod local_provider {
     };
     use pd_client::pd_control::PdControl;
     use security::{RestfulClient, SecurityConfig, SecurityManager};
-    use serde_derive::Deserialize;
-    use tikv_util::{info, retry::try_wait_result_async};
+    use serde_derive::{Deserialize, Serialize};
+    use tikv_util::{box_err, info, retry::try_wait_result_async};
 
-    use crate::{Error, Result};
+    use crate::Result;
 
     pub struct LocalProvider {
         pub keyspace_id: u32,
@@ -125,12 +125,11 @@ pub mod local_provider {
             }
         }
 
-        pub fn start(&mut self) {
+        pub fn start(&mut self, timeout: Duration) {
             self.start_local_pd();
             self.start_local_cdc(&self.cdc_server_addr(), &self.pd_client_url());
             self.tidb_child = Some(self.start_local_tidb());
 
-            let timeout = Duration::from_secs(30);
             let wait_healthy = async {
                 let (pd_res, tidb_res) = tokio::join!(
                     self.wait_pd_healthy(timeout),
@@ -182,11 +181,19 @@ pub mod local_provider {
             let keyspace_id = self.keyspace_id;
             let data_dir = self.data_dir.join(format!("tidb-{keyspace_id}"));
             let log_file = self.data_dir.join(format!("rep-tidb-{keyspace_id}.log"));
+            let slow_log_file = self
+                .data_dir
+                .join(format!("rep-tidb-slow-{keyspace_id}.log"));
+            let config_file = self.data_dir.join(format!("rep-tidb-{keyspace_id}.toml"));
+            let config = LocalTidbConfig::default();
+            fs::write(&config_file, toml::to_string(&config).unwrap()).unwrap();
             cmd.arg(format!("--P={}", self.local_tidb_port()))
                 .arg(format!("--log-file={}", log_file.display()))
+                .arg(format!("--log-slow-query={}", slow_log_file.display()))
                 .arg("--store=unistore")
                 .arg(format!("--path={}", data_dir.display()))
-                .arg(format!("--status={}", self.local_tidb_status_port()));
+                .arg(format!("--status={}", self.local_tidb_status_port()))
+                .arg(format!("--config={}", config_file.display()));
             info!("start local tidb-server"; "cmd" => ?cmd);
             cmd.spawn().unwrap()
         }
@@ -291,7 +298,7 @@ pub mod local_provider {
                 || Duration::from_millis(200),
             )
             .await
-            .map_err(|s| Error::OtherError(s))
+            .map_err(|s| box_err!("{}", s))
         }
 
         pub async fn wait_tidb_healthy(&self, timeout: Duration) -> Result<()> {
@@ -315,7 +322,7 @@ pub mod local_provider {
                 || Duration::from_millis(200),
             )
             .await
-            .map_err(|s| Error::OtherError(s))
+            .map_err(|s| box_err!("{}", s))
         }
     }
 
@@ -326,5 +333,18 @@ pub mod local_provider {
     struct TidbHealth {
         status: String, // "up" or "down"
         token: String,  // keyspace name
+    }
+
+    #[derive(Default, Serialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct LocalTidbConfig {
+        split_table: bool, // Set to false.
+        security: TidbConfigSecurity,
+    }
+
+    #[derive(Default, Serialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct TidbConfigSecurity {
+        enable_sem: bool, // Disable "sem" to update `mysql.tidb`.
     }
 }

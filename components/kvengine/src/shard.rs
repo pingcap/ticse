@@ -37,13 +37,13 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarLevel, ColumnarLevels, VectorIndexDef},
         file::InMemFile,
+        get_local_dir,
         memtable::{self, CfTable},
         schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
         vector_index::{VectorIndex, VectorIndexes},
-        AtomicSnapVersion, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
-        TxnFile,
+        BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
     },
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
@@ -73,6 +73,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: MajorCompactionType,
     pub(crate) storage_class_spec: StorageClassSpec,
+    pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
 }
 
 impl ShardPendingOperations {
@@ -83,6 +84,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: MajorCompactionType::Disable,
             storage_class_spec: StorageClassSpec::default(),
+            gc_lock_files: HashMap::new(),
         }
     }
 }
@@ -121,6 +123,12 @@ pub struct Shard {
     pub(crate) lv2plus_tombs: AtomicU64,  // number of tombstone entries
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
 
+    // Used for gc lock cf files.
+    pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
+
+    // Used for gc extra cf files.
+    pub(crate) lv1_min_max_extra_ts: AtomicU64, // the min max_ts of all extra cf sst files.
+
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
     // than write_sequence.
@@ -128,10 +136,6 @@ pub struct Shard {
 
     // write_sequence is the raft log index of the applied write batch.
     pub(crate) write_sequence: AtomicU64,
-
-    // persisted_snap_version is the latest L0 table's snap version, equals to:
-    //     ShardMeta.data_sequence + ShardMeta.base_version
-    pub(crate) persisted_snap_version: AtomicSnapVersion,
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
@@ -261,9 +265,10 @@ impl Shard {
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
             lv2plus_entries_write_cf: Default::default(),
+            lv1plus_min_lock_file_max_ts: Default::default(),
+            lv1_min_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
-            persisted_snap_version: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
@@ -319,7 +324,6 @@ impl Shard {
         shard.base_version.store(snap.base_version, Release);
         shard.meta_seq.store(cs.sequence, Release);
         shard.write_sequence.store(snap.data_sequence, Release);
-        shard.set_persisted_snap_version(SnapVersion::new(snap.base_version, snap.data_sequence));
         shard
     }
 
@@ -550,15 +554,16 @@ impl Shard {
                 .await
                 .map(|data| Arc::new(InMemFile::new(id, data)) as _)
                 .map_err(|err| err.into()),
-            IaCtx::Enabled(ia_mgr, data_dir) => {
+            IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
                     let data = meta_file_cache
                         .get_or_insert_async(&id, async move {
+                            let data_dir = get_local_dir(data_dirs, id);
                             IaFile::prepare_table_meta(
                                 id,
                                 fm.file_type,
                                 fm.table_meta_off as u64,
-                                data_dir.deref(),
+                                data_dir.as_path(),
                                 opts,
                                 ia_mgr,
                                 Some(fs),
@@ -663,6 +668,11 @@ impl Shard {
             &self.lv2plus_entries_write_cf,
             lv_stats.lv2plus_entries_write_cf,
         );
+        store_u64(
+            &self.lv1plus_min_lock_file_max_ts,
+            lv_stats.lv1plus_min_max_lock_ts,
+        );
+        store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -915,11 +925,7 @@ impl Shard {
     }
 
     pub fn get_persisted_snap_version(&self) -> SnapVersion {
-        self.persisted_snap_version.load()
-    }
-
-    pub(crate) fn set_persisted_snap_version(&self, snap_version: SnapVersion) {
-        self.persisted_snap_version.store(snap_version)
+        self.get_data().persisted_version
     }
 
     pub fn get_columnar_snap_version(&self) -> SnapVersion {
@@ -1089,9 +1095,9 @@ impl Shard {
             }
         }
 
-        if let Some(columnar_priority) = self.get_columnar_compaction_high_priority(&data) {
+        if let Some(priority) = self.get_col_or_vec_idx_compaction_high_priority(&data) {
             let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(columnar_priority);
+            *lock = Some(priority);
             return;
         }
 
@@ -1163,7 +1169,7 @@ impl Shard {
         *lock = priority;
     }
 
-    fn get_columnar_compaction_high_priority(
+    fn get_col_or_vec_idx_compaction_high_priority(
         &self,
         data: &ShardData,
     ) -> Option<CompactionPriority> {
@@ -1175,12 +1181,34 @@ impl Shard {
             return Some(CompactionPriority::ColumnarClear);
         }
 
+        // The vector index is removed from schema file, remove it.
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            return None;
+        };
+        for vec_idx in data.vector_indexes.get_all() {
+            if let Some(schema) = schema_file.get_table(vec_idx.table_id) {
+                if !schema
+                    .vector_indexes
+                    .iter()
+                    .any(|idx| idx.index_id == vec_idx.index_id && idx.col_id == vec_idx.col_id)
+                {
+                    return Some(CompactionPriority::UpdateVectorIndex {
+                        score: 2.0,
+                        table_id: vec_idx.table_id,
+                        index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
+                        rebuild: true,
+                    });
+                }
+            }
+        }
+
         // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+        if !data.col_levels.unconverted_l0s.is_empty() {
             debug_assert!(!data.columnar_table_ids.is_empty());
             // Schema is outdated, wait for update or clear columnar if there are too many
             // unconverted L0.
-            if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
+            if self.get_outdated_schema_ver() == schema_file.get_version() {
                 if data.has_too_many_unconverted_l0s() {
                     ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
                     warn!(
@@ -1426,7 +1454,7 @@ impl Shard {
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    pub fn check_need_gc_tombstones(&self, safe_ts: u64) -> bool {
+    pub fn check_need_gc_tombstones(&self, safe_ts: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -1434,7 +1462,12 @@ impl Shard {
         {
             return false;
         }
-
+        if gc_lock_extra && self.check_need_gc_extra_file(safe_ts) {
+            return true;
+        }
+        if gc_lock_extra && self.check_need_gc_lock_file(safe_ts) {
+            return true;
+        }
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
         if lv2plus_max_ts > safe_ts {
             return false;
@@ -1470,6 +1503,42 @@ impl Shard {
         }
 
         false
+    }
+
+    fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {
+        let lv1plus_max_lock_ts = self.lv1plus_min_lock_file_max_ts.load(Ordering::Relaxed);
+        if lv1plus_max_lock_ts == 0 || lv1plus_max_lock_ts > safe_ts {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::GcLockFile);
+        info!("{} trigger gc lock file", self.tag(); "safe_ts" => safe_ts);
+        true
+    }
+
+    fn check_need_gc_extra_file(&self, safe_ts: u64) -> bool {
+        let lv1_max_extra_ts = self.lv1_min_max_extra_ts.load(Ordering::Relaxed);
+        if lv1_max_extra_ts == 0 || lv1_max_extra_ts > safe_ts {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::GcExtraFile);
+        info!("{} trigger gc extra file", self.tag(); "safe_ts" => safe_ts);
+        true
+    }
+
+    pub fn has_failed_compaction(&self) -> bool {
+        if self.is_compacting() {
+            return false;
+        }
+        let priority = self.compaction_priority.read().unwrap();
+        priority.is_some()
     }
 
     pub(crate) fn get_data(&self) -> ShardData {
@@ -1782,6 +1851,7 @@ pub(crate) struct ShardDataBuilder {
     columnar_levels: Option<ColumnarLevels>,
     vector_indexes: Option<VectorIndexes>,
     columnar_table_ids: Option<Vec<i64>>,
+    persisted_version: Option<SnapVersion>,
 }
 
 impl ShardDataBuilder {
@@ -1801,6 +1871,7 @@ impl ShardDataBuilder {
             columnar_levels: None,
             vector_indexes: None,
             columnar_table_ids: None,
+            persisted_version: None,
         }
     }
 
@@ -1871,6 +1942,10 @@ impl ShardDataBuilder {
         self.columnar_table_ids = Some(columnar_table_ids);
     }
 
+    pub(crate) fn set_persisted_version(&mut self, persisted_version: SnapVersion) {
+        self.persisted_version = Some(persisted_version);
+    }
+
     pub(crate) fn build(mut self) -> ShardData {
         let (schema_version, restore_version, schema_file) =
             self.schema.take().unwrap_or_else(|| {
@@ -1896,9 +1971,7 @@ impl ShardDataBuilder {
         }
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
-            self.inner_key_off
-                .take()
-                .unwrap_or_else(|| self.old.inner_key_off),
+            self.inner_key_off.take().unwrap_or(self.old.inner_key_off),
             self.mem_tbls
                 .take()
                 .unwrap_or_else(|| self.old.mem_tbls.clone()),
@@ -1927,6 +2000,9 @@ impl ShardDataBuilder {
             self.columnar_table_ids
                 .take()
                 .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
+            self.persisted_version
+                .take()
+                .unwrap_or(self.old.persisted_version),
         )
     }
 }
@@ -1995,6 +2071,7 @@ impl ShardData {
             ColumnarLevels::new(),
             VectorIndexes::default(),
             vec![],
+            SnapVersion::zero(),
         )
     }
 
@@ -2015,6 +2092,7 @@ impl ShardData {
         col_levels: ColumnarLevels,
         vector_indexes: VectorIndexes,
         columnar_table_ids: Vec<i64>,
+        persisted_version: SnapVersion,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -2036,6 +2114,7 @@ impl ShardData {
                 col_levels,
                 vector_indexes,
                 columnar_table_ids,
+                persisted_version,
             }),
         }
     }
@@ -2070,6 +2149,7 @@ pub(crate) struct ShardDataCore {
     // columnar_table_ids is the list of columnar table ids that have been columnar major
     // compacted.
     pub(crate) columnar_table_ids: Vec<i64>,
+    pub(crate) persisted_version: SnapVersion,
 }
 
 impl Deref for ShardDataCore {
@@ -2304,6 +2384,18 @@ impl ShardDataCore {
                         stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
                         stats.lv2plus_tombs += tbl.tombs as u64;
                         stats.lv2plus_entries_write_cf += tbl.entries as u64;
+                    }
+                } else if cf == LOCK_CF {
+                    let max_lock_ts = tbl.get_max_lock_ts();
+                    if stats.lv1plus_min_max_lock_ts == 0
+                        || stats.lv1plus_min_max_lock_ts > max_lock_ts
+                    {
+                        stats.lv1plus_min_max_lock_ts = max_lock_ts;
+                    }
+                } else if cf == EXTRA_CF {
+                    #[allow(clippy::collapsible_if)]
+                    if stats.lv1_min_max_extra_ts == 0 || stats.lv1_min_max_extra_ts > tbl.max_ts {
+                        stats.lv1_min_max_extra_ts = tbl.max_ts;
                     }
                 }
             }

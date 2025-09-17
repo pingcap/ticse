@@ -1368,6 +1368,7 @@ dependencies = [
  "recovery",
  "regex",
  "resolved_ts",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",
@@ -4201,6 +4202,7 @@ dependencies = [
  "farmhash",
  "file_system",
  "filetime",
+ "fs2",
  "fslock",
  "futures 0.3.28",
  "hex 0.4.3",
@@ -5726,6 +5728,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "prometheus",
+ "regex",
  "security",
  "semver 0.10.0",
  "serde",
@@ -6864,6 +6867,7 @@ dependencies = [
  "bytes",
  "cdc",
  "chrono",
+ "cloud_server",
  "collections",
  "dashmap 5.1.0",
  "futures 0.3.28",
@@ -6879,6 +6883,7 @@ dependencies = [
  "merged_engine",
  "native_br",
  "nix 0.24.3",
+ "parking_lot 0.12.0",
  "pd_client",
  "resolved_ts",
  "rfengine",
@@ -6899,6 +6904,7 @@ dependencies = [
  "tikv_kv",
  "tikv_util",
  "tokio",
+ "toml",
  "txn_types",
 ]
 
@@ -6977,6 +6983,36 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+]
+
+[[package]]
+name = "resource_control"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "dashmap 4.0.2",
+ "fs2",
+ "http",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "lazy_static",
+ "online_config",
+ "pd_client",
+ "prometheus",
+ "prometheus-static-metric",
+ "rand 0.8.5",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "test_util",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
 ]
 
 [[package]]
@@ -9596,6 +9632,7 @@ dependencies = [
  "recovery",
  "regex",
  "reqwest",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",
