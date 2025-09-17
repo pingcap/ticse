@@ -1183,6 +1183,7 @@ impl Engine {
                 }
             }
         }
+        let tag = shard.tag();
         let mut ready_gc_lock_files = vec![];
         if data.all_persisted() {
             ready_gc_lock_files = pending_gc_lock_files;
@@ -1203,12 +1204,12 @@ impl Engine {
                             // gc list. It will not be used for recovery, so we can safely remove
                             // it.
                             ready_gc_lock_files.push(gc_lock_cf_file);
-                            info!("add new ready {}", gc_lock_cf_file);
+                            info!("{} add new ready {}", tag, gc_lock_cf_file);
                             old_file.remove();
                         }
                     }
                     Entry::Vacant(e) => {
-                        info!("add new pending {}", gc_lock_cf_file);
+                        info!("{} add new pending {}", tag, gc_lock_cf_file);
                         e.insert(new_snap_version);
                     }
                 }
@@ -1238,7 +1239,7 @@ impl Engine {
         if gc_count == 0 {
             return Ok(None);
         }
-        info!("trigger gc lock file {:?}", cs);
+        info!("{} trigger gc lock file {:?}", tag, cs);
         Ok(Some(cs))
     }
 

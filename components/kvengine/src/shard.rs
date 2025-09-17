@@ -127,7 +127,7 @@ pub struct Shard {
     pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
 
     // Used for gc extra cf files.
-    pub(crate) lv1_max_extra_ts: AtomicU64, // the max_ts of extra cf sst files.
+    pub(crate) lv1_min_max_extra_ts: AtomicU64, // the min max_ts of all extra cf sst files.
 
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
@@ -266,7 +266,7 @@ impl Shard {
             lv2plus_tombs: Default::default(),
             lv2plus_entries_write_cf: Default::default(),
             lv1plus_min_lock_file_max_ts: Default::default(),
-            lv1_max_extra_ts: Default::default(),
+            lv1_min_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
@@ -672,7 +672,7 @@ impl Shard {
             &self.lv1plus_min_lock_file_max_ts,
             lv_stats.lv1plus_min_max_lock_ts,
         );
-        store_u64(&self.lv1_max_extra_ts, lv_stats.lv1_max_extra_ts);
+        store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -1520,7 +1520,7 @@ impl Shard {
     }
 
     fn check_need_gc_extra_file(&self, safe_ts: u64) -> bool {
-        let lv1_max_extra_ts = self.lv1_max_extra_ts.load(Ordering::Relaxed);
+        let lv1_max_extra_ts = self.lv1_min_max_extra_ts.load(Ordering::Relaxed);
         if lv1_max_extra_ts == 0 || lv1_max_extra_ts > safe_ts {
             return false;
         }
@@ -2385,7 +2385,10 @@ impl ShardDataCore {
                         stats.lv1plus_min_max_lock_ts = max_lock_ts;
                     }
                 } else if cf == EXTRA_CF {
-                    stats.lv1_max_extra_ts = cmp::max(stats.lv1_max_extra_ts, tbl.max_ts);
+                    #[allow(clippy::collapsible_if)]
+                    if stats.lv1_min_max_extra_ts == 0 || stats.lv1_min_max_extra_ts > tbl.max_ts {
+                        stats.lv1_min_max_extra_ts = tbl.max_ts;
+                    }
                 }
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
