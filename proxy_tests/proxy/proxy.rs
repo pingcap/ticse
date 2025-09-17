@@ -181,7 +181,7 @@ pub fn must_get_mem(
     value: Option<&[u8]>,
 ) {
     let last_res: Option<&Vec<u8>> = None;
-    let cf = mock_engine_store::interfaces_ffi::ColumnFamilyType::Default;
+    let cf = mock_engine_store::interfaces_ffi::ColumnFamilyType::Write;
     for _ in 1..300 {
         let mut ok = false;
         {

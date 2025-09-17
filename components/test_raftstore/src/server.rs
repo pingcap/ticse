@@ -416,9 +416,6 @@ impl ServerCluster {
             quota_limiter.clone(),
             self.pd_client.feature_gate().clone(),
             self.get_causal_ts_provider(node_id),
-            resource_manager
-                .as_ref()
-                .map(|m| m.derive_controller("scheduler-worker-pool".to_owned(), true)),
         )?;
         self.storages.insert(node_id, raft_engine);
 
@@ -471,6 +468,8 @@ impl ServerCluster {
             concurrency_manager.clone(),
             res_tag_factory,
             quota_limiter,
+            None,
+            security_mgr.clone(),
         );
         let copr_v2 = coprocessor_v2::Endpoint::new(&cfg.coprocessor_v2);
         let mut server = None;
@@ -485,14 +484,6 @@ impl ServerCluster {
                 .unwrap(),
         );
         let debug_thread_handle = debug_thread_pool.handle().clone();
-        let debug_service = DebugService::new(
-            engines.clone(),
-            None,
-            None,
-            debug_thread_handle,
-            extension,
-            ConfigController::default(),
-        );
 
         let apply_router = system.apply_router();
         // Create node.
@@ -539,7 +530,6 @@ impl ServerCluster {
             )
             .unwrap();
             svr.register_service(create_import_sst(import_service.clone()));
-            svr.register_service(create_debug(debug_service.clone()));
             svr.register_service(create_deadlock(deadlock_service.clone()));
             if let Some(svcs) = self.pending_services.get(&node_id) {
                 for fact in svcs {

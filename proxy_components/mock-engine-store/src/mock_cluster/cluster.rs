@@ -11,7 +11,7 @@ use std::{
 use collections::{HashMap, HashSet};
 use encryption::DataKeyManager;
 // mock cluster
-use engine_traits::{Engines, KvEngine, CF_DEFAULT};
+use engine_traits::{Engines, KvEngine, CF_DEFAULT, CF_WRITE};
 use file_system::IoRateLimiter;
 use futures::executor::block_on;
 use kvproto::{
@@ -43,11 +43,11 @@ use resource_control::ResourceGroupManager;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
 use test_raftstore::{
-    is_error_response, make_cb, new_admin_request, new_delete_cmd, new_peer, new_put_cf_cmd,
-    new_region_leader_cmd, new_request, new_status_request, new_store, new_tikv_config,
-    new_transfer_leader_cmd, sleep_ms, FilterFactory,
+    is_error_response, make_cb, new_admin_request, new_delete_cmd, new_peer, new_put_cf_cmd_modify,
+    new_region_leader_cmd, new_request, new_request_from_modifies, new_status_request, new_store,
+    new_tikv_config, new_transfer_leader_cmd, sleep_ms, FilterFactory,
 };
-use tikv::server::Result as ServerResult;
+use tikv::{server::Result as ServerResult, storage::kv::Modify};
 use tikv_util::{
     debug, error, safe_panic,
     thread_group::GroupProperties,
@@ -269,8 +269,7 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
             if !skip_set.is_empty() {
                 panic!("Error when start with skip set");
             }
-            let (router, system) =
-                create_raft_batch_system(&self.cfg.raft_store, &self.resource_manager);
+            let (router, system) = create_raft_batch_system(&self.cfg.raft_store);
             self.create_engine(Some(router.clone()));
 
             let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
@@ -330,8 +329,7 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
         assert_ne!(engines.kv.proxy_ext.engine_store_server_helper, 0);
 
         let key_mgr = self.key_managers_map[&node_id].clone();
-        let (router, system) =
-            create_raft_batch_system(&self.cfg.raft_store, &self.resource_manager);
+        let (router, system) = create_raft_batch_system(&self.cfg.raft_store);
 
         let mut cfg = self.cfg.clone();
         if let Some(labels) = self.labels.get(&node_id) {
@@ -764,6 +762,64 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
         RaftCmdResponse::default()
     }
 
+    pub fn request_modifies(
+        &mut self,
+        key: &[u8],
+        modifies: Vec<Modify>,
+        read_quorum: bool,
+        timeout: Duration,
+        panic_when_timeout: bool,
+    ) -> RaftCmdResponse {
+        let timer = Instant::now();
+        let mut tried_times = 0;
+        // At least retry once.
+        while tried_times < 2 || timer.saturating_elapsed() < timeout {
+            tried_times += 1;
+            let mut region = self.get_region(key);
+            let region_id = region.get_id();
+            let req = new_request_from_modifies(
+                region_id,
+                region.take_region_epoch(),
+                modifies.clone(),
+                read_quorum,
+            );
+            let result = self.call_command_on_leader(req, timeout);
+
+            let resp = match result {
+                e @ Err(Error::Timeout(_))
+                | e @ Err(Error::NotLeader(..))
+                | e @ Err(Error::StaleCommand) => {
+                    warn!("call command failed, retry it"; "err" => ?e);
+                    sleep_ms(100);
+                    continue;
+                }
+                Err(e) => panic!("call command failed {:?}", e),
+                Ok(resp) => resp,
+            };
+
+            if resp.get_header().get_error().has_epoch_not_match() {
+                warn!("seems split, let's retry");
+                sleep_ms(100);
+                continue;
+            }
+            if resp
+                .get_header()
+                .get_error()
+                .get_message()
+                .contains("merging mode")
+            {
+                warn!("seems waiting for merge, let's retry");
+                sleep_ms(100);
+                continue;
+            }
+            return resp;
+        }
+        if panic_when_timeout {
+            panic!("request timeout");
+        }
+        RaftCmdResponse::default()
+    }
+
     // Get region when the `filter` returns true.
     pub fn get_region_with<F>(&self, key: &[u8], filter: F) -> metapb::Region
     where
@@ -807,26 +863,26 @@ impl<T: Simulator<TiFlashEngine>> Cluster<T> {
     }
 
     pub fn must_put(&mut self, key: &[u8], value: &[u8]) {
-        self.must_put_cf(CF_DEFAULT, key, value);
+        self.must_put_cf(CF_WRITE, key, value);
     }
 
-    pub fn must_put_cf(&mut self, cf: &str, key: &[u8], value: &[u8]) {
-        if let Err(e) = self.batch_put(key, vec![new_put_cf_cmd(cf, key, value)]) {
+    pub fn must_put_cf(&mut self, cf: &'static str, key: &[u8], value: &[u8]) {
+        if let Err(e) = self.batch_put(key, vec![new_put_cf_cmd_modify(cf, key, value)]) {
             panic!("has error: {:?}", e);
         }
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> result::Result<(), PbError> {
-        self.batch_put(key, vec![new_put_cf_cmd(CF_DEFAULT, key, value)])
+        self.batch_put(key, vec![new_put_cf_cmd_modify(CF_WRITE, key, value)])
             .map(|_| ())
     }
 
     pub fn batch_put(
         &mut self,
         region_key: &[u8],
-        reqs: Vec<Request>,
+        reqs: Vec<Modify>,
     ) -> result::Result<RaftCmdResponse, PbError> {
-        let resp = self.request(region_key, reqs, false, Duration::from_secs(5), true);
+        let resp = self.request_modifies(region_key, reqs, false, Duration::from_secs(5), true);
         if resp.get_header().has_error() {
             Err(resp.get_header().get_error().clone())
         } else {

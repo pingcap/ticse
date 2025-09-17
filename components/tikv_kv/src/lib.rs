@@ -240,6 +240,10 @@ impl WriteData {
         Self::new(modifies, TxnExtra::default())
     }
 
+    pub fn from_modifies_with_extra(modifies: Vec<Modify>, extra: TxnExtra) -> Self {
+        Self::new(modifies, extra)
+    }
+
     pub fn size(&self) -> usize {
         let mut total = 0;
         for m in &self.modifies {

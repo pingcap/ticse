@@ -273,6 +273,13 @@ impl CustomBuilder {
         self.set_type(TYPE_SWITCH_MEM_TABLE)
     }
 
+    pub fn set_txn_file(&mut self, txn_file_ref: &kvenginepb::TxnFileRef) {
+        assert_eq!(self.buf.len(), HEADER_SIZE);
+        let data = txn_file_ref.write_to_bytes().unwrap();
+        self.buf.extend_from_slice(&data);
+        self.set_type(TYPE_TXN_FILE_REF);
+    }
+
     pub fn set_type(&mut self, tp: CustomRaftlogType) {
         self.buf[0] = tp as u8;
     }

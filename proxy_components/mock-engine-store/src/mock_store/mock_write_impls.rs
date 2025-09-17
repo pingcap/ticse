@@ -325,13 +325,16 @@ impl EngineStoreServerWrap {
         let _kv = &mut (*self.engine_store_server).engines.as_mut().unwrap().kv;
         let proxy_compat = server.mock_cfg.proxy_compat;
         let mut do_handle_write_raft_cmd = move |region: &mut Box<MockRegion>| {
-            if region.apply_state.get_applied_index() >= header.index {
+            if region.apply_state.get_applied_index() > header.index {
                 debug!("obsolete write index";
                 "apply_state"=>?region.apply_state,
                 "header"=>?header,
                 "node_id"=>node_id,
                 );
-                panic!("observe obsolete write index");
+                panic!(
+                    "observe obsolete write index, apply_state: {:?}, header: {:?}",
+                    region.apply_state, header
+                );
                 // return interfaces_ffi::EngineStoreApplyRes::None;
             }
             for i in 0..cmds.len {
@@ -344,8 +347,8 @@ impl EngineStoreServerWrap {
                 let cf_index = (*cf) as u8;
                 debug!(
                     "handle_write_raft_cmd with kv";
-                    "k" => ?&k[..std::cmp::min(4usize, k.len())],
-                    "v" => ?&v[..std::cmp::min(4usize, v.len())],
+                    "k" => ?&k[..k.len()],
+                    "v" => ?&v[..v.len()],
                     "region_id" => region_id,
                     "node_id" => server.id,
                     "header" => ?header,
@@ -362,6 +365,10 @@ impl EngineStoreServerWrap {
             }
             // Advance apply index, but do not persist
             region.set_applied(header.index, header.term);
+            info!(
+                "handle_write_raft_cmd, set_applied to index: {}, proxy_compat: {}",
+                header.index, proxy_compat
+            );
             if !proxy_compat {
                 // If we don't support new proxy, we persist everytime.
                 write_to_db_data(server, region, "write".to_string());
