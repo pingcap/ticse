@@ -1341,7 +1341,6 @@ dependencies = [
  "serde_json",
  "stable_deref_trait",
  "tantivy",
- "tantivy-tokenizer-api 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tempfile",
 ]
 
@@ -8625,7 +8624,7 @@ dependencies = [
  "tantivy-fst",
  "tantivy-query-grammar",
  "tantivy-stacker",
- "tantivy-tokenizer-api 0.3.0 (git+https://github.com/EricZequan/tantivy.git?branch=tantivy-0.22.0)",
+ "tantivy-tokenizer-api",
  "tempfile",
  "thiserror",
  "time 0.3.41",
@@ -8706,15 +8705,6 @@ dependencies = [
  "murmurhash32",
  "rand_distr",
  "tantivy-common",
-]
-
-[[package]]
-name = "tantivy-tokenizer-api"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0dcade25819a89cfe6f17d932c9cedff11989936bf6dd4f336d50392053b04"
-dependencies = [
- "serde",
 ]
 
 [[package]]
