@@ -1,6 +1,5 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use kvproto::kvrpcpb::{Assertion, Op};
 use serial_test::serial;
 
 use super::util::*;

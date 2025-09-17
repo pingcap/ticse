@@ -27,7 +27,7 @@ engine_traits = { workspace = true }
 fail = "0.5"
 futures = "0.3"
 getset = "0.1"
-grpcio = { workspace = true}
+grpcio = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 kvproto = { workspace = true }
@@ -58,10 +58,10 @@ cloud_server = { workspace = true }
 criterion = "0.3"
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
+test_cloud_server = { workspace = true }
 test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }
 test_util = { workspace = true }
-test_cloud_server = { workspace = true }
 
 [[test]]
 name = "integrations"

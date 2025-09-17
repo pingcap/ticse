@@ -88,7 +88,7 @@ pub mod tests {
     #[cfg(test)]
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::WriteData;
-    use txn_types::{TimeStamp, ReqType};
+    use txn_types::{ReqType, TimeStamp};
 
     use super::*;
     #[cfg(test)]
@@ -157,11 +157,12 @@ pub mod tests {
         let gc_fence = gc_fence.into();
         let start_ts = start_ts.into();
         let current_ts = current_ts.into();
-        
+
         if !gc_fence.is_zero() && without_target_write {
-            // NOTE: kvengine does not support delete key directly with the original comit ts,
-            // so the gc fence handle need 3 ts: prewrite, commit(prewrite+1),delete(commit+1).
-            // Put a dummy record and remove it after doing cleanup.
+            // NOTE: kvengine does not support delete key directly with the original comit
+            // ts, so the gc fence handle need 3 ts: prewrite,
+            // commit(prewrite+1),delete(commit+1). Put a dummy record and
+            // remove it after doing cleanup.
             must_not_have_write(engine, key, gc_fence);
             must_prewrite_put(engine, key, b"dummy_value", key, gc_fence.prev());
             must_commit(engine, key, gc_fence.prev(), gc_fence);
@@ -172,7 +173,6 @@ pub mod tests {
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
         cleanup(&mut txn, &mut reader, Key::from_raw(key), current_ts, true).unwrap();
-
 
         let mut data = tikv_kv::WriteData::from_modifies(txn.into_modifies());
         // TODO: determine the correct req type.

@@ -12,7 +12,6 @@ use std::{
 
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::KvEngine;
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, future::select_all, FutureExt, TryFutureExt};
 use grpcio::{
@@ -25,7 +24,7 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use protobuf::Message;
-use raftstore::store::{msg::Callback as RaftCallback, util::RegionReadProgressRegistry};
+use raftstore::store::util::RegionReadProgressRegistry;
 use rfstore::{router::CdcHandle, store::Callback};
 use security::SecurityManager;
 use tikv_util::{

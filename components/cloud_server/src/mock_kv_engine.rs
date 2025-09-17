@@ -1,27 +1,35 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 /// A mock Engine implementation for kvengine.
-/// 
-/// NOTE: we put this implementation here instead of under "tikv_kv" module 
+///
+/// NOTE: we put this implementation here instead of under "tikv_kv" module
 /// just because it depends on the `cloud_server::modifies_to_requests`,
 /// but tikv_kv can't depend on "cloud_server" due to cyclic dependency.
-
-use std::{fmt, sync::{Arc, Mutex}, task::Poll, pin::Pin, time::Duration};
+use std::{
+    fmt,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::Poll,
+    time::Duration,
+};
 
 use collections::HashMap;
-use engine_traits::{CF_WRITE, CfName};
+use engine_traits::{CfName, CF_WRITE};
 use futures::{
     channel::{mpsc, oneshot},
     stream, Future, Stream,
 };
-use kvengine::test_engine::{ApplyTask, new_test_engine};
+use kvengine::test_engine::{new_test_engine, ApplyTask};
 use kvproto::kvrpcpb::Context;
-use rfstore::store::{RegionSnapshot, Applier, ApplyContext, CustomRaftLog};
-use tikv_kv::{Engine, Modify, WriteData, Callback, Result as EngineResult,
-    OnAppliedCb, TrackerToken, WriteEvent,
-    Error, ErrorInner, SnapContext,
+use rfstore::store::{Applier, ApplyContext, CustomRaftLog, RegionSnapshot};
+use tikv_kv::{
+    Callback, Engine, Error, ErrorInner, Modify, OnAppliedCb, Result as EngineResult, SnapContext,
+    TrackerToken, WriteData, WriteEvent,
 };
-use tikv_util::{worker::{Runnable, Scheduler, Worker}, box_try, box_err};
+use tikv_util::{
+    box_err, box_try,
+    worker::{Runnable, Scheduler, Worker},
+};
 use txn_types::Key;
 
 use crate::modifies_to_requests;
@@ -56,16 +64,16 @@ impl TestApplier {
     fn new(engine: kvengine::Engine) -> Self {
         let applier = Applier::new_for_test();
         let apply_ctx = ApplyContext::new(engine, None, None);
-        Self {
-            applier, apply_ctx
-        }
+        Self { applier, apply_ctx }
     }
 
     fn write_data(&mut self, mut data: WriteData) {
         let req = modifies_to_requests(&Context::default(), &mut data);
         self.apply_ctx.exec_log_index += 1;
         let custom_log = CustomRaftLog::new_from_data(req.get_data());
-        self.applier.exec_custom_log(&mut self.apply_ctx, &custom_log, None).unwrap();
+        self.applier
+            .exec_custom_log(&mut self.apply_ctx, &custom_log, None)
+            .unwrap();
     }
 }
 
@@ -78,9 +86,12 @@ impl Runnable for Runner {
                 let mut applier = self.applier.lock().unwrap();
                 applier.write_data(modifies);
                 cb(Ok(()));
-            },
+            }
             Task::Snapshot(sender) => {
-                let _ = sender.send(RegionSnapshot::from_snapshot(self.engine.get_shard(1).unwrap().new_snap_access(), None));
+                let _ = sender.send(RegionSnapshot::from_snapshot(
+                    self.engine.get_shard(1).unwrap().new_snap_access(),
+                    None,
+                ));
             }
             Task::Pause(dur) => std::thread::sleep(dur),
         }
@@ -161,13 +172,13 @@ impl Engine for TestKvEngine {
         }
         let (mut tx, mut rx) = mpsc::channel::<WriteEvent>(WriteEvent::event_capacity(subscribed));
         let res = (move || {
-            //fail_point!("rockskv_async_write", |_| Err(box_err!("write failed")));
+            // fail_point!("rockskv_async_write", |_| Err(box_err!("write failed")));
 
             if batch.modifies.is_empty() {
                 return Err(Error::from(ErrorInner::EmptyRequest));
             }
 
-            //let batch = self.pre_propose(batch)?;
+            // let batch = self.pre_propose(batch)?;
 
             if WriteEvent::subscribed_proposed(subscribed) {
                 let _ = tx.try_send(WriteEvent::Proposed);
@@ -212,7 +223,7 @@ impl Engine for TestKvEngine {
     fn delete_cf(&self, _ctx: &Context, cf: CfName, _key: Key) -> EngineResult<()> {
         assert_eq!(cf, CF_WRITE);
         // NOTE: this approach can delete the key, but it may directly remove the key
-        // in the memory table, which violate the mvcc rule. 
+        // in the memory table, which violate the mvcc rule.
 
         // let ts = key.decode_ts().unwrap().next();
         // let mut wb = kvengine::write::WriteBatch::default();

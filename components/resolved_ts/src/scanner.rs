@@ -2,18 +2,14 @@
 
 use std::{sync::Arc, time::Duration};
 
-use futures::{FutureExt, channel::oneshot::Receiver, compat::Future01CompatExt};
+use futures::{channel::oneshot::Receiver, compat::Future01CompatExt, FutureExt};
 use kvproto::metapb::Region;
-use raftstore::{
-    coprocessor::ObserveHandle,
-    store::{fsm::ChangeObserver},
-};
+use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use rfstore::{
-    router::CdcHandle, store::{RegionSnapshot, Callback},
+    router::CdcHandle,
+    store::{Callback, RegionSnapshot},
 };
-use tikv::storage::{
-    mvcc::CloudReader,
-};
+use tikv::storage::mvcc::CloudReader;
 use tikv_util::{
     sys::thread::ThreadBuildWrapper, time::Instant, timer::GLOBAL_TIMER_HANDLE, worker::Scheduler,
 };
@@ -24,9 +20,9 @@ use tokio::{
 use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
-    Task,
     errors::{Error, Result},
     metrics::*,
+    Task,
 };
 
 const DEFAULT_SCAN_BATCH_SIZE: usize = 128;
@@ -165,10 +161,7 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
         self.workers.spawn(fut);
     }
 
-    async fn get_snapshot(
-        task: &mut ScanTask,
-        cdc_handle: T,
-    ) -> Result<RegionSnapshot> {
+    async fn get_snapshot(task: &mut ScanTask, cdc_handle: T) -> Result<RegionSnapshot> {
         let mut last_err = None;
         for retry_times in 0..=GET_SNAPSHOT_RETRY_TIME {
             if retry_times != 0 {

@@ -1,12 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     env,
     iter::Iterator,
     ops::Deref,
     path::Path,
-    rc::Rc,
     sync::{atomic::AtomicU64, Arc},
     thread,
     time::Duration,
@@ -15,19 +13,15 @@ use std::{
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use async_trait::async_trait;
-use cloud_encryption::{MasterKey};
+use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use security::SecurityManager;
 use tempfile::TempDir;
-use tikv_util::{mpsc};
+use tikv_util::mpsc;
 use util::test_util::KeyBuilder;
 
-use crate::{
-    dfs::InMemFs,
-    limiter::StoreLimiter,
-    *,
-};
+use crate::{dfs::InMemFs, limiter::StoreLimiter, *};
 
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
@@ -129,7 +123,6 @@ pub fn new_test_engine_opt(
         applier_tx,
     )
 }
-
 
 #[derive(Clone)]
 struct TestMetaChangeListener {

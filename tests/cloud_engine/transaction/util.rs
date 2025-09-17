@@ -663,7 +663,7 @@ fn execute_single_operation(
                 for_update_ts.unwrap_or(TimeStamp::zero()),
             );
 
-            let result = match prewrite_result {
+            match prewrite_result {
                 Ok(_) => ExpectedResult::Success,
                 Err(e) => {
                     info!("prewrite failed: {:?}", e);

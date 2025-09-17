@@ -1,14 +1,12 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::Bound::{Excluded, Unbounded},
     fmt,
     sync::{Arc, Mutex},
 };
 
 use fail::fail_point;
-use keys::{data_end_key, data_key, enc_start_key};
-use kvproto::kvrpcpb::{KeyRange, LeaderInfo};
+use kvproto::kvrpcpb::LeaderInfo;
 use raftstore::{coprocessor::CoprocessorHost, store::util::RegionReadProgressRegistry};
 use tikv_util::worker::Runnable;
 
