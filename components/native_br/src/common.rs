@@ -4,7 +4,7 @@ use std::{
     fmt::{self, Formatter},
     fs,
     fs::OpenOptions,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},

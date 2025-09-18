@@ -525,3 +525,23 @@ impl Default for RestoreConfig {
         }
     }
 }
+
+#[cfg(feature = "testexport")]
+impl RestoreConfig {
+    pub fn default_for_test() -> Self {
+        Self {
+            io_streaming: Self::use_io_streaming(),
+            ..Default::default()
+        }
+    }
+
+    pub fn use_io_streaming() -> bool {
+        use rand::Rng;
+        if rand::thread_rng().gen_bool(0.5) {
+            info!("use io_streaming");
+            true
+        } else {
+            false
+        }
+    }
+}
