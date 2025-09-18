@@ -366,12 +366,16 @@ impl Delegate {
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Track { key, start_ts });
+                tracing!(">>>>>>>> push_lock preparing alloc memory quota";
+                    "bytes" => bytes, "in_used" => self.memory_quota.in_use());
             }
             LockTracker::Prepared { locks, .. } => {
                 if locks.insert(key, start_ts).is_none() {
                     self.memory_quota.alloc(bytes)?;
                     CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                     lock_count_modify = 1;
+                    tracing!(">>>>>>>> push_lock prepared alloc memory quota";
+                        "bytes" => bytes, "in_used" => self.memory_quota.in_use());
                 }
             }
         }
@@ -387,6 +391,8 @@ impl Delegate {
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Untrack { key, start_ts });
+                tracing!(">>>>>>>> pop_lock preparing alloc memory quota";
+                    "bytes" => bytes, "in_used" => self.memory_quota.in_use());
             }
             LockTracker::Prepared { locks, .. } => {
                 if let BTreeMapEntry::Occupied(x) = locks.entry(key) {
@@ -451,7 +457,8 @@ impl Delegate {
         }
         self.memory_quota.alloc(alloc_bytes)?;
         CDC_PENDING_BYTES_GAUGE.add(alloc_bytes as _);
-
+        tracing!(">>>>>>>> finish_prepare_lock_tracker alloc memory quota";
+                    "bytes" => alloc_bytes, "in_used" => self.memory_quota.in_use());
         self.lock_tracker = LockTracker::Prepared { region, locks };
         Ok(())
     }
@@ -1316,7 +1323,7 @@ const WARN_LAG_INTERVAL: Duration = Duration::from_secs(60);
 mod tests {
     use std::cell::Cell;
 
-    
+
     use futures::{executor::block_on, stream::StreamExt};
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
     use tikv_util::memory::MemoryQuota;
