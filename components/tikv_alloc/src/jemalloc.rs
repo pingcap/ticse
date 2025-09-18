@@ -418,50 +418,46 @@ mod profiling {
             .unwrap_or("unknown")
             .to_string();
         let mut shared_thread_arena_map = super::SHARED_THREAD_ARENA_MAP.lock().unwrap();
-        let arena_index = if let Some(index) = shared_thread_arena_map.get(&shared_prefix) {
+        if let Some(index) = shared_thread_arena_map.get(&shared_prefix) {
             // The given prefix is already allocated with a specific arena index,
             // shares and binds it to this calling thread.
+            #[cfg(test)]
+            {
+                let count: usize = tikv_jemalloc_ctl::raw::read(
+                    format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+                )
+                .unwrap_or(0);
+                assert!(count >= 1);
+            }
+            // Always use write to bind the thread to the arena
             unsafe {
-                #[cfg(test)]
-                {
-                    let count: usize = tikv_jemalloc_ctl::raw::read(
-                        format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
-                    )
-                    .unwrap_or(0);
-                    assert!(count >= 1);
+                if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, *index) {
+                    return Err(ProfError::JemallocError(format!(
+                        "failed to reset thread's arena with a shared index: {}",
+                        e
+                    )));
                 }
             }
             println!(
                 "[Debugging] <<use shared arena>>, shared_prefix: {}, arena_index: {}",
                 &shared_prefix, index
             );
-            *index
         } else {
             // Create new arena if the shared prefix is new. This thread is the first
             // thread belonging to this thread prefix, regarding this thread as the
             // leader of this prefix.
             let index = allocate_exclusive_arena()?;
             shared_thread_arena_map.insert(shared_prefix.clone(), index);
-            println!(
-                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
-                &shared_prefix, index
-            );
             // Adds it to update thread arena map.
             super::THREAD_ARENA_MAP
                 .lock()
                 .unwrap()
                 .insert(std::thread::current().id(), (shared_prefix, index));
-            index
+            println!(
+                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
+                &shared_prefix, index
+            );
         };
-        // Always use write to bind the thread to the arena
-        unsafe {
-            if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, arena_index) {
-                return Err(ProfError::JemallocError(format!(
-                    "failed to reset thread's arena with a shared index: {}",
-                    e
-                )));
-            }
-        }
         Ok(())
     }
 
