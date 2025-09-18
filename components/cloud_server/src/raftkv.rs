@@ -571,7 +571,7 @@ impl Engine for RaftKv {
                             ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
                             ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
                         }
-                        cb(res)
+                        cb(res);
                     })),
                 )
                 .map_err(kv::Error::from);
