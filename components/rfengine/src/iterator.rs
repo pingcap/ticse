@@ -21,7 +21,7 @@ pub struct WalIterator {
     epoch_id: u32,
     buf: BytesMut,
     pub(crate) offset: u64,
-    in_mem_reader: Option<Box<dyn Read>>,
+    reader: Option<Box<dyn Read>>,
 }
 
 const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
@@ -33,22 +33,26 @@ impl WalIterator {
             epoch_id,
             buf: BytesMut::new(),
             offset: 0,
-            in_mem_reader: None,
+            reader: None,
         }
     }
 
     pub fn new_from_chunks(file_data: Bytes, epoch_id: u32, offset: u64) -> Self {
+        Self::new_from_reader(Box::new(file_data.reader()), epoch_id, offset)
+    }
+
+    pub fn new_from_reader(reader: Box<dyn Read>, epoch_id: u32, offset: u64) -> Self {
         Self {
             dir: PathBuf::new(),
             epoch_id,
             buf: BytesMut::new(),
             offset,
-            in_mem_reader: Some(Box::new(file_data.reader())),
+            reader: Some(reader),
         }
     }
 
-    fn in_mem_iterator(&self) -> bool {
-        self.in_mem_reader.is_some()
+    fn has_reader(&self) -> bool {
+        self.reader.is_some()
     }
 
     pub(crate) fn iterate_peer_batch(data: Bytes, mut f: impl FnMut(PeerBatch)) {
@@ -64,8 +68,8 @@ impl WalIterator {
     where
         F: FnMut(Bytes, u64),
     {
-        let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_iterator() {
-            self.in_mem_reader.take().unwrap()
+        let mut buf_reader: Box<dyn std::io::Read> = if self.has_reader() {
+            self.reader.take().unwrap()
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
             let fd = fs::File::open(filename)?;

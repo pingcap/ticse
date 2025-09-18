@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -18,6 +19,7 @@ use rfstore::store::{load_raft_engine_meta, load_region_state};
 use security::{GetSecurityManager, SecurityConfig};
 use tikv::config::TikvConfig;
 use tikv_util::{
+    box_try,
     config::{ensure_dir_exist, ReadableDuration, ReadableSize},
     debug, info, warn,
 };
@@ -115,6 +117,7 @@ pub fn restore_tikv(
             &tikv_conf,
             path,
             Arc::new(s3fs),
+            config.io_streaming,
         )
         .unwrap();
 
@@ -243,6 +246,7 @@ fn setup_raft_engine(
     conf: &TikvConfig,
     path: &str,
     dfs: Arc<S3Fs>,
+    dfs_streaming: bool,
 ) -> Result<()> {
     let snap_epoch_opt = if lightweight {
         let rlog_files = collect_snapshot_meta_rlog_files(
@@ -276,6 +280,8 @@ fn setup_raft_engine(
     rf_engine.set_engine_id(store_id);
 
     if lightweight {
+        let working_dir = Path::new(&conf.storage.data_dir).join("wal_logs");
+        box_try!(fs::create_dir_all(&working_dir));
         let ctx = ReplayWalLogsContext {
             pd_client: Arc::new(MockPdClient {}),
             dfs,
@@ -286,6 +292,8 @@ fn setup_raft_engine(
             full_restore: true,
             fetch_wal_timeout: Duration::from_secs(1), /* NOTE: Retry is unnecessary for full
                                                         * restoration. */
+            working_dir,
+            io_streaming: dfs_streaming,
         };
         replay_wal_logs_from_backup(tag, &ctx, snap_epoch_opt.unwrap())?;
     }
@@ -490,6 +498,9 @@ pub struct RestoreConfig {
     /// Coarse split regions when the target region cover more than the factor *
     /// number of regions in backup.
     pub coarse_split_regions_factor: usize,
+
+    /// Whether to use IO streaming for less memory usage.
+    pub io_streaming: bool,
 }
 
 impl Default for RestoreConfig {
@@ -510,6 +521,7 @@ impl Default for RestoreConfig {
             strict_tolerate: false,
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
             coarse_split_regions_factor: 64, // It's about 32 GiB when region size is 500 MiB.
+            io_streaming: false,
         }
     }
 }

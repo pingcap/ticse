@@ -2,6 +2,10 @@
 use std::{
     cell::Cell,
     fmt::{self, Formatter},
+    fs,
+    fs::OpenOptions,
+    io::{BufReader, Cursor, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -10,7 +14,7 @@ use std::{
 };
 
 use bstr::ByteSlice;
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use chrono::{NaiveTime, Utc};
 use collections::HashMap;
 use engine_traits::{GetObjectOptions, ObjectStorage};
@@ -23,16 +27,17 @@ use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
-    assemble_wal_chunks, find_latest_snapshot, get_integral_wal_chunks,
-    parse_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_prefix,
-    wal_chunk_file_suffix, RfEngine, MAX_EPOCH_BACKWARD,
+    find_latest_snapshot, get_integral_wal_chunks, parse_epoch_from_snapshot_key,
+    snapshot_store_meta_key, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine,
+    MAX_EPOCH_BACKWARD,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, warn};
 use tikv_util::{
-    box_err, codec::bytes::decode_bytes, debug, http::HeaderExt, info, time::Instant, Either,
+    box_err, box_try, codec::bytes::decode_bytes, debug, http::HeaderExt, info, time::Instant,
+    Either,
 };
 
 use crate::{
@@ -348,6 +353,8 @@ pub struct ReplayWalLogsContext<'a> {
     pub complete_wal_chunks: bool,
     pub full_restore: bool,
     pub fetch_wal_timeout: Duration,
+    pub working_dir: PathBuf,
+    pub io_streaming: bool,
 }
 
 // TODO: Filter out the write batches of specified keyspace to replay to save
@@ -431,22 +438,26 @@ fn replay_wal_logs_from_archive(
     Ok(())
 }
 
-pub struct CollectWalChunksContext {
+pub struct CollectWalChunksContext<'a> {
     pub pd_client: Arc<dyn PdClient>,
     pub dfs: Arc<S3Fs>,
     pub store_id: u64,
     pub complete_wal_chunks: bool,
     pub fetch_wal_timeout: Duration,
+    pub working_dir: &'a Path,
+    pub io_streaming: bool,
 }
 
-impl From<&ReplayWalLogsContext<'_>> for CollectWalChunksContext {
-    fn from(ctx: &ReplayWalLogsContext<'_>) -> Self {
+impl<'a> From<&'a ReplayWalLogsContext<'a>> for CollectWalChunksContext<'a> {
+    fn from(ctx: &'a ReplayWalLogsContext<'a>) -> Self {
         Self {
             pd_client: ctx.pd_client.clone(),
             dfs: ctx.dfs.clone(),
             store_id: ctx.store_id,
             complete_wal_chunks: ctx.complete_wal_chunks,
             fetch_wal_timeout: ctx.fetch_wal_timeout,
+            working_dir: &ctx.working_dir,
+            io_streaming: ctx.io_streaming,
         }
     }
 }
@@ -457,7 +468,11 @@ pub fn collect_wal_chunks_with_retry(
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
-) -> Result<(Vec<Bytes>, Option<Bytes>, bool /* has_last_chunk */)> {
+) -> Result<(
+    Vec<ChunkData>,
+    Option<Bytes>,
+    bool, // has_last_chunk
+)> {
     let start_time = Instant::now_coarse();
 
     let (chunk_keys, online_chunk) = if epoch_id == backup_epoch && !ctx.complete_wal_chunks {
@@ -482,7 +497,18 @@ pub fn collect_wal_chunks_with_retry(
 
     let chunks_data = with_retry(
         tag,
-        || collect_all_chunk_files(ctx.dfs.as_ref(), epoch_id, chunk_keys.clone()),
+        || {
+            if !ctx.io_streaming {
+                collect_all_chunk_files(ctx.dfs.as_ref(), epoch_id, chunk_keys.clone())
+            } else {
+                collect_all_chunk_files_stream(
+                    ctx.dfs.as_ref(),
+                    epoch_id,
+                    chunk_keys.clone(),
+                    ctx.working_dir,
+                )
+            }
+        },
         |err| {
             warn!("{} collect wal chunks: collect chunk files failed", tag; "err" => ?err);
             true
@@ -715,7 +741,7 @@ fn collect_all_chunk_files(
     dfs: &S3Fs,
     epoch_id: u32,
     chunk_keys: Vec<String>,
-) -> Result<Vec<Bytes>> {
+) -> Result<Vec<ChunkData>> {
     let chunk_keys_with_option = chunk_keys
         .into_iter()
         .map(|key| (key, GetObjectOptions::default()))
@@ -735,23 +761,98 @@ fn collect_all_chunk_files(
                 epoch_id,
                 data.len()
             );
-            data
+            ChunkData::Bytes(data)
         })
         .collect::<Vec<_>>();
     Ok(chunks_data)
 }
 
+fn collect_all_chunk_files_stream(
+    dfs: &S3Fs,
+    epoch_id: u32,
+    chunk_keys: Vec<String>,
+    path: &Path,
+) -> Result<Vec<ChunkData>> {
+    let chunk_keys_with_option = chunk_keys
+        .into_iter()
+        .map(|key| (key, GetObjectOptions::default()))
+        .collect::<Vec<_>>();
+
+    let mut chunks = dfs
+        .get_objects_stream(chunk_keys_with_option, path)
+        .map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
+
+    chunks.sort_by(|a, b| a.0.cmp(&b.0));
+    let chunks_data = chunks
+        .into_iter()
+        .map(|(key, obj)| {
+            info!(
+                "collect wal chunk file {} epoch {} size {}",
+                key, epoch_id, obj.len
+            );
+            ChunkData::TempFile {
+                file: Arc::new(obj.file),
+                path: obj.path,
+                len: obj.len,
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(chunks_data)
+}
+
+pub fn assemble_wal_chunks(
+    mut chunks: Vec<ChunkData>,
+    output: Option<(fs::File, PathBuf)>,
+) -> Result<WalData> {
+    if let Some((mut file, path)) = output {
+        let mut readers = Vec::with_capacity(chunks.len());
+        for chunk in chunks.iter_mut() {
+            box_try!(chunk.rewind());
+            readers.push(chunk.reader());
+        }
+        let len = rfengine::assemble_wal_chunks_stream(readers, &mut file)?;
+        Ok(WalData::TempFile {
+            file: Arc::new(file),
+            path,
+            len,
+        })
+    } else {
+        let memory_chunks = chunks
+            .into_iter()
+            .map(|c| c.must_get_bytes())
+            .collect::<Vec<_>>();
+        let epoch_wal = rfengine::assemble_wal_chunks(memory_chunks)?;
+        Ok(WalData::BytesMut(epoch_wal))
+    }
+}
+
 fn replay_wal_chunks(
     tag: &str,
     ctx: &ReplayWalLogsContext<'_>,
-    chunks: Vec<Bytes>,
+    chunks: Vec<ChunkData>,
     online_chunk: Option<Bytes>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
 ) -> Result<()> {
+    let output = if ctx.io_streaming {
+        let path = ctx
+            .working_dir
+            .join(format!("wal.{}.{}", ctx.store_id, epoch_id));
+        let file = box_try!(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .read(true)
+                .truncate(true)
+                .open(&path)
+        );
+        Some((file, path))
+    } else {
+        None
+    };
     // Assemble WAL chunks in memory.
-    let mut epoch_wal = assemble_wal_chunks(chunks)?;
+    let mut epoch_wal = assemble_wal_chunks(chunks, output)?;
     info!(
         "{} assemble wal from chunks done, epoch {} wal size {} backup_epoch {} backup_offset {}",
         tag,
@@ -763,7 +864,7 @@ fn replay_wal_chunks(
 
     let end_offset = if backup_epoch == epoch_id {
         if let Some(online_chunk) = online_chunk {
-            epoch_wal.extend(online_chunk);
+            box_try!(epoch_wal.write_all(online_chunk));
             if backup_offset != epoch_wal.len() as u64 {
                 error!("{} replay wal chunks: unexpected length of epoch WAL", tag;
                     "epoch" => epoch_id, "epoch_wal" => epoch_wal.len(),
@@ -789,8 +890,10 @@ fn replay_wal_chunks(
         epoch_wal.len(),
         end_offset
     );
+    box_try!(epoch_wal.freeze());
+    let wal_reader = epoch_wal.reader();
     ctx.rf_engine
-        .replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, ctx.full_restore)?;
+        .replay_wal_file(wal_reader, epoch_id, end_offset, ctx.full_restore)?;
 
     Ok(())
 }
@@ -964,6 +1067,7 @@ pub fn collect_store_wal_rlog_files(
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     timeout: Duration,
+    working_dir: PathBuf,
 ) -> Result<StoreWalRlog> {
     // collect snap files.
     let store_rlog = collect_snapshot_meta_rlog_files(
@@ -988,6 +1092,8 @@ pub fn collect_store_wal_rlog_files(
         store_id,
         complete_wal_chunks: true,
         fetch_wal_timeout: timeout,
+        working_dir: &working_dir,
+        io_streaming: false, // TODO: enable io_steaming
     };
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
@@ -995,6 +1101,10 @@ pub fn collect_store_wal_rlog_files(
         let (epoch_wals, online_chunk, _) =
             collect_wal_chunks_with_retry(tag, &ctx, epoch_id, backup_epoch, backup_offset)?;
         debug_assert!(online_chunk.is_none());
+        let epoch_wals = epoch_wals
+            .into_iter()
+            .map(|c| c.must_get_bytes())
+            .collect::<Vec<_>>();
         wals.push((epoch_id, epoch_wals))
     }
 
@@ -1197,5 +1307,120 @@ where
                 sleep_dur = next_sleep(sleep_dur);
             }
         }
+    }
+}
+
+pub enum ChunkData {
+    Bytes(Bytes),
+    TempFile {
+        file: Arc<fs::File>,
+        path: PathBuf,
+        len: u64,
+    },
+}
+
+impl Drop for ChunkData {
+    fn drop(&mut self) {
+        if let Self::TempFile { .. } = self {
+            // let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl ChunkData {
+    pub fn must_get_bytes(&self) -> Bytes {
+        match self {
+            Self::Bytes(bytes) => bytes.clone(),
+            Self::TempFile { .. } => unreachable!(),
+        }
+    }
+
+    pub fn rewind(&mut self) -> Result<()> {
+        if let Self::TempFile { file, .. } = self {
+            box_try!(file.rewind());
+        }
+        Ok(())
+    }
+
+    pub fn reader(&self) -> Box<dyn Read> {
+        match self {
+            Self::Bytes(bytes) => Box::new(bytes.clone().reader()),
+            Self::TempFile { file, .. } => Box::new(BufReader::new(file.clone())),
+        }
+    }
+}
+
+pub enum WalData {
+    BytesMut(BytesMut),
+    Bytes(Bytes),
+    TempFile {
+        file: Arc<fs::File>,
+        path: PathBuf,
+        len: u64,
+    },
+}
+
+impl Drop for WalData {
+    fn drop(&mut self) {
+        if let Self::TempFile { .. } = self {
+            // let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl WalData {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::BytesMut(bytes_mut) => bytes_mut.len() as u64,
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::TempFile { len, .. } => *len,
+        }
+    }
+
+    pub fn freeze(&mut self) -> Result<()> {
+        Ok(match self {
+            Self::BytesMut(bytes_mut) => {
+                *self = Self::Bytes(std::mem::take(bytes_mut).freeze());
+            }
+            Self::Bytes(_) => {}
+            Self::TempFile { file, .. } => {
+                box_try!(file.rewind());
+            }
+        })
+    }
+
+    pub fn write_all(&mut self, data: Bytes) -> Result<()> {
+        Ok(match self {
+            Self::BytesMut(bytes) => bytes.extend(data),
+            Self::Bytes(_) => unreachable!(),
+            Self::TempFile { file, len, .. } => {
+                box_try!(file.write_all(&data));
+                *len += data.len() as u64;
+            }
+        })
+    }
+
+    pub fn reader(&self) -> Box<dyn Read> {
+        match self {
+            Self::BytesMut(_) => unreachable!(),
+            Self::Bytes(bytes) => Box::new(bytes.clone().reader()),
+            Self::TempFile { file, .. } => Box::new(BufReader::new(file.clone())),
+        }
+    }
+
+    pub fn range_reader(&mut self, start: u64, end: u64) -> Result<Box<dyn Read>> {
+        debug_assert!(start <= end);
+        Ok(match self {
+            Self::BytesMut(_) => unreachable!(),
+            Self::Bytes(bytes) => {
+                debug_assert!(end <= bytes.len() as u64);
+                Box::new(bytes.slice(start as usize..end as usize).reader())
+            }
+            Self::TempFile { file, len, .. } => {
+                debug_assert!(end <= *len);
+                box_try!(file.seek(SeekFrom::Start(start)));
+                Box::new(BufReader::new(file.clone().take(end - start)))
+            }
+        })
     }
 }

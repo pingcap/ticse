@@ -8,7 +8,7 @@ use std::{
 };
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, Bytes};
+use bytes::Buf;
 use tikv_util::{errors::Context as _, info, warn};
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
@@ -137,12 +137,12 @@ impl RfEngineCore {
     // snapshot.
     pub fn replay_wal_file(
         &self,
-        file_data: Bytes,
+        reader: Box<dyn std::io::Read>,
         epoch_id: u32,
         end_offset: u64, // u64::MAX means replay all the chunk
         full_restore: bool,
     ) -> Result<()> {
-        let mut it = WalIterator::new_from_chunks(file_data, epoch_id, 0);
+        let mut it = WalIterator::new_from_reader(reader, epoch_id, 0);
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.
             if offset > end_offset {
