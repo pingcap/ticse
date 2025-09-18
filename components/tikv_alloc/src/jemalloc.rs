@@ -446,6 +446,7 @@ mod profiling {
                 "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
                 &shared_prefix, index
             );
+            index
         };
         // Always use write to bind the thread to the arena
         unsafe {
