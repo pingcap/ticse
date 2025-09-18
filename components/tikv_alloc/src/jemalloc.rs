@@ -448,15 +448,15 @@ mod profiling {
             // leader of this prefix.
             let index = allocate_exclusive_arena()?;
             shared_thread_arena_map.insert(shared_prefix.clone(), index);
+            println!(
+                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
+                &shared_prefix, index
+            );
             // Adds it to update thread arena map.
             super::THREAD_ARENA_MAP
                 .lock()
                 .unwrap()
                 .insert(std::thread::current().id(), (shared_prefix, index));
-            println!(
-                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
-                &shared_prefix, index
-            );
         }
         Ok(())
     }
