@@ -23,7 +23,7 @@ use kvengine::{
     dfs::{S3Fs, DFS_REMOTE_CACHE_ADDR_HEADER},
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
-    table::{schema_file::SchemaFile, sstable::BlockCache, ChecksumType},
+    table::{file::File, schema_file::SchemaFile, sstable::BlockCache, ChecksumType},
     txn_chunk_manager::TxnChunkManager,
     CompactionCtx, CompactionRequest, CompactionType, IdAllocator, SnapAccess,
     CURRENT_COMPACTOR_VERSION, INCOMPATIBLE_COMPACTOR_ERROR_CODE,
@@ -84,7 +84,7 @@ pub(crate) struct Context {
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
-    pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Bytes, MetaFileCacheWeighter>>,
+    pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
 }
