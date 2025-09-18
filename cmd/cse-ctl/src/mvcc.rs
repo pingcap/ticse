@@ -148,12 +148,12 @@ pub fn execute_mvcc(args: MvccArgs) {
                 // length (implies possible interleaving)
                 if extra_iter.key().len() != extra_seek_key.len() {
                     eprintln!(
-                        "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {:?}, Found key: {:?}",
+                        "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
                         key.len(),
                         key.len() + 8,
                         extra_iter.key().len(),
-                        key,
-                        extra_iter.key()
+                        log_wrappers::Value::key(key.as_slice()),
+                        log_wrappers::Value::value(extra_iter.key())
                     );
                     extra_iter.next();
                     continue;

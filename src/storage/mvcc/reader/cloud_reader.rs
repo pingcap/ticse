@@ -172,12 +172,12 @@ impl CloudReader {
                 // TODO: before go to production, downgrade this level. We hope it panics in
                 // tests.
                 panic!(
-                    "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {:?}, Found key: {:?}",
+                    "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
                     raw_key.len(),
                     raw_key.len() + 8,
                     extra_iter.key().len(),
-                    raw_key,
-                    extra_iter.key()
+                    log_wrappers::Value::key(raw_key.as_slice()),
+                    log_wrappers::Value::value(extra_iter.key())
                 );
             }
 
@@ -475,12 +475,12 @@ impl CloudReader {
             // length (implies possible interleaving)
             if extra_iter.key().len() != raw_key.len() + 8 {
                 panic!(
-                    "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {:?}, Found key: {:?}",
+                    "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
                     raw_key.len(),
                     raw_key.len() + 8,
                     extra_iter.key().len(),
-                    raw_key,
-                    extra_iter.key()
+                    log_wrappers::Value::key(raw_key.as_slice()),
+                    log_wrappers::Value::value(extra_iter.key())
                 );
             }
 
