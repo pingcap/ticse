@@ -60,6 +60,7 @@ engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }
+test_rfstore = { workspace = true }
 test_util = { workspace = true }
 test_cloud_server = { workspace = true }
 

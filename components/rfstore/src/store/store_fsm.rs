@@ -34,9 +34,9 @@ use raftstore::{
     },
     store::{
         local_metrics::RaftMetrics,
+        metrics::RaftEventDurationType,
         util::{self, is_initial_msg, is_region_initialized},
         RegionReadProgressRegistry,
-        metrics::RaftEventDurationType,
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
@@ -353,6 +353,17 @@ impl RaftBatchSystem {
             });
             rwb.truncate_raft_log(peer_id, region_id, TRUNCATE_ALL_INDEX);
         }
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl RaftBatchSystem {
+    pub fn replace_peer_receiver(
+        &mut self,
+        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+    ) {
+        let peer_receiver = self.peer_receiver.take().unwrap();
+        self.peer_receiver = Some(f(peer_receiver));
     }
 }
 
@@ -1665,7 +1676,11 @@ impl<'a> StoreMsgHandler<'a> {
             .lock()
             .unwrap()
             .set_region(region.clone(), &mut peer_fsm.peer, reason);
-        peer_fsm.peer.read_progress.update_leader_info(peer_fsm.peer.leader_id(), peer_fsm.peer.term(), peer_fsm.peer.region());
+        peer_fsm.peer.read_progress.update_leader_info(
+            peer_fsm.peer.leader_id(),
+            peer_fsm.peer.term(),
+            peer_fsm.peer.region(),
+        );
         for peer in region.take_peers().into_iter() {
             if peer_fsm.peer.peer_id() == peer.get_id() {
                 peer_fsm.peer.peer = peer.clone();
