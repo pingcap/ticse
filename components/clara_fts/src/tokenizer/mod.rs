@@ -30,7 +30,6 @@ fn all_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
     manager.register("STANDARD_V1", standard_v1());
     manager.register("MULTILINGUAL_V1", multilingual_v1());
-    manager.register("default", tantivy::tokenizer::RawTokenizer::default());
     manager
 }
 
