@@ -33,6 +33,203 @@ pub enum PkType<'a> {
     },
 }
 
+/// PkIterator trait for streaming PK data from individual indexes
+trait PkIterator {
+    type Item;
+
+    /// Consume and return the next item
+    fn next(&mut self) -> Option<Self::Item>;
+
+    /// Check if the iterator is exhausted
+    fn is_empty(&self) -> bool;
+
+    /// Get the index_id this iterator belongs to
+    fn index_id(&self) -> usize;
+}
+
+/// Integer PK iterator - iterates over sorted (pk, version) pairs
+struct IntegerPkIterator {
+    pks: Vec<i64>,
+    versions: Vec<u64>,
+    index: usize,
+    index_id: usize,
+}
+
+impl IntegerPkIterator {
+    fn new(pks: &[i64], versions: &[u64], index_id: usize) -> tantivy::Result<Self> {
+        if pks.len() != versions.len() {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} pk and version length mismatch: {} vs {}",
+                index_id,
+                pks.len(),
+                versions.len()
+            )));
+        }
+
+        // check if the pks is sorted.
+        let is_sorted = pks
+            .windows(2)
+            .zip(versions.windows(2))
+            .all(|(pk_pair, ver_pair)| {
+                pk_pair[0] < pk_pair[1] || (pk_pair[0] == pk_pair[1] && ver_pair[0] >= ver_pair[1])
+            });
+        // The pks in an fts index must already be sorted.
+        if !is_sorted {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} pk and version not sorted: {:?} {:?}",
+                index_id, pks, versions
+            )));
+        }
+
+        Ok(Self {
+            pks: pks.to_vec(),
+            versions: versions.to_vec(),
+            index: 0,
+            index_id,
+        })
+    }
+}
+
+impl PkIterator for IntegerPkIterator {
+    type Item = (i64, u64, usize, u32); // (pk, version, index_id, doc_id)
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index < self.pks.len() {
+            let result = (
+                self.pks[self.index],
+                self.versions[self.index],
+                self.index_id,
+                self.index as u32,
+            );
+            self.index += 1;
+            Some(result)
+        } else {
+            None
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index >= self.pks.len()
+    }
+
+    fn index_id(&self) -> usize {
+        self.index_id
+    }
+}
+
+/// Common PK iterator - iterates over sorted (pk_bytes, version) pairs
+struct CommonPkIterator {
+    pks: Vec<Vec<u8>>,
+    versions: Vec<u64>,
+    index: usize,
+    index_id: usize,
+}
+
+impl CommonPkIterator {
+    fn new(
+        pk_bytes: &[u8],
+        versions: &[u64],
+        pk_offsets: &[u64],
+        index_id: usize,
+    ) -> tantivy::Result<Self> {
+        if pk_offsets.len() < 2 {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} pk_common_offsets length should be at least 2, got {}",
+                index_id,
+                pk_offsets.len()
+            )));
+        }
+
+        let num_pks = pk_offsets.len() - 1;
+        if versions.len() != num_pks {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} version length should match number of PKs: {} vs {}",
+                index_id,
+                versions.len(),
+                num_pks
+            )));
+        }
+
+        // Extract all PKs (this step is unavoidable for CommonPK)
+        let mut extracted_pks = Vec::with_capacity(num_pks);
+        for pk_idx in 0..num_pks {
+            let start_offset = pk_offsets[pk_idx] as usize;
+            let end_offset = pk_offsets[pk_idx + 1] as usize;
+
+            if start_offset > end_offset {
+                return Err(TantivyError::InternalError(format!(
+                    "Invalid offset range: {}..{} for pk_idx {}",
+                    start_offset, end_offset, pk_idx
+                )));
+            }
+
+            if end_offset > pk_bytes.len() {
+                return Err(TantivyError::InternalError(format!(
+                    "end_offset {} > pk_bytes.len() {} for pk_idx {}",
+                    end_offset,
+                    pk_bytes.len(),
+                    pk_idx
+                )));
+            }
+
+            let pk_slice = &pk_bytes[start_offset..end_offset];
+            extracted_pks.push(pk_slice.to_vec());
+        }
+
+        // Check if the pks and versions are already sorted
+        let is_sorted =
+            extracted_pks
+                .windows(2)
+                .zip(versions.windows(2))
+                .all(|(pk_pair, ver_pair)| {
+                    pk_pair[0] < pk_pair[1]
+                        || (pk_pair[0] == pk_pair[1] && ver_pair[0] >= ver_pair[1])
+                });
+
+        // The pks in an fts index must already be sorted
+        if !is_sorted {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} pk and version not sorted",
+                index_id
+            )));
+        }
+
+        Ok(Self {
+            pks: extracted_pks,
+            versions: versions.to_vec(),
+            index: 0,
+            index_id,
+        })
+    }
+}
+
+impl PkIterator for CommonPkIterator {
+    type Item = (Vec<u8>, u64, usize, u32); // (pk, version, index_id, doc_id)
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index < self.pks.len() {
+            let result = (
+                self.pks[self.index].clone(),
+                self.versions[self.index],
+                self.index_id,
+                self.index as u32,
+            );
+            self.index += 1;
+            Some(result)
+        } else {
+            None
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index >= self.pks.len()
+    }
+
+    fn index_id(&self) -> usize {
+        self.index_id
+    }
+}
+
 /// Sort PKs and build doc_mapping
 /// Supports version sorting: ascending primary key, descending version
 ///
@@ -51,15 +248,16 @@ pub fn sort_pks(pk_type: PkType<'_>, indexes: &[&Index]) -> tantivy::Result<Sort
         }
         segments_per_index.push(segment_ids.len());
     }
+
     match pk_type {
         PkType::Integer { pks, versions } => {
-            sort_integer_pks_with_versions(pks, versions, segments_per_index.as_slice())
+            merge_integer_pks(pks, versions, segments_per_index.as_slice())
         }
         PkType::CommonPk {
             pks,
             versions,
             pk_common_offsets,
-        } => sort_common_pks_with_offsets(
+        } => merge_common_pks(
             pks,
             versions,
             pk_common_offsets,
@@ -68,7 +266,8 @@ pub fn sort_pks(pk_type: PkType<'_>, indexes: &[&Index]) -> tantivy::Result<Sort
     }
 }
 
-fn sort_integer_pks_with_versions(
+/// Multi-way merge for integer PKs using iterators
+fn merge_integer_pks(
     pks: &[&Vec<i64>],
     versions: &[&Vec<u64>],
     segments_per_index: &[usize],
@@ -81,37 +280,23 @@ fn sort_integer_pks_with_versions(
         )));
     }
 
-    // Collect all (pk, version, index_id, doc_id) quads
-    let total_capacity: usize = pks.iter().map(|pk_vec| pk_vec.len()).sum();
-    let mut all_entries = Vec::with_capacity(total_capacity);
+    // Create iterators for each index
+    let mut iterators: Vec<IntegerPkIterator> = Vec::with_capacity(pks.len());
     for (index_id, (pk_vec, version_vec)) in pks.iter().zip(versions.iter()).enumerate() {
-        if pk_vec.len() != version_vec.len() {
-            return Err(TantivyError::InternalError(format!(
-                "Index {} pk and version length mismatch: {} vs {}",
-                index_id,
-                pk_vec.len(),
-                version_vec.len()
-            )));
-        }
-
-        for (doc_id, (&pk, &version)) in pk_vec.iter().zip(version_vec.iter()).enumerate() {
-            all_entries.push((pk, version, index_id, doc_id as u32));
-        }
+        let iterator = IntegerPkIterator::new(pk_vec, version_vec, index_id)?;
+        iterators.push(iterator);
     }
 
-    // Sorting: primary key ascending, version descending
-    all_entries.sort_by(|a, b| {
-        a.0.cmp(&b.0)  // pk ascending
-            .then_with(|| b.1.cmp(&a.1)) // version descending
-    });
+    // Perform multi-way merge
+    let merged_entries = merge_integer_iterators(iterators)?;
 
-    // building result
-    let merged_pks = all_entries
+    // Build result
+    let merged_pks = merged_entries
         .iter()
         .map(|(pk, version, ..)| (*pk, *version))
         .collect();
 
-    let doc_mapping = build_doc_mapping_from_sorted_entries(&all_entries, segments_per_index);
+    let doc_mapping = build_doc_mapping_from_sorted_entries(&merged_entries, segments_per_index);
 
     Ok(SortedPkResult {
         merged_pks: MergedPks::Integer(merged_pks),
@@ -119,7 +304,8 @@ fn sort_integer_pks_with_versions(
     })
 }
 
-fn sort_common_pks_with_offsets(
+/// Multi-way merge for common PKs using iterators
+fn merge_common_pks(
     pks: &[&Vec<u8>],
     versions: &[&Vec<u64>],
     pk_common_offsets: &[&Vec<u64>],
@@ -134,84 +320,114 @@ fn sort_common_pks_with_offsets(
         )));
     }
 
-    // Collect all common_pk units
-    let total_capacity: usize = versions.iter().map(|version_vec| version_vec.len()).sum();
-    let mut all_common_pk_entries = Vec::with_capacity(total_capacity);
-
+    // Create iterators for each index
+    let mut iterators: Vec<CommonPkIterator> = Vec::with_capacity(pks.len());
     for (index_id, ((pk_bytes, version_vec), offset_vec)) in pks
         .iter()
         .zip(versions.iter())
         .zip(pk_common_offsets.iter())
         .enumerate()
     {
-        // The length of pk_common_offsets should be the number of PKs extracted plus 1
-        if offset_vec.len() < 2 {
-            return Err(TantivyError::InternalError(format!(
-                "Index {} pk_common_offsets length should be at least 2, got {}",
-                index_id,
-                offset_vec.len()
-            )));
-        }
-
-        let num_pks = offset_vec.len() - 1;
-        if version_vec.len() != num_pks {
-            return Err(TantivyError::InternalError(format!(
-                "Index {} version length should match number of PKs: {} vs {}",
-                index_id,
-                version_vec.len(),
-                num_pks
-            )));
-        }
-
-        // Extract each common_pk from the serialized byte array according to the offset
-        for pk_idx in 0..num_pks {
-            let start_offset = offset_vec[pk_idx] as usize;
-            let end_offset = offset_vec[pk_idx + 1] as usize;
-
-            if start_offset > end_offset {
-                return Err(TantivyError::InternalError(format!(
-                    "Invalid offset range: {}..{} for pk_idx {}",
-                    start_offset, end_offset, pk_idx
-                )));
-            }
-
-            if end_offset > pk_bytes.len() {
-                return Err(TantivyError::InternalError(format!(
-                    "end_offset {} > pk_bytes.len() {} for pk_idx {}",
-                    end_offset,
-                    pk_bytes.len(),
-                    pk_idx
-                )));
-            }
-
-            // Extract PK from byte array
-            let pk_slice = &pk_bytes[start_offset..end_offset];
-            let version = version_vec[pk_idx];
-
-            // Use pk_idx as doc_id, as this corresponds to the actual document index
-            all_common_pk_entries.push((pk_slice, version, index_id, pk_idx as u32));
-        }
+        let iterator = CommonPkIterator::new(pk_bytes, version_vec, offset_vec, index_id)?;
+        iterators.push(iterator);
     }
 
-    // Sorting: byte order ascending, version order descending
-    all_common_pk_entries.sort_by(|a, b| {
-        a.0.cmp(b.0)  // pk ascending
-            .then_with(|| b.1.cmp(&a.1)) // version descending
-    });
+    // Perform multi-way merge
+    let merged_entries = merge_common_iterators(iterators)?;
 
-    // building result
-    let merged_pks = all_common_pk_entries
+    // Build result
+    let merged_pks = merged_entries
         .iter()
-        .map(|(pk_slice, version, ..)| (pk_slice.to_vec(), *version))
+        .map(|(pk, version, ..)| (pk.clone(), *version))
         .collect();
 
-    let doc_mapping =
-        build_doc_mapping_from_sorted_entries(&all_common_pk_entries, segments_per_index);
+    let doc_mapping = build_doc_mapping_from_sorted_entries(&merged_entries, segments_per_index);
 
     Ok(SortedPkResult {
         merged_pks: MergedPks::CommonPk(merged_pks),
         doc_mapping,
     })
+}
+
+/// Merge multiple integer PK iterators using a priority queue approach
+fn merge_integer_iterators(
+    iterators: Vec<IntegerPkIterator>,
+) -> tantivy::Result<Vec<(i64, u64, usize, u32)>> {
+    let total_capacity: usize = iterators.iter().map(|it| it.pks.len()).sum();
+    let mut result = Vec::with_capacity(total_capacity);
+
+    // Initialize with first element from each non-empty iterator
+    let mut active_iterators: Vec<(IntegerPkIterator, (i64, u64, usize, u32))> = Vec::new();
+
+    for mut iterator in iterators {
+        if let Some(first_item) = iterator.next() {
+            active_iterators.push((iterator, first_item));
+        }
+    }
+
+    // Merge using simple linear scan (since we have small number of indexes
+    // typically)
+    while !active_iterators.is_empty() {
+        // Find the minimum element
+        let mut min_idx = 0;
+        for (i, (_, (pk, version, ..))) in active_iterators.iter().enumerate().skip(1) {
+            let (_, (min_pk, min_version, ..)) = &active_iterators[min_idx];
+            if pk < min_pk || (pk == min_pk && version > min_version) {
+                min_idx = i;
+            }
+        }
+
+        // Remove the minimum element and add to result
+        let (mut iterator, item) = active_iterators.remove(min_idx);
+        result.push(item);
+
+        // Try to get next item from the same iterator
+        if let Some(next_item) = iterator.next() {
+            active_iterators.push((iterator, next_item));
+        }
+    }
+
+    Ok(result)
+}
+
+/// Merge multiple common PK iterators
+fn merge_common_iterators(
+    iterators: Vec<CommonPkIterator>,
+) -> tantivy::Result<Vec<(Vec<u8>, u64, usize, u32)>> {
+    let total_capacity: usize = iterators.iter().map(|it| it.pks.len()).sum();
+    let mut result = Vec::with_capacity(total_capacity);
+
+    // Initialize with first element from each non-empty iterator
+    let mut active_iterators: Vec<(CommonPkIterator, (Vec<u8>, u64, usize, u32))> = Vec::new();
+
+    for mut iterator in iterators {
+        if let Some(first_item) = iterator.next() {
+            active_iterators.push((iterator, first_item));
+        }
+    }
+
+    // Merge using simple linear scan
+    while !active_iterators.is_empty() {
+        // Find the minimum element
+        let mut min_idx = 0;
+        for (i, (_, (pk, version, ..))) in active_iterators.iter().enumerate().skip(1) {
+            let (_, (min_pk, min_version, ..)) = &active_iterators[min_idx];
+            if pk < min_pk || (pk == min_pk && version > min_version) {
+                min_idx = i;
+            }
+        }
+
+        // Remove the minimum element and add to result
+        let (mut iterator, item) = active_iterators.remove(min_idx);
+        result.push(item);
+
+        // Try to get next item from the same iterator
+        if let Some(next_item) = iterator.next() {
+            active_iterators.push((iterator, next_item));
+        }
+    }
+
+    Ok(result)
 }
 
 /// Build doc_mapping from sorted entries
