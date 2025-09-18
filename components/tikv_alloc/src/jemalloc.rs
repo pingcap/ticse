@@ -450,7 +450,7 @@ mod profiling {
             super::THREAD_ARENA_MAP
                 .lock()
                 .unwrap()
-                .insert(std::thread::current().id(), (shared_prefix, arena_index));
+                .insert(std::thread::current().id(), (shared_prefix, index));
             index
         };
         // Always use write to bind the thread to the arena
