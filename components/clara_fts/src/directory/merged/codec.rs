@@ -193,6 +193,20 @@ impl<W: io::Write + io::Seek, R: io::Read> MergedFileEncoder<W, R> {
     }
 }
 
+#[derive(Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+struct BytesWrapper(bytes::Bytes);
+
+unsafe impl stable_deref_trait::StableDeref for BytesWrapper {}
+
+unsafe impl stable_deref_trait::CloneStableDeref for BytesWrapper {}
+
+impl std::ops::Deref for BytesWrapper {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        self.0.deref()
+    }
+}
+
 /// Decodes a MergedFile from either an in-memory buffer or a mmaped file
 /// buffer.
 pub struct MergedFileDecoder {
@@ -227,6 +241,11 @@ impl MergedFileDecoder {
 
     pub fn from_buffer(buffer: Vec<u8>) -> Result<Self> {
         let bytes = OwnedBytes::new(buffer);
+        MergedFileDecoder::new(bytes)
+    }
+
+    pub fn from_bytes(buffer: bytes::Bytes) -> Result<Self> {
+        let bytes = OwnedBytes::new(BytesWrapper(buffer));
         MergedFileDecoder::new(bytes)
     }
 

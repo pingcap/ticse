@@ -2,7 +2,7 @@
 
 use kvenginepb::FtsL0Create;
 
-use super::packedfile::PackedFile;
+use super::packed_file::PackedFile;
 
 /// The in-memory representation of a single FTS L0 file.
 /// It is a light wrapper over PackedFile with some additional L0 metadata which

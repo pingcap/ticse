@@ -23,11 +23,7 @@ use crate::{codecutil::next_aligned_offset, table::ChecksumType};
 // little-endian order, so we need to ensure that the system defaults to
 // little-endian storage.
 #[cfg(not(target_endian = "little"))]
-compile_error!(
-    "DedicatedFile builder assumes a little-endian platform and can't be compiled on a big-endian platform."
-);
-
-pub const HANDLE_BLOCK_MAX_SIZE: usize = 1024 * 1024;
+compile_error!("DedicatedFile builder can't be compiled on a big-endian platform.");
 
 /// Options for building a `DedicatedFile`.
 pub struct DedicatedFileBuilderOptions {
@@ -41,7 +37,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: HANDLE_BLOCK_MAX_SIZE, // 1 MiB
+            handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }
