@@ -76,7 +76,7 @@ pub struct MergedEngineContext {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MergedEngineConfig {
-    pub block_cache_size: ReadableSize,
+    pub block_cache_size: AbsoluteOrPercentSize,
     pub timeout_fetch_wal: ReadableDuration,
     pub merged_store_id: u64,
     pub mem_table_size: ReadableSize,
@@ -87,7 +87,7 @@ pub struct MergedEngineConfig {
 impl Default for MergedEngineConfig {
     fn default() -> Self {
         Self {
-            block_cache_size: ReadableSize::mb(128),
+            block_cache_size: AbsoluteOrPercentSize::Percent(10.0),
             timeout_fetch_wal: ReadableDuration::secs(30),
             merged_store_id: 1024,
             mem_table_size: ReadableSize::mb(128),
@@ -458,12 +458,18 @@ impl MergedEngine {
                 let region_progress = region_progresses
                     .entry(region_id)
                     .or_insert(RegionProgress::new(keyspace_id, region_id));
+                let merged_commit_index = region_progress.commit_index;
+
                 if raft_state.get_last_index() > preprocess_index {
                     // Fetch uncommitted entries, and insert them into region progress, so that they
                     // will be replayed when commit index advances (during sync_merged).
                     let mut entry_buf = Vec::new();
                     let low_idx = preprocess_index + 1;
                     let high_idx = raft_state.get_last_index() + 1;
+                    debug!(
+                        "{} recover_from_backup: fetch uncommitted entries: [{}, {})",
+                        tag, low_idx, high_idx
+                    );
                     if let Err(err) = origin.fetch_raft_entries_to(
                         peer_id,
                         low_idx,
@@ -486,13 +492,13 @@ impl MergedEngine {
                         });
                     }
                 }
+
                 // Committed entries will be replayed right away during the recovery process
                 // below.
-                let commit = raft_state.get_commit();
-                if region_progress.commit_index >= commit {
+                let commit = raft_state.get_commit().max(region_progress.commit_index);
+                if merged_commit_index >= commit {
                     continue;
                 }
-                let merged_commit_index = region_progress.commit_index;
                 region_progress.commit_index = commit;
                 region_progress.synced_index = preprocess_index;
                 let truncated_index = max(
@@ -528,6 +534,10 @@ impl MergedEngine {
                 let mut entry_buf = Vec::new();
                 let low_idx = merged_commit_index.max(truncated_index) + 1;
                 let high_idx = commit + 1;
+                debug!(
+                    "{} recover_from_backup: fetch committed entries: [{}, {})",
+                    tag, low_idx, high_idx
+                );
                 if let Err(err) =
                     origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entry_buf)
                 {
@@ -645,7 +655,7 @@ impl MergedEngine {
         let mut kv_opts = kvengine::Options::default();
         kv_opts.local_dirs = vec![kv_engine_path];
         kv_opts.max_mem_table_size = ctx.config.mem_table_size.0;
-        kv_opts.max_block_cache_size = ctx.config.block_cache_size.0 as i64;
+        kv_opts.max_block_cache_size = ctx.config.block_cache_size.as_memory_size() as i64;
         kv_opts.for_restore = true;
         if ctx.config.force_ia {
             kv_opts.ia = IaConfig {
@@ -1040,6 +1050,7 @@ impl MergedEngine {
             // shard is not in the keyspace range, skip apply.
             debug!("{} sync_merged_for_regions: skip apply", tag);
             preprocessor.sync_region();
+            ctx.skip_apply();
             return Ok(res);
         }
         let shard = shard.unwrap();
@@ -1213,9 +1224,16 @@ impl ops::DerefMut for SyncRegionsContext<'_> {
 
 impl Drop for SyncRegionsContext<'_> {
     fn drop(&mut self) {
+        debug_assert!(self.apply_msgs.is_empty());
         debug_assert!(self.prepared_msgs.is_empty());
         debug_assert!(self.destroyed_regions.is_empty());
         debug_assert!(self.raft_wb.is_empty());
+    }
+}
+
+impl SyncRegionsContext<'_> {
+    fn skip_apply(&mut self) {
+        self.apply_msgs.clear();
     }
 }
 
