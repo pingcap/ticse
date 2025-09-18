@@ -446,6 +446,11 @@ mod profiling {
                 "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
                 &shared_prefix, index
             );
+            // Adds it to update thread arena map.
+            super::THREAD_ARENA_MAP
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id(), (shared_prefix, arena_index));
             index
         };
         // Always use write to bind the thread to the arena
@@ -457,11 +462,6 @@ mod profiling {
                 )));
             }
         }
-        // Adds it to update thread arena map.
-        super::THREAD_ARENA_MAP
-            .lock()
-            .unwrap()
-            .insert(std::thread::current().id(), (shared_prefix, arena_index));
         Ok(())
     }
 

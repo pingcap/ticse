@@ -455,11 +455,23 @@ impl StdThreadBuildWrapper for std::thread::Builder {
             call_thread_start_hooks();
             // SAFETY: we will call `remove_thread_memory_accessor` at defer.
             unsafe { add_thread_memory_accessor() };
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unknown")
+                .to_string();
             if share_arena {
                 // Binds this thread to a shared arena.
                 thread_allocate_shared_exclusive_arena().unwrap();
+                info!(
+                    "try to allocate shared exclusive arena, thread_name: {}",
+                    thread_name
+                );
             } else {
                 thread_allocate_exclusive_arena().unwrap();
+                info!(
+                    "try to allocate exclusive arena, thread_name: {}",
+                    thread_name
+                );
             }
             add_thread_name_to_map();
             defer! {{
