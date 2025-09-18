@@ -5094,10 +5094,8 @@ async fn compact_all_columnar_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
-    let mut all_col_tbls = Vec::with_capacity(COLUMNAR_LEVELS);
-    for level in 0..COLUMNAR_LEVELS {
-        let level = level as u32;
-        let tbl_ids = col_file_ids.get(&level).cloned().unwrap_or_default();
+    let mut all_col_tbls = HashMap::new();
+    for (&level, tbl_ids) in &col_file_ids {
         let tbl_files =
             load_table_files(&tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
         let mut tbls = files_to_columnar_tables(tbl_files);
@@ -5110,14 +5108,14 @@ async fn compact_all_columnar_files(
             col_delete.set_level(level);
             tbl_changes.mut_columnar_deletes().push(col_delete);
         }
-        all_col_tbls.push(tbls);
+        all_col_tbls.insert(level, tbls);
     }
     for &table_id in columnar_table_ids {
         let Some(schema) = schema_file.get_table(table_id) else {
             continue;
         };
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        for (level, tbls) in all_col_tbls.iter().enumerate() {
+        for (&level, tbls) in &all_col_tbls {
             if level < 2 {
                 for tbl in tbls {
                     if tbl.has_table(table_id) {
