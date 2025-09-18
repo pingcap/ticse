@@ -1253,6 +1253,7 @@ impl TxnExtraScheduler for CdcTxnExtraScheduler {
                 "in_use" => self.memory_quota.in_use(), "err" => ?e);
             return;
         }
+        tracing!(">>>>>>>> cdc schedule txn extra"; "size" => size, "in_use" => self.memory_quota.in_use());
         if let Err(e) = self.scheduler.schedule(Task::TxnExtra(txn_extra)) {
             error!("cdc schedule txn extra failed"; "err" => ?e);
         }

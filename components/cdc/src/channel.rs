@@ -28,7 +28,7 @@ use tikv_util::{
     warn,
 };
 
-use crate::{metrics::*, service::ConnId};
+use crate::{metrics::*, service::ConnId, tracing};
 
 /// The maximum bytes of events can be batched into one `CdcEvent::Event`, 32KB.
 pub const CDC_EVENT_MAX_BYTES: usize = 32 * 1024;
@@ -311,6 +311,8 @@ impl Sink {
         };
         if bytes != 0 {
             self.memory_quota.alloc(bytes)?;
+            tracing!(">>>>>>>> unbounded_send alloc memory quota";
+                    "bytes" => bytes, "in_used" => self.memory_quota.in_use());
         }
         let ob_event = ObservedEvent::new(Instant::now_coarse(), observed_event, bytes);
         match self.unbounded_sender.unbounded_send(ob_event) {
@@ -336,6 +338,8 @@ impl Sink {
             total_bytes += bytes;
         }
         self.memory_quota.alloc(total_bytes as _)?;
+        tracing!(">>>>>>>> send_all alloc memory quota";
+                    "bytes" => total_bytes, "in_used" => self.memory_quota.in_use());
 
         let now = Instant::now_coarse();
         for event in scaned_events {
