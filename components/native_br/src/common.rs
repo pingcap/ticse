@@ -873,47 +873,68 @@ fn replay_wal_chunks_from_disk(
     backup_offset: u64,
 ) -> Result<()> {
     let files_len = chunks_file_path.len();
-    info!(
-        "{} replay {} wal chunk file for epoch {} first from disk",
-        tag, files_len, epoch_id
-    );
-    // replay all previous chunks from disk
-    ctx.rf_engine.replay_wal_file_from_disk(
-        chunks_file_path.clone(),
-        epoch_id,
-        ctx.full_restore,
-    )?;
+    let t0 = std::time::Instant::now();
 
-    info!(
-        "{} replayed {} wal chunk file for epoch {} from disk",
-        tag, files_len, epoch_id
-    );
-
-    if backup_epoch == epoch_id && last_chunk.is_some() {
-        ctx.rf_engine.replay_wal_file(
-            last_chunk.unwrap(),
+    if files_len > 0 {
+        info!(
+            "{} replay {} WAL chunk file(s) for epoch {} from disk...",
+            tag, files_len, epoch_id
+        );
+        ctx.rf_engine.replay_wal_file_from_disk(
+            chunks_file_path.clone(),
             epoch_id,
-            backup_offset,
             ctx.full_restore,
-        )?
-    };
+        )?;
+        info!(
+            "{} done replaying {} chunk file(s) for epoch {} from disk in {:?}",
+            tag,
+            files_len,
+            epoch_id,
+            t0.elapsed()
+        );
+    } else {
+        info!("{} no WAL chunk files on disk for epoch {}", tag, epoch_id);
+    }
 
-    info!(
-        "{} replay {} wal chunk file for epoch {}",
-        tag, files_len, epoch_id
-    );
-
-    for path in &chunks_file_path {
-        if let Err(e) = std::fs::remove_file(path) {
-            warn!("failed to remove temp wal chunk file {:?}: {}", path, e);
+    if backup_epoch == epoch_id {
+        if let Some(chunk) = last_chunk {
+            let t1 = std::time::Instant::now();
+            ctx.rf_engine
+                .replay_wal_file(chunk, epoch_id, backup_offset, ctx.full_restore)?;
+            info!(
+                "{} appended last in-memory chunk for epoch {} in {:?}",
+                tag,
+                epoch_id,
+                t1.elapsed()
+            );
         }
     }
 
-    info!(
-        "{} cleanup {} wal chunk file for epoch {}",
-        tag, files_len, epoch_id
-    );
-
+    if files_len > 0 {
+        let t2 = std::time::Instant::now();
+        let mut removed = 0usize;
+        let mut failed = 0usize;
+        for path in &chunks_file_path {
+            match std::fs::remove_file(path) {
+                Ok(_) => removed += 1,
+                Err(e) => {
+                    failed += 1;
+                    warn!(
+                        "{} failed to remove temp wal chunk file {:?}: {}",
+                        tag, path, e
+                    );
+                }
+            }
+        }
+        info!(
+            "{} cleanup temp wal chunks for epoch {}: removed={} failed={} (elapsed {:?})",
+            tag,
+            epoch_id,
+            removed,
+            failed,
+            t2.elapsed()
+        );
+    }
     Ok(())
 }
 

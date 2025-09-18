@@ -1806,6 +1806,7 @@ pub mod test_util {
 
         let base = runtime.block_on(
             aws_config::defaults(aws_sdk_s3::config::BehaviorVersion::latest())
+                .http_client(make_shared_http_client(dispatcher.clone()))
                 .region(Region::new("us-east-1"))
                 .load(),
         );
