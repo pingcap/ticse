@@ -329,7 +329,10 @@ mod tests {
 mod profiling {
     use std::{
         ffi::CString,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
     };
 
     use libc::c_char;
@@ -337,6 +340,10 @@ mod profiling {
     use super::{ProfError, ProfResult};
 
     static ENABLE_THREAD_EXCLUSIVE_ARENA: AtomicBool = AtomicBool::new(false);
+
+    lazy_static! {
+        static ref ARENA_ALLOC_MUTEX: Mutex<()> = Mutex::new(());
+    }
 
     // C string should end with a '\0'.
     const PROF_ACTIVE: &[u8] = b"prof.active\0";
@@ -354,6 +361,7 @@ mod profiling {
 
     /// Allocate arena with the arena index returns.
     fn allocate_exclusive_arena() -> ProfResult<u32> {
+        let _arena_mtx = ARENA_ALLOC_MUTEX.lock();
         unsafe {
             let mut index: u32 = tikv_jemalloc_ctl::raw::read(THREAD_ARENA).map_err(|e| {
                 ProfError::JemallocError(format!("failed to get thread's arena: {}", e))
