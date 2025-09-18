@@ -2,8 +2,14 @@
 
 use std::sync::Arc;
 
+use anyhow::{bail, Result};
 use bytes::Bytes;
+use clara_fts::MergedFileFromDirectory;
 use kvenginepb::fts::FullTextIndexDef;
+use tantivy::{
+    schema::{Field, FAST},
+    tokenizer::TokenizerManager,
+};
 use tidb_query_datatype::{
     codec::{
         data_type::ScalarValue,
@@ -26,13 +32,6 @@ use crate::table::{
     sstable::SsTable,
     InnerKey, Value,
 };
-
-use tantivy::{
-    tokenizer::TokenizerManager,
-    schema::{Field, FAST},
-};
-use anyhow::{bail, Result};
-use clara_fts::MergedFileFromDirectory;
 
 pub fn get_packed_file_metadata_offset(file_content: &[u8]) -> u64 {
     assert!(file_content.len() >= FTS_PACKED_FILE_FOOTER_SIZE);
