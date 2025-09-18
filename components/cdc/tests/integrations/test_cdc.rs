@@ -10,8 +10,12 @@ use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
-use test_raftstore::*;
-use tikv_util::{config::ReadableDuration, HandyRwLock};
+use test_raftstore::{
+    configure_for_causal_ts, configure_for_lease_read, must_check_txn_status, must_kv_commit,
+    new_peer, sleep_ms, try_kv_prewrite_pessimistic,
+};
+use test_rfstore::*;
+use tikv_util::config::ReadableDuration;
 use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{new_event_feed, new_event_feed_v2, CloudTestSuiteBuilder, TestSuite};
@@ -1812,7 +1816,7 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
 }
 
 #[test]
-#[ignore = "packet filtering wasn't supported yet (TODO!)"]
+#[ignore = "Still need to fix."]
 fn test_region_created_replicate() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(2)
@@ -1838,12 +1842,7 @@ fn test_region_created_replicate() {
             .direction(Direction::Recv)
             .msg_type(MessageType::MsgAppend),
     );
-    match &mut suite.cluster {
-        crate::TestCluster::Tikv(ref mut c) => c.sim.wl().add_recv_filter(1, recv_filter),
-        crate::TestCluster::CloudEngine(_) => {
-            panic!("add_recv_filter not supported for CloudEngine")
-        }
-    }
+    suite.cluster.add_cloud_recv_filter(1, recv_filter);
     suite
         .cluster
         .pd_client()
@@ -1854,12 +1853,7 @@ fn test_region_created_replicate() {
         new_event_feed(suite.get_region_cdc_client(region.id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     sleep_ms(1000);
-    match &mut suite.cluster {
-        crate::TestCluster::Tikv(ref mut c) => c.sim.wl().clear_recv_filters(1),
-        crate::TestCluster::CloudEngine(_) => {
-            panic!("clear_recv_filters not supported for CloudEngine")
-        }
-    }
+    suite.cluster.clear_recv_filters(1);
 
     let mut counter = 0;
     let mut previous_ts = 0;
@@ -2168,46 +2162,39 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
 fn test_term_change() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(3)
-        .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
+        .after_cluster_bootstrapped(|c| c.cluster.wait_region_replicated(b"", 3))
         .build();
+
     let region = suite.cluster.get_region(&[]);
+    suite.cluster.pd_client().disable_default_operator();
+    let mut peers = region.get_peers().to_vec();
     let leader = suite.cluster.leader_of_region(region.id).unwrap();
-    let transfee = region
-        .peers
-        .iter()
-        .find(|p| p.id != leader.id)
-        .cloned()
-        .unwrap();
+    let leader_idx = peers.iter().position(|p| p.id == leader.id).unwrap();
+    peers.swap(0, leader_idx);
+    let transfee = peers[1].clone();
 
     suite.cluster.must_transfer_leader(region.id, transfee);
     // Simulate network partition.
-    let recv_filter =
-        Box::new(RegionPacketFilter::new(region.get_id(), 1).direction(Direction::Recv));
-    match &mut suite.cluster {
-        crate::TestCluster::Tikv(ref mut c) => c.sim.wl().add_recv_filter(1, recv_filter),
-        crate::TestCluster::CloudEngine(_) => {
-            panic!("add_recv_filter not supported for CloudEngine")
-        }
-    }
+    let recv_filter = Box::new(
+        RegionPacketFilter::new(region.get_id(), leader.store_id).direction(Direction::Recv),
+    );
+    suite
+        .cluster
+        .add_cloud_recv_filter(leader.store_id, recv_filter);
     // Transfer leader to peer 3 and then change it back to peer 2.
     // Peer 1 would not get a new SoftState.
     suite
         .cluster
-        .must_transfer_leader(region.id, new_peer(3, 3));
+        .must_transfer_leader(region.id, peers[2].clone());
     suite
         .cluster
-        .must_transfer_leader(region.id, new_peer(2, 2));
-    match &mut suite.cluster {
-        crate::TestCluster::Tikv(ref mut c) => c.sim.wl().clear_recv_filters(1),
-        crate::TestCluster::CloudEngine(_) => {
-            panic!("clear_recv_filters not supported for CloudEngine")
-        }
-    }
+        .must_transfer_leader(region.id, peers[1].clone());
+    suite.cluster.clear_recv_filters(leader.store_id);
 
     suite
         .cluster
         .pd_client()
-        .must_remove_peer(region.id, new_peer(3, 3));
+        .must_remove_peer(region.id, peers[2].clone());
     let region = suite.cluster.get_region(&[]);
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =

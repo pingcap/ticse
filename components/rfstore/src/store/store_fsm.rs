@@ -356,6 +356,17 @@ impl RaftBatchSystem {
     }
 }
 
+#[cfg(feature = "testexport")]
+impl RaftBatchSystem {
+    pub fn replace_peer_receiver(
+        &mut self,
+        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+    ) {
+        let peer_receiver = self.peer_receiver.take().unwrap();
+        self.peer_receiver = Some(f(peer_receiver));
+    }
+}
+
 pub struct StoreInfo {
     pub kv_engine: kvengine::Engine,
     pub rf_engine: rfengine::RfEngine,

@@ -22,6 +22,9 @@ test-engines-rocksdb = [
 test-engines-panic = [
   "tikv/test-engines-panic",
 ]
+testexport = [
+  "rfstore/testexport"
+]
 
 nortcheck = ["engine_rocks/nortcheck"]
 
