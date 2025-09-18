@@ -464,7 +464,7 @@ impl<'a> From<&'a ReplayWalLogsContext<'a>> for CollectWalChunksContext<'a> {
 
 pub fn collect_wal_chunks_with_retry(
     tag: &str,
-    ctx: &CollectWalChunksContext,
+    ctx: &CollectWalChunksContext<'_>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
@@ -533,7 +533,7 @@ pub fn collect_wal_chunks_with_retry(
 /// Return: the `end_off` of the last returned chunk.
 fn collect_wal_chunk_keys(
     tag: &str,
-    ctx: &CollectWalChunksContext,
+    ctx: &CollectWalChunksContext<'_>,
     epoch_id: u32,
     end_off: u64,
 ) -> Result<(Vec<String>, u64 /* last_end_off */)> {
@@ -592,7 +592,7 @@ fn collect_wal_chunk_keys(
 
 fn collect_complete_wal_chunk_keys_with_retry(
     tag: &str,
-    ctx: &CollectWalChunksContext,
+    ctx: &CollectWalChunksContext<'_>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
@@ -629,7 +629,7 @@ fn collect_complete_wal_chunk_keys_with_retry(
 
 fn collect_wal_chunk_keys_with_online_rfengine(
     tag: &str,
-    ctx: &CollectWalChunksContext,
+    ctx: &CollectWalChunksContext<'_>,
     backup_epoch: u32,
     backup_offset: u64,
     start_time: Instant,
@@ -1377,8 +1377,16 @@ impl WalData {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::BytesMut(bytes_mut) => bytes_mut.is_empty(),
+            Self::Bytes(bytes) => bytes.is_empty(),
+            Self::TempFile { len, .. } => *len == 0,
+        }
+    }
+
     pub fn freeze(&mut self) -> Result<()> {
-        Ok(match self {
+        match self {
             Self::BytesMut(bytes_mut) => {
                 *self = Self::Bytes(std::mem::take(bytes_mut).freeze());
             }
@@ -1386,18 +1394,20 @@ impl WalData {
             Self::TempFile { file, .. } => {
                 box_try!(file.rewind());
             }
-        })
+        }
+        Ok(())
     }
 
     pub fn write_all(&mut self, data: Bytes) -> Result<()> {
-        Ok(match self {
+        match self {
             Self::BytesMut(bytes) => bytes.extend(data),
             Self::Bytes(_) => unreachable!(),
             Self::TempFile { file, len, .. } => {
                 box_try!(file.write_all(&data));
                 *len += data.len() as u64;
             }
-        })
+        }
+        Ok(())
     }
 
     pub fn reader(&self) -> Box<dyn Read> {
