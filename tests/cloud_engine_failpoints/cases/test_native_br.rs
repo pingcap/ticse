@@ -655,7 +655,7 @@ fn test_native_br_service_x(
         2,
         &restore_path,
         "ks2",
-        with_point_in_time.then_some(datetime0 - chrono::Duration::milliseconds(100)),
+        with_point_in_time.then_some(datetime0 - chrono::Duration::milliseconds(1)),
     ))
     .unwrap();
     println!(">>> {restore:?}");
