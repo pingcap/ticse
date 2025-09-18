@@ -403,13 +403,17 @@ mod profiling {
                 index,
             ),
         );
+        let count: usize =
+            tikv_jemalloc_ctl::raw::read(format!("stats.arenas.{}.nthreads\0", index).as_bytes())
+                .unwrap_or(0);
         println!(
-            "[Debugging] <<insert individual arena>>, thread_name: {}, arena_index: {}",
+            "[Debugging] <<insert individual arena>>, thread_name: {}, arena_index: {}, shared_count: {}",
             std::thread::current()
                 .name()
                 .unwrap_or("unknown")
                 .to_string(),
-            index
+            index,
+            count
         );
         Ok(())
     }
@@ -446,9 +450,13 @@ mod profiling {
                     )));
                 }
             }
+            let count: usize = tikv_jemalloc_ctl::raw::read(
+                format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+            )
+            .unwrap_or(0);
             println!(
-                "[Debugging] <<use shared arena>>, shared_prefix: {}, arena_index: {}",
-                &shared_prefix, index
+                "[Debugging] <<use shared arena>>, shared_prefix: {}, arena_index: {}, shared_count: {}",
+                &shared_prefix, index, count
             );
         } else {
             // Create new arena if the shared prefix is new. This thread is the first
@@ -456,9 +464,13 @@ mod profiling {
             // leader of this prefix.
             let index = allocate_exclusive_arena()?;
             shared_thread_arena_map.insert(shared_prefix.clone(), index);
+            let count: usize = tikv_jemalloc_ctl::raw::read(
+                format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+            )
+            .unwrap_or(0);
             println!(
-                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
-                &shared_prefix, index
+                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}, shared_count: {}",
+                &shared_prefix, index, count
             );
             // Adds it to update thread arena map.
             super::THREAD_ARENA_MAP
