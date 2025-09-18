@@ -4,7 +4,7 @@ use std::{
     collections::{hash_map::Entry, HashMap as StdHashMap},
     fs,
     fs::OpenOptions,
-    io, mem,
+    mem,
     net::SocketAddr,
     ops::Deref,
     path::PathBuf,
@@ -120,9 +120,9 @@ impl ReplicationWorker {
     ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
-        box_try!(fs::create_dir_all(merged_engine_dir.as_path()));
+        box_try!(fs::create_dir_all(&merged_engine_dir));
         let worker_dir = data_dir.join("rep_worker");
-        box_try!(fs::create_dir_all(merged_engine_dir.as_path()));
+        box_try!(fs::create_dir_all(&worker_dir));
         let master_key = fs.get_runtime().block_on(security.new_master_key());
         let ctx = MergedEngineContext {
             pd,

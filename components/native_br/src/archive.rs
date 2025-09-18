@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -508,7 +507,9 @@ fn write_archive_packages_and_index(
             let tx = result_tx.clone();
             let tag = format!("archive:{format_date}:{store_id}");
             // TODO: fs::create_dir_all
-            let working_dir = Path::new(&config.data_dir).join(format!("wal_logs_{store_id}"));
+            let working_dir = Path::new(&config.data_dir)
+                .join(store_id.to_string())
+                .join("wal_logs");
             std::thread::spawn(move || {
                 let store_wal_rlog_files = collect_store_wal_rlog_files(
                     &tag,

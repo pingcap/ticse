@@ -3,7 +3,6 @@
 use std::{
     convert::TryFrom,
     fmt::{Debug, Formatter},
-    fs,
     fs::OpenOptions,
     io::Write,
     ops::{Deref, DerefMut},
@@ -751,7 +750,7 @@ impl S3FsCore {
 
                         let complete_length = if need_complete_length {
                             if opts.is_full_range() {
-                                Some(read_len as u64)
+                                Some(read_len)
                             } else {
                                 parse_content_range(resp.headers.get(CONTENT_RANGE))
                             }
@@ -761,7 +760,7 @@ impl S3FsCore {
 
                         KVENGINE_DFS_THROUGHPUT_VEC
                             .with_label_values(&["read"])
-                            .inc_by(read_len as u64);
+                            .inc_by(read_len);
                         KVENGINE_DFS_LATENCY_VEC
                             .with_label_values(&["read"])
                             .observe(start_time.saturating_elapsed().as_millis() as f64);
