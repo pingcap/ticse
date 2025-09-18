@@ -1,238 +1,292 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, collections::BinaryHeap};
-
 use tantivy::{
     directory::{Directory, DirectoryClone},
     Index, TantivyError,
 };
 
-/// Zero-copy primary key iterator trait for streaming PK processing
-trait PkIterator {
-    type Item: Clone + Ord;
-
-    /// Returns the next primary key, or None if exhausted
-    fn next_pk(&mut self) -> Option<Self::Item>;
-
-    /// Returns the total number of documents (if known)
-    fn size_hint(&self) -> Option<usize> {
-        None
-    }
-}
-
-/// Zero-copy iterator for integer primary keys
-struct IntegerPkIterator<I> {
-    inner: I,
-}
-
-impl<I> IntegerPkIterator<I> {
-    pub fn new(inner: I) -> Self {
-        Self { inner }
-    }
-}
-
-impl<I: Iterator<Item = i64>> PkIterator for IntegerPkIterator<I> {
-    type Item = i64;
-
-    fn next_pk(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        let (lower, upper) = self.inner.size_hint();
-        upper.or(Some(lower))
-    }
-}
-
-/// Iterator for byte primary keys from vector of vectors
-struct BytesPkIterator<'a> {
-    data: &'a [Vec<u8>],
-    current_idx: usize,
-}
-
-impl<'a> BytesPkIterator<'a> {
-    /// Create iterator from vector of byte vectors
-    pub fn from_vec_of_vecs(data: &'a [Vec<u8>]) -> Self {
-        Self {
-            data,
-            current_idx: 0,
-        }
-    }
-}
-
-impl<'a> PkIterator for BytesPkIterator<'a> {
-    type Item = &'a [u8];
-
-    fn next_pk(&mut self) -> Option<Self::Item> {
-        if self.current_idx >= self.data.len() {
-            return None;
-        }
-
-        let result = self.data[self.current_idx].as_slice();
-        self.current_idx += 1;
-        Some(result)
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        Some(self.data.len())
-    }
-}
-
-/// Peekable wrapper for PkIterator to support k-way merge
-struct PeekablePkIterator<T: PkIterator> {
-    iterator: T,
-    peeked: Option<T::Item>,
-    index_id: usize,
-    doc_id: u32,
-}
-
-impl<T: PkIterator> PeekablePkIterator<T> {
-    pub fn new(iterator: T, index_id: usize) -> Self {
-        Self {
-            iterator,
-            peeked: None,
-            index_id,
-            doc_id: 0,
-        }
-    }
-
-    pub fn next(&mut self) -> Option<(T::Item, usize, u32)> {
-        let item = if let Some(peeked) = self.peeked.take() {
-            peeked
-        } else {
-            self.iterator.next_pk()?
-        };
-
-        let result = (item, self.index_id, self.doc_id);
-        self.doc_id += 1;
-        Some(result)
-    }
-}
-
-/// Heap entry for efficient k-way merge using priority queue
-/// Field order optimized for memory alignment
+/// Sorted PK and doc_mapping results
 #[derive(Debug)]
-struct HeapEntry<T: Ord> {
-    pk: T,
-    index_id: usize,
-    iterator_id: usize,
-    doc_id: u32,
+pub struct SortedPkResult {
+    pub merged_pks: MergedPks,
+    pub doc_mapping: Vec<tantivy::DocAddress>,
 }
 
-impl<T: Ord> PartialEq for HeapEntry<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.pk == other.pk
-    }
-}
-
-impl<T: Ord> Eq for HeapEntry<T> {}
-
-impl<T: Ord> PartialOrd for HeapEntry<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T: Ord> Ord for HeapEntry<T> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse order for min-heap (BinaryHeap is max-heap by default)
-        other
-            .pk
-            .cmp(&self.pk)
-            .then_with(|| other.index_id.cmp(&self.index_id))
-            .then_with(|| other.doc_id.cmp(&self.doc_id))
-    }
-}
-
-/// Primary key data for different types
+/// Merged PK data, including version information
 #[derive(Debug)]
-enum PkData<'a> {
-    Integer(&'a [&'a Vec<i64>]),
-    Bytes(&'a [&'a Vec<Vec<u8>>]),
+pub enum MergedPks {
+    Integer(Vec<(i64, u64)>),      // (pk, version)
+    CommonPk(Vec<(Vec<u8>, u64)>), // (pk, version)
+}
+
+/// Supported PK types, including version information
+#[derive(Debug)]
+pub enum PkType<'a> {
+    Integer {
+        pks: &'a [&'a Vec<i64>],
+        versions: &'a [&'a Vec<u64>],
+    },
+    CommonPk {
+        pks: &'a [&'a Vec<u8>],
+        versions: &'a [&'a Vec<u64>],
+        pk_common_offsets: &'a [&'a Vec<u64>],
+    },
+}
+
+/// Sort PKs and build doc_mapping
+/// Supports version sorting: ascending primary key, descending version
+///
+/// `Note:` This sorting function is only used in the merging process of FTS
+/// index files.
+pub fn sort_pks(pk_type: PkType<'_>, indexes: &[&Index]) -> tantivy::Result<SortedPkResult> {
+    let mut segments_per_index = Vec::new();
+    for (i, index) in indexes.iter().enumerate() {
+        let segment_ids = index.searchable_segment_ids()?;
+        if segment_ids.len() != 1 {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} has {} segments, expected 1 segment",
+                i,
+                segment_ids.len()
+            )));
+        }
+        segments_per_index.push(segment_ids.len());
+    }
+    match pk_type {
+        PkType::Integer { pks, versions } => {
+            sort_integer_pks_with_versions(pks, versions, segments_per_index.as_slice())
+        }
+        PkType::CommonPk {
+            pks,
+            versions,
+            pk_common_offsets,
+        } => sort_common_pks_with_offsets(
+            pks,
+            versions,
+            pk_common_offsets,
+            segments_per_index.as_slice(),
+        ),
+    }
+}
+
+fn sort_integer_pks_with_versions(
+    pks: &[&Vec<i64>],
+    versions: &[&Vec<u64>],
+    segments_per_index: &[usize],
+) -> tantivy::Result<SortedPkResult> {
+    if pks.len() != versions.len() {
+        return Err(TantivyError::InternalError(format!(
+            "PKs and versions length mismatch: {} vs {}",
+            pks.len(),
+            versions.len()
+        )));
+    }
+
+    // Collect all (pk, version, index_id, doc_id) quads
+    let total_capacity: usize = pks.iter().map(|pk_vec| pk_vec.len()).sum();
+    let mut all_entries = Vec::with_capacity(total_capacity);
+    for (index_id, (pk_vec, version_vec)) in pks.iter().zip(versions.iter()).enumerate() {
+        if pk_vec.len() != version_vec.len() {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} pk and version length mismatch: {} vs {}",
+                index_id,
+                pk_vec.len(),
+                version_vec.len()
+            )));
+        }
+
+        for (doc_id, (&pk, &version)) in pk_vec.iter().zip(version_vec.iter()).enumerate() {
+            all_entries.push((pk, version, index_id, doc_id as u32));
+        }
+    }
+
+    // Sorting: primary key ascending, version descending
+    all_entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)  // pk ascending
+            .then_with(|| b.1.cmp(&a.1)) // version descending
+    });
+
+    // building result
+    let merged_pks = all_entries
+        .iter()
+        .map(|(pk, version, ..)| (*pk, *version))
+        .collect();
+
+    let doc_mapping = build_doc_mapping_from_sorted_entries(&all_entries, segments_per_index);
+
+    Ok(SortedPkResult {
+        merged_pks: MergedPks::Integer(merged_pks),
+        doc_mapping,
+    })
+}
+
+fn sort_common_pks_with_offsets(
+    pks: &[&Vec<u8>],
+    versions: &[&Vec<u64>],
+    pk_common_offsets: &[&Vec<u64>],
+    segments_per_index: &[usize],
+) -> tantivy::Result<SortedPkResult> {
+    if pks.len() != versions.len() || pks.len() != pk_common_offsets.len() {
+        return Err(TantivyError::InternalError(format!(
+            "PKs, versions and pk_common_offsets length mismatch: {} vs {} vs {}",
+            pks.len(),
+            versions.len(),
+            pk_common_offsets.len()
+        )));
+    }
+
+    // Collect all common_pk units
+    let total_capacity: usize = versions.iter().map(|version_vec| version_vec.len()).sum();
+    let mut all_common_pk_entries = Vec::with_capacity(total_capacity);
+
+    for (index_id, ((pk_bytes, version_vec), offset_vec)) in pks
+        .iter()
+        .zip(versions.iter())
+        .zip(pk_common_offsets.iter())
+        .enumerate()
+    {
+        // The length of pk_common_offsets should be the number of PKs extracted plus 1
+        if offset_vec.len() < 2 {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} pk_common_offsets length should be at least 2, got {}",
+                index_id,
+                offset_vec.len()
+            )));
+        }
+
+        let num_pks = offset_vec.len() - 1;
+        if version_vec.len() != num_pks {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} version length should match number of PKs: {} vs {}",
+                index_id,
+                version_vec.len(),
+                num_pks
+            )));
+        }
+
+        // Extract each common_pk from the serialized byte array according to the offset
+        for pk_idx in 0..num_pks {
+            let start_offset = offset_vec[pk_idx] as usize;
+            let end_offset = offset_vec[pk_idx + 1] as usize;
+
+            if start_offset > end_offset {
+                return Err(TantivyError::InternalError(format!(
+                    "Invalid offset range: {}..{} for pk_idx {}",
+                    start_offset, end_offset, pk_idx
+                )));
+            }
+
+            if end_offset > pk_bytes.len() {
+                return Err(TantivyError::InternalError(format!(
+                    "end_offset {} > pk_bytes.len() {} for pk_idx {}",
+                    end_offset,
+                    pk_bytes.len(),
+                    pk_idx
+                )));
+            }
+
+            // Extract PK from byte array
+            let pk_slice = &pk_bytes[start_offset..end_offset];
+            let version = version_vec[pk_idx];
+
+            // Use pk_idx as doc_id, as this corresponds to the actual document index
+            all_common_pk_entries.push((pk_slice, version, index_id, pk_idx as u32));
+        }
+    }
+
+    // Sorting: byte order ascending, version order descending
+    all_common_pk_entries.sort_by(|a, b| {
+        a.0.cmp(b.0)  // pk ascending
+            .then_with(|| b.1.cmp(&a.1)) // version descending
+    });
+
+    // building result
+    let merged_pks = all_common_pk_entries
+        .iter()
+        .map(|(pk_slice, version, ..)| (pk_slice.to_vec(), *version))
+        .collect();
+
+    let doc_mapping =
+        build_doc_mapping_from_sorted_entries(&all_common_pk_entries, segments_per_index);
+
+    Ok(SortedPkResult {
+        merged_pks: MergedPks::CommonPk(merged_pks),
+        doc_mapping,
+    })
+}
+
+/// Build doc_mapping from sorted entries
+fn build_doc_mapping_from_sorted_entries<T>(
+    sorted_entries: &[(T, u64, usize, u32)],
+    segments_per_index: &[usize],
+) -> Vec<tantivy::DocAddress> {
+    // Calculating segment offsets
+    let mut segment_offsets = Vec::with_capacity(segments_per_index.len());
+    let mut offset = 0u32;
+    for &segment_count in segments_per_index {
+        segment_offsets.push(offset);
+        offset += segment_count as u32;
+    }
+
+    // Building DocAddress with pre-allocated capacity
+    let mut doc_mapping = Vec::with_capacity(sorted_entries.len());
+    for (_, _, index_id, doc_id) in sorted_entries {
+        let segment_offset = segment_offsets[*index_id];
+        doc_mapping.push(tantivy::DocAddress::new(segment_offset, *doc_id));
+    }
+    doc_mapping
 }
 
 pub struct FtsIndexMerger<'a, D> {
     indexes: &'a [&'a Index],
     directory: D,
-    pk_data: PkData<'a>,
 }
 
 impl<'a, D> FtsIndexMerger<'a, D>
 where
     D: Directory + DirectoryClone,
 {
-    /// Create a new FtsIndexMerger with integer primary keys
-    pub fn new_with_integer_pks(
-        indexes: &'a [&'a Index],
-        directory: D,
-        pks: &'a [&'a Vec<i64>],
-    ) -> tantivy::Result<Self> {
-        Self::validate_check(indexes, pks.len())?;
-
-        Ok(Self {
-            indexes,
-            directory,
-            pk_data: PkData::Integer(pks),
-        })
-    }
-
-    /// Create a new FtsIndexMerger with byte primary keys
-    pub fn new_with_byte_pks(
-        indexes: &'a [&'a Index],
-        directory: D,
-        pks: &'a [&'a Vec<Vec<u8>>],
-    ) -> tantivy::Result<Self> {
-        Self::validate_check(indexes, pks.len())?;
-
-        Ok(Self {
-            indexes,
-            directory,
-            pk_data: PkData::Bytes(pks),
-        })
-    }
-
-    fn validate_check(indexes: &'a [&'a Index], pks_len: usize) -> tantivy::Result<()> {
+    /// Create a new FtsIndexMerger (simplified version)
+    pub fn new(indexes: &'a [&'a Index], directory: D) -> tantivy::Result<Self> {
         if indexes.is_empty() {
             return Err(TantivyError::InternalError(
                 "Cannot create merger with no indexes".into(),
             ));
         }
 
-        if indexes.len() != pks_len {
-            return Err(TantivyError::InternalError(format!(
-                "Number of indexes ({}) must match number of PK lists ({})",
-                indexes.len(),
-                pks_len
-            )));
-        }
-
         if indexes.len() == 1 {
             return Err(TantivyError::InternalError(
-                "Expected 2 or more index, but got 1 index in merge process".into(),
+                "Expected 2 or more indexes, but got 1 index in merge process".into(),
             ));
         }
 
-        Ok(())
+        Ok(Self { indexes, directory })
     }
 
-    /// Merge the indexes using the stored PK data
-    pub fn merge(self) -> tantivy::Result<Index> {
-        let FtsIndexMerger {
-            indexes,
-            directory,
-            pk_data,
-        } = self;
+    /// Merge the indexes using externally provided doc_mapping
+    pub fn merge_with_doc_mapping(
+        self,
+        doc_mapping: Vec<tantivy::DocAddress>,
+    ) -> tantivy::Result<Index> {
+        // Step 1: Verifying schema compatibility
+        Self::verify_schema_compatibility(self.indexes)?;
 
-        match pk_data {
-            PkData::Integer(integer_pks) => {
-                let pk_iterators = create_integer_iterators_from_data_ref(integer_pks);
-                Self::merge_with_iterators_internal(indexes, directory, pk_iterators)
-            }
-            PkData::Bytes(byte_pks) => {
-                let pk_iterators = create_byte_iterators_from_data_ref(byte_pks)?;
-                Self::merge_with_iterators_internal(indexes, directory, pk_iterators)
-            }
+        // Step 2: Collect all segments
+        let (all_segments, _) = Self::collect_segments(self.indexes)?;
+
+        if all_segments.is_empty() {
+            return Err(TantivyError::InternalError(
+                "No segments have been found to merge".into(),
+            ));
         }
+
+        // Step 3: Use externally provided doc_mapping to perform the merge directly
+        let merged_index =
+            Self::perform_merge(self.indexes, &self.directory, &all_segments, doc_mapping)?;
+
+        // Step 4: Verify the results
+        Self::verify_single_segment(&merged_index)?;
+
+        Ok(merged_index)
     }
 
     /// Verify that all indices have compatible schemas
@@ -344,131 +398,6 @@ where
 
         Ok(())
     }
-
-    /// Internal implementation of the merge logic with priority queue-based
-    /// k-way merge
-    fn merge_with_iterators_internal<I>(
-        indexes: &[&Index],
-        directory: D,
-        pk_iterators: Vec<I>,
-    ) -> tantivy::Result<Index>
-    where
-        I: PkIterator,
-        I::Item: Ord,
-    {
-        // Step 1: Verify schema compatibility
-        Self::verify_schema_compatibility(indexes)?;
-
-        // Step 2: Collect all segments
-        let (all_segments, segments_per_index) = Self::collect_segments(indexes)?;
-
-        if all_segments.is_empty() {
-            return Err(TantivyError::InternalError(
-                "No segments have been found to merge".into(),
-            ));
-        }
-
-        // Step 3: Perform efficient k-way merge to directly create document mapping
-        let doc_mapping =
-            Self::create_doc_mapping_with_heap_merge(pk_iterators, &segments_per_index)?;
-
-        // Step 4: Perform the actual merge
-        let merged_index = Self::perform_merge(indexes, &directory, &all_segments, doc_mapping)?;
-
-        // Step 5: Verify result
-        Self::verify_single_segment(&merged_index)?;
-
-        Ok(merged_index)
-    }
-
-    /// Efficient k-way merge using binary heap, directly building document
-    /// mapping
-    fn create_doc_mapping_with_heap_merge<I>(
-        pk_iterators: Vec<I>,
-        segments_per_index: &[usize],
-    ) -> tantivy::Result<Vec<tantivy::DocAddress>>
-    where
-        I: PkIterator,
-        I::Item: Ord,
-    {
-        let num_indexes = pk_iterators.len();
-
-        // Pre-calculate total documents for exact allocation
-        let total_docs: usize = pk_iterators
-            .iter()
-            .map(|iter| iter.size_hint().unwrap_or(0))
-            .sum();
-
-        // Pre-calculate segment offsets for each index
-        let mut segment_offsets = Vec::with_capacity(num_indexes);
-        let mut offset = 0u32;
-        for &segment_count in segments_per_index {
-            segment_offsets.push(offset);
-            offset += segment_count as u32;
-        }
-
-        // Pre-allocate heap with estimated capacity
-        let mut heap = BinaryHeap::with_capacity(num_indexes);
-        let mut peekable_iterators = Vec::with_capacity(num_indexes);
-
-        // Initialize peekable iterators and heap
-        for (index_id, iterator) in pk_iterators.into_iter().enumerate() {
-            let mut peekable = PeekablePkIterator::new(iterator, index_id);
-            if let Some((pk, idx, doc_id)) = peekable.next() {
-                heap.push(HeapEntry {
-                    pk,
-                    index_id: idx,
-                    doc_id,
-                    iterator_id: index_id,
-                });
-            }
-            peekable_iterators.push(peekable);
-        }
-
-        // Pre-allocate doc_mapping with exact capacity
-        let mut doc_mapping = Vec::with_capacity(total_docs);
-
-        // Process heap entries in sorted PK order, directly building DocAddress
-        while let Some(entry) = heap.pop() {
-            // Directly create DocAddress without intermediate storage
-            let segment_offset = segment_offsets[entry.index_id];
-            let doc_address = tantivy::DocAddress::new(segment_offset, entry.doc_id);
-            doc_mapping.push(doc_address);
-
-            // Try to get next item from the same iterator
-            if let Some((pk, idx, doc_id)) = peekable_iterators[entry.iterator_id].next() {
-                heap.push(HeapEntry {
-                    pk,
-                    index_id: idx,
-                    doc_id,
-                    iterator_id: entry.iterator_id,
-                });
-            }
-        }
-
-        Ok(doc_mapping)
-    }
-}
-
-/// Zero-copy version: create integer PK iterators from data references
-fn create_integer_iterators_from_data_ref<'a>(
-    index_pks: &'a [&'a Vec<i64>],
-) -> Vec<IntegerPkIterator<std::iter::Copied<std::slice::Iter<'a, i64>>>> {
-    index_pks
-        .iter()
-        .map(|pks| IntegerPkIterator::new(pks.iter().copied()))
-        .collect()
-}
-
-/// Zero-copy version: create byte PK iterators from Vec<Vec<u8>> references
-fn create_byte_iterators_from_data_ref<'a>(
-    index_pks: &'a [&'a Vec<Vec<u8>>],
-) -> tantivy::Result<Vec<BytesPkIterator<'a>>> {
-    let mut iterators = Vec::with_capacity(index_pks.len());
-    for pks in index_pks {
-        iterators.push(BytesPkIterator::from_vec_of_vecs(pks));
-    }
-    Ok(iterators)
 }
 
 #[cfg(test)]
@@ -719,11 +648,13 @@ mod tests {
             (3, "tantivy search engine"),
             (5, "full text search"),
         ];
+        let version1 = vec![0, 0, 0];
         let index2_data = [
             (2, "machine learning"),
             (4, "search test in index_2"),
             (6, "no document search in index_2"),
         ];
+        let version2 = vec![0, 0, 0];
 
         // Create indexes
         let index1 = create_test_index_with_int_pks(&index1_data, &tokenizer)?;
@@ -733,16 +664,21 @@ mod tests {
         verify_int_pk_doc_id_mapping(&index1, &index1_data)?;
         verify_int_pk_doc_id_mapping(&index2, &index2_data)?;
 
-        // Use the new type-safe API with integer PKs
-        let index_pks: Vec<Vec<i64>> = vec![vec![1, 3, 5], vec![2, 4, 6]];
-        let pk_refs: Vec<&Vec<i64>> = index_pks.iter().collect();
+        // Use the simplified API with external doc_mapping
         let indexes = [&index1, &index2];
-        let merger = FtsIndexMerger::new_with_integer_pks(
-            &indexes,
-            MmapDirectory::create_from_tempdir()?,
-            &pk_refs,
-        )?;
-        let mut index_merge = merger.merge()?;
+
+        let versions = [&version1, &version2];
+        let pks1: Vec<i64> = index1_data.iter().map(|&(pk, _)| pk).collect();
+        let pks2: Vec<i64> = index2_data.iter().map(|&(pk, _)| pk).collect();
+
+        let pk_type = PkType::Integer {
+            pks: &[&pks1, &pks2],
+            versions: &versions,
+        };
+        let sorted_result = sort_pks(pk_type, &indexes)?;
+
+        let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
+        let mut index_merge = merger.merge_with_doc_mapping(sorted_result.doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         // Expected merged order: PKs in ascending order
@@ -825,11 +761,13 @@ mod tests {
             (b"common_pk_3".as_ref(), "tantivy search engine"),
             (b"common_pk_5".as_ref(), "full text search"),
         ];
+        let version1 = vec![0, 0, 0];
         let index2_data = [
             (b"common_pk_2".as_ref(), "machine learning"),
             (b"common_pk_4".as_ref(), "search test in index_2"),
             (b"common_pk_6".as_ref(), "no document search in index_2"),
         ];
+        let version2 = vec![0, 0, 0];
 
         // Create indexes
         let index1 = create_test_index_with_byte_pks(&index1_data, &tokenizer)?;
@@ -847,27 +785,33 @@ mod tests {
         verify_common_pk_doc_id_mapping(&index1, &index1_verification_data)?;
         verify_common_pk_doc_id_mapping(&index2, &index2_verification_data)?;
 
-        // Use the new type-safe API with byte PKs
-        let byte_pks = vec![
-            vec![
-                b"common_pk_1".to_vec(),
-                b"common_pk_3".to_vec(),
-                b"common_pk_5".to_vec(),
-            ],
-            vec![
-                b"common_pk_2".to_vec(),
-                b"common_pk_4".to_vec(),
-                b"common_pk_6".to_vec(),
-            ],
-        ];
-        let pk_refs: Vec<&Vec<Vec<u8>>> = byte_pks.iter().collect();
+        // Use the simplified API with external doc_mapping
         let indexes = [&index1, &index2];
-        let merger = FtsIndexMerger::new_with_byte_pks(
-            &indexes,
-            MmapDirectory::create_from_tempdir()?,
-            &pk_refs,
-        )?;
-        let mut index_merge = merger.merge()?;
+
+        let versions = [&version1, &version2];
+
+        let mut serialized_pks1 = Vec::new();
+        serialized_pks1.extend_from_slice(b"common_pk_1"); // 0..11
+        serialized_pks1.extend_from_slice(b"common_pk_3"); // 11..22
+        serialized_pks1.extend_from_slice(b"common_pk_5"); // 22..33
+        let pks_offset1: Vec<u64> = vec![0, 11, 22, 33];
+
+        let mut serialized_pks2 = Vec::new();
+        serialized_pks2.extend_from_slice(b"common_pk_2"); // 0..11
+        serialized_pks2.extend_from_slice(b"common_pk_4"); // 11..22
+        serialized_pks2.extend_from_slice(b"common_pk_6"); // 22..33
+        let pks_offset2: Vec<u64> = vec![0, 11, 22, 33];
+
+        let pk_type = PkType::CommonPk {
+            pks: &[&serialized_pks1, &serialized_pks2],
+            versions: &versions,
+            pk_common_offsets: &[&pks_offset1, &pks_offset2],
+        };
+
+        let sorted_result = sort_pks(pk_type, &indexes)?;
+
+        let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
+        let mut index_merge = merger.merge_with_doc_mapping(sorted_result.doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         // Expected merged order: PKs in ascending byte order
@@ -975,14 +919,8 @@ mod tests {
         ];
         let index1 = create_test_index_with_int_pks(&index1_data, &tokenizer)?;
 
-        let index_pks: Vec<Vec<i64>> = vec![vec![1, 3, 5]];
-        let pk_refs: Vec<&Vec<i64>> = index_pks.iter().collect();
         let indexes = [&index1];
-        let res = FtsIndexMerger::new_with_integer_pks(
-            &indexes,
-            MmapDirectory::create_from_tempdir()?,
-            &pk_refs,
-        );
+        let res = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?);
         assert!(res.is_err());
 
         Ok(())
