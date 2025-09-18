@@ -89,7 +89,7 @@ impl S3Fs {
     pub fn new_for_test(
         runtime: Runtime,
         rusoto_s3c: rusoto_core::Client,
-        aws_s3c: AwsClient,
+        aws_s3c: aws_sdk_s3::Client,
         bucket: String,
         prefix: String,
     ) -> Self {
