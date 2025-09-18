@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::FileExt,
     path::PathBuf,
     sync::{
@@ -512,6 +512,36 @@ pub fn assemble_wal_chunks(chunks: Vec<Bytes>) -> Result<BytesMut> {
         epoch_wal.put(decompressed_data);
     }
     Ok(epoch_wal)
+}
+
+pub fn assemble_wal_chunks_stream<R: Read, W: Write>(
+    chunks: Vec<R>,
+    writer: &mut W,
+) -> Result<u64> {
+    let mut header_buf = [0u8; ChunkHeader::len()];
+    let mut data_buf = vec![];
+    let mut written_size = 0;
+    for mut chunk in chunks {
+        // Read chunk header.
+        chunk.read_exact(&mut header_buf)?;
+        let header = ChunkHeader::decode(&header_buf)?;
+        data_buf.clear();
+        chunk.read_to_end(&mut data_buf)?;
+        match header.compression_type {
+            CompressionType::Lz4Compression => {
+                let decompressed_data = decompress_lz4(&data_buf)?;
+                written_size += decompressed_data.len() as u64;
+                writer
+                    .write_all(&decompressed_data)
+                    .ctx("write_decompressed")?;
+            }
+            CompressionType::NoCompression => {
+                written_size += data_buf.len() as u64;
+                writer.write_all(&data_buf).ctx("write_no_compress")?;
+            }
+        };
+    }
+    Ok(written_size)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

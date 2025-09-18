@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::hash_map::Entry,
     default::Default,
-    fmt, mem, ops,
+    fmt, fs, mem, ops,
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -789,6 +789,7 @@ impl BackupCluster {
                     fetch_wal_timeout,
                     archiving,
                     archive_store_meta,
+                    restore_conf.io_streaming,
                 );
                 if let Err(err) = &res {
                     warn!(
@@ -859,6 +860,7 @@ impl BackupCluster {
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
+        dfs_streaming: bool,
     ) -> Result<RfEngine> {
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
             ArchiveReader::read_store_rlog_files(&dfs, date, store_meta)?
@@ -884,6 +886,8 @@ impl BackupCluster {
 
         // When archiving, the dfs should have complete wal chunks.
         let complete_wal_chunks = archiving;
+        let working_dir = Path::new(&conf.storage.data_dir).join("wal_logs");
+        box_try!(fs::create_dir_all(&working_dir));
         let ctx = ReplayWalLogsContext {
             pd_client,
             dfs,
@@ -893,6 +897,8 @@ impl BackupCluster {
             complete_wal_chunks,
             full_restore: false,
             fetch_wal_timeout,
+            working_dir,
+            io_streaming: dfs_streaming,
         };
         replay_wal_logs(tag, ctx, archive_store_meta, rlog_files.snap_epoch)?;
         Ok(rf_engine)
@@ -926,6 +932,7 @@ impl BackupCluster {
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
+        dfs_streaming: bool,
     ) -> Result<RfEngine> {
         if cluster_backup.is_lightweight {
             Self::setup_raft_engine_for_lightweight(
@@ -939,6 +946,7 @@ impl BackupCluster {
                 fetch_wal_timeout,
                 archiving,
                 archive_store_meta,
+                dfs_streaming,
             )
         } else {
             Self::setup_raft_engine_for_normal(store_id, cluster_backup, conf, dfs)
