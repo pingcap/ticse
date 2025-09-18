@@ -403,9 +403,10 @@ mod profiling {
                 index,
             ),
         );
-        let count: usize =
+        let count: usize = unsafe {
             tikv_jemalloc_ctl::raw::read(format!("stats.arenas.{}.nthreads\0", index).as_bytes())
-                .unwrap_or(0);
+                .unwrap_or(0)
+        };
         println!(
             "[Debugging] <<insert individual arena>>, thread_name: {}, arena_index: {}, shared_count: {}",
             std::thread::current()
@@ -450,10 +451,13 @@ mod profiling {
                     )));
                 }
             }
-            let count: usize = tikv_jemalloc_ctl::raw::read(
-                format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
-            )
-            .unwrap_or(0);
+
+            let count: usize = unsafe {
+                tikv_jemalloc_ctl::raw::read(
+                    format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+                )
+                .unwrap_or(0)
+            };
             println!(
                 "[Debugging] <<use shared arena>>, shared_prefix: {}, arena_index: {}, shared_count: {}",
                 &shared_prefix, index, count
@@ -464,10 +468,12 @@ mod profiling {
             // leader of this prefix.
             let index = allocate_exclusive_arena()?;
             shared_thread_arena_map.insert(shared_prefix.clone(), index);
-            let count: usize = tikv_jemalloc_ctl::raw::read(
-                format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
-            )
-            .unwrap_or(0);
+            let count: usize = unsafe {
+                tikv_jemalloc_ctl::raw::read(
+                    format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+                )
+                .unwrap_or(0)
+            };
             println!(
                 "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}, shared_count: {}",
                 &shared_prefix, index, count
