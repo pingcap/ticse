@@ -104,38 +104,10 @@ impl Transport for ChannelTransport {
                 0
             })();
             let snap = msg.get_message().get_snapshot();
-            let key = SnapKey::from_snap(snap).unwrap();
+            let key = SnapKey::from_snap_cs(snap).unwrap();
             if fake_self_snapshot == 1 {
                 from_store = to_store;
             }
-            let from = match self.core.lock().unwrap().snap_paths.get(&from_store) {
-                Some(p) => {
-                    p.0.register(key.clone(), SnapEntry::Sending);
-                    p.0.get_snapshot_for_sending(&key).unwrap()
-                }
-                None => return Err(box_err!("missing temp dir for store {}", from_store)),
-            };
-            if fake_self_snapshot == 1 && !from.exists() {
-                panic!("non-exist snapshot");
-            }
-            let to = match self.core.lock().unwrap().snap_paths.get(&to_store) {
-                Some(p) => {
-                    p.0.register(key.clone(), SnapEntry::Receiving);
-                    let data = msg.get_message().get_snapshot().get_data();
-                    let mut snapshot_data = raft_serverpb::RaftSnapshotData::default();
-                    snapshot_data.merge_from_bytes(data).unwrap();
-                    match p
-                        .0
-                        .get_snapshot_for_receiving(&key, snapshot_data.take_meta())
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return Err(box_err!("bad snapshot {:?}", e));
-                        }
-                    }
-                }
-                None => return Err(box_err!("missing temp dir for store {}", to_store)),
-            };
 
             defer!({
                 let core = self.core.lock().unwrap();
@@ -147,7 +119,7 @@ impl Transport for ChannelTransport {
                     .deregister(&key, &SnapEntry::Receiving);
             });
 
-            copy_snapshot(from, to)?;
+            // copy_snapshot(from, to)?;
         }
 
         let core = self.core.lock().unwrap();

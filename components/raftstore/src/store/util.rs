@@ -10,7 +10,7 @@ use std::{
     option::Option,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     u64,
 };
@@ -19,7 +19,7 @@ use api_version::{ApiV2, KeyMode, KvFormat};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::HashSet;
 use engine_traits::KvEngine;
-use kvengine::util::TxnFileLocks;
+use kvengine::{dfs::InMemFs, util::TxnFileLocks};
 use kvproto::{
     kvrpcpb::{self, KeyRange, LeaderInfo},
     metapb::{self, Peer, PeerRole, Region, RegionEpoch},
@@ -1794,6 +1794,13 @@ pub(crate) fn unmarshal_txn_file_locks(mut buf: Bytes) -> TxnFileLocks {
         locks.insert(start_ts, lock);
     }
     TxnFileLocks::new(locks)
+}
+
+// Create a global InMemFs for testing using in raftstore and proxy_components.
+// Using single instance for all tests.
+pub fn get_global_inmem_fs() -> Arc<InMemFs> {
+    static INMEM_FS: OnceLock<Arc<InMemFs>> = OnceLock::new();
+    INMEM_FS.get_or_init(|| Arc::new(InMemFs::new())).clone()
 }
 
 #[cfg(test)]

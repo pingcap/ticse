@@ -73,7 +73,7 @@ impl ClusterExt {
         mock_cfg: MockConfig,
     ) -> (FFIHelperSet, TikvConfig) {
         // We must allocate on heap to avoid move.
-        let inmem_fs = Arc::new(kvengine::dfs::InMemFs::new());
+        let inmem_fs = raftstore::store::util::get_global_inmem_fs();
         let mut ia_config = IaConfig::default();
         ia_config.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(100));
         ia_config.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(100));
@@ -91,7 +91,7 @@ impl ClusterExt {
             },
             engine_store_ffi::ffi::RaftStoreProxyEngine::from_tiflash_engine(engines.kv.clone()),
             inmem_fs.clone(),
-            None,
+            Some(cloud_encryption::MasterKey::new(b"test")),
             "".to_string(),
             None,
             TxnChunkManager::new(

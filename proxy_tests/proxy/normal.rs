@@ -318,10 +318,8 @@ mod restart {
             cluster.must_put(k.as_bytes(), v.as_bytes());
         }
         let prev_state = collect_all_states(&cluster, region_id);
-        let (compact_index, compact_term) = get_valid_compact_index(&prev_state);
-        let compact_log = test_raftstore::new_compact_log_request(compact_index, compact_term);
         let req =
-            test_raftstore::new_admin_request(region_id, region.get_region_epoch(), compact_log);
+            test_raftstore::new_request_engine_meta(region_id, region.get_region_epoch().clone());
         fail::cfg("try_flush_data", "return(1)").unwrap();
         let _ = cluster
             .call_command_on_leader(req, Duration::from_secs(3))

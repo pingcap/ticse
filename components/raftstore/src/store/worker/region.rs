@@ -517,6 +517,8 @@ where
 
         let start = Instant::now();
 
+        info!("handle_apply snapshot"; "region_id" => region_id, "peer_id" => peer_id, "cs" => ?change_set);
+
         match self.apply_snap(region_id, peer_id, Arc::clone(&status), change_set) {
             Ok(()) => {
                 status.swap(JOB_STATUS_FINISHED, Ordering::SeqCst);

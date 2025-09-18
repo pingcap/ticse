@@ -3883,6 +3883,7 @@ dependencies = [
  "api_version",
  "assert-type-eq",
  "causal_ts",
+ "cloud_encryption",
  "collections",
  "concurrency_manager",
  "crossbeam",

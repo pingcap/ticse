@@ -19,6 +19,7 @@ protobuf-codec = [
 api_version = { workspace = true, default-features = false }
 assert-type-eq = "0.1.0"
 causal_ts = { workspace = true }
+cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true, default-features = false }
 crossbeam = "0.8"
