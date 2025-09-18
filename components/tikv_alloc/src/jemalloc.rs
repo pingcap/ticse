@@ -382,6 +382,19 @@ mod profiling {
                     )));
                 }
             }
+            let count: usize = tikv_jemalloc_ctl::raw::read(
+                format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+            )
+            .unwrap_or(0);
+            println!(
+                "[Debugging] <<allocate new arena>>, thread_name: {}, arena_index: {}, shared_count: {}",
+                std::thread::current()
+                    .name()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                index,
+                count
+            );
             Ok(index)
         }
     }
