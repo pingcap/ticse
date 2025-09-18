@@ -1649,6 +1649,7 @@ dependencies = [
  "test_cloud_server",
  "test_pd_client",
  "test_raftstore",
+ "test_rfstore",
  "test_util",
  "thiserror",
  "tikv",

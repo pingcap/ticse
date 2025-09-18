@@ -11,7 +11,6 @@ use causal_ts::CausalTsProvider;
 use cdc::{recv_timeout, CdcObserver, Delegate, Task, Validate};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
-
 use futures::executor::block_on;
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
@@ -30,15 +29,14 @@ use rfstore::CdcRaftRouter;
 use test_cloud_server::{alloc_node_id_vec, ServerClusterExt};
 use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
-use tikv::{
-    config::{CdcConfig, TikvConfig},
-};
+use test_rfstore::{spawn_recv_filter, SharedFilters};
+use tikv::config::{CdcConfig, TikvConfig};
 use tikv_util::{
     config::ReadableDuration,
     worker::{Runnable, Scheduler},
     HandyRwLock,
 };
-use txn_types::{TimeStamp};
+use txn_types::TimeStamp;
 static INIT: Once = Once::new();
 
 pub fn init() {
@@ -201,28 +199,53 @@ impl CloudTestSuiteBuilder {
             .before_run_server(move |i, svc| {
                 let cm = svc.get_concurrency_manager().clone();
                 let tx = tx.clone();
+                let send_filters = Arc::default();
+                let send_filters2 = Arc::clone(&send_filters);
+                let recv_filters = Arc::default();
+                let recv_filters2 = Arc::clone(&recv_filters);
+
+                svc.mut_system()
+                    .replace_peer_receiver(|rec| spawn_recv_filter(rec, recv_filters2));
                 svc.test_export.on_cdc_creation =
                     Some(Box::new(move |ctx: CdcCreationContext<'_>| {
                         let scheduler = ctx.scheduler.clone();
-                        tx.send((i, scheduler, cm, ctx.observer.clone())).unwrap();
+                        tx.send((
+                            i,
+                            scheduler,
+                            cm,
+                            ctx.observer.clone(),
+                            send_filters,
+                            recv_filters,
+                        ))
+                        .unwrap();
                         let mut updated_cfg = CdcConfig::default();
                         updated_cfg.min_ts_interval = ReadableDuration::millis(100);
                         ctx.endpoint
                             .run(Task::ChangeConfig(CdcConfig::default().diff(&updated_cfg)));
                         ctx.endpoint.set_max_scan_batch_size(2);
-                    }))
+                    }));
+                svc.test_export.override_transport = Some(Box::new(move |transport| {
+                    Box::new(test_rfstore::SimulateTransport::with_filters(
+                        transport,
+                        send_filters2,
+                    ))
+                }));
             })
             .build_ext();
 
         let mut endpoints = HashMap::default();
         let mut obs = HashMap::default();
         let mut concurrency_managers = HashMap::default();
+        let mut send_filters = HashMap::default();
+        let mut recv_filters = HashMap::default();
         for _ in 0..self.num_nodes {
-            let (id, sched, cm, ob) = rx.recv().unwrap();
+            let (id, sched, cm, ob, sf, rf) = rx.recv().unwrap();
             let store_id = svc_ext.cluster.get_store_id(id);
             endpoints.insert(store_id, sched);
             obs.insert(store_id, ob);
             concurrency_managers.insert(store_id, cm);
+            send_filters.insert(store_id, sf);
+            recv_filters.insert(store_id, rf);
         }
 
         for after_bootstrap_hook in self.after_cluster_bootstraped {
@@ -233,7 +256,11 @@ impl CloudTestSuiteBuilder {
         test_util::init_log_for_test();
 
         TestSuite {
-            cluster: TestCluster::CloudEngine(svc_ext),
+            cluster: TestCluster::CloudEngine {
+                server: svc_ext,
+                send_filters,
+                recv_filters,
+            },
             endpoints,
             obs,
             tikv_cli: Default::default(),
@@ -375,14 +402,18 @@ impl TestSuiteBuilder {
 
 pub enum TestCluster {
     Tikv(Cluster<ServerCluster>),
-    CloudEngine(test_cloud_server::ServerClusterExt),
+    CloudEngine {
+        server: test_cloud_server::ServerClusterExt,
+        send_filters: HashMap<u64, SharedFilters>,
+        recv_filters: HashMap<u64, SharedFilters>,
+    },
 }
 
 impl TestCluster {
     pub fn pd_client(&self) -> Arc<TestPdClient> {
         match self {
             TestCluster::Tikv(c) => c.pd_client.clone(),
-            TestCluster::CloudEngine(c) => c.cluster.get_pd_client(),
+            TestCluster::CloudEngine { server: c, .. } => c.cluster.get_pd_client(),
         }
     }
 
@@ -396,7 +427,7 @@ impl TestCluster {
     pub fn leader_of_region(&mut self, region_id: u64) -> Option<kvproto::metapb::Peer> {
         match self {
             TestCluster::Tikv(c) => c.leader_of_region(region_id),
-            TestCluster::CloudEngine(c) => {
+            TestCluster::CloudEngine { server: c, .. } => {
                 block_on(c.cluster.get_pd_client().get_region_leader_by_id(region_id))
                     .unwrap()
                     .map(|v| v.1)
@@ -407,7 +438,7 @@ impl TestCluster {
     pub fn must_transfer_leader(&mut self, region_id: u64, leader: kvproto::metapb::Peer) {
         match self {
             TestCluster::Tikv(c) => c.must_transfer_leader(region_id, leader),
-            TestCluster::CloudEngine(c) => {
+            TestCluster::CloudEngine { server: c, .. } => {
                 let timer = Instant::now();
                 let pdc = c.get_pd_client();
                 loop {
@@ -436,14 +467,14 @@ impl TestCluster {
     pub fn api_version(&self) -> ApiVersion {
         match self {
             TestCluster::Tikv(c) => c.cfg.storage.api_version(),
-            TestCluster::CloudEngine(_c) => ApiVersion::V2,
+            TestCluster::CloudEngine { server: _c, .. } => ApiVersion::V2,
         }
     }
 
     pub fn get_addr(&self, store_id: u64) -> String {
         match self {
             TestCluster::Tikv(c) => c.sim.rl().get_addr(store_id),
-            TestCluster::CloudEngine(c) => {
+            TestCluster::CloudEngine { server: c, .. } => {
                 let store = c.get_pd_client().get_store(store_id).unwrap();
                 store.address
             }
@@ -453,7 +484,9 @@ impl TestCluster {
     pub async fn flush_causal_ts(&self, store_id: u64) {
         let c = match self {
             TestCluster::Tikv(c) => c.sim.rl().get_causal_ts_provider(store_id),
-            TestCluster::CloudEngine(c) => c.cluster.get_causal_ts_provider(store_id).cloned(),
+            TestCluster::CloudEngine { server: c, .. } => {
+                c.cluster.get_causal_ts_provider(store_id).cloned()
+            }
         };
         c.unwrap().async_flush().await.unwrap();
     }
@@ -461,14 +494,14 @@ impl TestCluster {
     pub fn shutdown(&mut self) {
         match self {
             TestCluster::Tikv(c) => c.shutdown(),
-            TestCluster::CloudEngine(c) => c.stop(),
+            TestCluster::CloudEngine { server: c, .. } => c.stop(),
         }
     }
 
     pub fn get_region(&self, key: &[u8]) -> kvproto::metapb::Region {
         match self {
             TestCluster::Tikv(c) => c.get_region(key),
-            TestCluster::CloudEngine(c) => {
+            TestCluster::CloudEngine { server: c, .. } => {
                 for _ in 0..100 {
                     if let Ok(region) = c.cluster.get_pd_client().get_region(key) {
                         return region;
@@ -483,9 +516,63 @@ impl TestCluster {
     pub fn must_split(&mut self, region: &kvproto::metapb::Region, key: &[u8]) {
         match self {
             TestCluster::Tikv(c) => c.must_split(region, key),
-            TestCluster::CloudEngine(c) => {
+            TestCluster::CloudEngine { server: c, .. } => {
                 let mut cli = c.cluster.new_client();
                 cli.try_split(key, 10).unwrap()
+            }
+        }
+    }
+
+    pub fn add_cloud_recv_filter(&mut self, node_id: u64, filter: Box<dyn test_rfstore::Filter>) {
+        match self {
+            // The `Filter` type doesn't acutally match due to the `Result` type they use...
+            TestCluster::Tikv(_c) => panic!("add_cloud_recv_filter not supported for TiKV mode"),
+            TestCluster::CloudEngine { recv_filters, .. } => {
+                if let Some(filters) = recv_filters.get(&node_id) {
+                    filters.wl().push(filter);
+                } else {
+                    panic!("node {} not found", node_id);
+                }
+            }
+        }
+    }
+
+    pub fn clear_recv_filters(&mut self, node_id: u64) {
+        match self {
+            TestCluster::Tikv(c) => c.sim.wl().clear_recv_filters(node_id),
+            TestCluster::CloudEngine { recv_filters, .. } => {
+                if let Some(filters) = recv_filters.get(&node_id) {
+                    filters.wl().clear();
+                } else {
+                    panic!("node {} not found", node_id);
+                }
+            }
+        }
+    }
+
+    pub fn add_cloud_send_filter(&mut self, node_id: u64, filter: Box<dyn test_rfstore::Filter>) {
+        match self {
+            // The `Filter` type doesn't acutally match due to the `Result` type they use...
+            TestCluster::Tikv(_c) => panic!("add_cloud_send_filter not supported for TiKV mode"),
+            TestCluster::CloudEngine { send_filters, .. } => {
+                if let Some(filters) = send_filters.get(&node_id) {
+                    filters.wl().push(filter);
+                } else {
+                    panic!("node {} not found", node_id);
+                }
+            }
+        }
+    }
+
+    pub fn clear_send_filters(&mut self, node_id: u64) {
+        match self {
+            TestCluster::Tikv(c) => c.sim.wl().clear_send_filters(node_id),
+            TestCluster::CloudEngine { send_filters, .. } => {
+                if let Some(filters) = send_filters.get(&node_id) {
+                    filters.wl().clear();
+                } else {
+                    panic!("node {} not found", node_id);
+                }
             }
         }
     }

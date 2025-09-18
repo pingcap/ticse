@@ -61,8 +61,9 @@ use raftstore::{
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
-        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE, BlackList, CheckLeaderRunner, Engines, LocalReader,
-        MetaChangeListener, PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg, PENDING_MSG_CAP,
+        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE, BlackList, CheckLeaderRunner, Engines,
+        LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg,
+        Transport, PENDING_MSG_CAP,
     },
     CdcRaftRouter, RaftRouter, ServerRaftStoreRouter,
 };
@@ -113,6 +114,7 @@ use crate::{
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
+    transport::ServerTransport,
 };
 
 const RESERVED_OPEN_FDS: u64 = 1000;
@@ -125,12 +127,19 @@ const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
+pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
 #[derive(Default)]
+#[cfg(feature = "testexport")]
+/// A set of hooks for tweaking TikvServer during testing.
 pub struct TestExport {
     // These hooks may be set before `run`.
     pub on_cdc_creation: Option<Box<dyn FnOnce(CdcCreationContext<'_>)>>,
+    // Override the transport used for server cluster.
+    pub override_transport: Option<Box<dyn FnOnce(CloudServerTransport) -> Box<dyn Transport>>>,
 }
 
+#[cfg(feature = "testexport")]
 pub struct CdcCreationContext<'a> {
     pub endpoint: &'a mut cdc::Endpoint<CdcRaftRouter<RaftRouter>, StoreMeta>,
     pub scheduler: &'a Scheduler<cdc::Task>,
@@ -164,6 +173,7 @@ pub struct TikvServer {
     flow_controller: Arc<FlowController>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 
+    #[cfg(feature = "testexport")]
     pub test_export: TestExport,
 }
 
@@ -180,6 +190,13 @@ struct Servers {
     rsmeter_pubsub_service: resource_metering::PubSubService,
     cdc_scheduler: tikv_util::worker::Scheduler<cdc::Task>,
     cdc_memory_quota: Arc<MemoryQuota>,
+}
+
+#[cfg(feature = "testexport")]
+impl TikvServer {
+    pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
+        self.system.as_mut().unwrap()
+    }
 }
 
 impl TikvServer {
@@ -410,6 +427,7 @@ impl TikvServer {
             flow_controller: Arc::new(flow_controller),
             causal_ts_provider,
 
+            #[cfg(feature = "testexport")]
             test_export: TestExport::default(),
         }
     }
@@ -870,9 +888,17 @@ impl TikvServer {
             .registry
             .register_consistency_check_observer(100, observer);
 
+        #[cfg(not(feature = "testexport"))]
+        let transport = server.transport();
+        #[cfg(feature = "testexport")]
+        let transport = if let Some(ot) = self.test_export.override_transport.take() {
+            ot(server.transport())
+        } else {
+            Box::new(server.transport())
+        };
         node.start(
             self.raw_engines.clone(),
-            Box::new(server.transport()),
+            transport,
             pd_worker,
             engines.store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
@@ -900,6 +926,7 @@ impl TikvServer {
             cdc_memory_quota.clone(),
             self.causal_ts_provider.clone(),
         );
+        #[cfg(feature = "testexport")]
         if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {
             on_cdc_creation(CdcCreationContext {
                 endpoint: &mut cdc_endpoint,
