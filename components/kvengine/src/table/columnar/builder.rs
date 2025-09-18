@@ -491,7 +491,6 @@ impl ColumnarTableBuilder {
             self.handle_builder.estimated_size + self.version_builder.estimated_size;
         for cb in &self.column_builders {
             estimated_size += cb.estimated_size;
-            estimated_size += cb.buffer_data_size();
         }
         estimated_size
     }
@@ -501,7 +500,6 @@ impl ColumnarTableBuilder {
             self.handle_builder.estimated_kv_size + self.version_builder.estimated_kv_size;
         for cb in &self.column_builders {
             estimated_kv_size += cb.get_estimated_kv_size();
-            estimated_kv_size += cb.buffer_data_size();
         }
         estimated_kv_size
     }
@@ -830,9 +828,5 @@ impl ColumnarColumnBuilder {
     #[inline]
     fn is_fixed(&self) -> bool {
         self.col_meta.fixed_size > 0
-    }
-
-    pub(crate) fn buffer_data_size(&self) -> usize {
-        self.pack_buffer.data_size()
     }
 }
