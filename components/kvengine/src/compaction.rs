@@ -5097,7 +5097,7 @@ async fn compact_all_columnar_files(
     let mut all_col_tbls = HashMap::new();
     for (&level, tbl_ids) in &col_file_ids {
         let tbl_files =
-            load_table_files(&tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
+            load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
         let mut tbls = files_to_columnar_tables(tbl_files);
         if level == 2 {
             tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
