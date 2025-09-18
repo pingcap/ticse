@@ -457,7 +457,7 @@ mod profiling {
                 "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}",
                 &shared_prefix, index
             );
-        };
+        }
         Ok(())
     }
 
