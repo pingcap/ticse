@@ -692,142 +692,14 @@ mod tests {
         create_bytes_directory_from_files(&tantivy_files)
     }
 
-    // Helper function: Verify PK-doc_id mapping in the index for integer PKs
-    fn verify_int_pk_doc_id_mapping(index: &Index, expected_data: &[(i64, &str)]) -> Result<()> {
-        let reader = index.reader()?;
-        let searcher = reader.searcher();
-
-        // Ensure there is only one segment
-        assert_eq!(
-            searcher.segment_readers().len(),
-            1,
-            "Index should have exactly one segment"
-        );
-
-        let segment_reader = searcher.segment_reader(0);
-        let pk_accessor = segment_reader.fast_fields().i64("pk_dummy").unwrap();
-
-        // Verify document count
-        assert_eq!(
-            segment_reader.num_docs(),
-            expected_data.len() as u32,
-            "Document count mismatch"
-        );
-
-        // Verify each doc_id corresponds to the correct PK in ascending order
-        for doc_id in 0..segment_reader.num_docs() {
-            let pk_value = pk_accessor.values.get_val(doc_id);
-            let expected_pk = expected_data[doc_id as usize].0;
-
-            assert_eq!(
-                pk_value, expected_pk,
-                "doc_id {} should have PK {}, but got {}",
-                doc_id, expected_pk, pk_value
-            );
-        }
-
-        // Verify PKs are indeed in ascending order
-        for i in 1..segment_reader.num_docs() {
-            let prev_pk = pk_accessor.values.get_val(i - 1);
-            let curr_pk = pk_accessor.values.get_val(i);
-            assert!(
-                prev_pk < curr_pk,
-                "PK not correctly sorted: doc_id {} PK {} should be less than doc_id {} PK {}",
-                i - 1,
-                prev_pk,
-                i,
-                curr_pk
-            );
-        }
-
-        Ok(())
-    }
-
-    // Helper function: Verify PK-doc_id mapping in the index for common PKs
-    // (Vec<u8>)
-    fn verify_common_pk_doc_id_mapping(
-        index: &Index,
-        expected_data: &[(Vec<u8>, &str)],
-    ) -> Result<()> {
-        let reader = index.reader()?;
-        let searcher = reader.searcher();
-
-        // Ensure there is only one segment
-        assert_eq!(
-            searcher.segment_readers().len(),
-            1,
-            "Index should have exactly one segment"
-        );
-
-        let segment_reader = searcher.segment_reader(0);
-        let pk_accessor = segment_reader.fast_fields().bytes("pk_dummy")?.unwrap();
-
-        // Verify document count
-        assert_eq!(
-            segment_reader.num_docs(),
-            expected_data.len() as u32,
-            "Document count mismatch"
-        );
-
-        // Verify each doc_id corresponds to the correct PK in ascending byte order
-        for doc_id in 0..segment_reader.num_docs() {
-            let mut pk_value = Vec::new();
-            // Get the term ordinal for this document
-            let term_ords: Vec<u64> = pk_accessor.term_ords(doc_id).collect();
-            if !term_ords.is_empty() {
-                pk_accessor
-                    .ord_to_bytes(term_ords[0], &mut pk_value)
-                    .unwrap();
-            }
-            let expected_pk = &expected_data[doc_id as usize].0;
-
-            assert_eq!(
-                pk_value, *expected_pk,
-                "doc_id {} should have PK {:?}, but got {:?}",
-                doc_id, expected_pk, pk_value
-            );
-        }
-
-        // Verify PKs are indeed in ascending byte order
-        for i in 1..segment_reader.num_docs() {
-            let mut prev_pk = Vec::new();
-            let mut curr_pk = Vec::new();
-
-            let prev_term_ords: Vec<u64> = pk_accessor.term_ords(i - 1).collect();
-            if !prev_term_ords.is_empty() {
-                pk_accessor
-                    .ord_to_bytes(prev_term_ords[0], &mut prev_pk)
-                    .unwrap();
-            }
-
-            let curr_term_ords: Vec<u64> = pk_accessor.term_ords(i).collect();
-            if !curr_term_ords.is_empty() {
-                pk_accessor
-                    .ord_to_bytes(curr_term_ords[0], &mut curr_pk)
-                    .unwrap();
-            }
-
-            assert!(
-                prev_pk < curr_pk,
-                "PK not correctly sorted: doc_id {} PK {:?} should be less than doc_id {} PK {:?}",
-                i - 1,
-                String::from_utf8_lossy(&prev_pk),
-                i,
-                String::from_utf8_lossy(&curr_pk)
-            );
-        }
-
-        Ok(())
-    }
-
     // Helper function to create test index with integer PKs
     fn create_test_index_with_int_pks(
         documents: &[(i64, &str)],
         tokenizer: &tantivy::tokenizer::TokenizerManager,
     ) -> Result<tantivy::Index> {
-        let mut index_writer = IndexWriterInMemory::new("STANDARD_V1", false)?;
-        for &(pk, content) in documents {
-            index_writer.add_document(pk, content)?;
+        let mut index_writer = IndexWriterInMemory::new("STANDARD_V1")?;
+        for &(_pk, content) in documents {
+            index_writer.add_document(content)?;
         }
         let index_data = index_writer.finalize()?;
         let bytes_dir = create_bytes_directory_from_buffer(index_data)?;
@@ -842,9 +714,9 @@ mod tests {
         documents: &[(&[u8], &str)],
         tokenizer: &tantivy::tokenizer::TokenizerManager,
     ) -> Result<tantivy::Index> {
-        let mut index_writer = IndexWriterInMemory::new("STANDARD_V1", true)?;
-        for &(pk, content) in documents {
-            index_writer.add_common_document(pk, content)?;
+        let mut index_writer = IndexWriterInMemory::new("STANDARD_V1")?;
+        for &(_pk, content) in documents {
+            index_writer.add_common_document(content)?;
         }
         let index_data = index_writer.finalize()?;
         let bytes_dir = create_bytes_directory_from_buffer(index_data)?;
@@ -856,7 +728,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_fts_index_merge_int_pk_in_memory() -> Result<()> {
-        let tokenizer = crate::table::fts::test_util::get_tokenizers();
+        let tokenizer = clara_fts::TOKENIZERS.clone();
 
         // Build test data
         let index1_data = [
@@ -876,10 +748,6 @@ mod tests {
         let index1 = create_test_index_with_int_pks(&index1_data, &tokenizer)?;
         let index2 = create_test_index_with_int_pks(&index2_data, &tokenizer)?;
 
-        // Verify individual indexes
-        verify_int_pk_doc_id_mapping(&index1, &index1_data)?;
-        verify_int_pk_doc_id_mapping(&index2, &index2_data)?;
-
         // Use the simplified API with external doc_mapping
         let indexes = [&index1, &index2];
 
@@ -897,43 +765,42 @@ mod tests {
         let mut index_merge = merger.merge_with_doc_mapping(sorted_result.doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
-        // Expected merged order: PKs in ascending order
-        let expected_merged_data = vec![
-            (1, "hello world"),
-            (2, "machine learning"),
-            (3, "tantivy search engine"),
-            (4, "search test in index_2"),
-            (5, "full text search"),
-            (6, "no document search in index_2"),
-        ];
-
-        verify_int_pk_doc_id_mapping(&index_merge, &expected_merged_data)?;
-
         let reader_merge = index_merge.reader()?;
         let searcher_merge = reader_merge.searcher();
         let body_field = index_merge.schema().get_field("body").unwrap();
         let query_parser_merge =
             tantivy::query::QueryParser::for_index(&index_merge, vec![body_field]);
 
+        // If merge is not performed according to the sorting rules, the merged document
+        // list will be (doc_id, document): (0, "hello world"),
+        // (1, "tantivy search engine"),
+        // (2, "full text search"), // index1 data
+        // (3, "machine learning"),
+        // (4, "search test in index_2"),
+        // (5, "no document search in index_2"), // index2 data
+        //
+        // If the merge is performed according to the rules, the list should be:
+        // (0, "hello world"),
+        // (1, "machine learning"),
+        // (2, "tantivy search engine"),
+        // (3, "search test in index_2"),
+        // (4, "full text search"),
+        // (5, "no document search in index_2"),
+
         // Test search for "search" - should find 4 documents
         {
             let query = query_parser_merge.parse_query("search")?;
             let top_docs = searcher_merge.search(&query, &TopDocs::with_limit(10))?;
 
-            let mut found_pks = Vec::new();
+            let mut found_doc_id = Vec::new();
             for (_, doc_address) in top_docs {
-                let segment_reader = searcher_merge.segment_reader(doc_address.segment_ord);
-                let pk_accessor = segment_reader.fast_fields().i64("pk_dummy").unwrap();
-                let pk_value = pk_accessor.values.get_val(doc_address.doc_id);
-                found_pks.push(pk_value);
+                found_doc_id.push(doc_address.doc_id);
             }
 
             // Verify found PKs are correct
-            assert!(found_pks.contains(&3)); // "tantivy search engine"
-            assert!(found_pks.contains(&4)); // "search test in index_2" 
-            assert!(found_pks.contains(&5)); // "full text search"
-            assert!(found_pks.contains(&6)); // "no document search in index_2"
-            assert_eq!(found_pks.len(), 4);
+            let expected_doc_ids = vec![2, 4, 3, 5];
+            assert_eq!(found_doc_id.len(), 4);
+            assert_eq!(found_doc_id, expected_doc_ids);
         }
 
         // Test search for "machine" - should find only 1 document
@@ -943,25 +810,8 @@ mod tests {
             assert_eq!(top_docs.len(), 1);
 
             let (_, doc_address) = &top_docs[0];
-            let segment_reader = searcher_merge.segment_reader(doc_address.segment_ord);
-            let pk_accessor = segment_reader.fast_fields().i64("pk_dummy").unwrap();
-            let pk_value = pk_accessor.values.get_val(doc_address.doc_id);
 
-            assert_eq!(pk_value, 2); // "machine learning"
-        }
-
-        let segment_reader = searcher_merge.segment_reader(0);
-        let pk_accessor = segment_reader.fast_fields().i64("pk_dummy").unwrap();
-
-        for doc_id in 0..segment_reader.num_docs() {
-            let pk_value = pk_accessor.values.get_val(doc_id);
-            let expected_pk = expected_merged_data[doc_id as usize].0;
-
-            assert_eq!(
-                pk_value, expected_pk,
-                "doc_id {} should have PK {}, but got {}",
-                doc_id, expected_pk, pk_value
-            );
+            assert_eq!(doc_address.doc_id, 1); // "machine learning"
         }
 
         Ok(())
@@ -969,7 +819,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_fts_index_merge_common_pk_in_memory() -> Result<()> {
-        let tokenizer = crate::table::fts::test_util::get_tokenizers();
+        let tokenizer = clara_fts::TOKENIZERS.clone();
 
         // Build test data
         let index1_data = [
@@ -988,18 +838,6 @@ mod tests {
         // Create indexes
         let index1 = create_test_index_with_byte_pks(&index1_data, &tokenizer)?;
         let index2 = create_test_index_with_byte_pks(&index2_data, &tokenizer)?;
-
-        // Verify individual indexes
-        let index1_verification_data: Vec<(Vec<u8>, &str)> = index1_data
-            .iter()
-            .map(|&(pk, content)| (pk.to_vec(), content))
-            .collect();
-        let index2_verification_data: Vec<(Vec<u8>, &str)> = index2_data
-            .iter()
-            .map(|&(pk, content)| (pk.to_vec(), content))
-            .collect();
-        verify_common_pk_doc_id_mapping(&index1, &index1_verification_data)?;
-        verify_common_pk_doc_id_mapping(&index2, &index2_verification_data)?;
 
         // Use the simplified API with external doc_mapping
         let indexes = [&index1, &index2];
@@ -1030,17 +868,21 @@ mod tests {
         let mut index_merge = merger.merge_with_doc_mapping(sorted_result.doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
-        // Expected merged order: PKs in ascending byte order
-        let expected_merged_data = vec![
-            (b"common_pk_1".to_vec(), "hello world"),
-            (b"common_pk_2".to_vec(), "machine learning"),
-            (b"common_pk_3".to_vec(), "tantivy search engine"),
-            (b"common_pk_4".to_vec(), "search test in index_2"),
-            (b"common_pk_5".to_vec(), "full text search"),
-            (b"common_pk_6".to_vec(), "no document search in index_2"),
-        ];
-
-        verify_common_pk_doc_id_mapping(&index_merge, &expected_merged_data)?;
+        // If merge is not performed according to the sorting rules, the merged document
+        // list will be (doc_id, document): (0, "hello world"),
+        // (1, "tantivy search engine"),
+        // (2, "full text search"), // index1 data
+        // (3, "machine learning"),
+        // (4, "search test in index_2"),
+        // (5, "no document search in index_2"), // index2 data
+        //
+        // If the merge is performed according to the rules, the list should be:
+        // (0, "hello world"),
+        // (1, "machine learning"),
+        // (2, "tantivy search engine"),
+        // (3, "search test in index_2"),
+        // (4, "full text search"),
+        // (5, "no document search in index_2"),
 
         let reader_merge = index_merge.reader()?;
         let searcher_merge = reader_merge.searcher();
@@ -1053,27 +895,15 @@ mod tests {
             let query = query_parser_merge.parse_query("search")?;
             let top_docs = searcher_merge.search(&query, &TopDocs::with_limit(10))?;
 
-            let mut found_pks = Vec::new();
+            let mut found_doc_ids = Vec::new();
             for (_, doc_address) in top_docs {
-                let segment_reader = searcher_merge.segment_reader(doc_address.segment_ord);
-                let pk_accessor = segment_reader.fast_fields().bytes("pk_dummy")?.unwrap();
-                let mut pk_value = Vec::new();
-                // Get the term ordinal for this document
-                let term_ords: Vec<u64> = pk_accessor.term_ords(doc_address.doc_id).collect();
-                if !term_ords.is_empty() {
-                    pk_accessor
-                        .ord_to_bytes(term_ords[0], &mut pk_value)
-                        .unwrap();
-                }
-                found_pks.push(pk_value.to_vec());
+                found_doc_ids.push(doc_address.doc_id);
             }
 
             // Verify found PKs are correct
-            assert!(found_pks.contains(&b"common_pk_3".to_vec())); // "tantivy search engine"
-            assert!(found_pks.contains(&b"common_pk_4".to_vec())); // "search test in index_2"
-            assert!(found_pks.contains(&b"common_pk_5".to_vec())); // "full text search"
-            assert!(found_pks.contains(&b"common_pk_6".to_vec())); // "no document search in index_2"
-            assert_eq!(found_pks.len(), 4);
+            let expected_doc_ids = vec![2, 4, 3, 5];
+            assert_eq!(found_doc_ids.len(), 4);
+            assert_eq!(found_doc_ids, expected_doc_ids);
         }
 
         // Test search for "machine" - should find only 1 document
@@ -1083,42 +913,7 @@ mod tests {
             assert_eq!(top_docs.len(), 1);
 
             let (_, doc_address) = &top_docs[0];
-            let segment_reader = searcher_merge.segment_reader(doc_address.segment_ord);
-            let pk_accessor = segment_reader.fast_fields().bytes("pk_dummy")?.unwrap();
-            let mut pk_value = Vec::new();
-            // Get the term ordinal for this document
-            let term_ords: Vec<u64> = pk_accessor.term_ords(doc_address.doc_id).collect();
-            if !term_ords.is_empty() {
-                pk_accessor
-                    .ord_to_bytes(term_ords[0], &mut pk_value)
-                    .unwrap();
-            }
-
-            assert_eq!(pk_value, b"common_pk_2"); // "machine learning"
-        }
-
-        let segment_reader = searcher_merge.segment_reader(0);
-        let pk_accessor = segment_reader.fast_fields().bytes("pk_dummy")?.unwrap();
-
-        for doc_id in 0..segment_reader.num_docs() {
-            let mut pk_value = Vec::new();
-            // Get the term ordinal for this document
-            let term_ords: Vec<u64> = pk_accessor.term_ords(doc_id).collect();
-            if !term_ords.is_empty() {
-                pk_accessor
-                    .ord_to_bytes(term_ords[0], &mut pk_value)
-                    .unwrap();
-            }
-            let expected_pk = &expected_merged_data[doc_id as usize].0;
-
-            assert_eq!(
-                pk_value,
-                expected_pk.as_slice(),
-                "doc_id {} should have PK {:?}, but got {:?}",
-                doc_id,
-                String::from_utf8_lossy(expected_pk),
-                String::from_utf8_lossy(&pk_value)
-            );
+            assert_eq!(doc_address.doc_id, 1); // "machine learning"
         }
 
         Ok(())
@@ -1126,7 +921,7 @@ mod tests {
 
     #[test]
     fn test_fts_index_merge_error_with_single_index() -> Result<()> {
-        let tokenizer = crate::table::fts::test_util::get_tokenizers();
+        let tokenizer = clara_fts::TOKENIZERS.clone();
 
         let index1_data = [
             (1, "hello world"),
