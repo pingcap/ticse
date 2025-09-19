@@ -13,8 +13,8 @@ use std::{
 
 use async_trait::async_trait;
 use bstr::ByteSlice;
-use bytes::{Buf, Bytes};
-use engine_traits::{GetObjectOptions, ListObjectContent, LocalObject, ObjectStorage};
+use bytes::{BufMut, Bytes, BytesMut};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -34,12 +34,7 @@ use rusoto_s3::{
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{
-    self,
-    config::{Config, ConnOptions},
-    metrics::*,
-    Dfs, Error, FileType, Options,
-};
+use crate::dfs::{self, config::{Config, ConnOptions}, metrics::*, Dfs, Error, FileType, Options, ReservableWriter};
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
 pub const STORAGE_CLASS_INTELLIGENT_TIERING: &str = "INTELLIGENT_TIERING";
@@ -565,35 +560,25 @@ impl S3FsCore {
     }
 
     async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
-        let cap = resp
-            .headers
-            .remove("Content-Length")
-            .map(|value| value.parse::<usize>().unwrap())
-            .unwrap_or_default();
-        let mut buf = Vec::with_capacity(cap);
-        while let Some(res) = tokio::time::timeout(self.opts.read_body_timeout.0, resp.body.next())
-            .await
-            .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
-        {
-            let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
-            buf.extend_from_slice(chunk.chunk());
-        }
-        Ok(Bytes::from(buf))
+        let mut writer = BytesMut::new().writer();
+        self.read_body_to_writer(resp, &mut writer).await?;
+        Ok(writer.into_inner().freeze())
     }
 
-    async fn read_body_stream<W>(
+    async fn read_body_to_writer<W>(
         &self,
         resp: &mut Response,
         writer: &mut W,
     ) -> Result<u64 /* read_len */, HttpDispatchError>
     where
-        W: Write + Send + 'static,
+        W: ReservableWriter + Send + 'static,
     {
         let cap = resp
             .headers
             .remove("Content-Length")
             .map(|value| value.parse::<u64>().unwrap())
             .unwrap_or_default();
+        writer.reserve_capacity(cap);
         let mut read_len = 0;
         while let Some(res) = tokio::time::timeout(self.opts.read_body_timeout.0, resp.body.next())
             .await
@@ -602,8 +587,8 @@ impl S3FsCore {
             let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
             read_len += chunk.len() as u64;
             writer
-                .write_all(chunk.chunk())
-                .map_err(|e| HttpDispatchError::new(format!("write body fail {:?}", e)))?;
+                .write_all(&chunk)
+                .map_err(|e| HttpDispatchError::new(format!("writer fail {:?}", e)))?;
         }
         debug_assert_eq!(cap, read_len);
         Ok(read_len)
@@ -615,116 +600,20 @@ impl S3FsCore {
         file_name: String,
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
-        let (data, _) = self.get_object_ext(key, file_name, opts, false).await?;
-        Ok(data)
+        let mut writer = BytesMut::new().writer();
+        self.get_object_to_writer(key, file_name, opts, &mut writer).await?;
+        Ok(writer.into_inner().freeze())
     }
 
-    pub async fn get_object_ext(
-        &self,
-        key: String,
-        file_name: String,
-        opts: GetObjectOptions,
-        need_complete_length: bool,
-    ) -> crate::dfs::Result<(Bytes, Option<u64> /* complete_length */)> {
-        let mut retry_cnt = 0;
-        let start_time = Instant::now_coarse();
-        loop {
-            let mut req = self.new_request("GET", &key);
-            if !opts.is_full_range() {
-                req.add_header("Range", &format!("bytes={}", opts.range_string()));
-            }
-            let mut result = self.dispatch(req, GetObjectError::from_response).await;
-
-            if result.is_ok() {
-                let mut resp = result.unwrap();
-                let body = self.read_body(&mut resp).await;
-                match body {
-                    Ok(data) => {
-                        info!(
-                            "read file {}, size {}, takes {:?}, retry {}",
-                            &file_name,
-                            data.len(),
-                            start_time.saturating_elapsed(),
-                            retry_cnt
-                        );
-
-                        let complete_length = if need_complete_length {
-                            if opts.is_full_range() {
-                                Some(data.len() as u64)
-                            } else {
-                                parse_content_range(resp.headers.get(CONTENT_RANGE))
-                            }
-                        } else {
-                            None
-                        };
-
-                        KVENGINE_DFS_THROUGHPUT_VEC
-                            .with_label_values(&["read"])
-                            .inc_by(data.len() as u64);
-                        KVENGINE_DFS_LATENCY_VEC
-                            .with_label_values(&["read"])
-                            .observe(start_time.saturating_elapsed().as_millis() as f64);
-                        return Ok((data, complete_length));
-                    }
-                    Err(err) => result = Err(err.into()),
-                }
-            }
-            let err = result.unwrap_err();
-            if let RusotoError::Service(GetObjectError::NoSuchKey(err_msg)) = &err {
-                error!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Err(dfs::Error::NoSuchKey(format!(
-                    "file {} not exist,",
-                    &file_name
-                )));
-            }
-            if self.is_err_not_found(&err) {
-                error!("file {} not exist, err {}", &file_name, err.to_string());
-                return Err(dfs::Error::NoSuchKey(format!(
-                    "file {} not exist,",
-                    &file_name
-                )));
-            }
-            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
-            {
-                KVENGINE_DFS_RETRY_COUNTER_VEC
-                    .with_label_values(&["read"])
-                    .inc();
-                warn!("retry read file {}, error {:?}", &file_name, &err);
-                continue;
-            }
-            return Err(err.into());
-        }
-    }
-
-    pub async fn get_object_stream<W>(
+    pub async fn get_object_to_writer<W>(
         &self,
         key: String,
         file_name: String,
         opts: GetObjectOptions,
         writer: &mut W,
-    ) -> crate::dfs::Result<u64 /* object_len */>
+    ) -> crate::dfs::Result<u64>
     where
-        W: Write + Send + 'static,
-    {
-        let (read_len, _) = self
-            .get_object_stream_ext(key, file_name, opts, false, writer)
-            .await?;
-        Ok(read_len)
-    }
-
-    pub async fn get_object_stream_ext<W>(
-        &self,
-        key: String,
-        file_name: String,
-        opts: GetObjectOptions,
-        need_complete_length: bool,
-        writer: &mut W,
-    ) -> crate::dfs::Result<(
-        u64,         // read_len
-        Option<u64>, // complete_length
-    )>
-    where
-        W: Write + Send + 'static,
+        W: ReservableWriter + Send + 'static,
     {
         let mut retry_cnt = 0;
         let start_time = Instant::now_coarse();
@@ -737,34 +626,24 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let res = self.read_body_stream(&mut resp, writer).await;
+                let res = self.read_body_to_writer(&mut resp, writer).await;
                 match res {
-                    Ok(read_len) => {
+                    Ok(object_len) => {
                         info!(
                             "read file {}, size {}, takes {:?}, retry {}",
                             &file_name,
-                            read_len,
+                            object_len,
                             start_time.saturating_elapsed(),
                             retry_cnt
                         );
 
-                        let complete_length = if need_complete_length {
-                            if opts.is_full_range() {
-                                Some(read_len)
-                            } else {
-                                parse_content_range(resp.headers.get(CONTENT_RANGE))
-                            }
-                        } else {
-                            None
-                        };
-
                         KVENGINE_DFS_THROUGHPUT_VEC
                             .with_label_values(&["read"])
-                            .inc_by(read_len);
+                            .inc_by(object_len);
                         KVENGINE_DFS_LATENCY_VEC
                             .with_label_values(&["read"])
                             .observe(start_time.saturating_elapsed().as_millis() as f64);
-                        return Ok((read_len, complete_length));
+                        return Ok(object_len);
                     }
                     Err(err) => result = Err(err.into()),
                 }
@@ -1094,87 +973,37 @@ impl ObjectStorage for S3Fs {
         &self,
         keys: Vec<(String, GetObjectOptions)>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let runtime = self.get_runtime();
-        let len = keys.len();
-        let mut handles = Vec::with_capacity(len);
-        for (key, opts) in keys {
+        let get_object = |key: String, opts: GetObjectOptions| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
-            handles.push(runtime.spawn(async move {
-                fs.get_object(full_key, key.clone(), opts)
-                    .await
-                    .map_err(|err| format!("put {} failed {:?}", &key, err))
-                    .map(|data| (key.clone(), data))
-            }));
-        }
-
-        let mut objects = vec![];
-        let mut errs = vec![];
-        for res in runtime.block_on(futures::future::join_all(handles)) {
-            match res.unwrap() {
-                Ok((key, data)) => {
-                    objects.push((key, data));
-                }
-                Err(err) => {
-                    errs.push(err);
+            async move {
+                match fs.get_object(full_key, key.clone(), opts).await {
+                    Ok(data) => Ok((key, data)),
+                    Err(err) => Err(format!("put {} failed {:?}", &key, err)),
                 }
             }
-        }
-        if !errs.is_empty() {
-            return Err(format!("{:?}", errs));
-        }
-        Ok(objects)
-    }
+        };
 
-    fn get_objects_stream(
-        &self,
-        keys: Vec<(String, GetObjectOptions)>,
-        dir: &Path,
-    ) -> Result<Vec<(String /* key */, LocalObject)>, String> {
         let runtime = self.get_runtime();
-        let len = keys.len();
-        let mut handles = Vec::with_capacity(len);
-        for (key, opts) in keys {
-            let full_key = format!("{}/{}", self.prefix, key);
-            let path = dir.join(key.replace('/', "_"));
-            let s3fs = self.clone();
-            handles.push(runtime.spawn(async move {
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .read(true)
-                    .open(&path)
-                    .map_err(|err| format!("create file {:?} failed {:?}", path, err))?;
-                let object_len = s3fs
-                    .get_object_stream(full_key, key.clone(), opts, &mut file)
-                    .await
-                    .map_err(|err| format!("put {} failed {:?}", &key, err))?;
-                let local_object = LocalObject {
-                    file,
-                    path,
-                    len: object_len,
-                };
-                Ok((key, local_object))
-            }));
+        if keys.len() == 1 {
+            let (key, opts) = keys.into_iter().next().unwrap();
+            let res = runtime.block_on(get_object(key.clone(), opts))?;
+            return Ok(vec![res]);
         }
 
-        let mut objects = vec![];
-        let mut errs: Vec<String> = vec![];
-        for res in runtime.block_on(futures::future::join_all(handles)) {
-            match res.unwrap() {
-                Ok(x) => {
-                    objects.push(x);
-                }
-                Err(err) => {
-                    errs.push(err);
-                }
+        let mut join_set = tokio::task::JoinSet::new();
+        for (key, opts) in keys {
+            join_set.spawn_on(get_object(key, opts), runtime.handle());
+        }
+
+        let task = async move {
+            let mut objects: Vec<(String, Bytes)> = vec![];
+            while let Some(res) = join_set.join_next().await {
+                objects.push(res.expect("task panic")?);
             }
-        }
-        if !errs.is_empty() {
-            return Err(format!("{:?}", errs));
-        }
-        Ok(objects)
+            Ok(objects)
+        };
+        runtime.block_on(task)
     }
 
     fn list_objects(

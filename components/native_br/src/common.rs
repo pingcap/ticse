@@ -14,7 +14,7 @@ use std::{
 };
 
 use bstr::ByteSlice;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chrono::{NaiveTime, Utc};
 use collections::HashMap;
 use engine_traits::{GetObjectOptions, ObjectStorage};
@@ -778,9 +778,8 @@ fn collect_all_chunk_files_stream(
         .map(|key| (key, GetObjectOptions::default()))
         .collect::<Vec<_>>();
 
-    let mut chunks = dfs
-        .get_objects_stream(chunk_keys_with_option, path)
-        .map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
+    let runtime = dfs.get_runtime();
+    let mut chunks = runtime.block_on(get_objects_to_files(dfs, chunk_keys_with_option, path)).map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
 
     chunks.sort_by(|a, b| a.0.cmp(&b.0));
     let chunks_data = chunks
@@ -1433,4 +1432,61 @@ impl WalData {
             }
         })
     }
+}
+
+pub struct LocalObject {
+    pub file: std::fs::File,
+    pub path: std::path::PathBuf,
+    pub len: u64,
+}
+
+pub async fn get_objects_to_files(
+    dfs: &S3Fs,
+    keys: Vec<(String, GetObjectOptions)>,
+    dir: &Path,
+) -> Result<Vec<(String /* key */, LocalObject)>> {
+    let runtime = dfs.get_runtime();
+    let len = keys.len();
+    let mut handles = Vec::with_capacity(len);
+    for (key, opts) in keys {
+        let full_key = format!("{}/{}", dfs.get_prefix(), key);
+        let path = dir.join(key.replace('/', "_"));
+        let s3fs = dfs.clone();
+        handles.push(runtime.spawn(async move {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .read(true)
+                .open(&path)
+                .map_err(|err| format!("create file {:?} failed {:?}", path, err))?;
+            let object_len = s3fs
+                .get_object_to_writer(full_key, key.clone(), opts, &mut file)
+                .await
+                .map_err(|err| format!("put {} failed {:?}", &key, err))?;
+            let local_object = LocalObject {
+                file,
+                path,
+                len: object_len,
+            };
+            Ok((key, local_object))
+        }));
+    }
+
+    let mut objects = vec![];
+    let mut errs: Vec<String> = vec![];
+    for res in runtime.block_on(futures::future::join_all(handles)) {
+        match res.unwrap() {
+            Ok(x) => {
+                objects.push(x);
+            }
+            Err(err) => {
+                errs.push(err);
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(format!("{:?}", errs));
+    }
+    Ok(objects)
 }
