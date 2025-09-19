@@ -1446,7 +1446,8 @@ impl StatusServer {
             ));
         };
         let mut table_key = Vec::new();
-        for &shard_id in ks_shards.iter() {
+        let shards_pinned = ks_shards.pin_owned();
+        for &shard_id in shards_pinned.iter() {
             let Some(shard) = kvengine.get_shard(shard_id) else {
                 continue;
             };

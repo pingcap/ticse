@@ -254,7 +254,9 @@ impl super::Engine {
                 total: 0,
             };
         }
-        keyspace_shard_ids.unwrap().iter().for_each(|shard_id| {
+        let shard_ids = keyspace_shard_ids.unwrap();
+        let shard_ids_pinned = shard_ids.pin();
+        shard_ids_pinned.iter().for_each(|shard_id| {
             if let Some(shard) = self.get_shard(*shard_id) {
                 if shard.overlap_bound(table_bound) {
                     if shard.has_columnar_table(table_id) {
@@ -280,7 +282,8 @@ impl super::Engine {
     pub fn collect_columnar_index_stats(&self, keyspace_id: u32) -> Vec<super::ColumnarIndexStats> {
         let mut res_map = super::ColumnarIndexStatsByTableIndex::default();
         if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
-            shard_ids.iter().for_each(|shard_id| {
+            let shards_pinned = shard_ids.pin();
+            shards_pinned.iter().for_each(|shard_id| {
                 if let Some(shard) = self.get_shard(*shard_id) {
                     if shard.is_active() {
                         res_map.merge_from(shard.collect_columnar_index_stats());

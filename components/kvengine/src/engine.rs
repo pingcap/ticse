@@ -20,7 +20,7 @@ use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
-use dashmap::{mapref::entry::Entry, DashMap};
+use dashmap::DashMap;
 use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
@@ -140,7 +140,7 @@ impl Engine {
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: papaya::HashMap::new(),
-            keyspace_shards: DashMap::new(),
+            keyspace_shards: papaya::HashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
             flush_tx,
@@ -367,7 +367,8 @@ impl Engine {
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
-    pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, HashSet<u64 /* shard id */>>,
+    pub(crate) keyspace_shards:
+        papaya::HashMap<u32 /* keyspace id */, Arc<papaya::HashSet<u64 /* shard id */>>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
@@ -590,13 +591,18 @@ impl EngineCore {
         drop(shards);
         if let Some(shard) = x {
             let keyspace_id = shard.keyspace_id;
-            let shards_entry = self.keyspace_shards.entry(keyspace_id);
-            if let Entry::Occupied(mut entry) = shards_entry {
-                let keyspace_shards = entry.get_mut();
-                keyspace_shards.remove(&shard_id);
-                if keyspace_shards.is_empty() {
-                    entry.remove();
-                }
+            let mut remove = false;
+            let keyspace_pinned = self.keyspace_shards.pin();
+            if let Some(shards_entry) = keyspace_pinned.get(&keyspace_id) {
+                let shards_pinned = shards_entry.pin();
+                shards_pinned.remove(&shard_id);
+                remove = shards_pinned.is_empty();
+            }
+            if remove {
+                let _ = keyspace_pinned.remove_if(&keyspace_id, |_, shards| {
+                    let shards_pinned = shards.pin();
+                    shards_pinned.is_empty()
+                });
             }
             return true;
         }
@@ -620,16 +626,16 @@ impl EngineCore {
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
     // shard in `split` and `ingest`.
     pub fn insert_keyspace_shard(&self, keyspace_id: u32, shard_id: u64) {
-        self.keyspace_shards
-            .entry(keyspace_id)
-            .or_insert_with(HashSet::default)
-            .insert(shard_id);
+        let keyspace_pinned = self.keyspace_shards.pin();
+        let shards =
+            keyspace_pinned.get_or_insert_with(keyspace_id, || Arc::new(papaya::HashSet::new()));
+        let shards_pinned = shards.pin();
+        shards_pinned.insert(shard_id);
     }
 
-    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
-        self.keyspace_shards
-            .get(&keyspace_id)
-            .map(|x| x.iter().cloned().collect())
+    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Arc<papaya::HashSet<u64>>> {
+        let keyspace_pinned = self.keyspace_shards.pin();
+        keyspace_pinned.get(&keyspace_id).cloned()
     }
 
     pub fn get_files_in_blacklist(&self) -> Arc<HashSet<u64>> {

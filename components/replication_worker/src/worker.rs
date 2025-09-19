@@ -823,11 +823,12 @@ impl ReplicationWorker {
         loop {
             let start = Instant::now();
             let keyspace_shards = kv.get_keyspace_shards(keyspace_id).unwrap_or_default();
-            if keyspace_shards.is_empty() {
+            let shards_pinned = keyspace_shards.pin_owned();
+            if shards_pinned.is_empty() {
                 // keyspace shards not found means the keyspace is removed.
                 return;
             }
-            for region_id in keyspace_shards {
+            for &region_id in shards_pinned.iter() {
                 let Some(mut region_local_state) =
                     rfstore::store::load_last_peer_state(&raft, region_id)
                 else {
