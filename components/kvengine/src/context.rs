@@ -10,7 +10,8 @@ use crate::{
     dfs,
     ia::manager::IaManager,
     table::{
-        file::File, schema_file::SchemaFile, sstable::BlockCache, vector_index::VectorIndexCache,
+        columnar::ColumnarFileCache, file::File, schema_file::SchemaFile, sstable::BlockCache,
+        vector_index::VectorIndexCache,
     },
     txn_chunk_manager::TxnChunkManager,
 };
@@ -21,6 +22,7 @@ pub struct SnapCtx {
     pub master_key: MasterKey,
     pub block_cache: BlockCache,
     pub vector_index_cache: Option<VectorIndexCache>,
+    pub columnar_file_cache: Option<ColumnarFileCache>,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
@@ -45,7 +47,7 @@ pub struct MetaFileCacheWeighter;
 
 impl quick_cache::Weighter<u64, Arc<dyn File>> for MetaFileCacheWeighter {
     fn weight(&self, _: &u64, value: &Arc<dyn File>) -> u64 {
-        value.size() + 8 // 8 bytes for the key
+        value.mem_size() + 8 // 8 bytes for the key
     }
 }
 

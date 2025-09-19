@@ -424,6 +424,7 @@ impl Shard {
                         fm,
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
+                        ctx.columnar_file_cache.clone(),
                         encryption_key.clone(),
                     )?;
                     added_files.insert(*id);
@@ -474,6 +475,7 @@ impl Shard {
                         &fm,
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
+                        ctx.columnar_file_cache.clone(),
                         encryption_key.clone(),
                     )?;
                     if fm.is_schema_file() {
