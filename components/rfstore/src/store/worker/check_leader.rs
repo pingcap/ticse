@@ -6,14 +6,14 @@ use std::{
 };
 
 use fail::fail_point;
-
-use kvproto::kvrpcpb::{LeaderInfo};
+use kvproto::kvrpcpb::LeaderInfo;
 use raftstore::{coprocessor::CoprocessorHost, store::util::RegionReadProgressRegistry};
 use tikv_util::worker::Runnable;
 
 use crate::store::StoreMeta;
 
 pub struct Runner {
+    #[allow(dead_code)]
     store_meta: Arc<Mutex<StoreMeta>>,
     region_read_progress: RegionReadProgressRegistry,
     coprocessor: CoprocessorHost<kvengine::Engine>,
