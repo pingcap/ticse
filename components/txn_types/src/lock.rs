@@ -391,6 +391,21 @@ impl Lock {
         Ok(lock)
     }
 
+    fn parse_header(b: &mut &[u8]) -> Result<(LockType, Vec<u8>, TimeStamp)> {
+        if b.is_empty() {
+            return Err(Error::from(ErrorInner::BadFormatLock));
+        }
+        let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
+        let primary = bytes::decode_compact_bytes(b)?;
+        let ts = number::decode_var_u64(b)?.into();
+        Ok((lock_type, primary, ts))
+    }
+
+    pub fn parse_ts(mut b: &[u8]) -> Option<u64> {
+        let (_, _, ts) = Lock::parse_header(&mut b).ok()?;
+        Some(ts.into_inner())
+    }
+
     pub fn into_lock_info(self, raw_key: Vec<u8>) -> LockInfo {
         let mut info = LockInfo::default();
         info.set_primary_lock(self.primary);

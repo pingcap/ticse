@@ -11,7 +11,9 @@ use std::{
 use cloud_encryption::MasterKey;
 use encryption::DataKeyManager;
 use kvengine::{
-    ia::util::IaConfig, table::vector_index::VectorIndexConfig, txn_chunk_manager::TxnChunkManager,
+    ia::util::IaConfig,
+    table::{columnar::ColumnarFileCacheConfig, vector_index::VectorIndexConfig},
+    txn_chunk_manager::TxnChunkManager,
 };
 use pd_client::{PdClient, RpcClient};
 use tikv_util::lru::LruCache;
@@ -50,6 +52,7 @@ impl RaftStoreProxy {
         data_dir: &PathBuf,
         ia: &IaConfig,
         vector_index: VectorIndexConfig,
+        columnar_file_cache: ColumnarFileCacheConfig,
     ) -> Self {
         RaftStoreProxy {
             status,
@@ -63,6 +66,7 @@ impl RaftStoreProxy {
                 data_dir,
                 ia,
                 vector_index,
+                columnar_file_cache,
             ),
             master_key,
             proxy_config_str,

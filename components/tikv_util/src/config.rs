@@ -23,7 +23,10 @@ use serde::{
 use thiserror::Error;
 
 use super::time::Instant;
-use crate::{slow_log, sys::SysQuota};
+use crate::{
+    slow_log,
+    sys::{disk::get_disks_stats, SysQuota},
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -372,6 +375,16 @@ impl AbsoluteOrPercentSize {
         match self {
             Self::Abs(size) => Ok(size.0),
             Self::Percent(_) => Ok(self.absolute(get_disk_capacity(path)?)),
+        }
+    }
+
+    pub fn as_disks_size(&self, paths: &[PathBuf]) -> std::io::Result<u64> {
+        match self {
+            Self::Abs(size) => Ok(size.0),
+            Self::Percent(_) => {
+                let (total, _) = get_disks_stats(paths)?;
+                Ok(self.absolute(total))
+            }
         }
     }
 }
