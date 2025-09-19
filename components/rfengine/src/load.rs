@@ -8,7 +8,6 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use bytes::Bytes;
 use tikv_util::{info, warn};
 
 use crate::{
@@ -150,43 +149,29 @@ impl RfEngineCore {
         Ok((it.offset, async_offset))
     }
 
-    // `replay_wal_file_from_disk` replay a wal chunk file to rfengine. It's used
-    // for lightweight restoration to recover a `BackupCluster` from an previous
-    // snapshot.
-    pub fn replay_wal_file_from_disk(
-        &self,
-        wal_chunk_path: Vec<PathBuf>,
-        epoch_id: u32,
-        full_restore: bool,
-    ) -> Result<()> {
-        let mut it = WalIterator::new_from_chunks_file(wal_chunk_path, epoch_id);
-        it.iterate_batch(|data, _| {
-            let mut wb = WriteBatch::new();
-            WalIterator::iterate_peer_batch(data, |peer_batch| {
-                wb.peers.insert(peer_batch.peer_id, peer_batch);
-            });
-            if full_restore {
-                self.write(wb).unwrap();
-            } else {
-                // In scene of restore keyspace, we don't persist WAL to avoid unnecessary I/O,
-                // as the rfengine is only used temporarily during the restoration process.
-                self.apply(&mut wb);
-            }
-        })?;
-        Ok(())
-    }
-
     // `replay_wal_file` replay a wal chunk data to rfengine. It's used for
     // lightweight restoration to recover a `BackupCluster` from an previous
     // snapshot.
     pub fn replay_wal_file(
         &self,
-        file_data: Bytes,
+        chunk_mem_reader: Option<Box<dyn std::io::Read>>,
+        chunk_file_paths: Vec<PathBuf>,
         epoch_id: u32,
         end_offset: u64, // u64::MAX means replay all the chunk
         full_restore: bool,
     ) -> Result<()> {
-        let mut it = WalIterator::new_from_chunks(file_data, epoch_id, 0);
+        assert!(chunk_mem_reader.is_some() || !chunk_file_paths.is_empty());
+
+        let mut it = if !chunk_file_paths.is_empty() {
+            WalIterator::new_from_chunks_file_and_extra_chunk(
+                chunk_file_paths,
+                chunk_mem_reader,
+                epoch_id,
+            )
+        } else {
+            WalIterator::new_from_chunks(chunk_mem_reader, epoch_id, 0)
+        };
+
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.
             if offset > end_offset {
@@ -493,13 +478,11 @@ mod tests {
             || {
                 let (cb, fut) = tikv_util::future::paired_future_callback();
                 engine.dump_wal_chunk(epoch, start_off, end_off, cb);
-                let chunks = match futures::executor::block_on(fut).unwrap() {
-                    Ok((chunks, _)) => chunks,
-                    Err(e) => {
-                        info!("dump wal chunk failed: {:?}", e);
-                        return false;
-                    }
-                };
+                let chunks = futures::executor::block_on(fut)
+                    .unwrap()
+                    .inspect_err(|e| info!("dump wal chunk failed: {:?}", e))
+                    .ok()
+                    .map(|(chunks, _)| Box::new(chunks.reader()) as Box<dyn std::io::Read>);
                 let mut async_it = WalIterator::new_from_chunks(chunks, epoch, 0);
                 if let Err(e) = async_it.iterate_batch(|_, _| {
                     // Do nothing but verify checksum.

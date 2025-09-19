@@ -73,25 +73,33 @@ impl WalIterator {
         }
     }
 
-    pub fn new_from_chunks_file(files: Vec<PathBuf>, epoch_id: u32) -> Self {
+    pub fn new_from_chunks_file_and_extra_chunk(
+        files: Vec<PathBuf>,
+        extra_chunk: Option<Box<dyn Read>>,
+        epoch_id: u32,
+    ) -> Self {
         Self {
             dir: PathBuf::new(),
             chunks_file: files,
             epoch_id,
             buf: BytesMut::new(),
             offset: 0,
-            in_mem_reader: None,
+            in_mem_reader: extra_chunk,
         }
     }
 
-    pub fn new_from_chunks(file_data: Bytes, epoch_id: u32, offset: u64) -> Self {
+    pub fn new_from_chunks(
+        chunks_reader: Option<Box<dyn Read>>,
+        epoch_id: u32,
+        offset: u64,
+    ) -> Self {
         Self {
             dir: PathBuf::new(),
             chunks_file: vec![],
             epoch_id,
             buf: BytesMut::new(),
             offset,
-            in_mem_reader: Some(Box::new(file_data.reader())),
+            in_mem_reader: chunks_reader,
         }
     }
 
@@ -112,9 +120,13 @@ impl WalIterator {
     where
         F: FnMut(Bytes, u64),
     {
-        let mut buf_reader: Box<dyn Read> = if self.in_mem_iterator() {
-            self.in_mem_reader.take().unwrap()
-        } else if !self.chunks_file.is_empty() {
+        let mut buf_reader: Box<dyn Read> = if !self.chunks_file.is_empty() {
+            // chain all chunk files and combine the last chunk(if have) into one reader.
+            let extra = if self.in_mem_iterator() {
+                self.in_mem_reader.take().unwrap()
+            } else {
+                Box::new(std::io::empty())
+            };
             let mut it = self.chunks_file.clone().into_iter();
 
             let first_path = it
@@ -123,10 +135,18 @@ impl WalIterator {
 
             let first = open_file_with_decompression(&first_path)?;
 
-            it.fold(first as Box<dyn Read>, |acc, p| {
-                let r = open_file_with_decompression(&p).expect("failed to open chunk");
-                Box::new(acc.chain(r)) as Box<dyn Read>
-            })
+            Box::new(
+                it.fold(first as Box<dyn Read>, |acc, p| {
+                    let r = open_file_with_decompression(&p).expect("failed to open chunk");
+                    Box::new(acc.chain(r)) as Box<dyn Read>
+                })
+                .chain(extra),
+            ) as Box<dyn Read>
+        } else if self.in_mem_iterator() {
+            // the chunk files has been combine outside, just take it
+            // Note: This method may cause OOM, if load all chunks into Memory when doing
+            // restore with to many stores.
+            self.in_mem_reader.take().unwrap()
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
             let fd = fs::File::open(filename)?;

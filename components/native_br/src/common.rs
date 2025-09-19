@@ -867,22 +867,32 @@ fn replay_wal_chunks_from_disk(
     tag: &str,
     ctx: &ReplayWalLogsContext<'_>,
     chunks_file_path: Vec<PathBuf>,
-    last_chunk: Option<Bytes>,
+    mut last_chunk: Option<Bytes>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
 ) -> Result<()> {
     let files_len = chunks_file_path.len();
     let t0 = std::time::Instant::now();
+    let extra_chunk = if backup_epoch == epoch_id {
+        last_chunk
+            .take()
+            .map(|b| Box::new(b.reader()) as Box<dyn std::io::Read>)
+    } else {
+        None
+    };
 
     if files_len > 0 {
         info!(
             "{} replay {} WAL chunk file(s) for epoch {} from disk...",
             tag, files_len, epoch_id
         );
-        ctx.rf_engine.replay_wal_file_from_disk(
+
+        ctx.rf_engine.replay_wal_file(
+            extra_chunk,
             chunks_file_path.clone(),
             epoch_id,
+            backup_offset,
             ctx.full_restore,
         )?;
         info!(
@@ -894,20 +904,20 @@ fn replay_wal_chunks_from_disk(
         );
     } else {
         info!("{} no WAL chunk files on disk for epoch {}", tag, epoch_id);
-    }
-
-    if backup_epoch == epoch_id {
-        if let Some(chunk) = last_chunk {
-            let t1 = std::time::Instant::now();
-            ctx.rf_engine
-                .replay_wal_file(chunk, epoch_id, backup_offset, ctx.full_restore)?;
-            info!(
-                "{} appended last in-memory chunk for epoch {} in {:?}",
-                tag,
-                epoch_id,
-                t1.elapsed()
-            );
-        }
+        let t1 = std::time::Instant::now();
+        ctx.rf_engine.replay_wal_file(
+            extra_chunk,
+            vec![],
+            epoch_id,
+            backup_offset,
+            ctx.full_restore,
+        )?;
+        info!(
+            "{} done replaying last in-memory chunk for epoch {} in {:?}",
+            tag,
+            epoch_id,
+            t1.elapsed()
+        );
     }
 
     if files_len > 0 {
@@ -986,8 +996,14 @@ fn replay_wal_chunks(
         epoch_wal.len(),
         end_offset
     );
-    ctx.rf_engine
-        .replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, ctx.full_restore)?;
+    let chunks_mem_reader = Some(Box::new(epoch_wal.freeze().reader()) as Box<dyn std::io::Read>);
+    ctx.rf_engine.replay_wal_file(
+        chunks_mem_reader,
+        vec![],
+        epoch_id,
+        end_offset,
+        ctx.full_restore,
+    )?;
 
     Ok(())
 }
