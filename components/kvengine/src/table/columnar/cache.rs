@@ -3,6 +3,7 @@
 use std::{ops::Deref, sync::Arc};
 
 use quick_cache::sync::Cache;
+use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::table::columnar::ColumnarFile;
 
@@ -39,5 +40,22 @@ impl quick_cache::Weighter<u64, ColumnarFile> for ColumnarFileCacheWeighter {
     fn weight(&self, _: &u64, file: &ColumnarFile) -> u64 {
         // NOTE: The mem_size is not accurate.
         file.mem_size()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ColumnarFileCacheConfig {
+    pub cache_size: usize,
+    pub cache_cap: AbsoluteOrPercentSize,
+}
+
+impl Default for ColumnarFileCacheConfig {
+    fn default() -> Self {
+        Self {
+            cache_size: 4096,
+            cache_cap: AbsoluteOrPercentSize::Percent(10.0),
+        }
     }
 }
