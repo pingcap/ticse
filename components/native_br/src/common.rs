@@ -874,12 +874,15 @@ fn replay_wal_chunks_from_disk(
 ) -> Result<()> {
     let files_len = chunks_file_path.len();
     let t0 = std::time::Instant::now();
-    let extra_chunk = if backup_epoch == epoch_id {
-        last_chunk
-            .take()
-            .map(|b| Box::new(b.reader()) as Box<dyn std::io::Read>)
+    let (extra_chunk, end_offset) = if backup_epoch == epoch_id {
+        (
+            last_chunk
+                .take()
+                .map(|b| Box::new(b.reader()) as Box<dyn std::io::Read>),
+            backup_offset,
+        )
     } else {
-        None
+        (None, u64::MAX)
     };
 
     if files_len > 0 {
@@ -892,7 +895,7 @@ fn replay_wal_chunks_from_disk(
             extra_chunk,
             chunks_file_path.clone(),
             epoch_id,
-            backup_offset,
+            end_offset,
             ctx.full_restore,
         )?;
         info!(
@@ -909,7 +912,7 @@ fn replay_wal_chunks_from_disk(
             extra_chunk,
             vec![],
             epoch_id,
-            backup_offset,
+            end_offset,
             ctx.full_restore,
         )?;
         info!(
