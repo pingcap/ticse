@@ -280,6 +280,9 @@ pub struct ProxyConfig {
     pub blacklist_file: String,
 
     #[online_config(skip)]
+    pub thread_count: usize,
+
+    #[online_config(skip)]
     pub ia: IaConfig,
 
     #[online_config(skip)]
@@ -327,6 +330,7 @@ impl Default for ProxyConfig {
             vector_index: VectorIndexConfig::default(),
             columnar_file_cache: ColumnarFileCacheConfig::default(),
             blacklist_file: "".to_owned(),
+            thread_count: 16,
             ia,
             init_only: false,
         }

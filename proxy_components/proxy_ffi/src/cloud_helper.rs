@@ -227,6 +227,7 @@ impl CloudHelper {
         txn_chunk_mgr: TxnChunkManager,
         pd_client: Option<Arc<dyn PdClient>>,
         data_dir: &PathBuf,
+        thread_count: usize,
         ia: &IaConfig,
         vector_index_config: VectorIndexConfig,
         columnar_file_cache_config: ColumnarFileCacheConfig,
@@ -234,7 +235,7 @@ impl CloudHelper {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name("cloud_helper")
-                .worker_threads(8)
+                .worker_threads(thread_count)
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -244,10 +245,11 @@ impl CloudHelper {
         let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), Arc::new(dir));
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
-        let columnar_file_cache = ColumnarFileCache::new(
-            columnar_file_cache_config.cache_size,
-            columnar_file_cache_config.cache_cap.as_memory_size(),
-        );
+        let cache_cap = columnar_file_cache_config.cache_cap.as_memory_size();
+        let columnar_file_cache =
+            ColumnarFileCache::new(columnar_file_cache_config.cache_size, cache_cap);
+        // Use the same cache capacity for meta file cache.
+        let meta_file_cache = new_meta_file_cache(cache_cap);
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
 
         // Create a long-lived HTTP client for connection reuse
@@ -255,11 +257,6 @@ impl CloudHelper {
             let security_mgr = pd_client.as_ref().unwrap().get_security_mgr();
             security_mgr.http_client(hyper::Client::builder()).unwrap()
         };
-
-        // NOTE: mem_cap is set to 20% of total memory by default, we use 1/8 of it for
-        // meta file cache.
-        let meta_file_cache_size = ia.mem_cap.as_memory_size() / 8;
-        let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
 
         Self {
             dfs: dfs.clone(),
