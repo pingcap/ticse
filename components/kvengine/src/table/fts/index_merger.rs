@@ -15,21 +15,25 @@ pub struct SortedPkResult {
 /// Merged PK data, including version information
 #[derive(Debug)]
 pub enum MergedPks {
-    Integer(Vec<(i64, u64)>),      // (pk, version)
-    CommonPk(Vec<(Vec<u8>, u64)>), // (pk, version)
+    Integer(Vec<(i64, u64)>), // (pk, version)
+    CommonPk {
+        data: Vec<u8>,       // All consecutive bytes of PK
+        offsets: Vec<usize>, // The starting offset of each PK
+        versions: Vec<u64>,  // Corresponding version
+    },
 }
 
 /// Supported PK types, including version information
 #[derive(Debug)]
 pub enum PkType<'a> {
     Integer {
-        pks: &'a [&'a Vec<i64>],
-        versions: &'a [&'a Vec<u64>],
+        pks: &'a [&'a [i64]],
+        versions: &'a [&'a [u64]],
     },
     CommonPk {
-        pks: &'a [&'a Vec<u8>],
-        versions: &'a [&'a Vec<u64>],
-        pk_common_offsets: &'a [&'a Vec<u64>],
+        pks: &'a [&'a [u8]],
+        versions: &'a [&'a [u64]],
+        pk_common_offsets: &'a [&'a [u64]],
     },
 }
 
@@ -268,8 +272,8 @@ pub fn sort_pks(pk_type: PkType<'_>, indexes: &[&Index]) -> tantivy::Result<Sort
 
 /// Multi-way merge for integer PKs using iterators
 fn merge_integer_pks(
-    pks: &[&Vec<i64>],
-    versions: &[&Vec<u64>],
+    pks: &[&[i64]],
+    versions: &[&[u64]],
     segments_per_index: &[usize],
 ) -> tantivy::Result<SortedPkResult> {
     if pks.len() != versions.len() {
@@ -306,9 +310,9 @@ fn merge_integer_pks(
 
 /// Multi-way merge for common PKs using iterators
 fn merge_common_pks(
-    pks: &[&Vec<u8>],
-    versions: &[&Vec<u64>],
-    pk_common_offsets: &[&Vec<u64>],
+    pks: &[&[u8]],
+    versions: &[&[u64]],
+    pk_common_offsets: &[&[u64]],
     segments_per_index: &[usize],
 ) -> tantivy::Result<SortedPkResult> {
     if pks.len() != versions.len() || pks.len() != pk_common_offsets.len() {
@@ -336,15 +340,24 @@ fn merge_common_pks(
     let merged_entries = merge_common_iterators(iterators)?;
 
     // Build result
-    let merged_pks = merged_entries
-        .iter()
-        .map(|(pk, version, ..)| (pk.clone(), *version))
-        .collect();
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    let mut versions = Vec::new();
+
+    for (pk, version, ..) in &merged_entries {
+        offsets.push(data.len());
+        data.extend_from_slice(pk);
+        versions.push(*version);
+    }
 
     let doc_mapping = build_doc_mapping_from_sorted_entries(&merged_entries, segments_per_index);
 
     Ok(SortedPkResult {
-        merged_pks: MergedPks::CommonPk(merged_pks),
+        merged_pks: MergedPks::CommonPk {
+            data,
+            offsets,
+            versions,
+        },
         doc_mapping,
     })
 }
@@ -751,13 +764,15 @@ mod tests {
         // Use the simplified API with external doc_mapping
         let indexes = [&index1, &index2];
 
-        let versions = [&version1, &version2];
         let pks1: Vec<i64> = index1_data.iter().map(|&(pk, _)| pk).collect();
         let pks2: Vec<i64> = index2_data.iter().map(|&(pk, _)| pk).collect();
 
+        let pks_slices = [pks1.as_slice(), pks2.as_slice()];
+        let versions_slices = [version1.as_slice(), version2.as_slice()];
+
         let pk_type = PkType::Integer {
-            pks: &[&pks1, &pks2],
-            versions: &versions,
+            pks: &pks_slices,
+            versions: &versions_slices,
         };
         let sorted_result = sort_pks(pk_type, &indexes)?;
 
@@ -842,8 +857,6 @@ mod tests {
         // Use the simplified API with external doc_mapping
         let indexes = [&index1, &index2];
 
-        let versions = [&version1, &version2];
-
         let mut serialized_pks1 = Vec::new();
         serialized_pks1.extend_from_slice(b"common_pk_1"); // 0..11
         serialized_pks1.extend_from_slice(b"common_pk_3"); // 11..22
@@ -856,10 +869,14 @@ mod tests {
         serialized_pks2.extend_from_slice(b"common_pk_6"); // 22..33
         let pks_offset2: Vec<u64> = vec![0, 11, 22, 33];
 
+        let pks_slices = [serialized_pks1.as_slice(), serialized_pks2.as_slice()];
+        let versions_slices = [version1.as_slice(), version2.as_slice()];
+        let offsets_slices = [pks_offset1.as_slice(), pks_offset2.as_slice()];
+
         let pk_type = PkType::CommonPk {
-            pks: &[&serialized_pks1, &serialized_pks2],
-            versions: &versions,
-            pk_common_offsets: &[&pks_offset1, &pks_offset2],
+            pks: &pks_slices,
+            versions: &versions_slices,
+            pk_common_offsets: &offsets_slices,
         };
 
         let sorted_result = sort_pks(pk_type, &indexes)?;
