@@ -89,7 +89,9 @@ pub(crate) struct CompactWorker {
     // track the number of pending compaction tasks with cached WriteBatch
     // to control the memory usage of cached WriteBatch.
     pending_compact_wb_count: Arc<AtomicUsize>,
-
+    // Size limit (bytes) for splitting rlog files during WAL
+    // compaction.
+    rlog_file_size: u32,
     // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
     peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
 }
@@ -106,6 +108,7 @@ impl CompactWorker {
         rate_limiter: Arc<IoRateLimiter>,
         sync_concurrency: usize,
         pending_compact_wb_count: Arc<AtomicUsize>,
+        rlog_file_size: u32,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
@@ -134,6 +137,7 @@ impl CompactWorker {
             sync_concurrency,
             files_to_sync: vec![],
             pending_compact_wb_count,
+            rlog_file_size,
             peer_rlog_files,
         }
     }
@@ -308,7 +312,7 @@ impl CompactWorker {
             }
             peer_batch.truncate(peer_batch.truncated_idx);
             if !peer_batch.raft_logs.is_empty() {
-                let files = self.write_raft_log_files(peer_batch, epoch_id, None)?;
+                let files = self.write_raft_log_files(peer_batch, epoch_id)?;
                 for (file, is_cached) in files {
                     peer_meta_pb.mut_files().push(file);
                     generated_files += 1;
@@ -345,16 +349,10 @@ impl CompactWorker {
 
     // rfenginepb::RaftLogFile format: RlogHeader + [endoffset] +
     // [RaftLogOp + checksum]
-    //
-    // `size_limit_per_file` sets the maximum size (in bytes) of the
-    // rlog data section. If `None` is provided, it defaults to
-    // `u32::MAX`. This limit exists because rlog offsets are stored as
-    // `u32`, so the data section must not exceed `u32::MAX`.
     fn write_raft_log_files(
         &mut self,
         peer_batch: PeerBatch,
         epoch_id: u32,
-        size_limit_per_file: Option<u32>,
     ) -> Result<Vec<(rfenginepb::RaftLogFile, bool /* is_cached */)>> {
         let PeerBatch {
             peer_id, raft_logs, ..
@@ -363,7 +361,6 @@ impl CompactWorker {
         let mut i = 0;
         // Split raft logs into multiple files if the raft log offset
         // exceeds size limit.
-        let size_limit_per_file = size_limit_per_file.unwrap_or(u32::MAX);
         while i < raft_logs.len() {
             let mut count = 0;
             let mut log_end_off: u32 = 0;
@@ -371,7 +368,7 @@ impl CompactWorker {
                 let op = &raft_logs[i + count];
                 let size = (op.encoded_len() as u32) + 4 /* checksum */;
                 if let Some(new_off) = log_end_off.checked_add(size)
-                    && new_off <= size_limit_per_file
+                    && new_off <= self.rlog_file_size
                 {
                     log_end_off = new_off;
                     count += 1;
@@ -380,12 +377,12 @@ impl CompactWorker {
                 }
             }
             if count == 0 {
-                // Even one raft log is larger than `size_limit_per_file`.
-                return Err(Error::Other(format!(
-                    "single raft log entry size {} > size_limit_per_file {}",
-                    raft_logs[i].encoded_len(),
-                    size_limit_per_file
-                )));
+                // If even one entry would exceeds `rlog_file_size`,
+                // allow at least one raft log. In practice this case
+                // should not occur, since a raft entry is capped by
+                // `raft_entry_max_size` (default 8MB) and the
+                // configured `rlog_file_size` should be >= 16MB.
+                count = 1;
             }
             let (meta, is_cached) =
                 self.write_raft_log_file(peer_id, epoch_id, &raft_logs, i, count)?;
@@ -1297,6 +1294,7 @@ mod tests {
             rate_limiter,
             1,
             Arc::new(AtomicUsize::default()),
+            u32::MAX,
             Arc::new(ArcSwap::default()),
         );
         worker.rlog_cache = if with_cache {
@@ -1421,9 +1419,7 @@ mod tests {
             raft_logs.append(op);
         }
         let rlog_epoch = 3;
-        let files = worker
-            .write_raft_log_files(peer_batch, rlog_epoch, None)
-            .unwrap();
+        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
         assert!(files.len() == 1);
         let (file, is_cached) = files.into_iter().next().unwrap();
         assert!(file.last_term == last_index as u32);
@@ -1455,6 +1451,7 @@ mod tests {
             rate_limiter,
             1,
             Arc::new(AtomicUsize::default()),
+            u32::MAX,
             Arc::new(ArcSwap::default()),
         );
         worker.rlog_cache = if with_cache {
@@ -1608,6 +1605,7 @@ mod tests {
             rate_limiter,
             1,
             Arc::new(AtomicUsize::default()),
+            u32::MAX,
             Arc::new(ArcSwap::default()),
         );
 
@@ -1682,6 +1680,7 @@ mod tests {
             Arc::new(IoRateLimiter::new_for_test()),
             1,
             Arc::new(AtomicUsize::default()),
+            10 * 1024, // rlog_file_size: 10KB
             Arc::new(ArcSwap::default()),
         );
 
@@ -1697,9 +1696,7 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
         }
         let rlog_epoch = 3;
-        let files = worker
-            .write_raft_log_files(peer_batch, rlog_epoch, Some(10 * 1024) /* 10KB */)
-            .unwrap();
+        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
         // Check that there should be 3 rlog files, each with 10 entries.
         assert_eq!(files.len(), 3);
         for (i, (file, _)) in files.iter().enumerate() {
@@ -1717,10 +1714,9 @@ mod tests {
             term: 1,
             e_type: 1,
             context: 2,
-            data: "a".repeat(1000).into(), // 1000 bytes
+            data: "a".repeat(20 * 1024).into(), // 20KB
         });
-        worker
-            .write_raft_log_files(peer_batch, rlog_epoch, Some(512) /* 512B */)
-            .unwrap_err();
+        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        assert_eq!(files.len(), 1);
     }
 }
