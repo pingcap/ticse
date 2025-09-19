@@ -99,26 +99,12 @@ pub struct ListObjectContent {
     pub size: u64, // in bytes.
 }
 
-pub struct LocalObject {
-    pub file: std::fs::File,
-    pub path: std::path::PathBuf,
-    pub len: u64,
-}
-
 pub trait ObjectStorage: Sync + Send {
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String>;
-
     fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
-    ) -> std::result::Result<Vec<(String /* key */, Bytes)>, String>;
-
-    fn get_objects_stream(
-        &self,
-        keys: Vec<(String, GetObjectOptions)>,
-        dir: &std::path::Path,
-    ) -> std::result::Result<Vec<(String /* key */, LocalObject)>, String>;
-
+    ) -> std::result::Result<Vec<(String, Bytes)>, String>;
     fn list_objects(
         &self,
         start_after: &str, // The key to start after when listing objects (exclusive).
