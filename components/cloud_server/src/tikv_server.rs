@@ -59,11 +59,13 @@ use raftstore::{
     RegionInfoAccessor,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
+#[cfg(feature = "testexport")]
+use rfstore::store::Transport;
 use rfstore::{
     store::{
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE, BlackList, CheckLeaderRunner, Engines,
         LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg,
-        Transport, PENDING_MSG_CAP,
+        PENDING_MSG_CAP,
     },
     CdcRaftRouter, RaftRouter, ServerRaftStoreRouter,
 };
@@ -85,6 +87,8 @@ use tikv::{
     tikv_build_version,
 };
 use tikv_kv::Engine;
+#[cfg(feature = "testexport")]
+use tikv_util::worker::Scheduler;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
@@ -100,7 +104,7 @@ use tikv_util::{
     },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
-    worker::{Builder as WorkerBuilder, LazyWorker, Scheduler, Worker},
+    worker::{Builder as WorkerBuilder, LazyWorker, Worker},
     PANIC_REGION_FILE_PREFIX,
 };
 use tokio::runtime::Builder;
@@ -889,7 +893,7 @@ impl TikvServer {
             .register_consistency_check_observer(100, observer);
 
         #[cfg(not(feature = "testexport"))]
-        let transport = server.transport();
+        let transport = Box::new(server.transport());
         #[cfg(feature = "testexport")]
         let transport = if let Some(ot) = self.test_export.override_transport.take() {
             ot(server.transport())
@@ -910,6 +914,7 @@ impl TikvServer {
         initial_metric(&self.config.metric);
 
         // Start CDC.
+        #[allow(unused_mut)]
         let mut cdc_endpoint = cdc::Endpoint::new(
             self.config.server.cluster_id,
             &self.config.cdc,
