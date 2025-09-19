@@ -553,6 +553,24 @@ impl StatusServer {
         }
     }
 
+    async fn handle_kvengine(
+        path: &str,
+        req: Request<Body>,
+        ctx: &Arc<StatusContext>,
+    ) -> hyper::Result<Response<Body>> {
+        if path.starts_with("/kvengine/snapshot/") {
+            Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
+        } else if path.starts_with("/kvengine/columnar_status") {
+            Self::collect_columnar_status(req, &ctx.kvengine).await
+        } else if path.starts_with("/kvengine/columnar_index_stats") {
+            Self::collect_columnar_index_stats(req, &ctx.kvengine).await
+        } else if path.starts_with("/kvengine/meta/") {
+            Self::dump_kvengine_meta(req, &ctx.kvengine).await
+        } else {
+            Self::dump_kvengine_stats(req, &ctx.kvengine).await
+        }
+    }
+
     // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
     // Collect the columnar replica status of the table
     async fn collect_columnar_status(
@@ -2497,6 +2515,7 @@ impl StatusServer {
                             ));
                         }
 
+                        let thread_pool = ctx.thread_pool.clone();
                         match (method, path.as_ref()) {
                             (Method::GET, "/metrics") => {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
@@ -2566,17 +2585,11 @@ impl StatusServer {
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
-                                let res = if path.starts_with("/kvengine/snapshot/") {
-                                    Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
-                                } else if path.starts_with("/kvengine/columnar_status") {
-                                    Self::collect_columnar_status(req, &ctx.kvengine).await
-                                } else if path.starts_with("/kvengine/columnar_index_stats") {
-                                    Self::collect_columnar_index_stats(req, &ctx.kvengine).await
-                                } else if path.starts_with("/kvengine/meta/") {
-                                    Self::dump_kvengine_meta(req, &ctx.kvengine).await
-                                } else {
-                                    Self::dump_kvengine_stats(req, &ctx.kvengine).await
-                                };
+                                let path = path.to_string();
+                                let ctx = ctx.clone();
+                                let res = thread_pool.spawn(tikv_util::init_task_local(async move {
+                                    Self::handle_kvengine(&path, req, &ctx).await
+                                })).await.expect("task panic");
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .kvengine
                                     .observe(start.saturating_elapsed().as_secs_f64());
