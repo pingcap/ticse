@@ -114,6 +114,9 @@ pub struct S3FsCore {
     prefix: String,
     runtime: tokio::runtime::Runtime,
     virtual_host: bool,
+    // `rusoto` uses https by default, but cse uses http as default protocol.
+    // this marker indicates the original endpoint has no protocol hence http should be used.
+    use_http: bool,
 }
 
 impl S3FsCore {
@@ -128,7 +131,7 @@ impl S3FsCore {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
         let endpoint = if endpoint.is_empty() {
-            format!("https://s3.{}.amazonaws.com", region.as_str())
+            format!("http://s3.{}.amazonaws.com", region.as_str())
         } else {
             endpoint
         };
@@ -184,6 +187,7 @@ impl S3FsCore {
         if prefix.is_empty() {
             prefix.push_str("default")
         }
+        let use_http = !endpoint.starts_with("https://");
         let no_schema_endpoint = endpoint
             .find("://")
             .map(|p| &endpoint[p + 3..])
@@ -208,6 +212,7 @@ impl S3FsCore {
             prefix,
             runtime,
             virtual_host,
+            use_http,
         }
     }
 
@@ -232,6 +237,9 @@ impl S3FsCore {
             FileType::VectorIndex => {
                 format!("vec/{:02x}/{:016x}.vec", idx, file_id)
             }
+            FileType::EncryptionDict => {
+                format!("encryption/{:02x}/{:016x}.dict", idx, file_id)
+            }
         }
     }
 
@@ -255,6 +263,12 @@ impl S3FsCore {
             }
             FileType::VectorIndex => {
                 format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
+            }
+            FileType::EncryptionDict => {
+                format!(
+                    "{}/encryption/{:02x}/{:016x}.dict",
+                    self.prefix, idx, file_id
+                )
             }
         }
     }
@@ -620,7 +634,9 @@ impl S3FsCore {
             format!("/{}/{}", &self.bucket, key)
         };
         let mut req = SignedRequest::new(method, "s3", &self.region, &path);
-        req.scheme = Some("http".to_string());
+        if self.use_http {
+            req.scheme = Some("http".to_string());
+        }
         req
     }
 
