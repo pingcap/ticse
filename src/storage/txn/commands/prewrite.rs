@@ -830,6 +830,10 @@ impl PrewriteKind for Optimistic {
         snapshot: &impl Snapshot,
         context: &mut WriteContext<'_, impl LockManager>,
     ) -> Result<()> {
+        // Bulk range optimization: if there are many mutations and no data exists
+        // in the key range, we can skip constraint checking for all of them.
+        // NOTE: This optimization may need re-evaluation in CSE architecture due to
+        // differences in storage layout compared to TiKV.
         if mutations.len() > FORWARD_MIN_MUTATIONS_NUM {
             mutations.sort_by(|a, b| a.key().cmp(b.key()));
             let left_key = mutations.first().unwrap().key();
