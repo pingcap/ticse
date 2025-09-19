@@ -561,19 +561,19 @@ impl StatusServer {
         if path.starts_with("/kvengine/snapshot/") {
             Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
         } else if path.starts_with("/kvengine/columnar_status") {
-            Self::collect_columnar_status(req, &ctx.kvengine).await
+            Self::collect_columnar_status(req, &ctx.kvengine)
         } else if path.starts_with("/kvengine/columnar_index_stats") {
-            Self::collect_columnar_index_stats(req, &ctx.kvengine).await
+            Self::collect_columnar_index_stats(req, &ctx.kvengine)
         } else if path.starts_with("/kvengine/meta/") {
-            Self::dump_kvengine_meta(req, &ctx.kvengine).await
+            Self::dump_kvengine_meta(req, &ctx.kvengine)
         } else {
-            Self::dump_kvengine_stats(req, &ctx.kvengine).await
+            Self::dump_kvengine_stats(req, &ctx.kvengine)
         }
     }
 
     // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
     // Collect the columnar replica status of the table
-    async fn collect_columnar_status(
+    fn collect_columnar_status(
         req: Request<Body>,
         engine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
@@ -613,7 +613,7 @@ impl StatusServer {
     /// URI: /kvengine/columnar_index_stats?keyspace_id=xxx
     /// Returns the columnar index coverage statistics for all tables and
     /// indexes in the keyspace
-    async fn collect_columnar_index_stats(
+    fn collect_columnar_index_stats(
         req: Request<Body>,
         engine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
@@ -815,7 +815,7 @@ impl StatusServer {
         })
     }
 
-    async fn dump_kvengine_meta(
+    fn dump_kvengine_meta(
         req: Request<Body>,
         engine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
@@ -839,7 +839,7 @@ impl StatusServer {
         Ok(Response::builder().body(Body::from(meta_bin)).unwrap())
     }
 
-    async fn dump_kvengine_stats(
+    fn dump_kvengine_stats(
         req: Request<Body>,
         engine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
