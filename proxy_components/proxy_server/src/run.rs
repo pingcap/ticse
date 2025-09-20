@@ -55,7 +55,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
 use kvengine::{
-    dfs::{DFSConnOptions, Dfs},
+    dfs::DFSConnOptions,
     table::sstable::BlockCache,
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
 };
@@ -78,9 +78,7 @@ use raftstore::{
         SplitCheckRunner, SplitConfigManager, StoreMetaDelegate,
     },
 };
-use resource_control::{
-    ResourceGroupManager, ResourceManagerService, MIN_PRIORITY_UPDATE_INTERVAL,
-};
+use resource_control::ResourceGroupManager;
 use security::SecurityManager;
 use server::{memory::*, raft_engine_switch::*};
 use tikv::{
@@ -116,7 +114,6 @@ use tikv_util::{
     thread_group::GroupProperties,
     time::{Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Scheduler, Worker},
-    yatp_pool::CleanupMethod,
     Either,
 };
 use tokio::runtime::Builder;
@@ -157,7 +154,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     let master_key = runtime.block_on(security_config.new_master_key());
 
     let txn_chunk_mgr = TxnChunkManager::new(
-        None,
+        vec![],
         tikv.dfs.clone(),
         BlockCache::None,
         None,
@@ -182,6 +179,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         &tikv.store_path,
         &proxy_config.ia,
         proxy_config.vector_index.clone(),
+        proxy_config.columnar_file_cache.clone(),
     );
 
     let proxy_ref = &proxy;
@@ -307,7 +305,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
     let runtime = tikv.dfs.get_runtime();
 
     let txn_chunk_mgr = TxnChunkManager::new(
-        None,
+        vec![],
         tikv.dfs.clone(),
         BlockCache::None,
         None,
@@ -329,6 +327,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         &tikv.store_path,
         &tikv.proxy_config.ia,
         tikv.proxy_config.vector_index.clone(),
+        tikv.proxy_config.columnar_file_cache.clone(),
     );
 
     let proxy_ref = &proxy;

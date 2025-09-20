@@ -21,10 +21,10 @@ use kvengine::{
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
-            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            filter::TableScanCtx, Block, ColumnarFileCache, ColumnarFileCacheConfig,
+            ColumnarFilterReader, ColumnarMvccReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
-        file::FdCache,
+        file::{FdCache, File},
         is_deleted,
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::BlockCache,
@@ -60,6 +60,7 @@ use tikv_util::{
     },
     error, info,
     memory::MemoryLimiter,
+    sys::SysQuota,
     time::Instant,
     warn,
 };
@@ -212,8 +213,9 @@ pub struct CloudHelper {
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
+    columnar_file_cache: ColumnarFileCache,
     snapshot_cache: SnapCache,
-    meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
+    meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
     ia_ctx: IaCtx,
@@ -228,20 +230,27 @@ impl CloudHelper {
         data_dir: &PathBuf,
         ia: &IaConfig,
         vector_index_config: VectorIndexConfig,
+        columnar_file_cache_config: ColumnarFileCacheConfig,
     ) -> Self {
+        let thread_count = std::cmp::max(4, (SysQuota::cpu_cores_quota() * 7.0 / 8.0) as usize);
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name("cloud_helper")
-                .worker_threads(8)
+                .worker_threads(thread_count)
                 .enable_all()
                 .build()
                 .unwrap(),
         );
-        let local_path = Arc::new(data_dir.join("ia"));
-        let ia_mgr = build_ia_mgr(dfs.clone(), runtime.clone(), local_path.clone(), ia);
-        let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), local_path);
+        let dir = vec![data_dir.join("ia")];
+        let ia_mgr = build_ia_mgr(dfs.clone(), runtime.clone(), dir.clone(), ia);
+        let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), Arc::new(dir));
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
+        let cache_cap = columnar_file_cache_config.cache_cap.as_memory_size();
+        let columnar_file_cache =
+            ColumnarFileCache::new(columnar_file_cache_config.cache_size, cache_cap);
+        // Use the same cache capacity for meta file cache.
+        let meta_file_cache = new_meta_file_cache(cache_cap);
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
 
         // Create a long-lived HTTP client for connection reuse
@@ -250,17 +259,13 @@ impl CloudHelper {
             security_mgr.http_client(hyper::Client::builder()).unwrap()
         };
 
-        // NOTE: mem_cap is set to 20% of total memory by default, we use 1/8 of it for
-        // meta file cache.
-        let meta_file_cache_size = ia.mem_cap.as_memory_size() / 8;
-        let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
-
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
+            columnar_file_cache,
             snapshot_cache,
             meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
@@ -308,6 +313,7 @@ impl CloudHelper {
                 master_key: master_key.clone().unwrap(),
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
+                columnar_file_cache: None,
                 meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
@@ -439,6 +445,7 @@ impl CloudHelper {
         let vector_index_cache = self.vector_index_cache.clone();
         let snap_cache = self.snapshot_cache.clone();
         let meta_file_cache = self.meta_file_cache.clone();
+        let columnar_file_cache = self.columnar_file_cache.clone();
         let ranges_clone = ranges.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
@@ -447,6 +454,7 @@ impl CloudHelper {
                 dfs,
                 ia_ctx,
                 vector_index_cache,
+                columnar_file_cache,
                 snap_cache,
                 meta_file_cache,
                 schema_files,
@@ -503,14 +511,16 @@ impl CloudHelper {
 fn build_ia_mgr(
     dfs: Arc<dyn dfs::Dfs>,
     runtime: Arc<tokio::runtime::Runtime>,
-    data_dir: Arc<PathBuf>,
+    data_dirs: Vec<PathBuf>,
     ia: &IaConfig,
 ) -> IaManager {
     // Create the data directory if it doesn't exist.
-    if !data_dir.exists() {
-        std::fs::create_dir_all(data_dir.as_path()).unwrap();
+    for data_dir in data_dirs.iter() {
+        if !data_dir.exists() {
+            std::fs::create_dir_all(data_dir.as_path()).unwrap();
+        }
     }
-    let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
+    let options = ia.to_manager_options(data_dirs).unwrap();
     let handle = runtime.handle().clone();
     let fd_cache = FdCache::new(ia.fd_cache_capacity);
     let mgr = IaManager::new(options, dfs, Some(fd_cache), handle.into()).unwrap();
@@ -523,8 +533,9 @@ async fn request_snapshot_from_leader(
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
+    columnar_file_cache: ColumnarFileCache,
     snap_cache: SnapCache,
-    meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
+    meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
@@ -647,6 +658,7 @@ async fn request_snapshot_from_leader(
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
                     vector_index_cache: Some(vector_index_cache),
+                    columnar_file_cache: Some(columnar_file_cache),
                     meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
