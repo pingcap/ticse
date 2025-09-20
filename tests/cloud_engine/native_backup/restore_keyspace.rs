@@ -1584,7 +1584,7 @@ fn test_restore_keyspace_with_failed_store(
         timeout_fetch_wal: ReadableDuration::secs(1),
         timeout_restore_snapshot: ReadableDuration::secs(3),
         strict_tolerate: true,
-        io_streaming: RestoreConfig::use_io_streaming(),
+        lower_memory: RestoreConfig::use_lower_memory(),
         ..Default::default()
     };
 

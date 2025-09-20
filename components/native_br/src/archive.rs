@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::{Path, PathBuf},
+    path::{PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -21,9 +21,10 @@ use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
 use crate::{
     backup::{backup_file_full_path, IncrementalBackupFile},
     common::{
-        collect_store_wal_rlog_files, create_pd_client, ChunkData, StoreRlog, StoreWalRlog,
-        TableFile, INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        collect_store_wal_rlog_files, create_pd_client, StoreRlog, StoreWalRlog, TableFile,
+        INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
+    wal::WalChunkData,
     error::{Error, Result},
     restore::RestoreConfig,
     restore_keyspace::{BackupCluster, RESTORE_RFENGINE_CONCURRENCY},
@@ -506,10 +507,6 @@ fn write_archive_packages_and_index(
             let cluster_backup_meta = cluster_backup.clone();
             let tx = result_tx.clone();
             let tag = format!("archive:{format_date}:{store_id}");
-            // TODO: fs::create_dir_all
-            let working_dir = Path::new(&config.data_dir)
-                .join(store_id.to_string())
-                .join("wal_logs");
             std::thread::spawn(move || {
                 let store_wal_rlog_files = collect_store_wal_rlog_files(
                     &tag,
@@ -518,7 +515,6 @@ fn write_archive_packages_and_index(
                     &cluster_backup_meta,
                     store_id,
                     config.fetch_wal_timeout,
-                    working_dir,
                 );
                 let _ = tx.send(store_wal_rlog_files);
             });
@@ -839,7 +835,7 @@ pub fn get_archived_wals_from_addresses(
     s3fs: &S3Fs,
     date: &str,
     addrs: Vec<ObjectAddress>,
-) -> Result<Vec<ChunkData>> {
+) -> Result<Vec<WalChunkData>> {
     let runtime = s3fs.get_runtime();
     let addrs_len = addrs.len();
     let mut handles = Vec::with_capacity(addrs_len);
@@ -861,7 +857,8 @@ pub fn get_archived_wals_from_addresses(
     for res in runtime.block_on(futures::future::join_all(handles)) {
         match res.unwrap() {
             Ok(data) => {
-                wal_chunks.push(ChunkData::Bytes(data));
+                // TODO: use `ChunkData::TempFile`.
+                wal_chunks.push(WalChunkData::Bytes(data));
             }
             Err(err) => {
                 errs.push(err);
@@ -878,7 +875,7 @@ pub fn get_archived_wals(
     s3fs: &S3Fs,
     date: &str,
     store_meta: &StoreMeta,
-) -> Result<Vec<(u32, Vec<ChunkData>)>> {
+) -> Result<Vec<(u32, Vec<WalChunkData>)>> {
     let wal_addrs = get_archived_wal_addresses(store_meta)?;
     let mut wals = Vec::with_capacity(wal_addrs.len());
     for (epoch, addrs) in wal_addrs {

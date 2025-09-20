@@ -194,7 +194,7 @@ fn test_backup_on_scaling_up() {
         let restore_config = RestoreConfig {
             tolerate_err: 0,
             strict_tolerate: true,
-            io_streaming: RestoreConfig::use_io_streaming(),
+            lower_memory: RestoreConfig::use_lower_memory(),
             ..Default::default()
         };
         let res = restore_keyspace::restore_keyspace(
@@ -591,7 +591,7 @@ fn test_backup_pessimistic_lock() {
     let restore_config = RestoreConfig {
         tolerate_err: 0,
         strict_tolerate: true,
-        io_streaming: RestoreConfig::use_io_streaming(),
+        lower_memory: RestoreConfig::use_lower_memory(),
         ..Default::default()
     };
     let res = restore_keyspace::restore_keyspace(

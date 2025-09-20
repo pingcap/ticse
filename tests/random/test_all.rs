@@ -165,7 +165,7 @@ fn test_random_all() {
         tolerate_err: 1,
         strict_tolerate: true,
         max_retry: 20,
-        io_streaming: switches.io_streaming,
+        lower_memory: switches.io_streaming,
         ..Default::default()
     };
     for _ in 0..RESTORE_CONCURRENCY {
