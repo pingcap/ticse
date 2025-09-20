@@ -232,7 +232,7 @@ impl CloudHelper {
         vector_index_config: VectorIndexConfig,
         columnar_file_cache_config: ColumnarFileCacheConfig,
     ) -> Self {
-        let thread_count = std::cmp::min(4, (SysQuota::cpu_cores_quota() * 7.0 / 8.0) as usize);
+        let thread_count = std::cmp::max(4, (SysQuota::cpu_cores_quota() * 7.0 / 8.0) as usize);
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name("cloud_helper")
