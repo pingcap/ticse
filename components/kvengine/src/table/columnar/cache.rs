@@ -55,7 +55,7 @@ impl Default for ColumnarFileCacheConfig {
     fn default() -> Self {
         Self {
             cache_size: 4096,
-            cache_cap: AbsoluteOrPercentSize::Percent(10.0),
+            cache_cap: AbsoluteOrPercentSize::Percent(1.0),
         }
     }
 }
