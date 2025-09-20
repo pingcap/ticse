@@ -461,6 +461,8 @@ fn test_no_pending_files_leak_when_abort_change_set_apply() {
     let shard_id = client.get_region_id(&i_to_key(0));
     // Will generate several flush change sets.
     client.put_kv(0..100, i_to_key, i_to_val);
+    // Wait change set apply finish.
+    thread::sleep(Duration::from_secs(1));
 
     let engine = cluster.get_kvengine(node_id);
     let shard = engine.get_shard(shard_id).unwrap();
