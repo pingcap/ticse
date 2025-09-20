@@ -117,7 +117,7 @@ pub fn restore_tikv(
             &tikv_conf,
             path,
             Arc::new(s3fs),
-            config.io_streaming,
+            config.lower_memory,
         )
         .unwrap();
 
@@ -246,7 +246,7 @@ fn setup_raft_engine(
     conf: &TikvConfig,
     path: &str,
     dfs: Arc<S3Fs>,
-    dfs_streaming: bool,
+    lower_memory: bool,
 ) -> Result<()> {
     let snap_epoch_opt = if lightweight {
         let rlog_files = collect_snapshot_meta_rlog_files(
@@ -280,8 +280,13 @@ fn setup_raft_engine(
     rf_engine.set_engine_id(store_id);
 
     if lightweight {
-        let working_dir = Path::new(&conf.storage.data_dir).join("wal_logs");
-        box_try!(fs::create_dir_all(&working_dir));
+        let cache_dir = if lower_memory {
+            let dir = Path::new(&conf.storage.data_dir).join("cache");
+            box_try!(fs::create_dir_all(&dir));
+            Some(dir)
+        } else {
+            None
+        };
         let ctx = ReplayWalLogsContext {
             pd_client: Arc::new(MockPdClient {}),
             dfs,
@@ -292,8 +297,7 @@ fn setup_raft_engine(
             full_restore: true,
             fetch_wal_timeout: Duration::from_secs(1), /* NOTE: Retry is unnecessary for full
                                                         * restoration. */
-            working_dir,
-            io_streaming: dfs_streaming,
+            cache_dir,
         };
         replay_wal_logs_from_backup(tag, &ctx, snap_epoch_opt.unwrap())?;
     }
@@ -499,8 +503,9 @@ pub struct RestoreConfig {
     /// number of regions in backup.
     pub coarse_split_regions_factor: usize,
 
-    /// Whether to use IO streaming for less memory usage.
-    pub io_streaming: bool,
+    /// Whether to use lower memory (by using local files to save WAL chunks
+    /// temporarily).
+    pub lower_memory: bool,
 }
 
 impl Default for RestoreConfig {
@@ -521,7 +526,7 @@ impl Default for RestoreConfig {
             strict_tolerate: false,
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
             coarse_split_regions_factor: 64, // It's about 32 GiB when region size is 500 MiB.
-            io_streaming: false,
+            lower_memory: false,
         }
     }
 }
@@ -530,15 +535,15 @@ impl Default for RestoreConfig {
 impl RestoreConfig {
     pub fn default_for_test() -> Self {
         Self {
-            io_streaming: Self::use_io_streaming(),
+            lower_memory: Self::use_lower_memory(),
             ..Default::default()
         }
     }
 
-    pub fn use_io_streaming() -> bool {
+    pub fn use_lower_memory() -> bool {
         use rand::Rng;
         if rand::thread_rng().gen_bool(0.5) {
-            info!("use io_streaming");
+            info!("lower memory enabled");
             true
         } else {
             false

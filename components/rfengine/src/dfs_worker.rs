@@ -1,8 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryInto,
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     os::unix::fs::FileExt,
     path::PathBuf,
     sync::{
@@ -16,6 +17,7 @@ use engine_traits::ObjectStorage;
 use kvengine::dfs::{Dfs, S3Fs};
 use slog_global::*;
 use tikv_util::{
+
     errors::{Context as _, IoError},
     mpsc::{Receiver, Sender},
 };
@@ -23,8 +25,8 @@ use tikv_util::{
 use crate::{
     compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
     last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
-    parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
-    writer::EPOCH_ROTATE_LEN, Error, Result,
+    wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
+    writer::EPOCH_ROTATE_LEN, Error, Result, WalChunkMeta,
 };
 
 #[derive(Debug)]
@@ -131,7 +133,7 @@ impl ObjectStorageWorker {
         info!("{}: dfs worker start init.", store_id);
         let mut rebuild_epoch = self.epoch_id;
         let store_id = self.get_engine_id();
-        let mut last_chunk_key = None;
+        let mut last_chunk = None;
         loop {
             let scan_prefix = wal_chunk_file_prefix(store_id, rebuild_epoch);
             info!(
@@ -143,12 +145,20 @@ impl ObjectStorageWorker {
             let (chunks, has_more) = self.s3fs.list_objects("", Some(&scan_prefix), None)?;
             debug_assert_eq!(has_more, None);
             if !chunks.is_empty() {
-                let chunk_keys = chunks.into_iter().map(|x| x.key).collect::<Vec<_>>();
+                let chunk_keys: Vec<WalChunkMeta> = chunks
+                    .into_iter()
+                    .filter_map(|x| {
+                        x.key
+                            .try_into()
+                            .map_err(|e| warn!("skip invalid WAL chunk: {:?}", e))
+                            .ok()
+                    })
+                    .collect();
                 if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(&chunk_keys) {
-                    last_chunk_key = integral_chunks.pop();
-                    if last_chunk_key.is_some() {
+                    last_chunk = integral_chunks.pop();
+                    if last_chunk.is_some() {
                         info!("{}: found integral wal chunks", store_id;
-                            "integral_chunks" => ?integral_chunks, "last_chunk" => ?last_chunk_key);
+                            "integral_chunks" => ?integral_chunks, "last_chunk" => ?last_chunk);
                         break;
                     }
                 }
@@ -160,7 +170,7 @@ impl ObjectStorageWorker {
             }
             rebuild_epoch -= 1;
         }
-        match last_chunk_key {
+        match last_chunk {
             None => {
                 // Rebuild from the earliest epoch.
                 self.epoch_id = rebuild_epoch;
@@ -171,18 +181,15 @@ impl ObjectStorageWorker {
                     store_id, rebuild_epoch
                 );
             }
-            Some(key) => match parse_wal_chunk_key(Some(&key)) {
-                Some((epoch_id, _, file_off, _)) => {
-                    self.epoch_id = epoch_id;
-                    self.start_off = file_off;
-                    self.sync_off = file_off;
-                    info!(
-                        "{}: found the last wal chunk {} rebuild from epoch {} offset {}",
-                        store_id, key, epoch_id, file_off
-                    );
-                }
-                None => return Err(Error::Other(format!("parse wal chunk key {} failed", key))),
-            },
+            Some(chunk) => {
+                self.epoch_id = chunk.epoch;
+                self.start_off = chunk.end_off;
+                self.sync_off = chunk.end_off;
+                info!(
+                    "{}: found the last wal chunk {} rebuild from epoch {} offset {}",
+                    store_id, chunk.key, chunk.epoch, chunk.end_off
+                );
+            }
         }
 
         Ok(need_snapshot)
@@ -514,34 +521,17 @@ pub fn assemble_wal_chunks(chunks: Vec<Bytes>) -> Result<BytesMut> {
     Ok(epoch_wal)
 }
 
-pub fn assemble_wal_chunks_stream<R: Read, W: Write>(
-    chunks: Vec<R>,
-    writer: &mut W,
-) -> Result<u64> {
+pub fn decompress_wal_chunk<R: Read>(chunk: &mut R) -> Result<Vec<u8>> {
     let mut header_buf = [0u8; ChunkHeader::len()];
+    chunk.read_exact(&mut header_buf).ctx("read_header")?;
+    let header = ChunkHeader::decode(&header_buf)?;
+
     let mut data_buf = vec![];
-    let mut written_size = 0;
-    for mut chunk in chunks {
-        // Read chunk header.
-        chunk.read_exact(&mut header_buf)?;
-        let header = ChunkHeader::decode(&header_buf)?;
-        data_buf.clear();
-        chunk.read_to_end(&mut data_buf)?;
-        match header.compression_type {
-            CompressionType::Lz4Compression => {
-                let decompressed_data = decompress_lz4(&data_buf)?;
-                written_size += decompressed_data.len() as u64;
-                writer
-                    .write_all(&decompressed_data)
-                    .ctx("write_decompressed")?;
-            }
-            CompressionType::NoCompression => {
-                written_size += data_buf.len() as u64;
-                writer.write_all(&data_buf).ctx("write_no_compress")?;
-            }
-        };
-    }
-    Ok(written_size)
+    chunk.read_to_end(&mut data_buf).ctx("read_chunk")?;
+    Ok(match header.compression_type {
+        CompressionType::Lz4Compression => decompress_lz4(&data_buf)?,
+        CompressionType::NoCompression => data_buf,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

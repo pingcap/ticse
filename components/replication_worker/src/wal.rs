@@ -5,7 +5,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 use collections::{HashMap, HashMapExt};
 use kvproto::metapb;
 use merged_engine::StoreProgress;
-use native_br::common::WalData;
+use native_br::common::AssembledWalData;
 use parking_lot::Mutex;
 use pd_client::{util::get_all_stores_except_tiflash_async, PdClient};
 use rfengine::service_worker::WalProgress;
@@ -177,11 +177,11 @@ impl WalProgressFetcher {
 
 #[derive(Default)]
 pub(crate) struct WalCache {
-    inner: HashMap<u64 /* store_id */, Option<(u32 /* epoch_id */, WalData)>>,
+    inner: HashMap<u64 /* store_id */, Option<(u32 /* epoch_id */, AssembledWalData)>>,
 }
 
 impl WalCache {
-    pub(crate) fn get_mut(&mut self, store_id: u64, epoch: u32) -> Option<&mut WalData> {
+    pub(crate) fn get_mut(&mut self, store_id: u64, epoch: u32) -> Option<&mut AssembledWalData> {
         let entry = self.inner.get_mut(&store_id)?.as_mut()?;
         if entry.0 != epoch {
             debug_assert!(false);
@@ -191,7 +191,7 @@ impl WalCache {
         }
     }
 
-    pub(crate) fn insert(&mut self, store_id: u64, epoch: u32, wal_data: WalData) {
+    pub(crate) fn insert(&mut self, store_id: u64, epoch: u32, wal_data: AssembledWalData) {
         self.inner.insert(store_id, Some((epoch, wal_data)));
     }
 

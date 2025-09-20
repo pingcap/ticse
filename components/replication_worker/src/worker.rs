@@ -40,8 +40,8 @@ use kvproto::{
 use log_wrappers::Value as LogValue;
 use merged_engine::{MergedEngine, MergedEngineContext, StoreProgress};
 use native_br::common::{
-    assemble_wal_chunks, collect_wal_chunks_with_retry, get_latest_backup_meta,
-    CollectWalChunksContext, WalData,
+    assemble_wal_chunks, collect_wal_chunks_with_retry, get_latest_backup_meta, AssembledWalData,
+    CollectWalChunksContext,
 };
 use pd_client::{util::get_all_stores_except_tiflash, PdClient, RegionStat};
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
@@ -1040,7 +1040,11 @@ impl ReplicationWorker {
     }
 
     // Fetch the complete WAL of the epoch.
-    fn fetch_store_wal_from_s3(&mut self, store_id: u64, epoch_id: u32) -> Result<WalData> {
+    fn fetch_store_wal_from_s3(
+        &mut self,
+        store_id: u64,
+        epoch_id: u32,
+    ) -> Result<AssembledWalData> {
         info!("fetch_store_wal_from_s3"; "store" => store_id, "epoch" => epoch_id);
         let working_dir = self.store_working_dir(store_id).join("wal_logs");
         if !self.wal_cache.contains_store(store_id) {
@@ -1053,7 +1057,7 @@ impl ReplicationWorker {
             store_id,
             complete_wal_chunks: true,
             fetch_wal_timeout: FETCH_WAL_TIMEOUT,
-            io_streaming: true,
+            lower_memory: true,
             working_dir: &working_dir,
         };
         let tag = format!("{}:{}", store_id, epoch_id);

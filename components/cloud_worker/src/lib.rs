@@ -873,7 +873,7 @@ impl Config {
             max_retry: self.native_br.restore_max_retry,
             tolerate_err,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
-            io_streaming: self.native_br.io_streaming,
+            lower_memory: self.native_br.lower_memory,
             ..Default::default()
         }
     }

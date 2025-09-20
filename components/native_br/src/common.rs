@@ -4,7 +4,8 @@ use std::{
     fmt::{self, Formatter},
     fs,
     fs::OpenOptions,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{Write},
+    ops,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -14,7 +15,7 @@ use std::{
 };
 
 use bstr::ByteSlice;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};
 use collections::HashMap;
 use engine_traits::{GetObjectOptions, ObjectStorage};
@@ -28,7 +29,7 @@ use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
     find_latest_snapshot, get_integral_wal_chunks, parse_epoch_from_snapshot_key,
-    snapshot_store_meta_key, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine,
+    snapshot_store_meta_key, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine, WalChunkMeta,
     MAX_EPOCH_BACKWARD,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
@@ -45,6 +46,7 @@ use crate::{
     backup::IncrementalBackupFile,
     error::{Error, HttpRequestError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
+    wal::{AssembledWalData, WalChunkData, WalChunks},
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
@@ -353,8 +355,7 @@ pub struct ReplayWalLogsContext<'a> {
     pub complete_wal_chunks: bool,
     pub full_restore: bool,
     pub fetch_wal_timeout: Duration,
-    pub working_dir: PathBuf,
-    pub io_streaming: bool,
+    pub cache_dir: Option<PathBuf>,
 }
 
 // TODO: Filter out the write batches of specified keyspace to replay to save
@@ -444,8 +445,7 @@ pub struct CollectWalChunksContext<'a> {
     pub store_id: u64,
     pub complete_wal_chunks: bool,
     pub fetch_wal_timeout: Duration,
-    pub working_dir: &'a Path,
-    pub io_streaming: bool,
+    pub cache_dir: Option<&'a Path>,
 }
 
 impl<'a> From<&'a ReplayWalLogsContext<'a>> for CollectWalChunksContext<'a> {
@@ -456,8 +456,7 @@ impl<'a> From<&'a ReplayWalLogsContext<'a>> for CollectWalChunksContext<'a> {
             store_id: ctx.store_id,
             complete_wal_chunks: ctx.complete_wal_chunks,
             fetch_wal_timeout: ctx.fetch_wal_timeout,
-            working_dir: &ctx.working_dir,
-            io_streaming: ctx.io_streaming,
+            cache_dir: ctx.cache_dir.as_deref(),
         }
     }
 }
@@ -469,13 +468,13 @@ pub fn collect_wal_chunks_with_retry(
     backup_epoch: u32,
     backup_offset: u64,
 ) -> Result<(
-    Vec<ChunkData>,
-    Option<Bytes>,
+    Vec<WalChunkData>,
+    Option<(Bytes, u64 /* start_off */)>,
     bool, // has_last_chunk
 )> {
     let start_time = Instant::now_coarse();
 
-    let (chunk_keys, online_chunk) = if epoch_id == backup_epoch && !ctx.complete_wal_chunks {
+    let (chunk_metas, online_chunk) = if epoch_id == backup_epoch && !ctx.complete_wal_chunks {
         collect_wal_chunk_keys_with_online_rfengine(
             tag,
             ctx,
@@ -484,7 +483,7 @@ pub fn collect_wal_chunks_with_retry(
             start_time,
         )?
     } else {
-        let chunk_keys = collect_complete_wal_chunk_keys_with_retry(
+        let chunk_metas = collect_complete_wal_chunk_metas_with_retry(
             tag,
             ctx,
             epoch_id,
@@ -492,21 +491,21 @@ pub fn collect_wal_chunks_with_retry(
             backup_offset,
             start_time,
         )?;
-        (chunk_keys, None)
+        (chunk_metas, None)
     };
 
     let chunks_data = with_retry(
         tag,
         || {
-            if !ctx.io_streaming {
-                collect_all_chunk_files(ctx.dfs.as_ref(), epoch_id, chunk_keys.clone())
-            } else {
-                collect_all_chunk_files_stream(
+            if let Some(cache_dir) = ctx.cache_dir {
+                collect_all_chunk_files_with_cache_dir(
                     ctx.dfs.as_ref(),
                     epoch_id,
-                    chunk_keys.clone(),
-                    ctx.working_dir,
+                    chunk_metas.clone(),
+                    cache_dir,
                 )
+            } else {
+                collect_all_chunk_files(ctx.dfs.as_ref(), epoch_id, chunk_metas.clone())
             }
         },
         |err| {
@@ -519,9 +518,7 @@ pub fn collect_wal_chunks_with_retry(
         Some(start_time),
     )?;
 
-    let has_last_chunk = chunk_keys
-        .last()
-        .is_some_and(|key| key.ends_with(rfengine::LAST_WAL_CHUNK_SUFFIX));
+    let has_last_chunk = chunk_metas.last().is_some_and(|meta| meta.last);
     Ok((chunks_data, online_chunk, has_last_chunk))
 }
 
@@ -531,12 +528,12 @@ pub fn collect_wal_chunks_with_retry(
 /// - Other value: Get all chunks with offset <= the value.
 ///
 /// Return: the `end_off` of the last returned chunk.
-fn collect_wal_chunk_keys(
+fn collect_wal_chunk_metas(
     tag: &str,
     ctx: &CollectWalChunksContext<'_>,
     epoch_id: u32,
     end_off: u64,
-) -> Result<(Vec<String>, u64 /* last_end_off */)> {
+) -> Result<(Vec<WalChunkMeta>, u64 /* last_end_off */)> {
     let dfs_prefix = format!("{}/", ctx.dfs.get_prefix());
     let scan_prefix = wal_chunk_file_prefix(ctx.store_id, epoch_id);
     let scan_start = wal_chunk_file_suffix(0, 0);
@@ -562,10 +559,14 @@ fn collect_wal_chunk_keys(
             return Err(box_err!("list wal chunk files failed: {:?}", err));
         }
     };
+    let mut chunks: Vec<WalChunkMeta> = Vec::with_capacity(chunk_keys.len());
+    for key in chunk_keys {
+        chunks.push(box_try!(key.try_into()));
+    }
 
     // Get integral WAL chunk files.
     let check_last = end_off == u64::MAX;
-    match get_integral_wal_chunks(&chunk_keys) {
+    match get_integral_wal_chunks(&chunks) {
         Ok((integral_chunks, last_end_off, has_last_chunk)) => {
             let ok = if check_last {
                 has_last_chunk
@@ -584,20 +585,20 @@ fn collect_wal_chunk_keys(
         }
         Err(msg) => {
             error!("{} collect wal chunk keys: integrity check failed", tag;
-                "epoch" => epoch_id, "end_off" => end_off, "chunk_keys" => ?chunk_keys, "msg" => &msg);
+                "epoch" => epoch_id, "end_off" => end_off, "chunks" => ?chunks, "msg" => &msg);
             Err(Error::WalChunkIntegrityError(msg))
         }
     }
 }
 
-fn collect_complete_wal_chunk_keys_with_retry(
+fn collect_complete_wal_chunk_metas_with_retry(
     tag: &str,
     ctx: &CollectWalChunksContext<'_>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
     start_time: Instant,
-) -> Result<Vec<String>> {
+) -> Result<Vec<WalChunkMeta>> {
     let end_off = if epoch_id == backup_epoch {
         backup_offset
     } else {
@@ -606,7 +607,7 @@ fn collect_complete_wal_chunk_keys_with_retry(
 
     let (chunk_keys, _) = with_retry(
         tag,
-        || collect_wal_chunk_keys(tag, ctx, epoch_id, end_off),
+        || collect_wal_chunk_metas(tag, ctx, epoch_id, end_off),
         |err| -> bool {
             match err {
                 Error::WalChunkIntegrityError(msg) => {
@@ -633,12 +634,15 @@ fn collect_wal_chunk_keys_with_online_rfengine(
     backup_epoch: u32,
     backup_offset: u64,
     start_time: Instant,
-) -> Result<(Vec<String>, Option<Bytes> /* online_chunk */)> {
+) -> Result<(
+    Vec<WalChunkMeta>,
+    Option<(Bytes, u64 /* start_off */)>, // online_chunk
+)> {
     // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
     // are fetched from online rfengine.
-    let (chunk_keys, last_end_off) = with_retry(
+    let (chunk_metas, last_end_off) = with_retry(
         tag,
-        || collect_wal_chunk_keys(tag, ctx, backup_epoch, 0),
+        || collect_wal_chunk_metas(tag, ctx, backup_epoch, 0),
         |err| -> bool {
             match err {
                 Error::WalChunkIntegrityError(msg) => {
@@ -658,7 +662,7 @@ fn collect_wal_chunk_keys_with_online_rfengine(
     )?;
 
     if last_end_off >= backup_offset {
-        return Ok((chunk_keys, None));
+        return Ok((chunk_metas, None));
     }
 
     let rf_epoch_unavailable = Cell::new(false);
@@ -669,7 +673,7 @@ fn collect_wal_chunk_keys_with_online_rfengine(
     })?;
     let runtime = ctx.dfs.get_runtime();
     let security_mgr = ctx.pd_client.get_security_mgr();
-    let fetch = || -> Result<Either<Bytes, Vec<String>>> {
+    let fetch = || -> Result<Either<(Bytes, u64 /* start_off */), Vec<WalChunkMeta>>> {
         if !rf_epoch_unavailable.get() {
             let online_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
                 &store,
@@ -681,12 +685,12 @@ fn collect_wal_chunk_keys_with_online_rfengine(
             ))?;
             info!("{} fetched online wal chunk from rfengine", tag;
                 "start_off" => last_end_off, "end_off" => backup_offset, "data_len" => online_chunk.len());
-            Ok(Either::Left(online_chunk))
+            Ok(Either::Left((online_chunk, last_end_off)))
         } else {
-            let (chunk_keys, last_end_off) =
-                collect_wal_chunk_keys(tag, ctx, backup_epoch, backup_offset)?;
+            let (chunk_metas, last_end_off) =
+                collect_wal_chunk_metas(tag, ctx, backup_epoch, backup_offset)?;
             debug_assert!(last_end_off >= backup_offset);
-            Ok(Either::Right(chunk_keys))
+            Ok(Either::Right(chunk_metas))
         }
     };
 
@@ -727,8 +731,8 @@ fn collect_wal_chunk_keys_with_online_rfengine(
             ctx.fetch_wal_timeout,
             Some(start_time),
         )? {
-            Either::Left(online_chunk) => (chunk_keys, Some(online_chunk)),
-            Either::Right(new_chunk_keys) => (new_chunk_keys, None),
+            Either::Left(online_chunk) => (chunk_metas, Some(online_chunk)),
+            Either::Right(new_chunk_metas) => (new_chunk_metas, None),
         },
     )
 }
@@ -740,11 +744,11 @@ fn collect_wal_chunk_keys_with_online_rfengine(
 fn collect_all_chunk_files(
     dfs: &S3Fs,
     epoch_id: u32,
-    chunk_keys: Vec<String>,
-) -> Result<Vec<ChunkData>> {
-    let chunk_keys_with_option = chunk_keys
+    chunk_metas: Vec<WalChunkMeta>,
+) -> Result<Vec<WalChunkData>> {
+    let chunk_keys_with_option = chunk_metas
         .into_iter()
-        .map(|key| (key, GetObjectOptions::default()))
+        .map(|meta| (meta.key, GetObjectOptions::default()))
         .collect::<Vec<_>>();
 
     let mut chunks = dfs
@@ -761,97 +765,79 @@ fn collect_all_chunk_files(
                 epoch_id,
                 data.len()
             );
-            ChunkData::Bytes(data)
+            WalChunkData::Bytes(data)
         })
         .collect::<Vec<_>>();
     Ok(chunks_data)
 }
 
-fn collect_all_chunk_files_stream(
+fn collect_all_chunk_files_with_cache_dir(
     dfs: &S3Fs,
     epoch_id: u32,
-    chunk_keys: Vec<String>,
-    path: &Path,
-) -> Result<Vec<ChunkData>> {
-    let chunk_keys_with_option = chunk_keys
+    chunk_metas: Vec<WalChunkMeta>,
+    cache_dir: &Path,
+) -> Result<Vec<WalChunkData>> {
+    let chunk_metas_with_option = chunk_metas
         .into_iter()
-        .map(|key| (key, GetObjectOptions::default()))
+        .map(|chunk| (chunk, GetObjectOptions::default()))
         .collect::<Vec<_>>();
 
     let runtime = dfs.get_runtime();
-    let mut chunks = runtime.block_on(get_objects_to_files(dfs, chunk_keys_with_option, path)).map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
-
-    chunks.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut chunks = runtime.block_on(get_objects_to_files(
+        dfs,
+        chunk_metas_with_option,
+        cache_dir,
+    ))?;
+    chunks.sort_by(|a, b| a.0.start_off.cmp(&b.0.start_off));
     let chunks_data = chunks
         .into_iter()
-        .map(|(key, obj)| {
+        .map(|(meta, obj)| {
             info!(
                 "collect wal chunk file {} epoch {} size {}",
-                key, epoch_id, obj.len
+                meta.key, epoch_id, obj.len
             );
-            ChunkData::TempFile {
-                file: Arc::new(obj.file),
-                path: obj.path,
-                len: obj.len,
+            WalChunkData::TempFile {
+                meta,
+                obj: obj.into(),
             }
         })
         .collect::<Vec<_>>();
     Ok(chunks_data)
 }
 
-pub fn assemble_wal_chunks(
-    mut chunks: Vec<ChunkData>,
-    output: Option<(fs::File, PathBuf)>,
-) -> Result<WalData> {
-    if let Some((mut file, path)) = output {
-        let mut readers = Vec::with_capacity(chunks.len());
-        for chunk in chunks.iter_mut() {
-            box_try!(chunk.rewind());
-            readers.push(chunk.reader());
-        }
-        let len = rfengine::assemble_wal_chunks_stream(readers, &mut file)?;
-        Ok(WalData::TempFile {
-            file: Arc::new(file),
-            path,
-            len,
-        })
-    } else {
+pub fn assemble_wal_chunks(chunks: Vec<WalChunkData>) -> Result<AssembledWalData> {
+    if chunks.is_empty() {
+        return Ok(AssembledWalData::Bytes(Bytes::new()));
+    }
+
+    let in_memory = chunks.first().unwrap().in_memory();
+    if in_memory {
         let memory_chunks = chunks
             .into_iter()
             .map(|c| c.must_get_bytes())
             .collect::<Vec<_>>();
         let epoch_wal = rfengine::assemble_wal_chunks(memory_chunks)?;
-        Ok(WalData::BytesMut(epoch_wal))
+        return Ok(AssembledWalData::BytesMut(epoch_wal));
     }
+
+    let wal_chunks = chunks
+        .into_iter()
+        .map(|x| x.must_into_temp_file())
+        .collect::<Vec<_>>();
+    Ok(AssembledWalData::Chunks(WalChunks::new(wal_chunks)))
 }
 
 fn replay_wal_chunks(
     tag: &str,
     ctx: &ReplayWalLogsContext<'_>,
-    chunks: Vec<ChunkData>,
-    online_chunk: Option<Bytes>,
+    chunks: Vec<WalChunkData>,
+    online_chunk: Option<(Bytes, u64 /* start_off */)>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
 ) -> Result<()> {
-    let output = if ctx.io_streaming {
-        let path = ctx
-            .working_dir
-            .join(format!("wal.{}.{}", ctx.store_id, epoch_id));
-        let file = box_try!(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .read(true)
-                .truncate(true)
-                .open(&path)
-        );
-        Some((file, path))
-    } else {
-        None
-    };
     // Assemble WAL chunks in memory.
-    let mut epoch_wal = assemble_wal_chunks(chunks, output)?;
+    let mut epoch_wal = assemble_wal_chunks(chunks)?;
     info!(
         "{} assemble wal from chunks done, epoch {} wal size {} backup_epoch {} backup_offset {}",
         tag,
@@ -862,8 +848,8 @@ fn replay_wal_chunks(
     );
 
     let end_offset = if backup_epoch == epoch_id {
-        if let Some(online_chunk) = online_chunk {
-            box_try!(epoch_wal.write_all(online_chunk));
+        if let Some((online_chunk, start_off)) = online_chunk {
+            box_try!(epoch_wal.push_online_chunk(online_chunk, start_off));
             if backup_offset != epoch_wal.len() as u64 {
                 error!("{} replay wal chunks: unexpected length of epoch WAL", tag;
                     "epoch" => epoch_id, "epoch_wal" => epoch_wal.len(),
@@ -1066,7 +1052,6 @@ pub fn collect_store_wal_rlog_files(
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     timeout: Duration,
-    working_dir: PathBuf,
 ) -> Result<StoreWalRlog> {
     // collect snap files.
     let store_rlog = collect_snapshot_meta_rlog_files(
@@ -1091,8 +1076,7 @@ pub fn collect_store_wal_rlog_files(
         store_id,
         complete_wal_chunks: true,
         fetch_wal_timeout: timeout,
-        working_dir: &working_dir,
-        io_streaming: false, // TODO: enable io_steaming
+        cache_dir: None, // TODO: cache_dir
     };
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
@@ -1309,184 +1293,122 @@ where
     }
 }
 
-pub enum ChunkData {
-    Bytes(Bytes),
-    TempFile {
-        file: Arc<fs::File>,
-        path: PathBuf,
-        len: u64,
-    },
-}
-
-impl Drop for ChunkData {
-    fn drop(&mut self) {
-        if let Self::TempFile { .. } = self {
-            // let _ = fs::remove_file(path);
-        }
-    }
-}
-
-impl ChunkData {
-    pub fn must_get_bytes(&self) -> Bytes {
-        match self {
-            Self::Bytes(bytes) => bytes.clone(),
-            Self::TempFile { .. } => unreachable!(),
-        }
-    }
-
-    pub fn rewind(&mut self) -> Result<()> {
-        if let Self::TempFile { file, .. } = self {
-            box_try!(file.rewind());
-        }
-        Ok(())
-    }
-
-    pub fn reader(&self) -> Box<dyn Read> {
-        match self {
-            Self::Bytes(bytes) => Box::new(bytes.clone().reader()),
-            Self::TempFile { file, .. } => Box::new(BufReader::new(file.clone())),
-        }
-    }
-}
-
-pub enum WalData {
-    BytesMut(BytesMut),
-    Bytes(Bytes),
-    TempFile {
-        file: Arc<fs::File>,
-        path: PathBuf,
-        len: u64,
-    },
-}
-
-impl Drop for WalData {
-    fn drop(&mut self) {
-        if let Self::TempFile { .. } = self {
-            // let _ = fs::remove_file(path);
-        }
-    }
-}
-
-impl WalData {
-    pub fn len(&self) -> u64 {
-        match self {
-            Self::BytesMut(bytes_mut) => bytes_mut.len() as u64,
-            Self::Bytes(bytes) => bytes.len() as u64,
-            Self::TempFile { len, .. } => *len,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::BytesMut(bytes_mut) => bytes_mut.is_empty(),
-            Self::Bytes(bytes) => bytes.is_empty(),
-            Self::TempFile { len, .. } => *len == 0,
-        }
-    }
-
-    pub fn freeze(&mut self) -> Result<()> {
-        match self {
-            Self::BytesMut(bytes_mut) => {
-                *self = Self::Bytes(std::mem::take(bytes_mut).freeze());
-            }
-            Self::Bytes(_) => {}
-            Self::TempFile { file, .. } => {
-                box_try!(file.rewind());
-            }
-        }
-        Ok(())
-    }
-
-    pub fn write_all(&mut self, data: Bytes) -> Result<()> {
-        match self {
-            Self::BytesMut(bytes) => bytes.extend(data),
-            Self::Bytes(_) => unreachable!(),
-            Self::TempFile { file, len, .. } => {
-                box_try!(file.write_all(&data));
-                *len += data.len() as u64;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn reader(&self) -> Box<dyn Read> {
-        match self {
-            Self::BytesMut(_) => unreachable!(),
-            Self::Bytes(bytes) => Box::new(bytes.clone().reader()),
-            Self::TempFile { file, .. } => Box::new(BufReader::new(file.clone())),
-        }
-    }
-
-    pub fn range_reader(&mut self, start: u64, end: u64) -> Result<Box<dyn Read>> {
-        debug_assert!(start <= end);
-        Ok(match self {
-            Self::BytesMut(_) => unreachable!(),
-            Self::Bytes(bytes) => {
-                debug_assert!(end <= bytes.len() as u64);
-                Box::new(bytes.slice(start as usize..end as usize).reader())
-            }
-            Self::TempFile { file, len, .. } => {
-                debug_assert!(end <= *len);
-                box_try!(file.seek(SeekFrom::Start(start)));
-                Box::new(BufReader::new(file.clone().take(end - start)))
-            }
-        })
-    }
-}
-
 pub struct LocalObject {
-    pub file: std::fs::File,
-    pub path: std::path::PathBuf,
+    pub file: Arc<fs::File>,
+    pub path: PathBuf,
     pub len: u64,
 }
 
-pub async fn get_objects_to_files(
+impl ops::Deref for LocalObject {
+    type Target = Arc<fs::File>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+impl ops::DerefMut for LocalObject {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.file
+    }
+}
+
+pub struct TempLocalObject {
+    object: LocalObject,
+}
+
+impl ops::Deref for TempLocalObject {
+    type Target = LocalObject;
+
+    fn deref(&self) -> &Self::Target {
+        &self.object
+    }
+}
+
+impl ops::DerefMut for TempLocalObject {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.object
+    }
+}
+
+impl Drop for TempLocalObject {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl From<LocalObject> for TempLocalObject {
+    fn from(object: LocalObject) -> Self {
+        Self { object }
+    }
+}
+
+pub trait ObjectMeta {
+    fn key(&self) -> &str;
+}
+
+impl ObjectMeta for WalChunkMeta {
+    fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+pub async fn get_objects_to_files<T>(
     dfs: &S3Fs,
-    keys: Vec<(String, GetObjectOptions)>,
+    metas: Vec<(T, GetObjectOptions)>,
     dir: &Path,
-) -> Result<Vec<(String /* key */, LocalObject)>> {
-    let runtime = dfs.get_runtime();
-    let len = keys.len();
-    let mut handles = Vec::with_capacity(len);
-    for (key, opts) in keys {
-        let full_key = format!("{}/{}", dfs.get_prefix(), key);
-        let path = dir.join(key.replace('/', "_"));
-        let s3fs = dfs.clone();
-        handles.push(runtime.spawn(async move {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .read(true)
-                .open(&path)
-                .map_err(|err| format!("create file {:?} failed {:?}", path, err))?;
-            let object_len = s3fs
-                .get_object_to_writer(full_key, key.clone(), opts, &mut file)
+) -> Result<Vec<(T, TempLocalObject)>>
+where
+    T: ObjectMeta + Clone + Send + 'static,
+{
+    let get_object = |meta: T, opts: GetObjectOptions| {
+        let meta_key = meta.key().to_string();
+        let full_key = format!("{}/{}", dfs.get_prefix(), meta_key);
+        let path = dir.join(meta_key.replace('/', "_"));
+        let dfs = dfs.clone();
+        async move {
+            let mut file = box_try!(
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .read(true)
+                    .open(&path)
+            );
+            match dfs
+                .get_object_to_writer(full_key, meta_key, opts, &mut file)
                 .await
-                .map_err(|err| format!("put {} failed {:?}", &key, err))?;
-            let local_object = LocalObject {
-                file,
-                path,
-                len: object_len,
-            };
-            Ok((key, local_object))
-        }));
+            {
+                Ok(len) => {
+                    box_try!(file.flush());
+                    let obj = LocalObject {
+                        file: Arc::new(file),
+                        path,
+                        len,
+                    };
+                    // To remove the cache file on error.
+                    let temp_obj = TempLocalObject::from(obj);
+                    Ok((meta, temp_obj))
+                }
+                Err(err) => Err(Error::DfsError(err)),
+            }
+        }
+    };
+
+    if metas.len() == 1 {
+        let (key, opts) = metas.into_iter().next().unwrap();
+        return get_object(key, opts).await.map(|res| vec![res]);
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (meta, opts) in metas {
+        join_set.spawn_on(get_object(meta, opts), dfs.get_runtime().handle());
     }
 
     let mut objects = vec![];
-    let mut errs: Vec<String> = vec![];
-    for res in runtime.block_on(futures::future::join_all(handles)) {
-        match res.unwrap() {
-            Ok(x) => {
-                objects.push(x);
-            }
-            Err(err) => {
-                errs.push(err);
-            }
-        }
-    }
-    if !errs.is_empty() {
-        return Err(format!("{:?}", errs));
+    while let Some(res) = join_set.join_next().await {
+        let res = res.expect("task panic")?;
+        objects.push(res);
     }
     Ok(objects)
 }

@@ -3,10 +3,7 @@
 use std::{
     convert::TryFrom,
     fmt::{Debug, Formatter},
-    fs::OpenOptions,
-    io::Write,
     ops::{Deref, DerefMut},
-    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -18,7 +15,7 @@ use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
-use http::{header::CONTENT_RANGE, StatusCode};
+use http::StatusCode;
 use hyper_tls::HttpsConnector;
 use regex::Regex;
 use rusoto_core::{
@@ -34,7 +31,12 @@ use rusoto_s3::{
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{self, config::{Config, ConnOptions}, metrics::*, Dfs, Error, FileType, Options, ReservableWriter};
+use crate::dfs::{
+    self,
+    config::{Config, ConnOptions},
+    metrics::*,
+    Dfs, Error, FileType, Options, ReservableWriter,
+};
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
 pub const STORAGE_CLASS_INTELLIGENT_TIERING: &str = "INTELLIGENT_TIERING";
@@ -590,7 +592,11 @@ impl S3FsCore {
                 .write_all(&chunk)
                 .map_err(|e| HttpDispatchError::new(format!("writer fail {:?}", e)))?;
         }
-        debug_assert_eq!(cap, read_len);
+        if read_len != cap {
+            warn!("content length mismatch";
+                "content_length" => cap, "read_len" => read_len);
+            debug_assert!(false);
+        }
         Ok(read_len)
     }
 
@@ -601,7 +607,8 @@ impl S3FsCore {
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
         let mut writer = BytesMut::new().writer();
-        self.get_object_to_writer(key, file_name, opts, &mut writer).await?;
+        self.get_object_to_writer(key, file_name, opts, &mut writer)
+            .await?;
         Ok(writer.into_inner().freeze())
     }
 
@@ -987,7 +994,7 @@ impl ObjectStorage for S3Fs {
         let runtime = self.get_runtime();
         if keys.len() == 1 {
             let (key, opts) = keys.into_iter().next().unwrap();
-            let res = runtime.block_on(get_object(key.clone(), opts))?;
+            let res = runtime.block_on(get_object(key, opts))?;
             return Ok(vec![res]);
         }
 
@@ -996,14 +1003,13 @@ impl ObjectStorage for S3Fs {
             join_set.spawn_on(get_object(key, opts), runtime.handle());
         }
 
-        let task = async move {
+        runtime.block_on(async move {
             let mut objects: Vec<(String, Bytes)> = vec![];
             while let Some(res) = join_set.join_next().await {
                 objects.push(res.expect("task panic")?);
             }
             Ok(objects)
-        };
-        runtime.block_on(task)
+        })
     }
 
     fn list_objects(
@@ -1221,25 +1227,6 @@ impl Debug for Response {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.resp.status)
     }
-}
-
-/// Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range
-///
-/// Examples:
-///
-/// - bytes 0-499/1234
-/// - bytes 42-1233/*
-/// - bytes */1234 (when response with 416 Range Not Satisfiable)
-fn parse_content_range<S: AsRef<str>>(content_range: Option<S>) -> Option<u64> {
-    let content_range = content_range?;
-    let content_range = content_range.as_ref();
-    if content_range.starts_with("bytes ") {
-        let parts: Vec<&str> = content_range.split('/').collect();
-        if parts.len() == 2 {
-            return parts[1].parse::<u64>().ok();
-        }
-    }
-    None
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -1486,20 +1473,5 @@ mod tests {
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
         );
-    }
-
-    #[test]
-    fn test_parse_content_range() {
-        let cases = [
-            (None, None),
-            (Some(""), None),
-            (Some("bytes"), None),
-            (Some("bytes 0-499/1234"), Some(1234)),
-            (Some("bytes 42-1233/*"), None),
-            (Some("bytes */1234"), Some(1234)),
-        ];
-        for (content_range, expected) in cases {
-            assert_eq!(parse_content_range(content_range), expected);
-        }
     }
 }
