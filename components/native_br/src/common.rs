@@ -4,7 +4,7 @@ use std::{
     fmt::{self, Formatter},
     fs,
     fs::OpenOptions,
-    io::{Write},
+    io::Write,
     ops,
     path::{Path, PathBuf},
     sync::{
@@ -46,7 +46,7 @@ use crate::{
     backup::IncrementalBackupFile,
     error::{Error, HttpRequestError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
-    wal::{AssembledWalData, WalChunkData, WalChunks},
+    wal::{AssembledWalData, LocalWalChunks, WalChunkData, WalOnlineChunk},
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
@@ -469,7 +469,7 @@ pub fn collect_wal_chunks_with_retry(
     backup_offset: u64,
 ) -> Result<(
     Vec<WalChunkData>,
-    Option<(Bytes, u64 /* start_off */)>,
+    Option<WalOnlineChunk>,
     bool, // has_last_chunk
 )> {
     let start_time = Instant::now_coarse();
@@ -634,10 +634,7 @@ fn collect_wal_chunk_keys_with_online_rfengine(
     backup_epoch: u32,
     backup_offset: u64,
     start_time: Instant,
-) -> Result<(
-    Vec<WalChunkMeta>,
-    Option<(Bytes, u64 /* start_off */)>, // online_chunk
-)> {
+) -> Result<(Vec<WalChunkMeta>, Option<WalOnlineChunk>)> {
     // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
     // are fetched from online rfengine.
     let (chunk_metas, last_end_off) = with_retry(
@@ -673,7 +670,7 @@ fn collect_wal_chunk_keys_with_online_rfengine(
     })?;
     let runtime = ctx.dfs.get_runtime();
     let security_mgr = ctx.pd_client.get_security_mgr();
-    let fetch = || -> Result<Either<(Bytes, u64 /* start_off */), Vec<WalChunkMeta>>> {
+    let fetch = || -> Result<Either<WalOnlineChunk, Vec<WalChunkMeta>>> {
         if !rf_epoch_unavailable.get() {
             let online_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
                 &store,
@@ -685,7 +682,10 @@ fn collect_wal_chunk_keys_with_online_rfengine(
             ))?;
             info!("{} fetched online wal chunk from rfengine", tag;
                 "start_off" => last_end_off, "end_off" => backup_offset, "data_len" => online_chunk.len());
-            Ok(Either::Left((online_chunk, last_end_off)))
+            Ok(Either::Left(WalOnlineChunk {
+                data: online_chunk,
+                start_off: last_end_off,
+            }))
         } else {
             let (chunk_metas, last_end_off) =
                 collect_wal_chunk_metas(tag, ctx, backup_epoch, backup_offset)?;
@@ -765,7 +765,7 @@ fn collect_all_chunk_files(
                 epoch_id,
                 data.len()
             );
-            WalChunkData::Bytes(data)
+            WalChunkData::Memory(data)
         })
         .collect::<Vec<_>>();
     Ok(chunks_data)
@@ -791,15 +791,12 @@ fn collect_all_chunk_files_with_cache_dir(
     chunks.sort_by(|a, b| a.0.start_off.cmp(&b.0.start_off));
     let chunks_data = chunks
         .into_iter()
-        .map(|(meta, obj)| {
+        .map(|(meta, local_obj)| {
             info!(
                 "collect wal chunk file {} epoch {} size {}",
-                meta.key, epoch_id, obj.len
+                meta.key, epoch_id, local_obj.len
             );
-            WalChunkData::TempFile {
-                meta,
-                obj: obj.into(),
-            }
+            WalChunkData::LocalFile { meta, local_obj }
         })
         .collect::<Vec<_>>();
     Ok(chunks_data)
@@ -811,27 +808,27 @@ pub fn assemble_wal_chunks(chunks: Vec<WalChunkData>) -> Result<AssembledWalData
     }
 
     let in_memory = chunks.first().unwrap().in_memory();
-    if in_memory {
+    Ok(if in_memory {
         let memory_chunks = chunks
             .into_iter()
             .map(|c| c.must_get_bytes())
             .collect::<Vec<_>>();
         let epoch_wal = rfengine::assemble_wal_chunks(memory_chunks)?;
-        return Ok(AssembledWalData::BytesMut(epoch_wal));
-    }
-
-    let wal_chunks = chunks
-        .into_iter()
-        .map(|x| x.must_into_temp_file())
-        .collect::<Vec<_>>();
-    Ok(AssembledWalData::Chunks(WalChunks::new(wal_chunks)))
+        AssembledWalData::BytesMut(epoch_wal)
+    } else {
+        let wal_chunks = chunks
+            .into_iter()
+            .map(|x| x.must_into_local_file())
+            .collect::<Vec<_>>();
+        AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
+    })
 }
 
 fn replay_wal_chunks(
     tag: &str,
     ctx: &ReplayWalLogsContext<'_>,
     chunks: Vec<WalChunkData>,
-    online_chunk: Option<(Bytes, u64 /* start_off */)>,
+    online_chunk: Option<WalOnlineChunk>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
@@ -848,8 +845,8 @@ fn replay_wal_chunks(
     );
 
     let end_offset = if backup_epoch == epoch_id {
-        if let Some((online_chunk, start_off)) = online_chunk {
-            box_try!(epoch_wal.push_online_chunk(online_chunk, start_off));
+        if let Some(online_chunk) = online_chunk {
+            box_try!(epoch_wal.push_online_chunk(online_chunk));
             if backup_offset != epoch_wal.len() as u64 {
                 error!("{} replay wal chunks: unexpected length of epoch WAL", tag;
                     "epoch" => epoch_id, "epoch_wal" => epoch_wal.len(),
@@ -1293,9 +1290,10 @@ where
     }
 }
 
+#[derive(Clone)]
 pub struct LocalObject {
     pub file: Arc<fs::File>,
-    pub path: PathBuf,
+    pub path: Arc<PathBuf>,
     pub len: u64,
 }
 
@@ -1313,6 +1311,7 @@ impl ops::DerefMut for LocalObject {
     }
 }
 
+#[derive(Clone)]
 pub struct TempLocalObject {
     object: LocalObject,
 }
@@ -1333,7 +1332,8 @@ impl ops::DerefMut for TempLocalObject {
 
 impl Drop for TempLocalObject {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // TODO:
+        // let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1353,6 +1353,7 @@ impl ObjectMeta for WalChunkMeta {
     }
 }
 
+// Note: The order of metas in result will change.
 pub async fn get_objects_to_files<T>(
     dfs: &S3Fs,
     metas: Vec<(T, GetObjectOptions)>,
@@ -1383,7 +1384,7 @@ where
                     box_try!(file.flush());
                     let obj = LocalObject {
                         file: Arc::new(file),
-                        path,
+                        path: Arc::new(path),
                         len,
                     };
                     // To remove the cache file on error.
@@ -1396,7 +1397,8 @@ where
     };
 
     if metas.len() == 1 {
-        let (key, opts) = metas.into_iter().next().unwrap();
+        let mut metas = metas;
+        let (key, opts) = metas.pop().unwrap();
         return get_object(key, opts).await.map(|res| vec![res]);
     }
 

@@ -1,19 +1,16 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    
     path::{Path, PathBuf},
     result::Result as StdResult,
 };
 
 use api_version::ApiV2;
 use bytes::{BufMut, Bytes, BytesMut};
-
-
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message as _;
 use regex::Regex;
-use tikv_util::{info};
+use tikv_util::info;
 
 pub const RAFT_STATE_KEY_BYTE: u8 = 1;
 pub const REGION_META_KEY_BYTE: u8 = 2;
@@ -149,6 +146,12 @@ pub struct WalChunkMeta {
     pub start_off: u64,
     pub end_off: u64,
     pub last: bool,
+}
+
+impl WalChunkMeta {
+    pub fn size(&self) -> u64 {
+        self.end_off - self.start_off
+    }
 }
 
 impl std::convert::TryFrom<String> for WalChunkMeta {

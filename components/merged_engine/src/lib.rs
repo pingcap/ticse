@@ -644,8 +644,8 @@ impl MergedEngine {
         let data_dir = Path::new(&store_config.storage.data_dir);
         let rf_engine = RfEngine::open(raft_db_path, &store_config.rfengine, Some(data_dir), None)?;
 
-        let working_dir = store_path.join("wal_logs");
-        box_try!(fs::create_dir_all(&working_dir));
+        let cache_dir = store_path.join("cache");
+        box_try!(fs::create_dir_all(&cache_dir));
         let ctx = ReplayWalLogsContext {
             pd_client: ctx.pd.clone(),
             dfs: ctx.fs.clone(),
@@ -655,8 +655,7 @@ impl MergedEngine {
             complete_wal_chunks: false,
             full_restore: false,
             fetch_wal_timeout: ctx.config.timeout_fetch_wal.0,
-            cache_dir: working_dir,
-            lower_memory: true,
+            cache_dir: Some(cache_dir),
         };
         let tag = &format!("merged_{}", store_id);
         replay_wal_logs_from_backup(tag, &ctx, rlog_files.snap_epoch)?;

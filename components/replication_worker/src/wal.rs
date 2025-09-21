@@ -5,7 +5,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 use collections::{HashMap, HashMapExt};
 use kvproto::metapb;
 use merged_engine::StoreProgress;
-use native_br::common::AssembledWalData;
+use native_br::wal::AssembledWalData;
 use parking_lot::Mutex;
 use pd_client::{util::get_all_stores_except_tiflash_async, PdClient};
 use rfengine::service_worker::WalProgress;

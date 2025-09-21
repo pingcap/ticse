@@ -503,8 +503,7 @@ pub struct RestoreConfig {
     /// number of regions in backup.
     pub coarse_split_regions_factor: usize,
 
-    /// Whether to use lower memory (by using local files to save WAL chunks
-    /// temporarily).
+    /// Whether to use lower memory (by cache remote WAL chunks in local disks).
     pub lower_memory: bool,
 }
 
