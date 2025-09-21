@@ -125,7 +125,7 @@ pub fn parse_wal_chunk_key(
         let chunk_name = if let Some(pos) = key.rfind('/') {
             &key[pos + 1..]
         } else {
-            &key[..]
+            key
         };
 
         if let Some(captures) = RE.captures(chunk_name) {
