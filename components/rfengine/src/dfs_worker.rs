@@ -17,7 +17,6 @@ use engine_traits::ObjectStorage;
 use kvengine::dfs::{Dfs, S3Fs};
 use slog_global::*;
 use tikv_util::{
-
     errors::{Context as _, IoError},
     mpsc::{Receiver, Sender},
 };
@@ -25,8 +24,8 @@ use tikv_util::{
 use crate::{
     compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
     last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
-    wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
-    writer::EPOCH_ROTATE_LEN, Error, Result, WalChunkMeta,
+    wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, writer::EPOCH_ROTATE_LEN, Error,
+    Result, WalChunkMeta,
 };
 
 #[derive(Debug)]
@@ -507,31 +506,21 @@ impl ObjectStorageWorker {
 pub fn assemble_wal_chunks(chunks: Vec<Bytes>) -> Result<BytesMut> {
     let mut epoch_wal = BytesMut::new();
     for chunk in chunks.into_iter() {
-        // Read chunk header.
-        let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
-        let decompressed_data = match header.compression_type {
-            CompressionType::Lz4Compression => Bytes::from(
-                decompress_lz4(chunk.slice(ChunkHeader::len()..).chunk())
-                    .map_err(|err| Error::from(err))?,
-            ),
-            CompressionType::NoCompression => chunk.slice(ChunkHeader::len()..),
-        };
-        epoch_wal.put(decompressed_data);
+        epoch_wal.put(decompress_wal_chunk(chunk)?);
     }
     Ok(epoch_wal)
 }
 
-pub fn decompress_wal_chunk<R: Read>(chunk: &mut R) -> Result<Vec<u8>> {
-    let mut header_buf = [0u8; ChunkHeader::len()];
-    chunk.read_exact(&mut header_buf).ctx("read_header")?;
-    let header = ChunkHeader::decode(&header_buf)?;
-
-    let mut data_buf = vec![];
-    chunk.read_to_end(&mut data_buf).ctx("read_chunk")?;
-    Ok(match header.compression_type {
-        CompressionType::Lz4Compression => decompress_lz4(&data_buf)?,
-        CompressionType::NoCompression => data_buf,
-    })
+pub fn decompress_wal_chunk(chunk: Bytes) -> Result<Bytes> {
+    // Read chunk header.
+    let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
+    let decompressed_data = match header.compression_type {
+        CompressionType::Lz4Compression => {
+            Bytes::from(decompress_lz4(chunk.slice(ChunkHeader::len()..).chunk())?)
+        }
+        CompressionType::NoCompression => chunk.slice(ChunkHeader::len()..),
+    };
+    Ok(decompressed_data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

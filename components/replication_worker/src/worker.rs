@@ -2,9 +2,7 @@
 
 use std::{
     collections::{hash_map::Entry, HashMap as StdHashMap},
-    fs,
-    fs::OpenOptions,
-    mem,
+    fs, mem,
     net::SocketAddr,
     ops::Deref,
     path::PathBuf,
@@ -39,9 +37,12 @@ use kvproto::{
 };
 use log_wrappers::Value as LogValue;
 use merged_engine::{MergedEngine, MergedEngineContext, StoreProgress};
-use native_br::common::{
-    assemble_wal_chunks, collect_wal_chunks_with_retry, get_latest_backup_meta, AssembledWalData,
-    CollectWalChunksContext,
+use native_br::{
+    common::{
+        assemble_wal_chunks, collect_wal_chunks_with_retry, get_latest_backup_meta,
+        CollectWalChunksContext,
+    },
+    wal::AssembledWalData,
 };
 use pd_client::{util::get_all_stores_except_tiflash, PdClient, RegionStat};
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
@@ -1040,9 +1041,9 @@ impl ReplicationWorker {
         epoch_id: u32,
     ) -> Result<AssembledWalData> {
         info!("fetch_store_wal_from_s3"; "store" => store_id, "epoch" => epoch_id);
-        let working_dir = self.store_working_dir(store_id).join("wal_logs");
+        let cache_dir = self.store_working_dir(store_id).join("cache");
         if !self.wal_cache.contains_store(store_id) {
-            box_try!(fs::create_dir_all(&working_dir));
+            box_try!(fs::create_dir_all(&cache_dir));
         }
 
         let collect_ctx = CollectWalChunksContext {
@@ -1051,8 +1052,7 @@ impl ReplicationWorker {
             store_id,
             complete_wal_chunks: true,
             fetch_wal_timeout: FETCH_WAL_TIMEOUT,
-            lower_memory: true,
-            working_dir: &working_dir,
+            cache_dir: Some(&cache_dir),
         };
         let tag = format!("{}:{}", store_id, epoch_id);
         // there is no online chunk for this epoch.
@@ -1061,18 +1061,8 @@ impl ReplicationWorker {
         debug_assert!(online_chunk.is_none());
         debug_assert!(has_last_chunk);
 
-        let path = working_dir.join(format!("wal.{}.{}", store_id, epoch_id));
-        let file = box_try!(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .read(true)
-                .truncate(true)
-                .open(&path)
-        );
-
-        // Assemble WAL chunks in memory.
-        let mut epoch_wal = assemble_wal_chunks(chunks, Some((file, path)))?;
+        // Assemble WAL chunks.
+        let mut epoch_wal = assemble_wal_chunks(chunks)?;
         box_try!(epoch_wal.freeze());
         Ok(epoch_wal)
     }

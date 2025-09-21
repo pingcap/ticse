@@ -993,7 +993,8 @@ impl ObjectStorage for S3Fs {
 
         let runtime = self.get_runtime();
         if keys.len() == 1 {
-            let (key, opts) = keys.into_iter().next().unwrap();
+            let mut keys = keys;
+            let (key, opts) = keys.pop().unwrap();
             let res = runtime.block_on(get_object(key, opts))?;
             return Ok(vec![res]);
         }

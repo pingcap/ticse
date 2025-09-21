@@ -1,10 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    path::{PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use bstr::ByteSlice;
 use bytes::{Buf, BufMut, Bytes};
@@ -24,10 +20,10 @@ use crate::{
         collect_store_wal_rlog_files, create_pd_client, StoreRlog, StoreWalRlog, TableFile,
         INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
-    wal::WalChunkData,
     error::{Error, Result},
     restore::RestoreConfig,
     restore_keyspace::{BackupCluster, RESTORE_RFENGINE_CONCURRENCY},
+    wal::WalChunkData,
 };
 
 pub const DEFAULT_MAX_ARCHIVE_FILE_SIZE: u64 = 1024 * 1024 * 1024;
@@ -858,7 +854,7 @@ pub fn get_archived_wals_from_addresses(
         match res.unwrap() {
             Ok(data) => {
                 // TODO: use `ChunkData::TempFile`.
-                wal_chunks.push(WalChunkData::Bytes(data));
+                wal_chunks.push(WalChunkData::Memory(data));
             }
             Err(err) => {
                 errs.push(err);
