@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    io,
+    fmt, io,
     io::{Read, Seek},
     os::unix::fs::FileExt,
     sync::Arc,
@@ -9,7 +9,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use rfengine::WalChunkMeta;
-use tikv_util::box_try;
+use tikv_util::{box_try, error};
 
 use crate::{common::TempLocalObject, Result};
 
@@ -207,6 +207,16 @@ struct CurrentChunk {
     data: Bytes,
 }
 
+impl fmt::Debug for CurrentChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurrentChunk")
+            .field("idx", &self.idx)
+            .field("start_off", &self.start_off)
+            .field("end_off", &self.end_off())
+            .finish()
+    }
+}
+
 impl CurrentChunk {
     fn end_off(&self) -> u64 {
         self.start_off + self.data.len() as u64
@@ -221,26 +231,23 @@ pub struct LocalWalChunksReader {
     current_chunk: Option<CurrentChunk>,
 }
 
+impl fmt::Debug for LocalWalChunksReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalWalChunksReader")
+            .field("read_off", &self.read_off)
+            .field("end_off", &self.end_off)
+            .field("current_chunk", &self.current_chunk)
+            .finish()
+    }
+}
+
 impl io::Read for LocalWalChunksReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.chunks.is_empty() {
-            return Ok(0);
-        }
-        if self.read_off >= self.end_off {
-            debug_assert_eq!(self.read_off, self.end_off);
-            return Ok(0);
-        }
-
-        if let Some(current_chunk) = self.current_chunk.as_ref() {
-            if current_chunk.end_off() <= self.read_off {
-                self.load_chunk(current_chunk.idx + 1)?;
-            }
-        } else {
-            let idx = self.seek_chunk(self.read_off);
-            self.load_chunk(idx)?;
-        }
-
-        self.read_current_chunk(buf)
+        self.read_impl(buf).map_err(|e| {
+            error!("LocalWalChunksReader: read failed: {:?}", e; "reader" => ?self);
+            debug_assert!(false);
+            e
+        })
     }
 }
 
@@ -272,7 +279,7 @@ impl LocalWalChunksReader {
             let meta = &self.chunks.metas[idx];
             let local_obj = &self.chunks.local_objs[idx];
 
-            let mut buf = vec![0; meta.size() as usize];
+            let mut buf = vec![0; local_obj.len as usize];
             local_obj.file.read_exact_at(buf.as_mut(), 0)?;
             let data =
                 rfengine::decompress_wal_chunk(buf.into()).map_err(|e| io::Error::other(e))?;
@@ -322,5 +329,27 @@ impl LocalWalChunksReader {
 
         self.read_off += n as u64;
         Ok(n)
+    }
+
+    fn read_impl(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.chunks.is_empty() {
+            return Ok(0);
+        }
+
+        if self.read_off >= self.end_off {
+            debug_assert_eq!(self.read_off, self.end_off);
+            return Ok(0);
+        }
+
+        if let Some(current_chunk) = self.current_chunk.as_ref() {
+            if current_chunk.end_off() <= self.read_off {
+                self.load_chunk(current_chunk.idx + 1)?;
+            }
+        } else {
+            let idx = self.seek_chunk(self.read_off);
+            self.load_chunk(idx)?;
+        }
+
+        self.read_current_chunk(buf)
     }
 }
