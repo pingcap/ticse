@@ -164,7 +164,7 @@ fn test_random_all() {
         tolerate_err: 1,
         strict_tolerate: true,
         max_retry: 20,
-        lower_memory: switches.io_streaming,
+        lower_memory: switches.lower_memory,
         ..Default::default()
     };
     for _ in 0..RESTORE_CONCURRENCY {
@@ -605,7 +605,7 @@ pub(crate) struct Switches {
     pub enable_oss_chaos: bool,
     pub txn_check_backup_ts: bool,
     pub enable_value_cache: bool,
-    pub io_streaming: bool,
+    pub lower_memory: bool,
 }
 
 impl Switches {
@@ -615,14 +615,14 @@ impl Switches {
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
-        let io_streaming = rng.gen_bool(0.5);
+        let lower_memory = rng.gen_bool(0.5);
 
         Self {
             ia_table_ratio,
             enable_oss_chaos,
             txn_check_backup_ts,
             enable_value_cache,
-            io_streaming,
+            lower_memory,
         }
     }
 }
