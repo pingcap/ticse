@@ -118,15 +118,25 @@ pub fn parse_wal_chunk_key(
     bool, // is_last_chunk
 )> {
     key.and_then(|key| {
-        let re = Regex::new(r"e([0-9a-fA-F]+)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\.wal").unwrap();
-        if let Some(captures) = re.captures(key) {
+        lazy_static::lazy_static! {
+            static ref RE: Regex = Regex::new(r"e([0-9a-fA-F]+)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\.wal").unwrap();
+        }
+
+        let chunk_name = if let Some(pos) = key.rfind('/') {
+            &key[pos + 1..]
+        } else {
+            &key[..]
+        };
+
+        if let Some(captures) = RE.captures(chunk_name) {
             let epoch_hex = captures.get(1).unwrap().as_str();
             let start_off_hex = captures.get(2).unwrap().as_str();
             let end_off_hex = captures.get(3).unwrap().as_str();
             let epoch = u32::from_str_radix(epoch_hex, 16).unwrap();
             let start_off = u64::from_str_radix(start_off_hex, 16).unwrap();
             let end_off = u64::from_str_radix(end_off_hex, 16).unwrap();
-            return (start_off < end_off).then(|| {
+            // start_off == end_off is allowed but useless.
+            return (start_off <= end_off).then(|| {
                 (
                     epoch,
                     start_off,

@@ -475,7 +475,7 @@ pub fn collect_wal_chunks_with_retry(
     let start_time = Instant::now_coarse();
 
     let (chunk_metas, online_chunk) = if epoch_id == backup_epoch && !ctx.complete_wal_chunks {
-        collect_wal_chunk_keys_with_online_rfengine(
+        collect_wal_chunk_metas_with_online_rfengine(
             tag,
             ctx,
             backup_epoch,
@@ -559,14 +559,14 @@ fn collect_wal_chunk_metas(
             return Err(box_err!("list wal chunk files failed: {:?}", err));
         }
     };
-    let mut chunks: Vec<WalChunkMeta> = Vec::with_capacity(chunk_keys.len());
+    let mut chunk_metas: Vec<WalChunkMeta> = Vec::with_capacity(chunk_keys.len());
     for key in chunk_keys {
-        chunks.push(box_try!(key.try_into()));
+        chunk_metas.push(box_try!(key.try_into()));
     }
 
     // Get integral WAL chunk files.
     let check_last = end_off == u64::MAX;
-    match get_integral_wal_chunks(&chunks) {
+    match get_integral_wal_chunks(&chunk_metas) {
         Ok((integral_chunks, last_end_off, has_last_chunk)) => {
             let ok = if check_last {
                 has_last_chunk
@@ -585,7 +585,7 @@ fn collect_wal_chunk_metas(
         }
         Err(msg) => {
             error!("{} collect wal chunk keys: integrity check failed", tag;
-                "epoch" => epoch_id, "end_off" => end_off, "chunks" => ?chunks, "msg" => &msg);
+                "epoch" => epoch_id, "end_off" => end_off, "chunks" => ?chunk_metas, "msg" => &msg);
             Err(Error::WalChunkIntegrityError(msg))
         }
     }
@@ -628,7 +628,7 @@ fn collect_complete_wal_chunk_metas_with_retry(
     Ok(chunk_keys)
 }
 
-fn collect_wal_chunk_keys_with_online_rfengine(
+fn collect_wal_chunk_metas_with_online_rfengine(
     tag: &str,
     ctx: &CollectWalChunksContext<'_>,
     backup_epoch: u32,
@@ -793,7 +793,7 @@ fn collect_all_chunk_files_with_cache_dir(
         .into_iter()
         .map(|(meta, local_obj)| {
             info!(
-                "collect wal chunk file {} epoch {} size {}",
+                "collect wal chunk file {} epoch {} size {} (to local)",
                 meta.key, epoch_id, local_obj.len
             );
             WalChunkData::LocalFile { meta, local_obj }
@@ -1354,15 +1354,15 @@ impl ObjectMeta for WalChunkMeta {
 }
 
 // Note: The order of metas in result will change.
-pub async fn get_objects_to_files<T>(
+pub async fn get_objects_to_files<M>(
     dfs: &S3Fs,
-    metas: Vec<(T, GetObjectOptions)>,
+    metas: Vec<(M, GetObjectOptions)>,
     dir: &Path,
-) -> Result<Vec<(T, TempLocalObject)>>
+) -> Result<Vec<(M, TempLocalObject)>>
 where
-    T: ObjectMeta + Clone + Send + 'static,
+    M: ObjectMeta + Clone + Send + 'static,
 {
-    let get_object = |meta: T, opts: GetObjectOptions| {
+    let get_object = |meta: M, opts: GetObjectOptions| {
         let meta_key = meta.key().to_string();
         let full_key = format!("{}/{}", dfs.get_prefix(), meta_key);
         let path = dir.join(meta_key.replace('/', "_"));
