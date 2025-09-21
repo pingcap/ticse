@@ -9,7 +9,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use rfengine::WalChunkMeta;
-use tikv_util::{box_try};
+use tikv_util::box_try;
 
 use crate::{common::TempLocalObject, Result};
 

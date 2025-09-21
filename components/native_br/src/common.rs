@@ -15,7 +15,7 @@ use std::{
 };
 
 use bstr::ByteSlice;
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use chrono::{NaiveTime, Utc};
 use collections::HashMap;
 use engine_traits::{GetObjectOptions, ObjectStorage};
@@ -804,7 +804,7 @@ fn collect_all_chunk_files_with_cache_dir(
 
 pub fn assemble_wal_chunks(chunks: Vec<WalChunkData>) -> Result<AssembledWalData> {
     if chunks.is_empty() {
-        return Ok(AssembledWalData::Bytes(Bytes::new()));
+        return Ok(AssembledWalData::BytesMut(BytesMut::new()));
     }
 
     let in_memory = chunks.first().unwrap().in_memory();

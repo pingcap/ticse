@@ -69,8 +69,6 @@ const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to make eviction more frequent.
 
-const OSS_CHAOS_INTERVAL: Duration = Duration::from_secs(10);
-
 #[test]
 fn test_random_all() {
     init_logger();
@@ -140,6 +138,7 @@ fn test_random_all() {
     let s3fs = S3Fs::new_from_config(dfs_conf);
 
     // Start workloads & schedulers.
+    let running = Running::new_start();
     let mut handles = vec![
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
@@ -242,7 +241,7 @@ fn test_random_all() {
     }
 
     if switches.enable_oss_chaos {
-        handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, TIMEOUT))
+        handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
 
     // Main loop.
@@ -256,6 +255,7 @@ fn test_random_all() {
 
     // Finish.
     info!("test finished, stopping all workers");
+    running.stop();
     for handle in handles {
         handle.join().unwrap();
     }

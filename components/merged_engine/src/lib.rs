@@ -643,7 +643,6 @@ impl MergedEngine {
         let raft_db_path = Path::new(&store_config.raft_store.raftdb_path);
         let data_dir = Path::new(&store_config.storage.data_dir);
         let rf_engine = RfEngine::open(raft_db_path, &store_config.rfengine, Some(data_dir), None)?;
-
         let cache_dir = store_path.join("cache");
         box_try!(fs::create_dir_all(&cache_dir));
         let ctx = ReplayWalLogsContext {
