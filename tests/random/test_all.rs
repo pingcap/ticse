@@ -164,7 +164,7 @@ fn test_random_all() {
         tolerate_err: 1,
         strict_tolerate: true,
         max_retry: 20,
-        lower_memory: switches.lower_memory,
+        lower_memory: switches.restore_lower_memory,
         ..Default::default()
     };
     for _ in 0..RESTORE_CONCURRENCY {
@@ -605,7 +605,7 @@ pub(crate) struct Switches {
     pub enable_oss_chaos: bool,
     pub txn_check_backup_ts: bool,
     pub enable_value_cache: bool,
-    pub lower_memory: bool,
+    pub restore_lower_memory: bool,
 }
 
 impl Switches {
@@ -622,7 +622,7 @@ impl Switches {
             enable_oss_chaos,
             txn_check_backup_ts,
             enable_value_cache,
-            lower_memory,
+            restore_lower_memory: lower_memory,
         }
     }
 }
