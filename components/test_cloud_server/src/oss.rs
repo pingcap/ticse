@@ -1241,6 +1241,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(len as usize, expected.len());
                     let mut read_data = Vec::with_capacity(len as usize);
+                    f.rewind().unwrap();
                     f.read_to_end(&mut read_data).unwrap();
                     assert_eq!(&read_data, expected.as_ref());
                 });

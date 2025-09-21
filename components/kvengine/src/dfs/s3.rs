@@ -590,13 +590,16 @@ impl S3FsCore {
             read_len += chunk.len() as u64;
             writer
                 .write_all(&chunk)
-                .map_err(|e| HttpDispatchError::new(format!("writer fail {:?}", e)))?;
+                .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
         }
         if read_len != cap {
             warn!("content length mismatch";
                 "content_length" => cap, "read_len" => read_len);
             debug_assert!(false);
         }
+        writer
+            .flush()
+            .map_err(|e| HttpDispatchError::new(format!("flush: {:}", e)))?;
         Ok(read_len)
     }
 
@@ -1234,6 +1237,7 @@ impl Debug for Response {
 pub mod test_util {
     use std::str;
 
+    use http::header;
     use rusoto_mock::{
         MockCredentialsProvider, MockRequestDispatcher, MultipleMockRequestDispatcher,
     };
@@ -1246,6 +1250,10 @@ pub mod test_util {
             MultipleMockRequestDispatcher::new(vec![
                 MockRequestDispatcher::with_status(200),
                 MockRequestDispatcher::with_status(200)
+                    .with_header(
+                        header::CONTENT_LENGTH.as_str(),
+                        &file_data.len().to_string(),
+                    )
                     .with_body(str::from_utf8(file_data).unwrap()),
                 MockRequestDispatcher::with_status(200),
                 MockRequestDispatcher::with_status(200),

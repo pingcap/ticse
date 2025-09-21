@@ -853,7 +853,7 @@ pub fn get_archived_wals_from_addresses(
     for res in runtime.block_on(futures::future::join_all(handles)) {
         match res.unwrap() {
             Ok(data) => {
-                // TODO: use `ChunkData::TempFile`.
+                // TODO: use `ChunkData::LocalFile`.
                 wal_chunks.push(WalChunkData::Memory(data));
             }
             Err(err) => {
