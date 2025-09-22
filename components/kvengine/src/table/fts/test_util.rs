@@ -272,12 +272,6 @@ impl TantivyIndexWriter {
         Ok(())
     }
 
-    pub fn add_common_document(&mut self, body: &str) -> Result<()> {
-        self.index_writer
-            .add_document(tantivy::doc!(self.field_body => body ))?;
-        Ok(())
-    }
-
     pub fn add_null(&mut self) -> Result<()> {
         self.index_writer.add_document(tantivy::doc!())?;
         Ok(())
@@ -313,16 +307,6 @@ impl IndexWriterInMemory {
             bail!("IndexWriterInMemory is already finalized");
         }
         self.internal_writer.as_mut().unwrap().add_document(body)
-    }
-
-    pub fn add_common_document(&mut self, body: &str) -> Result<()> {
-        if self.internal_writer.is_none() {
-            bail!("IndexWriterInMemory is already finalized");
-        }
-        self.internal_writer
-            .as_mut()
-            .unwrap()
-            .add_common_document(body)
     }
 
     /// Adds a null document to the index, which will also occupy an ID.

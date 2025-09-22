@@ -388,22 +388,11 @@ mod tests {
         Ok(process_tantivy_files(&decoder))
     }
 
-    // Helper function to create test index with integer PKs
-    fn create_test_index_bytes_with_int_pks(documents: &[(i64, &str)]) -> Result<Vec<u8>> {
+    // Helper function to create test index
+    fn create_test_index_bytes(documents: &[&str]) -> Result<Vec<u8>> {
         let mut index_writer = IndexWriterInMemory::new("STANDARD_V1")?;
-        for &(_pk, content) in documents {
+        for content in documents {
             index_writer.add_document(content)?;
-        }
-        let index_data = index_writer.finalize()?;
-
-        Ok(index_data)
-    }
-
-    // Helper function to create test index with common PKs
-    fn create_test_index_bytes_with_common_pks(documents: &[(&[u8], &str)]) -> Result<Vec<u8>> {
-        let mut index_writer = IndexWriterInMemory::new("STANDARD_V1")?;
-        for &(_pk, content) in documents {
-            index_writer.add_common_document(content)?;
         }
         let index_data = index_writer.finalize()?;
 
@@ -413,11 +402,11 @@ mod tests {
     #[test]
     fn test_fts_index_merge_error_with_single_index() -> Result<()> {
         let index1_data = [
-            (1, "hello world"),
-            (3, "tantivy search engine"),
-            (5, "full text search"),
+            ("hello world"),
+            ("tantivy search engine"),
+            ("full text search"),
         ];
-        let index_data = create_test_index_bytes_with_int_pks(&index1_data)?;
+        let index_data = create_test_index_bytes(&index1_data)?;
         let bytes_dir = create_bytes_directory_from_buffer(index_data)?;
         let index = tantivy::Index::open(bytes_dir)?;
 
@@ -442,7 +431,8 @@ mod tests {
             (3, "tantivy search engine"),
             (5, "full text search"),
         ];
-        let index1_bytes = create_test_index_bytes_with_int_pks(&index1_data)?;
+        let index1_bytes =
+            create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
 
         let mut buffer = Vec::new();
         let mut builder_options = PackedFileBuilderOptions::default();
@@ -474,7 +464,8 @@ mod tests {
             (4, "search test in index_2"),
             (6, "no document search in index_2"),
         ];
-        let index2_bytes = create_test_index_bytes_with_int_pks(&index2_data)?;
+        let index2_bytes =
+            create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
 
         let mut buffer = Vec::new();
         let mut builder_options = PackedFileBuilderOptions::default();
@@ -573,11 +564,12 @@ mod tests {
 
         // packed_file 1
         let index1_data = [
-            (b"common_pk_1".as_ref(), "hello world"),
-            (b"common_pk_3".as_ref(), "tantivy search engine"),
-            (b"common_pk_5".as_ref(), "full text search"),
+            (b"common_pk_1", "hello world"),
+            (b"common_pk_3", "tantivy search engine"),
+            (b"common_pk_5", "full text search"),
         ];
-        let index1_bytes = create_test_index_bytes_with_common_pks(&index1_data)?;
+        let index1_bytes =
+            create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
 
         let mut buffer = Vec::new();
         let mut builder_options = PackedFileBuilderOptions::default();
@@ -605,11 +597,12 @@ mod tests {
 
         // packed_file 2
         let index2_data = [
-            (b"common_pk_2".as_ref(), "machine learning"),
-            (b"common_pk_4".as_ref(), "search test in index_2"),
-            (b"common_pk_6".as_ref(), "no document search in index_2"),
+            (b"common_pk_2", "machine learning"),
+            (b"common_pk_4", "search test in index_2"),
+            (b"common_pk_6", "no document search in index_2"),
         ];
-        let index2_bytes = create_test_index_bytes_with_common_pks(&index2_data)?;
+        let index2_bytes =
+            create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
 
         let mut buffer = Vec::new();
         let mut builder_options = PackedFileBuilderOptions::default();
@@ -712,7 +705,8 @@ mod tests {
             (3, "tantivy search engine"),
             (5, "full text search"),
         ];
-        let index1_bytes = create_test_index_bytes_with_int_pks(&index1_data)?;
+        let index1_bytes =
+            create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
         let mut builder1 =
@@ -734,7 +728,8 @@ mod tests {
             (4, "search test in index_2"),
             (6, "no document search in index_2"),
         ];
-        let index2_bytes = create_test_index_bytes_with_int_pks(&index2_data)?;
+        let index2_bytes =
+            create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
         let mut builder2 =
@@ -822,11 +817,12 @@ mod tests {
 
         // dedicated_file 1
         let index1_data = [
-            (b"common_pk_1".as_ref(), "hello world"),
-            (b"common_pk_3".as_ref(), "tantivy search engine"),
-            (b"common_pk_5".as_ref(), "full text search"),
+            (b"common_pk_1", "hello world"),
+            (b"common_pk_3", "tantivy search engine"),
+            (b"common_pk_5", "full text search"),
         ];
-        let index1_bytes = create_test_index_bytes_with_common_pks(&index1_data)?;
+        let index1_bytes =
+            create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
         let mut builder1 =
@@ -844,11 +840,12 @@ mod tests {
 
         // dedicated_file 2
         let index2_data = [
-            (b"common_pk_2".as_ref(), "machine learning"),
-            (b"common_pk_4".as_ref(), "search test in index_2"),
-            (b"common_pk_6".as_ref(), "no document search in index_2"),
+            (b"common_pk_2", "machine learning"),
+            (b"common_pk_4", "search test in index_2"),
+            (b"common_pk_6", "no document search in index_2"),
         ];
-        let index2_bytes = create_test_index_bytes_with_common_pks(&index2_data)?;
+        let index2_bytes =
+            create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
         let mut builder2 =
