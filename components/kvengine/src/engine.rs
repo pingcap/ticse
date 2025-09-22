@@ -841,8 +841,9 @@ impl EngineCore {
     // preprocessed but not yet applied. This helps prevent mistakenly deleting
     // files that are still being processed.
     //
-    // Note: Some old files may also be tracked (e.g., files that are moved down),
-    // but it's harmless —— no correctness or performance affects.
+    // Note: Some old files may also be tracked (e.g., files that are moved down
+    // during compaction), but it's harmless —— no correctness or performance
+    // affects.
     pub fn track_unapplied_pending_files(
         &self,
         shard_id: u64,
@@ -855,7 +856,6 @@ impl EngineCore {
         }
 
         let shard = self.get_shard(shard_id)?;
-
         let mut pending_files = shard.unapplied_pending_files.write().unwrap();
         pending_files.insert(
             seq,
@@ -864,11 +864,10 @@ impl EngineCore {
                 file_ids,
             },
         );
-
         Some(())
     }
 
-    // Untrack unapplied pending txn chunk files
+    // Cleanup unapplied pending files
     pub fn cleanup_unapplied_pending_files(
         &self,
         shard: &Shard,
@@ -906,6 +905,16 @@ impl EngineCore {
         }
     }
 
+    /// Collects file IDs from a ChangeSet that has newly created files.
+    ///
+    /// This function analyzes different types of changesets and extracts file
+    /// IDs for files that are newly created as part of various operations
+    /// like flush, compaction, ingestion, etc. These file IDs are used for
+    /// tracking pending files that need to be managed by the storage
+    /// engine.
+    ///
+    /// Note: Some non-newly-created files may also be collected in certain
+    /// scenarios (e.g., files that are moved down during compaction).
     pub fn collect_pending_files(cs: &kvenginepb::ChangeSet) -> Vec<u64> {
         let mut new_file_ids = Vec::new();
         // Collect new file IDs based on changeset type

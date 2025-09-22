@@ -140,15 +140,12 @@ pub struct Shard {
     ///
     /// Insert timing:
     /// - During preprocess of ChangeSet/TxnFile, before downloading files
-    /// - Ensures files are protected from GC while being downloaded and
-    ///   prepared
     ///
     /// Cleanup timing:
     /// - After successful apply of ChangeSet/TxnFile
     /// - During apply of subsequent operations (cleans up files from aborted
-    ///   ChangeSet/TxnFile operations)
-    /// - Files with sequence numbers <= current operation's sequence are
-    ///   cleaned
+    ///   ChangeSet/TxnFile operations), files with sequence numbers <= current
+    ///   operation's sequence are cleaned
     ///
     /// This tracking is critical for:
     /// 1. Protecting files from GC during the download -> apply lifecycle
