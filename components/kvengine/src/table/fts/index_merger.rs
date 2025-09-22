@@ -5,7 +5,7 @@ use tantivy::{
     Index, TantivyError,
 };
 
-use super::SortedPkIterator;
+use super::{AsyncSortedPkIterator, SortedPkIterator};
 
 /// Simple adapter that wraps any SortedPkIterator and adds index_id for merging
 pub struct IndexedPkIterator<T: SortedPkIterator> {
@@ -39,14 +39,48 @@ impl<T: SortedPkIterator> IndexedPkIterator<T> {
     }
 }
 
+/// Async adapter that wraps any AsyncSortedPkIterator and adds index_id for
+/// merging
+pub struct AsyncIndexedPkIterator<T: AsyncSortedPkIterator> {
+    inner: T,
+    index_id: usize,
+    doc_id: u32,
+}
+
+impl<T: AsyncSortedPkIterator> AsyncIndexedPkIterator<T> {
+    pub fn new(inner: T, index_id: usize) -> Self {
+        Self {
+            inner,
+            index_id,
+            doc_id: 0,
+        }
+    }
+
+    /// Get the next item: (pk_bytes, version, index_id, doc_id)
+    pub async fn next(&mut self) -> anyhow::Result<Option<(Vec<u8>, u64, usize, u32)>> {
+        if let Some((pk_bytes, version, _is_deleted)) = self.inner.next().await? {
+            let result = (pk_bytes.to_vec(), version, self.index_id, self.doc_id);
+            self.doc_id += 1;
+            Ok(Some(result))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn index_id(&self) -> usize {
+        self.index_id
+    }
+}
+
 /// Merge PK iterators and build doc_mapping
 /// Supports version sorting: ascending primary key, descending version
 ///
 /// This function works with any collection of SortedPkIterator implementations
-/// (like PackedFileLpPKIterator or DedicatedFilePKIterator) and only returns
+/// (like PackedFileLpPKIterator) and only returns
 /// the doc_mapping needed for index merging.
 ///
-/// NOTE: this function is only for merge Index between FTS index file.
+/// NOTE: this function is only for merge Index between FTS index file
+/// (PackedFile).
 pub fn merge_indexed_pk_iterators<T: SortedPkIterator>(
     iterators: Vec<T>,
     indexes: &[&Index],
@@ -112,6 +146,97 @@ fn merge_iterators<T: SortedPkIterator>(
 
         // Try to get next item from the same iterator
         if let Some(next_item) = iterator.next() {
+            active_iterators.push((iterator, next_item));
+        }
+    }
+
+    // Build doc_mapping directly from merged entries
+    build_doc_mapping_from_entries(&merged_entries, segments_per_index)
+}
+
+/// Async version of merge_indexed_pk_iterators for async iterators
+/// Supports version sorting: ascending primary key, descending version
+///
+/// This function works with AsyncSortedPkIterator implementations
+/// (like DedicatedFilePkIterator) and only returns
+/// the doc_mapping needed for index merging.
+///
+/// NOTE: this function is only for merge Index between FTS index file
+/// (DedicatedFile).
+pub async fn merge_indexed_pk_iterators_async<T: AsyncSortedPkIterator>(
+    iterators: Vec<T>,
+    indexes: &[&Index],
+) -> tantivy::Result<Vec<tantivy::DocAddress>> {
+    // Validate that each index has exactly one segment
+    let mut segments_per_index = Vec::new();
+    for (i, index) in indexes.iter().enumerate() {
+        let segment_ids = index.searchable_segment_ids()?;
+        if segment_ids.len() != 1 {
+            return Err(TantivyError::InternalError(format!(
+                "Index {} has {} segments, expected 1 segment",
+                i,
+                segment_ids.len()
+            )));
+        }
+        segments_per_index.push(segment_ids.len());
+    }
+
+    // Wrap each iterator with AsyncIndexedPkIterator to add index_id tracking
+    let indexed_iterators: Vec<AsyncIndexedPkIterator<T>> = iterators
+        .into_iter()
+        .enumerate()
+        .map(|(index_id, iter)| AsyncIndexedPkIterator::new(iter, index_id))
+        .collect();
+
+    // Perform the merge and build doc_mapping directly
+    merge_iterators_async(indexed_iterators, &segments_per_index).await
+}
+
+/// Multi-way merge for AsyncIndexedPkIterator types
+/// This function merges async iterators and builds doc_mapping directly
+async fn merge_iterators_async<T: AsyncSortedPkIterator>(
+    iterators: Vec<AsyncIndexedPkIterator<T>>,
+    segments_per_index: &[usize],
+) -> tantivy::Result<Vec<tantivy::DocAddress>> {
+    // Estimate total capacity for better memory allocation
+    let total_capacity: usize = iterators.len() * 100; // Conservative estimate
+    let mut merged_entries = Vec::with_capacity(total_capacity);
+
+    // Initialize with first element from each non-empty iterator
+    let mut active_iterators: Vec<(AsyncIndexedPkIterator<T>, (Vec<u8>, u64, usize, u32))> =
+        Vec::new();
+
+    for mut iterator in iterators {
+        if let Some(first_item) = iterator
+            .next()
+            .await
+            .map_err(|e| TantivyError::InternalError(e.to_string()))?
+        {
+            active_iterators.push((iterator, first_item));
+        }
+    }
+
+    // Multi-way merge using simple linear scan
+    while !active_iterators.is_empty() {
+        // Find the minimum element
+        let mut min_idx = 0;
+        for (i, (_, (pk_bytes, version, ..))) in active_iterators.iter().enumerate().skip(1) {
+            let (_, (min_pk_bytes, min_version, ..)) = &active_iterators[min_idx];
+            if pk_bytes < min_pk_bytes || (pk_bytes == min_pk_bytes && version > min_version) {
+                min_idx = i;
+            }
+        }
+
+        // Remove the minimum element and add to result
+        let (mut iterator, (_, _, index_id, doc_id)) = active_iterators.remove(min_idx);
+        merged_entries.push((index_id, doc_id));
+
+        // Try to get next item from the same iterator
+        if let Some(next_item) = iterator
+            .next()
+            .await
+            .map_err(|e| TantivyError::InternalError(e.to_string()))?
+        {
             active_iterators.push((iterator, next_item));
         }
     }
@@ -749,7 +874,7 @@ mod tests {
         let iter1 = dedicated_file1.pk_iter().await?;
         let iter2 = dedicated_file2.pk_iter().await?;
         let indexes = [&index1, &index2];
-        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes)?;
+        let doc_mapping = merge_indexed_pk_iterators_async(vec![iter1, iter2], &indexes).await?;
 
         let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
         let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
@@ -865,7 +990,7 @@ mod tests {
         let iter1 = dedicated_file1.pk_iter().await?;
         let iter2 = dedicated_file2.pk_iter().await?;
         let indexes = [&index1, &index2];
-        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes)?;
+        let doc_mapping = merge_indexed_pk_iterators_async(vec![iter1, iter2], &indexes).await?;
 
         let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
         let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;

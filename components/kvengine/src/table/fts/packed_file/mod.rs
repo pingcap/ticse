@@ -7,10 +7,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
+use codec::number::NumberCodec;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tikv_util::codec::number;
 use xorf::{BinaryFuse8, Filter};
 
 use crate::{
@@ -18,58 +18,18 @@ use crate::{
     ia::ia_file::{IaFile, IaMmapSource},
     table::{
         file::{File, TtlCache},
-        fts::SortedPkIterator,
         ChecksumType,
     },
 };
 
 mod builder;
+mod iter;
 
 #[cfg(test)]
 mod test;
 
 pub use builder::*;
-
-/// Iterator implementation for PackedFileLp that returns sorted primary keys
-pub struct PackedFileLpPkIterator<'a> {
-    lp: &'a PackedFileLp,
-    current_index: usize,
-}
-
-impl<'a> PackedFileLpPkIterator<'a> {
-    fn new(lp: &'a PackedFileLp) -> Self {
-        Self {
-            lp,
-            current_index: 0,
-        }
-    }
-}
-
-impl<'a> SortedPkIterator for PackedFileLpPkIterator<'a> {
-    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
-        if self.current_index >= self.lp.n_keys() {
-            return None;
-        }
-
-        let version = self.lp.0.versions[self.current_index];
-        let is_deleted = self.lp.0.delete_marks[self.current_index];
-
-        let pk_bytes = if self.lp.is_pk_int() {
-            // For int PK, return direct slice to encoded data
-            let start_offset = self.current_index * 8;
-            let end_offset = start_offset + 8;
-            &self.lp.0.pk_data.as_ref()[start_offset..end_offset]
-        } else {
-            // For common PK, use offsets to get the slice
-            let start_offset = self.lp.0.pk_common_offsets[self.current_index] as usize;
-            let end_offset = self.lp.0.pk_common_offsets[self.current_index + 1] as usize;
-            &self.lp.0.pk_data.as_ref()[start_offset..end_offset]
-        };
-
-        self.current_index += 1;
-        Some((pk_bytes, version, is_deleted))
-    }
-}
+pub use iter::*;
 
 /// Magic number for FTS PackedFile format
 pub const FTS_PACKED_FILE_MAGIC: u32 = 0xFE75F11E;
@@ -856,9 +816,7 @@ impl PackedFileLp {
                             self.0.pk_data.len()
                         )
                     })?;
-                let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
-                number::decode_i64(&mut bytes_slice)
-                    .map_err(|e| anyhow!("Failed to decode i64 PK: {}", e))
+                Ok(NumberCodec::decode_i64(pk_bytes))
             },
         )
     }

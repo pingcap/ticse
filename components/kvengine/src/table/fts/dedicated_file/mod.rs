@@ -7,10 +7,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
+use codec::number::NumberCodec;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tikv_util::codec::number;
 use xorf::{BinaryFuse8, Filter};
 
 use crate::{
@@ -18,19 +18,21 @@ use crate::{
     ia::ia_file::IaFile,
     table::{
         file::{File, TtlCache},
-        fts::{HandleBlockCache, HandleBlockCacheKey, SortedPkIterator},
+        fts::{HandleBlockCache, HandleBlockCacheKey},
         ChecksumType,
     },
 };
 
 mod builder;
 mod bytes_directory;
+mod iter;
 
 #[cfg(test)]
 mod test;
 
 pub use builder::*;
 pub use bytes_directory::*;
+pub use iter::*;
 
 /// Magic number for FTS DedicatedFile format
 pub const FTS_DEDICATED_FILE_MAGIC: u32 = 0xFEE74B2F;
@@ -204,13 +206,8 @@ impl DedicatedFileFooter {
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
 /// Main data is accessed through mmap, accelerated data is cached through
 /// TtlCache.
-pub struct DedicatedFile<Info>(Arc<DedicatedFileCore<Info>>);
-
-impl<Info> Clone for DedicatedFile<Info> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
+#[derive(Clone)]
+pub struct DedicatedFile<Info: Clone>(Arc<DedicatedFileCore<Info>>);
 
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Info> {
@@ -432,7 +429,7 @@ impl DedicatedFile<()> {
     }
 }
 
-impl<Info: Debug> Debug for DedicatedFile<Info> {
+impl<Info: Debug + Clone> Debug for DedicatedFile<Info> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DedicateddFile")
             .field("file", &self.0.file)
@@ -442,7 +439,7 @@ impl<Info: Debug> Debug for DedicatedFile<Info> {
     }
 }
 
-impl<Info> DedicatedFile<Info> {
+impl<Info: Clone> DedicatedFile<Info> {
     // ... new, load_footer, load_props, load_pk_filter and other methods ...
     // [These method implementations are very similar to PackedFile, just with
     // different offsets and metadata structures]
@@ -652,191 +649,13 @@ impl<Info> DedicatedFile<Info> {
 
     /// Creates an iterator over all sorted primary keys in this DedicatedFile.
     /// The iterator returns (pk_bytes, version, is_deleted) tuples.
-    /// For int PKs, pk_bytes contains the NumberEncoder-encoded i64 bytes.
+    /// For int PKs, pk_bytes is in memory comparable format.
     /// For common PKs, pk_bytes contains the actual PK bytes.
     /// The PKs are already sorted by ascending PK and descending version for
     /// same PK.
     pub async fn pk_iter(&self) -> Result<DedicatedFilePkIterator<Info>> {
         // Clone is cheap since DedicatedFile is Arc<DedicatedFileCore>
         DedicatedFilePkIterator::new(self.clone()).await
-    }
-}
-
-/// Main PK iterator for DedicatedFile that iterates across all handle blocks
-pub struct DedicatedFilePkIterator<Info> {
-    current_handle_block: Option<Arc<HandleBlockAccessor>>,
-    current_handle_block_it: HandleBlockIterator<Info>,
-    current_handle_block_pk_iter: Option<HandleBlockAccessorPkIterator>,
-    is_finished: bool,
-    is_int_handle: bool,
-
-    pk_buffer: Vec<u8>,
-}
-
-impl<Info> DedicatedFilePkIterator<Info> {
-    async fn new(dedicated_file: DedicatedFile<Info>) -> Result<Self> {
-        let is_int_handle = dedicated_file.props().get_is_int_handle();
-        let current_handle_block_it = dedicated_file.handle_block_iter()?;
-
-        // Pre-allocate buffer with optimized capacity.
-        let initial_capacity = if is_int_handle { 8 } else { 32 };
-        let pk_buffer = Vec::with_capacity(initial_capacity);
-
-        Ok(Self {
-            current_handle_block: None,
-            current_handle_block_it,
-            current_handle_block_pk_iter: None,
-            is_finished: false,
-            is_int_handle,
-            pk_buffer,
-        })
-    }
-
-    /// Get the next (pk_bytes, version, is_deleted) tuple
-    pub fn next(
-        &mut self,
-    ) -> impl std::future::Future<Output = Result<Option<(&[u8], u64, u8)>>> + '_ {
-        self.next_impl()
-    }
-
-    async fn next_impl(&mut self) -> Result<Option<(&[u8], u64, u8)>> {
-        loop {
-            if self.is_finished {
-                return Ok(None);
-            }
-
-            // Try to get next item from current iterator
-            if let Some(ref mut pk_iter) = self.current_handle_block_pk_iter {
-                if let Some((pk_bytes, version, is_deleted)) = pk_iter.next() {
-                    // Use async-safe buffer approach: copy to internal buffer, return slice
-                    // reference
-                    self.pk_buffer.clear();
-                    self.pk_buffer.extend_from_slice(pk_bytes);
-                    return Ok(Some((&self.pk_buffer, version, is_deleted)));
-                }
-                // Current iterator exhausted, clear it
-                self.current_handle_block_pk_iter = None;
-            }
-
-            // Load next handle block and create new iterator
-            match self.current_handle_block_it.next().await? {
-                Some(next_handle_block) => {
-                    self.current_handle_block = Some(next_handle_block.clone());
-
-                    // Create new PK iterator for this handle block
-                    let pk_iter =
-                        HandleBlockAccessor::pk_iter(next_handle_block, self.is_int_handle);
-
-                    self.current_handle_block_pk_iter = Some(pk_iter);
-                    // Continue loop to get first item from new iterator
-                }
-                None => {
-                    self.is_finished = true;
-                    return Ok(None);
-                }
-            }
-        }
-    }
-}
-
-// Implementation of SortedPkIterator for DedicatedFilePkIterator to enable
-// direct usage with merge_indexed_pk_iterators
-impl<Info> SortedPkIterator for DedicatedFilePkIterator<Info> {
-    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
-        // Use futures executor to handle async operations synchronously
-        // This enables production usage with the sync interface required by
-        // merge_indexed_pk_iterators
-        match futures::executor::block_on(self.next_impl()) {
-            Ok(Some(result)) => Some(result),
-            Ok(None) => None,
-            Err(_) => None, // Handle errors by terminating iteration
-        }
-    }
-}
-
-/// Iterator for handle blocks in a DedicatedFile
-pub struct HandleBlockIterator<Info> {
-    dedicated_file: DedicatedFile<Info>, /* DedicatedFile is just Arc<DedicatedFileCore>, so
-                                          * clone is cheap */
-    handle_index_block: Arc<ftspb::DedicatedFileHandleIndexBlock>,
-    current_block_index: usize,
-    is_int_handle: bool,
-}
-
-impl<Info> HandleBlockIterator<Info> {
-    fn new(dedicated_file: DedicatedFile<Info>) -> Result<Self> {
-        let handle_index_block = dedicated_file.get_handle_index_block()?;
-        let is_int_handle = dedicated_file.props().get_is_int_handle();
-
-        Ok(Self {
-            dedicated_file,
-            handle_index_block,
-            current_block_index: 0,
-            is_int_handle,
-        })
-    }
-
-    /// Get the next handle block accessor
-    pub async fn next(&mut self) -> Result<Option<Arc<HandleBlockAccessor>>> {
-        if self.current_block_index >= self.handle_index_block.handle_block_start_key.len() {
-            return Ok(None);
-        }
-
-        let block_accessor = self
-            .dedicated_file
-            .get_handle_block_accessor(
-                self.current_block_index,
-                &self.handle_index_block,
-                self.is_int_handle,
-            )
-            .await?;
-
-        self.current_block_index += 1;
-        Ok(Some(block_accessor))
-    }
-}
-
-/// Iterator implementation for HandleBlockAccessor that returns sorted primary
-/// keys
-pub struct HandleBlockAccessorPkIterator {
-    accessor: Arc<HandleBlockAccessor>,
-    current_index: usize,
-    is_int_handle: bool,
-}
-
-impl HandleBlockAccessorPkIterator {
-    fn new(accessor: Arc<HandleBlockAccessor>, is_int_handle: bool) -> Self {
-        Self {
-            accessor,
-            current_index: 0,
-            is_int_handle,
-        }
-    }
-}
-
-impl SortedPkIterator for HandleBlockAccessorPkIterator {
-    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
-        if self.current_index >= self.accessor.n_pk as usize {
-            return None;
-        }
-
-        let version = self.accessor.versions[self.current_index];
-        let is_deleted = self.accessor.delete_marks[self.current_index];
-
-        let pk_bytes = if self.is_int_handle {
-            // For int PK, extract 8 bytes from encoded data - return direct slice
-            let start_offset = self.current_index * 8;
-            let end_offset = start_offset + 8;
-            &self.accessor.pk_data.as_ref()[start_offset..end_offset]
-        } else {
-            // For common PK, use offsets to get the slice
-            let start_offset = self.accessor.pk_common_offsets[self.current_index] as usize;
-            let end_offset = self.accessor.pk_common_offsets[self.current_index + 1] as usize;
-            &self.accessor.pk_data.as_ref()[start_offset..end_offset]
-        };
-
-        self.current_index += 1;
-        Some((pk_bytes, version, is_deleted))
     }
 }
 
@@ -995,8 +814,7 @@ impl HandleBlockAccessor {
                     self.pk_data.len()
                 )
             })?;
-        let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
-        number::decode_i64(&mut bytes_slice).map_err(|e| anyhow!("Failed to decode i64 PK: {}", e))
+        Ok(NumberCodec::decode_i64(pk_bytes))
     }
 
     fn common_pk_at(&self, i: usize) -> Result<&[u8]> {
@@ -1062,7 +880,7 @@ impl HandleBlockAccessor {
 
     /// Creates an iterator over the sorted primary keys in this handle block.
     /// The iterator returns (pk_bytes, version, is_deleted) tuples.
-    /// For int PKs, pk_bytes contains the NumberEncoder-encoded i64 bytes.
+    /// For int PKs, pk_bytes is in memory comparable format.
     /// For common PKs, pk_bytes contains the actual PK bytes.
     /// The PKs are already sorted by ascending PK and descending version for
     /// same PK.
