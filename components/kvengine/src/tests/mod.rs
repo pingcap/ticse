@@ -4,8 +4,7 @@ mod test_columnar;
 mod test_txn_file;
 
 use std::{
-    collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread,
-    time::Duration, u64, vec,
+    collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, u64, vec,
 };
 
 use bytes::{Buf, Bytes};
@@ -23,8 +22,8 @@ use crate::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, BIT_DELETE, OP_PUT,
     },
     test_engine::{
-        new_test_engine, new_test_engine_opt, ApplyTask, TestEngine, DEF_BLOCK_SIZE,
-        KEYSPACE_ID, TABLE_KEY_PREFIX,
+        new_test_engine, new_test_engine_opt, ApplyTask, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
+        TABLE_KEY_PREFIX,
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,

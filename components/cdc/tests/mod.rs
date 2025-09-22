@@ -251,7 +251,7 @@ impl CloudTestSuiteBuilder {
         }
 
         let pd_client = svc_ext.get_pd_client();
-        //test_util::init_log_for_test();
+        // test_util::init_log_for_test();
 
         TestSuite {
             cluster: TestCluster::CloudEngine {
