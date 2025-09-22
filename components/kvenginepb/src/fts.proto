@@ -97,6 +97,12 @@ message DedicatedFilePropertyBlock {
   bool is_int_handle = 2;
   // Location information of all Tantivy index files within the Data Block.
   DedicatedFileTantivyFiles tantivy_files = 10;
+  // Smallest row key in the file
+  // Used for key range filtering similar to vector index
+  bytes smallest_key = 3;
+  // Largest row key in the file
+  // Used for key range filtering similar to vector index
+  bytes largest_key = 4;
 }
 // ----------------- DedicatedFile -----------------
 
