@@ -65,6 +65,9 @@ pub struct RestoreTikvArgs {
     /// WAL target file size.
     #[clap(long, default_value = "512MB")]
     pub wal_target_size: ReadableSize,
+
+    pub epoch: u32,
+    pub offset: u64,
 }
 
 #[derive(Args)]
@@ -149,6 +152,8 @@ fn execute_restore_tikv(args: RestoreTikvArgs) {
         args.store_id,
         args.new_store_id_delta,
         &args.path,
+        args.epoch,
+        args.offset,
     );
 }
 

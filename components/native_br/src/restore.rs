@@ -63,41 +63,55 @@ pub fn restore_tikv(
     store_id: u64,
     new_store_id_delta: u64,
     path: &str,
+    epoch_id: u32,
+    offset: u64,
 ) {
     let tag = format!("restore_tikv:{store_id}");
     let dfs_conf = config.dfs.clone();
     let s3fs = S3Fs::new_from_config(dfs_conf);
-    let cluster_backup = get_cluster_backup_meta(&s3fs, name);
-    let s3fs_clone = s3fs.clone();
+    let mut cluster_backup = get_cluster_backup_meta(&s3fs, name);
+    // let s3fs_clone = s3fs.clone();
     // Get the alloc_id in the cluster latest backup meta.
-    let latest_cluster_backup = s3fs_clone
-        .get_runtime()
-        .block_on(get_latest_backup_meta(
-            &s3fs_clone,
-            cluster_backup.cluster_id,
-        ))
-        .unwrap_or_else(|_| cluster_backup.clone());
-    let alloc_id = latest_cluster_backup.alloc_id + new_store_id_delta;
+    // let latest_cluster_backup = s3fs_clone
+    //     .get_runtime()
+    //     .block_on(get_latest_backup_meta(
+    //         &s3fs_clone,
+    //         cluster_backup.cluster_id,
+    //     ))
+    //     .unwrap_or_else(|_| cluster_backup.clone());
+    // let alloc_id = latest_cluster_backup.alloc_id + new_store_id_delta;
+    let alloc_id = cluster_backup.alloc_id;
 
     // Pre-check all new store ids to avoid conflicts.
-    cluster_backup.get_stores().iter().for_each(|store| {
-        let new_store_id = get_new_store_id(alloc_id, cluster_backup.get_stores(), store.store_id);
-        info!(
-            "check new store id {} for store id {}",
-            new_store_id, store.store_id
-        );
-        match check_store_id_exists(&s3fs_clone, new_store_id) {
-            Ok(false) => {}
-            Ok(true) => {
-                panic!("new store id {} already exists", new_store_id);
-            }
-            Err(e) => {
-                panic!("check store id failed: {}", e);
-            }
-        }
-    });
+    // cluster_backup.get_stores().iter().for_each(|store| {
+    //     let new_store_id = get_new_store_id(alloc_id,
+    // cluster_backup.get_stores(), store.store_id);     info!(
+    //         "check new store id {} for store id {}",
+    //         new_store_id, store.store_id
+    //     );
+    //     match check_store_id_exists(&s3fs_clone, new_store_id) {
+    //         Ok(false) => {}
+    //         Ok(true) => {
+    //             panic!("new store id {} already exists", new_store_id);
+    //         }
+    //         Err(e) => {
+    //             panic!("check store id failed: {}", e);
+    //         }
+    //     }
+    // });
     let is_lightweight = cluster_backup.get_is_lightweight();
     if store_id > 0 {
+        if let Some(store_meta) = cluster_backup
+            .mut_stores()
+            .iter_mut()
+            .find(|store| store.store_id == store_id)
+        {
+            store_meta.epoch = epoch_id;
+            store_meta.offset = offset;
+        } else {
+            panic!("store id {} not found in backup meta", store_id);
+        }
+
         let tikv_conf = generate_store_config(path, config.wal_target_size);
         if is_lightweight {
             let truncate_ts = cluster_backup.backup_ts;
@@ -118,12 +132,12 @@ pub fn restore_tikv(
         )
         .unwrap();
 
-        if new_store_id_delta > 0 {
-            info!(
-                "!!!ATTENTION!!! new_store_id_delta {}, please also specify this in restore pd.",
-                new_store_id_delta
-            );
-        }
+        // if new_store_id_delta > 0 {
+        //     info!(
+        //         "!!!ATTENTION!!! new_store_id_delta {}, please also specify
+        // this in restore pd.",         new_store_id_delta
+        //     );
+        // }
     }
 }
 
@@ -289,7 +303,8 @@ fn setup_raft_engine(
         };
         replay_wal_logs_from_backup(tag, &ctx, snap_epoch_opt.unwrap())?;
     }
-    setup_raft_engine_new_store_id(&rf_engine, cluster_backup, store_id, alloc_id);
+    // setup_raft_engine_new_store_id(&rf_engine, cluster_backup, store_id,
+    // alloc_id);
 
     Ok(())
 }
