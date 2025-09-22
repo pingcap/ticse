@@ -290,13 +290,13 @@ impl ObjectStorageWorker {
         let healthy = self.healthy.clone();
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
-        self.s3fs.get_runtime().spawn_blocking(move || {
-            if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
-                error!("{} put wal chunk failed", store_id; "err" => ?err);
-                healthy.set_unhealthy(epoch_id, "put wal chunk");
-            }
-            drop(acquired);
-        });
+        // self.s3fs.get_runtime().spawn_blocking(move || {
+        //     if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
+        //         error!("{} put wal chunk failed", store_id; "err" => ?err);
+        //         healthy.set_unhealthy(epoch_id, "put wal chunk");
+        //     }
+        //     drop(acquired);
+        // });
 
         Ok(())
     }
@@ -472,13 +472,13 @@ impl ObjectStorageWorker {
         let healthy = self.healthy.clone();
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
-        self.s3fs.get_runtime().spawn_blocking(move || {
-            if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
-                error!("{} put wal chunk failed", store_id, ; "err" => ?err);
-                healthy.set_unhealthy(epoch_id, "put wal chunk");
-            }
-            drop(acquired);
-        });
+        // self.s3fs.get_runtime().spawn_blocking(move || {
+        //     if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
+        //         error!("{} put wal chunk failed", store_id, ; "err" => ?err);
+        //         healthy.set_unhealthy(epoch_id, "put wal chunk");
+        //     }
+        //     drop(acquired);
+        // });
 
         Ok(())
     }

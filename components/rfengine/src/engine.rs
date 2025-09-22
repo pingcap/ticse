@@ -179,11 +179,12 @@ impl RfEngineCore {
         let (service_tx, service_rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
-        let writer_type = if cfg.cli_mode {
-            WriterType::CliMode
-        } else {
-            WriterType::Sync
-        };
+        // let writer_type = if cfg.cli_mode {
+        //     WriterType::CliMode
+        // } else {
+        //     WriterType::Sync
+        // };
+        let writer_type = WriterType::CliMode;
         let writer = WalWriter::new(
             wal_dir,
             wal_size,
@@ -227,9 +228,9 @@ impl RfEngineCore {
             _lock: lock,
         };
         let async_offset = en.load(&manifest)?;
-        if cfg.cli_mode {
-            return Ok(en);
-        }
+        // if cfg.cli_mode {
+        //     return Ok(en);
+        // }
         {
             let async_wal_writer = if en.is_async_wal_enabled() {
                 let mut async_wal_writer = WalWriter::new(

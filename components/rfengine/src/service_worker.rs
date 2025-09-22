@@ -142,35 +142,35 @@ impl ServiceWorker {
         };
 
         let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
-        let dfs_worker_handle = if let Some((cfg, s3fs)) = lightweight_backup {
-            let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
-            let mut dfs_worker = ObjectStorageWorker::new(
-                cfg,
-                s3fs,
-                epoch_id,
-                engine_id.clone(),
-                healthy.clone(),
-                dfs_worker_rx,
-                compact_worker_tx,
-                service_worker_epoch.clone(),
-            );
-            let handle = std::thread::Builder::new()
-                .name(DFS_WORKER_THREAD_NAME.to_string())
-                .spawn_wrapper(move || dfs_worker.run())
-                .unwrap();
-            Some(ObjectStorageWorkerHandle {
-                task_sender: dfs_worker_tx,
-                handle,
-            })
-        } else {
-            None
-        };
+        // let dfs_worker_handle = if let Some((cfg, s3fs)) = lightweight_backup {
+        //     let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
+        //     let mut dfs_worker = ObjectStorageWorker::new(
+        //         cfg,
+        //         s3fs,
+        //         epoch_id,
+        //         engine_id.clone(),
+        //         healthy.clone(),
+        //         dfs_worker_rx,
+        //         compact_worker_tx,
+        //         service_worker_epoch.clone(),
+        //     );
+        //     let handle = std::thread::Builder::new()
+        //         .name(DFS_WORKER_THREAD_NAME.to_string())
+        //         .spawn_wrapper(move || dfs_worker.run())
+        //         .unwrap();
+        //     Some(ObjectStorageWorkerHandle {
+        //         task_sender: dfs_worker_tx,
+        //         handle,
+        //     })
+        // } else {
+        //     None
+        // };
         ServiceWorker {
             engine_id,
             epoch_id: service_worker_epoch,
             async_wal_writer,
             bytes_since_last_sync: 0,
-            dfs_worker_handle,
+            dfs_worker_handle: None,
             rx,
             compact_worker_handle,
             dfs_worker_healthy: healthy,
