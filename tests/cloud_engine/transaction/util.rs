@@ -653,17 +653,21 @@ fn execute_single_operation(
 
             let txn_muts = TxnMutations::from_normal(vec![mutation]);
             let ttl = if *expired { 1 } else { 20000 };
-            let prewrite_result = client.kv_prewrite_with_retry_opt(
+            let result = client.kv_prewrite_with_retry_opt_with_options(
                 target_key.to_vec().into(),
                 None,
                 txn_muts,
                 *start_ts,
-                false,
-                ttl,
-                for_update_ts.unwrap_or(TimeStamp::zero()),
+                test_cloud_server::client::PrewriteOptions {
+                    ttl,
+                    skip_constraint_check: *skip_constraint_check,
+                    for_update_ts: (*for_update_ts).unwrap_or_default(),
+                    pessimistic_action: *pessimistic_action,
+                    is_retry: *is_retry,
+                    ..Default::default()
+                },
             );
-
-            match prewrite_result {
+            match result {
                 Ok(_) => ExpectedResult::Success,
                 Err(e) => {
                     info!("prewrite failed: {:?}", e);

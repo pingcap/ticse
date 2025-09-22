@@ -18,7 +18,7 @@ use cloud_encryption::EncryptionKey;
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    encode_extra_txn_status_key, encryption_key_from_shard_properties, get_shard_property, mvcc,
+    encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
     table::{memtable::WriteBatchEntry, InnerKey},
     util::PropertiesHelper,
     ChangeSet, Engine, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY, ENCRYPTION_META_KEY,
