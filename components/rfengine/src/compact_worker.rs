@@ -1693,6 +1693,7 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             10 * 1024, // rlog_file_size: 10KB
             Arc::new(ArcSwap::default()),
+            Arc::default(),
         );
 
         let mut peer_batch = PeerBatch::new(1, 1000);
