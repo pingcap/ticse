@@ -20,7 +20,7 @@ use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
-use dashmap::{mapref::entry::Entry, DashMap, DashSet};
+use dashmap::{DashMap, DashSet};
 use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
@@ -597,13 +597,6 @@ impl EngineCore {
                 .map(|r| r.value().clone());
             if let Some(shards) = shards_entry {
                 shards.remove(&shard_id);
-                if shards.is_empty() {
-                    if let Entry::Occupied(e) = self.keyspace_shards.entry(keyspace_id) {
-                        if e.get().is_empty() {
-                            e.remove();
-                        }
-                    }
-                }
             }
             return true;
         }
