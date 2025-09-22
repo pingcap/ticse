@@ -438,12 +438,15 @@ impl Value {
 
     #[inline(always)]
     pub fn user_meta(&self) -> &[u8] {
+        if self.is_value_empty() {
+            return &[];
+        }
         // From https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html, it is an undefined
         // behavior that the first parameter of slice::from_raw_parts is a null ptr, we
         // use a debug_assert! to make this case testable. Without it, the code might
         // passes the test because undefine behavior deos not always causing an
         // error.
-        debug_assert!(!self.ptr.is_null(),);
+        debug_assert!(!self.ptr.is_null());
         // SAFETY: len > 0 and ptr is non-null and points to user_meta start.
         unsafe { slice::from_raw_parts::<u8>(self.ptr, self.user_meta_len()) }
     }
@@ -1424,7 +1427,6 @@ mod tests {
     fn test_encode_ptr_cases() {
         // Case 1: ptr is tombstone case, value_len == 0
         let tombstone = Value::new_tombstone(123);
-        assert!(tombstone.ptr.is_null());
         assert_eq!(tombstone.value_len(), 0);
         let mut buf = vec![0; tombstone.encoded_size()];
         tombstone.encode(&mut buf);
@@ -1459,6 +1461,21 @@ mod tests {
             buf.len(),
             VALUE_VERSION_OFF + VALUE_VERSION_LEN + only_meta.len()
         );
+
+        // Case 4: ptr is null (Value::new()) → only preamble is written
+        let v = Value::new();
+        assert!(v.ptr.is_null());
+        assert_eq!(v.value_len(), 0);
+        assert_eq!(v.user_meta_len, 0);
+        assert_eq!(v.version, 0);
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        // Only preamble should be written: meta=0, user_meta_len=0, version=0
+        assert_eq!(buf[0], 0); // meta should be 0 (no flags set)
+        assert_eq!(buf[1], 0); // user_meta_len should be 0
+        let ver =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(ver, 0); // version should be 0
     }
 
     #[test]
