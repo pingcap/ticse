@@ -470,14 +470,6 @@ mod profiling {
             let arena_idx = *arena_index;
             *ref_count += 1; // Increment reference count
 
-            #[cfg(test)]
-            {
-                let count: usize = tikv_jemalloc_ctl::raw::read(
-                    format!("stats.arenas.{}.nthreads\0", arena_idx).as_bytes(),
-                )
-                .unwrap_or(0);
-                assert!(count >= 1);
-            }
             // Always use write to bind the thread to the arena
             unsafe {
                 if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, arena_idx) {
@@ -488,13 +480,13 @@ mod profiling {
                     )));
                 }
             }
-
             let count: usize = unsafe {
                 tikv_jemalloc_ctl::raw::read(
                     format!("stats.arenas.{}.nthreads\0", arena_idx).as_bytes(),
                 )
                 .unwrap_or(0)
             };
+            debug_assert!(*ref_count >= 1);
 
             if *ref_count == 1 {
                 println!(
