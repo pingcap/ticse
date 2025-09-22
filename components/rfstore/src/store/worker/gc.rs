@@ -330,7 +330,7 @@ impl GcRunner {
 
     fn remove_kv_garbage_txn_files(
         &self,
-        txn_files: &Vec<PathBuf>,
+        txn_files: &[PathBuf],
         kv_txn_chunk_ids: &HashSet<u64>,
         blacklist_file_ids: &HashSet<u64>,
     ) -> kvengine::Result<()> {
