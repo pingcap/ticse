@@ -2912,7 +2912,7 @@ impl PartialEq for Properties {
         }
         self_m
             .iter()
-            .all(|(k, v)| other_m.get(k).map_or(false, |other_v| v == other_v))
+            .all(|(k, v)| other_m.get(k).is_some_and(|other_v| v == other_v))
     }
 }
 
