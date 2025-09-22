@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections,
     collections::{HashMap, VecDeque},
     fs,
     fs::{File, OpenOptions},
@@ -14,13 +15,16 @@ use std::{
     },
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, BufMut};
+use kvproto::metapb;
+use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use tikv_util::{error, info, warn};
 
 use crate::{
     metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name, writer::EPOCH_SNAPSHOT_LEN, PeerMeta,
-    TRUNCATE_ALL_INDEX,
+    KV_ENGINE_META_KEY, REGION_META_KEY_PREFIX, TRUNCATE_ALL_INDEX,
 };
 
 const REWRITE_DIFF: u32 = 10;
@@ -149,7 +153,23 @@ impl Manifest {
         Ok(())
     }
 
-    fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
+    fn persist_change_set(&mut self, mut cs: rfenginepb::ChangeSet) -> io::Result<()> {
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(291788);
+        let mut remove_peers = collections::HashSet::new();
+        for (&peer_id, meta_file) in &self.peers {
+            for (state_key, state_val) in &meta_file.meta.states {
+                if state_key.starts_with(REGION_META_KEY_PREFIX) {
+                    let mut region = RegionLocalState::new();
+                    region.merge_from_bytes(&state_val).unwrap();
+                    if region.get_region().get_start_key().starts_with(&keyspace_prefix) {
+                        remove_peers.insert(peer_id);
+                    }
+                }
+            }
+        }
+        let mut old_peers = cs.take_peers().into_vec();
+        old_peers.retain(|x| !remove_peers.contains(&x.peer_id));
+        cs.set_peers(old_peers.into());
         self.offset = persist_change_set(&self.file, self.offset, &cs)?;
         Ok(())
     }
