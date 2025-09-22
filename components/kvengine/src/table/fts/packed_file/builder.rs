@@ -8,11 +8,11 @@ use collections::HashSet;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 use xorf::BinaryFuse8;
 
 use super::PackedFileFooter;
 use crate::{codecutil::next_aligned_offset, table::ChecksumType};
-use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
@@ -614,10 +614,12 @@ impl<W: Write> PackedFileBuilder<W> {
         // --- Write Property Block ---
         // Set smallest and biggest row keys in properties (like vector index)
         if !self.smallest_key.is_empty() {
-            self.props.set_smallest_key(std::mem::take(&mut self.smallest_key));
+            self.props
+                .set_smallest_key(std::mem::take(&mut self.smallest_key));
         }
         if !self.biggest_key.is_empty() {
-            self.props.set_largest_key(std::mem::take(&mut self.biggest_key));
+            self.props
+                .set_largest_key(std::mem::take(&mut self.biggest_key));
         }
 
         self.footer.prop_offset = u32::try_from(self.offset)?;

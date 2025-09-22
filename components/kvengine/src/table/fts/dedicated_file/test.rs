@@ -174,8 +174,13 @@ async fn test_common_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
-    let mut builder =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, false, b"test_lp")?;
+    let mut builder = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        false,
+        b"test_lp",
+    )?;
 
     let handle = "handle_111";
     for i in 0..20 {
@@ -483,7 +488,8 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
-    let mut builder = builder::DedicatedFileBuilder::new(&mut buffer, options, 1, true, b"test_lp")?;
+    let mut builder =
+        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, true, b"test_lp")?;
 
     for i in 0..1000 {
         builder.add_pk_int(i, 200, false)?;

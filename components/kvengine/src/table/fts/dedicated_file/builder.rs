@@ -11,12 +11,12 @@ use bytes::BufMut;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
 use super::DedicatedFileFooter;
 use crate::{codecutil::next_aligned_offset, table::ChecksumType};
-use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 
 // warning:
 // bytemuck::cast_slice converts the data based on the platform's default
@@ -495,10 +495,12 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // Write Property Block
         // Set smallest and biggest row keys in properties (like vector index)
         if !self.smallest_key.is_empty() {
-            self.props.set_smallest_key(std::mem::take(&mut self.smallest_key));
+            self.props
+                .set_smallest_key(std::mem::take(&mut self.smallest_key));
         }
         if !self.biggest_key.is_empty() {
-            self.props.set_largest_key(std::mem::take(&mut self.biggest_key));
+            self.props
+                .set_largest_key(std::mem::take(&mut self.biggest_key));
         }
 
         self.footer.prop_offset = self.offset;

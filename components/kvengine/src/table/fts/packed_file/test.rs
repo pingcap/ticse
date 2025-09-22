@@ -520,8 +520,9 @@ async fn test_get_lp_edge_cases() -> Result<()> {
 
 #[tokio::test]
 async fn test_smallest_and_largest_row_keys() -> Result<()> {
-    use crate::table::fts::compact::lp_key;
     use tidb_query_datatype::codec::table::encode_row_key;
+
+    use crate::table::fts::compact::lp_key;
 
     let mut buffer = Vec::new();
     let mut builder = PackedFileBuilder::new(
@@ -566,8 +567,10 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     let key_300_20 = encode_row_key(300, 20);
 
     // In lexicographic byte order:
-    // - Smallest should be encode_row_key(100, 5) (first table, smallest PK in that table)
-    // - Largest should be encode_row_key(300, 20) (last table, largest PK in that table)
+    // - Smallest should be encode_row_key(100, 5) (first table, smallest PK in that
+    //   table)
+    // - Largest should be encode_row_key(300, 20) (last table, largest PK in that
+    //   table)
     assert_eq!(props.get_smallest_key(), &key_100_5);
     assert_eq!(props.get_largest_key(), &key_300_20);
 
