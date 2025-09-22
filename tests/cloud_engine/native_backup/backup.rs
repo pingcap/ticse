@@ -131,8 +131,6 @@ fn restore_cluster(
             store.get_store_id(),
             100,
             raft_db_path.to_str().unwrap(),
-            store.epoch,
-            store.offset,
         );
     }
 
