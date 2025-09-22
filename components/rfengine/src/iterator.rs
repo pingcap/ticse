@@ -24,7 +24,7 @@ pub struct WalIterator {
     in_mem_reader: Option<Box<dyn Read>>,
 }
 
-const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
+const MAX_BATCH_SIZE: usize = 1024 * 1024 * 1024;
 
 impl WalIterator {
     pub(crate) fn new(dir: PathBuf, epoch_id: u32) -> Self {
