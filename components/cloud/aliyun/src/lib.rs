@@ -55,7 +55,7 @@ impl ProvideAwsCredentials for ChainProvider {
     }
 }
 
-pub struct EcsramRoleCredentialsProvider {
+pub struct EcsRamRoleCredentialsProvider {
     role_name: Option<String>,
     disable_imdsv1: bool,
     client: hyper::Client<HttpsConnector<HttpConnector>>,
@@ -164,8 +164,8 @@ fn is_truthy(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-impl EcsramRoleCredentialsProvider {
-    pub fn new() -> Result<EcsramRoleCredentialsProvider, CredentialsError> {
+impl EcsRamRoleCredentialsProvider {
+    pub fn new() -> Result<EcsRamRoleCredentialsProvider, CredentialsError> {
         if let Ok(v) = std::env::var(ECS_METADATA_DISABLED) {
             if is_truthy(&v) {
                 return Err(CredentialsError::new("ECS metadata is disabled by env"));
@@ -182,7 +182,7 @@ impl EcsramRoleCredentialsProvider {
         let https = HttpsConnector::new();
         let client: Client<_, Body> = Client::builder().build(https);
 
-        Ok(EcsramRoleCredentialsProvider {
+        Ok(EcsRamRoleCredentialsProvider {
             role_name,
             disable_imdsv1,
             client,
@@ -203,6 +203,7 @@ impl EcsramRoleCredentialsProvider {
                 .map_err(|e| CredentialsError::new(format!("invalid ttl header: {e}")))?,
         );
 
+        // Try IMDSv2 first; if it fails, attempt IMDSv1 unless explicitly disabled
         let resp = match tokio::time::timeout(TIMEOUT, self.client.request(req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -344,9 +345,10 @@ impl EcsramRoleCredentialsProvider {
             .map_err(|e| CredentialsError::new(format!("json unmarshal fail: {e}")))?;
 
         if data.code.as_deref() != Some("Success") {
-            return Err(CredentialsError::new(
-                "refresh ECS sts token err, Code is not Success",
-            ));
+            return Err(CredentialsError::new(format!(
+                "refresh ECS sts token err, Code:{} is not Success",
+                data.code.as_deref().unwrap_or("None")
+            )));
         }
 
         let (ak, sk, token, exp) = match (
@@ -372,7 +374,7 @@ impl EcsramRoleCredentialsProvider {
 }
 
 #[async_trait]
-impl ProvideAwsCredentials for EcsramRoleCredentialsProvider {
+impl ProvideAwsCredentials for EcsRamRoleCredentialsProvider {
     async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
         let (ak, sk, token, expiration) = self.get_session_credentials().await?;
         Ok(AwsCredentials::new(ak, sk, Some(token), Some(expiration)))
@@ -384,7 +386,7 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
     if let Ok(oidc_provider) = AssumeRoleWithOidcProvider::new() {
         chain_provider.push(oidc_provider);
     }
-    if let Ok(ecs_ram_provider) = EcsramRoleCredentialsProvider::new() {
+    if let Ok(ecs_ram_provider) = EcsRamRoleCredentialsProvider::new() {
         chain_provider.push(ecs_ram_provider);
     }
     let auto_refreshing_provider = ActiveRefreshingProvider::new(Arc::new(chain_provider));
