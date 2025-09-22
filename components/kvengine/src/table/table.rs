@@ -366,6 +366,11 @@ impl Value {
     /// Encode the contents in buf.
     pub(crate) fn encode(&self, buf: &mut [u8]) {
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
+        if self.is_value_empty() {
+            return;
+        }
+        debug_assert!(!self.ptr.is_null(),);
+        // SAFETY: len > 0 and ptr is non-null; destination buffer is sized by caller.
         unsafe {
             ptr::copy(
                 self.ptr.add(self.user_meta_len()),
@@ -435,6 +440,16 @@ impl Value {
 
     #[inline(always)]
     pub fn user_meta(&self) -> &[u8] {
+        if self.is_value_empty() {
+            return &[];
+        }
+        // From https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html, it is an undefined
+        // behavior that the first parameter of slice::from_raw_parts is a null ptr, we
+        // use a debug_assert! to make this case testable. Without it, the code might
+        // passes the test because undefine behavior deos not always causing an
+        // error.
+        debug_assert!(!self.ptr.is_null(),);
+        // SAFETY: len > 0 and ptr is non-null and points to user_meta start.
         unsafe { slice::from_raw_parts::<u8>(self.ptr, self.user_meta_len()) }
     }
 
@@ -445,16 +460,22 @@ impl Value {
 
     #[inline(always)]
     pub fn get_value(&self) -> &[u8] {
-        if self.is_value_empty() {
+        let len = self.value_len();
+        if len == 0 {
             return &[];
         }
         unsafe {
-            if self.blob_ptr.is_null() {
-                slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len())
-            } else {
-                slice::from_raw_parts::<u8>(self.blob_ptr, self.value_len())
+            if !self.blob_ptr.is_null() {
+                // SAFETY: blob_ptr is set to a valid slice in fill_in_blob.
+                return slice::from_raw_parts::<u8>(self.blob_ptr, len);
             }
         }
+        if self.ptr.is_null() {
+            debug_assert!(false, "Value::get_value: null ptr with non-zero value_len");
+            return &[];
+        }
+        // SAFETY: len > 0 and ptr is non-null; value bytes start after user_meta.
+        unsafe { slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), len) }
     }
 
     #[inline(always)]
@@ -1408,5 +1429,80 @@ mod tests {
 
         let owned_inner_key = OwnedInnerKey::new_end_key(bytes::Bytes::from(keyspace_end_key));
         assert_eq!(GLOBAL_SHARD_END_KEY, owned_inner_key.as_ref().deref());
+    }
+
+    #[test]
+    fn test_encode_ptr_cases() {
+        // Case 1: ptr is null, value_len == 0 → encode should not read ptr and should
+        // not panic
+        let tombstone = Value::new_tombstone(123);
+        assert!(tombstone.ptr.is_null());
+        assert_eq!(tombstone.value_len(), 0);
+        let mut buf = vec![0; tombstone.encoded_size()];
+        tombstone.encode(&mut buf);
+        // Only preamble should be written: meta, user_meta_len=0, version
+        assert_eq!(buf[0], BIT_DELETE);
+        assert_eq!(buf[1], 0);
+        let ver =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(ver, 123);
+
+        // Case 2: ptr is non-null, value_len > 0 → encode copies value bytes
+        let user_meta = b"m"; // 1 byte user meta
+        let val = b"abc";
+        let combined = [&user_meta[..], &val[..]].concat();
+        let v = Value::new_with_meta_version(0, 7, user_meta.len() as u8, combined.as_slice());
+        assert!(!v.ptr.is_null());
+        assert_eq!(v.value_len(), val.len());
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        // Compare with reference encoding
+        let expected = Value::encode_buf(0, user_meta, 7, val);
+        assert_eq!(buf, expected);
+
+        // Case 3: ptr is non-null, value_len == 0 → only preamble is written
+        let only_meta = b"meta";
+        let v = Value::new_with_meta_version(0, 9, only_meta.len() as u8, only_meta);
+        assert!(!v.ptr.is_null());
+        assert_eq!(v.value_len(), 0);
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        assert_eq!(
+            buf.len(),
+            VALUE_VERSION_OFF + VALUE_VERSION_LEN + only_meta.len()
+        );
+    }
+
+    #[test]
+    fn test_user_meta_ptr_cases() {
+        // Test case 1: user_meta_len is 0, ptr is null
+        let value = Value::new();
+        assert_eq!(value.user_meta_len(), 0);
+        // This should return an empty slice, not panic
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
+
+        // Test case 2: user_meta_len is 0, but ptr points to valid memory
+        let data = b"some_data";
+        let value = Value {
+            ptr: data.as_ptr(),
+            meta: 0,
+            user_meta_len: 0, // Length is 0
+            len: 0,
+            version: 1,
+            blob_ptr: std::ptr::null(),
+        };
+        assert_eq!(value.user_meta_len(), 0);
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
+
+        // Test case 3: user_meta_len is 0, ptr is null (tombstone case)
+        let value = Value::new_tombstone(100);
+        assert_eq!(value.user_meta_len(), 0);
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
     }
 }
