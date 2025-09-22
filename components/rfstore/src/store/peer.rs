@@ -1940,6 +1940,7 @@ impl<'a> PreprocessRef<'a> {
             return Ok(());
         }
         if let Some(kv) = ctx.kv {
+            // Only when we are not in restore (ctx.kv != None), we track pending files.
             let pending_files = EngineCore::collect_pending_files(&cs);
             kv.track_unapplied_pending_files(
                 shard_meta.id,

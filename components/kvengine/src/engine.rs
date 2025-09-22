@@ -905,16 +905,18 @@ impl EngineCore {
         }
     }
 
-    /// Collects file IDs from a ChangeSet that has newly created files.
-    ///
-    /// This function analyzes different types of changesets and extracts file
-    /// IDs for files that are newly created as part of various operations
-    /// like flush, compaction, ingestion, etc. These file IDs are used for
-    /// tracking pending files that need to be managed by the storage
-    /// engine.
-    ///
-    /// Note: Some non-newly-created files may also be collected in certain
-    /// scenarios (e.g., files that are moved down during compaction).
+    // Collects file IDs from a ChangeSet that has newly created files.
+    //
+    // This function analyzes different types of changesets and extracts file
+    // IDs for files that are newly created as part of various operations
+    // like flush, compaction, ingestion, etc. These file IDs are used for
+    // tracking pending files that need to be managed by the storage
+    // engine.
+    //
+    // Note: Some non-newly-created files may also be collected in certain
+    // scenarios (e.g., files that are moved down during compaction).
+    //
+    // This function is a static method for easier testing.
     pub fn collect_pending_files(cs: &kvenginepb::ChangeSet) -> Vec<u64> {
         let mut new_file_ids = Vec::new();
         // Collect new file IDs based on changeset type
