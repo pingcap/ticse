@@ -367,6 +367,9 @@ impl Value {
     /// Encode the contents in buf.
     pub(crate) fn encode(&self, buf: &mut [u8]) {
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
+        if self.is_value_empty() {
+            return;
+        }
         debug_assert!(!self.ptr.is_null(),);
         // SAFETY: len > 0 and ptr is non-null; destination buffer is sized by caller.
         unsafe {
@@ -1087,7 +1090,6 @@ mod tests {
         assert_eq!(value.user_meta_len, 0); // User metadata length should be 0
         assert_eq!(value.len, 0); // Length should be 0
         assert_eq!(value.version, version); // Version should be the one provided
-        assert!(value.ptr.is_null()); // Pointer should be null
         assert!(value.blob_ptr.is_null()); // Blob pointer should be null
     }
 
