@@ -959,6 +959,7 @@ impl ServerCluster {
             };
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
+            // The value is not used as replication worker is disabled.
             // TODO: remove after next upgrade.
             tikv_worker_conf
                 .replication_worker
