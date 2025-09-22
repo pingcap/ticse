@@ -367,9 +367,6 @@ impl Value {
     /// Encode the contents in buf.
     pub(crate) fn encode(&self, buf: &mut [u8]) {
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
-        if self.is_value_empty() {
-            return;
-        }
         debug_assert!(!self.ptr.is_null(),);
         // SAFETY: len > 0 and ptr is non-null; destination buffer is sized by caller.
         unsafe {
@@ -441,9 +438,6 @@ impl Value {
 
     #[inline(always)]
     pub fn user_meta(&self) -> &[u8] {
-        if self.is_value_empty() {
-            return &[];
-        }
         // From https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html, it is an undefined
         // behavior that the first parameter of slice::from_raw_parts is a null ptr, we
         // use a debug_assert! to make this case testable. Without it, the code might
@@ -1434,8 +1428,7 @@ mod tests {
 
     #[test]
     fn test_encode_ptr_cases() {
-        // Case 1: ptr is null, value_len == 0 → encode should not read ptr and should
-        // not panic
+        // Case 1: ptr is tombstone case, value_len == 0
         let tombstone = Value::new_tombstone(123);
         assert!(tombstone.ptr.is_null());
         assert_eq!(tombstone.value_len(), 0);
@@ -1499,7 +1492,7 @@ mod tests {
         assert_eq!(user_meta.len(), 0);
         assert_eq!(user_meta, &[] as &[u8]);
 
-        // Test case 3: user_meta_len is 0, ptr is null (tombstone case)
+        // Test case 3: user_meta_len is 0, ptr is tombstone case
         let value = Value::new_tombstone(100);
         assert_eq!(value.user_meta_len(), 0);
         let user_meta = value.user_meta();
