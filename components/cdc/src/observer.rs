@@ -3,12 +3,10 @@
 use std::sync::{Arc, RwLock};
 
 use collections::HashMap;
-
 use fail::fail_point;
 use kvproto::metapb::Region;
 use raft::StateRole;
 use raftstore::{coprocessor::*, Error as RaftStoreError};
-
 use tikv::storage::Statistics;
 use tikv_util::{error, memory::MemoryQuota, warn, worker::Scheduler};
 
@@ -208,13 +206,11 @@ impl RegionChangeObserver for CdcObserver {
 mod tests {
     use std::time::Duration;
 
-    
     use kvengine::test_engine::new_test_engine;
     use kvproto::metapb::Region;
     use raftstore::coprocessor::RoleChange;
-    
     use tikv_util::{store::new_peer, worker::dummy_scheduler};
-    use txn_types::{TxnExtra, TxnExtraScheduler, ReqType};
+    use txn_types::{ReqType, TxnExtra, TxnExtraScheduler};
 
     use super::*;
     use crate::CdcTxnExtraScheduler;
@@ -291,10 +287,10 @@ mod tests {
         );
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
             Task::Deregister(Deregister::Delegate {
-                                 region_id,
-                                 observe_id,
-                                 err,
-                             }) => {
+                region_id,
+                observe_id,
+                err,
+            }) => {
                 assert_eq!(region_id, 1);
                 assert_eq!(observe_id, oid);
                 let store_err = RaftStoreError::NotLeader(region_id, Some(new_peer(2, 2)));
@@ -318,10 +314,10 @@ mod tests {
         );
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
             Task::Deregister(Deregister::Delegate {
-                                 region_id,
-                                 observe_id,
-                                 err,
-                             }) => {
+                region_id,
+                observe_id,
+                err,
+            }) => {
                 assert_eq!(region_id, 1);
                 assert_eq!(observe_id, oid);
                 let store_err = RaftStoreError::NotLeader(region_id, Some(new_peer(3, 3)));

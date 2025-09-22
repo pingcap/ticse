@@ -27,7 +27,7 @@ use kvproto::{
 use log_wrappers::hex_encode;
 use rfstore::{
     router::RaftStoreRouter,
-    store::{Callback, CasualMessage, PeerTag, CheckLeaderTask},
+    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag},
     Error as RaftStoreError,
 };
 use tikv::{
@@ -48,7 +48,8 @@ use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{unbounded, BatchReceiver, Sender, WakePolicy},
-    time::Instant, worker::Scheduler,
+    time::Instant,
+    worker::Scheduler,
 };
 use txn_types::{self, Key};
 
@@ -85,7 +86,7 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
     grpc_thread_load: Arc<ThreadLoadPool>,
 
     proxy: Proxy,
-    
+
     // For handling `CheckLeader` request.
     check_leader_scheduler: Scheduler<CheckLeaderTask>,
 }

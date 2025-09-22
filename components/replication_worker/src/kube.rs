@@ -15,7 +15,7 @@ use kube::{api::PostParams, Api};
 use pd_client::PdClient;
 use resolved_ts::Resolver;
 use security::SecurityConfig;
-use tikv_util::{info, warn, memory::MemoryQuota};
+use tikv_util::{info, memory::MemoryQuota, warn};
 
 use crate::{
     bootstrap, worker::new_keyspace_pd_client, Error, KeyspaceService, KeyspaceStates,

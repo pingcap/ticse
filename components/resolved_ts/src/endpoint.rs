@@ -9,21 +9,18 @@ use std::{
 };
 
 use concurrency_manager::ConcurrencyManager;
-
-use futures::channel::oneshot::{Receiver, Sender, channel};
+use futures::channel::oneshot::{channel, Receiver, Sender};
 use grpcio::Environment;
 use kvproto::{kvrpcpb::LeaderInfo, metapb::Region, raft_cmdpb::AdminCmdType};
 use online_config::{self, ConfigChange, ConfigManager, OnlineConfig};
 use pd_client::PdClient;
 use raftstore::{
     coprocessor::{CmdBatch, ObserveHandle, ObserveId},
-    store::{
-        util::{
-            self, ReadState, RegionReadProgress, RegionReadProgressCore, RegionReadProgressRegistry,
-        },
+    store::util::{
+        self, ReadState, RegionReadProgress, RegionReadProgressCore, RegionReadProgressRegistry,
     },
 };
-use rfstore::{CdcHandle, store::StoreRegionMeta};
+use rfstore::{store::StoreRegionMeta, CdcHandle};
 use security::SecurityManager;
 use tikv::config::ResolvedTsConfig;
 use tikv_util::{
@@ -35,12 +32,12 @@ use tokio::sync::{Notify, Semaphore};
 use txn_types::{Key, TimeStamp};
 
 use crate::{
-    Error, ON_DROP_WARN_HEAP_SIZE, Result, TsSource, TxnLocks,
-    advance::{AdvanceTsWorker, DEFAULT_CHECK_LEADER_TIMEOUT_DURATION, LeadershipResolver},
+    advance::{AdvanceTsWorker, LeadershipResolver, DEFAULT_CHECK_LEADER_TIMEOUT_DURATION},
     cmd::{ChangeLog, ChangeRow},
     metrics::*,
     resolver::{LastAttempt, Resolver},
     scanner::{ScanEntries, ScanTask, ScannerPool},
+    Error, Result, TsSource, TxnLocks, ON_DROP_WARN_HEAP_SIZE,
 };
 
 /// grace period for identifying slow resolved-ts and safe-ts.
@@ -192,11 +189,7 @@ impl ObserveRegion {
         cancelled: Sender<()>,
     ) -> Self {
         ObserveRegion {
-            resolver: Resolver::with_read_progress(
-                meta.id,
-                Some(rrp),
-                memory_quota.clone(),
-            ),
+            resolver: Resolver::with_read_progress(meta.id, Some(rrp), memory_quota.clone()),
             meta,
             handle: ObserveHandle::new(),
             resolver_status: ResolverStatus::Pending {
@@ -236,11 +229,7 @@ impl ObserveRegion {
                     ChangeLog::Rows { rows, index } => {
                         for row in rows {
                             let lock = match row {
-                                ChangeRow::Prewrite {
-                                    key,
-                                    start_ts,
-                                    ..
-                                } => PendingLock::Track {
+                                ChangeRow::Prewrite { key, start_ts, .. } => PendingLock::Track {
                                     key: key.clone(),
                                     start_ts: *start_ts,
                                 },
@@ -301,11 +290,7 @@ impl ObserveRegion {
                     ChangeLog::Rows { rows, index } => {
                         for row in rows {
                             match row {
-                                ChangeRow::Prewrite {
-                                    key,
-                                    start_ts,
-                                    ..
-                                } => {
+                                ChangeRow::Prewrite { key, start_ts, .. } => {
                                     self.resolver.track_lock(
                                         *start_ts,
                                         key.to_raw().unwrap(),
@@ -339,11 +324,8 @@ impl ObserveRegion {
                     panic!("region {:?} resolver has ready", self.meta.id)
                 }
                 for (key, lock) in locks {
-                    self.resolver.track_lock(
-                        lock.ts,
-                        key.to_raw().unwrap(),
-                        Some(apply_index),
-                    )?;
+                    self.resolver
+                        .track_lock(lock.ts, key.to_raw().unwrap(), Some(apply_index))?;
                 }
             }
             ScanEntries::None => {
@@ -355,10 +337,7 @@ impl ObserveRegion {
                     resolver_status.drain_pending_locks(self.meta.id);
                 for lock in pending_locks {
                     match lock {
-                        PendingLock::Track {
-                            key,
-                            start_ts,
-                        } => {
+                        PendingLock::Track { key, start_ts } => {
                             self.resolver.track_lock(
                                 start_ts,
                                 key.to_raw().unwrap(),
@@ -873,9 +852,7 @@ where
         for region_id in regions.iter() {
             if let Some(observe_region) = self.regions.get_mut(region_id) {
                 if let ResolverStatus::Ready = observe_region.resolver_status {
-                    let _ = observe_region
-                        .resolver
-                        .resolve(ts, ts_source.clone());
+                    let _ = observe_region.resolver.resolve(ts, ts_source.clone());
                 }
             }
         }

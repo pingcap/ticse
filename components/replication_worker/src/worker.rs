@@ -578,7 +578,8 @@ impl ReplicationWorker {
 
     fn send_resolved_ts(&mut self) -> Result<()> {
         for task in self.keyspaces.values_mut() {
-            task.get_resolver().resolve(self.last_update_time, TsSource::ReplicationWorker);
+            task.get_resolver()
+                .resolve(self.last_update_time, TsSource::ReplicationWorker);
         }
         for (&region_id, region_request) in &mut self.region_requests {
             if let Some(task_ctx) = self.keyspaces.get_mut(&region_request.keyspace_id) {

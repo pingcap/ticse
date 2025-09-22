@@ -36,7 +36,7 @@ use tikv_util::{
 };
 use time::{Duration, Timespec};
 use tokio::sync::Notify;
-use txn_types::{WriteBatchFlags};
+use txn_types::WriteBatchFlags;
 
 use super::{metrics::PEER_ADMIN_CMD_COUNTER_VEC, peer_storage, Config};
 use crate::{coprocessor::CoprocessorHost, store::snap::SNAPSHOT_VERSION, Error, Result};
@@ -1022,7 +1022,6 @@ impl Display for MsgType<'_> {
         }
     }
 }
-
 
 #[derive(Clone)]
 pub struct RegionReadProgressRegistry {
