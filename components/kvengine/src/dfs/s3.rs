@@ -597,9 +597,6 @@ impl S3FsCore {
                 "content_length" => cap, "read_len" => read_len);
             debug_assert!(false);
         }
-        writer
-            .flush()
-            .map_err(|e| HttpDispatchError::new(format!("flush: {:}", e)))?;
         Ok(read_len)
     }
 

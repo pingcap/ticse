@@ -787,6 +787,8 @@ pub fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileExt;
+
     use bytes::Bytes;
     use futures::future::join_all;
     use kvengine::{
@@ -1240,10 +1242,18 @@ mod tests {
                         .await
                         .unwrap();
                     assert_eq!(len as usize, expected.len());
-                    let mut read_data = Vec::with_capacity(len as usize);
-                    f.rewind().unwrap();
-                    f.read_to_end(&mut read_data).unwrap();
-                    assert_eq!(&read_data, expected.as_ref());
+                    {
+                        let mut read_data = Vec::with_capacity(len as usize);
+                        f.rewind().unwrap();
+                        f.read_to_end(&mut read_data).unwrap();
+                        assert_eq!(&read_data, expected.as_ref());
+                    }
+                    {
+                        // Test for `read_exact_at`:
+                        let mut read_data = vec![0; len as usize];
+                        f.read_exact_at(&mut read_data, 0).unwrap();
+                        assert_eq!(&read_data, expected.as_ref());
+                    }
                 });
                 handles.push(h);
             }
