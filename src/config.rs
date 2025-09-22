@@ -2562,13 +2562,6 @@ pub struct CdcConfig {
 
     pub sink_memory_quota: ReadableSize,
     pub old_value_cache_memory_quota: ReadableSize,
-
-    // Deprecated! preserved for compatibility check.
-    #[online_config(hidden)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[deprecated = "The configuration has been removed."]
-    pub old_value_cache_size: usize,
 }
 
 impl Default for CdcConfig {
@@ -2595,8 +2588,6 @@ impl Default for CdcConfig {
             sink_memory_quota: ReadableSize::mb(512),
             // 512MB memory for old value cache.
             old_value_cache_memory_quota: ReadableSize::mb(512),
-            // Deprecated! preserved for compatibility check.
-            old_value_cache_size: 0,
         }
     }
 }

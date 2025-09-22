@@ -21,9 +21,8 @@ use kvengine::{
     encode_extra_txn_status_key, encryption_key_from_shard_properties, get_shard_property, mvcc,
     table::{memtable::WriteBatchEntry, InnerKey},
     util::PropertiesHelper,
-    ChangeSet, Engine, Shard, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
-    ENCRYPTION_META_KEY, EXTRA_CF, LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
-    WRITE_CF,
+    ChangeSet, Engine, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY, ENCRYPTION_META_KEY,
+    EXTRA_CF, LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, WRITE_CF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{

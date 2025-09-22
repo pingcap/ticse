@@ -1126,62 +1126,6 @@ impl Splitter {
     }
 }
 
-#[allow(dead_code)]
-fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
-    let mut cs = pb::ChangeSet::new();
-    cs.set_shard_id(1);
-    cs.set_shard_ver(1);
-    cs.set_sequence(1);
-    let mut snap = pb::Snapshot::new();
-    snap.set_base_version(1);
-    if enable_inner_key_off {
-        let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
-        snap.set_outer_start(start);
-        snap.set_outer_end(end);
-        snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
-    } else {
-        snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
-    }
-    let props = snap.mut_properties();
-    props.shard_id = 1;
-    cs.set_snapshot(snap);
-    cs
-}
-
-#[allow(dead_code)]
-fn new_test_options(
-    path: impl AsRef<Path>,
-    enable_inner_key_off: bool,
-    block_size: usize,
-) -> Options {
-    let min_blob_size: u32 = match env::var("MIN_BLOB_SIZE") {
-        Ok(val) => match val.trim().parse() {
-            Ok(n) => n,
-            Err(e) => {
-                warn!("MIN_BLOB_SIZE=<number>, got {}", e);
-                DEF_MIN_BLOB_SIZE
-            }
-        },
-        Err(_) => DEF_MIN_BLOB_SIZE,
-    };
-    info!("MIN_BLOB_SIZE={}", min_blob_size);
-    let mut opts = Options::default();
-    opts.local_dir = path.as_ref().to_path_buf();
-    opts.base_size = 64 << 10;
-    opts.table_builder_options.block_size = block_size;
-    opts.table_builder_options.max_table_size = 8 << 10;
-    opts.table_builder_options.flush_split_l0 = true;
-    opts.columnar_build_options.max_columnar_table_size = 1024;
-    opts.columnar_build_options.pack_max_row_count = 9;
-    opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
-    opts.num_compactors = 2;
-    opts.blob_table_build_options.min_blob_size = min_blob_size;
-    opts.max_del_range_delay = Duration::from_secs(1);
-    opts.enable_inner_key_offset = enable_inner_key_off;
-    opts.read_columnar = true;
-    opts
-}
-
 fn i_to_key(i: i32, min_blob_size: u32) -> String {
     if min_blob_size > 0 {
         // 3 -> strlen("key")

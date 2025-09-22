@@ -1357,12 +1357,8 @@ pub mod tests {
     }
 
     impl TestEndpointSuite {
-        // It's important to matain raft receivers in `raft_rxs`, otherwise all cases
-        // need to drop `endpoint` and `rx` in order manually.
         fn add_region(&mut self, region_id: u64, cap: usize) {
             self.cdc_handle.add_region(region_id, cap);
-            // let rx = self.cdc_handle.add_region(region_id, cap);
-            // self.raft_rxs.insert(region_id, rx);
             self.add_local_reader(region_id);
         }
 
@@ -1779,7 +1775,7 @@ pub mod tests {
 
         // Drop CaptureChange message, it should cause scan task failure.
         let timeout = Duration::from_millis(100);
-        // because next-gen all raft msg shares the same channel, we should drain msg
+        // because all raft msg shares the same channel in rfstore, we should drain msg
         // for all regions.
         for id in [1, 101] {
             let (rid, _) = suite.raft_rx.recv_timeout(timeout).unwrap();

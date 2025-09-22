@@ -1323,7 +1323,6 @@ const WARN_LAG_INTERVAL: Duration = Duration::from_secs(60);
 mod tests {
     use std::cell::Cell;
 
-
     use futures::{executor::block_on, stream::StreamExt};
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
     use tikv_util::memory::MemoryQuota;

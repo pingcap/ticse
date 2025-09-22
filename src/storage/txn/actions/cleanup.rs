@@ -159,7 +159,7 @@ pub mod tests {
         let current_ts = current_ts.into();
 
         if !gc_fence.is_zero() && without_target_write {
-            // NOTE: kvengine does not support delete key directly with the original comit
+            // NOTE: kvengine does not support delete key directly with the original commit
             // ts, so the gc fence handle need 3 ts: prewrite,
             // commit(prewrite+1),delete(commit+1). Put a dummy record and
             // remove it after doing cleanup.
