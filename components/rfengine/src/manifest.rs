@@ -17,8 +17,7 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut};
-use kvproto::metapb;
-use kvproto::raft_serverpb::RegionLocalState;
+use kvproto::{metapb, raft_serverpb::RegionLocalState};
 use protobuf::Message;
 use tikv_util::{error, info, warn};
 
@@ -161,13 +160,32 @@ impl Manifest {
                 if state_key.starts_with(REGION_META_KEY_PREFIX) {
                     let mut region = RegionLocalState::new();
                     region.merge_from_bytes(&state_val).unwrap();
-                    if region.get_region().get_start_key().starts_with(&keyspace_prefix) {
+                    if region
+                        .get_region()
+                        .get_start_key()
+                        .starts_with(&keyspace_prefix)
+                    {
                         remove_peers.insert(peer_id);
                     }
                 }
             }
         }
         let mut old_peers = cs.take_peers().into_vec();
+        for old_peer in &old_peers {
+            for state in old_peer.get_states() {
+                if state.get_key().starts_with(REGION_META_KEY_PREFIX) {
+                    let mut region = RegionLocalState::new();
+                    region.merge_from_bytes(state.get_value()).unwrap();
+                    if region
+                        .get_region()
+                        .get_start_key()
+                        .starts_with(&keyspace_prefix)
+                    {
+                        remove_peers.insert(old_peer.peer_id);
+                    }
+                }
+            }
+        }
         old_peers.retain(|x| !remove_peers.contains(&x.peer_id));
         cs.set_peers(old_peers.into());
         self.offset = persist_change_set(&self.file, self.offset, &cs)?;
