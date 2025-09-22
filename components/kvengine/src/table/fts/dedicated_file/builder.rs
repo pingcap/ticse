@@ -198,9 +198,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // Track smallest/biggest row keys (following vector index pattern)
         let row_key = encode_row_key(self.table_id, pk);
-        if self.smallest_key.is_empty() {
-            self.smallest_key = row_key.clone();
-        } else if row_key < self.smallest_key {
+        if self.smallest_key.is_empty() || row_key < self.smallest_key {
             self.smallest_key = row_key.clone();
         }
         if self.biggest_key.is_empty() || row_key > self.biggest_key {
@@ -275,9 +273,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // Track smallest/biggest row keys (following vector index pattern)
         let row_key = encode_common_handle_row_key(self.table_id, pk);
-        if self.smallest_key.is_empty() {
-            self.smallest_key = row_key.clone();
-        } else if row_key < self.smallest_key {
+        if self.smallest_key.is_empty() || row_key < self.smallest_key {
             self.smallest_key = row_key.clone();
         }
         if self.biggest_key.is_empty() || row_key > self.biggest_key {
