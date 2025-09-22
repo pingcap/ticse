@@ -197,12 +197,21 @@ impl WorkerPod {
     }
 
     fn init(&mut self, task_id: &str, pod: &Pod) {
-        self.name = pod.name_any();
-        let now = chrono::Utc::now();
-        self.started_at = now.timestamp();
-        self.updated_at = now.timestamp();
         let pod_name = pod.name_any();
-        self.svc_name = new_worker_svc_name_by_pod_name(task_id, &pod_name);
+        self.name = pod.name_any();
+        if let Some(status) = &pod.status {
+            if let Some(conditions) = &status.conditions {
+                if let Some(ready_condition) = conditions.iter().find(|c| c.type_ == "Ready") {
+                    if ready_condition.status == "True" {
+                        if let Some(t) = &ready_condition.last_transition_time {
+                            self.started_at = t.0.timestamp();
+                            self.updated_at = t.0.timestamp();
+                            self.svc_name = new_worker_svc_name_by_pod_name(task_id, &pod_name);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn update_task_states(
@@ -782,6 +791,9 @@ impl WorkerScaler {
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
         let svc_name = worker_pod.svc_name.as_str();
+        if svc_name.is_empty() {
+            return None;
+        }
         self.security_mgr
             .build_uri(format!(
                 "{}.{}.svc.cluster.local:{}/load_data",
@@ -1017,7 +1029,10 @@ fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfi
 
 #[cfg(test)]
 mod tests {
-    use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Time};
+    use k8s_openapi::{
+        api::core::v1::{Pod, PodCondition},
+        apimachinery::pkg::apis::meta::v1::Time,
+    };
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
 
@@ -1041,8 +1056,15 @@ mod tests {
         let status = pod.status.as_mut().unwrap();
         status.pod_ip = Some("127.0.0.1".to_string());
         let now = chrono::Utc::now();
-        status.start_time = Some(Time(now));
         let now_ts = now.timestamp();
+        status.conditions = Some(vec![PodCondition {
+            last_transition_time: Some(Time(now)),
+            message: Some("pod has been ready".to_string()),
+            reason: Some("PodReady".to_string()),
+            status: "True".to_string(),
+            type_: "Ready".to_string(),
+            ..Default::default()
+        }]);
 
         let mut worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.init(task_id, &pod);
