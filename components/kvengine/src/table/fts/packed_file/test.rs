@@ -519,3 +519,170 @@ async fn test_get_lp_edge_cases() -> Result<()> {
 }
 
 // TODO: Check smallest LP key and largest LP key
+
+#[tokio::test]
+async fn test_int_pk_iterator() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions::default(),
+    );
+
+    // Create test data with int PKs in sorted order
+    builder.start_lp(true, b"lp_test")?;
+    builder.add_pk_int(1, 100, false)?; // pk=1, version=100, not deleted
+    builder.add_pk_int(1, 50, true)?; // pk=1, version=50, deleted (older version)
+    builder.add_pk_int(3, 200, false)?; // pk=3, version=200, not deleted
+    builder.add_pk_int(5, 300, true)?; // pk=5, version=300, deleted
+    builder.set_tantivy_index(b"test_index")?;
+    builder.finish_lp()?;
+
+    builder.finish()?;
+
+    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let lp = packed_file
+        .get_logical_partition(b"lp_test")
+        .await?
+        .unwrap();
+
+    // Test the iterator
+    let mut iter = lp.pk_iter();
+
+    // First entry: pk=1, version=100, not deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes.len(), 8); // Encoded i64 is 8 bytes
+    assert_eq!(version, 100);
+    assert_eq!(is_deleted, 0);
+
+    // Decode the PK bytes to verify
+    use tikv_util::codec::number;
+    let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
+    let decoded_pk = number::decode_i64(&mut bytes_slice)?;
+    assert_eq!(decoded_pk, 1);
+
+    // Second entry: pk=1, version=50, deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes.len(), 8);
+    assert_eq!(version, 50);
+    assert_eq!(is_deleted, 1);
+    let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
+    let decoded_pk = number::decode_i64(&mut bytes_slice)?;
+    assert_eq!(decoded_pk, 1);
+
+    // Third entry: pk=3, version=200, not deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes.len(), 8);
+    assert_eq!(version, 200);
+    assert_eq!(is_deleted, 0);
+    let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
+    let decoded_pk = number::decode_i64(&mut bytes_slice)?;
+    assert_eq!(decoded_pk, 3);
+
+    // Fourth entry: pk=5, version=300, deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes.len(), 8);
+    assert_eq!(version, 300);
+    assert_eq!(is_deleted, 1);
+    let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
+    let decoded_pk = number::decode_i64(&mut bytes_slice)?;
+    assert_eq!(decoded_pk, 5);
+
+    // Iterator should be exhausted
+    assert!(iter.next().is_none());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_common_pk_iterator() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions::default(),
+    );
+
+    // Create test data with common PKs in sorted order
+    builder.start_lp(false, b"lp_common")?;
+    builder.add_pk_common(b"key_a", 100, false)?; // pk="key_a", version=100, not deleted
+    builder.add_pk_common(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
+    builder.add_pk_common(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
+    builder.add_pk_common(b"key_c", 300, true)?; // pk="key_c", version=300, deleted
+    builder.set_tantivy_index(b"test_common_index")?;
+    builder.finish_lp()?;
+
+    builder.finish()?;
+
+    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let lp = packed_file
+        .get_logical_partition(b"lp_common")
+        .await?
+        .unwrap();
+
+    // Test the iterator
+    let mut iter = lp.pk_iter();
+
+    // First entry: pk="key_a", version=100, not deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes, b"key_a");
+    assert_eq!(version, 100);
+    assert_eq!(is_deleted, 0);
+
+    // Second entry: pk="key_a", version=50, deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes, b"key_a");
+    assert_eq!(version, 50);
+    assert_eq!(is_deleted, 1);
+
+    // Third entry: pk="key_b", version=200, not deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes, b"key_b");
+    assert_eq!(version, 200);
+    assert_eq!(is_deleted, 0);
+
+    // Fourth entry: pk="key_c", version=300, deleted
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes, b"key_c");
+    assert_eq!(version, 300);
+    assert_eq!(is_deleted, 1);
+
+    // Iterator should be exhausted
+    assert!(iter.next().is_none());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_empty_lp_iterator() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions::default(),
+    );
+
+    // Create LP with single PK to avoid "must have at least one PK" error
+    builder.start_lp(true, b"lp_single")?;
+    builder.add_pk_int(42, 100, false)?;
+    builder.set_tantivy_index(b"single_index")?;
+    builder.finish_lp()?;
+
+    builder.finish()?;
+
+    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let lp = packed_file
+        .get_logical_partition(b"lp_single")
+        .await?
+        .unwrap();
+
+    // Test the iterator - should have one entry
+    let mut iter = lp.pk_iter();
+
+    let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+    assert_eq!(pk_bytes.len(), 8);
+    assert_eq!(version, 100);
+    assert_eq!(is_deleted, 0);
+
+    // Iterator should be exhausted
+    assert!(iter.next().is_none());
+
+    Ok(())
+}

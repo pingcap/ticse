@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tikv_util::codec::number;
 use xorf::{BinaryFuse8, Filter};
 
 use crate::{
@@ -17,7 +18,7 @@ use crate::{
     ia::ia_file::IaFile,
     table::{
         file::{File, TtlCache},
-        fts::{HandleBlockCache, HandleBlockCacheKey},
+        fts::{HandleBlockCache, HandleBlockCacheKey, SortedPkIterator},
         ChecksumType,
     },
 };
@@ -203,8 +204,13 @@ impl DedicatedFileFooter {
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
 /// Main data is accessed through mmap, accelerated data is cached through
 /// TtlCache.
-#[derive(Clone)]
 pub struct DedicatedFile<Info>(Arc<DedicatedFileCore<Info>>);
+
+impl<Info> Clone for DedicatedFile<Info> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Info> {
@@ -637,6 +643,201 @@ impl<Info> DedicatedFile<Info> {
 
         Ok(Some(pos - 1))
     }
+
+    /// Creates an iterator over handle blocks in this DedicatedFile.
+    pub fn handle_block_iter(&self) -> Result<HandleBlockIterator<Info>> {
+        // Clone is cheap since DedicatedFile is Arc<DedicatedFileCore>
+        HandleBlockIterator::new(self.clone())
+    }
+
+    /// Creates an iterator over all sorted primary keys in this DedicatedFile.
+    /// The iterator returns (pk_bytes, version, is_deleted) tuples.
+    /// For int PKs, pk_bytes contains the NumberEncoder-encoded i64 bytes.
+    /// For common PKs, pk_bytes contains the actual PK bytes.
+    /// The PKs are already sorted by ascending PK and descending version for
+    /// same PK.
+    pub async fn pk_iter(&self) -> Result<DedicatedFilePkIterator<Info>> {
+        // Clone is cheap since DedicatedFile is Arc<DedicatedFileCore>
+        DedicatedFilePkIterator::new(self.clone()).await
+    }
+}
+
+/// Main PK iterator for DedicatedFile that iterates across all handle blocks
+pub struct DedicatedFilePkIterator<Info> {
+    current_handle_block: Option<Arc<HandleBlockAccessor>>,
+    current_handle_block_it: HandleBlockIterator<Info>,
+    current_handle_block_pk_iter: Option<HandleBlockAccessorPkIterator>,
+    is_finished: bool,
+    is_int_handle: bool,
+
+    pk_buffer: Vec<u8>,
+}
+
+impl<Info> DedicatedFilePkIterator<Info> {
+    async fn new(dedicated_file: DedicatedFile<Info>) -> Result<Self> {
+        let is_int_handle = dedicated_file.props().get_is_int_handle();
+        let current_handle_block_it = dedicated_file.handle_block_iter()?;
+
+        // Pre-allocate buffer with optimized capacity.
+        let initial_capacity = if is_int_handle { 8 } else { 32 };
+        let pk_buffer = Vec::with_capacity(initial_capacity);
+
+        Ok(Self {
+            current_handle_block: None,
+            current_handle_block_it,
+            current_handle_block_pk_iter: None,
+            is_finished: false,
+            is_int_handle,
+            pk_buffer,
+        })
+    }
+
+    /// Get the next (pk_bytes, version, is_deleted) tuple
+    pub fn next(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<(&[u8], u64, u8)>>> + '_ {
+        self.next_impl()
+    }
+
+    async fn next_impl(&mut self) -> Result<Option<(&[u8], u64, u8)>> {
+        loop {
+            if self.is_finished {
+                return Ok(None);
+            }
+
+            // Try to get next item from current iterator
+            if let Some(ref mut pk_iter) = self.current_handle_block_pk_iter {
+                if let Some((pk_bytes, version, is_deleted)) = pk_iter.next() {
+                    // Use async-safe buffer approach: copy to internal buffer, return slice
+                    // reference
+                    self.pk_buffer.clear();
+                    self.pk_buffer.extend_from_slice(pk_bytes);
+                    return Ok(Some((&self.pk_buffer, version, is_deleted)));
+                }
+                // Current iterator exhausted, clear it
+                self.current_handle_block_pk_iter = None;
+            }
+
+            // Load next handle block and create new iterator
+            match self.current_handle_block_it.next().await? {
+                Some(next_handle_block) => {
+                    self.current_handle_block = Some(next_handle_block.clone());
+
+                    // Create new PK iterator for this handle block
+                    let pk_iter =
+                        HandleBlockAccessor::pk_iter(next_handle_block, self.is_int_handle);
+
+                    self.current_handle_block_pk_iter = Some(pk_iter);
+                    // Continue loop to get first item from new iterator
+                }
+                None => {
+                    self.is_finished = true;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+// Implementation of SortedPkIterator for DedicatedFilePkIterator to enable
+// direct usage with merge_indexed_pk_iterators
+impl<Info> SortedPkIterator for DedicatedFilePkIterator<Info> {
+    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
+        // Use futures executor to handle async operations synchronously
+        // This enables production usage with the sync interface required by
+        // merge_indexed_pk_iterators
+        match futures::executor::block_on(self.next_impl()) {
+            Ok(Some(result)) => Some(result),
+            Ok(None) => None,
+            Err(_) => None, // Handle errors by terminating iteration
+        }
+    }
+}
+
+/// Iterator for handle blocks in a DedicatedFile
+pub struct HandleBlockIterator<Info> {
+    dedicated_file: DedicatedFile<Info>, /* DedicatedFile is just Arc<DedicatedFileCore>, so
+                                          * clone is cheap */
+    handle_index_block: Arc<ftspb::DedicatedFileHandleIndexBlock>,
+    current_block_index: usize,
+    is_int_handle: bool,
+}
+
+impl<Info> HandleBlockIterator<Info> {
+    fn new(dedicated_file: DedicatedFile<Info>) -> Result<Self> {
+        let handle_index_block = dedicated_file.get_handle_index_block()?;
+        let is_int_handle = dedicated_file.props().get_is_int_handle();
+
+        Ok(Self {
+            dedicated_file,
+            handle_index_block,
+            current_block_index: 0,
+            is_int_handle,
+        })
+    }
+
+    /// Get the next handle block accessor
+    pub async fn next(&mut self) -> Result<Option<Arc<HandleBlockAccessor>>> {
+        if self.current_block_index >= self.handle_index_block.handle_block_start_key.len() {
+            return Ok(None);
+        }
+
+        let block_accessor = self
+            .dedicated_file
+            .get_handle_block_accessor(
+                self.current_block_index,
+                &self.handle_index_block,
+                self.is_int_handle,
+            )
+            .await?;
+
+        self.current_block_index += 1;
+        Ok(Some(block_accessor))
+    }
+}
+
+/// Iterator implementation for HandleBlockAccessor that returns sorted primary
+/// keys
+pub struct HandleBlockAccessorPkIterator {
+    accessor: Arc<HandleBlockAccessor>,
+    current_index: usize,
+    is_int_handle: bool,
+}
+
+impl HandleBlockAccessorPkIterator {
+    fn new(accessor: Arc<HandleBlockAccessor>, is_int_handle: bool) -> Self {
+        Self {
+            accessor,
+            current_index: 0,
+            is_int_handle,
+        }
+    }
+}
+
+impl SortedPkIterator for HandleBlockAccessorPkIterator {
+    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
+        if self.current_index >= self.accessor.n_pk as usize {
+            return None;
+        }
+
+        let version = self.accessor.versions[self.current_index];
+        let is_deleted = self.accessor.delete_marks[self.current_index];
+
+        let pk_bytes = if self.is_int_handle {
+            // For int PK, extract 8 bytes from encoded data - return direct slice
+            let start_offset = self.current_index * 8;
+            let end_offset = start_offset + 8;
+            &self.accessor.pk_data.as_ref()[start_offset..end_offset]
+        } else {
+            // For common PK, use offsets to get the slice
+            let start_offset = self.accessor.pk_common_offsets[self.current_index] as usize;
+            let end_offset = self.accessor.pk_common_offsets[self.current_index + 1] as usize;
+            &self.accessor.pk_data.as_ref()[start_offset..end_offset]
+        };
+
+        self.current_index += 1;
+        Some((pk_bytes, version, is_deleted))
+    }
 }
 
 /// A zero-copy accessor for reading Handle Block.
@@ -650,7 +851,6 @@ pub struct HandleBlockAccessor {
     delete_marks: &'static [u8],
     pk_common_offsets: &'static [u64],
     pk_data: Bytes,
-    pks_int: &'static [i64],
 }
 
 impl HandleBlockAccessor {
@@ -733,13 +933,6 @@ impl HandleBlockAccessor {
         // 8. Read Primary Key Data Bytes (mmap mapped)
         let pk_data = data.try_get_first(pk_data_size)?;
 
-        let pks_int = if is_pk_int {
-            let slice = pk_data.try_as_slice::<i64>()?;
-            unsafe { extend_lifetime(slice) }
-        } else {
-            &[]
-        };
-
         // Use unsafe extend_lifetime to avoid lifetime issues
         // This is safe because versions and delete_marks have the same lifetime as
         // original_data
@@ -753,7 +946,6 @@ impl HandleBlockAccessor {
             delete_marks: delete_marks_static,
             pk_common_offsets,
             pk_data,
-            pks_int,
         })
     }
 
@@ -788,8 +980,23 @@ impl HandleBlockAccessor {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
 
-        // Integer PK: directly read from the pre-casted slice
-        Ok(self.pks_int[i])
+        // Decode i64 PK from encoded bytes using NumberDecoder
+        let start_offset = i * 8; // Each encoded i64 is exactly 8 bytes
+        let end_offset = start_offset + 8;
+        let pk_bytes = self
+            .pk_data
+            .as_ref()
+            .get(start_offset..end_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "PK data out of bounds: start={}, end={}, pk_data_len={}",
+                    start_offset,
+                    end_offset,
+                    self.pk_data.len()
+                )
+            })?;
+        let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
+        number::decode_i64(&mut bytes_slice).map_err(|e| anyhow!("Failed to decode i64 PK: {}", e))
     }
 
     fn common_pk_at(&self, i: usize) -> Result<&[u8]> {
@@ -851,6 +1058,19 @@ impl HandleBlockAccessor {
             |i| self.version_at(i),
             |i| self.common_pk_at(i),
         )
+    }
+
+    /// Creates an iterator over the sorted primary keys in this handle block.
+    /// The iterator returns (pk_bytes, version, is_deleted) tuples.
+    /// For int PKs, pk_bytes contains the NumberEncoder-encoded i64 bytes.
+    /// For common PKs, pk_bytes contains the actual PK bytes.
+    /// The PKs are already sorted by ascending PK and descending version for
+    /// same PK.
+    pub fn pk_iter(
+        accessor: Arc<HandleBlockAccessor>,
+        is_int_handle: bool,
+    ) -> HandleBlockAccessorPkIterator {
+        HandleBlockAccessorPkIterator::new(accessor, is_int_handle)
     }
 }
 

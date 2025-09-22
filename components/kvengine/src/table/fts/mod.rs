@@ -14,3 +14,12 @@ pub use dedicated_file::*;
 pub use index_merger::*;
 pub use layer::*;
 pub use packed_file::*;
+
+/// Iterator trait for iterating over sorted primary keys from PackedFile
+pub trait SortedPkIterator {
+    /// Returns the next (pk_bytes, version, is_deleted) tuple.
+    /// For int PKs, pk_bytes contains the encoded i64.
+    /// For common PKs, pk_bytes contains the actual PK bytes.
+    /// Returns None when iteration is complete.
+    fn next(&mut self) -> Option<(&[u8], u64, u8)>;
+}

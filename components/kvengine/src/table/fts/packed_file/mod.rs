@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tikv_util::codec::number;
 use xorf::{BinaryFuse8, Filter};
 
 use crate::{
@@ -17,6 +18,7 @@ use crate::{
     ia::ia_file::{IaFile, IaMmapSource},
     table::{
         file::{File, TtlCache},
+        fts::SortedPkIterator,
         ChecksumType,
     },
 };
@@ -27,6 +29,47 @@ mod builder;
 mod test;
 
 pub use builder::*;
+
+/// Iterator implementation for PackedFileLp that returns sorted primary keys
+pub struct PackedFileLpPkIterator<'a> {
+    lp: &'a PackedFileLp,
+    current_index: usize,
+}
+
+impl<'a> PackedFileLpPkIterator<'a> {
+    fn new(lp: &'a PackedFileLp) -> Self {
+        Self {
+            lp,
+            current_index: 0,
+        }
+    }
+}
+
+impl<'a> SortedPkIterator for PackedFileLpPkIterator<'a> {
+    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
+        if self.current_index >= self.lp.n_keys() {
+            return None;
+        }
+
+        let version = self.lp.0.versions[self.current_index];
+        let is_deleted = self.lp.0.delete_marks[self.current_index];
+
+        let pk_bytes = if self.lp.is_pk_int() {
+            // For int PK, return direct slice to encoded data
+            let start_offset = self.current_index * 8;
+            let end_offset = start_offset + 8;
+            &self.lp.0.pk_data.as_ref()[start_offset..end_offset]
+        } else {
+            // For common PK, use offsets to get the slice
+            let start_offset = self.lp.0.pk_common_offsets[self.current_index] as usize;
+            let end_offset = self.lp.0.pk_common_offsets[self.current_index + 1] as usize;
+            &self.lp.0.pk_data.as_ref()[start_offset..end_offset]
+        };
+
+        self.current_index += 1;
+        Some((pk_bytes, version, is_deleted))
+    }
+}
 
 /// Magic number for FTS PackedFile format
 pub const FTS_PACKED_FILE_MAGIC: u32 = 0xFE75F11E;
@@ -630,11 +673,6 @@ struct PackedFileLpCore {
     /// for Common PK, size varies.
     pk_data: Bytes,
 
-    /// Only exists when pk is int PK (is_pk_int == true).
-    /// 'static because comes from `entry_data`.
-    /// MUST NOT expose to outside.
-    pk_data_int: &'static [i64],
-
     pk_filter: BinaryFuse8, // The underlying storage is still entry_data, sharing same lifecycle.
 
     tantivy_index_data: Bytes,
@@ -693,7 +731,11 @@ impl PackedFileLp {
             Bytes::new() // No offsets for Int handle
         };
         current_offset += offsets_data.len();
-        let pk_common_offsets = offsets_data.try_as_slice::<u32>()?;
+        let pk_common_offsets = if !is_pk_int {
+            offsets_data.try_as_slice::<u32>()?
+        } else {
+            &[] // Empty slice for Int handle
+        };
 
         // Align to 8 bytes for Primary Key Data
         let next_offset = next_aligned_offset(current_offset, 8);
@@ -712,17 +754,7 @@ impl PackedFileLp {
         };
 
         let pk_data = entry_data.try_get_first(pk_data_size)?;
-        pk_data.check_aligned::<i64>()?;
         current_offset += pk_data_size;
-
-        let pk_data_clone = pk_data.clone();
-        let pk_data_int = if is_pk_int {
-            // For Int handle, we can read it as i64
-            pk_data_clone.try_as_slice::<i64>()?
-        } else {
-            // For Common handle, we do not use this field
-            &[]
-        };
 
         // Read Primary Key Filter Length and Filter Bytes
         let pk_filter_len = entry_data.try_get_u32_le()? as usize;
@@ -750,7 +782,6 @@ impl PackedFileLp {
             delete_marks: unsafe { extend_lifetime(delete_marks) },
             pk_common_offsets: unsafe { extend_lifetime(pk_common_offsets) },
             pk_data,
-            pk_data_int: unsafe { extend_lifetime(pk_data_int) },
             pk_filter,
             tantivy_index_data,
         })))
@@ -783,6 +814,16 @@ impl PackedFileLp {
         std::mem::size_of::<PackedFileLpCore>()
     }
 
+    /// Creates an iterator over the sorted primary keys in this logical
+    /// partition. The iterator returns (pk_bytes, version, is_deleted)
+    /// tuples. For int PKs, pk_bytes contains the NumberEncoder-encoded i64
+    /// bytes. For common PKs, pk_bytes contains the actual PK bytes.
+    /// The PKs are already sorted by ascending PK and descending version for
+    /// same PK.
+    pub fn pk_iter(&self) -> PackedFileLpPkIterator<'_> {
+        PackedFileLpPkIterator::new(self)
+    }
+
     /// Check if this file stores the specified PK with its version > given
     /// version and its version <= max_version. This is used for MVCC check.
     pub fn has_newer_version_int(&self, pk: i64, version: u64, max_version: u64) -> Result<bool> {
@@ -798,7 +839,27 @@ impl PackedFileLp {
             max_version,
             self.0.n_pk as usize,
             |i| Ok(self.0.versions[i]),
-            |i| Ok(self.0.pk_data_int[i]),
+            |i| {
+                // Decode i64 PK from encoded bytes using NumberDecoder
+                let start_offset = i * 8; // Each encoded i64 is exactly 8 bytes
+                let end_offset = start_offset + 8;
+                let pk_bytes = self
+                    .0
+                    .pk_data
+                    .as_ref()
+                    .get(start_offset..end_offset)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "PK data out of bounds: start={}, end={}, pk_data_len={}",
+                            start_offset,
+                            end_offset,
+                            self.0.pk_data.len()
+                        )
+                    })?;
+                let mut bytes_slice = tikv_util::codec::BytesSlice::from(pk_bytes);
+                number::decode_i64(&mut bytes_slice)
+                    .map_err(|e| anyhow!("Failed to decode i64 PK: {}", e))
+            },
         )
     }
 
