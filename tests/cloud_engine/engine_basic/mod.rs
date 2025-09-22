@@ -16,7 +16,7 @@ use kvproto::kvrpcpb::Op;
 use pd_client::PdClient;
 use protobuf::Message;
 use replication_worker::CdcApplyObserver;
-use rfstore::store::ApplyContext;
+use rfstore::store::{ApplyAuxScheduler, ApplyContext};
 use test_cloud_server::{
     client::{MutateOptions, TxnMutations},
     must_wait, try_wait,
@@ -332,7 +332,7 @@ fn test_apply_observer() {
         client.put_kv(start..start + 10, i_to_key, i_to_val);
     }
     let recoverer = rfstore::store::RecoverHandler::new(rfengine.clone());
-    let mut apply_ctx = ApplyContext::new(kvengine.clone(), None);
+    let mut apply_ctx = ApplyContext::new(kvengine.clone(), None, ApplyAuxScheduler::InPlace);
 
     let (tx, rx) = tikv_util::mpsc::unbounded();
     let runtime = cluster.get_dfs().unwrap().get_runtime().handle().clone();

@@ -42,7 +42,7 @@ use native_br::common::{
 };
 use pd_client::{PdClient, RegionStat, RpcClient};
 use rfengine::{assemble_wal_chunks, RfEngine, TRUNCATE_ALL_INDEX};
-use rfstore::store::ApplyContext;
+use rfstore::store::{ApplyAuxScheduler, ApplyContext};
 use security::{HttpClient, SecurityConfig, SecurityManager};
 use tikv_util::{
     codec, codec::bytes::decode_bytes, debug, error, info, mpsc::Sender, thd_name, time::Instant,
@@ -219,8 +219,11 @@ impl ReplicationWorker {
                 Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
             });
         }
-        let mut apply_ctx =
-            ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
+        let mut apply_ctx = ApplyContext::new(
+            merged_engine.get_kv(),
+            Some(merged_engine.get_router()),
+            ApplyAuxScheduler::InPlace,
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());

@@ -583,8 +583,9 @@ impl ApplyWorker {
         engine: kvengine::Engine,
         router: RaftRouter,
         receiver: Receiver<Option<ApplyBatch>>,
+        apply_aux_scheduler: ApplyAuxScheduler,
     ) -> Self {
-        let ctx = ApplyContext::new(engine, Some(router));
+        let ctx = ApplyContext::new(engine, Some(router), apply_aux_scheduler);
         Self { ctx, receiver }
     }
 

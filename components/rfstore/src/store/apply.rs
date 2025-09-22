@@ -55,6 +55,7 @@ use tikv_util::{
     sys::thread::StdThreadBuildWrapper,
     time::{duration_to_sec, Instant},
     warn,
+    worker::Scheduler,
 };
 use time::Timespec;
 use txn_types::LockType;
@@ -1587,19 +1588,26 @@ impl Applier {
         let router = ctx.router.clone().unwrap();
         let is_leader = self.is_leader();
         let peer_id = self.id();
-        spawn_anonymous_thread_with!(move || {
-            let id = cs.shard_id;
-            tikv_util::set_current_region(id);
-            let res = engine.prepare_change_set(
-                cs,
-                !is_leader,
-                shard_use_ia,
-                reload_snap,
-                None,
-                encryption_key,
+        let apply_aux_task =
+            ApplyAuxTask::new(self.tag(), "prepare_change_set".into(), move || {
+                let id = cs.shard_id;
+                tikv_util::set_current_region(id);
+                let res = engine.prepare_change_set(
+                    cs,
+                    !is_leader,
+                    shard_use_ia,
+                    reload_snap,
+                    None,
+                    encryption_key,
+                );
+                router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
+            });
+        if ctx.apply_aux_scheduler.schedule(apply_aux_task).is_err() {
+            warn!(
+                "failed to schedule prepare change set task, are we shutting down?";
+                "tag" => self.tag(),
             );
-            router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
-        });
+        }
     }
 
     fn mut_mem_table_state(&mut self, engine: &Engine) -> &mut MemTableState {
@@ -1670,15 +1678,28 @@ impl Applier {
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
         let encryption_key = self.encryption_key.clone();
-        spawn_anonymous_thread_with!(move || {
-            tikv_util::set_current_region(source.shard_id);
-            let res =
-                engine.prepare_change_set(source, !is_leader, false, None, None, encryption_key);
-            router.send(
-                region_id,
-                PeerMsg::PrepareCommitMergeResult(res, commit_index),
+        let apply_aux_task =
+            ApplyAuxTask::new(self.tag(), "prepare_commit_merge".into(), move || {
+                tikv_util::set_current_region(source.shard_id);
+                let res = engine.prepare_change_set(
+                    source,
+                    !is_leader,
+                    false,
+                    None,
+                    None,
+                    encryption_key,
+                );
+                router.send(
+                    region_id,
+                    PeerMsg::PrepareCommitMergeResult(res, commit_index),
+                );
+            });
+        if ctx.apply_aux_scheduler.schedule(apply_aux_task).is_err() {
+            warn!(
+                "failed to schedule prepare commit merge task, are we shutting down?";
+                "tag" => self.tag(),
             );
-        });
+        }
     }
 
     // When region split, the leader must have already initial flushed, but the
@@ -2417,9 +2438,33 @@ pub trait ApplyObserver: Send {
     fn flush(&mut self);
 }
 
+pub enum ApplyAuxScheduler {
+    // Run the task in an in-place spawned thread.
+    InPlace,
+    // Run the task in a worker pool.
+    Worker(Scheduler<ApplyAuxTask>),
+}
+
+impl ApplyAuxScheduler {
+    pub fn schedule(&self, task: ApplyAuxTask) -> Result<()> {
+        match self {
+            ApplyAuxScheduler::InPlace => {
+                spawn_anonymous_thread_with!(move || {
+                    task.run();
+                });
+                Ok(())
+            }
+            ApplyAuxScheduler::Worker(s) => s
+                .schedule(task)
+                .map_err(|e| box_err!("failed to schedule apply aux task: {}", e)),
+        }
+    }
+}
+
 pub struct ApplyContext {
     pub(crate) engine: kvengine::Engine,
     pub(crate) router: Option<RaftRouter>, // None in recover mode.
+    pub(crate) apply_aux_scheduler: ApplyAuxScheduler,
     pub(crate) exec_log_index: u64,
     pub(crate) exec_log_term: u64,
     // NOTE: `wb` must be `reset` before use.
@@ -2431,10 +2476,15 @@ pub struct ApplyContext {
 }
 
 impl ApplyContext {
-    pub fn new(engine: kvengine::Engine, router: Option<RaftRouter>) -> Self {
+    pub fn new(
+        engine: kvengine::Engine,
+        router: Option<RaftRouter>,
+        apply_aux_scheduler: ApplyAuxScheduler,
+    ) -> Self {
         Self {
             engine,
             router,
+            apply_aux_scheduler,
             exec_log_index: Default::default(),
             exec_log_term: Default::default(),
             wb: RefCell::new(WriteBatch::default()),

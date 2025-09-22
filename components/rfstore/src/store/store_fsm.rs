@@ -68,6 +68,7 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     coprocessor_host: CoprocessorHost<kvengine::Engine>,
+    apply_aux_worker: LazyWorker<ApplyAuxTask>,
 }
 
 pub struct RaftBatchSystem {
@@ -143,11 +144,18 @@ impl RaftBatchSystem {
         schema_worker.start(schema_runner);
         let schema_scheduler = schema_worker.scheduler();
 
+        let apply_aux_builder = Builder::new("apply-aux")
+            .thread_count(cfg.value().apply_pool_size)
+            .create();
+        let apply_aux_worker = apply_aux_builder.lazy_build("apply-aux");
+        let apply_aux_scheduler = apply_aux_worker.scheduler();
+
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
             coprocessor_host: coprocessor_host.clone(),
+            apply_aux_worker,
         };
         let pd_scheduler = workers.pd_worker.scheduler();
         let ctx = GlobalContext {
@@ -196,7 +204,6 @@ impl RaftBatchSystem {
             raft_cpu_util_collector,
         );
         assert!(workers.pd_worker.start(pd_runner));
-        self.workers = Some(workers);
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.store.id,
@@ -235,6 +242,9 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
 
+        workers.apply_aux_worker.start(ApplyAuxRunner);
+        self.workers = Some(workers);
+
         for (i, apply_receiver) in apply_receivers.drain(..).enumerate() {
             let thread_name = if i < apply_pool_size {
                 format!("apply-{}", i)
@@ -242,8 +252,12 @@ impl RaftBatchSystem {
                 format!("apply-follower-{}", i - apply_pool_size)
             };
             let props = tikv_util::thread_group::current_properties();
-            let mut aw =
-                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver);
+            let mut aw = ApplyWorker::new(
+                ctx.engines.kv.clone(),
+                ctx.router.clone(),
+                apply_receiver,
+                ApplyAuxScheduler::Worker(apply_aux_scheduler.clone()),
+            );
             let handle = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn_wrapper(move || {
@@ -275,6 +289,7 @@ impl RaftBatchSystem {
         workers.gc_worker.stop();
         workers.pd_worker.stop();
         workers.schema_worker.stop();
+        workers.apply_aux_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }

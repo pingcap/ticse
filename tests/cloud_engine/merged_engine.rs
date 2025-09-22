@@ -11,7 +11,7 @@ use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, backup::BackupType, common::send_request_to_store};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::{load_raft_engine_meta, ApplyContext};
+use rfstore::store::{load_raft_engine_meta, ApplyAuxScheduler, ApplyContext};
 use security::{GetSecurityManager, SecurityManager};
 use test_cloud_server::{
     client::{RefStore, RequestOptions},
@@ -204,7 +204,11 @@ fn update_merged_engine(
         update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
     }
     let router = merged_engine.get_router();
-    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router));
+    let mut apply_ctx = ApplyContext::new(
+        merged_engine.get_kv(),
+        Some(router),
+        ApplyAuxScheduler::InPlace,
+    );
     merged_engine.sync_merged(&mut apply_ctx).unwrap();
 }
 
