@@ -991,7 +991,6 @@ mod tests {
                 .unwrap();
             // FIXME: update ScanStat to fix kvengine better.
             assert_eq!(scan_stat.emit, 72);
-            println!("stat: {:?}", scan_stat);
         });
         while block_on(drain.drain().next()).is_some() {}
         block_on(th).unwrap();

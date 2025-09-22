@@ -145,7 +145,7 @@ pub mod tests {
     #[cfg(test)]
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::{SnapContext, WriteData};
-    use txn_types::{TimeStamp, ReqType};
+    use txn_types::{ReqType, TimeStamp};
 
     use super::*;
     #[cfg(test)]

@@ -463,9 +463,7 @@ pub mod tests {
             let mut data = WriteData::from_modifies(txn.into_modifies());
             data.extra.req_type = txn_types::ReqType::PessimisticLock;
             if !data.modifies.is_empty() {
-                engine
-                    .write(&ctx, data)
-                    .unwrap();
+                engine.write(&ctx, data).unwrap();
             }
         }
         res.map(|r| r.0)
@@ -533,9 +531,7 @@ pub mod tests {
         if !modifies.is_empty() {
             let mut data = WriteData::from_modifies(modifies);
             data.extra.req_type = txn_types::ReqType::PessimisticLock;
-            engine
-                .write(&ctx, data)
-                .unwrap();
+            engine.write(&ctx, data).unwrap();
         }
         // TODO: Adapt to new interface
         match res.0 {

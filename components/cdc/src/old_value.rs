@@ -407,7 +407,6 @@ mod tests {
         ];
 
         for (k, v) in expected_results {
-            println!("key: {:?}", String::from_utf8(k.to_vec()).unwrap());
             let enc_key = api_v2_key(k);
             must_get_eq(
                 &kv_engine,

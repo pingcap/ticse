@@ -24,7 +24,7 @@ use kvproto::tikvpb::*;
 use openssl::error::ErrorStack as OpenSslError;
 use pd_client::Error as PdError;
 use protobuf::ProtobufError;
-use rfstore::{router::RaftStoreRouter, Error as RaftServerError, store::CheckLeaderTask};
+use rfstore::{router::RaftStoreRouter, store::CheckLeaderTask, Error as RaftServerError};
 use security::SecurityManager;
 use thiserror::Error;
 use tikv::{
@@ -47,7 +47,8 @@ use tikv_util::{
     config::VersionTrack,
     sys::{get_global_memory_usage, record_global_memory_usage, thread::ThreadBuildWrapper},
     timer::GLOBAL_TIMER_HANDLE,
-    Either, worker::Scheduler,
+    worker::Scheduler,
+    Either,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio_timer::timer::Handle;

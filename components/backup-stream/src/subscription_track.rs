@@ -6,7 +6,7 @@ use dashmap::{mapref::one::RefMut, DashMap};
 use kvproto::metapb::Region;
 use raftstore::coprocessor::*;
 use resolved_ts::{Resolver, TsSource};
-use tikv_util::{info, warn, memory::MemoryQuota};
+use tikv_util::{info, memory::MemoryQuota, warn};
 use txn_types::TimeStamp;
 
 use crate::{debug, metrics::TRACK_REGION, utils};

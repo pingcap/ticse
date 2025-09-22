@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvproto::{
@@ -102,7 +101,7 @@ pub(crate) fn on_init_downstream(s: &AtomicCell<DownstreamState>) -> bool {
         DownstreamState::Uninitialized,
         DownstreamState::Initializing,
     )
-        .is_ok()
+    .is_ok()
 }
 
 /// Should only be called when it's initializing or stopped. Return false if
@@ -755,10 +754,10 @@ impl Delegate {
             let row_size: usize;
             match entry {
                 Some(TxnEntry::Prewrite {
-                         default,
-                         lock,
-                         old_value,
-                     }) => {
+                    default,
+                    lock,
+                    old_value,
+                }) => {
                     if !observed_range.contains_encoded_key(&lock.0) {
                         continue;
                     }
@@ -771,10 +770,10 @@ impl Delegate {
                     row_size = row.key.len() + row.value.len() + row.old_value.len();
                 }
                 Some(TxnEntry::Commit {
-                         default,
-                         write,
-                         old_value,
-                     }) => {
+                    default,
+                    write,
+                    old_value,
+                }) => {
                     if !observed_range.contains_encoded_key(&write.0) {
                         continue;
                     }
@@ -1267,7 +1266,7 @@ impl ObservedRange {
         if self.start_key_encoded.as_encoded() <= &region.start_key {
             if self.end_key_encoded.is_empty()
                 || (&region.end_key <= self.end_key_encoded.as_encoded()
-                && !region.end_key.is_empty())
+                    && !region.end_key.is_empty())
             {
                 // Observed range covers the region.
                 self.all_key_covered = true;
@@ -1323,7 +1322,6 @@ const WARN_LAG_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-
 
     use futures::{executor::block_on, stream::StreamExt};
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
@@ -1571,7 +1569,7 @@ mod tests {
                 Key::from_raw(b"a").into_encoded(),
                 Key::from_raw(b"b").into_encoded(),
             )
-                .unwrap();
+            .unwrap();
             observed_range.update_region_key_range(&region);
             assert_eq!(observed_range.all_key_covered, case.2, "{:?}", case);
             assert!(
@@ -1607,7 +1605,7 @@ mod tests {
             Key::from_raw(b"b").into_encoded(),
             Key::from_raw(b"d").into_encoded(),
         )
-            .unwrap();
+        .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
         let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
@@ -1629,7 +1627,7 @@ mod tests {
                 0,
                 TimeStamp::zero(),
             )
-                .to_bytes();
+            .to_bytes();
             delegate.sink_txn_put(put, &mut rows_builder).unwrap();
         }
         assert_eq!(rows_builder.txns_by_key.len(), 5);
@@ -1668,7 +1666,7 @@ mod tests {
             Key::from_raw(b"a").into_encoded(),
             Key::from_raw(b"f").into_encoded(),
         )
-            .unwrap();
+        .unwrap();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::Noop));
         let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);

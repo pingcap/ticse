@@ -712,9 +712,7 @@ fn must_prewrite_delete_impl<E: Engine>(
     let mut data = WriteData::from_modifies(txn.into_modifies());
     data.extra.req_type = txn_types::ReqType::Prewrite;
 
-    engine
-        .write(&ctx, data)
-        .unwrap();
+    engine.write(&ctx, data).unwrap();
 }
 
 pub fn must_prewrite_delete<E: Engine>(
@@ -793,9 +791,7 @@ fn must_prewrite_lock_impl<E: Engine>(
     let mut data = WriteData::from_modifies(txn.into_modifies());
     data.extra.req_type = txn_types::ReqType::Prewrite;
 
-    engine
-        .write(&ctx, data)
-        .unwrap();
+    engine.write(&ctx, data).unwrap();
 }
 
 pub fn must_prewrite_lock<E: Engine>(

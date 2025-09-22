@@ -237,7 +237,7 @@ pub mod tests {
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::{Context, PrewriteRequestPessimisticAction::DoPessimisticCheck};
     use tikv_kv::{ScanMode, WriteData};
-    use txn_types::{TimeStamp, SHORT_VALUE_MAX_LEN, ReqType};
+    use txn_types::{ReqType, TimeStamp, SHORT_VALUE_MAX_LEN};
 
     use super::*;
     use crate::storage::{
