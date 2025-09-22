@@ -455,22 +455,16 @@ impl Value {
 
     #[inline(always)]
     pub fn get_value(&self) -> &[u8] {
-        let len = self.value_len();
-        if len == 0 {
+        if self.is_value_empty() {
             return &[];
         }
         unsafe {
-            if !self.blob_ptr.is_null() {
-                // SAFETY: blob_ptr is set to a valid slice in fill_in_blob.
-                return slice::from_raw_parts::<u8>(self.blob_ptr, len);
+            if self.blob_ptr.is_null() {
+                slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len())
+            } else {
+                slice::from_raw_parts::<u8>(self.blob_ptr, self.value_len())
             }
         }
-        if self.ptr.is_null() {
-            debug_assert!(false, "Value::get_value: null ptr with non-zero value_len");
-            return &[];
-        }
-        // SAFETY: len > 0 and ptr is non-null; value bytes start after user_meta.
-        unsafe { slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), len) }
     }
 
     #[inline(always)]
