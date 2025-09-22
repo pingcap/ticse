@@ -1,4 +1,4 @@
-// tests/failpoints/cases/test_local_file_gc.rs
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{thread, time::Duration};
 
@@ -47,7 +47,7 @@ fn test_no_mistakenly_delete_pending_flushed_files() {
     fail::remove("after_load_local_files");
     thread::sleep(Duration::from_secs(2));
 
-    // This will trigger a local file read in contins_in_older_table.
+    // This will trigger a local file read in contains_in_older_table.
     client.del_kv(0..10, i_to_key);
 }
 
