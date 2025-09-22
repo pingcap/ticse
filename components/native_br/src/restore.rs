@@ -63,13 +63,11 @@ pub fn restore_tikv(
     store_id: u64,
     new_store_id_delta: u64,
     path: &str,
-    epoch_id: u32,
-    offset: u64,
 ) {
     let tag = format!("restore_tikv:{store_id}");
     let dfs_conf = config.dfs.clone();
     let s3fs = S3Fs::new_from_config(dfs_conf);
-    let mut cluster_backup = get_cluster_backup_meta(&s3fs, name);
+    let cluster_backup = get_cluster_backup_meta(&s3fs, name);
     // let s3fs_clone = s3fs.clone();
     // Get the alloc_id in the cluster latest backup meta.
     // let latest_cluster_backup = s3fs_clone
@@ -80,7 +78,6 @@ pub fn restore_tikv(
     //     ))
     //     .unwrap_or_else(|_| cluster_backup.clone());
     // let alloc_id = latest_cluster_backup.alloc_id + new_store_id_delta;
-    let alloc_id = cluster_backup.alloc_id;
 
     // Pre-check all new store ids to avoid conflicts.
     // cluster_backup.get_stores().iter().for_each(|store| {
@@ -101,17 +98,6 @@ pub fn restore_tikv(
     // });
     let is_lightweight = cluster_backup.get_is_lightweight();
     if store_id > 0 {
-        if let Some(store_meta) = cluster_backup
-            .mut_stores()
-            .iter_mut()
-            .find(|store| store.store_id == store_id)
-        {
-            store_meta.epoch = epoch_id;
-            store_meta.offset = offset;
-        } else {
-            panic!("store id {} not found in backup meta", store_id);
-        }
-
         let tikv_conf = generate_store_config(path, config.wal_target_size);
         if is_lightweight {
             let truncate_ts = cluster_backup.backup_ts;
@@ -123,7 +109,7 @@ pub fn restore_tikv(
         setup_raft_engine(
             &tag,
             store_id,
-            alloc_id,
+            cluster_backup.alloc_id,
             &cluster_backup,
             is_lightweight,
             &tikv_conf,
