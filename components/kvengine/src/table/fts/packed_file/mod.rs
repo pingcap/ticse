@@ -363,6 +363,16 @@ impl<Info> PackedFile<Info> {
         })))
     }
 
+    /// Get the additional info stored with this PackedFile
+    pub fn info(&self) -> &Info {
+        &self.0.additional_info
+    }
+
+    /// Get the underlying IaFile
+    pub fn get_file(&self) -> Arc<IaFile> {
+        self.0.file.clone()
+    }
+
     /// Get or load the index block.
     /// Index block can be used to quickly find which data block contains the
     /// given logical partition key.

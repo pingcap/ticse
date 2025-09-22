@@ -12,6 +12,7 @@ use xorf::BinaryFuse8;
 
 use super::PackedFileFooter;
 use crate::{codecutil::next_aligned_offset, table::ChecksumType};
+use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
@@ -41,6 +42,7 @@ struct CurrentLp {
     is_touched: bool,
     is_int_pk: bool,
     lp_key: Vec<u8>,
+    table_id: i64,
 
     tantivy_index_data: Vec<u8>,
 
@@ -148,6 +150,10 @@ pub struct PackedFileBuilder<W: Write> {
     lp_key_hashes: Vec<u64>, // For building the final LP filter
     props: ftspb::PackedFilePropertyBlock,
 
+    // For tracking smallest and biggest row keys across all tables/LPs
+    smallest_key: Vec<u8>,
+    biggest_key: Vec<u8>,
+
     // For checking order of LP keys
     last_lp_key: Vec<u8>,
 
@@ -172,6 +178,8 @@ impl<W: Write> PackedFileBuilder<W> {
             index_block: ftspb::PackedFileIndexBlock::new(),
             lp_key_hashes: Vec::new(),
             props: ftspb::PackedFilePropertyBlock::new(),
+            smallest_key: Vec::new(),
+            biggest_key: Vec::new(),
             last_lp_key: Vec::new(),
             this_data_block: CurrentDataBlock::default(),
             this_lp: CurrentLp::default(),
@@ -180,7 +188,7 @@ impl<W: Write> PackedFileBuilder<W> {
 
     /// Starts building a new logical partition with the given key.
     /// This will automatically finalize the previous LP if one was in progress.
-    pub fn start_lp(&mut self, is_int_pk: bool, lp_key: &[u8]) -> Result<()> {
+    pub fn start_lp(&mut self, table_id: i64, is_int_pk: bool, lp_key: &[u8]) -> Result<()> {
         if self.this_lp.is_touched {
             bail!("Must call finish_lp() before starting a new one.");
         }
@@ -198,6 +206,7 @@ impl<W: Write> PackedFileBuilder<W> {
         self.this_lp.is_touched = true;
         self.this_lp.is_int_pk = is_int_pk;
         self.this_lp.lp_key.extend_from_slice(lp_key);
+        self.this_lp.table_id = table_id;
         self.this_lp.pk_common_offsets.push(0); // The first offset is always 0.
 
         Ok(())
@@ -224,6 +233,17 @@ impl<W: Write> PackedFileBuilder<W> {
             // Props
             self.props.total_keys += 1;
             self.props.total_keys_bytes += 8;
+        }
+
+        // Track smallest/biggest row keys (following vector index pattern)
+        let row_key = encode_row_key(self.this_lp.table_id, pk);
+        if self.smallest_key.is_empty() {
+            self.smallest_key = row_key.clone();
+        } else if row_key < self.smallest_key {
+            self.smallest_key = row_key.clone();
+        }
+        if self.biggest_key.is_empty() || row_key > self.biggest_key {
+            self.biggest_key = row_key;
         }
 
         self.this_lp.pks_int.push(pk);
@@ -266,6 +286,17 @@ impl<W: Write> PackedFileBuilder<W> {
             // Props
             self.props.total_keys += 1;
             self.props.total_keys_bytes += pk.len() as u32;
+        }
+
+        // Track smallest/biggest row keys (following vector index pattern)
+        let row_key = encode_common_handle_row_key(self.this_lp.table_id, pk);
+        if self.smallest_key.is_empty() {
+            self.smallest_key = row_key.clone();
+        } else if row_key < self.smallest_key {
+            self.smallest_key = row_key.clone();
+        }
+        if self.biggest_key.is_empty() || row_key > self.biggest_key {
+            self.biggest_key = row_key;
         }
 
         self.this_lp.pk_common_data.extend_from_slice(pk);
@@ -581,6 +612,14 @@ impl<W: Write> PackedFileBuilder<W> {
             .append(meta_checksum, &filter_data);
 
         // --- Write Property Block ---
+        // Set smallest and biggest row keys in properties (like vector index)
+        if !self.smallest_key.is_empty() {
+            self.props.set_smallest_key(std::mem::take(&mut self.smallest_key));
+        }
+        if !self.biggest_key.is_empty() {
+            self.props.set_largest_key(std::mem::take(&mut self.biggest_key));
+        }
+
         self.footer.prop_offset = u32::try_from(self.offset)?;
         let props_data = self.props.write_to_bytes()?;
         if !props_data.is_empty() {
@@ -625,7 +664,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        let result = builder.start_lp(true, b"");
+        let result = builder.start_lp(1, true, b"");
         assert!(result.is_err());
         assert!(
             result
@@ -643,12 +682,12 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(true, b"lp2").unwrap();
+        builder.start_lp(1, true, b"lp2").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
         builder.finish_lp().unwrap();
 
         // Try to add LP with smaller key
-        let result = builder.start_lp(true, b"lp1");
+        let result = builder.start_lp(1, true, b"lp1");
         assert!(result.is_err());
         assert!(
             result
@@ -684,7 +723,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(true, b"lp1").unwrap(); // int PK
+        builder.start_lp(1, true, b"lp1").unwrap(); // int PK
 
         let result = builder.add_pk_common(b"pk1", 100, false);
         assert!(result.is_err());
@@ -704,7 +743,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(true, b"lp1").unwrap();
+        builder.start_lp(1, true, b"lp1").unwrap();
         builder.add_pk_int(2, 100, false).unwrap();
 
         // Try to add smaller PK
@@ -721,7 +760,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(true, b"lp1").unwrap();
+        builder.start_lp(1, true, b"lp1").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
 
         // Try to add larger version for same PK
@@ -738,7 +777,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(false, b"lp1").unwrap(); // common PK
+        builder.start_lp(1, false, b"lp1").unwrap(); // common PK
 
         let result = builder.add_pk_common(b"", 100, false);
         assert!(result.is_err());
@@ -766,7 +805,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(true, b"lp1").unwrap();
+        builder.start_lp(1, true, b"lp1").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
         // Don't finish LP
 
@@ -788,11 +827,11 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(true, b"lp1").unwrap();
+        builder.start_lp(1, true, b"lp1").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
 
         // Try to start another LP without finishing the first
-        let result = builder.start_lp(true, b"lp2");
+        let result = builder.start_lp(1, true, b"lp2");
         assert!(result.is_err());
         assert!(
             result
@@ -810,7 +849,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(true, b"lp1").unwrap();
+        builder.start_lp(1, true, b"lp1").unwrap();
         // No PKs added
         let result = builder.finish_lp();
         assert!(result.is_err());
