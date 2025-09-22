@@ -2578,7 +2578,7 @@ fn files_to_tables(
 fn files_to_columnar_tables(files: Vec<Arc<dyn File>>) -> Vec<ColumnarFile> {
     files
         .into_iter()
-        .map(|f| ColumnarFile::open(f).unwrap())
+        .map(|f| ColumnarFile::open(f, None).unwrap())
         .collect()
 }
 
@@ -2985,7 +2985,7 @@ async fn compact_destroy_range_for_columnar(
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file = ColumnarFile::open(file).unwrap();
+        let columnar_file = ColumnarFile::open(file, None).unwrap();
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
@@ -3248,7 +3248,7 @@ async fn compact_truncate_ts_for_columnar(
     let mut cnt = 0;
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file = ColumnarFile::open(file).unwrap();
+        let columnar_file = ColumnarFile::open(file, None).unwrap();
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
@@ -3502,7 +3502,7 @@ async fn compact_trim_over_bound_for_columnar(
     let mut cnt = 0;
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file = ColumnarFile::open(file).unwrap();
+        let columnar_file = ColumnarFile::open(file, None).unwrap();
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
@@ -4458,7 +4458,7 @@ async fn columnar_major_compact_for_clear_tables(
         deletes.push(tbl_delete);
 
         let file = columnar_files.remove(&file_id).unwrap();
-        let columnar_table = ColumnarFile::open(file)?;
+        let columnar_table = ColumnarFile::open(file, None)?;
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
         if overlap_tables.is_empty() {
@@ -5094,21 +5094,30 @@ async fn compact_all_columnar_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
+    let mut all_col_tbls = HashMap::new();
+    for (&level, tbl_ids) in &col_file_ids {
+        let tbl_files =
+            load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
+        let mut tbls = files_to_columnar_tables(tbl_files);
+        if level == 2 {
+            tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
+        }
+        for tbl in &tbls {
+            let mut col_delete = pb::ColumnarDelete::default();
+            col_delete.set_id(tbl.get_file().id());
+            col_delete.set_level(level);
+            tbl_changes.mut_columnar_deletes().push(col_delete);
+        }
+        all_col_tbls.insert(level, tbls);
+    }
     for &table_id in columnar_table_ids {
         let Some(schema) = schema_file.get_table(table_id) else {
             continue;
         };
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        for (&level, tbl_ids) in &col_file_ids {
-            let tbl_files =
-                load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
-            let mut tbls = files_to_columnar_tables(tbl_files);
+        for (&level, tbls) in &all_col_tbls {
             if level < 2 {
-                for tbl in &tbls {
-                    let mut col_delete = pb::ColumnarDelete::default();
-                    col_delete.set_id(tbl.get_file().id());
-                    col_delete.set_level(level);
-                    tbl_changes.mut_columnar_deletes().push(col_delete);
+                for tbl in tbls {
                     if tbl.has_table(table_id) {
                         let reader = ColumnarTableReader::new(
                             tbl,
@@ -5120,15 +5129,8 @@ async fn compact_all_columnar_files(
                     }
                 }
             } else {
-                for tbl in &tbls {
-                    let mut col_delete = pb::ColumnarDelete::default();
-                    col_delete.set_id(tbl.get_file().id());
-                    col_delete.set_level(level);
-                    tbl_changes.mut_columnar_deletes().push(col_delete);
-                }
-                tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
                 let reader = ColumnarConcatReader::new(
-                    &tbls,
+                    tbls,
                     schema.clone(),
                     None,
                     ctx.encryption_key.clone(),
@@ -5231,7 +5233,7 @@ async fn update_vector_index(
     .await?;
     let mut columnar_files = vec![];
     for file in files {
-        let columnar_file = ColumnarFile::open(file)?;
+        let columnar_file = ColumnarFile::open(file, None)?;
         columnar_files.push(columnar_file);
     }
     let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
