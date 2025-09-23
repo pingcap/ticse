@@ -134,8 +134,17 @@ pub unsafe fn add_thread_memory_accessor() {
 }
 
 pub fn remove_thread_memory_accessor() {
-    let mut thread_memory_map = THREAD_MEMORY_MAP.lock().unwrap();
-    thread_memory_map.remove(&thread::current().id());
+    let tid = thread::current().id();
+    // Remove it from the thread memory map.
+    {
+        let mut thread_memory_map = THREAD_MEMORY_MAP.lock().unwrap();
+        thread_memory_map.remove(&tid);
+    }
+    // Remove it from the thread arena map.
+    {
+        let mut thread_arena_map = THREAD_ARENA_MAP.lock().unwrap();
+        thread_arena_map.remove(&tid);
+    }
 }
 
 use std::thread::ThreadId;
