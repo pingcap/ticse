@@ -60,7 +60,7 @@ use crate::{
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
     service::{Conn, ConnId, RequestId},
-    tracing, CdcObserver, Error,
+    CdcObserver, Error,
 };
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
@@ -375,8 +375,6 @@ impl Advance {
             resolved_ts.request_id = req_id.0;
             *resolved_ts.mut_regions() = regions;
 
-            tracing!(">>>>>>>>>>>>>>> send resolved ts"; "conn_id" => ?conn.get_id(),
-                "regions" => ?resolved_ts.get_regions(), "resolved_ts" => ?resolved_ts);
             let res = conn
                 .get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false);
@@ -1253,7 +1251,7 @@ impl TxnExtraScheduler for CdcTxnExtraScheduler {
                 "in_use" => self.memory_quota.in_use(), "err" => ?e);
             return;
         }
-        tracing!(">>>>>>>> cdc schedule txn extra"; "size" => size, "in_use" => self.memory_quota.in_use());
+        info!("cdc schedule txn extra"; "size" => size, "in_use" => self.memory_quota.in_use());
         if let Err(e) = self.scheduler.schedule(Task::TxnExtra(txn_extra)) {
             error!("cdc schedule txn extra failed"; "err" => ?e);
         }

@@ -43,7 +43,7 @@ use crate::{
     endpoint::Deregister,
     metrics::*,
     service::{ConnId, RequestId},
-    tracing, Error, Result, Task,
+    Error, Result, Task,
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -405,7 +405,6 @@ impl Initializer {
 
     async fn sink_scan_events(&mut self, entries: Vec<Option<TxnEntry>>, done: bool) -> Result<()> {
         let mut barrier = None;
-        tracing!(">>>>>>>>> sink_scan_events::entries"; "events" => ?entries);
         let mut events = Delegate::convert_to_grpc_events(
             self.region_id,
             self.request_id,
@@ -413,7 +412,7 @@ impl Initializer {
             self.filter_loop,
             &self.observed_range,
         )?;
-        tracing!(">>>>>>>>> sink_scan_events"; "events" => ?events);
+        info!("cdc sink incremental scan events"; "events" => ?events);
         if done {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             events.push(CdcEvent::Barrier(Some(cb)));
