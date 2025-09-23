@@ -521,11 +521,10 @@ fn test_no_pending_files_leak_when_abort_change_set_apply() {
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
     });
 
-    // Configure failpoint to abort the first three cleanups by returning early.
-    // This simulates a scenario where the first change set apply is aborted,
-    // leaving tracked pending files. When the subsequent change set is applied,
-    // it should clean up all pending files including those left by the first abort.
-    fail::cfg("before_cleanup_unapplied_pending_files", "3*return").unwrap();
+    // This test generates at least 2 changeset log, and 1 write log. We skip the
+    // first two cleanups to ensure that at least one changeset log is aborted
+    // early.
+    fail::cfg("before_cleanup_unapplied_pending_files", "2*return").unwrap();
 
     let mut client = cluster.new_client();
     let shard_id = client.get_region_id(&i_to_key(0));
