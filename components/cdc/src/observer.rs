@@ -206,7 +206,7 @@ impl RegionChangeObserver for CdcObserver {
 mod tests {
     use std::time::Duration;
 
-    use kvengine::test_engine::new_test_engine;
+    use kvengine::test_engine::new_test_engine_api_v2;
     use kvproto::metapb::Region;
     use raftstore::coprocessor::RoleChange;
     use tikv_util::{store::new_peer, worker::dummy_scheduler};
@@ -225,7 +225,7 @@ mod tests {
             ObserveHandle::new(),
             ObserveHandle::new(),
         );
-        let (engine, _) = new_test_engine();
+        let (engine, _) = new_test_engine_api_v2();
 
         let mut cb = CmdBatch::new(&observe_info, 1);
         cb.push(&observe_info, 1, Cmd::default());
@@ -365,7 +365,7 @@ mod tests {
         let mut cb = CmdBatch::new(&observe_info, 1);
         cb.push(&observe_info, 1, Cmd::default());
 
-        let (engine, _) = new_test_engine();
+        let (engine, _) = new_test_engine_api_v2();
         <CdcObserver as CmdObserver<kvengine::Engine>>::on_flush_applied_cmd_batch(
             &observer,
             cb.level,

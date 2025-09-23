@@ -69,6 +69,10 @@ impl TestEngine {
 }
 
 pub fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
+}
+
+pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(true, DEF_BLOCK_SIZE, "")
 }
 

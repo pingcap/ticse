@@ -19,7 +19,7 @@ use futures::{
     channel::{mpsc, oneshot},
     stream, Future, Stream,
 };
-use kvengine::test_engine::{new_test_engine, ApplyTask};
+use kvengine::test_engine::{new_test_engine_api_v2, ApplyTask};
 use kvproto::kvrpcpb::Context;
 use rfstore::store::{Applier, ApplyContext, CustomRaftLog, RegionSnapshot};
 use tikv_kv::{
@@ -115,7 +115,7 @@ struct EngineExtras {
 
 impl TestKvEngine {
     pub fn new() -> EngineResult<Self> {
-        let (engine, sender) = new_test_engine();
+        let (engine, sender) = new_test_engine_api_v2();
         let worker = Worker::new("engine-test-kvengine");
         let applier = Arc::new(Mutex::new(TestApplier::new(engine.clone())));
         let runner = Runner {
