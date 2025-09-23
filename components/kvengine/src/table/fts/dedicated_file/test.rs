@@ -59,7 +59,7 @@ async fn test_finish_handle_block() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, true, b"test_lp")?;
 
     // Add enough data to trigger handle block flushing
     // Each integer PK requires approximately 8 + 8 + 1 = 17 bytes (PK + version +
@@ -152,7 +152,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, true, b"test_lp")?;
 
     for i in 0..20 {
         builder.add_pk_int(100, 50 - i as u64, false)?;
@@ -174,8 +174,13 @@ async fn test_common_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
-    let mut builder =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, false, b"test_lp")?;
+    let mut builder = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        false,
+        b"test_lp",
+    )?;
 
     let handle = "handle_111";
     for i in 0..20 {
@@ -202,6 +207,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
     let mut builder = builder::DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
         options,
+        1,
         true,
         b"test_lp_mixed",
     )?;
@@ -266,6 +272,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
     let mut builder = builder::DedicatedFileBuilder::new(
         &mut buffer,
         options,
+        1,
         true, // Integer PK
         b"test_lp_checksum",
     )?;
@@ -351,6 +358,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     let mut builder = builder::DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
         options,
+        1,
         true, // Integer PK
         b"test_lp",
     )?;
@@ -415,6 +423,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     let mut builder = builder::DedicatedFileBuilder::new(
         &mut buffer, // Use &mut buffer instead of Cursor
         options,
+        1,
         false, // Common Handle (string PK)
         b"test_lp",
     )?;
@@ -479,7 +488,8 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
-    let mut builder = builder::DedicatedFileBuilder::new(&mut buffer, options, true, b"test_lp")?;
+    let mut builder =
+        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, true, b"test_lp")?;
 
     for i in 0..1000 {
         builder.add_pk_int(i, 200, false)?;
@@ -518,7 +528,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder2 =
-        builder::DedicatedFileBuilder::new(&mut buffer2, options, true, b"test_lp_2")?;
+        builder::DedicatedFileBuilder::new(&mut buffer2, options, 1, true, b"test_lp_2")?;
 
     for i in 2000..3000 {
         builder2.add_pk_int(i, 200, false)?;
