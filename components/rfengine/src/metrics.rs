@@ -51,6 +51,12 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
+    pub static ref ENGINE_WAL_WRITE_THROTTLE_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "raft_engine_wal_write_throttle_duration_seconds",
+        "Bucketed histogram of Raft Engine wal write throttle duration",
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    )
+    .unwrap();
     pub static ref ENGINE_WAL_WRITE_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "raft_engine_wal_write_duration_seconds",
         "Bucketed histogram of Raft Engine wal write duration",
@@ -131,5 +137,13 @@ lazy_static! {
     pub static ref RFENGINE_DFS_WORKER_HEALTHY_GAUGE: IntGauge = register_int_gauge!(
         "raft_engine_dfs_worker_healthy",
         "Status of healthy dfs worker",
+    ).unwrap();
+    pub static ref RFENGINE_DFS_UPLOAD_BYTES: IntCounter = register_int_counter!(
+        "raft_engine_dfs_uploaded_bytes_total",
+        "Total number of bytes uploaded to DFS",
+    ).unwrap();
+    pub static ref RFENGINE_DFS_REQUESTS: IntCounter = register_int_counter!(
+        "raft_engine_dfs_requests_total",
+        "Total number of requests to DFS",
     ).unwrap();
 }
