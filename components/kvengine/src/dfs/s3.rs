@@ -160,7 +160,7 @@ impl S3FsCore {
             rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
         let mut http_connector = hyper::client::connect::HttpConnector::new();
         http_connector.set_connect_timeout(Some(CONNECTION_TIMEOUT));
-        let s3c = if use_tls {
+        if use_tls {
             let https_connector = HttpsConnector::new_with_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
@@ -185,8 +185,7 @@ impl S3FsCore {
             } else {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
-        };
-        s3c
+        }
     }
 
     pub fn new(
