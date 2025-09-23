@@ -24,8 +24,6 @@ use kvproto::{
 };
 use online_config::OnlineConfig;
 use pd_client::PdClient;
-use raftstore::coprocessor::CoprocessorHost;
-use rfstore::CdcRaftRouter;
 use test_cloud_server::{alloc_node_id_vec, ServerClusterExt};
 use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
@@ -150,7 +148,9 @@ impl Default for CloudTestSuiteBuilder {
 impl CloudTestSuiteBuilder {
     pub fn new() -> CloudTestSuiteBuilder {
         CloudTestSuiteBuilder {
-            cfg_fun: Box::new(|_id, _cfg| {}),
+            cfg_fun: Box::new(|_id, cfg| {
+                cfg.storage.check_backup_ts = false;
+            }),
             num_nodes: 1,
             after_cluster_bootstraped: vec![],
         }
@@ -307,6 +307,9 @@ impl TestSuiteBuilder {
     where
         F: FnMut(&mut Cluster<ServerCluster>),
     {
+        use raftstore::coprocessor::CoprocessorHost;
+        use rfstore::CdcRaftRouter;
+
         init();
         let memory_quota = self.memory_quota.unwrap_or(usize::MAX);
         let mut cluster = self.cluster.unwrap();
@@ -615,6 +618,7 @@ impl TestSuite {
                 // Disable background renew to make timestamp predictable.
                 configure_for_causal_ts(cfg, "99999999s", 1);
                 cfg.cdc.hibernate_regions_compatible = false;
+                cfg.storage.check_backup_ts = false;
             }))
         .build()
     }

@@ -4,11 +4,9 @@ mod test_columnar;
 mod test_txn_file;
 
 use std::{
-    collections::HashMap, env, iter::Iterator, path::Path, rc::Rc, sync::Arc, thread,
-    time::Duration, u64, vec,
+    collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, u64, vec,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
@@ -24,8 +22,8 @@ use crate::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, BIT_DELETE, OP_PUT,
     },
     test_engine::{
-        new_test_engine, new_test_engine_opt, ApplyTask, TestEngine, DEF_BLOCK_SIZE,
-        DEF_MIN_BLOB_SIZE, KEYSPACE_ID, TABLE_KEY_PREFIX,
+        new_test_engine, new_test_engine_opt, ApplyTask, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
+        TABLE_KEY_PREFIX,
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
