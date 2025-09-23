@@ -89,10 +89,14 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
             Ok(1)
         }
 
-        fn handle_region_heartbeat_response(&self, _store_id: u64, _f: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>) -> PdFuture<()> {
+        fn handle_region_heartbeat_response(
+            &self,
+            _store_id: u64,
+            _f: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
+        ) -> PdFuture<()> {
             Box::pin(async { Ok(()) })
         }
-        
+
         fn get_all_keyspaces_gc_states(&self) -> PdFuture<ClusterGcStates> {
             self.call_count.fetch_add(1, Ordering::SeqCst);
             let rx = self.result_rx.clone();
