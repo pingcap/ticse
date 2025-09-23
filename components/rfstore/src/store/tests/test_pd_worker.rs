@@ -1,3 +1,5 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{
     iter::FromIterator,
     sync::{
@@ -162,7 +164,7 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
     }
 
     // The second message (20) is never used, as the subsequent
-    // `PdTask::UpdateGcSafePoint` task is ignored.
+    // `PdTask::UpdateGcSafePoint` tasks are ignored.
     for _i in 0..2 {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
