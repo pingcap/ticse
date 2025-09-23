@@ -42,6 +42,7 @@ use kvengine::{
     table::{BoundedDataSet, InnerKey, SnapVersion},
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
+use kvenginepb::ChangeSet;
 use kvproto::{
     coprocessor::DelegateResponse,
     errorpb, metapb,
@@ -230,6 +231,7 @@ impl StatusServer {
         index: u64,
         term: u64,
         inner_key_off: u32,
+        new_cs: Option<ChangeSet>,
     ) -> Result<kvenginepb::ChangeSet> {
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
@@ -244,7 +246,7 @@ impl StatusServer {
         let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
         let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
 
-        let mut cs = kvenginepb::ChangeSet::new();
+        let mut cs = new_cs.unwrap_or_default();
         cs.set_shard_id(region_id);
         cs.set_shard_ver(ver);
         cs.set_sequence(index);
@@ -1162,6 +1164,18 @@ impl StatusServer {
 
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let cs_snap = if !body.is_empty() && target_regions_len == 1 {
+            let mut delegate_resp = DelegateResponse::default();
+            delegate_resp.merge_from_bytes(body.chunk()).unwrap();
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set
+                .merge_from_bytes(delegate_resp.get_snapshot())
+                .unwrap();
+            Some(change_set)
+        } else {
+            None
+        };
         for (peer_id, region_id, region_version) in target_regions {
             let shard_stats = engine.get_shard_stat(region_id);
             info!(
@@ -1227,6 +1241,7 @@ impl StatusServer {
                 last_index,
                 term,
                 inner_key_off,
+                cs_snap.clone(),
             ) {
                 Ok(cs) => {
                     info!(
