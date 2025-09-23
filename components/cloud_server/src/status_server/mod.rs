@@ -139,6 +139,7 @@ struct SyncRegionByIdRequest {
 pub struct StatusServer {
     thread_pool: Runtime,
     hyper_pool: Arc<Runtime>,
+    s3fs_pool: Arc<Runtime>,
     tx: Sender<()>,
     rx: Option<Receiver<()>>,
     addr: Option<SocketAddr>,
@@ -188,11 +189,19 @@ impl StatusServer {
             .after_start_wrapper(|| debug!("Hyper server started"))
             .before_stop_wrapper(|| debug!("stopping hyper server"))
             .build()?;
+        let s3fs_pool = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("status-s3-client")
+            .with_sys_hooks()
+            .build()
+            .unwrap();
 
         let (tx, rx) = oneshot::channel::<()>();
         Ok(StatusServer {
             thread_pool,
             hyper_pool: Arc::new(hyper_pool),
+            s3fs_pool: Arc::new(s3fs_pool),
             tx,
             rx: Some(rx),
             addr: None,
@@ -1574,6 +1583,7 @@ impl StatusServer {
         kvengine: kvengine::Engine,
         concurrency_manager: ConcurrencyManager,
         dfs_conf: DFSConfig,
+        s3fs_pool: Arc<Runtime>,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
         let backup_config: serde_json::Result<rfengine::BackupConfig> =
@@ -1640,7 +1650,7 @@ impl StatusServer {
             (true, None)
         };
 
-        let s3fs = kvengine::dfs::S3Fs::new_from_config(dfs_conf);
+        let s3fs = kvengine::dfs::S3Fs::new_with_runtime_from_config(s3fs_pool, dfs_conf);
         let (callback, future) = paired_future_callback();
         let task = rfengine::BackupTask::new(Box::new(s3fs), callback, backup_config);
         engine.backup(task);
@@ -2118,6 +2128,7 @@ impl StatusServer {
         C: ServerConnection,
     {
         let ctx = Arc::new(StatusContext {
+            s3fs_pool: self.s3fs_pool.clone(),
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
             router: self.router.clone(),
@@ -2252,7 +2263,7 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 let dfs_conf = ctx.cfg_controller.get_current().dfs.clone();
-                                Self::backup_rfengine(req, ctx.rfengine.clone(), ctx.kvengine.clone(), ctx.concurrency_manager.clone(), dfs_conf).await
+                                Self::backup_rfengine(req, ctx.rfengine.clone(), ctx.kvengine.clone(), ctx.concurrency_manager.clone(), dfs_conf, ctx.s3fs_pool.clone()).await
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
                                 Self::restore_shard(req, ctx.router.clone(), ctx.kvengine.clone()).await
@@ -2355,6 +2366,7 @@ impl StatusServer {
 }
 
 struct StatusContext {
+    s3fs_pool: Arc<Runtime>,
     security_config: Arc<SecurityConfig>,
     cfg_controller: ConfigController,
     router: RaftRouter,

@@ -84,10 +84,31 @@ impl S3Fs {
         )
     }
 
+    pub fn new_with_runtime_from_config(runtime: Arc<Runtime>, conf: Config) -> Self {
+        let core = Arc::new(S3FsCore::new_with_runtime(
+            runtime,
+            conf.s3_endpoint,
+            conf.s3_key_id,
+            conf.s3_secret_key,
+            conf.s3_region,
+            conf.s3_bucket,
+            conf.prefix,
+        ));
+        Self { core }
+    }
+
     #[cfg(any(test, feature = "testexport"))]
     pub fn new_for_test(s3c: rusoto_core::Client, bucket: String, prefix: String) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("s3-client-test")
+            .with_sys_hooks()
+            .build()
+            .unwrap();
         Self {
-            core: Arc::new(S3FsCore::new_with_s3_client(
+            core: Arc::new(S3FsCore::new_with_runtime_and_s3_client(
+                Arc::new(runtime),
                 s3c,
                 "".to_string(),
                 "local".to_string(),
@@ -112,7 +133,7 @@ pub struct S3FsCore {
     region: Region,
     bucket: String,
     prefix: String,
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
     virtual_host: bool,
     // `rusoto` uses https by default, but cse uses http as default protocol.
     // this marker indicates the original endpoint has no protocol hence http should be used.
@@ -120,14 +141,12 @@ pub struct S3FsCore {
 }
 
 impl S3FsCore {
-    pub fn new(
+    fn new_s3_client(
         endpoint: String,
         key_id: String,
         secret_key: String,
         region: String,
-        bucket: String,
-        prefix: String,
-    ) -> Self {
+    ) -> rusoto_core::Client {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
         let endpoint = if endpoint.is_empty() {
@@ -167,15 +186,16 @@ impl S3FsCore {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
         };
-        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix)
+        s3c
     }
 
-    pub fn new_with_s3_client(
-        s3c: rusoto_core::Client,
+    pub fn new(
         endpoint: String,
+        key_id: String,
+        secret_key: String,
         region: String,
         bucket: String,
-        mut prefix: String,
+        prefix: String,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -184,6 +204,38 @@ impl S3FsCore {
             .with_sys_hooks()
             .build()
             .unwrap();
+        let s3c = Self::new_s3_client(endpoint.clone(), key_id, secret_key, region.clone());
+        Self::new_with_runtime_and_s3_client(
+            Arc::new(runtime),
+            s3c,
+            endpoint,
+            region,
+            bucket,
+            prefix,
+        )
+    }
+
+    pub fn new_with_runtime(
+        runtime: Arc<tokio::runtime::Runtime>,
+        endpoint: String,
+        key_id: String,
+        secret_key: String,
+        region: String,
+        bucket: String,
+        prefix: String,
+    ) -> Self {
+        let s3c = Self::new_s3_client(endpoint.clone(), key_id, secret_key, region.clone());
+        Self::new_with_runtime_and_s3_client(runtime, s3c, endpoint, region, bucket, prefix)
+    }
+
+    pub fn new_with_runtime_and_s3_client(
+        runtime: Arc<tokio::runtime::Runtime>,
+        s3c: rusoto_core::Client,
+        endpoint: String,
+        region: String,
+        bucket: String,
+        mut prefix: String,
+    ) -> Self {
         if prefix.is_empty() {
             prefix.push_str("default")
         }
