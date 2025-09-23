@@ -1859,6 +1859,7 @@ pub struct ColumnarConcatReader {
     reader: Option<ColumnarTableReader>,
     idx: usize,
     encryption_key: Option<EncryptionKey>,
+    handle: Vec<u8>,
 }
 
 impl ColumnarConcatReader {
@@ -1881,6 +1882,7 @@ impl ColumnarConcatReader {
             reader: None,
             idx: 0,
             encryption_key,
+            handle: vec![],
         }
     }
 }
@@ -1918,6 +1920,7 @@ impl ColumnarReader for ColumnarConcatReader {
             );
             reader.seek(handle).await?;
             self.reader = Some(reader);
+            self.handle = handle.to_vec();
             self.idx = i;
             return Ok(());
         }
@@ -1940,7 +1943,7 @@ impl ColumnarReader for ColumnarConcatReader {
                         self.filter_op.clone(),
                         self.encryption_key.clone(),
                     );
-                    reader.seek(&[]).await?;
+                    reader.seek(&self.handle).await?;
                     self.reader = Some(reader);
                 }
                 continue;
