@@ -22,8 +22,8 @@ use crate::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, BIT_DELETE, OP_PUT,
     },
     test_engine::{
-        new_test_engine, new_test_engine_opt, ApplyTask, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
-        TABLE_KEY_PREFIX, new_test_engine_api_v2,
+        new_test_engine, new_test_engine_api_v2, new_test_engine_opt, ApplyTask, TestEngine,
+        DEF_BLOCK_SIZE, KEYSPACE_ID, TABLE_KEY_PREFIX,
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
