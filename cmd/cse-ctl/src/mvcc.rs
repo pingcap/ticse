@@ -3,8 +3,8 @@ use std::{path::PathBuf, sync::Arc};
 use bytes::Buf;
 use clap::Args;
 use kvengine::{
-    EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF,
     dfs::{DFSConfig, new_dfs_from_config},
+    encode_extra_txn_status_key, UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF,
 };
 use native_br::{
     common::create_pd_client,
@@ -142,12 +142,13 @@ pub fn execute_mvcc(args: MvccArgs) {
                 println!("lock key: {}, lock: {:?}", hex::encode(key), lock);
             }
 
+            let extra_seek_key = encode_extra_txn_status_key(key, 0);
             let mut extra_iter = snap.new_iterator(EXTRA_CF, false, true, None, false);
-            // EXTRA_CF keys are `raw_key + ts_suffix`, so seeking by `raw_key`
-            // works regardless of the ts suffix encoding.
-            extra_iter.seek(key);
+            extra_iter.seek(&extra_seek_key);
             while extra_iter.valid() && extra_iter.key().starts_with(key) {
-                if extra_iter.key().len() != key.len() + 8 {
+                // Protective check: warn if we find a key prefixed by raw_key with wrong
+                // length (implies possible interleaving)
+                if extra_iter.key().len() != extra_seek_key.len() {
                     eprintln!(
                         "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
                         key.len(),
