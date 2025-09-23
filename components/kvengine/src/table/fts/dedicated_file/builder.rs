@@ -11,6 +11,7 @@ use bytes::BufMut;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
@@ -115,6 +116,7 @@ pub struct DedicatedFileBuilder<W: Write> {
     writer: W,
     options: DedicatedFileBuilderOptions,
     is_int_handle: bool,
+    table_id: i64,
 
     // Global file state
     offset: u64,
@@ -122,6 +124,10 @@ pub struct DedicatedFileBuilder<W: Write> {
     handle_index_block: ftspb::DedicatedFileHandleIndexBlock,
     pk_hashes: HashSet<u64>, // For building the final PK filter (deduplicated)
     props: ftspb::DedicatedFilePropertyBlock,
+
+    // For tracking smallest and biggest row keys across all handles
+    smallest_key: Vec<u8>,
+    biggest_key: Vec<u8>,
 
     // State of the currently building Handle Block
     this_handle_block: CurrentHandleBlock,
@@ -132,6 +138,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
     pub fn new(
         writer: W,
         options: DedicatedFileBuilderOptions,
+        table_id: i64,
         is_int_handle: bool,
         lp_key: &[u8],
     ) -> Result<Self> {
@@ -151,11 +158,14 @@ impl<W: Write> DedicatedFileBuilder<W> {
             writer,
             options,
             is_int_handle,
+            table_id,
             offset: 0,
             footer,
             handle_index_block: ftspb::DedicatedFileHandleIndexBlock::new(),
             pk_hashes: HashSet::new(),
             props,
+            smallest_key: Vec::new(),
+            biggest_key: Vec::new(),
             this_handle_block: CurrentHandleBlock::default(),
         })
     }
@@ -184,6 +194,15 @@ impl<W: Write> DedicatedFileBuilder<W> {
         } else {
             // This is the first PK in the block, record it as start_key
             self.this_handle_block.start_key.encode_i64(pk)?;
+        }
+
+        // Track smallest/biggest row keys (following vector index pattern)
+        let row_key = encode_row_key(self.table_id, pk);
+        if self.smallest_key.is_empty() || row_key < self.smallest_key {
+            self.smallest_key = row_key.clone();
+        }
+        if self.biggest_key.is_empty() || row_key > self.biggest_key {
+            self.biggest_key = row_key;
         }
 
         let block = &mut self.this_handle_block;
@@ -251,6 +270,15 @@ impl<W: Write> DedicatedFileBuilder<W> {
             // This is the first PK in the block, record it as start_key
             self.this_handle_block.start_key.extend_from_slice(pk);
             self.this_handle_block.pk_common_offsets.push(0); // First offset is always 0
+        }
+
+        // Track smallest/biggest row keys (following vector index pattern)
+        let row_key = encode_common_handle_row_key(self.table_id, pk);
+        if self.smallest_key.is_empty() || row_key < self.smallest_key {
+            self.smallest_key = row_key.clone();
+        }
+        if self.biggest_key.is_empty() || row_key > self.biggest_key {
+            self.biggest_key = row_key;
         }
 
         let block = &mut self.this_handle_block;
@@ -462,6 +490,16 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .append(meta_checksum, &filter_data);
 
         // Write Property Block
+        // Set smallest and biggest row keys in properties (like vector index)
+        if !self.smallest_key.is_empty() {
+            self.props
+                .set_smallest_key(std::mem::take(&mut self.smallest_key));
+        }
+        if !self.biggest_key.is_empty() {
+            self.props
+                .set_largest_key(std::mem::take(&mut self.biggest_key));
+        }
+
         self.footer.prop_offset = self.offset;
         let props_data = self.props.write_to_bytes()?;
         self.writer.write_all(&props_data)?;
@@ -504,7 +542,7 @@ mod tests {
             handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32,
         };
-        DedicatedFileBuilder::new(writer, options, is_int_handle, lp_key.as_bytes()).unwrap()
+        DedicatedFileBuilder::new(writer, options, 1, is_int_handle, lp_key.as_bytes()).unwrap()
     }
 
     // ==================== Error handling tests ====================
@@ -535,7 +573,7 @@ mod tests {
             handle_block_size: 1024, // 1 KB
             checksum_type: ChecksumType::Crc32,
         };
-        let mut builder = DedicatedFileBuilder::new(writer, options, true, lp_key.as_bytes())?;
+        let mut builder = DedicatedFileBuilder::new(writer, options, 1, true, lp_key.as_bytes())?;
 
         for i in 0..1000 {
             builder.add_pk_int(100, 2000 - i as u64, false)?;
@@ -557,7 +595,7 @@ mod tests {
             handle_block_size: 1024, // 1 KB
             checksum_type: ChecksumType::Crc32,
         };
-        let mut builder = DedicatedFileBuilder::new(writer, options, false, lp_key.as_bytes())?;
+        let mut builder = DedicatedFileBuilder::new(writer, options, 1, false, lp_key.as_bytes())?;
 
         for i in 0..1000 {
             builder.add_pk_common("common_bytes".as_bytes(), 2000 - i as u64, false)?;
@@ -699,7 +737,7 @@ mod tests {
             handle_block_size: 1024 * 1024,
             checksum_type: ChecksumType::Crc32,
         };
-        let res = DedicatedFileBuilder::new(writer, options, true, lp_key);
+        let res = DedicatedFileBuilder::new(writer, options, 1, true, lp_key);
         assert!(res.is_err());
 
         if let Err(err) = res {
