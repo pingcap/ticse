@@ -404,23 +404,39 @@ mod profiling {
     fn allocate_exclusive_arena() -> ProfResult<u32> {
         let _arena_mtx = ARENA_ALLOC_MUTEX.lock();
         unsafe {
-            // For exclusive arenas, always create a new arena
-            let index: u32 = tikv_jemalloc_ctl::raw::read(ARENAS_CREATE)
-                .map_err(|e| ProfError::JemallocError(format!("failed to create arena: {}", e)))?;
+            // // For exclusive arenas, always create a new arena
+            // let index: u32 = tikv_jemalloc_ctl::raw::read(ARENAS_CREATE)
+            //     .map_err(|e| ProfError::JemallocError(format!("failed to create arena:
+            // {}", e)))?;
 
-            // Bind the new arena to current thread
-            if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
-                return Err(ProfError::JemallocError(format!(
-                    "failed to set thread's arena: {}",
-                    e
-                )));
-            }
+            // // Bind the new arena to current thread
+            // if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
+            //     return Err(ProfError::JemallocError(format!(
+            //         "failed to set thread's arena: {}",
+            //         e
+            //     )));
+            // }
+            let mut index: u32 = tikv_jemalloc_ctl::raw::read(THREAD_ARENA).map_err(|e| {
+                ProfError::JemallocError(format!("failed to get thread's arena: {}", e))
+            })?;
 
             // Verify the arena is properly bound
             let count: usize = tikv_jemalloc_ctl::raw::read(
                 format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
             )
             .unwrap_or(0);
+            // If the arena has already been bind to the other thread, create a new arena.
+            if count >= 1 {
+                index = tikv_jemalloc_ctl::raw::read(ARENAS_CREATE).map_err(|e| {
+                    ProfError::JemallocError(format!("failed to create arena: {}", e))
+                })?;
+                if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
+                    return Err(ProfError::JemallocError(format!(
+                        "failed to set thread's arena: {}",
+                        e
+                    )));
+                }
+            }
 
             println!(
                 "[Debugging] <<allocate new arena>>, thread_name: {}, arena_index: {}, shared_count: {}",
@@ -489,7 +505,7 @@ mod profiling {
 
             // Always use write to bind the thread to the arena
             unsafe {
-                if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, arena_idx) {
+                if let Err(e) = tikv_jemalloc_ctl::raw::update(THREAD_ARENA, arena_idx) {
                     *ref_count -= 1; // Rollback on error
                     return Err(ProfError::JemallocError(format!(
                         "failed to reset thread's arena with a shared index: {}",
