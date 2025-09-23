@@ -4646,17 +4646,7 @@ async fn convert_row_file_to_columnar_file(
     )
     .await?;
     let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
-    let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
-    let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
-    let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    // TODO: use columnar_table_ids in compaction directly after tikv-worker
-    // upgraded.
-    let columnar_table_ids = if !columnar_compaction.columnar_table_ids.is_empty() {
-        columnar_compaction.columnar_table_ids.as_slice()
-    } else {
-        overlap_tables.as_slice()
-    };
-    if columnar_table_ids.is_empty() {
+    if columnar_compaction.columnar_table_ids.is_empty() {
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
@@ -4666,7 +4656,10 @@ async fn convert_row_file_to_columnar_file(
     );
     let mut cnt = 0;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
-    for &table_id in columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_compaction.columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for l0_tbl in &l0_tbls {
