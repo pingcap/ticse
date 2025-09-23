@@ -16,8 +16,7 @@ use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     encryption_key_from_shard_properties, set_shard_property, table::InnerKey,
-    util::PropertiesHelper, EngineCore, PendingFileType, ShardMeta, ENCRYPTION_KEY,
-    ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
+    util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -2429,7 +2428,6 @@ impl<'a> PreprocessRef<'a> {
         let txn_file_ref = custom_data.get_txn_file_ref()?;
 
         let shard_meta = self.shard_meta();
-        let shard_id = shard_meta.id;
         if shard_meta.ver != txn_file_ref.shard_ver {
             warn!(
                 "{} preprocess txn file ref: shard meta version not match", self.tag();
