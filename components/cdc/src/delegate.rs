@@ -66,6 +66,15 @@ impl Default for DownstreamId {
     }
 }
 
+#[macro_export]
+macro_rules! tracing {
+    ($($args:tt)+) => {{
+        if ::std::env::var("cse_cdc_enable_tracing").is_ok() {
+            ::tikv_util::info!($($args)+);
+        }
+    }};
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DownstreamState {
     /// It's just created and rejects change events and resolved timestamps.
@@ -357,12 +366,16 @@ impl Delegate {
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Track { key, start_ts });
+                tracing!(">>>>>>>> push_lock preparing alloc memory quota";
+                    "bytes" => bytes, "in_used" => self.memory_quota.in_use());
             }
             LockTracker::Prepared { locks, .. } => {
                 if locks.insert(key, start_ts).is_none() {
                     self.memory_quota.alloc(bytes)?;
                     CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                     lock_count_modify = 1;
+                    tracing!(">>>>>>>> push_lock prepared alloc memory quota";
+                        "bytes" => bytes, "in_used" => self.memory_quota.in_use());
                 }
             }
         }
@@ -378,6 +391,8 @@ impl Delegate {
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Untrack { key, start_ts });
+                tracing!(">>>>>>>> pop_lock preparing alloc memory quota";
+                    "bytes" => bytes, "in_used" => self.memory_quota.in_use());
             }
             LockTracker::Prepared { locks, .. } => {
                 if let BTreeMapEntry::Occupied(x) = locks.entry(key) {
@@ -442,6 +457,8 @@ impl Delegate {
         }
         self.memory_quota.alloc(alloc_bytes)?;
         CDC_PENDING_BYTES_GAUGE.add(alloc_bytes as _);
+        tracing!(">>>>>>>> finish_prepare_lock_tracker alloc memory quota";
+                    "bytes" => alloc_bytes, "in_used" => self.memory_quota.in_use());
         self.lock_tracker = LockTracker::Prepared { region, locks };
         Ok(())
     }
@@ -875,6 +892,11 @@ impl Delegate {
                 ..
             } in &mut entries
             {
+                tracing!(">>>>>>>> sink_downstream_tidb"; 
+                    "lock_count_modify" => *lock_count_modify, 
+                        "row" => ?v, 
+                        "range_start" => ?downstream.observed_range.start_key_encoded, 
+                        "range_end" => ?downstream.observed_range.end_key_encoded);
                 if !downstream.observed_range.contains_raw_key(&v.key) {
                     continue;
                 }
@@ -930,6 +952,7 @@ impl Delegate {
     }
 
     fn sink_txn_put(&mut self, mut put: PutRequest, rows: &mut RowsBuilder) -> Result<()> {
+        tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "req" => ?put);
         match put.cf.as_str() {
             "write" => {
                 let key = Key::from_encoded_slice(&put.key).truncate_ts().unwrap();
@@ -954,6 +977,7 @@ impl Delegate {
                     let start_ts = TimeStamp::from(row.v.start_ts);
                     row.lock_count_modify = self.pop_lock(key, start_ts)?;
                 }
+                tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "row" => ?row.v, "cf" => "write");
             }
             "lock" => {
                 let lock = Lock::parse(put.get_value()).unwrap();
@@ -971,11 +995,13 @@ impl Delegate {
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
                 let read_old_ts = std::cmp::max(for_update_ts, row.v.start_ts.into());
                 row.needs_old_value = Some(read_old_ts);
+                tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "row" => ?row.v, "cf" => "lock");
             }
             "" | "default" => {
                 let key = Key::from_encoded(put.take_key()).truncate_ts().unwrap();
                 let row = rows.txns_by_key.entry(key).or_default();
                 decode_default(put.take_value(), &mut row.v, &mut row.has_value);
+                tracing!(">>>>>>>>>>>>>>>>> sink_txn_put"; "row" => ?row.v, "cf" => "default");
             }
             other => panic!("invalid cf {}", other),
         }
@@ -1126,6 +1152,7 @@ fn decode_write(
         make_overlapped_rollback(key, row);
         return false;
     }
+    tracing!(">>>>>>>>>>>>>>>>> decode_write"; "write" => ?write);
 
     let (op_type, r_type) = match write.write_type {
         WriteType::Put => (EventRowOpType::Put, EventLogType::Commit),
