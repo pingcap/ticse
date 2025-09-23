@@ -135,6 +135,7 @@ pub unsafe fn add_thread_memory_accessor() {
 
 pub fn remove_thread_memory_accessor() {
     let tid = thread::current().id();
+    let thread_name = thread::current().name().unwrap_or("<unknown>").to_string();
     // Remove it from the thread memory map.
     {
         let mut thread_memory_map = THREAD_MEMORY_MAP.lock().unwrap();
@@ -142,8 +143,15 @@ pub fn remove_thread_memory_accessor() {
     }
     // Remove it from the thread arena map.
     {
-        let mut thread_arena_map = THREAD_ARENA_MAP.lock().unwrap();
-        thread_arena_map.remove(&tid);
+        let not_shared_prefix_arena = SHARED_THREAD_ARENA_MAP
+            .lock()
+            .unwrap()
+            .get(&thread_name)
+            .is_none();
+        if not_shared_prefix_arena {
+            let mut thread_arena_map = THREAD_ARENA_MAP.lock().unwrap();
+            thread_arena_map.remove(&tid);
+        }
     }
 }
 
