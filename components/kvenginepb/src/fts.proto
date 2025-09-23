@@ -48,6 +48,12 @@ message PackedFilePropertyBlock {
   uint32 total_index_bytes = 5;
   // Total number of bytes of all Primary Keys
   uint32 total_keys_bytes = 6;
+  // Smallest row key in the file (across all tables/LPs)
+  // Used for key range filtering similar to vector index
+  bytes smallest_key = 7;
+  // Largest row key in the file (across all tables/LPs)
+  // Used for key range filtering similar to vector index
+  bytes largest_key = 8;
 }
 // ----------------- PackedFile -----------------
 
@@ -91,6 +97,12 @@ message DedicatedFilePropertyBlock {
   bool is_int_handle = 2;
   // Location information of all Tantivy index files within the Data Block.
   DedicatedFileTantivyFiles tantivy_files = 10;
+  // Smallest row key in the file
+  // Used for key range filtering similar to vector index
+  bytes smallest_key = 3;
+  // Largest row key in the file
+  // Used for key range filtering similar to vector index
+  bytes largest_key = 4;
 }
 // ----------------- DedicatedFile -----------------
 
