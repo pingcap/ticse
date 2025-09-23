@@ -23,7 +23,7 @@ use crate::{
     },
     test_engine::{
         new_test_engine, new_test_engine_opt, ApplyTask, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
-        TABLE_KEY_PREFIX,
+        TABLE_KEY_PREFIX, new_test_engine_api_v2,
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
@@ -352,7 +352,7 @@ async fn test_read_iterator_all_versions() {
 // - since_ts > older_version returns only the newer version (1x keys)
 #[maybe_async::test]
 async fn test_delta_iterator_basic() {
-    let (engine, _) = new_test_engine();
+    let (engine, _) = new_test_engine_api_v2();
     let shard = engine.get_shard(1).unwrap();
 
     // Build write CF with two non-deleted versions for keys [0, 50).
