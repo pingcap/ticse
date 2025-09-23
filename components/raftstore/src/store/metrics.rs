@@ -323,6 +323,13 @@ lazy_static! {
             "Bucketed histogram of apply time duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
+    pub static ref APPLY_HANDLE_MESSAGE_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_raftstore_apply_handle_message_duration_secs",
+            "Bucketed histogram of apply handle message duration.",
+            exponential_buckets(0.00001, 2.0, 26).unwrap(),
+            &["type"]
+        ).unwrap();
 
     pub static ref STORE_WRITE_TASK_WAIT_DURATION_HISTOGRAM: Histogram =
         register_histogram!(

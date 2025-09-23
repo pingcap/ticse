@@ -610,6 +610,7 @@ impl ApplyWorker {
             if loop_cnt % 128 == 0 {
                 self.ctx.apply_wait.flush();
                 self.ctx.apply_time.flush();
+                self.ctx.apply_handle_time.flush();
             }
         }
     }

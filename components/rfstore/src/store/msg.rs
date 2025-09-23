@@ -130,6 +130,26 @@ pub(crate) enum ApplyMsg {
     ResumeTxnFile(u64 /* commit index */),
 }
 
+impl ApplyMsg {
+    pub(crate) fn tag(&self) -> &'static str {
+        match self {
+            ApplyMsg::Apply(_) => "apply",
+            ApplyMsg::Registration(_) => "registration",
+            ApplyMsg::PendingSplit(_) => "pending_split",
+            ApplyMsg::ApplyChangeSet(_) => "apply_change_set",
+            ApplyMsg::PrepareChangeSet { .. } => "prepare_change_set",
+            ApplyMsg::PrepareMerge => "prepare_merge",
+            ApplyMsg::PrepareCommitMerge { .. } => "prepare_commit_merge",
+            ApplyMsg::ResumeCommitMerge { .. } => "resume_commit_merge",
+            ApplyMsg::PrepareRollbackMerge(_) => "prepare_rollback_merge",
+            ApplyMsg::UnsafeDestroy { .. } => "unsafe_destroy",
+            ApplyMsg::CheckSwitchMemTable { .. } => "check_switch_memtable",
+            ApplyMsg::PrepareTxnFile { .. } => "prepare_txn_file",
+            ApplyMsg::ResumeTxnFile(_) => "resume_txn_file",
+        }
+    }
+}
+
 pub enum StoreMsg {
     Tick,
     Start {

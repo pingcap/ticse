@@ -32,7 +32,7 @@ use kvproto::{
 };
 use log_wrappers::Value;
 use pd_client::{new_bucket_write_stats, BucketStat};
-use prometheus::local::LocalHistogram;
+use prometheus::local::{LocalHistogram, LocalHistogramVec};
 use protobuf::{Message, RepeatedField};
 use raft::{
     eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, EntryType},
@@ -1852,6 +1852,8 @@ impl Applier {
             return;
         }
 
+        let apply_msg_tag = msg.tag();
+        let now = Instant::now();
         match msg {
             ApplyMsg::Apply(apply) => {
                 self.handle_apply(ctx, apply);
@@ -1910,6 +1912,9 @@ impl Applier {
                 self.handle_resume_txn_file(ctx, commit_index);
             }
         }
+        ctx.apply_handle_time
+            .with_label_values(&[apply_msg_tag])
+            .observe(now.saturating_elapsed_secs());
     }
 
     fn trigger_trim_over_bound(
@@ -2472,6 +2477,7 @@ pub struct ApplyContext {
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
+    pub(crate) apply_handle_time: LocalHistogramVec,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
 }
 
@@ -2490,6 +2496,7 @@ impl ApplyContext {
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
+            apply_handle_time: APPLY_HANDLE_MESSAGE_DURATION_HISTOGRAM.local(),
             observer: None,
         }
     }
