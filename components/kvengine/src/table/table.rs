@@ -275,7 +275,7 @@ pub struct Value {
     pub meta: u8,
     /// User defined opaque meta data,
     user_meta_len: u8,
-    /// Length of the data.
+    /// Length of the **value** part (does not include user_meta)
     len: u32,
     /// The row version
     pub version: u64,
@@ -441,7 +441,10 @@ impl Value {
 
     #[inline(always)]
     pub fn user_meta(&self) -> &[u8] {
-        if self.is_value_empty() {
+        // We check with user_meta_len() instead of is_value_empty(), because there are
+        // cases (e.g., pessimistic lock kvs) where user_meta is non-empty
+        // but value itself is empty.
+        if self.user_meta_len() == 0 {
             return &[];
         }
         // From https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html, it is an undefined
