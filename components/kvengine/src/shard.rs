@@ -139,7 +139,7 @@ pub struct Shard {
     /// (ChangeSet/TxnFile) and file IDs.
     ///
     /// Insert timing:
-    /// - During preprocess of ChangeSet/TxnFile, before downloading files
+    /// - During prepare of ChangeSet/TxnFile, before downloading files
     ///
     /// Cleanup timing:
     /// - After successful apply of ChangeSet/TxnFile

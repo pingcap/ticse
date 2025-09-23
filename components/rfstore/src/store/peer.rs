@@ -1926,9 +1926,6 @@ impl<'a> PreprocessRef<'a> {
                 check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
             }
         }
-        fail_point!("before_track_files_in_preprocess_change_set", |_| {
-            Ok(())
-        });
         if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
@@ -1938,16 +1935,6 @@ impl<'a> PreprocessRef<'a> {
                 return Err(err);
             }
             return Ok(());
-        }
-        if let Some(kv) = ctx.kv {
-            // Only when we are not in restore (ctx.kv != None), we track pending files.
-            let pending_files = EngineCore::collect_pending_files(&cs);
-            kv.track_unapplied_pending_files(
-                shard_meta.id,
-                cs.get_sequence(),
-                PendingFileType::ChangeSet,
-                pending_files,
-            );
         }
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
@@ -2464,14 +2451,6 @@ impl<'a> PreprocessRef<'a> {
             return Ok(());
         }
         let kv = ctx.kv.unwrap();
-
-        kv.track_unapplied_pending_files(
-            shard_id,
-            entry.index,
-            PendingFileType::TxnFile,
-            txn_file_ref.get_chunk_ids().to_vec(),
-        );
-
         let chunk_manager = kv.get_txn_chunk_manager();
         #[allow(unused_mut)] // Make clippy happy when failpoint disabled
         let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
