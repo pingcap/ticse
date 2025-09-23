@@ -47,6 +47,7 @@ use crate::{
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 const RAFT_INIT_LOG_INDEX: u64 = 5;
+const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -174,6 +175,9 @@ pub struct RfEngineCore {
     /// Calculated from the rlog memory limit and the WAL file size.
     pub(crate) in_mem_rlog_epoch_count: u32,
 
+    /// DFS statistics collected by DFS worker.
+    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 }
 
@@ -190,6 +194,14 @@ impl RfEngineCore {
                 "invalid config: wal_size must be non-zero".to_owned(),
             ));
         }
+
+        if cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64 {
+            return Err(Error::Other(
+                "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
+            ));
+        }
+        let rlog_file_size = cfg.rlog_file_size.0 as u32;
+
         let in_mem_rlog_epoch_count = cfg.rlog_soft_memory_limit.0.div_ceil(wal_size);
         info!(
             "rfengine in_mem_rlog_epoch_count: {}",
@@ -241,6 +253,7 @@ impl RfEngineCore {
             peer_rlog_files: peer_rlog_files.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             _lock: lock,
+            dfs_statistics: Arc::default(),
         };
         let async_offset = en.load(&manifest)?;
         {
@@ -300,8 +313,12 @@ impl RfEngineCore {
                 dfs_worker_healthy,
                 compact_rate_limiter,
                 cfg.compact_wal_sync_concurrency,
+                rlog_file_size,
                 peer_rlog_files,
             );
+            if let Some(dfs_statistic) = service_worker.dfs_statistic() {
+                en.dfs_statistics = dfs_statistic
+            }
             let join_handle = spawn_anonymous_thread_with!(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
             *guard = Some(join_handle);
@@ -671,6 +688,10 @@ impl RfEngineCore {
             .set(total_offloaded_entries as i64);
         ENGINE_TOTAL_WALS_GAUGE.set(num_files as i64);
 
+        let dfs = self.dfs_statistics.record_and_reset();
+        RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
+        RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
+
         EngineStats {
             total_mem_size,
             total_mem_entries,
@@ -678,6 +699,9 @@ impl RfEngineCore {
             num_files,
             pending_compaction_wals,
             top_10_size_peers: peers_stats,
+
+            dfs_requests: dfs.request_count,
+            dfs_uploaded_bytes: dfs.uploaded_bytes,
         }
     }
 
@@ -1543,6 +1567,9 @@ pub struct EngineStats {
     pub disk_size: u64,
     pub pending_compaction_wals: u8,
     pub top_10_size_peers: Vec<PeerStats>,
+
+    pub dfs_uploaded_bytes: u64,
+    pub dfs_requests: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
