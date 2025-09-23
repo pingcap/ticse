@@ -404,22 +404,9 @@ mod profiling {
     fn allocate_exclusive_arena() -> ProfResult<u32> {
         let _arena_mtx = ARENA_ALLOC_MUTEX.lock();
         unsafe {
-            // // For exclusive arenas, always create a new arena
-            // let index: u32 = tikv_jemalloc_ctl::raw::read(ARENAS_CREATE)
-            //     .map_err(|e| ProfError::JemallocError(format!("failed to create arena:
-            // {}", e)))?;
-
-            // // Bind the new arena to current thread
-            // if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
-            //     return Err(ProfError::JemallocError(format!(
-            //         "failed to set thread's arena: {}",
-            //         e
-            //     )));
-            // }
             let mut index: u32 = tikv_jemalloc_ctl::raw::read(THREAD_ARENA).map_err(|e| {
                 ProfError::JemallocError(format!("failed to get thread's arena: {}", e))
             })?;
-
             // Verify the arena is properly bound
             let count: usize = tikv_jemalloc_ctl::raw::read(
                 format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
@@ -437,16 +424,6 @@ mod profiling {
                     )));
                 }
             }
-
-            println!(
-                "[Debugging] <<allocate new arena>>, thread_name: {}, arena_index: {}, shared_count: {}",
-                std::thread::current()
-                    .name()
-                    .unwrap_or("unknown")
-                    .to_string(),
-                index,
-                count
-            );
             Ok(index)
         }
     }
@@ -467,19 +444,6 @@ mod profiling {
                     .to_string(),
                 index,
             ),
-        );
-        let count: usize = unsafe {
-            tikv_jemalloc_ctl::raw::read(format!("stats.arenas.{}.nthreads\0", index).as_bytes())
-                .unwrap_or(0)
-        };
-        println!(
-            "[Debugging] <<insert individual arena>>, thread_name: {}, arena_index: {}, shared_count: {}",
-            std::thread::current()
-                .name()
-                .unwrap_or("unknown")
-                .to_string(),
-            index,
-            count
         );
         Ok(())
     }
@@ -502,8 +466,8 @@ mod profiling {
             // arenas (ref_count > 0) and idle arenas (ref_count == 0) for reuse.
             let arena_idx = *arena_index;
             *ref_count += 1; // Increment reference count
-
-            // Always use write to bind the thread to the arena
+            debug_assert!(*ref_count >= 1);
+            // Bind the given shared arena to this thread.
             unsafe {
                 if let Err(e) = tikv_jemalloc_ctl::raw::update(THREAD_ARENA, arena_idx) {
                     *ref_count -= 1; // Rollback on error
@@ -513,41 +477,12 @@ mod profiling {
                     )));
                 }
             }
-            let count: usize = unsafe {
-                tikv_jemalloc_ctl::raw::read(
-                    format!("stats.arenas.{}.nthreads\0", arena_idx).as_bytes(),
-                )
-                .unwrap_or(0)
-            };
-            debug_assert!(*ref_count >= 1);
-
-            if *ref_count == 1 {
-                println!(
-                    "[Debugging] <<reuse idle shared arena>>, shared_prefix: {}, arena_index: {}, ref_count: {}, jemalloc_count: {}",
-                    &shared_prefix, arena_idx, *ref_count, count
-                );
-            } else {
-                println!(
-                    "[Debugging] <<use active shared arena>>, shared_prefix: {}, arena_index: {}, ref_count: {}, jemalloc_count: {}",
-                    &shared_prefix, arena_idx, *ref_count, count
-                );
-            }
         } else {
             // Create new arena if the shared prefix is new. This thread is the first
             // thread belonging to this thread prefix, regarding this thread as the
             // leader of this prefix.
             let index = allocate_exclusive_arena()?;
             shared_thread_arena_map.insert(shared_prefix.clone(), (index, 1)); // Initial ref count = 1
-            let count: usize = unsafe {
-                tikv_jemalloc_ctl::raw::read(
-                    format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
-                )
-                .unwrap_or(0)
-            };
-            println!(
-                "[Debugging] <<insert a new shared arena>>, shared_prefix: {}, arena_index: {}, ref_count: 1, jemalloc_count: {}",
-                &shared_prefix, index, count
-            );
             // Adds it to update thread arena map.
             super::THREAD_ARENA_MAP
                 .lock()

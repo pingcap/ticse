@@ -455,32 +455,16 @@ impl StdThreadBuildWrapper for std::thread::Builder {
             call_thread_start_hooks();
             // SAFETY: we will call `remove_thread_memory_accessor` at defer.
             unsafe { add_thread_memory_accessor() };
-            let thread_name = std::thread::current()
-                .name()
-                .unwrap_or("unknown")
-                .to_string();
             if share_arena {
                 // Binds this thread to a shared arena.
                 thread_allocate_shared_exclusive_arena().unwrap();
-                info!(
-                    "try to allocate shared exclusive arena, thread_name: {}, type: std",
-                    thread_name
-                );
             } else {
                 thread_allocate_exclusive_arena().unwrap();
-                info!(
-                    "try to allocate exclusive arena, thread_name: {}, type: std",
-                    thread_name
-                );
             }
             add_thread_name_to_map();
             defer! {{
                 remove_thread_name_from_map();
                 remove_thread_memory_accessor();
-                info!(
-                    "deallocate thread with arena, thread_name: {}",
-                    thread_name
-                );
             }};
             f()
         })
@@ -526,32 +510,19 @@ impl ThreadBuildWrapper for tokio::runtime::Builder {
     {
         #[allow(clippy::disallowed_methods)]
         self.on_thread_start(move || {
-            let thread_name = std::thread::current()
-                .name()
-                .unwrap_or("unknown")
-                .to_string();
             call_thread_start_hooks();
             // SAFETY: we will call `remove_thread_memory_accessor` at
             // `before-stop_wrapper`.
             // FIXME: What if the user only calls `after_start_wrapper`?
             unsafe { add_thread_memory_accessor() };
             thread_allocate_exclusive_arena().unwrap();
-            info!(
-                "try to allocate shared exclusive arena, thread_name: {}, type: tokio",
-                thread_name
-            );
             add_thread_name_to_map();
             start();
         })
         .on_thread_stop(move || {
-            let thread_name = std::thread::current()
-                .name()
-                .unwrap_or("unknown")
-                .to_string();
             end();
             remove_thread_name_from_map();
             remove_thread_memory_accessor();
-            info!("deallocate thread with arena, thread_name: {}", thread_name);
         })
     }
 
@@ -578,14 +549,9 @@ impl ThreadBuildWrapper for tokio::runtime::Builder {
     {
         #[allow(clippy::disallowed_methods)]
         self.on_thread_stop(move || {
-            let thread_name = std::thread::current()
-                .name()
-                .unwrap_or("unknown")
-                .to_string();
             f();
             remove_thread_name_from_map();
             remove_thread_memory_accessor();
-            info!("deallocate thread with arena, thread_name: {}", thread_name);
         })
     }
 }
@@ -598,10 +564,6 @@ impl ThreadBuildWrapper for futures::executor::ThreadPoolBuilder {
     {
         #[allow(clippy::disallowed_methods)]
         self.after_start(move |_| {
-            let thread_name = std::thread::current()
-                .name()
-                .unwrap_or("unknown")
-                .to_string();
             call_thread_start_hooks();
             // SAFETY: we will call `remove_thread_memory_accessor` at
             // `before-stop_wrapper`.
@@ -610,10 +572,6 @@ impl ThreadBuildWrapper for futures::executor::ThreadPoolBuilder {
             thread_allocate_exclusive_arena().unwrap();
             add_thread_name_to_map();
             start();
-            info!(
-                "try to allocate shared exclusive arena, thread_name: {}, type: future",
-                thread_name
-            );
         })
         .before_stop(move |_| {
             end();
@@ -645,14 +603,9 @@ impl ThreadBuildWrapper for futures::executor::ThreadPoolBuilder {
     {
         #[allow(clippy::disallowed_methods)]
         self.before_stop(move |_| {
-            let thread_name = std::thread::current()
-                .name()
-                .unwrap_or("unknown")
-                .to_string();
             f();
             remove_thread_name_from_map();
             remove_thread_memory_accessor();
-            info!("deallocate thread with arena, thread_name: {}", thread_name);
         })
     }
 }
