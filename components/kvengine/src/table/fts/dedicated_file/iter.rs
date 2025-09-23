@@ -192,6 +192,7 @@ mod tests {
         let mut builder = DedicatedFileBuilder::new(
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
+            1,
             true, // int handle
             b"lp_test",
         )?;
@@ -257,6 +258,7 @@ mod tests {
         let mut builder = DedicatedFileBuilder::new(
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
+            1,
             false, // common handle
             b"lp_common",
         )?;
@@ -315,6 +317,7 @@ mod tests {
         let mut builder = DedicatedFileBuilder::new(
             &mut buffer,
             options,
+            1,
             true, // int handle
             b"lp_multi_block",
         )?;

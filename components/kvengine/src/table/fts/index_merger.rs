@@ -565,7 +565,7 @@ mod tests {
         let mut builder1 = PackedFileBuilder::new(Cursor::new(&mut buffer), builder_options);
 
         // Create test data with int PKs in sorted order
-        builder1.start_lp(true, b"lp_test")?;
+        builder1.start_lp(1, true, b"lp_test")?;
         builder1.add_pk_int(index1_data[0].0, 100, false)?;
         builder1.add_pk_int(index1_data[1].0, 100, false)?;
         builder1.add_pk_int(index1_data[2].0, 100, false)?;
@@ -598,7 +598,7 @@ mod tests {
         let mut builder2 = PackedFileBuilder::new(Cursor::new(&mut buffer), builder_options);
 
         // Create test data with int PKs in sorted order
-        builder2.start_lp(true, b"lp_test")?;
+        builder2.start_lp(1, true, b"lp_test")?;
         builder2.add_pk_int(index2_data[0].0, 100, false)?;
         builder2.add_pk_int(index2_data[1].0, 100, false)?;
         builder2.add_pk_int(index2_data[2].0, 100, false)?;
@@ -702,7 +702,7 @@ mod tests {
         let mut builder1 = PackedFileBuilder::new(Cursor::new(&mut buffer), builder_options);
 
         // Create test data with int PKs in sorted order
-        builder1.start_lp(false, b"lp_test")?;
+        builder1.start_lp(1, false, b"lp_test")?;
         builder1.add_pk_common(index1_data[0].0, 100, false)?;
         builder1.add_pk_common(index1_data[1].0, 100, false)?;
         builder1.add_pk_common(index1_data[2].0, 100, false)?;
@@ -735,7 +735,7 @@ mod tests {
         let mut builder2 = PackedFileBuilder::new(Cursor::new(&mut buffer), builder_options);
 
         // Create test data with int PKs in sorted order
-        builder2.start_lp(false, b"lp_test")?;
+        builder2.start_lp(1, false, b"lp_test")?;
         builder2.add_pk_common(index2_data[0].0, 100, false)?;
         builder2.add_pk_common(index2_data[1].0, 100, false)?;
         builder2.add_pk_common(index2_data[2].0, 100, false)?;
@@ -834,8 +834,13 @@ mod tests {
             create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder1 =
-            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp_mixed")?;
+        let mut builder1 = DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            options,
+            1,
+            true,
+            b"test_lp_mixed",
+        )?;
         builder1.add_pk_int(index1_data[0].0, 100, false)?;
         builder1.add_pk_int(index1_data[1].0, 100, false)?;
         builder1.add_pk_int(index1_data[2].0, 100, false)?;
@@ -857,8 +862,13 @@ mod tests {
             create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder2 =
-            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, true, b"test_lp_mixed")?;
+        let mut builder2 = DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            options,
+            1,
+            true,
+            b"test_lp_mixed",
+        )?;
         builder2.add_pk_int(index2_data[0].0, 100, false)?;
         builder2.add_pk_int(index2_data[1].0, 100, false)?;
         builder2.add_pk_int(index2_data[2].0, 100, false)?;
@@ -950,8 +960,13 @@ mod tests {
             create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder1 =
-            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, false, b"test_lp_mixed")?;
+        let mut builder1 = DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            options,
+            1,
+            false,
+            b"test_lp_mixed",
+        )?;
         builder1.add_pk_common(index1_data[0].0, 100, false)?;
         builder1.add_pk_common(index1_data[1].0, 100, false)?;
         builder1.add_pk_common(index1_data[2].0, 100, false)?;
@@ -973,8 +988,13 @@ mod tests {
             create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder2 =
-            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, false, b"test_lp_mixed")?;
+        let mut builder2 = DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            options,
+            1,
+            false,
+            b"test_lp_mixed",
+        )?;
         builder2.add_pk_common(index2_data[0].0, 100, false)?;
         builder2.add_pk_common(index2_data[1].0, 100, false)?;
         builder2.add_pk_common(index2_data[2].0, 100, false)?;

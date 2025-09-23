@@ -8,8 +8,8 @@ use collections::HashSet;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tikv_util::codec::number::NumberEncoder;
 use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
+use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
 use super::PackedFileFooter;
@@ -238,7 +238,7 @@ impl<W: Write> PackedFileBuilder<W> {
 
         // Encode i64 PK using NumberEncoder for memory-comparable bytes
         self.this_lp.pks_int_encoded.encode_i64(pk)?;
-        
+
         // Track smallest/biggest row keys (following vector index pattern)
         let row_key = encode_row_key(self.this_lp.table_id, pk);
         if self.smallest_key.is_empty() || row_key < self.smallest_key {
@@ -248,7 +248,6 @@ impl<W: Write> PackedFileBuilder<W> {
             self.biggest_key = row_key;
         }
 
-        self.this_lp.pks_int.push(pk);
         self.this_lp.versions.push(version);
         self.this_lp.delete_marks.push(is_delete as u8);
         self.this_lp.unique_pk_hashes.insert(pk as u64);

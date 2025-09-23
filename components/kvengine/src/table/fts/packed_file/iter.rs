@@ -63,7 +63,7 @@ mod tests {
         );
 
         // Create test data with int PKs in sorted order
-        builder.start_lp(true, b"lp_test")?;
+        builder.start_lp(1, true, b"lp_test")?;
         builder.add_pk_int(1, 100, false)?; // pk=1, version=100, not deleted
         builder.add_pk_int(1, 50, true)?; // pk=1, version=50, deleted (older version)
         builder.add_pk_int(3, 200, false)?; // pk=3, version=200, not deleted
@@ -131,7 +131,7 @@ mod tests {
         );
 
         // Create test data with common PKs in sorted order
-        builder.start_lp(false, b"lp_common")?;
+        builder.start_lp(1, false, b"lp_common")?;
         builder.add_pk_common(b"key_a", 100, false)?; // pk="key_a", version=100, not deleted
         builder.add_pk_common(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
         builder.add_pk_common(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
@@ -189,7 +189,7 @@ mod tests {
         );
 
         // Create LP with single PK to avoid "must have at least one PK" error
-        builder.start_lp(true, b"lp_single")?;
+        builder.start_lp(1, true, b"lp_single")?;
         builder.add_pk_int(42, 100, false)?;
         builder.set_tantivy_index(b"single_index")?;
         builder.finish_lp()?;
