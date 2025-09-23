@@ -4381,7 +4381,9 @@ async fn columnar_major_compact_for_add_tables(
         // l2_snap_version as the new columnar file snap_version.
         Some(major_compaction.snap_version)
     };
-    let table_ids = major_compaction.table_ids.0.clone();
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut table_ids = major_compaction.table_ids.0.clone();
+    table_ids.sort();
     let columnar_creates = transform_for_columnar(
         ctx,
         &tbls,
@@ -4811,7 +4813,10 @@ async fn compact_columnar_l0_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
-    for &table_id in columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &col_tbls {
@@ -4967,7 +4972,10 @@ async fn compact_columnar_l1_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
-    for &table_id in columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {
@@ -5087,7 +5095,10 @@ async fn compact_all_columnar_files(
         }
         all_col_tbls.insert(level, tbls);
     }
-    for &table_id in &columnar_compaction.columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_compaction.columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for &table_id in &columnar_table_ids {
         let Some(schema) = schema_file.get_table(table_id) else {
             continue;
         };
