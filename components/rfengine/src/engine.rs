@@ -1180,6 +1180,12 @@ impl PeerMeta {
         }
     }
 
+    pub fn remove_state(&mut self, key: &[u8]) {
+        if let Some(old) = self.states.remove(key) {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
     pub fn get_state(&self, key: &[u8]) -> Option<&[u8]> {
         self.states.get(key).map(|v| v.chunk())
     }
