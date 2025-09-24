@@ -144,7 +144,7 @@ impl ObjectStorageWorker {
             let (chunks, has_more) = self.s3fs.list_objects("", Some(&scan_prefix), None)?;
             debug_assert_eq!(has_more, None);
             if !chunks.is_empty() {
-                let chunk_keys: Vec<WalChunkMeta> = chunks
+                let chunk_metas: Vec<WalChunkMeta> = chunks
                     .into_iter()
                     .filter_map(|x| {
                         x.key
@@ -153,7 +153,7 @@ impl ObjectStorageWorker {
                             .ok()
                     })
                     .collect();
-                if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(&chunk_keys) {
+                if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(&chunk_metas) {
                     last_chunk = integral_chunks.pop();
                     if last_chunk.is_some() {
                         info!("{}: found integral wal chunks", store_id;
