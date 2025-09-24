@@ -349,20 +349,23 @@ fn delta_scanner_multi_versions_same_key() {
     // Scan only the target key range
     let mut upper_raw = k.clone();
     tidb_query_common::util::convert_to_prefix_next(&mut upper_raw);
-    let lower = Key::from_raw(&k);
-    let upper = Key::from_raw(&upper_raw);
 
-    // Scan delta from 0 to include all versions
-    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
-    scanner.init().unwrap();
+    for filter_ts in [true, false] {
+        let lower = Key::from_raw(&k);
+        let upper = Key::from_raw(&upper_raw);
+        // Scan delta from 0 to include all versions
+        let mut scanner =
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower.clone()), Some(upper), filter_ts);
+        scanner.init().unwrap();
 
-    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
-    while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry_seq(&mut actual_seqs, &entry);
+        let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
+        while let Some(entry) = scanner.next_entry().unwrap() {
+            add_entry_seq(&mut actual_seqs, &entry);
+        }
+
+        let _expected_raw = lower.into_raw().unwrap();
+        verify_scan(&actual_seqs, &client.expected, true);
     }
-
-    let _expected_raw = lower.into_raw().unwrap();
-    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]
@@ -397,19 +400,22 @@ fn delta_scanner_versions_and_lock_on_same_key() {
     // Scan only the target key range
     let mut upper_raw = k.clone();
     tidb_query_common::util::convert_to_prefix_next(&mut upper_raw);
-    let lower = Key::from_raw(&k);
-    let upper = Key::from_raw(&upper_raw);
 
-    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
-    scanner.init().unwrap();
+    for filter_ts in [true, false] {
+        let lower = Key::from_raw(&k);
+        let upper = Key::from_raw(&upper_raw);
+        let mut scanner =
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower.clone()), Some(upper), filter_ts);
+        scanner.init().unwrap();
 
-    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
-    while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry_seq(&mut actual_seqs, &entry);
+        let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
+        while let Some(entry) = scanner.next_entry().unwrap() {
+            add_entry_seq(&mut actual_seqs, &entry);
+        }
+
+        let _expected_raw = lower.into_raw().unwrap();
+        verify_scan(&actual_seqs, &client.expected, true);
     }
-
-    let _expected_raw = lower.into_raw().unwrap();
-    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]
@@ -449,18 +455,21 @@ fn delta_scanner_mixed_keys_committed_and_uncommitted() {
     // Scan only the k1..k3 range
     let mut upper_raw = k3.clone();
     tidb_query_common::util::convert_to_prefix_next(&mut upper_raw);
-    let lower = Key::from_raw(&k1);
-    let upper = Key::from_raw(&upper_raw);
 
-    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower), Some(upper));
-    scanner.init().unwrap();
+    for filter_ts in [true, false] {
+        let lower = Key::from_raw(&k1);
+        let upper = Key::from_raw(&upper_raw);
+        let mut scanner =
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts);
+        scanner.init().unwrap();
 
-    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
-    while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry_seq(&mut actual_seqs, &entry);
+        let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
+        while let Some(entry) = scanner.next_entry().unwrap() {
+            add_entry_seq(&mut actual_seqs, &entry);
+        }
+
+        verify_scan(&actual_seqs, &client.expected, true);
     }
-
-    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]
@@ -497,32 +506,36 @@ fn delta_scanner_filtered_by_start_ts() {
     // Scan only the target key
     let mut upper_raw = k.clone();
     tidb_query_common::util::convert_to_prefix_next(&mut upper_raw);
-    let lower = Key::from_raw(&k);
-    let upper = Key::from_raw(&upper_raw);
 
-    // Use from_ts == barrier_ts to filter out the first two commits.
-    let mut scanner = CloudDeltaScanner::new(
-        snap,
-        barrier_ts.into_inner(),
-        Some(lower.clone()),
-        Some(upper),
-    );
-    scanner.init().unwrap();
+    for filter_ts in [true, false] {
+        let lower = Key::from_raw(&k);
+        let upper = Key::from_raw(&upper_raw);
 
-    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
-    while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry_seq(&mut actual_seqs, &entry);
+        // Use from_ts == barrier_ts to filter out the first two commits.
+        let mut scanner = CloudDeltaScanner::new(
+            snap.clone(),
+            barrier_ts.into_inner(),
+            Some(lower.clone()),
+            Some(upper),
+            filter_ts,
+        );
+        scanner.init().unwrap();
+
+        let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
+        while let Some(entry) = scanner.next_entry().unwrap() {
+            add_entry_seq(&mut actual_seqs, &entry);
+        }
+
+        // Expected contains only the post-barrier writes: commit=3 and prewrite=99.
+        let mut expected: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
+        let key_norm = normalize_key(&lower.into_raw().unwrap());
+        let e = expected.entry(key_norm).or_default();
+        e.commit_vals.push(i_to_val(3));
+        e.prewrite_vals.push(i_to_val(99));
+        // For filtered-by-ts, sequence/old_value may refer to filtered-out versions;
+        // only set check.
+        verify_scan(&actual_seqs, &expected, false);
     }
-
-    // Expected contains only the post-barrier writes: commit=3 and prewrite=99.
-    let mut expected: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
-    let key_norm = normalize_key(&lower.into_raw().unwrap());
-    let e = expected.entry(key_norm).or_default();
-    e.commit_vals.push(i_to_val(3));
-    e.prewrite_vals.push(i_to_val(99));
-    // For filtered-by-ts, sequence/old_value may refer to filtered-out versions;
-    // only set check.
-    verify_scan(&actual_seqs, &expected, false);
 }
 
 fn randomized_writes_and_verify(key_space: usize) {
@@ -600,19 +613,22 @@ fn randomized_writes_and_verify(key_space: usize) {
         .get_snap_access(region_id)
         .unwrap();
 
-    let lower = Key::from_raw(&min_key);
-    let upper = Key::from_raw(&upper_raw);
-    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower), Some(upper));
-    scanner.init().unwrap();
+    for filter_ts in [true, false] {
+        let lower = Key::from_raw(&min_key);
+        let upper = Key::from_raw(&upper_raw);
+        let mut scanner =
+            CloudDeltaScanner::new(snap.clone(), 0, Some(lower), Some(upper), filter_ts);
+        scanner.init().unwrap();
 
-    // Collect results using SeqAgg and verify both set-equality and
-    // sequence/old_value.
-    let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
-    while let Some(entry) = scanner.next_entry().unwrap() {
-        add_entry_seq(&mut actual_seqs, &entry);
+        // Collect results using SeqAgg and verify both set-equality and
+        // sequence/old_value.
+        let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
+        while let Some(entry) = scanner.next_entry().unwrap() {
+            add_entry_seq(&mut actual_seqs, &entry);
+        }
+
+        verify_scan(&actual_seqs, &client.expected, true);
     }
-
-    verify_scan(&actual_seqs, &client.expected, true);
 }
 
 #[test]

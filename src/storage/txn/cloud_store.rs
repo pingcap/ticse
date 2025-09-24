@@ -373,8 +373,9 @@ pub struct CloudDeltaScanner {
     pub stats: Statistics,
     lower_bound: Bytes,
     upper_bound: Bytes,
-    is_started: bool,
+    filter_by_ts: bool,
 
+    is_started: bool,
     current_raw_key: Vec<u8>,
     snap: SnapAccess,
 }
@@ -494,10 +495,15 @@ impl CloudDeltaScanner {
         start_ts: u64,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
+        filter_by_ts: bool,
     ) -> Self {
         let stats = Statistics::default();
         let lock_iter = snap.new_iterator(LOCK_CF, false, false, None, false);
-        let iter = snap.new_delta_iterator(false, start_ts);
+        let iter = if filter_by_ts {
+            snap.new_delta_iterator(false, start_ts)
+        } else {
+            snap.new_iterator(WRITE_CF, false, true, None, false)
+        };
         let (lower_bound, upper_bound) =
             verify_range(&snap, lower_bound, upper_bound).unwrap_or((Bytes::new(), Bytes::new()));
         Self {
@@ -507,6 +513,7 @@ impl CloudDeltaScanner {
             lower_bound,
             upper_bound,
             stats,
+            filter_by_ts,
             is_started: false,
             current_raw_key: vec![],
             snap,
@@ -551,8 +558,11 @@ impl CloudDeltaScanner {
             self.init().await?;
         }
 
-        loop {
-            if self.lock_iter.valid() {
+        // As we assume the lock cf's kv count should be relatively small, we use
+        // `get_old_value` instead of reusing the write cf's iterator to
+        // simplify the code.
+        if self.lock_iter.valid() {
+            loop {
                 let raw_key_len = self.lock_iter.key().len();
                 let val_len = self.lock_iter.val().len();
                 if self.current_raw_key.is_empty() // Write iter reachs the end...
@@ -562,11 +572,11 @@ impl CloudDeltaScanner {
                     let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
                     // ignore pessimistic lock.
                     if lock.lock_type == LockType::Pessimistic {
-                        self.lock_iter.next().await;
+                    self.lock_iter.next().await;
                         continue;
                     }
 
-                    let lock_ts = lock.ts;
+                    let lock_ts = std::cmp::max(lock.ts, lock.for_update_ts);
                     let entry = DeltaEntry::Lock {
                         lock,
                         raw_key: self.lock_iter.key().to_vec(),
@@ -586,12 +596,31 @@ impl CloudDeltaScanner {
                     return Ok(Some(entry));
                 }
             }
+        }
 
-            if self.iter.valid() {
+        if self.iter.valid() {
+            loop {
                 let iter_key = self.iter.key();
                 let key_len = iter_key.len();
                 let key = Key::from_raw(iter_key);
                 let user_meta = UserMeta::from_slice(self.iter.user_meta());
+
+                if user_meta.commit_ts <= self.start_ts {
+                    debug!("delta scanner get a commit record less than start_ts";
+                        "key" => log_wrappers::Value::key(key.as_encoded()),
+                        "user_meta" => ?user_meta,
+                        "start_ts" => ?self.start_ts,
+                    );
+                    self.iter.next().await;
+                    if !self.iter.valid() || self.iter.key() != self.current_raw_key {
+                        self.current_raw_key.truncate(0);
+                        if self.iter.valid() {
+                            self.current_raw_key.extend_from_slice(self.iter.key());
+                        }
+                    }
+                    continue;
+                }
+
                 let val = self.iter.val();
                 let val_len = val.len();
                 let val_vec = val.to_vec();
@@ -601,15 +630,19 @@ impl CloudDeltaScanner {
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += key_len + val_len;
                 let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
-                    let old_value = self
-                        .get_old_value(&self.current_raw_key, user_meta.start_ts)
-                        .await;
-                    self.stats.write.processed_keys += 1;
-                    self.current_raw_key = if self.iter.valid() {
-                        self.iter.key().to_vec()
+                    let old_value = if self.filter_by_ts {
+                        let v = self
+                            .get_old_value(&self.current_raw_key, user_meta.commit_ts)
+                            .await;
+                        v
                     } else {
-                        vec![]
+                        OldValue::None
                     };
+                    self.stats.write.processed_keys += 1;
+                    self.current_raw_key.truncate(0);
+                    if self.iter.valid() {
+                        self.current_raw_key.extend_from_slice(self.iter.key());
+                    }
                     old_value
                 } else {
                     // Here we are in the previous version.
@@ -622,16 +655,6 @@ impl CloudDeltaScanner {
                 };
                 self.stats.processed_size += key_len + val_len;
 
-                // Is this even possible...?
-                if user_meta.commit_ts <= self.start_ts {
-                    debug!("delta scanner get a commit record less than start_ts";
-                        "key" => log_wrappers::Value::key(key.as_encoded()),
-                        "user_meta" => ?user_meta,
-                        "start_ts" => ?self.start_ts,
-                    );
-                    continue;
-                }
-
                 let entry = DeltaEntry::Version {
                     user_meta,
                     value: val_vec,
@@ -643,6 +666,7 @@ impl CloudDeltaScanner {
 
             return Ok(None);
         }
+        Ok(None)
     }
 }
 

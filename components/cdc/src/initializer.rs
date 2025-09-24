@@ -11,6 +11,10 @@ use std::{
 use crossbeam::atomic::AtomicCell;
 use engine_rocks::{ReadPerfContext, ReadPerfInstant};
 use fail::fail_point;
+use kvengine::{
+    table::{DataBound, InnerKey},
+    SnapAccess, TableRef, WRITE_CF,
+};
 use kvproto::metapb::{Region, RegionEpoch};
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use rfstore::{
@@ -256,6 +260,7 @@ impl Initializer {
             }
             self.finish_scan_locks(region, locks);
         };
+        let filter_by_ts = self.ts_filter_is_helpful(&snap.snap, &start_key, &end_key);
 
         let upper_boundary = if end_key.as_encoded().is_empty() {
             // Region upper boundary could be an empty slice.
@@ -269,6 +274,7 @@ impl Initializer {
             self.checkpoint_ts.into_inner(),
             Some(start_key),
             upper_boundary,
+            filter_by_ts,
         );
 
         fail_point!("cdc_incremental_scan_start");
@@ -485,6 +491,58 @@ impl Initializer {
         if let Err(e) = self.sched.schedule(Task::Deregister(deregister)) {
             error!("cdc schedule cdc task failed"; "error" => ?e);
         }
+    }
+
+    fn ts_filter_is_helpful(&self, snap: &SnapAccess, start_key: &Key, end_key: &Key) -> bool {
+        if self.ts_filter_ratio < f64::EPSILON {
+            return false;
+        }
+
+        let hint_min_ts = self.checkpoint_ts.into_inner();
+        let start = start_key.clone().into_raw().unwrap();
+        let end = end_key.clone().into_raw().unwrap();
+        let range = DataBound::new(
+            InnerKey::from_outer_key(&start),
+            InnerKey::from_outer_end_key(&end),
+            false,
+        );
+        let (mut total_count, mut filtered_count, mut tables) = (0, 0, 0);
+        snap.iter_tables(WRITE_CF, |tbl| {
+            tables += 1;
+            match tbl {
+                TableRef::Memtable(m) => {
+                    let count = m.get_cf(WRITE_CF).get_skl().entries();
+                    if m.data_max_ts() < hint_min_ts || !m.has_data_in_bound(range) {
+                        filtered_count += count;
+                    }
+                    total_count += count;
+                }
+                TableRef::L0(l) => {
+                    if let Some(tbl) = l.get_cf(WRITE_CF) {
+                        if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
+                            filtered_count += tbl.entries as usize;
+                        }
+                        total_count += tbl.entries as usize;
+                    }
+                }
+                TableRef::SsTable(tbl) => {
+                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
+                        filtered_count += tbl.entries as usize;
+                    }
+                    total_count += tbl.entries as usize;
+                }
+            }
+        });
+
+        let valid_count = total_count - filtered_count;
+        let use_ts_filter = valid_count as f64 <= total_count as f64 * self.ts_filter_ratio;
+        info!("cdc incremental scan uses ts filter: {}", use_ts_filter;
+            "region_id" => self.region_id,
+            "hint_min_ts" => hint_min_ts,
+            "mvcc_versions" => total_count,
+            "filtered_versions" => filtered_count,
+            "tables" => tables);
+        use_ts_filter
     }
 }
 
