@@ -135,7 +135,7 @@ pub fn parse_wal_chunk_key(
             let epoch = u32::from_str_radix(epoch_hex, 16).unwrap();
             let start_off = u64::from_str_radix(start_off_hex, 16).unwrap();
             let end_off = u64::from_str_radix(end_off_hex, 16).unwrap();
-            // start_off == end_off is allowed but useless.
+            // `start_off == end_off` is valid (for last chunk).
             return (start_off <= end_off).then(|| {
                 (
                     epoch,
@@ -549,6 +549,21 @@ mod tests {
                     (204, 300, true),
                 ],
                 vec![0, 1, 5, 6],
+                300,
+                true,
+            ),
+            (
+                vec![
+                    (0, 100, false),
+                    (100, 200, false),
+                    (200, 201, false),
+                    (200, 202, false),
+                    (200, 203, false),
+                    (200, 204, false),
+                    (204, 300, false),
+                    (300, 300, true),
+                ],
+                vec![0, 1, 5, 6, 7],
                 300,
                 true,
             ),
