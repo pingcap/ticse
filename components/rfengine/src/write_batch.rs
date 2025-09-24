@@ -5,7 +5,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut};
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -264,12 +264,12 @@ impl PeerBatch {
         let states_len = buf.get_u32_le();
         for _ in 0..states_len {
             let key_len = buf.get_u16_le() as usize;
-            let key = Bytes::copy_from_slice(&buf[..key_len]);
+            let key = &buf[..key_len];
             buf = &buf[key_len..];
             let val_len = buf.get_u32_le() as usize;
-            let val = Bytes::copy_from_slice(&buf[..val_len]);
+            let val = &buf[..val_len];
             buf = &buf[val_len..];
-            batch.states.insert(key, val);
+            batch.set_state(key, val);
         }
         let num_logs = (end - first) as usize;
         let log_index_len = num_logs * 4;
