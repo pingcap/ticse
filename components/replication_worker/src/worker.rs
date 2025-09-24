@@ -779,7 +779,7 @@ impl ReplicationWorker {
         };
         let tag = format!("{}:{}", store_id, epoch_id);
         // there is no online chunk for this epoch.
-        let (chunks, _) =
+        let (chunks, _, _) =
             collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id + 1, 0)
                 .map_err(|e| Error::from(e))?;
         let wal_data = assemble_wal_chunks(chunks)?.freeze();
