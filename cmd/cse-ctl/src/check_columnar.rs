@@ -484,19 +484,22 @@ fn check_mul_table_orders(snap: &SnapAccess) -> Result<bool, String> {
     col_files_in_l2.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
 
     let mut last_key = col_files_in_l2[0].get_biggest();
+    let mut last_file_id = col_files_in_l2[0].id();
     for file in col_files_in_l2[1..].iter() {
         let smallest_key = file.get_smallest();
         let biggest_key = file.get_biggest();
         if smallest_key < last_key {
             error!(
-                "keyspace_id: {}, shard: {}, tables overlapped in l2 columnar file: {}",
+                "keyspace_id: {}, shard: {}, tables overlapped in l2 columnar file: {} and {}",
                 snap.get_keyspace_id(),
                 snap.get_id(),
-                file.id()
+                file.id(),
+                last_file_id
             );
             return Ok(false);
         }
         last_key = biggest_key;
+        last_file_id = file.id();
     }
     Ok(true)
 }

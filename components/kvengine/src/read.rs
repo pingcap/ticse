@@ -826,13 +826,12 @@ impl SnapAccessCore {
             .col_levels
             .levels
             .iter()
-            .map(|l| {
+            .flat_map(|l| {
                 l.files
                     .iter()
                     .map(|f| (f.clone(), l.level))
                     .collect::<Vec<_>>()
             })
-            .flatten()
             .collect()
     }
 
