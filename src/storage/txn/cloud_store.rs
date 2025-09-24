@@ -558,11 +558,11 @@ impl CloudDeltaScanner {
             self.init().await?;
         }
 
-        // As we assume the lock cf's kv count should be relatively small, we use
-        // `get_old_value` instead of reusing the write cf's iterator to
-        // simplify the code.
-        if self.lock_iter.valid() {
-            loop {
+        loop {
+            // As we assume the lock cf's kv count should be relatively small, we use
+            // `get_old_value` instead of reusing the write cf's iterator to
+            // simplify the code.
+            if self.lock_iter.valid() {
                 let raw_key_len = self.lock_iter.key().len();
                 let val_len = self.lock_iter.val().len();
                 if self.current_raw_key.is_empty() // Write iter reachs the end...
@@ -572,7 +572,7 @@ impl CloudDeltaScanner {
                     let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
                     // ignore pessimistic lock.
                     if lock.lock_type == LockType::Pessimistic {
-                    self.lock_iter.next().await;
+                        self.lock_iter.next().await;
                         continue;
                     }
 
@@ -596,10 +596,8 @@ impl CloudDeltaScanner {
                     return Ok(Some(entry));
                 }
             }
-        }
 
-        if self.iter.valid() {
-            loop {
+            if self.iter.valid() {
                 let iter_key = self.iter.key();
                 let key_len = iter_key.len();
                 let key = Key::from_raw(iter_key);
@@ -666,7 +664,6 @@ impl CloudDeltaScanner {
 
             return Ok(None);
         }
-        Ok(None)
     }
 }
 
