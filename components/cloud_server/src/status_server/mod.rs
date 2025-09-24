@@ -1165,13 +1165,33 @@ impl StatusServer {
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let cs_snap = if !body.is_empty() && target_regions_len == 1 {
+        let cs_snap = if !body.is_empty() {
+            if target_regions_len != 1 {
+                return Ok(bad_request_resp(
+                    "body not empty only support single region clear",
+                ));
+            }
+            let (_, target_shard_id, target_shard_ver) = target_regions[0];
             let mut delegate_resp = DelegateResponse::default();
             delegate_resp.merge_from_bytes(body.chunk()).unwrap();
             let mut change_set = kvenginepb::ChangeSet::default();
             change_set
                 .merge_from_bytes(delegate_resp.get_snapshot())
                 .unwrap();
+            if change_set.get_shard_id() != target_shard_id {
+                return Ok(bad_request_resp(&format!(
+                    "body shard_id {} not match target {}",
+                    change_set.get_shard_id(),
+                    target_shard_id
+                )));
+            }
+            if change_set.get_shard_ver() != target_shard_ver {
+                return Ok(bad_request_resp(&format!(
+                    "body shard_ver {} not match target {}",
+                    change_set.get_shard_ver(),
+                    target_shard_ver
+                )));
+            }
             Some(change_set)
         } else {
             None
