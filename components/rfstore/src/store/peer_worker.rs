@@ -599,6 +599,8 @@ impl ApplyWorker {
             tikv_util::set_current_region_thread_local(applier.region_id());
             for msg in batch.msgs.drain(..) {
                 applier.handle_msg(&mut self.ctx, msg);
+                // sleep for 1 second
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
 
             applier.update_memory_trace(&mut Default::default());

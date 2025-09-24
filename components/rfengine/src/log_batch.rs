@@ -86,7 +86,7 @@ pub(crate) const RAFT_LOG_BLOCK_CAP: usize = 255;
 #[derive(Clone, Debug)]
 pub(crate) struct RaftLogBlock {
     logs: VecDeque<RaftLogOp>,
-    size: usize,
+    pub size: usize,
 }
 
 impl Default for RaftLogBlock {
