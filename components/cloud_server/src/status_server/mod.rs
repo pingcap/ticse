@@ -1089,6 +1089,9 @@ impl StatusServer {
 
     // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
+    // The request body can be empty or a DelegateResponse protobuf message.
+    // If the request body is provided, it only support single region clear, and the
+    // ChangeSet in the body will be used instead of empty ChangeSet.
     async fn unsafe_recover(
         req: Request<Body>,
         rf: &RfEngine,
