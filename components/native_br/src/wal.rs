@@ -1,6 +1,49 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bytes::Bytes;
+// TODO: remove this.
+#![allow(dead_code)]
+
+use std::{
+    fmt, io,
+    io::{Read, Seek},
+    os::unix::fs::FileExt,
+    sync::Arc,
+};
+
+use bytes::{Buf, Bytes, BytesMut};
+use rfengine::WalChunkMeta;
+use tikv_util::{box_try, error};
+
+use crate::{common::TempLocalObject, Result};
+
+/// Data of remote WAL chunk. Resides in memory or local file.
+pub enum WalChunkData {
+    Memory(Bytes),
+    LocalFile {
+        meta: WalChunkMeta,
+        local_obj: TempLocalObject,
+    },
+}
+
+impl WalChunkData {
+    pub fn in_memory(&self) -> bool {
+        matches!(self, Self::Memory(_))
+    }
+
+    pub fn must_get_bytes(&self) -> Bytes {
+        match self {
+            Self::Memory(bytes) => bytes.clone(),
+            Self::LocalFile { .. } => unreachable!(),
+        }
+    }
+
+    pub fn must_into_local_file(self) -> (WalChunkMeta, TempLocalObject) {
+        match self {
+            Self::Memory(_) => unreachable!(),
+            Self::LocalFile { meta, local_obj } => (meta.clone(), local_obj),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct WalOnlineChunk {
@@ -11,5 +54,313 @@ pub struct WalOnlineChunk {
 impl WalOnlineChunk {
     pub fn end_off(&self) -> u64 {
         self.start_off + self.data.len() as u64
+    }
+}
+
+/// The WAL data (of an epoch) assembled from WAL chunks and online chunk.
+pub enum AssembledWalData {
+    BytesMut(BytesMut),
+    Bytes(Bytes),
+    LocalChunks(LocalWalChunks),
+}
+
+impl AssembledWalData {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::BytesMut(bytes_mut) => bytes_mut.len() as u64,
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::LocalChunks(chunks) => chunks.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::BytesMut(bytes_mut) => bytes_mut.is_empty(),
+            Self::Bytes(bytes) => bytes.is_empty(),
+            Self::LocalChunks(chunks) => chunks.is_empty(),
+        }
+    }
+
+    pub fn freeze(&mut self) -> Result<()> {
+        match self {
+            Self::BytesMut(bytes_mut) => {
+                *self = Self::Bytes(std::mem::take(bytes_mut).freeze());
+            }
+            Self::Bytes(_) => {}
+            Self::LocalChunks(chunks) => {
+                box_try!(chunks.rewind());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn push_online_chunk(&mut self, online_chunk: WalOnlineChunk) {
+        match self {
+            Self::BytesMut(bytes) => bytes.extend(online_chunk.data),
+            Self::Bytes(_) => unreachable!(),
+            Self::LocalChunks(chunks) => {
+                debug_assert!(chunks.online_chunk.is_none());
+                if let Some(last_end_off) = chunks.end_off() {
+                    debug_assert_eq!(last_end_off, online_chunk.start_off);
+                }
+                chunks.online_chunk.replace(online_chunk);
+            }
+        }
+    }
+
+    pub fn reader(&self) -> Box<dyn Read> {
+        match self {
+            Self::BytesMut(_) => unreachable!(),
+            Self::Bytes(bytes) => Box::new(bytes.clone().reader()),
+            Self::LocalChunks(chunks) => Box::new(chunks.reader()),
+        }
+    }
+
+    pub fn range_reader(&mut self, start: u64, end: u64) -> Result<Box<dyn Read>> {
+        debug_assert!(start <= end);
+        Ok(match self {
+            Self::BytesMut(_) => unreachable!(),
+            Self::Bytes(bytes) => {
+                // Currently, in memory chunks supports start from 0 only.
+                debug_assert_eq!(start, 0);
+                debug_assert!(end <= bytes.len() as u64);
+                Box::new(bytes.slice(start as usize..end as usize).reader())
+            }
+            Self::LocalChunks(chunks) => Box::new(chunks.range_reader(start, end)),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct LocalWalChunks {
+    metas: Arc<Vec<WalChunkMeta>>,
+    local_objs: Vec<TempLocalObject>,
+    online_chunk: Option<WalOnlineChunk>,
+}
+
+impl LocalWalChunks {
+    pub fn new(chunks: Vec<(WalChunkMeta, TempLocalObject)>) -> Self {
+        let (metas, local_objs) = chunks.into_iter().unzip();
+        Self {
+            metas: Arc::new(metas),
+            local_objs,
+            online_chunk: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.metas.is_empty() && self.online_chunk.is_none()
+    }
+
+    pub fn len(&self) -> u64 {
+        if self.is_empty() {
+            return 0;
+        }
+        self.end_off().unwrap() - self.start_off().unwrap()
+    }
+
+    pub fn start_off(&self) -> Option<u64> {
+        self.metas
+            .first()
+            .map(|x| x.start_off)
+            .or_else(|| self.online_chunk.as_ref().map(|x| x.start_off))
+    }
+
+    pub fn end_off(&self) -> Option<u64> {
+        self.online_chunk
+            .as_ref()
+            .map(|x| x.end_off())
+            .or_else(|| self.metas.last().map(|x| x.end_off))
+    }
+
+    pub fn rewind(&mut self) -> Result<()> {
+        for obj in &mut self.local_objs {
+            box_try!(obj.file.rewind());
+        }
+        Ok(())
+    }
+
+    pub fn reader(&self) -> LocalWalChunksReader {
+        LocalWalChunksReader {
+            chunks: self.clone(),
+            read_off: self.start_off().unwrap_or(0),
+            end_off: self.end_off().unwrap_or(0),
+            current_chunk_idx: None,
+            current_chunk: None,
+        }
+    }
+
+    pub fn range_reader(&self, start: u64, end: u64) -> LocalWalChunksReader {
+        debug_assert!(start <= end);
+        debug_assert!(self.start_off().map_or(true, |s| s <= start));
+        debug_assert!(self.end_off().map_or(true, |e| end <= e));
+
+        LocalWalChunksReader {
+            chunks: self.clone(),
+            read_off: start,
+            end_off: end,
+            current_chunk_idx: None,
+            current_chunk: None,
+        }
+    }
+}
+
+struct CurrentChunk {
+    start_off: u64,
+    data: Bytes,
+}
+
+impl fmt::Debug for CurrentChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurrentChunk")
+            .field("start_off", &self.start_off)
+            .field("end_off", &self.end_off())
+            .finish()
+    }
+}
+
+impl CurrentChunk {
+    fn end_off(&self) -> u64 {
+        self.start_off + self.data.len() as u64
+    }
+}
+
+pub struct LocalWalChunksReader {
+    chunks: LocalWalChunks,
+    read_off: u64,
+    end_off: u64,
+
+    // The index of `chunks`. Equals to `chunks.metas.len()` means the online chunk.
+    current_chunk_idx: Option<usize>,
+    current_chunk: Option<CurrentChunk>,
+}
+
+impl fmt::Debug for LocalWalChunksReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalWalChunksReader")
+            .field("read_off", &self.read_off)
+            .field("end_off", &self.end_off)
+            .field("current_chunk_idx", &self.current_chunk_idx)
+            .field("current_chunk", &self.current_chunk)
+            .finish()
+    }
+}
+
+impl io::Read for LocalWalChunksReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_impl(buf).map_err(|e| {
+            error!("LocalWalChunksReader: read failed: {:?}", e; "reader" => ?self);
+            debug_assert!(false);
+            e
+        })
+    }
+}
+
+impl LocalWalChunksReader {
+    fn seek_chunk(&self, offset: u64) -> usize /* index */ {
+        use std::cmp::Ordering;
+
+        self.chunks
+            .metas
+            .binary_search_by(|meta| {
+                if meta.end_off <= offset {
+                    Ordering::Less
+                } else if offset < meta.start_off {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .unwrap_or_else(|x| {
+                debug_assert_eq!(x, self.chunks.metas.len());
+                x
+            })
+    }
+
+    fn load_chunk(&mut self, idx: usize) -> io::Result<()> {
+        debug_assert!(idx <= self.chunks.metas.len());
+
+        let chunk = if idx < self.chunks.metas.len() {
+            let meta = &self.chunks.metas[idx];
+            let local_obj = &self.chunks.local_objs[idx];
+
+            let mut buf = vec![0; local_obj.len as usize];
+            local_obj.file.read_exact_at(buf.as_mut(), 0)?;
+            let data =
+                rfengine::decompress_wal_chunk(buf.into()).map_err(|e| io::Error::other(e))?;
+
+            Some(CurrentChunk {
+                start_off: meta.start_off,
+                data,
+            })
+        } else if let Some(online_chunk) = &self.chunks.online_chunk {
+            Some(CurrentChunk {
+                start_off: online_chunk.start_off,
+                data: online_chunk.data.clone(),
+            })
+        } else {
+            debug_assert!(false);
+            None
+        };
+        self.current_chunk = chunk;
+        Ok(())
+    }
+
+    fn read_current_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(current_chunk) = self.current_chunk.as_ref() else {
+            debug_assert!(false);
+            return Ok(0);
+        };
+
+        debug_assert!(self.read_off >= current_chunk.start_off);
+        let limit = buf.len();
+        let end_off = (self.read_off + limit as u64)
+            .min(current_chunk.end_off())
+            .min(self.end_off);
+
+        if self.read_off >= end_off {
+            debug_assert!(false);
+            return Ok(0);
+        }
+
+        let data = current_chunk.data.slice(
+            (self.read_off - current_chunk.start_off) as usize
+                ..(end_off - current_chunk.start_off) as usize,
+        );
+        let n = data.len();
+        buf[..n].copy_from_slice(&data);
+
+        self.read_off += n as u64;
+        if self.read_off >= current_chunk.end_off() {
+            debug_assert_eq!(self.read_off, current_chunk.end_off());
+            self.current_chunk = None;
+            *self.current_chunk_idx.as_mut().unwrap() += 1;
+        }
+        Ok(n)
+    }
+
+    fn read_impl(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.chunks.is_empty() {
+            return Ok(0);
+        }
+
+        if self.read_off >= self.end_off {
+            debug_assert_eq!(self.read_off, self.end_off);
+            return Ok(0);
+        }
+
+        let current_chunk_idx = match self.current_chunk_idx {
+            Some(idx) => idx,
+            None => {
+                let idx = self.seek_chunk(self.read_off);
+                self.current_chunk_idx = Some(idx);
+                idx
+            }
+        };
+        if self.current_chunk.is_none() {
+            self.load_chunk(current_chunk_idx)?;
+        }
+
+        self.read_current_chunk(buf)
     }
 }

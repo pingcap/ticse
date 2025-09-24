@@ -2,6 +2,8 @@
 use std::{
     cell::Cell,
     fmt::{self, Formatter},
+    fs, io, ops,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1209,5 +1211,67 @@ where
                 sleep_dur = next_sleep(sleep_dur);
             }
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct LocalObject {
+    pub file: Arc<fs::File>,
+    pub path: Arc<PathBuf>,
+    pub len: u64,
+}
+
+impl ops::Deref for LocalObject {
+    type Target = Arc<fs::File>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+impl ops::DerefMut for LocalObject {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.file
+    }
+}
+
+#[derive(Clone)]
+pub struct TempLocalObject {
+    object: LocalObject,
+}
+
+impl ops::Deref for TempLocalObject {
+    type Target = LocalObject;
+
+    fn deref(&self) -> &Self::Target {
+        &self.object
+    }
+}
+
+impl ops::DerefMut for TempLocalObject {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.object
+    }
+}
+
+impl Drop for TempLocalObject {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path.as_ref());
+    }
+}
+
+impl From<LocalObject> for TempLocalObject {
+    fn from(object: LocalObject) -> Self {
+        Self { object }
+    }
+}
+
+impl io::Write for TempLocalObject {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.object.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.object.flush()
     }
 }
