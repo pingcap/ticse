@@ -44,9 +44,9 @@ const CHECK_TYPE_PK_COLUMN: &str = "check-pk-column";
 // This command is used to check the multiple table orders and overlap in
 // columnar files.
 const CHECK_TYPE_MUL_TABLE_ORDERS: &str = "check-mul-table-orders";
-// This command is used to check the shards has columnar files in level 2.
-// See https://github.com/tidbcloud/cloud-storage-engine/pull/3561 for more details.
-const CHECK_TYPE_HAS_L2_FILES: &str = "check-has-l2-files";
+// This command is used to check the shards has multiple tables in columnar
+// file. See https://github.com/tidbcloud/cloud-storage-engine/pull/3561 for more details.
+const CHECK_TYPE_HAS_MUTI_TABLES_IN_FILE: &str = "check-has-muti-tables-in-file";
 
 #[derive(Args)]
 pub struct CheckColumnarArgs {
@@ -386,13 +386,13 @@ async fn check_columnar_for_shard(
             check_pk_column(&snap, &schema_file, shard).await
         }
         CHECK_TYPE_MUL_TABLE_ORDERS => check_mul_table_orders(&snap),
-        CHECK_TYPE_HAS_L2_FILES => check_has_l2_files(&snap),
+        CHECK_TYPE_HAS_MUTI_TABLES_IN_FILE => check_has_muti_tables_in_file(&snap),
         _ => Err(format!(
             "invalid check type: {}, available types: {}, {}, {}",
             config.check_type,
             CHECK_TYPE_PK_COLUMN,
             CHECK_TYPE_MUL_TABLE_ORDERS,
-            CHECK_TYPE_HAS_L2_FILES
+            CHECK_TYPE_HAS_MUTI_TABLES_IN_FILE
         )),
     }
 }
@@ -513,14 +513,20 @@ fn check_mul_table_orders(snap: &SnapAccess) -> Result<bool, String> {
     Ok(true)
 }
 
-fn check_has_l2_files(snap: &SnapAccess) -> Result<bool, String> {
+fn check_has_muti_tables_in_file(snap: &SnapAccess) -> Result<bool, String> {
     let columnar_files = snap.get_columnar_levels();
-    let col_file_count_in_l2 = columnar_files
-        .iter()
-        .filter(|(_, level)| *level == 2)
-        .count();
-    // Return false if there has columnar file in level 2.
-    Ok(col_file_count_in_l2 == 0)
+    for (file, _) in &columnar_files {
+        if file.table_count() > 1 {
+            error!(
+                "keyspace_id: {}, shard: {}, has multiple tables in columnar file: {}",
+                snap.get_keyspace_id(),
+                snap.get_id(),
+                file.id()
+            );
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
