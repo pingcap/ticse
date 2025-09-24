@@ -731,13 +731,13 @@ impl MergedEngine {
         regions
     }
 
-    pub fn update_wal(
+    pub fn update_wal<R: io::Read>(
         &mut self,
         store_id: u64,
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        reader: Box<dyn io::Read>,
+        reader: R,
     ) -> Result<()> {
         if let Some(store_progress) = self.manifest.store_progresses.get(&store_id) {
             if store_progress.epoch != epoch_id || store_progress.offset != start_off {

@@ -382,13 +382,16 @@ fn test_random_replication() {
         }
 
         // Finish workloads.
+        info!("test finished, stop workloads");
+        running.stop();
         runtime.block_on(async {
-            info!("test finished, stop workloads");
-            running.stop();
             for handle in async_handles {
                 handle.await.unwrap();
             }
         });
+        for handle in sync_handles {
+            handle.join().unwrap();
+        }
     }
 
     // Verify.

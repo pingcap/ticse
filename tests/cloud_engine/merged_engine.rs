@@ -231,7 +231,7 @@ fn update_merged_engine_for_store(
             .unwrap();
         let end_off = start_off + data.len() as u64;
         merged_engine
-            .update_wal(store_id, epoch, start_off, end_off, Box::new(data.reader()))
+            .update_wal(store_id, epoch, start_off, end_off, data.reader())
             .unwrap();
         if status == http::StatusCode::PARTIAL_CONTENT {
             merged_engine.rotate_wal(store_id, epoch, end_off).unwrap();
