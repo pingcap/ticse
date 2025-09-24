@@ -45,7 +45,7 @@ impl WalChunkData {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct WalOnlineChunk {
     pub data: Bytes,
     pub start_off: u64, // Handle the case when WAL chunks is empty.
@@ -362,5 +362,160 @@ impl LocalWalChunksReader {
         }
 
         self.read_current_chunk(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::OpenOptions, io::Write, path::Path};
+
+    use bytes::{Bytes, BytesMut};
+    use proptest::{prelude::*, test_runner::TestCaseResult};
+    use rand::prelude::*;
+    use rfengine::{ChunkHeader, CompressionType};
+    use tempdir::TempDir;
+
+    use super::*;
+    use crate::common::LocalObject;
+
+    const WAL_CHUNK_TARGET_SIZE: usize = 32;
+
+    #[test]
+    fn test_local_wal_chunks() {
+        proptest!(|(arb in arb_wal_chunks())| {
+            test_local_wal_chunks_impl(arb)?;
+        });
+    }
+
+    fn test_local_wal_chunks_impl(arb: ArbWalChunks) -> TestCaseResult {
+        // println!("{:?}", arb);
+        let dir = TempDir::new("test_local_wal_chunks").unwrap();
+        let assembled = arb.assembled.clone();
+        let local_wal_chunks = make_local_wal_chunks(arb, dir.path());
+
+        {
+            let mut reader = local_wal_chunks.reader();
+            let mut data = Vec::with_capacity(assembled.len());
+            reader.read_to_end(&mut data).unwrap();
+            prop_assert_eq!(&assembled, &data);
+        }
+
+        proptest!(|(start_end in arb_range(assembled.len()))| {
+            // println!("{:?}", start_end);
+            let (start, end) = start_end;
+            let mut reader = local_wal_chunks.range_reader(start as u64, end as u64);
+            let mut data = Vec::with_capacity(end - start);
+            reader.read_to_end(&mut data).unwrap();
+            prop_assert_eq!(assembled.slice(start..end), data);
+        });
+
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct ArbWalChunks {
+        assembled: Bytes,
+        metas: Vec<WalChunkMeta>,
+        chunks: Vec<Bytes>,
+        online_chunk: Option<WalOnlineChunk>,
+    }
+
+    fn arb_wal_chunks() -> impl Strategy<Value = ArbWalChunks> {
+        (0..=WAL_CHUNK_TARGET_SIZE * 8, 0..=WAL_CHUNK_TARGET_SIZE).prop_map(
+            move |(wal_size, online_chunk_size)| {
+                let mut rng = thread_rng();
+
+                let mut wal = BytesMut::with_capacity(wal_size + online_chunk_size);
+                let mut metas = vec![];
+                let mut chunks = vec![];
+
+                let mut start = 0;
+                while start < wal_size {
+                    let chunk_size = std::cmp::min(WAL_CHUNK_TARGET_SIZE, wal_size - start);
+                    let mut chunk_data = vec![0u8; chunk_size];
+                    rng.fill_bytes(&mut chunk_data);
+                    wal.extend_from_slice(&chunk_data);
+
+                    let meta = WalChunkMeta {
+                        key: "".to_string(),
+                        epoch: 1,
+                        start_off: start as u64,
+                        end_off: (start + chunk_size) as u64,
+                        last: start + chunk_size >= wal_size,
+                    };
+                    metas.push(meta);
+
+                    let chunk_header = ChunkHeader::new(CompressionType::Lz4Compression);
+                    let mut chunk = Vec::with_capacity(ChunkHeader::len() + chunk_size);
+                    chunk_header.encode_to(&mut chunk);
+                    rfengine::compress_lz4(&chunk_data, &mut chunk).unwrap();
+                    chunks.push(Bytes::from(chunk));
+
+                    start += chunk_size;
+                }
+
+                let online_chunk = (online_chunk_size > 0).then(|| {
+                    let mut data = vec![0u8; online_chunk_size];
+                    rng.fill_bytes(&mut data);
+                    wal.extend_from_slice(&data);
+                    WalOnlineChunk {
+                        data: Bytes::from(data),
+                        start_off: wal_size as u64,
+                    }
+                });
+
+                assert_eq!(wal.len(), wal_size + online_chunk_size);
+
+                ArbWalChunks {
+                    assembled: wal.freeze(),
+                    metas,
+                    chunks,
+                    online_chunk,
+                }
+            },
+        )
+    }
+
+    fn make_local_wal_chunks(arb: ArbWalChunks, dir: &Path) -> LocalWalChunks {
+        let mut local_objs = vec![];
+
+        let ArbWalChunks {
+            metas,
+            chunks,
+            online_chunk,
+            ..
+        } = arb;
+
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let path = dir.join(format!("chunk.{idx}"));
+            let mut f = OpenOptions::new()
+                .write(true)
+                .read(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(&chunk).unwrap();
+            local_objs.push(
+                LocalObject {
+                    path: Arc::new(path),
+                    file: Arc::new(f),
+                    len: chunk.len() as u64,
+                }
+                .into(),
+            );
+        }
+
+        LocalWalChunks {
+            metas: Arc::new(metas),
+            local_objs,
+            online_chunk,
+        }
+    }
+
+    fn arb_range(max: usize) -> impl Strategy<Value = (usize, usize)> {
+        (0..=max)
+            .prop_flat_map(move |start| (Just(start), start..=max))
+            .prop_map(|(start, end)| (start, end))
     }
 }
