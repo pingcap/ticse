@@ -1251,7 +1251,12 @@ impl TxnExtraScheduler for CdcTxnExtraScheduler {
                 "in_use" => self.memory_quota.in_use(), "err" => ?e);
             return;
         }
-        info!("cdc schedule txn extra"; "size" => size, "in_use" => self.memory_quota.in_use());
+
+        let count = txn_extra.old_values.len();
+        if count > 0 {
+            let key = txn_extra.old_values.keys().next().unwrap();
+            info!("cdc schedule txn extra"; "key" => ?key, "count" => count, "size" => size, "in_use" => self.memory_quota.in_use());
+        }
         if let Err(e) = self.scheduler.schedule(Task::TxnExtra(txn_extra)) {
             error!("cdc schedule txn extra failed"; "err" => ?e);
         }
