@@ -11,6 +11,7 @@ use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
 };
+use fail::fail_point;
 use protobuf::Message;
 use raft::{GetEntriesContext, Ready, StorageError};
 use raft_proto::{
@@ -49,6 +50,9 @@ pub const JOB_STATUS_CANCELLING: usize = 2;
 pub const JOB_STATUS_CANCELLED: usize = 3;
 pub const JOB_STATUS_FINISHED: usize = 4;
 pub const JOB_STATUS_FAILED: usize = 5;
+
+/// Maximum number of async fetch retries before falling back to sync fetch
+const MAX_ASYNC_FETCH_TRY_CNT: usize = 3;
 
 /// Result of an async raft log fetch operation, similar to raftstore's
 /// RaftlogFetchResult
@@ -199,6 +203,153 @@ impl raft::Storage for PeerStorage {
                 return Err(raft::Error::Store(StorageError::LogTemporarilyUnavailable));
             }
 
+            // Check if we have a completed async fetch result for this low index
+            let tried_cnt = if let Some(RaftlogFetchState::Fetched(res)) =
+                self.async_fetch_results.borrow_mut().remove(&low)
+            {
+                assert_eq!(res.low, low);
+                let hit_size_limit = res.hit_size_limit;
+                let res_max_size = res.max_size;
+                let current_tried_cnt = res.tried_cnt;
+                match res.ents {
+                    Ok(mut fetched_ents) => {
+                        let first = fetched_ents.first().map(|e| e.index).unwrap_or(low);
+                        assert_eq!(first, low);
+                        let last = fetched_ents.last().map(|e| e.index).unwrap_or(low - 1);
+
+                        if last + 1 >= high {
+                            // async fetch res covers [low, high)
+                            fetched_ents.truncate((high - first) as usize);
+                            if let Some(max_bytes) = max_size_bytes {
+                                // Apply size limit if necessary
+                                let mut total_size = 0usize;
+                                let mut truncate_at = fetched_ents.len();
+                                for (i, ent) in fetched_ents.iter().enumerate() {
+                                    total_size += ent.compute_size() as usize;
+                                    if total_size > max_bytes {
+                                        truncate_at = i;
+                                        break;
+                                    }
+                                }
+                                fetched_ents.truncate(truncate_at);
+                            }
+                            fail_point!("on_async_fetch_return");
+                            return Ok(fetched_ents);
+                        } else if hit_size_limit && max_size_bytes.map_or(true, |max| max <= res_max_size as usize) {
+                            // async fetch res doesn't cover [low, high) due to hit size limit
+                            if let Some(max_bytes) = max_size_bytes {
+                                if max_bytes < res_max_size as usize {
+                                    // Apply stricter size limit
+                                    let mut total_size = 0usize;
+                                    let mut truncate_at = fetched_ents.len();
+                                    for (i, ent) in fetched_ents.iter().enumerate() {
+                                        total_size += ent.compute_size() as usize;
+                                        if total_size > max_bytes {
+                                            truncate_at = i;
+                                            break;
+                                        }
+                                    }
+                                    fetched_ents.truncate(truncate_at);
+                                }
+                            }
+                            return Ok(fetched_ents);
+                        } else if current_tried_cnt + 1 == MAX_ASYNC_FETCH_TRY_CNT {
+                            // On the last try, attempt hybrid fetch: use what we have + sync fetch remaining
+                            let mut total_size = fetched_ents.iter().fold(0usize, |acc, e| acc + e.compute_size() as usize);
+                            if let Some(max_bytes) = max_size_bytes {
+                                if total_size >= max_bytes {
+                                    // Already at size limit with what we have
+                                    let mut truncate_at = fetched_ents.len();
+                                    let mut cur_size = 0usize;
+                                    for (i, ent) in fetched_ents.iter().enumerate() {
+                                        cur_size += ent.compute_size() as usize;
+                                        if cur_size > max_bytes {
+                                            truncate_at = i;
+                                            break;
+                                        }
+                                    }
+                                    fetched_ents.truncate(truncate_at);
+                                    return Ok(fetched_ents);
+                                }
+                            }
+
+                            // Try to fetch remaining entries synchronously
+                            for idx in last + 1..high {
+                                match self.engines.raft.get_raft_entry(self.peer_id, idx) {
+                                    Some(ent) => {
+                                        let size = ent.compute_size() as usize;
+                                        if let Some(max_bytes) = max_size_bytes {
+                                            if total_size + size > max_bytes {
+                                                break;
+                                            }
+                                        }
+                                        total_size += size;
+                                        fetched_ents.push(ent);
+                                    }
+                                    None => {
+                                        return Err(raft::Error::Store(StorageError::Unavailable));
+                                    }
+                                }
+                            }
+                            return Ok(fetched_ents);
+                        }
+                        // The fetched result doesn't match our current request parameters,
+                        // will retry with increased tried_cnt
+                        info!(
+                            "async fetch result mismatch, retrying";
+                            "region_id" => self.region().get_id(),
+                            "peer_id" => self.peer_id,
+                            "first" => first,
+                            "last" => last,
+                            "requested_low" => low,
+                            "requested_high" => high,
+                            "max_size_bytes" => ?max_size_bytes,
+                            "res_max_size" => res_max_size,
+                            "tried_cnt" => current_tried_cnt,
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "async fetch failed, retrying";
+                            "region_id" => self.region().get_id(),
+                            "peer_id" => self.peer_id,
+                            "low" => low,
+                            "high" => high,
+                            "tried_cnt" => current_tried_cnt,
+                            "error" => ?e,
+                        );
+                    }
+                }
+                // Return incremented tried_cnt for retry
+                current_tried_cnt + 1
+            } else {
+                // First attempt
+                1
+            };
+
+            // Check if we've exceeded max retry count
+            if tried_cnt >= MAX_ASYNC_FETCH_TRY_CNT {
+                // Fallback to sync fetch
+                info!(
+                    "async fetch retry limit reached, falling back to sync";
+                    "region_id" => self.region().get_id(),
+                    "peer_id" => self.peer_id,
+                    "low" => low,
+                    "high" => high,
+                    "tried_cnt" => tried_cnt,
+                );
+                let peer_id = self.peer_id;
+                self.engines.raft.fetch_raft_entries_to(
+                    peer_id,
+                    low,
+                    high,
+                    max_size_bytes,
+                    &mut ents,
+                    None, // Sync fetch, no context needed
+                )?;
+                return Ok(ents);
+            }
+
             // Check if this would require disk I/O by trying a quick fetch
             let peer_id = self.peer_id;
             match self.engines.raft.fetch_raft_entries_to(
@@ -222,7 +373,7 @@ impl raft::Storage for PeerStorage {
                         low: async_info.low,
                         high: async_info.high,
                         max_size: async_info.max_size.unwrap_or(usize::MAX),
-                        tried_cnt: 0,
+                        tried_cnt,
                         term,
                     };
                     match self.read_scheduler.schedule(task) {
