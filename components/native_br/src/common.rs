@@ -586,7 +586,7 @@ fn collect_complete_wal_chunk_metas_with_retry(
         u64::MAX
     };
 
-    let (chunk_keys, _) = with_retry(
+    let (chunk_metas, _) = with_retry(
         tag,
         || collect_wal_chunk_metas(tag, ctx, epoch_id, end_off),
         |err| -> bool {
@@ -606,7 +606,7 @@ fn collect_complete_wal_chunk_metas_with_retry(
         ctx.fetch_wal_timeout,
         Some(start_time),
     )?;
-    Ok(chunk_keys)
+    Ok(chunk_metas)
 }
 
 fn collect_wal_chunk_metas_with_online_rfengine(
