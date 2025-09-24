@@ -40,7 +40,7 @@ use crate::{
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{manifest_path, persist_change_set, Manifest},
     metrics::*,
-    service_worker::{ServiceTask, ServiceWorker},
+    service_worker::{ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
@@ -736,6 +736,10 @@ impl RfEngineCore {
         });
     }
 
+    pub fn get_wal_progress(&self, callback: Box<dyn FnOnce(Result<WalProgress>) + Send>) {
+        self.try_send_task(ServiceTask::GetProgress { callback });
+    }
+
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
@@ -777,6 +781,7 @@ impl RfEngineCore {
             let err_msg = "service worker is closed".to_string();
             match task {
                 ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
+                ServiceTask::GetProgress { callback } => callback(Err(Error::Other(err_msg))),
                 ServiceTask::Backup(task) => (task.callback)(Err(Error::Backup(err_msg))),
                 _ => {}
             }
@@ -1152,7 +1157,10 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
+    pub(crate) states_encoded_len: usize,
 }
+
+const ENTRY_BASE_LEN: usize = 2 /* key len */ + 4 /* value len */;
 
 impl PeerMeta {
     pub(crate) fn new(region_id: u64) -> Self {
@@ -1162,16 +1170,48 @@ impl PeerMeta {
         }
     }
 
+    pub fn set_state(&mut self, key: &[u8], val: &[u8]) {
+        self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+        let old = self
+            .states
+            .insert(Bytes::copy_from_slice(key), Bytes::copy_from_slice(val));
+        if let Some(old) = old {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn remove_state(&mut self, key: &[u8]) {
+        if let Some(old) = self.states.remove(key) {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn get_state(&self, key: &[u8]) -> Option<&[u8]> {
+        self.states.get(key).map(|v| v.chunk())
+    }
+
+    pub fn get_latest_state(&self, key_prefix: &[u8]) -> Option<&[u8]> {
+        self.states
+            .iter()
+            .rev()
+            .find(|(k, _)| k.starts_with(key_prefix))
+            .map(|(_, v)| v.chunk())
+    }
+
     pub(crate) fn merge(&mut self, other: &PeerMeta, keep_empty: bool) {
         assert_eq!(self.region_id, other.region_id);
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
         for (key, val) in &other.states {
-            if keep_empty || !val.is_empty() {
-                self.states.insert(key.clone(), val.clone());
+            let old = if keep_empty || !val.is_empty() {
+                self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+                self.states.insert(key.clone(), val.clone())
             } else {
-                self.states.remove(key);
+                self.states.remove(key)
+            };
+            if let Some(old) = old {
+                self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
             }
         }
     }
@@ -1224,7 +1264,7 @@ impl PeerData {
         debug_assert_eq!(self.peer_id, batch.peer_id);
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
-            let truncated = self.raft_logs.append(op.clone());
+            let truncated = self.raft_logs.append(self.peer_id, op.clone());
             if !truncated.is_empty() {
                 truncated_blocks.extend(truncated);
             }
@@ -1244,13 +1284,7 @@ impl PeerData {
             );
             self.truncated_idx = truncated_index;
         }
-        for (key, val) in &batch.states {
-            if val.is_empty() {
-                self.states.remove(key.chunk());
-            } else {
-                self.states.insert(key.clone(), val.clone());
-            }
-        }
+        self.meta.merge(&batch.meta, false);
         truncated_blocks
     }
 
@@ -1711,7 +1745,23 @@ mod tests {
             let writer = engine.writer.lock().unwrap();
             writer.get_epoch_id()
         };
-
+        {
+            let filename = wal_file_name(dir_path, current_epoch + 1);
+            let mut it = WalIterator::new(dir_path.to_owned(), current_epoch + 1);
+            let fd = File::open(filename.clone()).unwrap();
+            let mut buf_reader: Box<dyn std::io::Read> = Box::new(BufReader::new(fd));
+            let Error::Corruption {
+                msg: _,
+                epoch_id: _,
+                offset,
+                data: _,
+            } = it.check_wal_header(&mut buf_reader).unwrap_err()
+            else {
+                panic!("expected corruption error");
+            };
+            // header epoch mismatch error offset should be 0
+            assert_eq!(offset, 0);
+        }
         for ep in compacted_epoch + 1..=current_epoch {
             let filename = wal_file_name(dir_path, ep);
             let mut it = WalIterator::new(dir_path.to_owned(), ep);

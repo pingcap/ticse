@@ -62,11 +62,17 @@ pub fn new_table_create_pb(
     tbl_create
 }
 
-pub fn new_blob_create_pb(id: u64, smallest: Vec<u8>, biggest: Vec<u8>) -> kvenginepb::BlobCreate {
+pub fn new_blob_create_pb(
+    id: u64,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    meta_offset: u32,
+) -> kvenginepb::BlobCreate {
     let mut blob_create = kvenginepb::BlobCreate::new();
     blob_create.set_id(id);
     blob_create.set_smallest(smallest);
     blob_create.set_biggest(biggest);
+    blob_create.set_meta_offset(meta_offset);
     blob_create
 }
 
@@ -100,6 +106,19 @@ pub fn new_vector_index_file_pb(
     vec_idx_file.set_biggest(biggest);
     vec_idx_file.set_meta_offset(offset);
     vec_idx_file
+}
+
+#[inline]
+pub fn is_same_vector_index(a: &kvenginepb::VectorIndex, b: &kvenginepb::VectorIndex) -> bool {
+    a.table_id == b.table_id && a.index_id == b.index_id && a.col_id == b.col_id
+}
+
+#[inline]
+pub fn is_matched_vector_index(
+    a: &kvenginepb::VectorIndex,
+    b: &kvenginepb::UpdateVectorIndex,
+) -> bool {
+    a.table_id == b.table_id && a.index_id == b.index_id && a.col_id == b.col_id
 }
 
 /// Helper for merging or splitting properties.

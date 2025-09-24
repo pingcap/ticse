@@ -16,7 +16,6 @@ use std::{
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
-use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
 use rand::Rng;
@@ -37,6 +36,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarLevel, ColumnarLevels, VectorIndexDef},
         file::InMemFile,
+        get_local_dir,
         memtable::{self, CfTable},
         schema_file::SchemaFile,
         search,
@@ -72,6 +72,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: MajorCompactionType,
     pub(crate) storage_class_spec: StorageClassSpec,
+    pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
 }
 
 impl ShardPendingOperations {
@@ -82,6 +83,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: MajorCompactionType::Disable,
             storage_class_spec: StorageClassSpec::default(),
+            gc_lock_files: HashMap::new(),
         }
     }
 }
@@ -119,6 +121,12 @@ pub struct Shard {
     pub(crate) lv2plus_max_ts: AtomicU64, // the max_ts of sst files
     pub(crate) lv2plus_tombs: AtomicU64,  // number of tombstone entries
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
+
+    // Used for gc lock cf files.
+    pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
+
+    // Used for gc extra cf files.
+    pub(crate) lv1_min_max_extra_ts: AtomicU64, // the min max_ts of all extra cf sst files.
 
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
@@ -256,6 +264,8 @@ impl Shard {
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
             lv2plus_entries_write_cf: Default::default(),
+            lv1plus_min_lock_file_max_ts: Default::default(),
+            lv1_min_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
@@ -393,11 +403,7 @@ impl Shard {
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
                 let file = if fm.can_use_ia() {
-                    if let Some(data) = ctx.meta_file_cache.get(id) {
-                        Some(Self::prepare_ia_file_with_meta_data(*id, fm, data, ia_mgr)?)
-                    } else {
-                        None
-                    }
+                    ctx.meta_file_cache.get(id)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
@@ -417,6 +423,7 @@ impl Shard {
                         fm,
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
+                        ctx.columnar_file_cache.clone(),
                         encryption_key.clone(),
                     )?;
                     added_files.insert(*id);
@@ -467,6 +474,7 @@ impl Shard {
                         &fm,
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
+                        ctx.columnar_file_cache.clone(),
                         encryption_key.clone(),
                     )?;
                     if fm.is_schema_file() {
@@ -535,7 +543,7 @@ impl Shard {
         fs: &dyn dfs::Dfs,
         opts: &dfs::Options,
         ia_ctx: &IaCtx,
-        meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
+        meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
     ) -> Result<Arc<dyn table::file::File>> {
         match ia_ctx {
             IaCtx::Disabled => fs
@@ -543,23 +551,25 @@ impl Shard {
                 .await
                 .map(|data| Arc::new(InMemFile::new(id, data)) as _)
                 .map_err(|err| err.into()),
-            IaCtx::Enabled(ia_mgr, data_dir) => {
+            IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
-                    let data = meta_file_cache
+                    let file = meta_file_cache
                         .get_or_insert_async(&id, async move {
-                            IaFile::prepare_table_meta(
+                            let data_dir = get_local_dir(data_dirs, id);
+                            let data = IaFile::prepare_table_meta(
                                 id,
                                 fm.file_type,
                                 fm.table_meta_off as u64,
-                                data_dir.deref(),
+                                data_dir.as_path(),
                                 opts,
                                 ia_mgr,
                                 Some(fs),
                             )
-                            .await
+                            .await?;
+                            Self::prepare_ia_file_with_meta_data(id, fm, data, ia_mgr)
                         })
                         .await?;
-                    Self::prepare_ia_file_with_meta_data(id, fm, data, ia_mgr)
+                    Ok(file)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
@@ -656,6 +666,11 @@ impl Shard {
             &self.lv2plus_entries_write_cf,
             lv_stats.lv2plus_entries_write_cf,
         );
+        store_u64(
+            &self.lv1plus_min_lock_file_max_ts,
+            lv_stats.lv1plus_min_max_lock_ts,
+        );
+        store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -1240,16 +1255,17 @@ impl Shard {
                     .collect::<HashSet<_>>()
             })
             .unwrap_or_default();
-        (
-            tables_in_schema
-                .difference(&tables_in_shard)
-                .cloned()
-                .collect(),
-            tables_in_shard
-                .difference(&tables_in_schema)
-                .cloned()
-                .collect(),
-        )
+        let mut tables_to_add: Vec<i64> = tables_in_schema
+            .difference(&tables_in_shard)
+            .cloned()
+            .collect();
+        let mut tables_to_clear: Vec<i64> = tables_in_shard
+            .difference(&tables_in_schema)
+            .cloned()
+            .collect();
+        tables_to_add.sort();
+        tables_to_clear.sort();
+        (tables_to_add, tables_to_clear)
     }
 
     fn get_columnar_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -1437,7 +1453,7 @@ impl Shard {
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    pub fn check_need_gc_tombstones(&self, safe_ts: u64) -> bool {
+    pub fn check_need_gc_tombstones(&self, safe_ts: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -1445,7 +1461,12 @@ impl Shard {
         {
             return false;
         }
-
+        if gc_lock_extra && self.check_need_gc_extra_file(safe_ts) {
+            return true;
+        }
+        if gc_lock_extra && self.check_need_gc_lock_file(safe_ts) {
+            return true;
+        }
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
         if lv2plus_max_ts > safe_ts {
             return false;
@@ -1481,6 +1502,42 @@ impl Shard {
         }
 
         false
+    }
+
+    fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {
+        let lv1plus_max_lock_ts = self.lv1plus_min_lock_file_max_ts.load(Ordering::Relaxed);
+        if lv1plus_max_lock_ts == 0 || lv1plus_max_lock_ts > safe_ts {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::GcLockFile);
+        info!("{} trigger gc lock file", self.tag(); "safe_ts" => safe_ts);
+        true
+    }
+
+    fn check_need_gc_extra_file(&self, safe_ts: u64) -> bool {
+        let lv1_max_extra_ts = self.lv1_min_max_extra_ts.load(Ordering::Relaxed);
+        if lv1_max_extra_ts == 0 || lv1_max_extra_ts > safe_ts {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::GcExtraFile);
+        info!("{} trigger gc extra file", self.tag(); "safe_ts" => safe_ts);
+        true
+    }
+
+    pub fn has_failed_compaction(&self) -> bool {
+        if self.is_compacting() {
+            return false;
+        }
+        let priority = self.compaction_priority.read().unwrap();
+        priority.is_some()
     }
 
     pub(crate) fn get_data(&self) -> ShardData {
@@ -2327,6 +2384,18 @@ impl ShardDataCore {
                         stats.lv2plus_tombs += tbl.tombs as u64;
                         stats.lv2plus_entries_write_cf += tbl.entries as u64;
                     }
+                } else if cf == LOCK_CF {
+                    let max_lock_ts = tbl.get_max_lock_ts();
+                    if stats.lv1plus_min_max_lock_ts == 0
+                        || stats.lv1plus_min_max_lock_ts > max_lock_ts
+                    {
+                        stats.lv1plus_min_max_lock_ts = max_lock_ts;
+                    }
+                } else if cf == EXTRA_CF {
+                    #[allow(clippy::collapsible_if)]
+                    if stats.lv1_min_max_extra_ts == 0 || stats.lv1_min_max_extra_ts > tbl.max_ts {
+                        stats.lv1_min_max_extra_ts = tbl.max_ts;
+                    }
                 }
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
@@ -2461,7 +2530,8 @@ impl ShardDataCore {
         if self.schema_file.is_none() {
             return vec![];
         }
-        self.columnar_table_ids
+        let mut table_ids: Vec<i64> = self
+            .columnar_table_ids
             .iter()
             .filter(|&&id| {
                 self.schema_file
@@ -2470,7 +2540,9 @@ impl ShardDataCore {
                     .contains_columnar_table(id)
             })
             .copied()
-            .collect()
+            .collect();
+        table_ids.sort();
+        table_ids
     }
 }
 
@@ -2758,47 +2830,52 @@ impl LevelHandler {
 
 #[derive(Default, Clone, Debug)]
 pub struct Properties {
-    m: DashMap<String, Bytes>,
+    m: Arc<RwLock<HashMap<String, Bytes>>>,
 }
 
 impl Properties {
     pub fn new() -> Self {
         Self {
-            m: dashmap::DashMap::new(),
+            m: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     pub fn set(&self, key: &str, val: &[u8]) {
-        self.m.insert(key.to_string(), Bytes::copy_from_slice(val));
+        let mut m = self.m.write().unwrap();
+        m.insert(key.to_string(), Bytes::copy_from_slice(val));
     }
 
     pub fn set_bytes(&self, key: &str, val: Bytes) {
-        self.m.insert(key.to_string(), val);
+        let mut m = self.m.write().unwrap();
+        m.insert(key.to_string(), val);
     }
 
     pub fn get(&self, key: &str) -> Option<Bytes> {
-        let bin = self.m.get(key)?;
-        Some(bin.value().clone())
+        let m = self.m.read().unwrap();
+        let bin = m.get(key)?;
+        Some(bin.clone())
     }
 
     pub fn multi_get(&self, keys: &[&str]) -> Vec<(String, Bytes)> {
-        self.m
-            .iter()
-            .filter(|x| keys.contains(&x.key().as_str()))
-            .map(|x| (x.key().clone(), x.value().clone()))
+        let m = self.m.read().unwrap();
+        m.iter()
+            .filter(|(k, _)| keys.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
     pub fn remove(&self, key: &str) -> Option<Bytes> {
-        self.m.remove(key).map(|r| r.1)
+        let mut m = self.m.write().unwrap();
+        m.remove(key)
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
         let mut props = kvenginepb::Properties::new();
         props.shard_id = shard_id;
-        self.m.iter().for_each(|r| {
-            props.keys.push(r.key().clone());
-            props.values.push(r.value().to_vec());
+        let m = self.m.read().unwrap();
+        m.iter().for_each(|(k, v)| {
+            props.keys.push(k.clone());
+            props.values.push(v.to_vec());
         });
         props
     }
@@ -2816,25 +2893,30 @@ impl Properties {
 
     // Complement properties from `props` if it's currently not set in self.
     pub fn complement_merge(&mut self, props: Self) {
-        for (k, v) in props.m.into_iter() {
-            if let dashmap::mapref::entry::Entry::Vacant(e) = self.m.entry(k) {
-                e.insert(v);
-            }
+        let other_m = props.m.read().unwrap();
+        // copy to vector to avoid potential deadlock.
+        let entries: Vec<(String, Bytes)> = other_m
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        drop(other_m);
+        let mut self_m = self.m.write().unwrap();
+        for (k, v) in entries {
+            self_m.entry(k).or_insert(v);
         }
     }
 }
 
 impl PartialEq for Properties {
     fn eq(&self, other: &Self) -> bool {
-        if self.m.len() != other.m.len() {
+        let self_m = self.m.read().unwrap();
+        let other_m = other.m.read().unwrap();
+        if self_m.len() != other_m.len() {
             return false;
         }
-        self.m.iter().all(|kv| {
-            other
-                .m
-                .get(kv.key())
-                .map_or(false, |other_kv| kv.value() == other_kv.value())
-        })
+        self_m
+            .iter()
+            .all(|(k, v)| other_m.get(k).is_some_and(|other_v| v == other_v))
     }
 }
 

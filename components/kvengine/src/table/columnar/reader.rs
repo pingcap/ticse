@@ -2072,6 +2072,10 @@ pub mod tests {
     }
 
     pub fn new_schema(table_id: i64, common_handle: bool) -> Schema {
+        new_schema_with_nullable(table_id, common_handle, true)
+    }
+
+    pub fn new_schema_with_nullable(table_id: i64, common_handle: bool, nullable: bool) -> Schema {
         let handle_column = if common_handle {
             new_common_handle_column_info()
         } else {
@@ -2083,6 +2087,9 @@ pub mod tests {
         let mut col_2 = new_column_info(2);
         col_2.set_tp(FieldTypeTp::VarChar as i32);
         col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        if !nullable {
+            col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        }
         let columns = vec![col_1, col_2];
         Schema::new(SchemaBuf::new(
             table_id,
@@ -2293,7 +2300,7 @@ pub mod tests {
         for common_handle in [true, false] {
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
-            let columnar_file = ColumnarFile::open(file).unwrap();
+            let columnar_file = ColumnarFile::open(file, None).unwrap();
             let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
             block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
             let mut block = Block::new(&schema);
@@ -2310,7 +2317,7 @@ pub mod tests {
     ) -> ColumnarMvccReader {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
-            let columnar_file = ColumnarFile::open(file.clone()).unwrap();
+            let columnar_file = ColumnarFile::open(file.clone(), None).unwrap();
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 schema.clone(),
@@ -2331,7 +2338,7 @@ pub mod tests {
     ) -> ColumnarCompactReader {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
-            let columnar_file = ColumnarFile::open(file.clone()).unwrap();
+            let columnar_file = ColumnarFile::open(file.clone(), None).unwrap();
             if !columnar_file.has_table(schema.table_id) {
                 continue;
             }
@@ -2501,7 +2508,7 @@ pub mod tests {
             let (file_3, ref_3) = build_table(3, &schema, 191, 240, 100);
             let files = vec![file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
-            let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone()).unwrap()).collect();
+            let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone(), None).unwrap()).collect();
             for _ in 0..50 {
                 let mut rng = rand::thread_rng();
                 let start_handle = rng.gen_range(90i64..170i64);

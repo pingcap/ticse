@@ -10,20 +10,23 @@ use protobuf::Message;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use crate::table::{
-    columnar::{
-        builder::{
-            TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-            PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+use crate::{
+    metrics::{ENGINE_COLUMNAR_FILE_CACHE_HIT, ENGINE_COLUMNAR_FILE_CACHE_MISS},
+    table::{
+        columnar::{
+            builder::{
+                TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST,
+                PROP_KEY_MAX_VERSION, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+            },
+            ColumnarFileCache, PROP_KEY_ESTIMATED_KV_SIZE,
         },
-        PROP_KEY_ESTIMATED_KV_SIZE,
+        file::File,
+        parse_prop_data,
+        schema_file::Schema,
+        search,
+        sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
+        BoundedDataSet, DataBound, InnerKey, SnapVersion, LZ4_COMPRESSION,
     },
-    file::File,
-    parse_prop_data,
-    schema_file::Schema,
-    search,
-    sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
-    BoundedDataSet, DataBound, InnerKey, SnapVersion, LZ4_COMPRESSION,
 };
 
 pub const HANDLE_COL_ID: i32 = -1;
@@ -394,13 +397,7 @@ impl MinMaxIndex {
     }
 
     pub(crate) fn check_is_null(&self, pack_idx: usize) -> bool {
-        if !self.has_value_marks(pack_idx) {
-            return false;
-        }
-        if !self.has_null_marks(pack_idx) {
-            return false;
-        }
-        true
+        self.has_null_marks(pack_idx)
     }
 }
 
@@ -645,7 +642,18 @@ pub struct ColumnarFile {
 }
 
 impl ColumnarFile {
-    pub fn open(file: Arc<dyn File>) -> crate::table::Result<Self> {
+    pub fn open(
+        file: Arc<dyn File>,
+        cache: Option<ColumnarFileCache>,
+    ) -> crate::table::Result<Self> {
+        if let Some(ref cache) = cache {
+            if let Some(columnar_file) = cache.get(&file.id()) {
+                ENGINE_COLUMNAR_FILE_CACHE_HIT.inc();
+                return Ok(columnar_file);
+            }
+            ENGINE_COLUMNAR_FILE_CACHE_MISS.inc();
+        }
+
         let file_len = file.size();
         let footer_len = ColumnarFileFooter::compute_size();
         let footer_offset = file_len - footer_len as u64;
@@ -694,7 +702,9 @@ impl ColumnarFile {
             let table_meta = TableMeta::parse(table_offsets.table_ids[i], &table_index_buf);
             tables.insert(table_offsets.table_ids[i], Arc::new(table_meta));
         }
-        Ok(Self {
+
+        let file_id = file.id();
+        let columnar_file = Self {
             core: Arc::new(ColumnarFileCore {
                 file,
                 smallest_key,
@@ -706,7 +716,11 @@ impl ColumnarFile {
                 index_offset,
                 estimated_kv_size,
             }),
-        })
+        };
+        if let Some(ref cache) = cache {
+            cache.insert(file_id, columnar_file.clone())
+        }
+        Ok(columnar_file)
     }
 
     pub(crate) fn get_table(&self, table_id: i64) -> Arc<TableMeta> {
@@ -737,6 +751,10 @@ impl ColumnarFile {
         InnerKey::from_inner_buf(&self.core.biggest_key)
     }
 
+    pub fn get_table_ids(&self) -> Vec<i64> {
+        self.core.tables.keys().cloned().collect()
+    }
+
     /// The offset of first table meta (index).
     #[inline]
     pub fn get_meta_offset(&self) -> u32 {
@@ -761,6 +779,11 @@ impl ColumnarFile {
 
     pub fn size(&self) -> u64 {
         self.core.file.size()
+    }
+
+    pub fn mem_size(&self) -> u64 {
+        // `mem_size` is meta file size for IA file.
+        self.core.file.mem_size()
     }
 
     pub fn table_count(&self) -> usize {
@@ -995,8 +1018,16 @@ impl ColumnBuffer {
             }
         }
         if self.nullable {
-            self.nulls
-                .extend_from_slice(&other.nulls[row_offset..row_end_offset]);
+            // `self` is create from schema, `other` is create from table_meta with old
+            // schema. Old schema in table_meta maybe not nullable. In this case, we should
+            // extend the nulls with 0.
+            if other.nullable {
+                self.nulls
+                    .extend_from_slice(&other.nulls[row_offset..row_end_offset]);
+            } else {
+                self.nulls
+                    .resize(self.nulls.len() + row_end_offset - row_offset, 0);
+            }
         }
     }
 

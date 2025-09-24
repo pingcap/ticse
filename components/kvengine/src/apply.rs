@@ -19,7 +19,7 @@ use crate::{
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFile, ColumnarLevels},
+        columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels},
         file::File,
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
@@ -108,6 +108,7 @@ impl ChangeSet {
         meta: &FileMeta,
         cache: BlockCache,
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
+        columnar_file_cache: Option<ColumnarFileCache>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         match meta.file_type {
@@ -125,7 +126,8 @@ impl ChangeSet {
                 self.blob_tables.insert(id, blob_table);
             }
             FileType::Columnar => {
-                self.col_files.insert(id, ColumnarFile::open(file)?);
+                self.col_files
+                    .insert(id, ColumnarFile::open(file, columnar_file_cache)?);
             }
             FileType::Schema => {
                 self.schema_file = Some(SchemaFile::open(file)?);
@@ -612,8 +614,10 @@ impl EngineCore {
             let cf = comp.cf as usize;
             let new_top_level = self.new_level(shard, cs, &data, cf, &mut del_files, false);
             new_cfs[cf].set_level(new_top_level);
-            let new_bottom_level = self.new_level(shard, cs, &data, cf, &mut del_files, true);
-            new_cfs[cf].set_level(new_bottom_level);
+            if CF_LEVELS[cf] > comp.level as usize {
+                let new_bottom_level = self.new_level(shard, cs, &data, cf, &mut del_files, true);
+                new_cfs[cf].set_level(new_bottom_level);
+            }
             // For move down operation, the TableCreates may contains TopDeletes, we don't
             // want to delete them.
             for create in comp.get_table_creates() {

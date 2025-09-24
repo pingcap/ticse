@@ -13,9 +13,7 @@ use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
 use cloud_server::{server::GRPC_THREAD_PREFIX, TikvServer};
-use cloud_worker::{
-    local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker, CloudWorkerLimiterConfig,
-};
+use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
@@ -294,6 +292,18 @@ impl ServerCluster {
 
     pub fn get_node_configs(&self) -> &HashMap<u16, TikvConfig> {
         &self.confs
+    }
+
+    pub fn get_any_node_config(&self) -> Option<&TikvConfig> {
+        self.confs.values().next()
+    }
+
+    pub fn get_mem_table_size(&self) -> ReadableSize {
+        self.get_any_node_config()
+            .unwrap()
+            .rocksdb
+            .writecf
+            .write_buffer_size
     }
 
     pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
@@ -907,7 +917,7 @@ impl ServerCluster {
                 Duration::ZERO
             };
 
-            let tikv_worker_conf = cloud_worker::Config {
+            let mut tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
@@ -944,16 +954,17 @@ impl ServerCluster {
                     interval: ReadableDuration::secs(10),
                     ia: IaGcConfig::new_for_test(),
                 },
-                worker_limiter: CloudWorkerLimiterConfig {
-                    // Temporary configs to fix https://github.com/tidbcloud/cloud-storage-engine/issues/2934.
-                    // TODO: remove after upgrade.
-                    global_concurrency_factor: 10.0,
-                    keyspace_concurrency_factor: 8.0,
-                    vector_index_concurrency_factor: 1.0,
-                },
                 memory_upper_threshold,
                 ..Default::default()
             };
+
+            // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
+            // The value is not used as replication worker is disabled.
+            // TODO: remove after next upgrade.
+            tikv_worker_conf
+                .replication_worker
+                .merged_engine
+                .block_cache_size = (1024 * 1024).into();
 
             self.tikv_worker_configs.insert(idx, tikv_worker_conf);
         }
@@ -1347,6 +1358,7 @@ pub fn new_test_config(
     config.raft_store.raft_log_gc_no_kv_count = 1;
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.peer_long_check_interval = ReadableDuration::secs(2);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
     config.raft_store.store_batch_system.pool_size = 2;
     config.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
@@ -1361,6 +1373,8 @@ pub fn new_test_config(
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
     config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
+    config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
+    config.kvengine.gc_lock_extra_cf = false; // TODO: enable after next upgrade.
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1567,6 +1581,17 @@ impl TryWaiter {
             panic!("{}", fail_msg());
         }
     }
+
+    pub fn must_wait_result<T, E, F, FnMsg>(&self, f: F, fail_msg: FnMsg)
+    where
+        E: std::fmt::Debug,
+        F: FnMut() -> Result<T, E>,
+        FnMsg: FnOnce() -> String,
+    {
+        if let Err(err) = self.try_wait_result(f) {
+            panic!("{}: {:?}", fail_msg(), err);
+        }
+    }
 }
 
 #[track_caller]
@@ -1669,6 +1694,15 @@ where
     F: FnMut() -> std::result::Result<T, E>,
 {
     TryWaiter::timeout(seconds).try_wait_result(f)
+}
+
+pub fn must_wait_result<F, T, E, FnMsg>(f: F, seconds: usize, fail_msg: FnMsg)
+where
+    E: std::fmt::Debug,
+    F: FnMut() -> Result<T, E>,
+    FnMsg: FnOnce() -> String,
+{
+    TryWaiter::timeout(seconds).must_wait_result(f, fail_msg);
 }
 
 #[derive(Default, Debug)]

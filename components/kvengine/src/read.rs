@@ -30,10 +30,11 @@ use crate::{
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
     table::{
-        blobtable::blobtable::BlobPrefetcher,
+        blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
-            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
+            filter::TableScanCtx, ColumnarConcatReader, ColumnarFile, ColumnarMergeReader,
+            ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
+            HANDLE_COL_ID,
         },
         fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
@@ -818,6 +819,16 @@ impl SnapAccessCore {
 
     pub fn get_meta_seq(&self) -> u64 {
         self.meta_seq
+    }
+
+    pub fn get_columnar_levels(&self) -> Vec<ColumnarFile> {
+        self.data
+            .col_levels
+            .levels
+            .iter()
+            .flat_map(|l| l.files.iter())
+            .cloned()
+            .collect()
     }
 
     // Sync only.
@@ -1750,16 +1761,24 @@ impl SnapAccessCore {
 
         let mut segments = vec![];
         let mut total_segments = 0;
-        let tables = self.get_overlap_async_tables(data_bound);
-        for t in tables {
+        let (sstables, blob_tables) = self.get_overlap_async_tables(data_bound);
+        for t in sstables {
             let (segs, total) = t.get_remote_segments(data_bound)?;
             segments.extend(segs.into_iter().map(|ident| (ident, FileType::Sst)));
+            total_segments += total;
+        }
+        for blob_table in blob_tables {
+            let (segs, total) = blob_table.get_remote_segments(data_bound)?;
+            segments.extend(segs.into_iter().map(|ident| (ident, FileType::Blob)));
             total_segments += total;
         }
         Ok((segments, total_segments))
     }
 
-    fn get_overlap_async_tables(&self, data_bound: DataBound<'_>) -> Vec<SsTable> {
+    fn get_overlap_async_tables(
+        &self,
+        data_bound: DataBound<'_>,
+    ) -> (Vec<SsTable>, Vec<BlobTable>) {
         let mut tables = vec![];
         for lh in &self.data.cfs[WRITE_CF].levels {
             let (left, right) = data_bound.get_overlap_data_sets(&lh.tables);
@@ -1769,7 +1788,13 @@ impl SnapAccessCore {
                 }
             }
         }
-        tables
+        let mut blob_tables = vec![];
+        for blob_table in self.data.blob_tbl_map.values() {
+            if !blob_table.is_sync() {
+                blob_tables.push(blob_table.clone());
+            }
+        }
+        (tables, blob_tables)
     }
 
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
@@ -2284,7 +2309,7 @@ mod tests {
 
             let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
             let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
-            let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), BlockCache::None, None, with_pool_size(2), TxnChunkManagerConfig::default());
+            let txn_chunk_manager = TxnChunkManager::new(vec![], dfs.clone(), BlockCache::None, None, with_pool_size(2), TxnChunkManagerConfig::default());
 
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
@@ -2339,6 +2364,7 @@ mod tests {
                 master_key,
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
+                columnar_file_cache: None,
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,

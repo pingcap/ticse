@@ -5,16 +5,17 @@ use std::{
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use bstr::ByteSlice;
-use bytes::{Buf, Bytes};
+use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
-use http::{header::CONTENT_RANGE, StatusCode};
+use http::StatusCode;
 use hyper_tls::HttpsConnector;
 use regex::Regex;
 use rusoto_core::{
@@ -34,7 +35,7 @@ use crate::dfs::{
     self,
     config::{Config, ConnOptions},
     metrics::*,
-    Dfs, Error, FileType, Options,
+    Dfs, Error, FileType, Options, ReservableWriter,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -538,14 +539,21 @@ impl S3FsCore {
 
     async fn dispatch<E>(
         &self,
+        req: SignedRequest,
+        from_response: fn(BufferedHttpResponse) -> RusotoError<E>,
+    ) -> Result<Response, RusotoError<E>> {
+        self.dispatch_with_timeout(req, self.opts.dispatch_timeout.0, from_response)
+            .await
+    }
+
+    async fn dispatch_with_timeout<E>(
+        &self,
         mut req: SignedRequest,
+        timeout: Duration,
         from_response: fn(BufferedHttpResponse) -> RusotoError<E>,
     ) -> Result<Response, RusotoError<E>> {
         req.set_hostname(Some(self.hostname.clone()));
-        let mut resp = self
-            .s3c
-            .sign_and_dispatch_timeout(req, self.opts.dispatch_timeout.0)
-            .await?;
+        let mut resp = self.s3c.sign_and_dispatch_timeout(req, timeout).await?;
         if !resp.status.is_success() {
             let buffered = resp.buffer().await.map_err(RusotoError::HttpDispatch)?;
             return Err(from_response(buffered));
@@ -554,20 +562,42 @@ impl S3FsCore {
     }
 
     async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
+        let mut writer = BytesMut::new().writer();
+        self.read_body_to_writer(resp, &mut writer).await?;
+        Ok(writer.into_inner().freeze())
+    }
+
+    async fn read_body_to_writer<W>(
+        &self,
+        resp: &mut Response,
+        writer: &mut W,
+    ) -> Result<u64 /* read_len */, HttpDispatchError>
+    where
+        W: ReservableWriter + Send + 'static,
+    {
         let cap = resp
             .headers
             .remove("Content-Length")
-            .map(|value| value.parse::<usize>().unwrap())
+            .map(|value| value.parse::<u64>().unwrap())
             .unwrap_or_default();
-        let mut buf = Vec::with_capacity(cap);
+        writer.reserve_capacity(cap);
+        let mut read_len = 0;
         while let Some(res) = tokio::time::timeout(self.opts.read_body_timeout.0, resp.body.next())
             .await
             .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
         {
             let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
-            buf.extend_from_slice(chunk.chunk());
+            read_len += chunk.len() as u64;
+            writer
+                .write_all(&chunk)
+                .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
         }
-        Ok(Bytes::from(buf))
+        if read_len != cap {
+            warn!("content length mismatch";
+                "content_length" => cap, "read_len" => read_len);
+            debug_assert!(false);
+        }
+        Ok(read_len)
     }
 
     pub async fn get_object(
@@ -576,17 +606,22 @@ impl S3FsCore {
         file_name: String,
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
-        let (data, _) = self.get_object_ext(key, file_name, opts, false).await?;
-        Ok(data)
+        let mut writer = BytesMut::new().writer();
+        self.get_object_to_writer(key, file_name, opts, &mut writer)
+            .await?;
+        Ok(writer.into_inner().freeze())
     }
 
-    pub async fn get_object_ext(
+    pub async fn get_object_to_writer<W>(
         &self,
         key: String,
         file_name: String,
         opts: GetObjectOptions,
-        need_complete_length: bool,
-    ) -> crate::dfs::Result<(Bytes, Option<u64> /* complete_length */)> {
+        writer: &mut W,
+    ) -> crate::dfs::Result<u64>
+    where
+        W: ReservableWriter + Send + 'static,
+    {
         let mut retry_cnt = 0;
         let start_time = Instant::now_coarse();
         loop {
@@ -598,34 +633,24 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body = self.read_body(&mut resp).await;
-                match body {
-                    Ok(data) => {
+                let res = self.read_body_to_writer(&mut resp, writer).await;
+                match res {
+                    Ok(object_len) => {
                         info!(
                             "read file {}, size {}, takes {:?}, retry {}",
                             &file_name,
-                            data.len(),
+                            object_len,
                             start_time.saturating_elapsed(),
                             retry_cnt
                         );
 
-                        let complete_length = if need_complete_length {
-                            if opts.is_full_range() {
-                                Some(data.len() as u64)
-                            } else {
-                                parse_content_range(resp.headers.get(CONTENT_RANGE))
-                            }
-                        } else {
-                            None
-                        };
-
                         KVENGINE_DFS_THROUGHPUT_VEC
                             .with_label_values(&["read"])
-                            .inc_by(data.len() as u64);
+                            .inc_by(object_len);
                         KVENGINE_DFS_LATENCY_VEC
                             .with_label_values(&["read"])
                             .observe(start_time.saturating_elapsed().as_millis() as f64);
-                        return Ok((data, complete_length));
+                        return Ok(object_len);
                     }
                     Err(err) => result = Err(err.into()),
                 }
@@ -718,7 +743,11 @@ impl S3FsCore {
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            let result = self.dispatch(req, PutObjectError::from_response).await;
+            let data_mb = data_len as u32 / (1024 * 1024);
+            let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
+            let result = self
+                .dispatch_with_timeout(req, timeout, PutObjectError::from_response)
+                .await;
             if result.is_ok() {
                 info!(
                     "create file {}, size {}, takes {:?}, retry {}",
@@ -951,36 +980,37 @@ impl ObjectStorage for S3Fs {
         &self,
         keys: Vec<(String, GetObjectOptions)>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let runtime = self.get_runtime();
-        let len = keys.len();
-        let mut handles = Vec::with_capacity(len);
-        for (key, opts) in keys {
+        let get_object = |key: String, opts: GetObjectOptions| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
-            handles.push(runtime.spawn(async move {
-                fs.get_object(full_key, key.clone(), opts)
-                    .await
-                    .map_err(|err| format!("put {} failed {:?}", &key, err))
-                    .map(|data| (key.clone(), data))
-            }));
-        }
-
-        let mut objects = vec![];
-        let mut errs = vec![];
-        for res in runtime.block_on(futures::future::join_all(handles)) {
-            match res.unwrap() {
-                Ok((key, data)) => {
-                    objects.push((key, data));
-                }
-                Err(err) => {
-                    errs.push(err);
+            async move {
+                match fs.get_object(full_key, key.clone(), opts).await {
+                    Ok(data) => Ok((key, data)),
+                    Err(err) => Err(format!("put {} failed {:?}", &key, err)),
                 }
             }
+        };
+
+        let runtime = self.get_runtime();
+        if keys.len() == 1 {
+            let mut keys = keys;
+            let (key, opts) = keys.pop().unwrap();
+            let res = runtime.block_on(get_object(key, opts))?;
+            return Ok(vec![res]);
         }
-        if !errs.is_empty() {
-            return Err(format!("{:?}", errs));
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (key, opts) in keys {
+            join_set.spawn_on(get_object(key, opts), runtime.handle());
         }
-        Ok(objects)
+
+        runtime.block_on(async move {
+            let mut objects: Vec<(String, Bytes)> = vec![];
+            while let Some(res) = join_set.join_next().await {
+                objects.push(res.expect("task panic")?);
+            }
+            Ok(objects)
+        })
     }
 
     fn list_objects(
@@ -1200,29 +1230,11 @@ impl Debug for Response {
     }
 }
 
-/// Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range
-///
-/// Examples:
-///
-/// - bytes 0-499/1234
-/// - bytes 42-1233/*
-/// - bytes */1234 (when response with 416 Range Not Satisfiable)
-fn parse_content_range<S: AsRef<str>>(content_range: Option<S>) -> Option<u64> {
-    let content_range = content_range?;
-    let content_range = content_range.as_ref();
-    if content_range.starts_with("bytes ") {
-        let parts: Vec<&str> = content_range.split('/').collect();
-        if parts.len() == 2 {
-            return parts[1].parse::<u64>().ok();
-        }
-    }
-    None
-}
-
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::str;
 
+    use http::header;
     use rusoto_mock::{
         MockCredentialsProvider, MockRequestDispatcher, MultipleMockRequestDispatcher,
     };
@@ -1235,6 +1247,10 @@ pub mod test_util {
             MultipleMockRequestDispatcher::new(vec![
                 MockRequestDispatcher::with_status(200),
                 MockRequestDispatcher::with_status(200)
+                    .with_header(
+                        header::CONTENT_LENGTH.as_str(),
+                        &file_data.len().to_string(),
+                    )
                     .with_body(str::from_utf8(file_data).unwrap()),
                 MockRequestDispatcher::with_status(200),
                 MockRequestDispatcher::with_status(200),
@@ -1463,20 +1479,5 @@ mod tests {
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
         );
-    }
-
-    #[test]
-    fn test_parse_content_range() {
-        let cases = [
-            (None, None),
-            (Some(""), None),
-            (Some("bytes"), None),
-            (Some("bytes 0-499/1234"), Some(1234)),
-            (Some("bytes 42-1233/*"), None),
-            (Some("bytes */1234"), Some(1234)),
-        ];
-        for (content_range, expected) in cases {
-            assert_eq!(parse_content_range(content_range), expected);
-        }
     }
 }

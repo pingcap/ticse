@@ -29,7 +29,7 @@ use tikv_util::{
 use crate::{load::wal_exists, write_batch::PeerBatch, *};
 
 // WAL file will be rotated and overwritten on every `EPOCH_ROTATE_LEN` epoches.
-pub(crate) const EPOCH_ROTATE_LEN: u32 = 4;
+pub const EPOCH_ROTATE_LEN: u32 = 4;
 pub(crate) const EPOCH_SNAPSHOT_LEN: u32 = 8;
 
 pub const BATCH_HEADER_SIZE: usize = 4 /* epoch_id */ + 4 /* checksum */ + 4 /* batch_len */;
@@ -292,7 +292,6 @@ pub(crate) struct WalWriter {
     // batch_buf is unformatted data.
     batch_buf: DmaBuffer,
     compression_threshold: usize,
-    next_day: chrono::DateTime<chrono::Utc>,
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
@@ -325,7 +324,6 @@ impl WalWriter {
             buf,
             batch_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
             compression_threshold,
-            next_day: chrono::Utc::now() + chrono::Duration::days(1),
             file_off: 0,
             compacted_epoch,
             writer_type,
@@ -487,10 +485,8 @@ impl WalWriter {
     }
 
     fn should_rotate(&self) -> bool {
-        // Force rotation at least once a day
-        let force_rotation = chrono::Utc::now().gt(&self.next_day);
         let current_size = self.buf.len() + self.file_off as usize;
-        (current_size > self.wal_size || force_rotation) && self.writer_type != WriterType::Async
+        current_size > self.wal_size && self.writer_type != WriterType::Async
     }
 
     // If the current epoch id is 5, the rotated epoch id is 6, it would overwrite
@@ -520,7 +516,6 @@ impl WalWriter {
     pub(crate) fn rotate(&mut self) -> Result<()> {
         let timer = Instant::now_coarse();
         self.open_file(self.epoch_id + 1, 0)?;
-        self.next_day = chrono::Utc::now() + chrono::Duration::days(1);
         ENGINE_ROTATE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(())
     }
@@ -827,7 +822,7 @@ impl DoubleWriterWorker {
 }
 
 fn write_batch_size(wb: &[PeerBatch]) -> usize {
-    wb.iter().map(|b| b.raft_logs_encoded_len).sum()
+    wb.iter().map(|b| b.encoded_len()).sum()
 }
 
 #[cfg(test)]

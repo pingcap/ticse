@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_columnar;
+mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
 mod test_storage_class;
@@ -1434,7 +1435,7 @@ fn new_test_options(
     };
     info!("MIN_BLOB_SIZE={}", min_blob_size);
     let mut opts = Options::default();
-    opts.local_dir = path.as_ref().to_path_buf();
+    opts.local_dirs = vec![path.as_ref().to_path_buf()];
     opts.base_size = 64 << 10;
     opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 8 << 10;
@@ -1446,6 +1447,7 @@ fn new_test_options(
     opts.blob_table_build_options.min_blob_size = min_blob_size;
     opts.max_del_range_delay = Duration::from_secs(1);
     opts.read_columnar = true;
+    opts.gc_lock_extra_cf = true;
     opts
 }
 

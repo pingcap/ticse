@@ -132,7 +132,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         .get_runtime()
         .block_on(config.security.new_master_key());
     let txn_chunk_manager = TxnChunkManager::new(
-        None,
+        vec![],
         s3fs.clone(),
         BlockCache::None,
         None,
@@ -562,6 +562,7 @@ impl BackupReader {
             master_key,
             block_cache: BlockCache::None,
             vector_index_cache: None,
+            columnar_file_cache: None,
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
