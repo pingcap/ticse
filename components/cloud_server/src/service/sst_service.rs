@@ -212,18 +212,29 @@ where
             }
 
             let (cb, future) = paired_future_callback();
-            router.send_command(cmd, Callback::write(cb));
-            let mut res = future.await.map_err(Error::from)?;
-            let mut header = res.response.take_header();
-            if header.has_error() {
-                pb_error_inc(label, header.get_error());
-                resp.set_error(header.take_error());
-            } else {
+            // Try to delete SST files earlier to reduce disk usage.
+            // Current behavior:
+            // - The ingest raft command triggers an additional "change set" raft command
+            //   during the propose phase.
+            // - The ingest command itself does not invoke its propose callback; instead, it
+            //   passes the callback to the "change set" command.
+            // Effect:
+            // - This makes SST files live longer than expected
+            // - However, compared with the previous implementation(delete after apply
+            //   callback), the files are still deleted earlier overall.
+            let proposed_cb = Box::new(move || {
                 for sst in ssts.iter() {
                     if let Err(e) = importer.delete(sst) {
                         warn!("Fail to clean ingested sst file {:?}, err {:?}", sst, e);
                     }
                 }
+            });
+            router.send_command(cmd, Callback::write_ext(cb, Some(proposed_cb), None));
+            let mut res = future.await.map_err(Error::from)?;
+            let mut header = res.response.take_header();
+            if header.has_error() {
+                pb_error_inc(label, header.get_error());
+                resp.set_error(header.take_error());
             }
             Ok(resp)
         }
