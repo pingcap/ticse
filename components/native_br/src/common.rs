@@ -4,7 +4,8 @@ use std::{
     fmt::{self, Formatter},
     fs,
     fs::OpenOptions,
-    io::Write,
+    io,
+    io::BufWriter,
     ops,
     path::{Path, PathBuf},
     sync::{
@@ -1332,14 +1333,23 @@ impl ops::DerefMut for TempLocalObject {
 
 impl Drop for TempLocalObject {
     fn drop(&mut self) {
-        // TODO:
-        // let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(self.path.as_ref());
     }
 }
 
 impl From<LocalObject> for TempLocalObject {
     fn from(object: LocalObject) -> Self {
         Self { object }
+    }
+}
+
+impl io::Write for TempLocalObject {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.object.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.object.flush()
     }
 }
 
@@ -1368,7 +1378,7 @@ where
         let path = dir.join(meta_key.replace('/', "_"));
         let dfs = dfs.clone();
         async move {
-            let mut file = box_try!(
+            let file = box_try!(
                 OpenOptions::new()
                     .create(true)
                     .truncate(true)
@@ -1376,19 +1386,21 @@ where
                     .read(true)
                     .open(&path)
             );
+            // To remove the cache file on error.
+            let obj = LocalObject {
+                file: Arc::new(file),
+                path: Arc::new(path),
+                len: 0,
+            };
+            let temp_obj = TempLocalObject::from(obj);
+            let mut writer = BufWriter::new(temp_obj);
             match dfs
-                .get_object_to_writer(full_key, meta_key, opts, &mut file)
+                .get_object_to_writer(full_key, meta_key, opts, &mut writer)
                 .await
             {
                 Ok(len) => {
-                    box_try!(file.flush());
-                    let obj = LocalObject {
-                        file: Arc::new(file),
-                        path: Arc::new(path),
-                        len,
-                    };
-                    // To remove the cache file on error.
-                    let temp_obj = TempLocalObject::from(obj);
+                    let mut temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
+                    temp_obj.len = len;
                     Ok((meta, temp_obj))
                 }
                 Err(err) => Err(Error::DfsError(err)),
