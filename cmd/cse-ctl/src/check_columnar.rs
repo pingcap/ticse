@@ -41,7 +41,12 @@ const CHECK_RESULT_FILE: &str = "check_columnar_result.txt";
 // This command is used to check the pk column loss in columnar files.
 // See https://github.com/tidbcloud/cloud-storage-engine/pull/3210 for more details.
 const CHECK_TYPE_PK_COLUMN: &str = "check-pk-column";
+// This command is used to check the multiple table orders and overlap in
+// columnar files.
 const CHECK_TYPE_MUL_TABLE_ORDERS: &str = "check-mul-table-orders";
+// This command is used to check the shards has multiple files in level 2.
+// See https://github.com/tidbcloud/cloud-storage-engine/pull/3561 for more details.
+const CHECK_TYPE_MUL_L2_FILES: &str = "check-mul-l2-files";
 
 #[derive(Args)]
 pub struct CheckColumnarArgs {
@@ -381,9 +386,13 @@ async fn check_columnar_for_shard(
             check_pk_column(&snap, &schema_file, shard).await
         }
         CHECK_TYPE_MUL_TABLE_ORDERS => check_mul_table_orders(&snap),
+        CHECK_TYPE_MUL_L2_FILES => check_mul_l2_files(&snap),
         _ => Err(format!(
-            "invalid check type: {}, available types: {}, {}",
-            config.check_type, CHECK_TYPE_PK_COLUMN, CHECK_TYPE_MUL_TABLE_ORDERS
+            "invalid check type: {}, available types: {}, {}, {}",
+            config.check_type,
+            CHECK_TYPE_PK_COLUMN,
+            CHECK_TYPE_MUL_TABLE_ORDERS,
+            CHECK_TYPE_MUL_L2_FILES
         )),
     }
 }
@@ -502,6 +511,16 @@ fn check_mul_table_orders(snap: &SnapAccess) -> Result<bool, String> {
         last_file_id = file.id();
     }
     Ok(true)
+}
+
+fn check_mul_l2_files(snap: &SnapAccess) -> Result<bool, String> {
+    let columnar_files = snap.get_columnar_levels();
+    let col_file_count_in_l2 = columnar_files
+        .iter()
+        .filter(|(_, level)| *level == 2)
+        .count();
+    // Return false if there are multiple files in level 2.
+    Ok(col_file_count_in_l2 <= 1)
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
