@@ -190,7 +190,7 @@ async fn check_columnar(
                 security_mgr.clone(),
                 txn_chunk_manager.clone(),
                 ia_mgr.clone(),
-                &config,
+                config,
                 &master_key,
                 shard,
                 &stores,
@@ -381,12 +381,10 @@ async fn check_columnar_for_shard(
             check_pk_column(&snap, &schema_file, shard).await
         }
         CHECK_TYPE_MUL_TABLE_ORDERS => check_mul_table_orders(&snap),
-        _ => {
-            return Err(format!(
-                "invalid check type: {}, available types: {}, {}",
-                config.check_type, CHECK_TYPE_PK_COLUMN, CHECK_TYPE_MUL_TABLE_ORDERS
-            ));
-        }
+        _ => Err(format!(
+            "invalid check type: {}, available types: {}, {}",
+            config.check_type, CHECK_TYPE_PK_COLUMN, CHECK_TYPE_MUL_TABLE_ORDERS
+        )),
     }
 }
 
