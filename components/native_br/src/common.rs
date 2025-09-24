@@ -14,7 +14,7 @@ use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};
 use collections::HashMap;
-use engine_traits::{GetObjectOptions, ObjectStorage, ObjectStorageV2};
+use engine_traits::{GetObjectOptions, ObjectStorage};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use futures::TryStreamExt;
 use grpcio::EnvBuilder;
@@ -401,7 +401,7 @@ pub struct ReplayWalLogsContext<'a> {
     pub complete_wal_chunks: bool,
     pub full_restore: bool,
     pub fetch_wal_timeout: Duration,
-    // tmporary download wal file and wait for replayed
+    // temporary download wal file and wait for replayed
     pub tmp_path: Option<PathBuf>,
 }
 

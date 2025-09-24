@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage, ObjectStorageV2};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::{Stream, StreamExt};
@@ -1245,35 +1245,8 @@ impl S3FsCore {
         }
     }
 }
+
 #[async_trait]
-impl ObjectStorageV2 for S3Fs {
-    async fn download_objects(
-        &self,
-        items: Vec<(String, GetObjectOptions)>,
-        concurrency: usize,
-        dest_dir: impl AsRef<Path> + Send + Sync + 'static,
-    ) -> std::pin::Pin<Box<dyn Stream<Item = Result<(String, PathBuf), String>> + Send>> {
-        let s3fs = self.clone();
-
-        let s = futures::stream::iter(items.into_iter().map(move |(key, _)| {
-            let s3fs = s3fs.clone();
-            let full_key = format!("{}/{}", s3fs.prefix, key);
-            let dest_path = dest_dir.as_ref().join(&s3fs.bucket).join(&full_key);
-            let dest_path_str = dest_path.to_string_lossy().into_owned();
-
-            async move {
-                match s3fs.download_object(&full_key, &dest_path_str).await {
-                    Ok(_) => Ok((key, dest_path)),
-                    Err(err) => Err(err),
-                }
-                .map_err(|err| format!("downloads {} objects failed {:?}", dest_path_str, err))
-            }
-        }))
-        .buffer_unordered(concurrency.max(1));
-        Box::pin(s)
-    }
-}
-
 impl ObjectStorage for S3Fs {
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
         let put_object = |key: String, data: Bytes| {
@@ -1369,6 +1342,32 @@ impl ObjectStorage for S3Fs {
             .block_on(self.list(start_after, prefix, max_keys))
             .map(|v| (v.0, v.2))
             .map_err(|err| format!("list failed {:?}", err))
+    }
+
+    async fn download_objects(
+        &self,
+        items: Vec<(String, GetObjectOptions)>,
+        concurrency: usize,
+        dest_dir: PathBuf,
+    ) -> std::pin::Pin<Box<dyn Stream<Item = Result<(String, PathBuf), String>> + Send>> {
+        let s3fs = self.clone();
+
+        let s = futures::stream::iter(items.into_iter().map(move |(key, _)| {
+            let s3fs = s3fs.clone();
+            let full_key = format!("{}/{}", s3fs.prefix, key);
+            let dest_path = dest_dir.join(&s3fs.bucket).join(&full_key);
+            let dest_path_str = dest_path.to_string_lossy().into_owned();
+
+            async move {
+                match s3fs.download_object(&full_key, &dest_path_str).await {
+                    Ok(_) => Ok((key, dest_path)),
+                    Err(err) => Err(err),
+                }
+                .map_err(|err| format!("downloads {} objects failed {:?}", dest_path_str, err))
+            }
+        }))
+        .buffer_unordered(concurrency.max(1));
+        Box::pin(s)
     }
 }
 

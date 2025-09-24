@@ -97,6 +97,7 @@ pub struct ListObjectContent {
     pub size: u64, // in bytes.
 }
 
+#[async_trait]
 pub trait ObjectStorage: Sync + Send {
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String>;
     fn get_objects(
@@ -109,15 +110,12 @@ pub trait ObjectStorage: Sync + Send {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String>;
-}
 
-#[async_trait]
-pub trait ObjectStorageV2: Sync + Send {
     async fn download_objects(
         &self,
         items: Vec<(String, GetObjectOptions)>,
         concurrency: usize,
-        dest_dir: impl AsRef<std::path::Path> + Send + Sync + 'static,
+        dest_dir: std::path::PathBuf,
     ) -> std::pin::Pin<
         Box<dyn Stream<Item = std::result::Result<(String, std::path::PathBuf), String>> + Send>,
     >;
