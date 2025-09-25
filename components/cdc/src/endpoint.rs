@@ -901,6 +901,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
         let size = multi.iter().map(|b| b.size()).sum();
         self.sink_memory_quota.free(size);
+        CDC_MEMORY_QUOTA.with_label_values(&["multi-batch"]).sub(size as i64);
+
         let mut statistics = Statistics::default();
         for batch in multi {
             let region_id = batch.region_id;
@@ -1107,26 +1109,76 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 regions,
                 min_ts,
                 current_ts,
-            } => self.on_min_ts(regions, min_ts, current_ts),
+            } => {
+                let now = Instant::now_coarse();
+                self.on_min_ts(regions, min_ts, current_ts);
+                CDC_HANDLED_TASKS_COUNT.with_label_values(&["min-ts"]).inc();
+                CDC_TASKS_HANDLING_DURATION.with_label_values(&["min-ts"])
+                    .observe(now.saturating_elapsed_secs());
+            },
             Task::Register {
                 request,
                 downstream,
-            } => self.on_register(request, downstream),
+            } => {
+                let now = Instant::now_coarse();
+                self.on_register(request, downstream);
+                CDC_HANDLED_TASKS_COUNT.with_label_values(&["register"]).inc();
+                CDC_TASKS_HANDLING_DURATION.with_label_values(&["register"])
+                    .observe(now.saturating_elapsed_secs());
+            },
             Task::FinishScanLocks {
                 observe_id,
                 region,
                 locks,
-            } => self.finish_scan_locks(observe_id, region, locks),
-            Task::Deregister(deregister) => self.on_deregister(deregister),
+            } => {
+                let now = Instant::now_coarse();
+                self.finish_scan_locks(observe_id, region, locks);
+                CDC_HANDLED_TASKS_COUNT
+                    .with_label_values(&["finish-scan-locks"])
+                    .inc();
+                CDC_TASKS_HANDLING_DURATION
+                    .with_label_values(&["finish-scan-locks"])
+                    .observe(now.saturating_elapsed_secs());
+            },
+            Task::Deregister(deregister) => {
+                let now = Instant::now_coarse();
+                self.on_deregister(deregister);
+                CDC_HANDLED_TASKS_COUNT.with_label_values(&["deregister"]).inc();
+                CDC_TASKS_HANDLING_DURATION.with_label_values(&["deregister"])
+                    .observe(now.saturating_elapsed_secs());
+            },
             Task::MultiBatch {
                 multi,
                 old_value_cb,
-            } => self.on_multi_batch(multi, old_value_cb),
-            Task::OpenConn { conn } => self.on_open_conn(conn),
+            } => {
+                let now = Instant::now_coarse();
+                self.on_multi_batch(multi, old_value_cb);
+                CDC_HANDLED_TASKS_COUNT.with_label_values(&["multi-batch"]).inc();
+                CDC_TASKS_HANDLING_DURATION
+                    .with_label_values(&["multi-batch"])
+                    .observe(now.saturating_elapsed_secs());
+            },
+            Task::OpenConn { conn } => {
+                let now = Instant::now_coarse();
+                self.on_open_conn(conn);
+                CDC_HANDLED_TASKS_COUNT.with_label_values(&["open-conn"]).inc();
+                CDC_TASKS_HANDLING_DURATION
+                    .with_label_values(&["open-conn"])
+                    .observe(now.saturating_elapsed_secs());
+            },
             Task::RegisterMinTsEvent {
                 leader_resolver,
                 event_time,
-            } => self.register_min_ts_event(leader_resolver, event_time),
+            } => {
+                let now = Instant::now_coarse();
+                self.register_min_ts_event(leader_resolver, event_time);
+                CDC_HANDLED_TASKS_COUNT
+                    .with_label_values(&["register-min-ts-event"])
+                    .inc();
+                CDC_TASKS_HANDLING_DURATION
+                    .with_label_values(&["register-min-ts-event"])
+                    .observe(now.saturating_elapsed_secs());
+            },
             Task::InitDownstream {
                 region_id,
                 observe_id,
@@ -1137,6 +1189,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 incremental_scan_barrier,
                 cb,
             } => {
+                let now = Instant::now_coarse();
                 match self.capture_regions.get_mut(&region_id) {
                     Some(delegate) if delegate.handle.id == observe_id => {
                         if delegate.init_lock_tracker() {
@@ -1165,13 +1218,23 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                         "downstream_id" => ?downstream_id);
                 }
                 cb();
+                CDC_HANDLED_TASKS_COUNT.with_label_values(&["init-downstream"]).inc();
+                CDC_TASKS_HANDLING_DURATION
+                    .with_label_values(&["init-downstream"])
+                    .observe(now.saturating_elapsed_secs());
             }
             Task::TxnExtra(txn_extra) => {
+                let now = Instant::now_coarse();
                 let size = txn_extra.size();
                 for (k, v) in txn_extra.old_values {
                     self.old_value_cache.insert(k, v);
                 }
                 self.sink_memory_quota.free(size);
+                CDC_MEMORY_QUOTA.with_label_values(&["txn-extra"]).sub(size as i64);
+                CDC_HANDLED_TASKS_COUNT.with_label_values(&["txn-extra"]).inc();
+                CDC_TASKS_HANDLING_DURATION
+                    .with_label_values(&["txn-extra"])
+                    .observe(now.saturating_elapsed_secs());
             }
             Task::Validate(validate) => match validate {
                 Validate::Region(region_id, validate) => {
@@ -1247,16 +1310,11 @@ impl TxnExtraScheduler for CdcTxnExtraScheduler {
         let size = txn_extra.size();
         if let Err(e) = self.memory_quota.alloc(size) {
             CDC_DROP_TXN_EXTRA_TASKS_COUNT.inc();
-            debug!("cdc schedule txn extra failed on alloc memory quota";
+            warn!("cdc schedule txn extra failed on alloc memory quota";
                 "in_use" => self.memory_quota.in_use(), "err" => ?e);
             return;
         }
-
-        let count = txn_extra.old_values.len();
-        if count > 0 {
-            let key = txn_extra.old_values.keys().next().unwrap();
-            info!("cdc schedule txn extra"; "key" => ?key, "count" => count, "size" => size, "in_use" => self.memory_quota.in_use());
-        }
+        CDC_MEMORY_QUOTA.with_label_values(&["txn-extra"]).add(size as i64);
         if let Err(e) = self.scheduler.schedule(Task::TxnExtra(txn_extra)) {
             error!("cdc schedule txn extra failed"; "err" => ?e);
         }

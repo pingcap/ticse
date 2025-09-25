@@ -15,6 +15,7 @@ use crate::{
     old_value::{self, OldValueCache},
     Error as CdcError,
 };
+use crate::metrics::CDC_MEMORY_QUOTA;
 
 /// An Observer for CDC.
 ///
@@ -129,6 +130,8 @@ impl CmdObserver<kvengine::Engine> for CdcObserver {
 
         let size = cmd_batches.iter().map(|b| b.size()).sum();
         self.memory_quota.alloc_force(size);
+
+        CDC_MEMORY_QUOTA.with_label_values(&["multi-batch"]).add(size as i64);
         if let Err(e) = self.sched.schedule(Task::MultiBatch {
             multi: cmd_batches,
             old_value_cb: Box::new(get_old_value),

@@ -311,6 +311,7 @@ impl Sink {
         };
         if bytes != 0 {
             self.memory_quota.alloc(bytes)?;
+            CDC_MEMORY_QUOTA.with_label_values(&["unbound-send"]).add(bytes as i64);
         }
         let ob_event = ObservedEvent::new(Instant::now_coarse(), observed_event, bytes);
         match self.unbounded_sender.unbounded_send(ob_event) {
@@ -318,6 +319,7 @@ impl Sink {
             Err(e) => {
                 // Free quota if send fails.
                 self.memory_quota.free(bytes);
+                CDC_MEMORY_QUOTA.with_label_values(&["unbound-send"]).sub(bytes as i64);
                 Err(SendError::from(e))
             }
         }
@@ -336,6 +338,7 @@ impl Sink {
             total_bytes += bytes;
         }
         self.memory_quota.alloc(total_bytes as _)?;
+        CDC_MEMORY_QUOTA.with_label_values(&["send-all"]).add(total_bytes as i64);
 
         let now = Instant::now_coarse();
         for event in scaned_events {
@@ -344,12 +347,14 @@ impl Sink {
             if let Err(e) = self.bounded_sender.feed(sc_event).await {
                 // Free quota if send fails.
                 self.memory_quota.free(total_bytes as _);
+                CDC_MEMORY_QUOTA.with_label_values(&["send-all"]).sub(total_bytes as i64);
                 return Err(SendError::from(e));
             }
         }
         if let Err(e) = self.bounded_sender.flush().await {
             // Free quota if send fails.
             self.memory_quota.free(total_bytes as _);
+            CDC_MEMORY_QUOTA.with_label_values(&["send-all"]).sub(total_bytes as i64);
             return Err(SendError::from(e));
         }
         Ok(())
@@ -365,8 +370,12 @@ pub struct Drain {
 
 impl<'a> Drain {
     pub fn drain(&'a mut self) -> impl Stream<Item = (CdcEvent, usize)> + 'a {
-        let observed = (&mut self.unbounded_receiver).map(|x| (x.created, x.event, x.size));
+        let observed = (&mut self.unbounded_receiver).map(|x| {
+            CDC_MEMORY_QUOTA.with_label_values(&["unbound-send"]).add(x.size as i64);
+            (x.created, x.event, x.size)
+        });
         let scaned = (&mut self.bounded_receiver).filter_map(|x| {
+            CDC_MEMORY_QUOTA.with_label_values(&["send-all"]).add(x.size as i64);
             if x.truncated.load(Ordering::Acquire) {
                 self.memory_quota.free(x.size as _);
                 return futures::future::ready(None);

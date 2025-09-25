@@ -72,6 +72,20 @@ make_auto_flush_static_metric! {
 }
 
 lazy_static! {
+    pub static ref CDC_HANDLED_TASKS_COUNT: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_handled_tasks",
+        "Total number of handled tasks in CDC",
+        &["type"]
+    ).unwrap();
+
+    pub static ref CDC_TASKS_HANDLING_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_cdc_task_handling_duration_seconds",
+        "Bucketed histogram of CDC task handling duration",
+        &["type"],
+        exponential_buckets(0.001, 2.0, 24).unwrap()
+    ).unwrap();
+
+
     pub static ref CDC_RESOLVED_TS_GAP_HISTOGRAM: Histogram = register_histogram!(
         "tikv_cdc_resolved_ts_gap_seconds",
         "Bucketed histogram of the gap between cdc resolved ts and current tso",
@@ -154,6 +168,13 @@ lazy_static! {
         "Total bytes of memory used in CDC sink"
     )
     .unwrap();
+
+    pub static ref CDC_MEMORY_QUOTA: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_memory_quota",
+        "Memory quota usage in bytes for each component",
+        &["type"]
+    ).unwrap();
+
     pub static ref CDC_SINK_CAP: IntGauge = register_int_gauge!(
         "tikv_cdc_sink_memory_capacity",
         "Capacity of CDC sink capacity in bytes"
