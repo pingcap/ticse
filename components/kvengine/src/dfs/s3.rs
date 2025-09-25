@@ -281,6 +281,7 @@ impl S3FsCore {
         (rusoto_s3c, aws_s3c, hostname, virtual_host)
     }
 
+    #[inline]
     fn new_with_runtime_and_s3_client(
         runtime: Arc<tokio::runtime::Runtime>,
         rusoto_s3c: rusoto_core::Client,
