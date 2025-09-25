@@ -114,6 +114,12 @@ impl ReadLimiter {
         if !self.get_enabled() {
             return;
         }
+        if req_speed_limit.unwrap_or_default().is_infinite()
+            && bytes_speed_limit.unwrap_or_default().is_infinite()
+        {
+            self.remove_limiter(keyspace_id);
+            return;
+        }
         self.keyspace_limiters
             .entry(keyspace_id)
             .and_modify(|(ts, keyspace_read_limiter)| {

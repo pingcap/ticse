@@ -119,7 +119,7 @@ impl ReadSubscriberData {
                 for (keyspace_id, bytes, _) in keyspace_usages.iter() {
                     ACTIVE_KEYSPACE_READ_BYTES
                         .with_label_values(&[&keyspace_id.to_string()])
-                        .inc_by(*bytes);
+                        .set(*bytes as i64);
                     active_bytes += *bytes;
                     active_pos += 1;
                     if active_bytes > active_quota_read_bytes {
@@ -162,12 +162,19 @@ impl ReadSubscriberData {
                     if idx > active_pos {
                         break;
                     }
-                    let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
-                        + keyspace_read_bytes_quota as f64 * (1.0 - self.config.smoothing_factor))
-                        / window_secs;
-                    let qps = *qps as f64 * factor;
-                    target_bytes =
-                        target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
+                    let (qps, target_bytes) = if *bytes > keyspace_read_bytes_quota {
+                        let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
+                            + keyspace_read_bytes_quota as f64
+                                * (1.0 - self.config.smoothing_factor))
+                            / window_secs;
+
+                        let qps = *qps as f64 * factor;
+                        target_bytes =
+                            target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
+                        (qps, target_bytes)
+                    } else {
+                        (f64::INFINITY, f64::INFINITY)
+                    };
                     info!(
                         "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
                         keyspace_id, qps, target_bytes

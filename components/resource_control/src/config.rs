@@ -53,7 +53,7 @@ impl Default for Config {
             debug: false,
             window_size: ReadableDuration::minutes(1),
             stats_interval: ReadableDuration::secs(1),
-            limiter_timeout: ReadableDuration::secs(5),
+            limiter_timeout: ReadableDuration::secs(2),
             limiter_stats_interval: ReadableDuration::secs(1),
             smoothing_factor: 0.9,
             active_quota_ratio: 0.8,
