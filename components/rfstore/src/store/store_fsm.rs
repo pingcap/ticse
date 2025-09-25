@@ -2016,14 +2016,14 @@ impl<'a> StoreMsgHandler<'a> {
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
-        if let Some(source_read_progress) = self
+        let source_read_progress = self
             .ctx
             .store_meta
             .lock()
             .unwrap()
             .region_read_progress
-            .remove(&source.get_id())
-        {
+            .remove(&source.get_id());
+        if let Some(source_read_progress) = source_read_progress {
             peer_fsm.peer.read_progress.merge_safe_ts(
                 source_read_progress.safe_ts(),
                 merge_index,
