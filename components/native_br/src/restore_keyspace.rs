@@ -1455,10 +1455,13 @@ impl BackupCluster {
     // Should be called after load_shard and before setup_kv_engine.
     pub fn check_all_shard_files(&mut self) -> Result<()> {
         let files = self.get_all_shard_files(None, None);
-        let (files_need_archive, files_need_reset_columnar) = files
-            .into_iter()
-            .partition(|file| Self::is_file_type_need_archive(file.ftype));
-        let not_found_files = get_not_found_files(&self.dfs, files_need_archive)?;
+        let mut not_found_files = get_not_found_files(&self.dfs, files)?;
+        let files_need_reset_columnar = not_found_files
+            .iter()
+            .filter(|f| !Self::is_file_type_need_archive(f.ftype))
+            .map(|f| f.shard_id)
+            .collect::<HashSet<_>>();
+        not_found_files.retain(|f| !files_need_reset_columnar.contains(&f.shard_id));
         if let Some(archive_reader) = &self.archive_reader {
             archive_reader.restore_files(not_found_files)?;
         }
@@ -1467,16 +1470,7 @@ impl BackupCluster {
             self.tag(),
             files_need_reset_columnar
         );
-        self.shards_need_reset_columnar = files_need_reset_columnar
-            .into_iter()
-            .filter_map(|file| {
-                if file.shard_id > 0 {
-                    Some(file.shard_id)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        self.shards_need_reset_columnar = files_need_reset_columnar;
         Ok(())
     }
 
