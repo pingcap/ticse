@@ -40,6 +40,7 @@ ADDITIONAL_GROUPBY = "$additional_groupby"
 OPTIONAL_QUANTILE = "optional_quantile"
 OPTIONAL_QUANTILE_INPUT = "$" + OPTIONAL_QUANTILE
 
+# Used in skip_default_instance_selector. match instance or worker_instance default label selector.
 _INSTANCE_OR_WORKER_RE = re.compile(
     r'^\s*instance\s*(=~|=|!=|!~)\s*"\s*\$\{?(instance|worker_instance)(?::regex)?\}?\s*"\s*$'
 )
