@@ -985,13 +985,8 @@ impl ReplicationWorker {
                 return Err(box_err!("{}", err_str));
             }
             let end_off = start_off + data.len() as u64;
-            self.merged_engine.update_wal(
-                store_id,
-                epoch,
-                start_off,
-                end_off,
-                Box::new(data.reader()),
-            )?;
+            self.merged_engine
+                .update_wal(store_id, epoch, start_off, end_off, data.reader())?;
             let rotate = if epoch < target.epoch {
                 debug_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
                 true
@@ -1034,7 +1029,7 @@ impl ReplicationWorker {
             .update_wal(store_id, epoch_id, start_off, end_off, reader)?;
         let rotate = end_off == wal_data.len();
         if rotate {
-            self.wal_cache.clear_cache(store_id);
+            self.wal_cache.remove_cache(store_id);
             self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
         }
         Ok(rotate)

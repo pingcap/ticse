@@ -195,7 +195,7 @@ impl WalCache {
         self.inner.insert(store_id, Some((epoch, wal_data)));
     }
 
-    pub(crate) fn clear_cache(&mut self, store_id: u64) {
+    pub(crate) fn remove_cache(&mut self, store_id: u64) {
         if let Some(entry) = self.inner.get_mut(&store_id) {
             entry.take();
         }
