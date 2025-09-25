@@ -165,9 +165,7 @@ impl PeerBatch {
         self.truncated_idx = idx;
     }
 
-    pub fn append_raft_log(&mut self, op: RaftLogOp) -> i64 /* delta_encoded_len */ {
-        let origin_encoded_len = self.raft_logs_encoded_len as i64;
-
+    pub fn append_raft_log(&mut self, op: RaftLogOp) {
         debug_assert!(
             self.meta.truncated_idx < op.index,
             "{} {}",
