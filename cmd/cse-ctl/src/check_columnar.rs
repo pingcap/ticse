@@ -715,7 +715,7 @@ async fn read_from_sstable(snap: &SnapAccess, read_ts: u64, table_id: i64) -> Re
         &[]
     };
     let end_common_handle = if table_id == shard_end_table_id {
-        decode_common_handle(&inner_end).unwrap_or(&GLOBAL_COMMON_HANDLE_END)
+        decode_common_handle(&inner_end).unwrap_or(GLOBAL_COMMON_HANDLE_END)
     } else {
         &GLOBAL_COMMON_HANDLE_END
     };
@@ -736,7 +736,7 @@ async fn read_from_sstable(snap: &SnapAccess, read_ts: u64, table_id: i64) -> Re
 
     if is_common_handle {
         mvcc_reader
-            .set_handle_range(&start_common_handle, &end_common_handle)
+            .set_handle_range(start_common_handle, end_common_handle)
             .await
             .unwrap();
     } else {
@@ -774,9 +774,9 @@ async fn read_from_columnar(snap: &SnapAccess, read_ts: u64, table_id: i64) -> R
         &[]
     };
     let end_common_handle = if table_id == shard_end_table_id {
-        decode_common_handle(&inner_end).unwrap_or(&GLOBAL_COMMON_HANDLE_END)
+        decode_common_handle(&inner_end).unwrap_or(GLOBAL_COMMON_HANDLE_END)
     } else {
-        &GLOBAL_COMMON_HANDLE_END
+        GLOBAL_COMMON_HANDLE_END
     };
     let start_int_handle = if table_id == shard_start_table_id {
         decode_int_handle(&inner_start).unwrap_or(i64::MIN)
@@ -797,7 +797,7 @@ async fn read_from_columnar(snap: &SnapAccess, read_ts: u64, table_id: i64) -> R
     let is_common_handle = schema.is_common_handle();
     if is_common_handle {
         columnar_reader
-            .set_handle_range(&start_common_handle, &end_common_handle)
+            .set_handle_range(start_common_handle, end_common_handle)
             .await
             .unwrap();
     } else {
