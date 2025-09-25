@@ -717,7 +717,7 @@ async fn read_from_sstable(snap: &SnapAccess, read_ts: u64, table_id: i64) -> Re
     let end_common_handle = if table_id == shard_end_table_id {
         decode_common_handle(&inner_end).unwrap_or(GLOBAL_COMMON_HANDLE_END)
     } else {
-        &GLOBAL_COMMON_HANDLE_END
+        GLOBAL_COMMON_HANDLE_END
     };
     let start_int_handle = if table_id == shard_start_table_id {
         decode_int_handle(&inner_start).unwrap_or(i64::MIN)
