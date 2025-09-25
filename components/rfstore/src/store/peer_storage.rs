@@ -318,6 +318,7 @@ impl raft::Storage for PeerStorage {
                             "tried_cnt" => current_tried_cnt,
                             "error" => ?e,
                         );
+                        return Err(e);
                     }
                 }
                 // Return incremented tried_cnt for retry
@@ -369,6 +370,7 @@ impl raft::Storage for PeerStorage {
                     let term = self.raft_state.get_hard_state().get_term();
                     let task = ReadTask::FetchLogs {
                         region_id: async_info.region_id,
+                        peer_id: async_info.peer_id,
                         context,
                         low: async_info.low,
                         high: async_info.high,
@@ -390,8 +392,8 @@ impl raft::Storage for PeerStorage {
                         Err(e) => {
                             warn!(
                                 "failed to schedule async read task, falling back to sync";
-                                "region_id" => async_info.region_id,
-                                "peer_id" => self.peer_id,
+                                "peer_id" => async_info.peer_id,
+                                "peer_id" => async_info.peer_id,
                                 "async_info" => %async_info,
                                 "error" => ?e,
                             );

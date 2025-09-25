@@ -12,6 +12,7 @@ use crate::store::peer_storage::RaftlogFetchResult;
 pub enum ReadTask {
     FetchLogs {
         region_id: u64,
+        peer_id: u64,
         context: GetEntriesContext,
         low: u64,
         high: u64,
@@ -26,14 +27,15 @@ impl fmt::Display for ReadTask {
         match self {
             ReadTask::FetchLogs {
                 region_id,
+                peer_id,
                 low,
                 high,
                 ..
             } => {
                 write!(
                     f,
-                    "FetchLogs(region_id={}, range=[{}, {}))",
-                    region_id, low, high
+                    "FetchLogs(region_id={}, peer_id={}, range=[{}, {}))",
+                    region_id, peer_id, low, high
                 )
             }
         }
@@ -81,6 +83,7 @@ where
         match task {
             ReadTask::FetchLogs {
                 region_id,
+                peer_id,
                 low,
                 high,
                 max_size,
@@ -88,9 +91,9 @@ where
                 tried_cnt,
                 term,
             } => {
-                let mut ents = Vec::with_capacity(std::cmp::min((high - low) as usize, 1024));
+                let mut ents = Vec::with_capacity((high - low) as usize);
                 let res = self.raft_engine.fetch_raft_entries_to(
-                    region_id,
+                    peer_id,
                     low,
                     high,
                     Some(max_size),
