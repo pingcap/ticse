@@ -6,12 +6,12 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
+use fail::fail_point;
 use kvengine::{encryption_key_from_shard_properties, ShardMeta};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
 };
-use fail::fail_point;
 use protobuf::Message;
 use raft::{GetEntriesContext, Ready, StorageError};
 use raft_proto::{
@@ -235,7 +235,9 @@ impl raft::Storage for PeerStorage {
                             }
                             fail_point!("on_async_fetch_return");
                             return Ok(fetched_ents);
-                        } else if hit_size_limit && max_size_bytes.map_or(true, |max| max <= res_max_size as usize) {
+                        } else if hit_size_limit
+                            && max_size_bytes.map_or(true, |max| max <= res_max_size as usize)
+                        {
                             // async fetch res doesn't cover [low, high) due to hit size limit
                             if let Some(max_bytes) = max_size_bytes {
                                 if max_bytes < res_max_size as usize {
@@ -254,8 +256,11 @@ impl raft::Storage for PeerStorage {
                             }
                             return Ok(fetched_ents);
                         } else if current_tried_cnt + 1 == MAX_ASYNC_FETCH_TRY_CNT {
-                            // On the last try, attempt hybrid fetch: use what we have + sync fetch remaining
-                            let mut total_size = fetched_ents.iter().fold(0usize, |acc, e| acc + e.compute_size() as usize);
+                            // On the last try, attempt hybrid fetch: use what we have + sync fetch
+                            // remaining
+                            let mut total_size = fetched_ents
+                                .iter()
+                                .fold(0usize, |acc, e| acc + e.compute_size() as usize);
                             if let Some(max_bytes) = max_size_bytes {
                                 if total_size >= max_bytes {
                                     // Already at size limit with what we have
