@@ -436,10 +436,15 @@ impl StoreMeta {
         );
     }
 
-    pub(crate) fn destroy_region(&mut self, region: &Region) {
+    pub(crate) fn destroy_region(&mut self, region: &Region, merged_target: Option<&Region>) {
         self.region_map.remove(region.id);
         self.readers.remove(&region.id);
-        self.region_read_progress.remove(&region.id);
+        // if the region is destroyed due to merge, we remove the region_read_progress
+        // via  StoreMsgHandler::on_commit_merge_result to ensure the read ts
+        // can be properly handle(even though it's not used currently).
+        if !merged_target.is_some() {
+            self.region_read_progress.remove(&region.id);
+        }
     }
 }
 
@@ -1728,7 +1733,7 @@ impl<'a> StoreMsgHandler<'a> {
             .store_meta
             .lock()
             .unwrap()
-            .destroy_region(peer_fsm.peer.region());
+            .destroy_region(peer_fsm.peer.region(), merged_target.as_ref());
 
         // Trigger region change observer
         self.ctx.global.coprocessor_host.on_region_changed(
@@ -2011,25 +2016,29 @@ impl<'a> StoreMsgHandler<'a> {
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
-        let source_read_progress = self
+        if let Some(source_read_progress) = self
             .ctx
             .store_meta
             .lock()
             .unwrap()
             .region_read_progress
             .remove(&source.get_id())
-            .unwrap();
-        peer_fsm.peer.read_progress.merge_safe_ts(
-            source_read_progress.safe_ts(),
-            merge_index,
-            self.ctx
-                .store_meta
-                .lock()
-                .unwrap()
-                .cop_host
-                .as_ref()
-                .unwrap(),
-        );
+        {
+            peer_fsm.peer.read_progress.merge_safe_ts(
+                source_read_progress.safe_ts(),
+                merge_index,
+                self.ctx
+                    .store_meta
+                    .lock()
+                    .unwrap()
+                    .cop_host
+                    .as_ref()
+                    .unwrap(),
+            );
+        } else {
+            warn!("source peer read_progres is missing at on_commit_merge_result, skip handle merge_safe_ts";
+                    "source_peer_id" => source.get_id(), "peer_id" => peer_fsm.peer_id());
+        }
 
         let tag = peer_fsm.peer.tag();
         if is_leader {
