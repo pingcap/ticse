@@ -26,10 +26,10 @@ pub struct Config {
 
     pub allow_fallback_local: bool,
 
-    pub conn_options: ConnOptions,
-
     /// Set to true during recovery for safety.
     pub read_only: bool,
+
+    pub conn_options: ConnOptions,
 }
 
 impl Default for Config {
