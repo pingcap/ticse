@@ -873,6 +873,15 @@ impl Delegate {
             } in &mut entries
             {
                 if !downstream.observed_range.contains_raw_key(&v.key) {
+                    let t = match &v.r_type {
+                        EventLogType::Unknown => "unknown",
+                        EventLogType::Prewrite => "prewrite",
+                        EventLogType::Commit => "commit",
+                        EventLogType::Rollback => "rollback",
+                        EventLogType::Committed => "committed",
+                        EventLogType::Initialized => "initialized",
+                    };
+                    CDC_DROPPED_ENTRY_COUNT.with_label_values(&[t]).inc();
                     continue;
                 }
                 if let Some(read_old_ts) = needs_old_value {

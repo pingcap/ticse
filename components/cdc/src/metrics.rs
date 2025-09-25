@@ -85,6 +85,11 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 24).unwrap()
     ).unwrap();
 
+    pub static ref CDC_DROPPED_ENTRY_COUNT: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_dropped_entry_count",
+        "Total count of dropped entries",
+        &["type"],
+    ).unwrap();
 
     pub static ref CDC_RESOLVED_TS_GAP_HISTOGRAM: Histogram = register_histogram!(
         "tikv_cdc_resolved_ts_gap_seconds",
