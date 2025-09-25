@@ -412,7 +412,6 @@ impl Initializer {
             self.filter_loop,
             &self.observed_range,
         )?;
-        info!("cdc sink incremental scan events"; "events" => ?events);
         if done {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             events.push(CdcEvent::Barrier(Some(cb)));

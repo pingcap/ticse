@@ -442,8 +442,6 @@ impl Delegate {
         }
         self.memory_quota.alloc(alloc_bytes)?;
         CDC_PENDING_BYTES_GAUGE.add(alloc_bytes as _);
-        info!("cdc finish_prepare_lock_tracker alloc memory quota";
-                    "bytes" => alloc_bytes, "in_used" => self.memory_quota.in_use());
         self.lock_tracker = LockTracker::Prepared { region, locks };
         Ok(())
     }
@@ -957,7 +955,6 @@ impl Delegate {
                     let start_ts = TimeStamp::from(row.v.start_ts);
                     row.lock_count_modify = self.pop_lock(key, start_ts)?;
                 }
-                info!("cdc sink write cf"; "row" => ?row.v);
             }
             "lock" => {
                 let lock = Lock::parse(put.get_value()).unwrap();
@@ -975,13 +972,11 @@ impl Delegate {
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
                 let read_old_ts = std::cmp::max(for_update_ts, row.v.start_ts.into());
                 row.needs_old_value = Some(read_old_ts);
-                info!("cdc sink lock cf"; "row" => ?row.v);
             }
             "" | "default" => {
                 let key = Key::from_encoded(put.take_key()).truncate_ts().unwrap();
                 let row = rows.txns_by_key.entry(key).or_default();
                 decode_default(put.take_value(), &mut row.v, &mut row.has_value);
-                info!("cdc sink default cf"; "row" => ?row.v);
             }
             other => panic!("invalid cf {}", other),
         }
