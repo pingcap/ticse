@@ -2016,6 +2016,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
+
         let source_read_progress = self
             .ctx
             .store_meta
@@ -2036,6 +2037,14 @@ impl<'a> StoreMsgHandler<'a> {
                     .unwrap(),
             );
         } else {
+            // NOTE: this can happen if the source peer is destoryed via `on_stale_merge`
+            // path because the source receive the stale raft message from other
+            // peer(already destory) with merget_target when the apply
+            // commit merge is slow on this store.
+
+            // TODO: This may lead to incorrect saft_ts if source region is destory before
+            // this function is called. We must fix this if we are going to use
+            // `saft_ts`.
             warn!("source peer read_progres is missing at on_commit_merge_result, skip handle merge_safe_ts";
                     "source_peer_id" => source.get_id(), "peer_id" => peer_fsm.peer_id());
         }
