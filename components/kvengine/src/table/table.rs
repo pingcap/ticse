@@ -101,6 +101,10 @@ pub trait Iterator: Send {
         self.seek(key);
     }
 
+    fn is_sync(&self) -> bool {
+        true
+    }
+
     fn key(&self) -> InnerKey<'_>;
 
     fn value(&self) -> Value;

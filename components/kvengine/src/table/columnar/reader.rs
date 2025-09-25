@@ -1794,10 +1794,13 @@ impl ColumnarReader for ColumnarRowTableReader {
         } else {
             encode_common_handle_row_key(self.schema.table_id, handle)
         };
-        // TODO:
-        self.iter
-            .seek_async(InnerKey::from_inner_buf(&row_key))
-            .await;
+        if self.iter.is_sync() {
+            self.iter.seek(InnerKey::from_inner_buf(&row_key));
+        } else {
+            self.iter
+                .seek_async(InnerKey::from_inner_buf(&row_key))
+                .await;
+        }
         Ok(())
     }
 
@@ -1849,7 +1852,11 @@ impl ColumnarReader for ColumnarRowTableReader {
                 handle_row_value(self, row_value)?
             };
             read_rows += 1;
-            self.iter.next_all_version_async().await;
+            if self.iter.is_next_version_sync() {
+                self.iter.next_all_version();
+            } else {
+                self.iter.next_all_version_async().await;
+            }
         }
         Ok(read_rows)
     }

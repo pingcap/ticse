@@ -613,6 +613,10 @@ impl table::Iterator for TableIterator {
         }
     }
 
+    fn is_sync(&self) -> bool {
+        self.t.is_sync()
+    }
+
     fn key(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(self.key_buf.chunk())
     }
