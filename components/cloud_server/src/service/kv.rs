@@ -32,6 +32,7 @@ use kvproto::{
     tikvpb::*,
 };
 use log_wrappers::hex_encode;
+use protobuf::Message;
 use rfstore::{
     router::RaftStoreRouter,
     store::{Callback, CasualMessage, CheckLeaderTask, PeerTag},
@@ -59,7 +60,8 @@ use tikv_util::{
     worker::Scheduler,
 };
 use tracker::{
-    set_tls_trace_ctx, set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS,
+    set_tls_trace_ctx, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
+    Tracker, GLOBAL_TRACKERS,
 };
 use txn_types::{self, Key};
 
@@ -1849,6 +1851,9 @@ fn future_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1926,6 +1931,9 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -2000,6 +2008,9 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let num_keys = req.get_keys().len() as u64;
@@ -2061,6 +2072,9 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_max_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -2189,6 +2203,9 @@ macro_rules! txn_command_future {
                 0,
             )));
             set_tls_tracker_token($tracker);
+            with_tls_tracker(|tracker| {
+                tracker.metrics.grpc_req_size = $req.compute_size() as u64;
+            });
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 

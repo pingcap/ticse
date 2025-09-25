@@ -48,7 +48,10 @@ use kvproto::{
 use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::Feature;
 use raftstore::store::{FlowStatsReporter, TxnExt};
-use resource_metering::{FutureExt, ResourceTagFactory};
+use resource_metering::{
+    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_logical_write_bytes,
+    record_network_in_bytes,
+};
 use smallvec::{smallvec, SmallVec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
@@ -61,7 +64,7 @@ use tikv_util::{
 use trace_event::types::TraceContext;
 use tracker::{
     get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
-    TrackerToken,
+    TrackerToken, GLOBAL_TRACKERS,
 };
 use txn_types::TimeStamp;
 
@@ -389,7 +392,6 @@ impl<L: LockManager> SchedulerInner<L> {
 
     fn dequeue_task_context(&self, cid: u64) -> TaskContext {
         let tctx = self.get_task_slot(cid).remove(&cid).unwrap();
-
         let running_write_bytes = self
             .running_write_bytes
             .fetch_sub(tctx.write_bytes, Ordering::AcqRel) as i64;
@@ -1292,9 +1294,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let cid = task.cid;
 
             fail_point!("scheduler_process");
+            GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
+                record_network_in_bytes(tracker.metrics.grpc_req_size);
+            });
             if task.cmd.readonly() {
                 self.process_read(snapshot, task, &mut statistics).await;
+                record_logical_read_bytes(statistics.processed_size as u64);
             } else {
+                record_logical_write_bytes(task.cmd.write_bytes() as u64);
                 self.process_write(snapshot, task, &mut statistics).await;
             };
             tls_collect_scan_details(tag.get_str(), &statistics);
