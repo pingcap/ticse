@@ -168,14 +168,14 @@ impl Default for Config {
             apply_pool_size: 2,
             apply_follower_pool_size: 2,
             enable_inner_key_offset: false,
-            aux_worker_count: 0,
+            aux_worker_count: 4,
             // The CPU utilization determines how many aux worker we use.
             // When the main raft worker utilization exceeds this value, we use aux worker
             // to help.
-            main_worker_max_util: 80,
+            main_worker_max_util: 40,
             // The aux worker's max CPU utilization is lower because it must sync with main
             // worker.
-            aux_worker_max_util: 60,
+            aux_worker_max_util: 30,
             schema_worker_count: 1,
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
@@ -237,7 +237,7 @@ impl Config {
         cfg.region_bucket_size = old_cop.region_bucket_size;
 
         let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
-        cfg.aux_worker_count = num_cpus / 8;
+        // cfg.aux_worker_count = num_cpus / 8;
         cfg.apply_pool_size = old.apply_batch_system.pool_size;
         cfg.apply_follower_pool_size = old.apply_batch_system.low_priority_pool_size;
 
