@@ -7,11 +7,14 @@ use bytes::{Buf, Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
 
 use super::SsTable;
-use crate::table::{
-    search,
-    sstable::{Index, BLOCK_FORMAT_V1},
-    table::{self, is_old_version, Value, VALUE_VERSION_LEN},
-    InnerKey, Iterator, LocalAddr,
+use crate::{
+    table::{
+        search,
+        sstable::{Index, BLOCK_FORMAT_V1},
+        table::{self, is_old_version, Value, VALUE_VERSION_LEN},
+        InnerKey, Iterator, LocalAddr,
+    },
+    WRITE_CF,
 };
 
 #[derive(Default)]
@@ -614,7 +617,7 @@ impl table::Iterator for TableIterator {
     }
 
     fn is_sync(&self) -> bool {
-        self.t.is_sync()
+        self.t.is_cf_sync(WRITE_CF)
     }
 
     fn key(&self) -> InnerKey<'_> {

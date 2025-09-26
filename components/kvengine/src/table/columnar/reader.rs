@@ -1852,7 +1852,7 @@ impl ColumnarReader for ColumnarRowTableReader {
                 handle_row_value(self, row_value)?
             };
             read_rows += 1;
-            if self.iter.is_next_version_sync() {
+            if self.iter.is_sync() {
                 self.iter.next_all_version();
             } else {
                 self.iter.next_all_version_async().await;
