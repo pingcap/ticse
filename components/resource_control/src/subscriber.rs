@@ -97,6 +97,7 @@ impl ReadSubscriberData {
                     self.cpu_severity
                 );
                 if !self.cpu_severity.is_abnormal() || self.usages.total() == 0 {
+                    self.read_limiter.clear_all_limiter();
                     return;
                 }
 

@@ -93,6 +93,9 @@ impl ReadLimiter {
     }
 
     pub(crate) fn clear_all_limiter(&self) {
+        if self.keyspace_limiters.is_empty() {
+            return;
+        }
         self.keyspace_limiters.iter().for_each(|keyspace_limiter_ref|{
             let keyspace_id = *keyspace_limiter_ref.key();
             let keyspace_label = keyspace_id.to_string();
