@@ -1456,13 +1456,13 @@ impl BackupCluster {
     pub fn check_all_shard_files(&mut self) -> Result<()> {
         let files = self.get_all_shard_files(None, None);
         let mut not_found_files = get_not_found_files(&self.dfs, files)?;
-        let files_need_reset_columnar = not_found_files
+        let shards_need_reset_columnar = not_found_files
             .iter()
             .filter(|f| !Self::is_file_type_need_archive(f.ftype))
             .map(|f| f.shard_id)
             .collect::<HashSet<_>>();
-        not_found_files.retain(|f| !files_need_reset_columnar.contains(&f.shard_id));
         if let Some(archive_reader) = &self.archive_reader {
+            not_found_files.retain(|f| !shards_need_reset_columnar.contains(&f.shard_id));
             archive_reader.restore_files(not_found_files)?;
         }
         step!(
