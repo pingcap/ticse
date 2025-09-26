@@ -902,6 +902,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
         let size = multi.iter().map(|b| b.size()).sum();
         self.sink_memory_quota.free(size);
+        CDC_OBSERVED_BATCH_SIZE.observe(multi.len() as f64);
+
         let mut statistics = Statistics::default();
         for batch in multi {
             let region_id = batch.region_id;
@@ -1055,7 +1057,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                         Ok(_) | Err(ScheduleError::Stopped(_)) => (),
                         // Must schedule `RegisterMinTsEvent` event otherwise resolved ts can not
                         // advance normally.
-                        Err(err) => panic!("failed to register min ts event, error: {:?}", err),
+                        Err(err) => panic!("cdc failed to register min ts event, error: {:?}", err),
                     }
                 } else {
                     // During shutdown, tso runtime drops future immediately,
@@ -1123,7 +1125,16 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
             Task::MultiBatch {
                 multi,
                 old_value_cb,
-            } => self.on_multi_batch(multi, old_value_cb),
+            } => {
+                let now = Instant::now_coarse();
+                self.on_multi_batch(multi, old_value_cb);
+                CDC_TASKS_HANDLING_DURATION
+                    .with_label_values(&["multi_batch"])
+                    .observe(now.saturating_elapsed().as_secs_f64());
+                CDC_HANDLED_TASKS_COUNT
+                    .with_label_values(&["multi_batch"])
+                    .inc();
+            }
             Task::OpenConn { conn } => self.on_open_conn(conn),
             Task::RegisterMinTsEvent {
                 leader_resolver,
