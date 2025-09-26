@@ -227,6 +227,11 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CDC_CONNECTION_COUNT: IntGauge = register_int_gauge!(
+        "tikv_cdc_connection_count",
+        "Total number of CDC connections"
+    ).unwrap();
+
     pub static ref CDC_ABORTED_CONNECTIONS: IntCounter = register_int_counter!(
         "tikv_cdc_aborted_connections",
         "Total number of aborted connections"
