@@ -16,6 +16,7 @@ use api_version::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
+use futures::future::join_all;
 use http::Request;
 use hyper::Body;
 use kvengine::{
@@ -1742,9 +1743,7 @@ pub async fn broadcast_schema_update_to_all_stores(
         });
         handles.push(handle);
     }
-    for handle in handles {
-        let _ = handle.await;
-    }
+    join_all(handles).await;
 }
 
 pub async fn get_keyspace_stats_from_store(
