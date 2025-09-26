@@ -584,7 +584,7 @@ pub fn record_request_source_metrics(source: String, duration: Duration) {
 
 struct LocalGrpcRequestMetrics {
     pub duration: LocalHistogram,
-    pub keyspace_name: string,
+    pub keyspace_name: String,
 }
 
 impl LocalGrpcRequestMetrics {
