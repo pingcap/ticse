@@ -216,6 +216,9 @@ impl<E: Engine> Endpoint<E> {
     fn check_memory_locks(
         concurrency_manager: &ConcurrencyManager,
         req_ctx: &ReqContext,
+        // If check_ranges is None, use `req_ctx.ranges`
+        // otherwise, use `check_ranges` for range check.
+        check_ranges: Option<&[coppb::KeyRange]>,
     ) -> Result<()> {
         let start_ts = req_ctx.txn_start_ts;
         if !req_ctx.context.get_stale_read() {
@@ -223,7 +226,7 @@ impl<E: Engine> Endpoint<E> {
         }
         if need_check_locks(req_ctx.context.get_isolation_level()) {
             let begin_instant = Instant::now();
-            for range in &req_ctx.ranges {
+            for range in check_ranges.unwrap_or(&req_ctx.ranges) {
                 let start_key = txn_types::Key::from_raw_maybe_unbounded(range.get_start());
                 let end_key = txn_types::Key::from_raw_maybe_unbounded(range.get_end());
                 concurrency_manager
@@ -346,11 +349,12 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx, None)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
+                let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     if let Some(handler) =
                         try_remote_dag_handler(snap.get_kvengine_snap(), &dag, req_ctx, remote_ctx)
@@ -368,11 +372,14 @@ impl<E: Engine> Endpoint<E> {
                         0 => None,
                         i => Some(i),
                     };
+
+                    let extra_store_accessor =
+                        ExtraSnapStoreAccessor::<E>::new(req_ctx.clone(), concurrency_manager);
                     dag::DagHandlerBuilder::<_, _, F>::new(
                         dag,
                         req_ctx.ranges.clone(),
                         store,
-                        ExtraSnapStoreAccessor::<E>::new(req_ctx.clone()),
+                        extra_store_accessor,
                         req_ctx.deadline,
                         batch_row_limit,
                         req.get_is_cache_enabled(),
@@ -413,7 +420,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx, None)?;
 
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_req = RemoteRequest {
@@ -464,7 +471,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx, None)?;
 
                 let remote_req = RemoteRequest {
                     cop_req,
@@ -1003,7 +1010,8 @@ impl<E: Engine> Endpoint<E> {
             None,
             self.perf_level,
         );
-        let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
+        let check_mem_res =
+            Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx, None);
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
         let res = self
@@ -1509,10 +1517,11 @@ fn make_cop_task_stats(start_ts: u64, resp: &coppb::Response) -> CopTaskStats {
 /// For example, if a cop-task contains a `IndexLookUp` executor which needs to
 /// access look up the primary rows, it will use this accessor to locate and get
 /// the snapshot of the regions which these primary rows located.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ExtraSnapStoreAccessor<E> {
     store_id: u64,
     req_ctx: ReqContext,
+    concurrency_manager: ConcurrencyManager,
     _phantom: PhantomData<fn() -> E>,
 
     #[cfg(test)]
@@ -1524,7 +1533,7 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
     /// Please note that not all scenes are supported.
     /// If the current request is not supported, a `None` value will be
     /// returned to force the request to access the source region only.
-    pub fn new(req_ctx: ReqContext) -> Option<Self> {
+    pub fn new(req_ctx: ReqContext, concurrency_manager: ConcurrencyManager) -> Option<Self> {
         let pb_ctx = &req_ctx.context;
         let store_id = match pb_ctx.peer.as_ref() {
             // Though it is possible that the request carries a wrong store_id, we can still use
@@ -1543,6 +1552,7 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
             return Some(Self {
                 store_id,
                 req_ctx,
+                concurrency_manager,
                 _phantom: PhantomData,
                 #[cfg(test)]
                 mock_kv_engine_snap: None,
@@ -1619,7 +1629,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
     async fn get_local_region_storage(
         &self,
         region: &metapb::Region,
-        _key_range: &[coppb::KeyRange],
+        key_range: &[coppb::KeyRange],
     ) -> StorageResult<Self::Storage> {
         let peer = match find_peer(region, self.store_id) {
             Some(peer) => peer.clone(),
@@ -1632,6 +1642,11 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             }
         };
 
+        Endpoint::<E>::check_memory_locks(
+            &self.concurrency_manager,
+            &self.req_ctx,
+            Some(key_range),
+        )?;
         let pb_ctx = &self.req_ctx.context;
         let start_ts = self.req_ctx.txn_start_ts;
         let snap_ctx = SnapContext {
@@ -1672,12 +1687,13 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
 #[cfg(test)]
 mod tests {
     use std::{
+        assert_matches::assert_matches,
         sync::{atomic, mpsc, Mutex},
         thread, vec,
     };
 
     use futures::executor::{block_on, block_on_stream};
-    use kvproto::kvrpcpb::IsolationLevel;
+    use kvproto::kvrpcpb::{IsolationLevel, LockInfo};
     use protobuf::Message;
     use raft::StateRole;
     use raftstore::coprocessor::region_info_accessor::MockRegionInfoProvider;
@@ -2814,32 +2830,33 @@ mod tests {
     }
 
     #[test]
-    fn test_secondary_snap_store_accessor_new() {
+    fn test_extra_snap_store_accessor_new() {
         type StoreAccessor = ExtraSnapStoreAccessor<RocksEngine>;
         // construct a ReqContext that support to access another snapshot in a request
         let req_ctx = default_req_ctx_support_snap_accessor();
+        let cm = ConcurrencyManager::new_for_test(1.into());
 
         // accessor support case
         let mut ctx = req_ctx.clone();
-        assert!(StoreAccessor::new(ctx.into()).is_some());
+        assert!(StoreAccessor::new(ctx.into(), cm.clone()).is_some());
 
         // does not support Rc / RcCheckTs
         ctx = req_ctx.clone();
         ctx.context.set_isolation_level(IsolationLevel::Rc);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), cm.clone()).is_none());
         ctx = req_ctx.clone();
         ctx.context.set_isolation_level(IsolationLevel::RcCheckTs);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), cm.clone()).is_none());
 
         // does not support stale read
         ctx = req_ctx.clone();
         ctx.context.set_stale_read(true);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), cm.clone()).is_none());
 
         // does not support replica read
         ctx = req_ctx.clone();
         ctx.context.set_replica_read(true);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), cm.clone()).is_none());
     }
 
     #[test]
@@ -2877,7 +2894,11 @@ mod tests {
         }
 
         type StoreAccessor = ExtraSnapStoreAccessor<RocksEngine>;
-        let accessor = StoreAccessor::new(default_req_ctx_support_snap_accessor().into()).unwrap();
+        let accessor = StoreAccessor::new(
+            default_req_ctx_support_snap_accessor().into(),
+            ConcurrencyManager::new_for_test(1.into()),
+        )
+        .unwrap();
 
         // key is before any region, not found
         assert_eq!(
@@ -2954,7 +2975,7 @@ mod tests {
     }
 
     #[test]
-    fn test_secondary_snap_store_accessor_get_local_region_storage() {
+    fn test_extra_snap_store_accessor_get_local_region_storage() {
         type StoreAccessor = ExtraSnapStoreAccessor<MockEngine>;
         #[derive(Clone)]
         struct TestCtx {
@@ -2967,7 +2988,11 @@ mod tests {
 
         impl TestCtx {
             fn new_accessor(&self, mock_kvengine_snap: bool) -> StoreAccessor {
-                let mut accessor = StoreAccessor::new(self.get_req_ctx()).unwrap();
+                let mut accessor = StoreAccessor::new(
+                    self.get_req_ctx(),
+                    ConcurrencyManager::new_for_test(1.into()),
+                )
+                .unwrap();
                 if mock_kvengine_snap {
                     accessor.mock_kv_engine_snap = Some(new_mock_kvengine_snap())
                 }
@@ -3146,15 +3171,18 @@ mod tests {
     }
 
     #[test]
-    fn test_secondary_tikv_storage_accessor() {
+    fn test_extra_tikv_storage_accessor() {
         set_tls_engine(TestEngineBuilder::new().build().unwrap());
         defer! {
             unsafe {destroy_tls_engine::<RocksEngine>()}
         }
         let def_req = default_req_ctx_support_snap_accessor();
         let store_id = def_req.context.get_peer().get_store_id();
-        let mut store_accessor =
-            ExtraSnapStoreAccessor::<RocksEngine>::new(def_req.into()).unwrap();
+        let mut store_accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+            def_req.into(),
+            ConcurrencyManager::new_for_test(1.into()),
+        )
+        .unwrap();
         store_accessor.mock_kv_engine_snap = Some(new_mock_kvengine_snap());
         let storage_accessor = dag::ExtraTiKvStorageAccessor::<
             ExtraSnapStoreAccessor<RocksEngine>,
@@ -3185,5 +3213,63 @@ mod tests {
 
         // should always disable check_can_be_cached
         assert!(storage.met_uncacheable_data().is_none());
+    }
+
+    #[test]
+    fn test_extra_snap_accessor_check_memory_locks() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let region = metapb::Region {
+            id: 1,
+            start_key: b"".to_vec(),
+            end_key: b"".to_vec(),
+            peers: vec![metapb::Peer {
+                id: 1,
+                store_id: 100,
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        engine.set_region_info_provider(MockRegionInfoProvider::new(vec![region.clone()]));
+        set_tls_engine(engine);
+        defer! {
+            unsafe {destroy_tls_engine::<RocksEngine>()}
+        }
+
+        let cm = ConcurrencyManager::new_for_test(1.into());
+        let mut req = default_req_ctx_support_snap_accessor();
+        req.txn_start_ts = 100.into();
+        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(req.into(), cm.clone()).unwrap();
+
+        let key = Key::from_raw(b"key");
+        let guard = block_on(cm.lock_key(&key));
+        guard.with_lock(|lock| {
+            *lock = Some(Lock::new(
+                LockType::Put,
+                b"key".to_vec(),
+                10.into(),
+                100,
+                Some(vec![]),
+                0.into(),
+                1,
+                20.into(),
+            ));
+        });
+
+        let err = block_on(accessor.get_local_region_storage(
+            &region,
+            &[coppb::KeyRange {
+                start: b"key".to_vec(),
+                end: b"key0".to_vec(),
+                ..Default::default()
+            }],
+        ))
+        .map_err(Error::from)
+        .err()
+        .unwrap();
+        assert_matches!(err, Error::Locked(LockInfo { key, .. }) if {
+            assert_eq!(key, b"key".to_vec());
+            true
+        });
     }
 }
