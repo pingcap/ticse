@@ -636,7 +636,7 @@ pub fn record_request_grpc_metrics(tp: &'static str, keyspace_id: u32, duration:
         if need_flush {
             warn!("grpc request keyspace name flush, tp:{} ,keyspace_id:{} ,keyspace_name:{}",tp,keyspace_id,&metrics.keyspace_name);
             metrics.duration.flush();
-            if !metrics.keyspace_name {
+            if !metrics.keyspace_name.is_empty() {
                 return;
             }
             let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
