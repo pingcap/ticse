@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::AtomicUsize, Arc},
     time::Duration,
 };
 
@@ -219,15 +219,10 @@ async fn check_columnar(
         &ia_config,
     );
 
-    // Create a semaphore to limit concurrent operations
     let semaphore = Arc::new(Semaphore::new(max_concurrency));
     let mut tasks = FuturesUnordered::new();
-    let mut total_processed = 0;
+    let total_processed = Arc::new(AtomicUsize::new(0));
 
-    // Create channel for real-time result reporting
-    let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    // Process keyspaces concurrently
     for (keyspace_idx, (keyspace_id, shard_stats)) in sorted_keyspace_stats.into_iter().enumerate()
     {
         let total_region_count_in_keyspace = if config.shard_id > 0 {
@@ -236,7 +231,6 @@ async fn check_columnar(
             shard_stats.len()
         };
 
-        // Process shards within each keyspace concurrently
         for (shard_idx, shard) in shard_stats.into_iter().enumerate() {
             if config.shard_id > 0 && shard.id != config.shard_id {
                 continue;
@@ -250,59 +244,28 @@ async fn check_columnar(
             let master_key_clone = master_key.clone();
             let stores_clone = stores.clone();
             let check_type_clone = config.check_type.clone();
-
             let schema_manager_clone = schema_manager.clone();
-            let result_tx_clone = result_tx.clone();
-            let task = tokio::spawn(async move {
-                let _permit = permit; // Keep permit alive for the duration of the task
-                let task_execution_result = tokio::task::spawn(async move {
-                    let result = check_columnar_for_shard(
-                        ctx_clone,
-                        schema_manager_clone,
-                        security_mgr_clone,
-                        txn_chunk_manager_clone,
-                        ia_mgr_clone,
-                        &config_clone,
-                        &master_key_clone,
-                        &shard,
-                        &stores_clone,
-                        &check_type_clone,
-                    )
-                    .await;
+            let total_processed_clone = total_processed.clone();
 
-                    (
-                        keyspace_id,
-                        keyspace_idx,
-                        total_keyspace_count,
-                        shard.clone(),
-                        shard_idx,
-                        total_region_count_in_keyspace,
-                        result,
-                    )
-                })
+            let task = tokio::spawn(async move {
+                let _permit = permit;
+
+                let result = check_columnar_for_shard(
+                    ctx_clone,
+                    schema_manager_clone,
+                    security_mgr_clone,
+                    txn_chunk_manager_clone,
+                    ia_mgr_clone,
+                    &config_clone,
+                    &master_key_clone,
+                    &shard,
+                    &stores_clone,
+                    &check_type_clone,
+                )
                 .await;
 
-                let _ = result_tx_clone.send(task_execution_result);
-            });
-
-            tasks.push(task);
-        }
-    }
-    let total_tasks = tasks.len();
-    for _ in 0..total_tasks {
-        let task_result = result_rx.recv().await.unwrap();
-        match task_result {
-            Ok((
-                keyspace_id,
-                keyspace_idx,
-                total_keyspace_count,
-                shard,
-                shard_idx,
-                total_region_count_in_keyspace,
-                check_result,
-            )) => {
-                total_processed += 1;
-
+                let current_processed =
+                    total_processed_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 info!(
                     "Completed check for keyspace_id: {} ({}/{}), shard {} ({}/{}), total progress {}/{}",
                     keyspace_id,
@@ -311,11 +274,11 @@ async fn check_columnar(
                     shard.id,
                     shard_idx + 1,
                     total_region_count_in_keyspace,
-                    total_processed,
+                    current_processed,
                     total_regions,
                 );
 
-                match check_result {
+                match result {
                     Ok(true) => {
                         info!(
                             "check {} for shard {}:{}:{}",
@@ -335,7 +298,7 @@ async fn check_columnar(
                         );
                         write_failure_result(keyspace_id, &shard).await;
                     }
-                    Err(e) => {
+                    Err(ref e) => {
                         error!(
                             "check {} for shard {}:{}:{}: {}",
                             "ERROR".bright_yellow().bold(),
@@ -346,23 +309,26 @@ async fn check_columnar(
                         );
                     }
                 }
-            }
-            Err(e) => {
-                error!("Task failed with error: {:?}", e);
-            }
+
+                result
+            });
+
+            tasks.push(task);
         }
     }
 
-    // Wait for all spawned tasks to complete (cleanup)
-    while tasks.next().await.is_some() {}
+    while let Some(task_result) = tasks.next().await {
+        if let Err(e) = task_result {
+            error!("Task panicked: {:?}", e);
+        }
+    }
 
     info!(
         "All checks completed. Processed {} regions total.",
-        total_processed
+        total_processed.load(std::sync::atomic::Ordering::SeqCst)
     );
 }
 
-// Separate function to handle file writing with proper locking
 async fn write_failure_result(keyspace_id: u32, shard: &ShardStatsLite) {
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
