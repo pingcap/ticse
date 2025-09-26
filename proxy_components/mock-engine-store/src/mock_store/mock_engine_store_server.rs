@@ -243,6 +243,7 @@ pub(crate) unsafe fn write_to_db_data_by_engine(
         for (k, v) in pending_write.into_iter() {
             let tikv_key = keys::data_key(k.as_slice());
             let cf_name = cf_to_name(cf.into());
+            info!("write_to_db_data"; "k" => ?k, "cf" => cf_name);
             if !pending_remove.contains(&k) {
                 kv.rocks.put_cf(cf_name, tikv_key.as_slice(), &v).unwrap();
             } else {

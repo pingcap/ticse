@@ -9,7 +9,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Arc, Mutex,
+        Arc,
     },
     u64,
 };
@@ -18,21 +18,23 @@ use api_version::{ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
-use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBatch, CF_RAFT};
+use engine_traits::{
+    Engines, Iterable, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBatch, CF_RAFT, CF_WRITE,
+};
 use fail::fail_point;
+use futures::executor::block_on;
 use into_other::into_other;
 use keys::{self, enc_end_key, enc_start_key};
 use kvengine::{
+    dfs::Dfs,
     get_shard_property,
+    table::{InnerKey, Value},
     util::{TxnFileLocks, TxnFileRefPropertyHelper},
-    ENCRYPTION_KEY, TXN_FILE_REF,
+    UserMeta, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, TXN_FILE_REF,
 };
-use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::{self, Region},
-    raft_serverpb::{
-        MergeState, PeerState, RaftApplyState, RaftLocalState, RaftSnapshotData, RegionLocalState,
-    },
+    raft_serverpb::{MergeState, PeerState, RaftApplyState, RaftLocalState, RegionLocalState},
 };
 use protobuf::Message;
 use raft::{
@@ -58,7 +60,7 @@ use crate::{
         entry_storage::EntryStorage,
         fsm::GenSnapTask,
         peer::PersistSnapshotResult,
-        util,
+        util::{self, get_global_inmem_fs},
     },
     Error, Result,
 };
@@ -492,18 +494,20 @@ where
             return false;
         }
 
-        let mut snap_data = RaftSnapshotData::default();
-        if let Err(e) = snap_data.merge_from_bytes(snap.get_data()) {
-            error!(
-                "failed to decode snapshot, it may be corrupted";
-                "region_id" => self.region.get_id(),
-                "peer_id" => self.peer_id,
-                "err" => ?e,
-            );
-            STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER.decode.inc();
-            return false;
-        }
-        let snap_epoch = snap_data.get_region().get_region_epoch();
+        let (region, _) = match decode_snap_data(snap.get_data()) {
+            Ok((region, cs)) => (region, cs),
+            Err(e) => {
+                error!(
+                    "failed to decode snapshot, it may be corrupted";
+                    "region_id" => self.region.get_id(),
+                    "peer_id" => self.peer_id,
+                    "err" => ?e,
+                );
+                STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER.decode.inc();
+                return false;
+            }
+        };
+        let snap_epoch = region.get_region_epoch();
         let latest_epoch = self.region().get_region_epoch();
         if snap_epoch.get_conf_ver() < latest_epoch.get_conf_ver() {
             info!(
@@ -1156,19 +1160,19 @@ where
 
 pub fn do_snapshot<E>(
     mgr: SnapManager,
-    engine: &E,
+    _engine: &E,
     kv_snap: E::Snapshot,
     region_id: u64,
     last_applied_term: u64,
     last_applied_state: RaftApplyState,
-    for_balance: bool,
-    allow_multi_files_snapshot: bool,
+    _for_balance: bool,
+    _allow_multi_files_snapshot: bool,
 ) -> raft::Result<Snapshot>
 where
     E: KvEngine,
 {
     debug!(
-        "begin to generate a snapshot";
+        "begin to generate a snapshot for testing";
         "region_id" => region_id,
     );
 
@@ -1213,17 +1217,79 @@ where
         .mut_metadata()
         .set_conf_state(util::conf_state_from_region(region_state.get_region()));
     // Set snapshot data.
-    let mut s = mgr.get_snapshot_for_building(&key)?;
-    let snap_data = s.build(
-        engine,
-        &kv_snap,
-        region_state.get_region(),
-        allow_multi_files_snapshot,
-        for_balance,
-    )?;
-    snapshot.set_data(snap_data.write_to_bytes()?.into());
+    let region = region_state.get_region();
+    let mut cs = build_cs_from_snap::<E>(&kv_snap, &region_state);
+    debug!("do_snapshot region: {:?}", region);
+    {
+        let index = apply_state.get_applied_index();
+        cs.set_sequence(index);
+        let snap = cs.mut_snapshot();
+        snap.set_data_sequence(index);
+    }
+    let snap_data = encode_snap_data(&region, &cs);
+    snapshot.set_data(snap_data);
 
     Ok(snapshot)
+}
+
+const FAKE_FID: u64 = u64::MAX;
+fn build_cs_from_snap<E>(
+    kv_snap: &E::Snapshot,
+    region_state: &RegionLocalState,
+) -> kvenginepb::ChangeSet
+where
+    E: KvEngine,
+{
+    let mut cs = kvenginepb::ChangeSet::default();
+    // use tikv_util::codec::bytes::decode_bytes;
+    // let mut enc_start_key = region.get_start_key();
+    // let mut enc_end_key = region.get_end_key();
+    // let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
+    // let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
+    cs.set_shard_id(region_state.get_region().get_id());
+    cs.set_shard_ver(region_state.get_region().get_region_epoch().get_version());
+    // Scan snapshot and build data to l0 table.
+    let mut l0_builder = kvengine::table::sstable::L0Builder::new(
+        FAKE_FID,
+        64 * 1024,
+        1,
+        kvengine::table::ChecksumType::None,
+        None,
+    );
+
+    kv_snap
+        .scan(CF_WRITE, &[], GLOBAL_SHARD_END_KEY, false, |key, value| {
+            let write = txn_types::WriteRef::parse(value).unwrap();
+            let key = &key[1..];
+            let key = Key::from_encoded_slice(&key);
+            let commit_ts = key.decode_ts().unwrap();
+            let key = key.truncate_ts().unwrap();
+            let user_meta = UserMeta::new(write.start_ts.into_inner(), commit_ts.into_inner());
+            let val_buf = Value::encode_buf(
+                0,
+                &user_meta.to_array(),
+                write.versions_to_last_change,
+                &write.short_value.unwrap(),
+            );
+            let val = Value::decode(&val_buf);
+            let raw_key = key.to_raw().unwrap();
+            l0_builder.add(
+                kvengine::WRITE_CF,
+                InnerKey::from_inner_buf(&raw_key),
+                &val,
+                None,
+            );
+            Ok(true)
+        })
+        .unwrap();
+    let (l0_create, data) = l0_builder.finish();
+    let snap = cs.mut_snapshot();
+    // snap.set_outer_start(start_key.to_vec());
+    // snap.set_outer_end(end_key.to_vec());
+    let dfs = get_global_inmem_fs();
+    block_on(dfs.create(l0_create.get_id(), data, kvengine::dfs::Options::default())).unwrap();
+    snap.mut_l0_creates().push(l0_create);
+    cs
 }
 
 // When we bootstrap the region we must call this to initialize region local

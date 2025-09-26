@@ -42,7 +42,10 @@ use tikv_util::{
 
 use crate::{
     coprocessor::CoprocessorHost,
-    store::{metrics::*, peer_storage::JOB_STATUS_CANCELLING},
+    store::{
+        metrics::*,
+        peer_storage::{decode_snap_data, JOB_STATUS_CANCELLING},
+    },
     Error as RaftStoreError, Result as RaftStoreResult,
 };
 
@@ -151,6 +154,11 @@ impl SnapKey {
             snap_data.get_region().get_id(),
             snap,
         ))
+    }
+
+    pub fn from_snap_cs(snap: &RaftSnapshot) -> io::Result<SnapKey> {
+        let (_region, cs) = decode_snap_data(snap.get_data()).unwrap();
+        Ok(SnapKey::from_region_snap(cs.get_shard_id(), snap))
     }
 }
 
@@ -1976,7 +1984,9 @@ impl TabletSnapManager {
 
     pub fn delete_snapshot(&self, key: &TabletSnapKey) -> bool {
         let path = self.tablet_gen_path(key);
-        if path.exists() && let Err(e) = fs::remove_dir_all(path.as_path()) {
+        if path.exists()
+            && let Err(e) = fs::remove_dir_all(path.as_path())
+        {
             error!(
                 "delete snapshot failed";
                 "path" => %path.display(),
