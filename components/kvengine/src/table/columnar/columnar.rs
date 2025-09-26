@@ -18,6 +18,7 @@ use crate::{
                 TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST,
                 PROP_KEY_MAX_VERSION, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
             },
+            filter::BlockBitmap,
             ColumnarFileCache, PROP_KEY_ESTIMATED_KV_SIZE,
         },
         file::File,
@@ -401,7 +402,7 @@ impl MinMaxIndex {
     }
 }
 
-fn field_cmp(
+pub(crate) fn field_cmp(
     mut a: &[u8],
     mut b: &[u8],
     field_type: FieldTypeTp,
@@ -823,6 +824,7 @@ struct ColumnarFileCore {
     estimated_kv_size: usize,
 }
 
+#[derive(Clone)]
 pub struct ColumnBuffer {
     pub(crate) col_id: i32,
     pub(crate) nullable: bool,
@@ -1125,6 +1127,24 @@ impl ColumnBuffer {
         }
     }
 
+    /// Apply a bitmap filter to the column buffer, keeping only rows marked as
+    /// valid This is more efficient than using retain with a closure
+    #[allow(dead_code)]
+    pub(crate) fn apply_bitmap_filter(&mut self, bitmap: &BlockBitmap) {
+        if bitmap.all_valid() {
+            return; // No filtering needed
+        }
+
+        if bitmap.all_invalid() {
+            // Remove all data
+            self.reset();
+            return;
+        }
+
+        // Use retain with bitmap check
+        self.retain(|i| i < bitmap.row_count() && bitmap.is_valid(i));
+    }
+
     pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
@@ -1414,6 +1434,7 @@ impl ColumnBuffer {
     }
 }
 
+#[derive(Clone)]
 pub struct Block {
     pub(crate) handles: ColumnBuffer,
     pub(crate) versions: ColumnBuffer,
@@ -1512,6 +1533,104 @@ impl Block {
             }
         }
         unreachable!()
+    }
+
+    /// Apply a bitmap filter to the block, keeping only rows marked as valid
+    /// This creates a new block with only the filtered rows
+    pub fn apply_filter(&self, bitmap: &super::filter::BlockBitmap) -> Block {
+        let valid_count = bitmap.valid_count();
+        if valid_count == 0 {
+            // Return empty block with same schema
+            return Block {
+                handles: ColumnBuffer::new(
+                    self.handles.col_id,
+                    self.handles.fixed_size,
+                    self.handles.nullable,
+                ),
+                versions: ColumnBuffer::new(
+                    self.versions.col_id,
+                    self.versions.fixed_size,
+                    self.versions.nullable,
+                ),
+                columns: self
+                    .columns
+                    .iter()
+                    .map(|col| ColumnBuffer::new(col.col_id, col.fixed_size, col.nullable))
+                    .collect(),
+            };
+        }
+
+        if bitmap.all_valid() {
+            // Return a clone of the original block
+            return self.clone();
+        }
+
+        // Create new block with filtered data
+        let mut new_block = Block {
+            handles: ColumnBuffer::new(
+                self.handles.col_id,
+                self.handles.fixed_size,
+                self.handles.nullable,
+            ),
+            versions: ColumnBuffer::new(
+                self.versions.col_id,
+                self.versions.fixed_size,
+                self.versions.nullable,
+            ),
+            columns: self
+                .columns
+                .iter()
+                .map(|col| ColumnBuffer::new(col.col_id, col.fixed_size, col.nullable))
+                .collect(),
+        };
+
+        // Copy valid rows
+        for row_idx in 0..bitmap.row_count() {
+            if bitmap.is_valid(row_idx) {
+                // Copy handle
+                if let Some(handle_value) = self.handles.get_value(row_idx) {
+                    new_block.handles.push_value(handle_value);
+                } else {
+                    new_block.handles.push_null();
+                }
+
+                // Copy version
+                if let Some(version_value) = self.versions.get_value(row_idx) {
+                    new_block.versions.push_value(version_value);
+                } else {
+                    new_block.versions.push_null();
+                }
+
+                // Copy columns
+                for (col_idx, column) in self.columns.iter().enumerate() {
+                    if let Some(col_value) = column.get_value(row_idx) {
+                        new_block.columns[col_idx].push_value(col_value);
+                    } else {
+                        new_block.columns[col_idx].push_null();
+                    }
+                }
+            }
+        }
+
+        new_block
+    }
+
+    /// Apply a bitmap filter to the block in place, keeping only rows marked as
+    /// valid This is more efficient than apply_filter() as it doesn't
+    /// allocate a new block
+    pub fn filter_in_place(&mut self, bitmap: &super::filter::BlockBitmap) {
+        if bitmap.all_valid() {
+            return; // No filtering needed
+        }
+
+        if bitmap.all_invalid() {
+            // Clear all data
+            self.reset();
+            return;
+        }
+
+        // Use the retain_rows method with the bitmap
+        self.retain_rows(|row_idx| bitmap.is_valid(row_idx));
     }
 }
 

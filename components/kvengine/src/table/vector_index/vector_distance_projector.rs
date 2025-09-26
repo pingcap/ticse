@@ -185,7 +185,11 @@ impl ColumnarReader for VectorDistanceProjector {
     ///     -> inner.read (fetch vector data)
     ///     -> transform vector -> compute distance
     ///     -> replace vector column with distance column
-    async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
+    async fn read(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, bool)> {
         // Perform a quick check for the block schema
         if block
             .columns
@@ -199,7 +203,7 @@ impl ColumnarReader for VectorDistanceProjector {
 
         let mut inner_block = Block::new(self.inner.schema());
         let vec_col_index = inner_block.columns.len() - 1;
-        let total_read_row = self.inner.read(&mut inner_block, limit).await?;
+        let (total_read_row, is_drained) = self.inner.read(&mut inner_block, limit).await?;
         block.handles = inner_block.handles;
         block.versions = inner_block.versions;
         block.columns = inner_block.columns;
@@ -242,7 +246,7 @@ impl ColumnarReader for VectorDistanceProjector {
         block.columns.pop().unwrap();
         block.columns.push(dis_col);
 
-        Ok(total_read_row)
+        Ok((total_read_row, is_drained))
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {

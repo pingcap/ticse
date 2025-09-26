@@ -3026,6 +3026,7 @@ async fn compact_destroy_range_for_columnar(
                 &columnar_file,
                 schema.clone(),
                 None,
+                None,
                 ctx.encryption_key.clone(),
             );
             let mut compact_reader =
@@ -3278,6 +3279,7 @@ async fn compact_truncate_ts_for_columnar(
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 schema.clone(),
+                None,
                 None,
                 ctx.encryption_key.clone(),
             );
@@ -3555,6 +3557,7 @@ async fn compact_trim_over_bound_for_columnar(
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 schema.clone(),
+                None,
                 None,
                 ctx.encryption_key.clone(),
             );
@@ -4480,6 +4483,7 @@ async fn columnar_major_compact_for_clear_tables(
                 &columnar_table,
                 schema.clone(),
                 None,
+                None,
                 ctx.encryption_key.clone(),
             );
             let mut compact_reader =
@@ -4844,6 +4848,7 @@ async fn compact_columnar_l0_files(
                 columnar_file,
                 schema.clone(),
                 None,
+                None,
                 ctx.encryption_key.clone(),
             );
             readers.push(Box::new(reader));
@@ -5000,6 +5005,7 @@ async fn compact_columnar_l1_files(
                 columnar_file,
                 schema.clone(),
                 None,
+                None,
                 ctx.encryption_key.clone(),
             );
             readers.push(Box::new(reader));
@@ -5007,8 +5013,13 @@ async fn compact_columnar_l1_files(
         if readers.is_empty() {
             continue;
         }
-        let concat_reader =
-            ColumnarConcatReader::new(&l2_tbls, schema.clone(), None, ctx.encryption_key.clone());
+        let concat_reader = ColumnarConcatReader::new(
+            &l2_tbls,
+            schema.clone(),
+            None,
+            None,
+            ctx.encryption_key.clone(),
+        );
         readers.push(Box::new(concat_reader));
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
@@ -5123,6 +5134,7 @@ async fn compact_all_columnar_files(
                             tbl,
                             schema.clone(),
                             None,
+                            None,
                             ctx.encryption_key.clone(),
                         );
                         readers.push(Box::new(reader));
@@ -5132,6 +5144,7 @@ async fn compact_all_columnar_files(
                 let reader = ColumnarConcatReader::new(
                     tbls,
                     schema.clone(),
+                    None,
                     None,
                     ctx.encryption_key.clone(),
                 );
@@ -5244,6 +5257,7 @@ async fn update_vector_index(
             columnar_file,
             vector_col_schema.clone(),
             None,
+            None,
             ctx.encryption_key.clone(),
         );
         readers.push(Box::new(reader));
@@ -5268,9 +5282,9 @@ async fn update_vector_index(
     let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
     merge_reader.seek(&[]).await?;
     let mut vector_index_files = vec![];
-    let mut res = merge_reader.read(&mut block, 1024).await?;
+    let (mut _res, mut is_drained) = merge_reader.read(&mut block, 1024).await?;
     let mut delta_vector_size = 0;
-    while res > 0 {
+    while !is_drained {
         vec_builder.add_block(&block, 0)?;
         delta_vector_size += block.length() * dimension * std::mem::size_of::<f32>();
         block.reset();
@@ -5290,7 +5304,7 @@ async fn update_vector_index(
                 is_common_handle,
             )?;
         }
-        res = merge_reader.read(&mut block, 1024).await?;
+        (_res, is_drained) = merge_reader.read(&mut block, 1024).await?;
     }
     if vec_builder.entry_count() > 0 {
         let vec_idx_file =

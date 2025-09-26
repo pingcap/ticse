@@ -1025,6 +1025,7 @@ impl VectorItemsReader {
                     &columnar_level.files,
                     inner_schema.clone(),
                     None,
+                    None,
                     encryption_key.clone(),
                 );
                 readers.push(Box::new(concat_reader));
@@ -1039,6 +1040,7 @@ impl VectorItemsReader {
                     let col_reader = ColumnarTableReader::new(
                         file,
                         inner_schema.clone(),
+                        None,
                         None,
                         encryption_key.clone(),
                     );
@@ -1159,12 +1161,13 @@ impl ColumnarReader for VectorItemsReader {
         Ok(())
     }
 
-    async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        if self.enable_distance_proj {
-            self.read_in_distance_proj(block, limit).await
+    async fn read(&mut self, block: &mut Block, limit: usize) -> Result<(usize, bool)> {
+        let read_rows = if self.enable_distance_proj {
+            self.read_in_distance_proj(block, limit).await?
         } else {
-            self.read_without_distance_proj(block, limit).await
-        }
+            self.read_without_distance_proj(block, limit).await?
+        };
+        Ok((read_rows, read_rows == 0))
     }
 }
 

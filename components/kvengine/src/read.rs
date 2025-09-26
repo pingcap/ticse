@@ -1449,6 +1449,9 @@ impl SnapAccessCore {
             return Ok(None);
         };
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+        let pushdown_filter = scan_ctx
+            .map(|ctx| ctx.to_pushed_down_filter_operator())
+            .flatten();
 
         let schema_to_read = if has_vector_distance_proj {
             VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
@@ -1462,6 +1465,7 @@ impl SnapAccessCore {
                     &columnar_level.files,
                     schema_to_read.clone(),
                     filter_op.clone(),
+                    pushdown_filter.clone(),
                     self.encryption_key.clone(),
                 );
                 readers.push(Box::new(concat_reader));
@@ -1474,6 +1478,7 @@ impl SnapAccessCore {
                         col_file,
                         schema_to_read.clone(),
                         filter_op.clone(),
+                        pushdown_filter.clone(),
                         self.encryption_key.clone(),
                     );
                     readers.push(Box::new(col_reader));
@@ -1515,6 +1520,9 @@ impl SnapAccessCore {
         };
 
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+        let pushdown_filter = scan_ctx
+            .map(|ctx| ctx.to_pushed_down_filter_operator())
+            .flatten();
 
         // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
         // FtsQueryTypeWithScore, we need to read the fts_col column to
@@ -1530,6 +1538,7 @@ impl SnapAccessCore {
                     &columnar_level.files,
                     schema_to_read.clone(),
                     filter_op.clone(),
+                    pushdown_filter.clone(),
                     self.encryption_key.clone(),
                 );
                 readers.push(Box::new(concat_reader));
@@ -1542,6 +1551,7 @@ impl SnapAccessCore {
                         col_file,
                         schema_to_read.clone(),
                         filter_op.clone(),
+                        pushdown_filter.clone(),
                         self.encryption_key.clone(),
                     );
                     readers.push(Box::new(col_reader));
@@ -1694,6 +1704,7 @@ impl SnapAccessCore {
                 let col_reader = ColumnarTableReader::new(
                     file,
                     schema_with_vec.clone(),
+                    None,
                     None,
                     self.encryption_key.clone(),
                 );

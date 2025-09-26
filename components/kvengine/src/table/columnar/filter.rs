@@ -1,15 +1,15 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::ops::{BitAnd, BitOr, Not};
+use std::ops::{BitAnd, BitOr, Deref, DerefMut, Not};
 
 use codec::number::NumberDecoder;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use super::TableMeta;
-use crate::table::columnar::is_unsigned;
+use super::{field_cmp, Block, ColumnBuffer, TableMeta};
+use crate::table::{columnar::is_unsigned, schema_file::Schema};
 
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, PartialEq)]
 pub enum FilterType {
     #[default]
     Unsupported = 0,
@@ -429,6 +429,19 @@ pub struct FilterOperator {
     compare: Option<CompareOperator>,
 }
 
+impl FilterOperator {
+    pub fn get_all_column_ids(&self) -> Vec<i64> {
+        let mut column_ids = vec![];
+        if let Some(compare) = &self.compare {
+            column_ids.push(compare.col_id);
+        }
+        for child in &self.children {
+            column_ids.extend(child.get_all_column_ids());
+        }
+        column_ids
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CompareOperator {
     col_id: i64,
@@ -486,6 +499,426 @@ impl Not for FilterOpResult {
 
 pub type FilterOpResults = Vec<FilterOpResult>;
 
+/// A bitmap representing which rows in a block are valid after filtering
+/// Uses bit-packed storage for memory efficiency (1 bit per row instead of 1
+/// byte)
+#[derive(Clone, Debug)]
+pub struct BlockBitmap {
+    core: BlockBitmapCore,
+}
+
+impl BlockBitmap {
+    pub fn new() -> Self {
+        Self {
+            core: BlockBitmapCore::new(),
+        }
+    }
+
+    pub fn new_all_valid(row_count: usize) -> Self {
+        Self {
+            core: BlockBitmapCore::new_all_valid(row_count),
+        }
+    }
+
+    pub fn new_all_invalid(row_count: usize) -> Self {
+        Self {
+            core: BlockBitmapCore::new_all_invalid(row_count),
+        }
+    }
+}
+
+impl Deref for BlockBitmap {
+    type Target = BlockBitmapCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DerefMut for BlockBitmap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockBitmapCore {
+    bits: Vec<u64>, // Use u64 for efficient bit operations
+    row_count: usize,
+    valid_count: usize,
+}
+
+impl BlockBitmapCore {
+    const BITS_PER_WORD: usize = 64;
+
+    /// Create a new bitmap with all rows marked as valid
+    pub fn new_all_valid(row_count: usize) -> Self {
+        let word_count = (row_count + Self::BITS_PER_WORD - 1) / Self::BITS_PER_WORD;
+        let mut bits = vec![u64::MAX; word_count];
+
+        // Clear unused bits in the last word
+        if row_count > 0 {
+            let remaining_bits = row_count % Self::BITS_PER_WORD;
+            if remaining_bits != 0 {
+                let mask = (1u64 << remaining_bits) - 1;
+                if let Some(last_word) = bits.last_mut() {
+                    *last_word = mask;
+                }
+            }
+        }
+
+        Self {
+            bits,
+            row_count,
+            valid_count: row_count,
+        }
+    }
+
+    /// Create a new bitmap with all rows marked as invalid
+    pub fn new_all_invalid(row_count: usize) -> Self {
+        let word_count = (row_count + Self::BITS_PER_WORD - 1) / Self::BITS_PER_WORD;
+        Self {
+            bits: vec![0; word_count],
+            row_count,
+            valid_count: 0,
+        }
+    }
+
+    /// Create a new empty bitmap
+    pub fn new() -> Self {
+        Self {
+            bits: Vec::new(),
+            row_count: 0,
+            valid_count: 0,
+        }
+    }
+
+    /// Get the validity of a row
+    pub fn is_valid(&self, row_idx: usize) -> bool {
+        if row_idx >= self.row_count {
+            return false;
+        }
+
+        let word_idx = row_idx / Self::BITS_PER_WORD;
+        let bit_idx = row_idx % Self::BITS_PER_WORD;
+
+        if let Some(&word) = self.bits.get(word_idx) {
+            (word & (1u64 << bit_idx)) != 0
+        } else {
+            false
+        }
+    }
+
+    /// Set the validity of a row
+    pub fn set_valid(&mut self, row_idx: usize, valid: bool) {
+        // Expand bitmap if necessary
+        if row_idx >= self.row_count {
+            self.resize(row_idx + 1);
+        }
+
+        let word_idx = row_idx / Self::BITS_PER_WORD;
+        let bit_idx = row_idx % Self::BITS_PER_WORD;
+        let mask = 1u64 << bit_idx;
+
+        if let Some(word) = self.bits.get_mut(word_idx) {
+            let old_valid = (*word & mask) != 0;
+
+            if valid {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+
+            // Update valid count
+            match (old_valid, valid) {
+                (false, true) => self.valid_count += 1,
+                (true, false) => self.valid_count -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// Resize the bitmap to accommodate the given number of rows
+    fn resize(&mut self, new_row_count: usize) {
+        self.row_count = new_row_count;
+
+        let new_word_count = (new_row_count + Self::BITS_PER_WORD - 1) / Self::BITS_PER_WORD;
+        self.bits.resize(new_word_count, 0);
+
+        // New bits are initialized as false (0), so no need to update
+        // valid_count
+    }
+
+    /// Get the number of valid rows
+    pub fn valid_count(&self) -> usize {
+        self.valid_count
+    }
+
+    /// Get the total number of rows
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Check if all rows are valid
+    pub fn all_valid(&self) -> bool {
+        self.valid_count == self.row_count
+    }
+
+    /// Check if no rows are valid
+    pub fn all_invalid(&self) -> bool {
+        self.valid_count == 0
+    }
+
+    /// Combine with another bitmap using AND operation
+    pub fn and(&mut self, other: &BlockBitmap) {
+        let max_row_count = self.row_count.max(other.row_count);
+        let max_word_count = (max_row_count + Self::BITS_PER_WORD - 1) / Self::BITS_PER_WORD;
+
+        // Resize both bitmaps to the same size
+        self.resize(max_row_count);
+
+        // Perform bitwise AND
+        for i in 0..max_word_count {
+            let self_word = self.bits.get(i).copied().unwrap_or(0);
+            let other_word = other.bits.get(i).copied().unwrap_or(0);
+
+            if i < self.bits.len() {
+                self.bits[i] = self_word & other_word;
+            }
+        }
+
+        // Recalculate valid count
+        self.recalculate_valid_count();
+    }
+
+    /// Combine with another bitmap using OR operation
+    pub fn or(&mut self, other: &BlockBitmap) {
+        let max_row_count = self.row_count.max(other.row_count);
+        let max_word_count = (max_row_count + Self::BITS_PER_WORD - 1) / Self::BITS_PER_WORD;
+
+        // Resize both bitmaps to the same size
+        self.resize(max_row_count);
+
+        // Perform bitwise OR
+        for i in 0..max_word_count {
+            let self_word = self.bits.get(i).copied().unwrap_or(0);
+            let other_word = other.bits.get(i).copied().unwrap_or(0);
+
+            if i < self.bits.len() {
+                self.bits[i] = self_word | other_word;
+            }
+        }
+
+        // Recalculate valid count
+        self.recalculate_valid_count();
+    }
+
+    /// Apply NOT operation to the bitmap
+    pub fn not(&mut self) {
+        for word in &mut self.bits {
+            *word = !*word;
+        }
+
+        // Clear unused bits in the last word
+        if self.row_count > 0 {
+            let remaining_bits = self.row_count % Self::BITS_PER_WORD;
+            if remaining_bits != 0 {
+                let mask = (1u64 << remaining_bits) - 1;
+                if let Some(last_word) = self.bits.last_mut() {
+                    *last_word &= mask;
+                }
+            }
+        }
+
+        // Recalculate valid count
+        self.recalculate_valid_count();
+    }
+
+    /// Merge another bitmap by appending it to the end of this bitmap
+    /// This operation concatenates the two bitmaps without any logical
+    /// operations Returns true if successful, false if the operation would
+    /// exceed reasonable limits
+    pub fn merge(&mut self, other: &BlockBitmap) -> bool {
+        if other.row_count == 0 {
+            return true; // Nothing to append
+        }
+
+        // Check for reasonable size limits to prevent memory exhaustion
+        const MAX_ROWS: usize = 100_000_000; // 100M rows max
+        if self.row_count.saturating_add(other.row_count) > MAX_ROWS {
+            return false;
+        }
+
+        let old_row_count = self.row_count;
+        let new_row_count = old_row_count + other.row_count;
+
+        // Calculate word requirements
+        let old_word_count = (old_row_count + Self::BITS_PER_WORD - 1) / Self::BITS_PER_WORD;
+        let new_word_count = (new_row_count + Self::BITS_PER_WORD - 1) / Self::BITS_PER_WORD;
+
+        // Resize our bits vector
+        self.bits.resize(new_word_count, 0);
+        self.row_count = new_row_count;
+
+        // Copy bits from other bitmap
+        let start_bit_offset = old_row_count % Self::BITS_PER_WORD;
+
+        if start_bit_offset == 0 {
+            // Aligned case: we can copy whole words directly
+            for (i, &other_word) in other.bits.iter().enumerate() {
+                let target_word_idx = old_word_count + i;
+                if target_word_idx < self.bits.len() {
+                    self.bits[target_word_idx] = other_word;
+                }
+            }
+        } else {
+            // Unaligned case: need to shift and merge bits across word boundaries
+            let shift_left = start_bit_offset;
+            let shift_right = Self::BITS_PER_WORD - start_bit_offset;
+
+            for (i, &other_word) in other.bits.iter().enumerate() {
+                let target_word_idx = old_word_count - 1 + i;
+
+                // Merge the lower bits into the current word
+                if target_word_idx < self.bits.len() {
+                    self.bits[target_word_idx] |= other_word << shift_left;
+                }
+
+                // Merge the upper bits into the next word
+                let next_word_idx = target_word_idx + 1;
+                if next_word_idx < self.bits.len() && shift_right < 64 {
+                    self.bits[next_word_idx] |= other_word >> shift_right;
+                }
+            }
+        }
+
+        // Update valid count
+        self.valid_count += other.valid_count;
+
+        // Clear any unused bits in the final word to maintain invariants
+        self.clear_unused_bits();
+
+        true
+    }
+
+    /// Clear unused bits in the last word to maintain invariants
+    fn clear_unused_bits(&mut self) {
+        if self.row_count > 0 {
+            let remaining_bits = self.row_count % Self::BITS_PER_WORD;
+            if remaining_bits != 0 {
+                let mask = (1u64 << remaining_bits) - 1;
+                if let Some(last_word) = self.bits.last_mut() {
+                    *last_word &= mask;
+                }
+            }
+        }
+    }
+
+    /// Check if there are any valid rows in the specified range [start, end)
+    /// Returns Some(true) if there are valid rows, Some(false) if no valid
+    /// rows, or None if the range is invalid
+    pub fn has_valid_rows_in_range(&self, start: usize, end: usize) -> Option<bool> {
+        if start >= end || start >= self.row_count {
+            return Some(false);
+        }
+
+        let effective_end = end.min(self.row_count);
+
+        // Calculate word boundaries
+        let start_word = start / Self::BITS_PER_WORD;
+        let end_word = (effective_end - 1) / Self::BITS_PER_WORD;
+
+        if start_word == end_word {
+            // Range is within a single word
+            if let Some(&word) = self.bits.get(start_word) {
+                let start_bit = start % Self::BITS_PER_WORD;
+                let end_bit = effective_end % Self::BITS_PER_WORD;
+                let end_bit = if end_bit == 0 {
+                    Self::BITS_PER_WORD
+                } else {
+                    end_bit
+                };
+
+                // Create mask for the range
+                let mask = if end_bit == Self::BITS_PER_WORD {
+                    !((1u64 << start_bit) - 1)
+                } else {
+                    ((1u64 << end_bit) - 1) & !((1u64 << start_bit) - 1)
+                };
+
+                return Some((word & mask) != 0);
+            }
+            return Some(false);
+        }
+
+        // Range spans multiple words
+        // Check first partial word
+        if let Some(&word) = self.bits.get(start_word) {
+            let start_bit = start % Self::BITS_PER_WORD;
+            let mask = !((1u64 << start_bit) - 1);
+            if (word & mask) != 0 {
+                return Some(true);
+            }
+        }
+
+        // Check complete words in between
+        for word_idx in (start_word + 1)..end_word {
+            if let Some(&word) = self.bits.get(word_idx) {
+                if word != 0 {
+                    return Some(true);
+                }
+            }
+        }
+
+        // Check last partial word
+        if end_word < self.bits.len() {
+            if let Some(&word) = self.bits.get(end_word) {
+                let end_bit = effective_end % Self::BITS_PER_WORD;
+                let mask = if end_bit == 0 {
+                    u64::MAX // Full word
+                } else {
+                    (1u64 << end_bit) - 1
+                };
+                if (word & mask) != 0 {
+                    return Some(true);
+                }
+            }
+        }
+
+        Some(false)
+    }
+
+    /// Recalculate the valid count by counting set bits
+    fn recalculate_valid_count(&mut self) {
+        self.valid_count = 0;
+
+        // Count bits in all complete words
+        let complete_words = self.row_count / Self::BITS_PER_WORD;
+        for i in 0..complete_words {
+            if let Some(&word) = self.bits.get(i) {
+                self.valid_count += word.count_ones() as usize;
+            }
+        }
+
+        // Count bits in the last partial word
+        let remaining_bits = self.row_count % Self::BITS_PER_WORD;
+        if remaining_bits > 0 {
+            if let Some(&word) = self.bits.get(complete_words) {
+                let mask = (1u64 << remaining_bits) - 1;
+                self.valid_count += (word & mask).count_ones() as usize;
+            }
+        }
+    }
+}
+
+impl Default for BlockBitmap {
+    fn default() -> Self {
+        Self {
+            core: BlockBitmapCore::new(),
+        }
+    }
+}
+
 impl FilterOperator {
     pub fn new(op: FilterType, children: Vec<FilterOperator>) -> Self {
         FilterOperator {
@@ -501,6 +934,18 @@ impl FilterOperator {
             children: vec![],
             compare: Some(compare),
         }
+    }
+
+    /// Evaluate the filter on a block and return a bitmap indicating which rows
+    /// are valid This is the main entry point for pushdown filtering at the
+    /// block level
+    pub fn build_bitmap(&self, block: &Block, schema: &Schema) -> BlockBitmap {
+        if self.op == FilterType::Unsupported {
+            return BlockBitmap {
+                core: BlockBitmapCore::new_all_valid(block.length()),
+            };
+        }
+        self.evaluate_block(block, schema)
     }
 
     pub(crate) fn rough_check(&self, table_meta: &TableMeta) -> FilterOpResults {
@@ -699,6 +1144,233 @@ impl FilterOperator {
             FilterOpResult::Some
         }
     }
+
+    /// Evaluate the filter on a block and return a bitmap indicating which rows
+    /// are valid
+    pub(crate) fn evaluate_block(&self, block: &Block, schema: &Schema) -> BlockBitmap {
+        let row_count = block.length();
+        if row_count == 0 {
+            return BlockBitmap::new();
+        }
+
+        match self.op {
+            FilterType::And => self.evaluate_logical_and_block(block, schema),
+            FilterType::Or => self.evaluate_logical_or_block(block, schema),
+            FilterType::Not => self.evaluate_logical_not_block(block, schema),
+            FilterType::Equal
+            | FilterType::NotEqual
+            | FilterType::Less
+            | FilterType::LessEqual
+            | FilterType::Greater
+            | FilterType::GreaterEqual
+            | FilterType::In
+            | FilterType::NotIn
+            | FilterType::IsNull => self.evaluate_comparison_block(block, schema),
+            FilterType::Unsupported => BlockBitmap::new_all_valid(row_count),
+            _ => BlockBitmap::new_all_valid(row_count),
+        }
+    }
+
+    fn evaluate_logical_and_block(&self, block: &Block, schema: &Schema) -> BlockBitmap {
+        let mut result = BlockBitmap::new_all_valid(block.length());
+
+        for child in &self.children {
+            let child_result = child.evaluate_block(block, schema);
+            result.and(&child_result);
+
+            // Early termination if no rows are valid
+            if result.all_invalid() {
+                break;
+            }
+        }
+
+        result
+    }
+
+    fn evaluate_logical_or_block(&self, block: &Block, schema: &Schema) -> BlockBitmap {
+        let mut result = BlockBitmap::new_all_invalid(block.length());
+
+        for child in &self.children {
+            let child_result = child.evaluate_block(block, schema);
+            result.or(&child_result);
+
+            // Early termination if all rows are valid
+            if result.all_valid() {
+                break;
+            }
+        }
+
+        result
+    }
+
+    fn evaluate_logical_not_block(&self, block: &Block, schema: &Schema) -> BlockBitmap {
+        if self.children.is_empty() {
+            return BlockBitmap::new_all_valid(block.length());
+        }
+
+        let mut result = self.children[0].evaluate_block(block, schema);
+        result.not();
+        result
+    }
+
+    fn evaluate_comparison_block(&self, block: &Block, schema: &Schema) -> BlockBitmap {
+        let compare = match &self.compare {
+            Some(compare) => compare,
+            None => return BlockBitmap::new_all_valid(block.length()),
+        };
+
+        // Find the column buffer for this comparison
+        let column_buffer = self.find_column_buffer(block, schema, compare.col_id);
+        let column_buffer = match column_buffer {
+            Some(buffer) => buffer,
+            None => return BlockBitmap::new_all_valid(block.length()),
+        };
+
+        // Find column info for type information
+        let col_info = schema
+            .columns
+            .iter()
+            .find(|col| col.get_column_id() == compare.col_id)
+            .or_else(|| {
+                if compare.col_id == schema.handle_column.get_column_id() {
+                    Some(&schema.handle_column)
+                } else {
+                    None
+                }
+            });
+
+        let col_info = match col_info {
+            Some(info) => info,
+            None => return BlockBitmap::new_all_valid(block.length()),
+        };
+
+        let field_type = col_info.tp();
+        let is_unsigned = is_unsigned(col_info);
+        let row_count = block.length();
+        let mut result = BlockBitmap::new();
+
+        for row_idx in 0..row_count {
+            let is_valid = self.evaluate_row_comparison(
+                column_buffer,
+                row_idx,
+                &compare.values,
+                field_type,
+                is_unsigned,
+            );
+            result.set_valid(row_idx, is_valid);
+        }
+
+        result
+    }
+
+    fn find_column_buffer<'a>(
+        &self,
+        block: &'a Block,
+        schema: &Schema,
+        col_id: i64,
+    ) -> Option<&'a ColumnBuffer> {
+        // Check if it's the handle column
+        if col_id == schema.handle_column.get_column_id() {
+            return Some(&block.handles);
+        }
+
+        // Check if it's the version column
+        if col_id == schema.version_column.get_column_id() {
+            return Some(&block.versions);
+        }
+
+        // Find in regular columns
+        for (idx, col_info) in schema.columns.iter().enumerate() {
+            if col_info.get_column_id() == col_id {
+                return block.columns.get(idx);
+            }
+        }
+
+        None
+    }
+
+    fn evaluate_row_comparison(
+        &self,
+        column_buffer: &ColumnBuffer,
+        row_idx: usize,
+        filter_values: &[Vec<u8>],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        // Handle null values
+        if column_buffer.is_nullable() && column_buffer.is_null(row_idx) {
+            return match self.op {
+                FilterType::IsNull => true,
+                FilterType::NotEqual | FilterType::NotIn => false, // NULL != anything is NULL
+                // (treated as false)
+                _ => false, // All other comparisons with NULL are false
+            };
+        }
+
+        // For IsNull filter, if the value is not null, return false
+        if self.op == FilterType::IsNull {
+            return false;
+        }
+
+        let row_value = match column_buffer.get_value(row_idx) {
+            Some(value) => value,
+            None => return false, // Should not happen if null handling above is correct
+        };
+
+        match self.op {
+            FilterType::Equal => {
+                if filter_values.is_empty() {
+                    return false;
+                }
+                field_cmp(row_value, &filter_values[0], field_type, is_unsigned)
+                    == std::cmp::Ordering::Equal
+            }
+            FilterType::NotEqual => {
+                if filter_values.is_empty() {
+                    return false;
+                }
+                field_cmp(row_value, &filter_values[0], field_type, is_unsigned)
+                    != std::cmp::Ordering::Equal
+            }
+            FilterType::Less => {
+                if filter_values.is_empty() {
+                    return false;
+                }
+                field_cmp(row_value, &filter_values[0], field_type, is_unsigned)
+                    == std::cmp::Ordering::Less
+            }
+            FilterType::LessEqual => {
+                if filter_values.is_empty() {
+                    return false;
+                }
+                field_cmp(row_value, &filter_values[0], field_type, is_unsigned)
+                    <= std::cmp::Ordering::Equal
+            }
+            FilterType::Greater => {
+                if filter_values.is_empty() {
+                    return false;
+                }
+                field_cmp(row_value, &filter_values[0], field_type, is_unsigned)
+                    == std::cmp::Ordering::Greater
+            }
+            FilterType::GreaterEqual => {
+                if filter_values.is_empty() {
+                    return false;
+                }
+                field_cmp(row_value, &filter_values[0], field_type, is_unsigned)
+                    >= std::cmp::Ordering::Equal
+            }
+            FilterType::In => filter_values.iter().any(|filter_value| {
+                field_cmp(row_value, filter_value, field_type, is_unsigned)
+                    == std::cmp::Ordering::Equal
+            }),
+            FilterType::NotIn => !filter_values.iter().any(|filter_value| {
+                field_cmp(row_value, filter_value, field_type, is_unsigned)
+                    == std::cmp::Ordering::Equal
+            }),
+            _ => true, // For unsupported operations, return true to be safe
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -759,11 +1431,47 @@ impl TableScanCtx {
                 children.push(parse_ti_expr(expr, &ctx));
             }
         }
+        info!(
+            "filter_conditions: {:?}, pushed_down_filter_conditions: {:?}",
+            self.filter_conditions, pushed_down_filter_conditions
+        );
         // TODO: handle ann_query
         if children.is_empty() {
             return FilterOperator::default();
         }
         debug!("to_filter_operator children: {:?}", children);
         FilterOperator::new(FilterType::And, children)
+    }
+
+    pub fn to_pushed_down_filter_operator(&self) -> Option<FilterOperator> {
+        let is_partition_scan = self.table_scan.get_tp() == tipb::ExecType::TypePartitionTableScan;
+        let columns = if is_partition_scan {
+            self.table_scan.get_partition_table_scan().get_columns()
+        } else {
+            self.table_scan.get_tbl_scan().get_columns()
+        };
+        let ctx = ParseCtx {
+            columns: columns.to_vec(),
+        };
+        let mut children = vec![];
+        let pushed_down_filter_conditions = if is_partition_scan {
+            self.table_scan
+                .get_partition_table_scan()
+                .get_pushed_down_filter_conditions()
+        } else {
+            self.table_scan
+                .get_tbl_scan()
+                .get_pushed_down_filter_conditions()
+        };
+        for expr in pushed_down_filter_conditions {
+            if is_function_expr(expr) {
+                children.push(parse_ti_expr(expr, &ctx));
+            }
+        }
+        if children.is_empty() {
+            return None;
+        }
+        debug!("to_pushed_down_filter_operator children: {:?}", children);
+        Some(FilterOperator::new(FilterType::And, children))
     }
 }

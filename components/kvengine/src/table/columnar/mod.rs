@@ -6,6 +6,9 @@ mod columnar;
 pub mod filter;
 mod reader;
 
+#[cfg(test)]
+mod pushdown_filter_example;
+
 pub use builder::*;
 pub use cache::*;
 pub use columnar::*;

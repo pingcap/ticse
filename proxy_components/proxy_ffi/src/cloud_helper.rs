@@ -1077,7 +1077,9 @@ impl CloudColumnarReader {
             // Data may be read out and filtered out in previous range, we need to reset the
             // reader here to continue reading.
             self.reader.reset();
+            info!("reset reader");
             if !self.update_range_handle().await {
+                info!("no more range handle");
                 return Ok(0);
             }
         }

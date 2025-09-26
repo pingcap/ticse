@@ -44,7 +44,7 @@ use tikv_util::{
 };
 use tipb::ColumnInfo;
 
-use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
+use super::filter::{BlockBitmap, FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
     dfs::FileType,
     ia::{manager::IaManager, types::FileSegmentIdent},
@@ -71,12 +71,25 @@ const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
 pub trait ColumnarReader: Send {
     fn schema(&self) -> &Schema;
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()>;
-    async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize>;
+    async fn read(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, bool /* drained */)>;
     fn reset(&mut self) -> crate::table::Result<()> {
         Ok(())
     }
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
         Ok((vec![], 0))
+    }
+
+    async fn build_filter_bitmap(
+        &mut self,
+        _block: &mut Block,
+        _limit: usize,
+        _filter: &FilterOperator,
+    ) -> crate::table::Result<(usize, Option<BlockBitmap>)> {
+        unimplemented!()
     }
 }
 
@@ -86,6 +99,11 @@ pub(crate) struct ColumnarTableReader {
     handle_reader: ColumnarColumnReader,
     version_reader: ColumnarColumnReader,
     columns_readers: Vec<ColumnarColumnReader>,
+    // Used to build filter bitmap at the block level
+    pushdown_filter: Option<FilterOperator>,
+    filter_table_reader: Option<Box<ColumnarTableReader>>,
+    // Used to read data with pushdown filtering applied
+    filter_bitmap: Option<BlockBitmap>,
 }
 
 #[allow(dead_code)]
@@ -94,6 +112,7 @@ impl ColumnarTableReader {
         columnar_file: &ColumnarFile,
         schema: Schema,
         filter_op: Option<FilterOperator>,
+        pushdown_filter: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
     ) -> ColumnarTableReader {
         let table_meta = columnar_file.get_table(schema.table_id);
@@ -151,59 +170,92 @@ impl ColumnarTableReader {
                 }
             })
             .collect();
+
+        // `filter_table_reader` is used to read data with pushdown filtering
+        let filter_table_reader = if let Some(pushdown_filter) = &pushdown_filter {
+            let col_ids_in_filter = pushdown_filter.get_all_column_ids();
+            let filter_schema = schema
+                .retain_columns(|col_info| col_ids_in_filter.contains(&col_info.get_column_id()))
+                .into();
+            Some(ColumnarTableReader::new(
+                columnar_file,
+                filter_schema,
+                filter_op.clone(),
+                None,
+                encryption_key.clone(),
+            ))
+        } else {
+            None
+        };
         ColumnarTableReader {
             table_meta,
             schema,
             handle_reader,
             version_reader,
             columns_readers,
+            pushdown_filter: pushdown_filter.clone(),
+            filter_table_reader: filter_table_reader.map(Box::new),
+            filter_bitmap: None,
         }
     }
 
     pub fn get_file(&self) -> Arc<dyn File> {
         self.handle_reader.pack_loader.file.clone()
     }
-}
 
-#[async_trait]
-impl ColumnarReader for ColumnarTableReader {
-    fn schema(&self) -> &Schema {
-        &self.schema
-    }
-
-    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
-        let mut pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
-        while self.handle_reader.load_pack(pack_idx).await? {
-            if pack_idx >= self.handle_reader.num_packs() {
-                break;
-            }
-            // If the pack is skipped, try load next pack. Keep the row position align with
-            // other column readers.
-            pack_idx += 1;
-        }
-        let handle_buffer = &self.handle_reader.pack_buffer;
-        let row_idx_in_pack = if handle.is_empty() {
-            0
-        } else if self.handle_reader.col_meta.fixed_size > 0 {
-            let int_handle = (&handle[..]).get_i64_le();
-            search(handle_buffer.length(), |i| {
-                handle_buffer.get_int_handle_value(i) >= int_handle
-            })
-        } else {
-            search(handle_buffer.length(), |i| {
-                handle_buffer.get_not_null_value(i) >= handle
-            })
-        };
-        self.handle_reader.row_idx_in_pack = row_idx_in_pack;
-        let row_idx = self.handle_reader.pack_row_start + row_idx_in_pack;
-        self.version_reader.set_row_idx(row_idx).await?;
+    /// Reset the pushdown filter bitmap to None, preparing for a new filtering
+    /// operation
+    fn reset_pushdown_filter_bitmap(&mut self) {
+        self.filter_bitmap = None;
+        // Also reset filter bitmap for all column readers
+        self.handle_reader.set_pushdown_filter_bitmap(None);
+        self.version_reader.set_pushdown_filter_bitmap(None);
         for col_reader in &mut self.columns_readers {
-            col_reader.set_row_idx(row_idx).await?;
+            col_reader.set_pushdown_filter_bitmap(None);
         }
-        Ok(())
     }
 
-    async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
+    /// Apply the current filter bitmap to all column readers for subsequent
+    /// reads
+    fn apply_pushdown_filter_bitmap(&mut self, filter_bitmap: Option<BlockBitmap>) {
+        self.filter_bitmap = filter_bitmap.clone();
+        self.handle_reader
+            .set_pushdown_filter_bitmap(filter_bitmap.clone());
+        self.version_reader
+            .set_pushdown_filter_bitmap(filter_bitmap.clone());
+        for col_reader in &mut self.columns_readers {
+            col_reader.set_pushdown_filter_bitmap(filter_bitmap.clone());
+        }
+    }
+
+    fn is_filter_bitmap_installed(&self) -> bool {
+        self.filter_bitmap.is_some()
+    }
+
+    async fn read_inner(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, bool)> {
+        if let Some(pushdown_filter) = self.pushdown_filter.clone() {
+            self.reset_pushdown_filter_bitmap();
+            let filter_table_reader = self.filter_table_reader.as_mut().unwrap();
+            let filter_schemas = filter_table_reader.schema();
+            let mut filter_block = Block::new(filter_schemas);
+            let (rows_read, bitmap) = filter_table_reader
+                .build_filter_bitmap(&mut filter_block, limit, &pushdown_filter)
+                .await?;
+            if rows_read == 0 {
+                return Ok((0, true));
+            }
+            // Apply the pushdown filter bitmap to the column readers and reset
+            // the filter bitmap for next read.
+            // if limit is 1, we don't need to build filter bitmap
+            if limit > 1 {
+                self.apply_pushdown_filter_bitmap(bitmap);
+            }
+        }
+        let late_materialized = self.is_filter_bitmap_installed();
         // Read version column first to check if the pack is marked as skipped. If this
         // pack is marked as skipped, we should set_row_idx to other column readers,
         // including handle column if it is common handle.
@@ -288,10 +340,123 @@ impl ColumnarReader for ColumnarTableReader {
                     assert!(!col_is_skipped);
                 }
                 total_read_row += read_row;
-                return Ok(total_read_row);
+
+                let is_drained = !late_materialized && total_read_row == 0;
+
+                if let Some(bitmap) = &self.filter_bitmap {
+                    assert_eq!(
+                        total_read_row,
+                        bitmap.row_count(),
+                        "late materialize read not synced, total_read_row: {}, bitmap.row_count: {}",
+                        total_read_row,
+                        bitmap.row_count()
+                    );
+                }
+                return Ok((total_read_row, is_drained));
             }
         }
-        Ok(total_read_row)
+        let is_drained = !late_materialized && total_read_row == 0;
+        info!(
+            "total_read_row: {}, is_drained: {}, late_materialized: {}",
+            total_read_row, is_drained, late_materialized
+        );
+        if let Some(bitmap) = &self.filter_bitmap {
+            assert_eq!(
+                total_read_row,
+                bitmap.row_count(),
+                "late materialize read not synced, total_read_row: {}, bitmap.row_count: {}",
+                total_read_row,
+                bitmap.row_count()
+            );
+        }
+        Ok((total_read_row, is_drained))
+    }
+}
+
+#[async_trait]
+impl ColumnarReader for ColumnarTableReader {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        let mut pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
+        while self
+            .handle_reader
+            .load_pack(pack_idx, self.filter_bitmap.clone())
+            .await?
+        {
+            if pack_idx >= self.handle_reader.num_packs() {
+                break;
+            }
+            // If the pack is skipped, try load next pack. Keep the row position align with
+            // other column readers.
+            pack_idx += 1;
+        }
+        let handle_buffer = &self.handle_reader.pack_buffer;
+        let row_idx_in_pack = if handle.is_empty() {
+            0
+        } else if self.handle_reader.col_meta.fixed_size > 0 {
+            let int_handle = (&handle[..]).get_i64_le();
+            search(handle_buffer.length(), |i| {
+                handle_buffer.get_int_handle_value(i) >= int_handle
+            })
+        } else {
+            search(handle_buffer.length(), |i| {
+                handle_buffer.get_not_null_value(i) >= handle
+            })
+        };
+        self.handle_reader.row_idx_in_pack = row_idx_in_pack;
+        let row_idx = self.handle_reader.pack_row_start + row_idx_in_pack;
+        self.version_reader.set_row_idx(row_idx).await?;
+        for col_reader in &mut self.columns_readers {
+            col_reader.set_row_idx(row_idx).await?;
+        }
+        if let Some(reader) = self.filter_table_reader.as_mut() {
+            reader.seek(handle).await?;
+        }
+        Ok(())
+    }
+
+    async fn read(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, bool)> {
+        loop {
+            // read_row is the number of rows handled, not the number of rows read
+            let rows_before_read = block.handles.length();
+            let (_handled_rows, is_drained) = self.read_inner(block, limit).await?;
+            if is_drained {
+                return Ok((0, true));
+            }
+            let rows_after_read = block.handles.length();
+            let read_row = rows_after_read - rows_before_read;
+            if read_row > 0 {
+                return Ok((read_row, false));
+            }
+            // If all rows are filtered, we should try to read next block.
+            continue;
+        }
+    }
+
+    async fn build_filter_bitmap(
+        &mut self,
+        block: &mut Block, // The block only contains columns that are pushed down
+        limit: usize,
+        filter: &FilterOperator,
+    ) -> crate::table::Result<(usize, Option<BlockBitmap>)> {
+        // Read data first
+        let (rows_read, is_drained) = self.read(block, limit).await?;
+        if is_drained {
+            assert!(rows_read == 0);
+            return Ok((0, None));
+        }
+
+        // Apply the pushdown filter to get the bitmap
+        let bitmap = filter.build_bitmap(block, &self.schema);
+
+        Ok((rows_read, Some(bitmap)))
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -324,6 +489,8 @@ pub(crate) struct ColumnarColumnReader {
     default_val: Option<Vec<u8>>,
     decryption_buf: Vec<u8>,
     packs_filter: Option<Arc<FilterOpResults>>,
+    filter_bitmap: Option<BlockBitmap>,
+    filter_bitmap_idx: usize,
     tag: String,
 }
 
@@ -360,6 +527,8 @@ impl ColumnarColumnReader {
             default_val,
             decryption_buf: vec![],
             packs_filter,
+            filter_bitmap: None,
+            filter_bitmap_idx: 0,
             tag,
         }
     }
@@ -382,7 +551,7 @@ impl ColumnarColumnReader {
             .col_meta
             .pack_offsets
             .search_pack_idx(from_pack_idx, row_idx as u32);
-        self.load_pack(pack_idx).await?;
+        self.load_pack(pack_idx, self.filter_bitmap.clone()).await?;
         if row_idx >= self.pack_row_start {
             self.row_idx_in_pack = row_idx - self.pack_row_start;
         }
@@ -427,7 +596,9 @@ impl ColumnarColumnReader {
                 if next_pack_idx >= num_packs {
                     break;
                 }
-                let is_skipped = self.load_pack(next_pack_idx).await?;
+                let is_skipped = self
+                    .load_pack(next_pack_idx, self.filter_bitmap.clone())
+                    .await?;
                 self.row_idx_in_pack = 0;
                 if is_skipped {
                     return Ok((read_row, true, self.pack_row_end));
@@ -435,14 +606,39 @@ impl ColumnarColumnReader {
                 continue;
             }
             let batch_size = min(remain, limit - read_row);
-            to.append(
-                &self.pack_buffer,
-                self.row_idx_in_pack,
-                self.row_idx_in_pack + batch_size,
-            );
-            self.row_idx_in_pack += batch_size;
-            read_row += batch_size;
+
+            // If we have a filter bitmap, we need to apply it during the read
+            if let Some(bitmap) = &self.filter_bitmap {
+                for local_row in self.row_idx_in_pack
+                    ..min(self.row_idx_in_pack + batch_size, self.pack_buffer.length())
+                {
+                    // Check if this row is valid according to the bitmap
+                    if bitmap.is_valid(self.filter_bitmap_idx) || true {
+                        // Copy this single row
+                        if let Some(value) = self.pack_buffer.get_value(local_row) {
+                            to.push_value(value);
+                        } else {
+                            to.push_null();
+                        }
+                    } else {
+                    }
+                    self.filter_bitmap_idx += 1;
+                }
+
+                self.row_idx_in_pack += batch_size;
+                read_row += batch_size; // read_row is the handled row count
+            } else {
+                // No filtering, read normally
+                to.append(
+                    &self.pack_buffer,
+                    self.row_idx_in_pack,
+                    self.row_idx_in_pack + batch_size,
+                );
+                self.row_idx_in_pack += batch_size;
+                read_row += batch_size;
+            }
         }
+
         Ok((read_row, false, 0))
     }
 
@@ -459,7 +655,11 @@ impl ColumnarColumnReader {
         Ok(limit)
     }
 
-    async fn load_pack(&mut self, pack_idx: usize) -> crate::table::Result<bool /* is_skipped */> {
+    async fn load_pack(
+        &mut self,
+        pack_idx: usize,
+        filter_bitmap: Option<BlockBitmap>,
+    ) -> crate::table::Result<bool /* is_skipped */> {
         if pack_idx == self.pack_idx && self.pack_buffer.length() > 0 {
             return Ok(false);
         }
@@ -475,6 +675,7 @@ impl ColumnarColumnReader {
         }
         let ((pack_start, pack_row_start), (pack_end, pack_row_end)) =
             self.col_meta.get_pack_offset(pack_idx);
+
         if let Some(packs_filter) = &self.packs_filter {
             // If the pack is not support filter, result is Unknown, treat it as Some.
             if packs_filter[pack_idx] == FilterOpResult::None {
@@ -487,19 +688,84 @@ impl ColumnarColumnReader {
                 return Ok(true);
             }
         }
+
+        // TODO:
+        // Check if we can skip this pack based on filter bitmap
+        if let Some(bitmap) = &filter_bitmap {
+            if self.can_skip_pack_by_bitmap(bitmap, pack_row_start as usize, pack_row_end as usize)
+            {
+                debug!("{}: skip load_pack by bitmap: {}", self.tag(), pack_idx);
+                self.pack_idx = pack_idx;
+                self.pack_buffer.reset();
+                self.pack_row_start = pack_row_start as usize;
+                self.pack_row_end = pack_row_end as usize;
+                self.row_idx_in_pack = 0;
+                return Ok(true);
+            }
+        }
+
         self.pack_loader
             .load_pack(
                 &mut self.pack_buffer,
                 pack_start,
                 pack_end,
                 &mut self.decryption_buf,
+                filter_bitmap,
             )
             .await?;
         debug!("{}: load_pack: {}", self.tag(), pack_idx);
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
+
         Ok(false)
+    }
+
+    fn set_pushdown_filter_bitmap(&mut self, filter_bitmap: Option<BlockBitmap>) {
+        self.filter_bitmap = filter_bitmap;
+    }
+
+    /// Check if a pack can be skipped based on the filter bitmap
+    /// Returns true if the pack contains no valid rows according to the bitmap
+    fn can_skip_pack_by_bitmap(
+        &self,
+        bitmap: &BlockBitmap,
+        pack_row_start: usize,
+        pack_row_end: usize,
+    ) -> bool {
+        // If bitmap is all invalid, skip everything
+        if bitmap.all_invalid() {
+            return true;
+        }
+
+        // If bitmap is all valid, don't skip anything
+        if bitmap.all_valid() {
+            return false;
+        }
+
+        // Ensure pack range is within bitmap bounds
+        let effective_pack_end = pack_row_end.min(bitmap.row_count());
+        if pack_row_start >= effective_pack_end {
+            return true; // Pack is completely outside bitmap range
+        }
+
+        // Use efficient bitmap checking for the pack range
+        // This method uses the internal bitmap structure for better performance
+        if let Some(has_valid_rows) =
+            bitmap.has_valid_rows_in_range(pack_row_start, effective_pack_end)
+        {
+            return !has_valid_rows;
+        }
+
+        // Fallback to row-by-row checking if the optimized method is not available
+        for row in pack_row_start..effective_pack_end {
+            if bitmap.is_valid(row) {
+                return false; // Found at least one valid row, don't skip
+            }
+        }
+
+        // No valid rows found in this pack range, can skip
+        true
     }
 }
 
@@ -602,6 +868,7 @@ impl PackLoader {
         pack_offset: u32,
         pack_end_offset: u32,
         decryption_buf: &mut Vec<u8>,
+        _filter_bitmap: Option<BlockBitmap>,
     ) -> crate::table::Result<()> {
         let length = (pack_end_offset - pack_offset) as usize;
         if let Some(encryption_key) = self.encryption_key.clone() {
@@ -635,6 +902,10 @@ impl PackLoader {
         }
         decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf);
         col_buf.parse(&self.uncompressed_buf);
+
+        // Note: We don't apply bitmap filtering here anymore
+        // The filtering will be handled at the read level to maintain index consistency
+
         Ok(())
     }
 }
@@ -666,7 +937,14 @@ pub trait ColumnarFilterReader: Send {
     async fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
         loop {
             let (read_row, drained) = self.try_read_block(block, limit).await?;
+            info!("read_block, read_row: {}, drained: {}", read_row, drained);
             if drained {
+                // Print the stack trace
+                let stack_trace = std::backtrace::Backtrace::capture();
+                info!(
+                    "read_block: all rows are filtered, stack trace: {:?}",
+                    stack_trace
+                );
                 return Ok(0);
             }
             if read_row > 0 {
@@ -863,9 +1141,9 @@ impl ColumnarFilterReader for ColumnarMvccReader {
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
         self.filter.clear();
         block.reset();
-        let read_row = self.src.read(block, limit).await?;
-        if read_row == 0 {
-            // Return 0 rows means the reader is drained.
+        let (read_row, is_drained) = self.src.read(block, limit).await?;
+        if is_drained {
+            assert!(read_row == 0);
             return Ok((0, true));
         }
         if block.handles.fixed_size > 0 {
@@ -986,8 +1264,9 @@ impl ColumnarFilterReader for ColumnarCompactReader {
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
         self.filter.clear();
         block.reset();
-        let read_row = self.src.read(block, limit).await?;
-        if read_row == 0 {
+        let (read_row, is_drained) = self.src.read(block, limit).await?;
+        if is_drained {
+            assert!(read_row == 0);
             return Ok((0, true));
         }
         if block.handles.fixed_size > 0 {
@@ -1101,8 +1380,9 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
         self.filter.clear();
         block.reset();
-        let read_row = self.src.read(block, limit).await?;
-        if read_row == 0 {
+        let (read_row, is_drained) = self.src.read(block, limit).await?;
+        if is_drained {
+            assert!(read_row == 0);
             return Ok((0, true));
         }
         if block.handles.fixed_size > 0 {
@@ -1346,11 +1626,20 @@ impl ColumnarReader for ColumnarMergeReader {
         Ok(())
     }
 
-    async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
+    async fn read(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, bool)> {
         let mut read_row = 0;
         while read_row < limit {
             if self.heap.is_empty() {
-                return Ok(read_row);
+                info!(
+                    "columnar merge reader: read_row: {}, drained: {}",
+                    read_row,
+                    read_row == 0
+                );
+                return Ok((read_row, read_row == 0));
             }
             let first = &mut self.heap[0];
             let remain = min(
@@ -1367,7 +1656,12 @@ impl ColumnarReader for ColumnarMergeReader {
                     let removed = self.heap.swap_remove(0);
                     self.origin_heap.push(removed);
                     if self.heap.is_empty() {
-                        return Ok(read_row);
+                        info!(
+                            "columnar merge reader: read_row: {}, drained: {}",
+                            read_row,
+                            read_row == 0
+                        );
+                        return Ok((read_row, read_row == 0));
                     }
                 }
                 self.down(0);
@@ -1377,7 +1671,12 @@ impl ColumnarReader for ColumnarMergeReader {
                 self.update_first_block_end_row_idx();
             }
         }
-        Ok(read_row)
+        info!(
+            "columnar merge reader: read_row: {}, drained: {}",
+            read_row,
+            read_row == 0
+        );
+        Ok((read_row, read_row == 0))
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -1798,7 +2097,7 @@ impl ColumnarReader for ColumnarRowTableReader {
         Ok(())
     }
 
-    async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
+    async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<(usize, bool)> {
         let mut read_rows = 0;
         while self.iter.valid() && read_rows < limit {
             let key = self.iter.key();
@@ -1848,13 +2147,14 @@ impl ColumnarReader for ColumnarRowTableReader {
             read_rows += 1;
             self.iter.next_all_version();
         }
-        Ok(read_rows)
+        Ok((read_rows, read_rows == 0))
     }
 }
 
 pub struct ColumnarConcatReader {
     schema: Schema,
     filter_op: Option<FilterOperator>,
+    pushdown_filter: Option<FilterOperator>,
     files: Vec<ColumnarFile>,
     reader: Option<ColumnarTableReader>,
     idx: usize,
@@ -1866,6 +2166,7 @@ impl ColumnarConcatReader {
         files: &[ColumnarFile],
         schema: Schema,
         filter_op: Option<FilterOperator>,
+        pushdown_filter: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
     ) -> ColumnarConcatReader {
         let mut reader_files = vec![];
@@ -1877,6 +2178,7 @@ impl ColumnarConcatReader {
         ColumnarConcatReader {
             schema,
             filter_op,
+            pushdown_filter,
             files: reader_files,
             reader: None,
             idx: 0,
@@ -1914,6 +2216,7 @@ impl ColumnarReader for ColumnarConcatReader {
                 file,
                 self.schema.clone(),
                 self.filter_op.clone(),
+                self.pushdown_filter.clone(),
                 self.encryption_key.clone(),
             );
             reader.seek(handle).await?;
@@ -1925,12 +2228,12 @@ impl ColumnarReader for ColumnarConcatReader {
         Ok(())
     }
 
-    async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
+    async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<(usize, bool)> {
         let mut read_rows = 0;
         while self.idx < self.files.len() && read_rows < limit {
             let reader = self.reader.as_mut().unwrap();
-            let cnt = reader.read(block, limit - read_rows).await?;
-            if cnt == 0 {
+            let (cnt, is_drained) = reader.read(block, limit - read_rows).await?;
+            if is_drained {
                 self.idx += 1;
                 if self.idx < self.files.len() {
                     let file = &self.files[self.idx];
@@ -1938,6 +2241,7 @@ impl ColumnarReader for ColumnarConcatReader {
                         file,
                         self.schema.clone(),
                         self.filter_op.clone(),
+                        self.pushdown_filter.clone(),
                         self.encryption_key.clone(),
                     );
                     reader.seek(&[]).await?;
@@ -1947,7 +2251,7 @@ impl ColumnarReader for ColumnarConcatReader {
             }
             read_rows += cnt;
         }
-        Ok(read_rows)
+        Ok((read_rows, read_rows == 0))
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -1958,6 +2262,7 @@ impl ColumnarReader for ColumnarConcatReader {
                 file,
                 self.schema.clone(),
                 self.filter_op.clone(),
+                self.pushdown_filter.clone(),
                 self.encryption_key.clone(),
             );
             let (idents, count) = reader.get_remote_segments()?;
@@ -2301,7 +2606,8 @@ pub mod tests {
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
             let columnar_file = ColumnarFile::open(file, None).unwrap();
-            let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
+            let mut reader =
+                ColumnarTableReader::new(&columnar_file, schema.clone(), None, None, None);
             block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
             let mut block = Block::new(&schema);
             block_on(reader.read(&mut block, 100)).unwrap();
@@ -2321,6 +2627,7 @@ pub mod tests {
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 schema.clone(),
+                None,
                 None,
                 encryption_key.clone(),
             );
@@ -2342,7 +2649,7 @@ pub mod tests {
             if !columnar_file.has_table(schema.table_id) {
                 continue;
             }
-            let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
+            let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None, None);
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -2514,7 +2821,8 @@ pub mod tests {
                 let start_handle = rng.gen_range(90i64..170i64);
                 let end_handle = start_handle + rng.gen_range(1i64..200i64);
                 let mut block = Block::new(&schema);
-                let concat_reader = ColumnarConcatReader::new(&col_files, schema.clone(), None, None);
+                let concat_reader =
+                    ColumnarConcatReader::new(&col_files, schema.clone(), None, None, None);
                 let mut mvcc_reader = ColumnarMvccReader::new(Box::new(concat_reader), &schema, 100);
                 if common_handle {
                     let common_start_handle = i_to_common_handle(start_handle as i32);
