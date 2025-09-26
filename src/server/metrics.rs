@@ -595,6 +595,7 @@ impl LocalGrpcRequestMetrics {
         let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
             .map(|name| name.to_string())
             .unwrap_or_default();
+        warn!("grpc request keyspace name init, keyspace_id:{}, keyspace_name:{}",&keyspace_id,&keyspace_name);
         LocalGrpcRequestMetrics {
             duration: GRPC_MSG_HISTOGRAM_VEC
                 .with_label_values(&[tp, keyspace_name.as_str()])
@@ -610,6 +611,7 @@ impl LocalGrpcRequestMetrics {
         self.duration.observe(dur.as_secs_f64());
         let now = Instant::now_coarse();
         if now-self.last_flush_time > FLUSH_METRICS_INTERVAL {
+            warn!("grpc request keyspace name flush, keyspace_id:{}, keyspace_name:{}",&self.keyspace_id,&self.keyspace_name);
             self.duration.flush();
             self.last_flush_time = now;
             if self.keyspace_name.is_empty(){
@@ -619,6 +621,7 @@ impl LocalGrpcRequestMetrics {
                 if new_keyspace_name.is_empty(){
                     return;
                 }
+                warn!("grpc request keyspace name updated, keyspace_id:{}, keyspace_name:{}",&self.keyspace_id,&self.keyspace_name);
                 self.keyspace_name = new_keyspace_name;
                 self.duration = GRPC_MSG_HISTOGRAM_VEC
                                     .with_label_values(&[self.tp.as_ref(), self.keyspace_name.as_str()])
