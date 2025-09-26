@@ -311,7 +311,7 @@ impl LockResolver {
             write_data
         } else if let Some(txn_file_ref) = txn_file_ref {
             let mut write_data = WriteData::default();
-            write_data.txn_file = Some(txn_file_ref);
+            write_data.txn_file = Some((txn_file_ref, 0)); // Size is unused here.
             write_data
         } else {
             unreachable!()

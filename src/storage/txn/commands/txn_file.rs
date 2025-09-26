@@ -1007,7 +1007,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         };
         let mut write_data = WriteData::default();
         if self.modified {
-            write_data.txn_file = Some(self.txn_file_ref.clone());
+            write_data.txn_file = Some((self.txn_file_ref.clone(), self.txn_file.size()));
             write_data.backup_ts_checked = txn.take_checked_backup_ts();
         }
         let result = WriteResult {
