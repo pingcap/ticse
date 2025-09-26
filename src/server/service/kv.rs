@@ -176,10 +176,7 @@ macro_rules! handle_request {
                 let elapsed = begin_instant.saturating_elapsed();
                 set_total_time!(resp, elapsed, $time_detail);
                 sink.success(resp).await?;
-                GRPC_MSG_HISTOGRAM_STATIC
-                    .$fn_name
-                    .default
-                    .observe(elapsed.as_secs_f64());
+                GRPC_MSG_HISTOGRAM_VEC.with_label_values(&[stringify!($fn_name),"test"]).observe(elapsed.as_secs_f64());
                 record_request_source_metrics(source, elapsed);
                 ServerResult::Ok(())
             }
@@ -395,10 +392,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             let resp = resp.await?;
             let elapsed = begin_instant.saturating_elapsed();
             sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .kv_prepare_flashback_to_version
-                .default
-                .observe(elapsed.as_secs_f64());
+            GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
         }
@@ -427,10 +421,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             let resp = resp.await?;
             let elapsed = begin_instant.saturating_elapsed();
             sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .kv_flashback_to_version
-                .default
-                .observe(elapsed.as_secs_f64());
+            GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
         }
@@ -454,10 +445,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             let resp = future.await?.consume();
             sink.success(resp).await?;
             let elapsed = begin_instant.saturating_elapsed();
-            GRPC_MSG_HISTOGRAM_STATIC
-                .coprocessor
-                .default
-                .observe(elapsed.as_secs_f64());
+            GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
         }
@@ -485,10 +473,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             let resp = future.await?;
             sink.success(resp).await?;
             let elapsed = begin_instant.saturating_elapsed();
-            GRPC_MSG_HISTOGRAM_STATIC
-                .raw_coprocessor
-                .default
-                .observe(elapsed.as_secs_f64());
+            GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
         }
@@ -537,10 +522,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             }
             sink.success(resp).await?;
             let elapsed = begin_instant.saturating_elapsed();
-            GRPC_MSG_HISTOGRAM_STATIC
-                .unsafe_destroy_range
-                .default
-                .observe(elapsed.as_secs_f64());
+            GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
         }
@@ -575,10 +557,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let future = async move {
             match sink.send_all(&mut stream).await.map_err(Error::from) {
                 Ok(_) => {
-                    GRPC_MSG_HISTOGRAM_STATIC
-                        .coprocessor_stream
-                        .default
-                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                    GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(begin_instant.saturating_elapsed().as_secs_f64());
                     let _ = sink.close().await;
                 }
                 Err(e) => {
@@ -775,10 +754,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
                 }
             }
             sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .split_region
-                .default
-                .observe(begin_instant.saturating_elapsed().as_secs_f64());
+            GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -1179,16 +1155,13 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
         .zip(mem::take(&mut measures.measures))
     {
         let GrpcRequestDuration {
-            label,
+            label:_,
             begin,
             source,
             keyspace_id: _,
         } = measure;
         let elapsed = now.saturating_duration_since(begin);
-        GRPC_MSG_HISTOGRAM_STATIC
-            .get(label)
-            .default
-            .observe(elapsed.as_secs_f64());
+        GRPC_MSG_HISTOGRAM_VEC.with_label_values(&["kv_prepare_flashback_to_version","test"]).observe(elapsed.as_secs_f64());
         record_request_source_metrics(source, elapsed);
         let exec_details = resp.cmd.as_mut().and_then(|cmd| match cmd {
             Get(resp) => Some(resp.mut_exec_details_v2()),

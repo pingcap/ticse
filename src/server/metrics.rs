@@ -276,10 +276,6 @@ lazy_static! {
 }
 
 lazy_static! {
-    pub static ref GRPC_MSG_HISTOGRAM_STATIC: GrpcMsgHistogramVec =
-        auto_flush_from!(GRPC_MSG_HISTOGRAM_VEC, GrpcMsgHistogramVec);
-    pub static ref GRPC_MSG_HISTOGRAM_GLOBAL: GrpcMsgHistogramGlobal =
-        GrpcMsgHistogramGlobal::from(&GRPC_MSG_HISTOGRAM_VEC);
     pub static ref GC_COMMAND_COUNTER_VEC_STATIC: GcCommandCounterVec =
         auto_flush_from!(GC_COMMAND_COUNTER_VEC, GcCommandCounterVec);
     pub static ref SNAP_TASK_COUNTER_STATIC: SnapTaskCounterVec =
