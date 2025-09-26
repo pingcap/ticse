@@ -128,7 +128,6 @@ pub fn new_request_header(
     extra_snap_override: Option<&ExtraRegionOverride>,
 ) -> RaftRequestHeader {
     let mut header = RaftRequestHeader::default();
-    header.set_region_id(ctx.get_region_id());
     match extra_snap_override {
         Some(&ExtraRegionOverride {
             region_id,
