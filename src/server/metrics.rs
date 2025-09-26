@@ -556,6 +556,10 @@ thread_local! {
     static REQUEST_SOURCE_METRICS_MAP: RefCell<HashMap<String, LocalRequestSourceMetrics>> = RefCell::new(HashMap::default());
 
     static LAST_LOCAL_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
+
+    static GRPC_REQUEST_METRICS_MAP: RefCell<HashMap<(&'static str,u32), LocalGrpcRequestMetrics>> = RefCell::new(HashMap::default());
+
+    static ASYNC_REQUEST_METRICS_MAP: RefCell<HashMap<(&'static str,u32), LocalAsyncRequestMetrics>> = RefCell::new(HashMap::default());
 }
 
 pub fn record_request_source_metrics(source: String, duration: Duration) {
@@ -584,114 +588,114 @@ pub fn record_request_source_metrics(source: String, duration: Duration) {
 
 struct LocalGrpcRequestMetrics {
     pub duration: LocalHistogram,
-    pub empty_keyspace_name: bool,
+    pub keyspace_name: String,
+    pub keyspace_id: u32,
+    pub last_flush_time: Instant,
+    pub tp: String,
 }
 
 impl LocalGrpcRequestMetrics {
-    fn new(tp: &str, keyspace_name: &str) -> Self {
+    fn new(tp: &str, keyspace_id: u32) -> Self {
+        let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
+            .map(|name| name.to_string())
+            .unwrap_or_default();
         LocalGrpcRequestMetrics {
             duration: GRPC_MSG_HISTOGRAM_VEC
-                .with_label_values(&[tp, keyspace_name])
+                .with_label_values(&[tp, keyspace_name.as_ref()])
                 .local(),
-            empty_keyspace_name: keyspace_name.is_empty(),
+            keyspace_name,
+            tp: tp.to_owned(),
+            keyspace_id,
+            last_flush_time: Instant::now_coarse(),
+        }
+    }
+
+    fn record(&mut self, dur: Duration) {
+        self.duration.observe(dur.as_secs_f64());
+        let now = Instant::now_coarse();
+        if now - self.last_flush_time > FLUSH_METRICS_INTERVAL {
+            self.duration.flush();
+            self.last_flush_time = now;
+            if self.keyspace_name.is_empty() {
+                let new_keyspace_name = pd_client::keyspace::to_keyspace_name(self.keyspace_id)
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                if new_keyspace_name.is_empty() {
+                    return;
+                }
+                self.keyspace_name = new_keyspace_name;
+                self.duration = GRPC_MSG_HISTOGRAM_VEC
+                    .with_label_values(&[self.tp.as_ref(), self.keyspace_name.as_str()])
+                    .local();
+            }
         }
     }
 }
 
-thread_local! {
-    static GRPC_REQUEST_METRICS_MAP: RefCell<HashMap<(&'static str,u32), LocalGrpcRequestMetrics>> = RefCell::new(HashMap::default());
-
-    static LAST_GRPC_LOCAL_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
-}
-
 pub fn record_request_grpc_metrics(tp: &'static str, keyspace_id: u32, duration: Duration) {
-    let need_flush = LAST_GRPC_LOCAL_FLUSH_TIME.with(|last_local_flush_time| {
-        let now = Instant::now_coarse();
-        if now - last_local_flush_time.get() > FLUSH_METRICS_INTERVAL {
-            last_local_flush_time.set(now);
-            true
-        } else {
-            false
-        }
-    });
     GRPC_REQUEST_METRICS_MAP.with(|map| {
         let mut map = map.borrow_mut();
         let metrics = map
             .entry((tp, keyspace_id))
-            .or_insert_with_key(|(tp, keyspace_id)| {
-                let keyspace_name = pd_client::keyspace::to_keyspace_name(*keyspace_id)
-                    .map(|name| name.to_string())
-                    .unwrap_or_default();
-                LocalGrpcRequestMetrics::new(tp, &keyspace_name)
-            });
-        metrics.duration.observe(duration.as_secs_f64());
-        if need_flush {
-            metrics.duration.flush();
-            if metrics.empty_keyspace_name {
-                return;
-            }
-            let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
-                .map(|name| name.to_string())
-                .unwrap_or_default();
-            let new_metrics = LocalGrpcRequestMetrics::new(tp, &keyspace_name);
-            map.insert((tp, keyspace_id), new_metrics);
-        }
+            .or_insert_with_key(|(tp, keyspace_id)| LocalGrpcRequestMetrics::new(tp, *keyspace_id));
+        metrics.record(duration);
     });
 }
 
 struct LocalAsyncRequestMetrics {
     pub duration: LocalHistogram,
-    pub empty_keyspace_name: bool,
+    pub keyspace_name: String,
+    pub keyspace_id: u32,
+    pub tp: String,
+    pub last_flush_time: Instant,
 }
 
 impl LocalAsyncRequestMetrics {
-    fn new(tp: &str, keyspace_name: &str) -> Self {
+    fn new(tp: &str, keyspace_id: u32) -> Self {
+        let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
+            .map(|name| name.to_string())
+            .unwrap_or_default();
         LocalAsyncRequestMetrics {
             duration: ASYNC_REQUESTS_DURATIONS
-                .with_label_values(&[tp, keyspace_name])
+                .with_label_values(&[tp, keyspace_name.as_ref()])
                 .local(),
-            empty_keyspace_name: keyspace_name.is_empty(),
+            keyspace_name,
+            keyspace_id,
+            tp: tp.to_owned(),
+            last_flush_time: Instant::now_coarse(),
+        }
+    }
+
+    fn record(&mut self, dur: Duration) {
+        self.duration.observe(dur.as_secs_f64());
+        let now = Instant::now_coarse();
+        if now - self.last_flush_time > FLUSH_METRICS_INTERVAL {
+            self.duration.flush();
+            self.last_flush_time = now;
+            if self.keyspace_name.is_empty() {
+                let new_keyspace_name = pd_client::keyspace::to_keyspace_name(self.keyspace_id)
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                if new_keyspace_name.is_empty() {
+                    return;
+                }
+                self.keyspace_name = new_keyspace_name;
+                self.duration = ASYNC_REQUESTS_DURATIONS
+                    .with_label_values(&[self.tp.as_ref(), self.keyspace_name.as_str()])
+                    .local();
+            }
         }
     }
 }
 
-thread_local! {
-    static ASYNC_REQUEST_METRICS_MAP: RefCell<HashMap<(&'static str,u32), LocalAsyncRequestMetrics>> = RefCell::new(HashMap::default());
-
-    static LAST_ASYNC_LOCAL_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
-}
-
 pub fn record_request_async_metrics(tp: &'static str, keyspace_id: u32, duration: Duration) {
-    let need_flush = LAST_ASYNC_LOCAL_FLUSH_TIME.with(|last_local_flush_time| {
-        let now = Instant::now_coarse();
-        if now - last_local_flush_time.get() > FLUSH_METRICS_INTERVAL {
-            last_local_flush_time.set(now);
-            true
-        } else {
-            false
-        }
-    });
     ASYNC_REQUEST_METRICS_MAP.with(|map| {
         let mut map = map.borrow_mut();
         let metrics = map
             .entry((tp, keyspace_id))
             .or_insert_with_key(|(tp, keyspace_id)| {
-                let keyspace_name = pd_client::keyspace::to_keyspace_name(*keyspace_id)
-                    .map(|name| name.to_string())
-                    .unwrap_or_default();
-                LocalAsyncRequestMetrics::new(tp, &keyspace_name)
+                LocalAsyncRequestMetrics::new(tp, *keyspace_id)
             });
-        metrics.duration.observe(duration.as_secs_f64());
-        if need_flush {
-            metrics.duration.flush();
-            if !metrics.empty_keyspace_name {
-                return;
-            }
-            let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
-                .map(|name| name.to_string())
-                .unwrap_or_default();
-            let new_metrics = LocalAsyncRequestMetrics::new(tp, &keyspace_name);
-            map.insert((tp, keyspace_id), new_metrics);
-        }
+        metrics.record(duration);
     });
 }
