@@ -17,7 +17,7 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
@@ -42,13 +42,14 @@ use kvengine::{
     table::{BoundedDataSet, InnerKey, SnapVersion},
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
+use kvenginepb::ChangeSet;
 use kvproto::{
     coprocessor::DelegateResponse,
     errorpb, metapb,
     metapb::BucketStats,
     pdpb,
     pdpb::{Peers, SyncRegionResponse},
-    raft_serverpb::StoreIdent,
+    raft_serverpb::{PeerState, StoreIdent},
 };
 use online_config::OnlineConfig;
 use openssl::{
@@ -68,13 +69,14 @@ use rfstore::{
     store::{
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
-        write_engine_meta_bytes, Callback, CasualMessage, RegionSnapshot, StoreMsg,
-        RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
+        write_engine_meta_bytes, write_peer_state, Callback, CasualMessage, RegionSnapshot,
+        StoreMsg, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
     },
     RaftRouter, RaftStoreRouter,
 };
 use security::{self, SecurityConfig};
 use serde_json::Value;
+use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
     server::status_server::profile::start_one_cpu_profile,
@@ -230,6 +232,7 @@ impl StatusServer {
         index: u64,
         term: u64,
         inner_key_off: u32,
+        new_cs: Option<ChangeSet>,
     ) -> Result<kvenginepb::ChangeSet> {
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
@@ -239,12 +242,19 @@ impl StatusServer {
                 )));
             }
         };
+        write_peer_state(
+            wb,
+            peer_id,
+            region_local_state.get_region(),
+            PeerState::Normal,
+            None,
+        );
         let mut enc_start_key = region_local_state.get_region().get_start_key();
         let mut enc_end_key = region_local_state.get_region().get_end_key();
         let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
         let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
 
-        let mut cs = kvenginepb::ChangeSet::new();
+        let mut cs = new_cs.unwrap_or_default();
         cs.set_shard_id(region_id);
         cs.set_shard_ver(ver);
         cs.set_sequence(index);
@@ -557,7 +567,7 @@ impl StatusServer {
     // Collect the columnar replica status of the table
     async fn collect_columnar_status(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -584,7 +594,41 @@ impl StatusServer {
         } else {
             None
         };
-        let resp = engine.collect_columnar_status(keyspace_id, table_id, index_id);
+        let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
+        let encoded_table_prefix_key = Bytes::from(encode_bytes(&table_prefix_key));
+        let (cb, fut) = paired_future_callback();
+        let Ok(()) = ctx.region_info_accessor.seek_region(
+            &encoded_table_prefix_key.clone(),
+            Box::new(move |iter| {
+                let mut ids = vec![];
+                for region in iter {
+                    ids.push(region.region.id);
+                    if !region
+                        .region
+                        .end_key
+                        .starts_with(encoded_table_prefix_key.chunk())
+                    {
+                        break;
+                    }
+                }
+                cb(ids);
+            }),
+        ) else {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "region info accessor seek_region error".to_string(),
+            ));
+        };
+        let Ok(ids) = fut.await else {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "region info accessor seek_region callback error".to_string(),
+            ));
+        };
+        let resp = ctx
+            .kvengine
+            .collect_columnar_status(keyspace_id, table_id, index_id, ids);
         let resp_json = serde_json::to_string_pretty(&resp).unwrap();
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
@@ -1087,6 +1131,9 @@ impl StatusServer {
 
     // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
+    // The request body can be empty or a DelegateResponse protobuf message.
+    // If the request body is provided, it only support single region clear, and the
+    // ChangeSet in the body will be used instead of empty ChangeSet.
     async fn unsafe_recover(
         req: Request<Body>,
         rf: &RfEngine,
@@ -1162,6 +1209,38 @@ impl StatusServer {
 
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let cs_snap = if !body.is_empty() {
+            if target_regions_len != 1 {
+                return Ok(bad_request_resp(
+                    "body not empty only support single region clear",
+                ));
+            }
+            let (_, target_shard_id, target_shard_ver) = target_regions[0];
+            let mut delegate_resp = DelegateResponse::default();
+            delegate_resp.merge_from_bytes(body.chunk()).unwrap();
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set
+                .merge_from_bytes(delegate_resp.get_snapshot())
+                .unwrap();
+            if change_set.get_shard_id() != target_shard_id {
+                return Ok(bad_request_resp(&format!(
+                    "body shard_id {} not match target {}",
+                    change_set.get_shard_id(),
+                    target_shard_id
+                )));
+            }
+            if change_set.get_shard_ver() != target_shard_ver {
+                return Ok(bad_request_resp(&format!(
+                    "body shard_ver {} not match target {}",
+                    change_set.get_shard_ver(),
+                    target_shard_ver
+                )));
+            }
+            Some(change_set)
+        } else {
+            None
+        };
         for (peer_id, region_id, region_version) in target_regions {
             let shard_stats = engine.get_shard_stat(region_id);
             info!(
@@ -1227,6 +1306,7 @@ impl StatusServer {
                 last_index,
                 term,
                 inner_key_off,
+                cs_snap.clone(),
             ) {
                 Ok(cs) => {
                     info!(
@@ -1446,7 +1526,7 @@ impl StatusServer {
             ));
         };
         let mut table_key = Vec::new();
-        for &shard_id in ks_shards.iter() {
+        for shard_id in ks_shards.iter().map(|r| *r) {
             let Some(shard) = kvengine.get_shard(shard_id) else {
                 continue;
             };
@@ -2568,7 +2648,7 @@ impl StatusServer {
                                 let res = if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
-                                    Self::collect_columnar_status(req, &ctx.kvengine).await
+                                    Self::collect_columnar_status(req, &ctx).await
                                 } else if path.starts_with("/kvengine/columnar_index_stats") {
                                     Self::collect_columnar_index_stats(req, &ctx.kvengine).await
                                 } else if path.starts_with("/kvengine/meta/") {

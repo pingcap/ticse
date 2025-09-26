@@ -16,7 +16,6 @@ use std::{
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
-use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
 use rand::Rng;
@@ -404,11 +403,7 @@ impl Shard {
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
                 let file = if fm.can_use_ia() {
-                    if let Some(data) = ctx.meta_file_cache.get(id) {
-                        Some(Self::prepare_ia_file_with_meta_data(*id, fm, data, ia_mgr)?)
-                    } else {
-                        None
-                    }
+                    ctx.meta_file_cache.get(id)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
@@ -428,6 +423,7 @@ impl Shard {
                         fm,
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
+                        ctx.columnar_file_cache.clone(),
                         encryption_key.clone(),
                     )?;
                     added_files.insert(*id);
@@ -478,6 +474,7 @@ impl Shard {
                         &fm,
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
+                        ctx.columnar_file_cache.clone(),
                         encryption_key.clone(),
                     )?;
                     if fm.is_schema_file() {
@@ -546,7 +543,7 @@ impl Shard {
         fs: &dyn dfs::Dfs,
         opts: &dfs::Options,
         ia_ctx: &IaCtx,
-        meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
+        meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
     ) -> Result<Arc<dyn table::file::File>> {
         match ia_ctx {
             IaCtx::Disabled => fs
@@ -556,10 +553,10 @@ impl Shard {
                 .map_err(|err| err.into()),
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
-                    let data = meta_file_cache
+                    let file = meta_file_cache
                         .get_or_insert_async(&id, async move {
                             let data_dir = get_local_dir(data_dirs, id);
-                            IaFile::prepare_table_meta(
+                            let data = IaFile::prepare_table_meta(
                                 id,
                                 fm.file_type,
                                 fm.table_meta_off as u64,
@@ -568,10 +565,11 @@ impl Shard {
                                 ia_mgr,
                                 Some(fs),
                             )
-                            .await
+                            .await?;
+                            Self::prepare_ia_file_with_meta_data(id, fm, data, ia_mgr)
                         })
                         .await?;
-                    Self::prepare_ia_file_with_meta_data(id, fm, data, ia_mgr)
+                    Ok(file)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
@@ -1257,16 +1255,17 @@ impl Shard {
                     .collect::<HashSet<_>>()
             })
             .unwrap_or_default();
-        (
-            tables_in_schema
-                .difference(&tables_in_shard)
-                .cloned()
-                .collect(),
-            tables_in_shard
-                .difference(&tables_in_schema)
-                .cloned()
-                .collect(),
-        )
+        let mut tables_to_add: Vec<i64> = tables_in_schema
+            .difference(&tables_in_shard)
+            .cloned()
+            .collect();
+        let mut tables_to_clear: Vec<i64> = tables_in_shard
+            .difference(&tables_in_schema)
+            .cloned()
+            .collect();
+        tables_to_add.sort();
+        tables_to_clear.sort();
+        (tables_to_add, tables_to_clear)
     }
 
     fn get_columnar_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -2531,7 +2530,8 @@ impl ShardDataCore {
         if self.schema_file.is_none() {
             return vec![];
         }
-        self.columnar_table_ids
+        let mut table_ids: Vec<i64> = self
+            .columnar_table_ids
             .iter()
             .filter(|&&id| {
                 self.schema_file
@@ -2540,7 +2540,9 @@ impl ShardDataCore {
                     .contains_columnar_table(id)
             })
             .copied()
-            .collect()
+            .collect();
+        table_ids.sort();
+        table_ids
     }
 }
 
@@ -2828,47 +2830,52 @@ impl LevelHandler {
 
 #[derive(Default, Clone, Debug)]
 pub struct Properties {
-    m: DashMap<String, Bytes>,
+    m: Arc<RwLock<HashMap<String, Bytes>>>,
 }
 
 impl Properties {
     pub fn new() -> Self {
         Self {
-            m: dashmap::DashMap::new(),
+            m: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     pub fn set(&self, key: &str, val: &[u8]) {
-        self.m.insert(key.to_string(), Bytes::copy_from_slice(val));
+        let mut m = self.m.write().unwrap();
+        m.insert(key.to_string(), Bytes::copy_from_slice(val));
     }
 
     pub fn set_bytes(&self, key: &str, val: Bytes) {
-        self.m.insert(key.to_string(), val);
+        let mut m = self.m.write().unwrap();
+        m.insert(key.to_string(), val);
     }
 
     pub fn get(&self, key: &str) -> Option<Bytes> {
-        let bin = self.m.get(key)?;
-        Some(bin.value().clone())
+        let m = self.m.read().unwrap();
+        let bin = m.get(key)?;
+        Some(bin.clone())
     }
 
     pub fn multi_get(&self, keys: &[&str]) -> Vec<(String, Bytes)> {
-        self.m
-            .iter()
-            .filter(|x| keys.contains(&x.key().as_str()))
-            .map(|x| (x.key().clone(), x.value().clone()))
+        let m = self.m.read().unwrap();
+        m.iter()
+            .filter(|(k, _)| keys.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
     pub fn remove(&self, key: &str) -> Option<Bytes> {
-        self.m.remove(key).map(|r| r.1)
+        let mut m = self.m.write().unwrap();
+        m.remove(key)
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
         let mut props = kvenginepb::Properties::new();
         props.shard_id = shard_id;
-        self.m.iter().for_each(|r| {
-            props.keys.push(r.key().clone());
-            props.values.push(r.value().to_vec());
+        let m = self.m.read().unwrap();
+        m.iter().for_each(|(k, v)| {
+            props.keys.push(k.clone());
+            props.values.push(v.to_vec());
         });
         props
     }
@@ -2886,25 +2893,30 @@ impl Properties {
 
     // Complement properties from `props` if it's currently not set in self.
     pub fn complement_merge(&mut self, props: Self) {
-        for (k, v) in props.m.into_iter() {
-            if let dashmap::mapref::entry::Entry::Vacant(e) = self.m.entry(k) {
-                e.insert(v);
-            }
+        let other_m = props.m.read().unwrap();
+        // copy to vector to avoid potential deadlock.
+        let entries: Vec<(String, Bytes)> = other_m
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        drop(other_m);
+        let mut self_m = self.m.write().unwrap();
+        for (k, v) in entries {
+            self_m.entry(k).or_insert(v);
         }
     }
 }
 
 impl PartialEq for Properties {
     fn eq(&self, other: &Self) -> bool {
-        if self.m.len() != other.m.len() {
+        let self_m = self.m.read().unwrap();
+        let other_m = other.m.read().unwrap();
+        if self_m.len() != other_m.len() {
             return false;
         }
-        self.m.iter().all(|kv| {
-            other
-                .m
-                .get(kv.key())
-                .map_or(false, |other_kv| kv.value() == other_kv.value())
-        })
+        self_m
+            .iter()
+            .all(|(k, v)| other_m.get(k).is_some_and(|other_v| v == other_v))
     }
 }
 
