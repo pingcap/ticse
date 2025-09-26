@@ -101,7 +101,7 @@ pub trait Iterator: Send {
         self.seek(key);
     }
 
-    fn is_sync(&self) -> bool {
+    fn is_cf_sync(&self, _cf: usize) -> bool {
         true
     }
 

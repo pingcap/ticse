@@ -175,11 +175,19 @@ async fn check_columnar(
         sorted_keyspace_stats.retain(|(keyspace_id, _)| *keyspace_id >= config.keyspace_id_start);
     }
 
-    let total_keyspace_count = sorted_keyspace_stats.len();
-    let total_regions = sorted_keyspace_stats
-        .iter()
-        .map(|(_, shard_stats)| shard_stats.len())
-        .sum::<usize>();
+    let total_keyspace_count = if config.shard_id > 0 {
+        1
+    } else {
+        sorted_keyspace_stats.len()
+    };
+    let total_regions = if config.shard_id > 0 {
+        1
+    } else {
+        sorted_keyspace_stats
+            .iter()
+            .map(|(_, shard_stats)| shard_stats.len())
+            .sum::<usize>()
+    };
 
     info!(
         "Starting concurrent processing with {} max concurrent tasks",
@@ -222,7 +230,11 @@ async fn check_columnar(
     // Process keyspaces concurrently
     for (keyspace_idx, (keyspace_id, shard_stats)) in sorted_keyspace_stats.into_iter().enumerate()
     {
-        let total_region_count_in_keyspace = shard_stats.len();
+        let total_region_count_in_keyspace = if config.shard_id > 0 {
+            1
+        } else {
+            shard_stats.len()
+        };
 
         // Process shards within each keyspace concurrently
         for (shard_idx, shard) in shard_stats.into_iter().enumerate() {
@@ -342,7 +354,7 @@ async fn check_columnar(
     }
 
     // Wait for all spawned tasks to complete (cleanup)
-    while let Some(_) = tasks.next().await {}
+    while tasks.next().await.is_some() {}
 
     info!(
         "All checks completed. Processed {} regions total.",
