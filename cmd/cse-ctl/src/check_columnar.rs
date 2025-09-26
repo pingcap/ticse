@@ -76,6 +76,9 @@ pub struct CheckColumnarArgs {
     /// The keyspace id start to check columnar, if not set, check from 0.
     #[clap(long, default_value_t = 0)]
     pub keyspace_id_start: u32,
+    /// The shard id to check columnar, if not set, check all shards.
+    #[clap(long, default_value_t = 0)]
+    pub shard_id: u64,
     /// The path of the schema file.
     #[clap(long, default_value = "")]
     pub schemas_path: PathBuf,
@@ -213,6 +216,9 @@ async fn check_columnar(
     let mut tasks = FuturesUnordered::new();
     let mut total_processed = 0;
 
+    // Create channel for real-time result reporting
+    let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+
     // Process keyspaces concurrently
     for (keyspace_idx, (keyspace_id, shard_stats)) in sorted_keyspace_stats.into_iter().enumerate()
     {
@@ -220,6 +226,9 @@ async fn check_columnar(
 
         // Process shards within each keyspace concurrently
         for (shard_idx, shard) in shard_stats.into_iter().enumerate() {
+            if config.shard_id > 0 && shard.id != config.shard_id {
+                continue;
+            }
             let permit = semaphore.clone().acquire_owned().await.unwrap();
             let ctx_clone = ctx.clone();
             let security_mgr_clone = security_mgr.clone();
@@ -231,40 +240,45 @@ async fn check_columnar(
             let check_type_clone = config.check_type.clone();
 
             let schema_manager_clone = schema_manager.clone();
+            let result_tx_clone = result_tx.clone();
             let task = tokio::spawn(async move {
                 let _permit = permit; // Keep permit alive for the duration of the task
+                let task_execution_result = tokio::task::spawn(async move {
+                    let result = check_columnar_for_shard(
+                        ctx_clone,
+                        schema_manager_clone,
+                        security_mgr_clone,
+                        txn_chunk_manager_clone,
+                        ia_mgr_clone,
+                        &config_clone,
+                        &master_key_clone,
+                        &shard,
+                        &stores_clone,
+                        &check_type_clone,
+                    )
+                    .await;
 
-                let result = check_columnar_for_shard(
-                    ctx_clone,
-                    schema_manager_clone,
-                    security_mgr_clone,
-                    txn_chunk_manager_clone,
-                    ia_mgr_clone,
-                    &config_clone,
-                    &master_key_clone,
-                    &shard,
-                    &stores_clone,
-                    &check_type_clone,
-                )
+                    (
+                        keyspace_id,
+                        keyspace_idx,
+                        total_keyspace_count,
+                        shard.clone(),
+                        shard_idx,
+                        total_region_count_in_keyspace,
+                        result,
+                    )
+                })
                 .await;
 
-                (
-                    keyspace_id,
-                    keyspace_idx,
-                    total_keyspace_count,
-                    shard.clone(),
-                    shard_idx,
-                    total_region_count_in_keyspace,
-                    result,
-                )
+                let _ = result_tx_clone.send(task_execution_result);
             });
 
             tasks.push(task);
         }
     }
-
-    // Process results as they complete
-    while let Some(task_result) = tasks.next().await {
+    let total_tasks = tasks.len();
+    for _ in 0..total_tasks {
+        let task_result = result_rx.recv().await.unwrap();
         match task_result {
             Ok((
                 keyspace_id,
@@ -307,7 +321,6 @@ async fn check_columnar(
                             shard.id,
                             shard.ver
                         );
-                        // Write failure result to file (with proper synchronization)
                         write_failure_result(keyspace_id, &shard).await;
                     }
                     Err(e) => {
@@ -327,6 +340,9 @@ async fn check_columnar(
             }
         }
     }
+
+    // Wait for all spawned tasks to complete (cleanup)
+    while let Some(_) = tasks.next().await {}
 
     info!(
         "All checks completed. Processed {} regions total.",
@@ -831,6 +847,7 @@ pub struct CheckColumnarConfig {
     pub dfs: DFSConfig,
     pub keyspace_id: u32,
     pub keyspace_id_start: u32,
+    pub shard_id: u64,
     pub working_dir: PathBuf,
     pub check_type: String,
 }
@@ -854,6 +871,9 @@ impl CheckColumnarConfig {
         }
         if args.keyspace_id_start > 0 {
             config.keyspace_id_start = args.keyspace_id_start;
+        }
+        if args.shard_id > 0 {
+            config.shard_id = args.shard_id;
         }
         if !args.check_type.is_empty() {
             config.check_type = args.check_type.clone();
