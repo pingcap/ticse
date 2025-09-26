@@ -74,6 +74,18 @@ static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 
+use prometheus::{exponential_buckets, register_histogram_vec, HistogramVec};
+
+lazy_static::lazy_static! {
+    pub static ref STATUS_REQUEST_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_status_server_proxy_request_duration_seconds",
+        "Bucketed histogram of TiKV status server request duration",
+        &["method", "path"],
+        exponential_buckets(0.0001, 2.0, 24).unwrap() // 0.1ms ~ 1677.7s
+    )
+    .unwrap();
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct LogLevelRequest {
@@ -781,7 +793,9 @@ where
                             ));
                         }
 
-                        match (method, path.as_ref()) {
+                        let mut is_unknown_path = false;
+                        let start = Instant::now();
+                        let res = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => Ok(Response::new(
                                 dump(cfg_controller.get_current().server.simplify_metrics).into(),
                             )),
@@ -814,7 +828,7 @@ where
                             }
                             // This interface is used for configuration file hosting scenarios,
                             // TiKV will not update configuration files, and this interface will
-                            // silently ignore configration items that cannot be updated online,
+                            // silently ignore configuration items that cannot be updated online,
                             // hand it over to the hosting platform for processing.
                             (Method::PUT, "/config/reload") => {
                                 Self::update_config_from_toml_file(cfg_controller.clone(), req)
@@ -845,8 +859,54 @@ where
                             (Method::PUT, path) if path.starts_with("/unsafe_destroy_region") => {
                                 Self::unsafe_destroy_region(req, router).await
                             }
-                            _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
-                        }
+                            
+                            _ => {
+                                is_unknown_path = true;
+                                Ok(make_response(
+                                    StatusCode::NOT_FOUND,
+                                    format!("path not found, {:?}", req),
+                                ))
+                            }
+                        };
+
+                        // limit the path label by prefix to reduce the number of labels
+                        // in prometheus
+                        const PROXY_PREFIXES: [&str; 2] = ["/region", "/log-level"];
+                        // TODO: consider trim the tiflash prefix in tiflash FFI
+                        // calls to make it more easier to maintain.
+                        const TIFLASH_PREFIXES: [&str; 8] = [
+                            "/tiflash/sync-status",
+                            "/tiflash/sync-region",
+                            "/tiflash/sync-schema",
+                            "/tiflash/store-status",
+                            "/tiflash/remote/owner/info",
+                            "/tiflash/remote/owner/resign",
+                            "/tiflash/remote/gc",
+                            "/tiflash/remote/upload",
+                        ];
+                        let find_matching_prefix = |path: &str| -> String {
+                            if let Some(prefix) =
+                                PROXY_PREFIXES.iter().find(|&&p| path.starts_with(p))
+                            {
+                                return prefix.to_string();
+                            }
+                            if let Some(prefix) =
+                                TIFLASH_PREFIXES.iter().find(|&&p| path.starts_with(p))
+                            {
+                                return prefix.to_string();
+                            }
+                            // If no prefix matches, return the original path
+                            path.to_string()
+                        };
+                        let limited_path_label = if is_unknown_path {
+                            "unknown".to_owned()
+                        } else {
+                            find_matching_prefix(&path)
+                        };
+                        STATUS_REQUEST_DURATION
+                            .with_label_values(&[method.as_str(), &limited_path_label])
+                            .observe(start.elapsed().as_secs_f64());
+                        res
                     }
                 }))
             }
