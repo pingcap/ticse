@@ -384,7 +384,7 @@ impl LocalWalChunksReader {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::OpenOptions, io::Write, path::Path};
+    use std::{io::Write, path::Path};
 
     use bytes::{Bytes, BytesMut};
     use proptest::{prelude::*, test_runner::TestCaseResult};
@@ -393,7 +393,6 @@ mod tests {
     use tempdir::TempDir;
 
     use super::*;
-    use crate::common::LocalObject;
 
     const WAL_CHUNK_TARGET_SIZE: usize = 32;
 
@@ -505,22 +504,10 @@ mod tests {
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let path = dir.join(format!("chunk.{idx}"));
-            let mut f = OpenOptions::new()
-                .write(true)
-                .read(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            f.write_all(&chunk).unwrap();
-            local_objs.push(
-                LocalObject {
-                    path: Arc::new(path),
-                    file: None,
-                    len: chunk.len() as u64,
-                }
-                .into(),
-            );
+            let mut obj = TempLocalObject::create(path).unwrap();
+            obj.write_all(&chunk).unwrap();
+            obj.close();
+            local_objs.push(obj);
         }
 
         LocalWalChunks {

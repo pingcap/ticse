@@ -2,7 +2,9 @@
 use std::{
     cell::Cell,
     fmt::{self, Formatter},
-    fs, io, ops,
+    fs,
+    fs::OpenOptions,
+    io, ops,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -1284,6 +1286,21 @@ impl From<LocalObject> for TempLocalObject {
 }
 
 impl TempLocalObject {
+    pub fn create(path: PathBuf) -> io::Result<Self> {
+        let f = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        let object = LocalObject {
+            file: Some(Arc::new(f)),
+            path: Arc::new(path),
+            len: 0,
+        };
+        Ok(Self { object })
+    }
+
     pub(crate) fn clone_inner(&self) -> LocalObject {
         self.object.clone()
     }
