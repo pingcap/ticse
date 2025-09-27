@@ -1216,26 +1216,43 @@ where
 
 #[derive(Clone)]
 pub struct LocalObject {
-    pub file: Arc<fs::File>,
+    pub file: Option<Arc<fs::File>>,
     pub path: Arc<PathBuf>,
     pub len: u64,
 }
 
-impl ops::Deref for LocalObject {
-    type Target = Arc<fs::File>;
+impl LocalObject {
+    pub fn file(&mut self, read_only: bool) -> io::Result<&fs::File> {
+        if self.file.is_none() {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(!read_only)
+                .open(self.path.as_ref())?;
+            if self.len != file.metadata()?.len() {
+                error!(
+                    "file length changed, path {:?}, expect {}, got {}",
+                    self.path.as_ref(),
+                    self.len,
+                    file.metadata()?.len()
+                );
+                debug_assert!(false);
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "file length changed".to_string(),
+                ));
+            }
+            self.file = Some(Arc::new(file));
+        }
+        Ok(self.file.as_ref().unwrap())
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.file
+    pub fn close(&mut self) {
+        let _ = self.file.take();
     }
 }
 
-impl ops::DerefMut for LocalObject {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.file
-    }
-}
-
-#[derive(Clone)]
+// Note: Should not be clonable. Otherwise, the inner file will be removed more
+// that once.
 pub struct TempLocalObject {
     object: LocalObject,
 }
@@ -1266,12 +1283,20 @@ impl From<LocalObject> for TempLocalObject {
     }
 }
 
+impl TempLocalObject {
+    pub(crate) fn clone_inner(&self) -> LocalObject {
+        self.object.clone()
+    }
+}
+
 impl io::Write for TempLocalObject {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.object.write(buf)
+        let len = self.object.file(false)?.write(buf)?;
+        self.len += len as u64;
+        Ok(len)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.object.flush()
+        self.object.file(false)?.flush()
     }
 }

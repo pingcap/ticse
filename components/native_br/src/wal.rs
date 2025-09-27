@@ -3,18 +3,16 @@
 // TODO: remove this.
 #![allow(dead_code)]
 
-use std::{
-    fmt, io,
-    io::{Read, Seek},
-    os::unix::fs::FileExt,
-    sync::Arc,
-};
+use std::{fmt, io, io::Read, os::unix::fs::FileExt, sync::Arc};
 
 use bytes::{Buf, Bytes, BytesMut};
 use rfengine::WalChunkMeta;
-use tikv_util::{box_try, error};
+use tikv_util::error;
 
-use crate::{common::TempLocalObject, Result};
+use crate::{
+    common::{LocalObject, TempLocalObject},
+    Result,
+};
 
 /// Data of remote WAL chunk. Resides in memory or local file.
 pub enum WalChunkData {
@@ -81,17 +79,16 @@ impl AssembledWalData {
         }
     }
 
-    pub fn freeze(&mut self) -> Result<()> {
+    pub fn freeze(&mut self) {
         match self {
             Self::BytesMut(bytes_mut) => {
                 *self = Self::Bytes(std::mem::take(bytes_mut).freeze());
             }
             Self::Bytes(_) => {}
             Self::LocalChunks(chunks) => {
-                box_try!(chunks.rewind());
+                chunks.close();
             }
         }
-        Ok(())
     }
 
     pub fn push_online_chunk(&mut self, online_chunk: WalOnlineChunk) {
@@ -131,7 +128,6 @@ impl AssembledWalData {
     }
 }
 
-#[derive(Clone)]
 pub struct LocalWalChunks {
     metas: Arc<Vec<WalChunkMeta>>,
     local_objs: Vec<TempLocalObject>,
@@ -173,16 +169,15 @@ impl LocalWalChunks {
             .or_else(|| self.metas.last().map(|x| x.end_off))
     }
 
-    pub fn rewind(&mut self) -> Result<()> {
+    pub fn close(&mut self) {
         for obj in &mut self.local_objs {
-            box_try!(obj.file.rewind());
+            obj.close();
         }
-        Ok(())
     }
 
     pub fn reader(&self) -> LocalWalChunksReader {
         LocalWalChunksReader {
-            chunks: self.clone(),
+            chunks: self.into(),
             read_off: self.start_off().unwrap_or(0),
             end_off: self.end_off().unwrap_or(0),
             current_chunk_idx: None,
@@ -196,12 +191,34 @@ impl LocalWalChunks {
         debug_assert!(self.end_off().map_or(true, |e| end <= e));
 
         LocalWalChunksReader {
-            chunks: self.clone(),
+            chunks: self.into(),
             read_off: start,
             end_off: end,
             current_chunk_idx: None,
             current_chunk: None,
         }
+    }
+}
+
+struct LocalWalChunksForReader {
+    metas: Arc<Vec<WalChunkMeta>>,
+    local_objs: Vec<LocalObject>,
+    online_chunk: Option<WalOnlineChunk>,
+}
+
+impl From<&LocalWalChunks> for LocalWalChunksForReader {
+    fn from(chunks: &LocalWalChunks) -> Self {
+        Self {
+            metas: chunks.metas.clone(),
+            local_objs: chunks.local_objs.iter().map(|x| x.clone_inner()).collect(),
+            online_chunk: chunks.online_chunk.clone(),
+        }
+    }
+}
+
+impl LocalWalChunksForReader {
+    fn is_empty(&self) -> bool {
+        self.metas.is_empty() && self.online_chunk.is_none()
     }
 }
 
@@ -226,7 +243,7 @@ impl CurrentChunk {
 }
 
 pub struct LocalWalChunksReader {
-    chunks: LocalWalChunks,
+    chunks: LocalWalChunksForReader,
     read_off: u64,
     end_off: u64,
 
@@ -250,7 +267,7 @@ impl io::Read for LocalWalChunksReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.read_impl(buf).map_err(|e| {
             error!("LocalWalChunksReader: read failed: {:?}", e; "reader" => ?self);
-            debug_assert!(false);
+            debug_assert!(false, "err: {:?}", e);
             e
         })
     }
@@ -282,10 +299,10 @@ impl LocalWalChunksReader {
 
         let chunk = if idx < self.chunks.metas.len() {
             let meta = &self.chunks.metas[idx];
-            let local_obj = &self.chunks.local_objs[idx];
+            let local_obj = &mut self.chunks.local_objs[idx];
 
             let mut buf = vec![0; local_obj.len as usize];
-            local_obj.file.read_exact_at(buf.as_mut(), 0)?;
+            local_obj.file(true)?.read_exact_at(buf.as_mut(), 0)?;
             let data =
                 rfengine::decompress_wal_chunk(buf.into()).map_err(|e| io::Error::other(e))?;
 
@@ -499,7 +516,7 @@ mod tests {
             local_objs.push(
                 LocalObject {
                     path: Arc::new(path),
-                    file: Arc::new(f),
+                    file: None,
                     len: chunk.len() as u64,
                 }
                 .into(),
