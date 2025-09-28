@@ -50,7 +50,7 @@ pub struct Config {
     #[serde(skip)]
     pub cli_mode: bool,
 
-    /// Open RfEngine without compaction. This is only used for test.
+    /// Open RfEngine without compaction. This is used for test and debug.
     ///
     /// Default: false
     #[serde(skip)]
