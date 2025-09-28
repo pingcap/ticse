@@ -434,11 +434,10 @@ impl Service {
 impl ChangeData for Service {
     fn event_feed(
         &mut self,
-        ctx: grpcio::RpcContext<'_>,
-        stream: grpcio::RequestStream<ChangeDataRequest>,
-        sink: grpcio::DuplexSink<ChangeDataEvent>,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<ChangeDataRequest>,
+        sink: DuplexSink<ChangeDataEvent>,
     ) {
-        info!("estlibshed connection v1!"; "ctx" => ?ctx.peer());
         self.handle_event_feed(ctx, stream, sink);
     }
 
@@ -460,7 +459,6 @@ impl ChangeData for Service {
         stream: RequestStream<ChangeDataRequest>,
         sink: DuplexSink<ChangeDataEvent>,
     ) {
-        info!("estlibshed connection!"; "ctx" => ?ctx.peer());
         self.handle_event_feed(ctx, stream, sink);
     }
 }

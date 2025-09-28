@@ -885,17 +885,15 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 }
                 Err(e) => {
                     CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
-                    warn!(
-                        "cdc initialize fail: {}", e; "region_id" => region_id,
-                        "conn_id" => ?init.conn_id, "request_id" => ?init.request_id,
-                    );
+                    warn!("cdc initialize fail: {}", e; "request_id" => ?init.request_id,
+                        "region_id" => region_id, "conn_id" => ?init.conn_id);
                     init.deregister_downstream(e)
                 }
             }
             drop(release_scan_task_counter);
         });
-        info!("cdc register region"; "observe_id" => ?observe_id, "downstream_id" => ?downstream_id,
-            "region_id" => region_id, "req_id" => ?request_id, "conn_id" => ?conn.get_id());
+        info!("cdc register region"; "downstream_id" => ?downstream_id,
+            "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn.get_id());
     }
 
     pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
@@ -1149,22 +1147,18 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 }
                 if let Err(e) = sink.unbounded_send(incremental_scan_barrier, true) {
                     warn!("cdc failed to schedule barrier for delta before delta scan";
-                        "region_id" => region_id,
-                        "observe_id" => ?observe_id,
+                        "error" => ?e,
                         "downstream_id" => ?downstream_id,
-                        "error" => ?e);
+                        "region_id" => region_id);
                     return;
                 }
                 if on_init_downstream(&downstream_state) {
                     info!("cdc downstream starts to initialize";
-                        "region_id" => region_id,
-                        "observe_id" => ?observe_id,
-                        "downstream_id" => ?downstream_id);
+                        "downstream_id" => ?downstream_id, "region_id" => region_id);
                 } else {
                     warn!("cdc downstream fails to initialize: canceled";
-                        "region_id" => region_id,
-                        "observe_id" => ?observe_id,
-                        "downstream_id" => ?downstream_id);
+                        "downstream_id" => ?downstream_id,
+                        "region_id" => region_id,);
                 }
                 cb();
             }

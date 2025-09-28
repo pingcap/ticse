@@ -111,9 +111,9 @@ impl Initializer {
         // check the state here to accelerate tasks cancel process.
         if self.downstream_state.load() == DownstreamState::Stopped {
             info!("cdc async incremental scan canceled before start";
-                "region_id" => region_id,
                 "downstream_id" => ?downstream_id,
-                "observe_id" => ?observe_id,
+                "request_id" => ?self.request_id,
+                "region_id" => region_id,
                 "conn_id" => ?self.conn_id);
             return Err(Error::Other(box_err!("scan canceled")));
         }
@@ -196,15 +196,15 @@ impl Initializer {
         defer!(CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec());
 
         let region_id = self.region_id;
+        let request_id = self.request_id;
         let downstream_id = self.downstream_id;
-        let observe_id = self.observe_handle.id;
         let conn_id = self.conn_id;
         let on_cancel = || -> Result<ScanStat> {
             info!(
                 "cdc async incremental scan canceled";
-                "region_id" => region_id,
                 "downstream_id" => ?downstream_id,
-                "observe_id" => ?observe_id,
+                "request_id" => ?request_id,
+                "region_id" => region_id,
                 "conn_id" =>?conn_id,
             );
             Err(box_err!("scan canceled"))
@@ -234,13 +234,13 @@ impl Initializer {
 
         debug!(
             "cdc async incremental scan";
-            "region_id" => region_id,
-            "downstream_id" => ?downstream_id,
-            "observe_id" => ?observe_id,
-            "conn_id" => ?conn_id,
-            "all_key_covered" => ?self.observed_range.all_key_covered,
+            "end_key" => log_wrappers::Value::key(end_key.as_encoded()),
             "start_key" => log_wrappers::Value::key(start_key.as_encoded()),
-            "end_key" => log_wrappers::Value::key(end_key.as_encoded())
+            "all_key_covered" => ?self.observed_range.all_key_covered,
+            "downstream_id" => ?downstream_id,
+            "request_id" => ?request_id,
+            "region_id" => region_id,
+            "conn_id" => ?conn_id,
         );
 
         if self.build_resolver.load(Ordering::Acquire) {
@@ -302,8 +302,10 @@ impl Initializer {
                 CDC_SCAN_LONG_DURATION_REGIONS.inc();
                 scan_long_time.store(true, Ordering::SeqCst);
                 warn!(
-                    "cdc incremental scan takes too long"; "scanned_entries" => total_scanned_entries,
-                    "takes" => ?start.saturating_elapsed(), "downstream_id" => ?self.downstream_id,
+                    "cdc incremental scan takes too long";
+                    "scanned_bytes" => scan_stat.emit, "scanned_entries" => total_scanned_entries,
+                    "sink_takes" => ?sink_time, "takes" => ?start.saturating_elapsed(),
+                    "downstream_id" => ?self.downstream_id, "request_id" => ?request_id,
                     "region_id" => region_id, "conn_id" => ?self.conn_id,
                 );
             }
@@ -333,7 +335,7 @@ impl Initializer {
         info!("cdc async incremental scan finished";
             "scanned_bytes" => scan_stat.emit, "scanned_entries" => total_scanned_entries,
             "sink_takes" => ?sink_time, "takes" => ?takes,
-            "observe_id" => ?observe_id, "downstream_id" => ?downstream_id,
+            "downstream_id" => ?downstream_id, "request_id" => ?self.request_id,
             "region_id" => region_id, "conn_id" => ?conn_id);
 
         CDC_SCAN_DURATION_HISTOGRAM.observe(takes.as_secs_f64());
@@ -428,8 +430,8 @@ impl Initializer {
             .send_all(events, self.scan_truncated.clone())
             .await
         {
-            warn!("cdc send scan event failed"; "err" => ?e, "req_id" => ?self.request_id,
-                "downstream_id" => ?self.downstream_id, "region_id" => self.region_id, "conn_id" => ?self.conn_id);
+            warn!("cdc send scan event failed"; "err" => ?e, "downstream_id" => ?self.downstream_id,
+                "request_id" => ?self.request_id, "region_id" => self.region_id, "conn_id" => ?self.conn_id);
             return Err(Error::Sink(e));
         }
 
@@ -447,11 +449,11 @@ impl Initializer {
         let observe_id = self.observe_handle.id;
         info!(
             "cdc has scanned all incremental scan locks";
+            "lock_count" => locks.len(),
+            "downstream_id" => ?self.downstream_id,
+            "request_id" => ?self.request_id,
             "region_id" => region.get_id(),
             "conn_id" => ?self.conn_id,
-            "downstream_id" => ?self.downstream_id,
-            "lock_count" => locks.len(),
-            "observe_id" => ?observe_id,
         );
 
         fail_point!("before_schedule_resolver_ready");
