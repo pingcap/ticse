@@ -442,7 +442,7 @@ impl StoreMeta {
         // if the region is destroyed due to merge, we remove the region_read_progress
         // via  StoreMsgHandler::on_commit_merge_result to ensure the read ts
         // can be properly handle(even though it's not used currently).
-        if !merged_target.is_some() {
+        if merged_target.is_none() {
             self.region_read_progress.remove(&region.id);
         }
     }

@@ -629,10 +629,8 @@ impl CloudDeltaScanner {
                 self.stats.write.flow_stats.read_bytes += key_len + val_len;
                 let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
                     let old_value = if self.filter_by_ts {
-                        let v = self
-                            .get_old_value(&self.current_raw_key, user_meta.commit_ts)
-                            .await;
-                        v
+                        self.get_old_value(&self.current_raw_key, user_meta.commit_ts)
+                            .await
                     } else {
                         OldValue::None
                     };

@@ -955,12 +955,13 @@ impl Applier {
         // store will call it after handing exec result.
         bind_term(&mut cmd.response, ctx.exec_log_term);
         let cmd_cb = self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change);
-        let mut cmd_batch = CmdBatch::new(&self.observe_info, self.region_id());
         let response = cmd.response.clone();
-        cmd_batch.push(&self.observe_info, self.region_id(), cmd);
-        if let Some(host) = &ctx.coprocessor_host {
-            host.on_flush_applied_cmd_batch(cmd_batch.level, vec![cmd_batch], &ctx.engine);
+
+        if ctx.coprocessor_host.is_some() {
+            debug_assert_eq!(ctx.cmd_batch.len(), 1);
+            ctx.cmd_batch[0].push(&self.observe_info, self.region_id(), cmd);
         }
+
         if let Some(cmd_cb) = cmd_cb {
             cmd_cb.invoke_with_response(response);
         }
@@ -1353,6 +1354,10 @@ impl Applier {
         if committed_entries_drainer.len() == 0 {
             return;
         }
+        if ctx.coprocessor_host.is_some() {
+            ctx.cmd_batch
+                .push(CmdBatch::new(&self.observe_info, self.region_id()));
+        }
 
         // If we send multiple ConfChange commands, only first one will be proposed
         // correctly, others will be saved as a normal entry with no data, so we
@@ -1385,6 +1390,13 @@ impl Applier {
                 ApplyResult::Res(res) => {
                     results.push_back(res);
                 }
+            }
+        }
+
+        if let Some(host) = &ctx.coprocessor_host {
+            let batches = std::mem::replace(&mut ctx.cmd_batch, vec![]);
+            if !batches.is_empty() {
+                host.on_flush_applied_cmd_batch(batches[0].level, batches, &ctx.engine);
             }
         }
         ctx.finish_for(self, results);
@@ -2581,6 +2593,7 @@ pub struct ApplyContext {
     pub(crate) apply_time: LocalHistogram,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
     pub(crate) coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
+    pub(crate) cmd_batch: Vec<CmdBatch>,
 }
 
 impl ApplyContext {
@@ -2599,6 +2612,7 @@ impl ApplyContext {
             apply_time: APPLY_TIME_HISTOGRAM.local(),
             observer: None,
             coprocessor_host,
+            cmd_batch: vec![],
         }
     }
 
