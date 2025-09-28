@@ -1463,8 +1463,7 @@ impl PeerData {
         let truncated_index = batch.truncated_idx;
         if self.truncated_idx < truncated_index {
             self.truncated_idx = truncated_index;
-            // DEBUG: no truncation
-            // truncated_blocks.extend(self.raft_logs.truncate(truncated_index));
+            truncated_blocks.extend(self.raft_logs.truncate(truncated_index));
         }
         if self.truncated_idx == TRUNCATE_ALL_INDEX
             && truncated_index > 0

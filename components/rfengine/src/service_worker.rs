@@ -219,7 +219,8 @@ impl ServiceWorker {
                     self.handle_rotate(epoch_id, cache_wb_for_compact);
                 }
                 ServiceTask::Truncates(truncates) => {
-                    // print the total number of truncated log entries, calling the size() of each block
+                    // print the total number of truncated log entries, calling the size() of each
+                    // block
                     let total_truncated_logs: usize = truncates
                         .iter()
                         .flat_map(|blocks| blocks.iter())

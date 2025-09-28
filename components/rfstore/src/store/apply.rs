@@ -221,6 +221,13 @@ pub(crate) struct ApplyBatch {
     pub(crate) msgs: Vec<ApplyMsg>,
     pub(crate) applying_cnt: Arc<AtomicU64>,
     pub(crate) send_time: Instant,
+    pub(crate) size: usize,
+}
+
+impl ApplyBatch {
+    pub fn estimated_size(&self) -> usize {
+        self.msgs.iter().map(|m| m.estimated_size()).sum()
+    }
 }
 
 /// The Applier of a Region which is responsible for handling committed

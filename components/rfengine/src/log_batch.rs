@@ -76,6 +76,12 @@ impl RaftLogOp {
     }
 }
 
+impl Drop for RaftLogOp {
+    fn drop(&mut self) {
+        info!("Dropping RaftLogOp, data len={}", self.data.len());
+    }
+}
+
 // VecDeque is a ringbuffer which leaves one space empty, so that the capacity
 // is (n + 1).next_power_of_two() - 1 which means 256 corresponds to 511.
 pub(crate) const RAFT_LOG_BLOCK_CAP: usize = 255;
