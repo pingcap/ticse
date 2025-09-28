@@ -111,6 +111,8 @@ static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Default thread pool size for DFS::s3.
+const DEFAULT_S3_DFS_POOL_SIZE: usize = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -139,7 +141,7 @@ struct SyncRegionByIdRequest {
 pub struct StatusServer {
     thread_pool: Runtime,
     hyper_pool: Arc<Runtime>,
-    s3fs_pool: Arc<Runtime>,
+    s3fs_pool: Option<Arc<Runtime>>,
     tx: Sender<()>,
     rx: Option<Receiver<()>>,
     addr: Option<SocketAddr>,
@@ -184,13 +186,17 @@ impl StatusServer {
             .build()?;
         let hyper_pool = Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(status_thread_pool_size)
+            .worker_threads(
+                status_thread_pool_size
+                    .saturating_sub(DEFAULT_S3_DFS_POOL_SIZE)
+                    .max(DEFAULT_S3_DFS_POOL_SIZE),
+            )
             .thread_name("status-hyper")
             .after_start_wrapper(|| debug!("Hyper server started"))
             .before_stop_wrapper(|| debug!("stopping hyper server"))
             .build()?;
         let s3fs_pool = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(DEFAULT_S3_DFS_POOL_SIZE)
             .enable_all()
             .thread_name("status-s3-client")
             .with_sys_hooks()
@@ -201,7 +207,7 @@ impl StatusServer {
         Ok(StatusServer {
             thread_pool,
             hyper_pool: Arc::new(hyper_pool),
-            s3fs_pool: Arc::new(s3fs_pool),
+            s3fs_pool: Some(Arc::new(s3fs_pool)),
             tx,
             rx: Some(rx),
             addr: None,
@@ -1949,6 +1955,12 @@ impl StatusServer {
     pub fn stop(self) {
         let _ = self.tx.send(());
         self.thread_pool.shutdown_timeout(Duration::from_secs(3));
+        // SAFETY: won't access s3fs pool after stopped.
+        let s3fs_pool = self.s3fs_pool.unwrap();
+        if let Some(runtime) = Arc::into_inner(s3fs_pool) {
+            // The final referee could shutdown all background tasks.
+            runtime.shutdown_background();
+        }
     }
 
     // Return listening address, this may only be used for outer test
@@ -2128,7 +2140,7 @@ impl StatusServer {
         C: ServerConnection,
     {
         let ctx = Arc::new(StatusContext {
-            s3fs_pool: self.s3fs_pool.clone(),
+            s3fs_pool: self.s3fs_pool.clone().unwrap(),
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
             router: self.router.clone(),
@@ -2338,7 +2350,8 @@ impl StatusServer {
         let addr = SocketAddr::from_str(&status_addr)?;
 
         let incoming = {
-            let _enter = self.hyper_pool.enter();
+            let _enter_hyper = self.hyper_pool.enter();
+            let _enter_s3fs = self.s3fs_pool.clone().unwrap().enter();
             AddrIncoming::bind(&addr)
         }?;
         self.addr = Some(incoming.local_addr());
