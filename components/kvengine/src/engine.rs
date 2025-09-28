@@ -760,6 +760,7 @@ impl EngineCore {
             zstd_compression_lvl,
             checksum_type,
             shard.encryption_key.clone(),
+            WRITE_CF,
         );
         let mut fids = vec![];
 

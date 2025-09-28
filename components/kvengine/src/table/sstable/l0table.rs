@@ -314,7 +314,7 @@ impl L0Builder {
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         let mut builders = Vec::with_capacity(4);
-        for _ in 0..NUM_CFS {
+        for cf in 0..NUM_CFS {
             let builder = Builder::new(
                 fid,
                 block_size,
@@ -322,6 +322,7 @@ impl L0Builder {
                 0,
                 checksum_type,
                 encryption_key.clone(),
+                cf,
             );
             builders.push(builder);
         }

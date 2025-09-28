@@ -702,7 +702,7 @@ impl EngineCore {
                     }
                 }
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
-                let lh = LevelHandler::new(level, tables);
+                let lh = LevelHandler::new(cf, level, tables);
                 new_cfs[cf].set_level(lh);
             }
         }
@@ -774,7 +774,7 @@ impl EngineCore {
                         .map(|id| cs.ln_tables.get(&id).unwrap().clone()),
                 );
                 new_level_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
-                let new_level = LevelHandler::new(level, new_level_tables);
+                let new_level = LevelHandler::new(cf as usize, level, new_level_tables);
                 new_cfs[cf as usize].set_level(new_level);
             }
         }
@@ -926,7 +926,7 @@ impl EngineCore {
             }
             new_level_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         }
-        let new_level = LevelHandler::new(level, new_level_tables);
+        let new_level = LevelHandler::new(cf, level, new_level_tables);
         new_level.check_order(cf, shard.tag());
         new_level
     }

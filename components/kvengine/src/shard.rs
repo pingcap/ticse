@@ -2456,7 +2456,7 @@ impl ShardDataCore {
         for mem_tbl in &self.mem_tbls {
             for cf in 0..NUM_CFS {
                 let skl = mem_tbl.get_cf(cf);
-                if skl.has_over_bound_data(self.inner_start(), self.inner_end()) {
+                if skl.has_over_bound_data(self.inner_start(), self.inner_end(), cf) {
                     return true;
                 }
             }
@@ -2569,7 +2569,7 @@ pub(crate) struct ShardCfBuilder {
 impl ShardCfBuilder {
     pub(crate) fn new(cf: usize) -> Self {
         Self {
-            levels: vec![LevelHandlerBuilder::new(); CF_LEVELS[cf]],
+            levels: vec![LevelHandlerBuilder::new(cf); CF_LEVELS[cf]],
         }
     }
 
@@ -2589,19 +2589,21 @@ impl ShardCfBuilder {
 #[derive(Clone)]
 struct LevelHandlerBuilder {
     tables: Option<Vec<SsTable>>,
+    cf: usize,
 }
 
 impl LevelHandlerBuilder {
-    fn new() -> Self {
+    fn new(cf: usize) -> Self {
         Self {
             tables: Some(vec![]),
+            cf,
         }
     }
 
     fn build(&mut self, level: usize) -> LevelHandler {
         let mut tables = self.tables.take().unwrap();
         tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
-        LevelHandler::new(level, tables)
+        LevelHandler::new(self.cf, level, tables)
     }
 
     fn add_table(&mut self, tbl: SsTable) {
@@ -2621,7 +2623,7 @@ impl ShardCf {
     pub(crate) fn new(cf: usize) -> Self {
         let mut levels = vec![];
         for j in 1..=CF_LEVELS[cf] {
-            levels.push(LevelHandler::new(j, vec![]));
+            levels.push(LevelHandler::new(cf, j, vec![]));
         }
         Self { levels }
     }
@@ -2655,12 +2657,13 @@ impl ShardCf {
 #[derive(Default, Clone)]
 pub struct LevelHandler {
     pub(crate) tables: Arc<Vec<SsTable>>,
+    pub(crate) cf: usize,
     pub(crate) level: usize,
     pub(crate) max_ts: u64,
 }
 
 impl LevelHandler {
-    pub fn new(level: usize, tables: Vec<SsTable>) -> Self {
+    pub fn new(cf: usize, level: usize, tables: Vec<SsTable>) -> Self {
         let mut max_ts = 0;
         for tbl in &tables {
             if max_ts < tbl.max_ts {
@@ -2669,6 +2672,7 @@ impl LevelHandler {
         }
         Self {
             tables: Arc::new(tables),
+            cf,
             level,
             max_ts,
         }
@@ -2706,6 +2710,11 @@ impl LevelHandler {
 
     // Note: the `key` may be on the left outside the returned sstable.
     pub(crate) fn get_table(&self, key: InnerKey<'_>) -> Option<&SsTable> {
+        let key = if self.cf == EXTRA_CF {
+            key.trim_extra_cf_ts()
+        } else {
+            key
+        };
         let idx = search(self.tables.len(), |i| self.tables[i].biggest() >= key);
         if idx >= self.tables.len() {
             return None;
@@ -3211,6 +3220,15 @@ impl DeletePrefixes {
             let inner_p = InnerKey::from_outer_key(p);
             inner_prefix.starts_with(inner_p.deref())
         })
+    }
+
+    pub(crate) fn cover_key_for_cf(&self, cf: usize, inner_key: InnerKey<'_>) -> bool {
+        if cf == EXTRA_CF {
+            let raw_key = inner_key.trim_extra_cf_ts();
+            self.cover_prefix(raw_key)
+        } else {
+            self.cover_prefix(inner_key)
+        }
     }
 
     pub(crate) fn cover_range(&self, inner_start: InnerKey<'_>, inner_end: InnerKey<'_>) -> bool {

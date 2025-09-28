@@ -1440,6 +1440,7 @@ impl BuildingWorker {
                 ZSTD_COMPRESSION_LEVEL,
                 checksum_type,
                 encryption_key,
+                WRITE_CF,
             );
             let mut entries = 0;
             let mut offset = 0;

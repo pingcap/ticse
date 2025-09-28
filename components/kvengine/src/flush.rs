@@ -361,6 +361,7 @@ impl Engine {
     ) -> Vec<(L0Create, Bytes)> {
         let start = task.inner_start();
         let end = task.inner_end();
+        let data_bound = task.range.data_bound();
         let opts = &self.opts.table_builder_options;
         let split_l0_size = opts.max_table_size as u64 * 3 / 2; // use fixed ratio for split l0 size.
         let write_cf_size = m.get_cf(WRITE_CF).size() as u64;
@@ -386,6 +387,7 @@ impl Engine {
                 0,
                 checksum_type,
                 task.encryption_key.clone(),
+                WRITE_CF,
             );
             write_cf_builder.set_snap_version(m.get_snap_version());
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
@@ -442,11 +444,16 @@ impl Engine {
             // If CF is not managed, we only need to keep the latest version.
             let rc = !CF_MANAGED[cf];
             let mut prev_key = BytesMut::new();
-            it.seek(start);
+            seek_for_cf(cf, &mut it, &data_bound);
             while it.valid() {
                 let key = it.key();
-                if key >= end {
-                    break;
+                match check_skip(cf, key, &data_bound) {
+                    SkipAction::None => {}
+                    SkipAction::Next => {
+                        it.next();
+                        continue;
+                    }
+                    SkipAction::Break => break,
                 }
                 if rc && prev_key == key.deref() {
                     // For read committed CF, we can discard all the old

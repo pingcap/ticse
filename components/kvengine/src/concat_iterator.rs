@@ -9,7 +9,7 @@ use crate::{
         sstable::{SsTable, TableIterator},
         InnerKey, Iterator, Value,
     },
-    LevelHandler,
+    LevelHandler, WRITE_CF,
 };
 
 // ConcatIterator concatenates the sequences defined by several iterators.  (It
@@ -50,7 +50,7 @@ impl ConcatIterator {
     }
 
     pub(crate) fn new_with_tables(tables: Vec<SsTable>, reversed: bool, fill_cache: bool) -> Self {
-        let level = LevelHandler::new(1, tables);
+        let level = LevelHandler::new(WRITE_CF, 1, tables);
         let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
         ConcatIterator {
             idx: -1,

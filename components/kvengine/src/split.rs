@@ -167,7 +167,7 @@ impl Engine {
                             new_level_tbls.push(tbl.clone());
                         }
                     }
-                    let new_level = LevelHandler::new(lh.level, new_level_tbls);
+                    let new_level = LevelHandler::new(lh.cf, lh.level, new_level_tbls);
                     new_cfs[cf].set_level(new_level);
                 }
             }

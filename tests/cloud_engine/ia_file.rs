@@ -23,7 +23,7 @@ use kvengine::{
         sstable::{self},
         ChecksumType, InnerKey, Value, NO_COMPRESSION,
     },
-    FileMeta,
+    FileMeta, WRITE_CF,
 };
 use proptest::prelude::*;
 use rand::prelude::*;
@@ -711,6 +711,7 @@ fn make_sstable(
         0,
         ChecksumType::default(),
         None,
+        WRITE_CF,
     );
     let mut val = vec![0; val_len];
     let mut ver = n as u64;
@@ -749,6 +750,7 @@ fn make_blob_table_with_kvs(
         0,
         ChecksumType::default(),
         None,
+        WRITE_CF,
     );
     let mut blob_builder = BlobTableBuilder::new(blob_fid, NO_COMPRESSION, 0, 0, 32, None);
     let meta = 0u8;

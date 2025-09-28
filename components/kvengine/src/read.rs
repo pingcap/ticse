@@ -587,7 +587,7 @@ impl SnapAccessCore {
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
+                if !tbl.overlap_key(inner_key, cf) {
                     continue;
                 }
                 let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
@@ -648,29 +648,8 @@ impl SnapAccessCore {
                 iters.push(Box::new(skip_op_iter))
             }
         }
-        for mem_tbl in &self.data.mem_tbls {
-            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
-        }
-        for l0 in &self.data.l0_tbls {
-            if let Some(tbl) = &l0.get_cf(cf) {
-                iters.push(tbl.new_iterator(reversed, fill_cache));
-            }
-        }
-        let scf = self.data.get_cf(cf);
-        for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 {
-                continue;
-            }
-            if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
-                continue;
-            }
-            iters.push(Box::new(ConcatIterator::new(
-                lh.clone(),
-                reversed,
-                fill_cache,
-            )));
-        }
+        self.append_mem_l0_iterators(cf, reversed, fill_cache, &mut iters);
+        self.append_cf_iterators(cf, reversed, fill_cache, &mut iters);
         table::new_merge_iterator(iters, reversed)
     }
 
@@ -690,19 +669,39 @@ impl SnapAccessCore {
         let sync_merge_iter: Box<dyn table::Iterator> = {
             let mut sync_iters: Vec<Box<dyn table::Iterator>> =
                 Vec::with_capacity(self.data.mem_tbls.len() + self.data.l0_tbls.len());
-            for mem_tbl in &self.data.mem_tbls {
-                sync_iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
-            }
-            for l0 in &self.data.l0_tbls {
-                if let Some(tbl) = &l0.get_cf(cf) {
-                    sync_iters.push(tbl.new_iterator(reversed, fill_cache));
-                }
-            }
+            self.append_mem_l0_iterators(cf, reversed, fill_cache, &mut sync_iters);
             Box::new(AsyncMergeIterator::new(sync_iters, reversed, true)) as _
         };
 
         let mut iters = vec![sync_merge_iter];
+        self.append_cf_iterators(cf, reversed, fill_cache, &mut iters);
+        Box::new(AsyncMergeIterator::new(iters, reversed, false))
+    }
 
+    fn append_mem_l0_iterators(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        iters: &mut Vec<Box<dyn table::Iterator>>,
+    ) {
+        for mem_tbl in &self.data.mem_tbls {
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(tbl) = &l0.get_cf(cf) {
+                iters.push(tbl.new_iterator(reversed, fill_cache));
+            }
+        }
+    }
+
+    fn append_cf_iterators(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        iters: &mut Vec<Box<dyn table::Iterator>>,
+    ) {
         let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
             if lh.tables.len() == 0 {
@@ -712,13 +711,20 @@ impl SnapAccessCore {
                 iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
                 continue;
             }
-            iters.push(Box::new(ConcatIterator::new(
-                lh.clone(),
-                reversed,
-                fill_cache,
-            )));
+            if cf == EXTRA_CF {
+                // extra cf may not satisfy the non-overlap property, so we need to
+                // put every extra cf table in merge iterator.
+                for tbl in lh.tables.iter() {
+                    iters.push(tbl.new_iterator(reversed, fill_cache));
+                }
+            } else {
+                iters.push(Box::new(ConcatIterator::new(
+                    lh.clone(),
+                    reversed,
+                    fill_cache,
+                )));
+            }
         }
-        Box::new(AsyncMergeIterator::new(iters, reversed, false))
     }
 
     pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {

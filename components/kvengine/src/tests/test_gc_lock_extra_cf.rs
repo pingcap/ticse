@@ -123,8 +123,8 @@ fn new_lock_cf_table(
         comp_lvl,
         ChecksumType::Crc32,
         None,
+        LOCK_CF,
     );
-    builder.set_is_lock_cf();
     for i in begin..end {
         let key = engine.key_builder.i_to_inner_key(i);
         let val = if del {

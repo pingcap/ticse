@@ -710,6 +710,15 @@ impl SsTableCore {
         InnerKey::from_inner_buf(self.biggest_buf.chunk())
     }
 
+    pub fn overlap_key(&self, key: InnerKey<'_>, cf: usize) -> bool {
+        let check_key = if cf == crate::EXTRA_CF {
+            key.trim_extra_cf_ts()
+        } else {
+            key
+        };
+        self.smallest() <= check_key && check_key <= self.biggest()
+    }
+
     pub fn compression_type(&self) -> u8 {
         self.footer.compression_type
     }
@@ -1142,10 +1151,13 @@ pub(crate) mod test_util {
 
     use rand::Rng;
 
-    use crate::table::{
-        file,
-        sstable::{BlockCache, BlockCacheType, Builder, SsTable},
-        ChecksumType, InnerKey, Value, NO_COMPRESSION,
+    use crate::{
+        table::{
+            file,
+            sstable::{BlockCache, BlockCacheType, Builder, SsTable},
+            ChecksumType, InnerKey, Value, NO_COMPRESSION,
+        },
+        WRITE_CF,
     };
 
     pub(crate) static TEST_ID_ALLOC: std::sync::atomic::AtomicU64 =
@@ -1193,6 +1205,7 @@ pub(crate) mod test_util {
             0,
             ChecksumType::default(),
             None,
+            WRITE_CF,
         )
     }
 

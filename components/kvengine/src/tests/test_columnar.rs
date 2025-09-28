@@ -364,8 +364,8 @@ fn test_columnar_major_compaction() {
         &mut saved_vals,
     );
 
-    let level_handler_1 = LevelHandler::new(1, vec![l1_tbl_0.clone(), l1_tbl_1.clone()]);
-    let level_handler_2 = LevelHandler::new(2, vec![l2_tbl_0.clone(), l2_tbl_1.clone()]);
+    let level_handler_1 = LevelHandler::new(WRITE_CF, 1, vec![l1_tbl_0.clone(), l1_tbl_1.clone()]);
+    let level_handler_2 = LevelHandler::new(WRITE_CF, 2, vec![l2_tbl_0.clone(), l2_tbl_1.clone()]);
     let mut write_cf = ShardCf::new(WRITE_CF);
     write_cf.set_level(level_handler_1);
     write_cf.set_level(level_handler_2);
@@ -560,8 +560,8 @@ fn test_columnar_major_compaction_multiple_tables() {
     }
     l1_tbls.sort_by_key(|tbl| tbl.smallest().to_vec());
     l2_tbls.sort_by_key(|tbl| tbl.smallest().to_vec());
-    let level_handler_1 = LevelHandler::new(1, l1_tbls.clone());
-    let level_handler_2 = LevelHandler::new(2, l2_tbls.clone());
+    let level_handler_1 = LevelHandler::new(0, 1, l1_tbls.clone());
+    let level_handler_2 = LevelHandler::new(0, 2, l2_tbls.clone());
     let mut write_cf = ShardCf::new(WRITE_CF);
     write_cf.set_level(level_handler_1);
     write_cf.set_level(level_handler_2);
@@ -1158,6 +1158,7 @@ fn new_sst_table_for_columnar(
         comp_lvl,
         ChecksumType::Crc32,
         None,
+        WRITE_CF,
     );
     let ctx = Mutex::new(EvalContext::default());
     for i in begin..end {

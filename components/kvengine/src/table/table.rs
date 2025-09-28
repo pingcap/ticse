@@ -676,6 +676,13 @@ impl<'a> InnerKey<'a> {
             key: &self.key[start..end],
         }
     }
+
+    /// Get the raw key for extra cf, which is the key without the last 8 bytes
+    /// timestamp.
+    pub fn trim_extra_cf_ts(&self) -> Self {
+        let raw_key = &self.key[..self.key.len() - 8];
+        InnerKey::from_inner_buf(raw_key)
+    }
 }
 
 impl Deref for InnerKey<'_> {

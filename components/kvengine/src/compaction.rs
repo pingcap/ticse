@@ -395,6 +395,10 @@ impl CompactionRequest {
         InnerKey::from_outer_end_key(&self.outer_end)
     }
 
+    pub fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.inner_start(), self.inner_end(), false)
+    }
+
     pub fn get_tag(&self) -> String {
         format!("[{}:{}:{}]", self.engine_id, self.shard_id, self.shard_ver)
     }
@@ -2804,6 +2808,7 @@ async fn compact_destroy_range(
     del_prefix: &[u8],
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
+    let data_bound = req.data_bound();
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
@@ -2849,14 +2854,19 @@ async fn compact_destroy_range(
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
-                    let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    let mut iter: Box<dyn table::Iterator> = cf_t.new_iterator(false, false);
+                    seek_for_cf(cf, &mut iter, &data_bound);
                     while iter.valid() {
                         let key = iter.key();
-                        if key >= req.inner_end() {
-                            break;
+                        match check_skip(cf, key, &data_bound) {
+                            SkipAction::None => {}
+                            SkipAction::Next => {
+                                iter.next();
+                                continue;
+                            }
+                            SkipAction::Break => break,
                         }
-                        if !del_prefixes.cover_prefix(key) {
+                        if !del_prefixes.cover_key_for_cf(cf, key) {
                             builder.add(cf, key, &iter.value(), None);
                         }
                         iter.next_all_version();
@@ -2878,15 +2888,21 @@ async fn compact_destroy_range(
                 compression_lvl,
                 ctx.checksum_type,
                 ctx.encryption_key.clone(),
+                cf as usize,
             );
-            let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            let mut iter: Box<dyn table::Iterator> = t.new_iterator(false, false);
+            seek_for_cf(cf as usize, &mut iter, &data_bound);
             while iter.valid() {
                 let key = iter.key();
-                if key >= req.inner_end() {
-                    break;
+                match check_skip(cf as usize, key, &data_bound) {
+                    SkipAction::None => {}
+                    SkipAction::Next => {
+                        iter.next();
+                        continue;
+                    }
+                    SkipAction::Break => break,
                 }
-                if !del_prefixes.cover_prefix(key) {
+                if !del_prefixes.cover_key_for_cf(cf as usize, key) {
                     builder.add(key, &iter.value(), None);
                 }
                 iter.next_all_version();
@@ -3148,6 +3164,7 @@ async fn compact_truncate_ts(
                 compression_lvl,
                 checksum_type,
                 ctx.encryption_key.clone(),
+                cf as usize,
             );
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
@@ -3345,6 +3362,7 @@ async fn compact_trim_over_bound(
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
+    let data_bound = DataBound::new(req.inner_start(), req.inner_end(), false);
 
     let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
@@ -3373,12 +3391,17 @@ async fn compact_trim_over_bound(
             );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
-                    let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    let mut iter: Box<dyn Iterator> = cf_t.new_iterator(false, false);
+                    seek_for_cf(cf, &mut iter, &data_bound);
                     while iter.valid() {
                         let key = iter.key();
-                        if key >= req.inner_end() {
-                            break;
+                        match check_skip(cf, key, &data_bound) {
+                            SkipAction::None => {}
+                            SkipAction::Next => {
+                                iter.next();
+                                continue;
+                            }
+                            SkipAction::Break => break,
                         }
                         builder.add(cf, key, &iter.value(), None);
                         iter.next_all_version();
@@ -3400,13 +3423,19 @@ async fn compact_trim_over_bound(
                 compression_lvl,
                 checksum_tp,
                 ctx.encryption_key.clone(),
+                cf as usize,
             );
-            let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            let mut iter: Box<dyn table::Iterator> = t.new_iterator(false, false);
+            seek_for_cf(cf as usize, &mut iter, &data_bound);
             while iter.valid() {
                 let key = iter.key();
-                if key >= req.inner_end() {
-                    break;
+                match check_skip(cf as usize, key, &data_bound) {
+                    SkipAction::None => {}
+                    SkipAction::Next => {
+                        iter.next();
+                        continue;
+                    }
+                    SkipAction::Break => break,
                 }
                 builder.add(key, &iter.value(), None);
                 iter.next_all_version();
@@ -3730,8 +3759,7 @@ async fn compact_for_cf(
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
     let shard_id = ctx.req.shard_id;
-    let start = ctx.req.inner_start();
-    let end = ctx.req.inner_end();
+    let data_bound = ctx.req.data_bound();
     let fs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
@@ -3745,10 +3773,8 @@ async fn compact_for_cf(
         compression_lvl,
         checksum_tp,
         ctx.encryption_key.clone(),
+        cf,
     );
-    if cf == LOCK_CF {
-        sst_builder.set_is_lock_cf();
-    }
     let mut cur_blob_table_id = 0;
     // Owns the decompressed blob value while reading from the orginal blob
     // table, to reduce the memory re-allocation.
@@ -3778,8 +3804,17 @@ async fn compact_for_cf(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek(start);
-    while iter.valid() && iter.key() < end {
+    seek_for_cf(cf, iter, &data_bound);
+    while iter.valid() {
+        let key = iter.key();
+        match check_skip(cf, key, &data_bound) {
+            SkipAction::None => {}
+            SkipAction::Next => {
+                iter.next();
+                continue;
+            }
+            SkipAction::Break => break,
+        }
         let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
@@ -3972,6 +4007,36 @@ async fn compact_for_cf(
         return Err(errors.pop().unwrap().into());
     }
     Ok((sst_creates, blob_table_creates))
+}
+
+pub(crate) enum SkipAction {
+    None,
+    Next,
+    Break,
+}
+
+pub(crate) fn check_skip(cf: usize, key: InnerKey<'_>, bound: &DataBound<'_>) -> SkipAction {
+    if cf == EXTRA_CF {
+        let raw_key = key.trim_extra_cf_ts();
+        if !bound.overlap_key(raw_key) {
+            SkipAction::Next
+        } else {
+            SkipAction::None
+        }
+    } else if key >= bound.upper_bound {
+        SkipAction::Break
+    } else {
+        SkipAction::None
+    }
+}
+
+pub(crate) fn seek_for_cf(cf: usize, iter: &mut Box<dyn table::Iterator>, bound: &DataBound<'_>) {
+    if cf == EXTRA_CF {
+        // extra_cf seek start may loss some keys because of the encoding.
+        iter.rewind();
+    } else {
+        iter.seek(bound.lower_bound);
+    }
 }
 
 async fn l0_compact(

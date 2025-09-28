@@ -10,9 +10,12 @@ use txn_types::Lock;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
-use crate::table::{
-    blobtable::BlobRef, ChecksumType, InnerKey, SnapVersion, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,
-    NO_COMPRESSION, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
+use crate::{
+    table::{
+        blobtable::BlobRef, ChecksumType, InnerKey, SnapVersion, BIT_HAS_OLD_VERSION,
+        LZ4_COMPRESSION, NO_COMPRESSION, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
+    },
+    EXTRA_CF, LOCK_CF,
 };
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
 pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
@@ -131,7 +134,7 @@ pub struct Builder {
     total_blob_size: u64,
     encryption_key: Option<EncryptionKey>,
     snap_version: SnapVersion,
-    is_lock_cf: bool,
+    cf: usize,
     max_lock_ts: u64,
 }
 
@@ -144,6 +147,7 @@ impl Builder {
         compression_lvl: i32,
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
+        cf: usize,
     ) -> Self {
         let mut x = Self::default();
         x.sst_fid = sst_fid;
@@ -154,15 +158,12 @@ impl Builder {
         x.old_builder.compression_tp = compression_tp;
         x.old_builder.compression_lvl = compression_lvl;
         x.encryption_key = encryption_key;
+        x.cf = cf;
         x
     }
 
     pub fn set_snap_version(&mut self, snap_version: SnapVersion) {
         self.snap_version = snap_version;
-    }
-
-    pub fn set_is_lock_cf(&mut self) {
-        self.is_lock_cf = true;
     }
 
     pub fn reset(&mut self, sst_fid: u64) {
@@ -221,13 +222,26 @@ impl Builder {
             }
             self.block_builder.add_entry(key, *val, blob_ref);
             self.key_hashes.push(farmhash::fingerprint64(key));
-            if self.smallest.is_empty() {
+            if self.cf == EXTRA_CF {
+                // Extra CF keys are encoded with start_ts at the end of key.
+                // We need to remove ts suffix to build smallest and biggest for the file.
+                // So when region split, the file can be correctly added to the new region.
+                let raw_key = inner_key.trim_extra_cf_ts();
+                if self.smallest.is_empty() || raw_key.deref() < self.smallest.as_slice() {
+                    self.smallest.truncate(0);
+                    self.smallest.extend_from_slice(&raw_key);
+                }
+                if raw_key.deref() > self.biggest.as_slice() {
+                    self.biggest.truncate(0);
+                    self.biggest.extend_from_slice(&raw_key);
+                }
+            } else if self.smallest.is_empty() {
                 self.smallest.extend_from_slice(key);
             }
             if self.max_ts < val.version {
                 self.max_ts = val.version;
             }
-            if self.is_lock_cf {
+            if self.cf == LOCK_CF {
                 if let Some(ts) = Lock::parse_ts(val.get_value()) {
                     if self.max_lock_ts < ts {
                         self.max_lock_ts = ts;
@@ -269,8 +283,17 @@ impl Builder {
 
     pub fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> BuildResult {
         if self.block_builder.block.kv_size > 0 {
-            let last_key = self.block_builder.block.tmp_keys.get_last();
-            self.biggest.extend_from_slice(last_key);
+            if self.cf != EXTRA_CF {
+                // extra cf's biggest is updated on every key add.
+                let last_key = self.block_builder.block.tmp_keys.get_last();
+                self.biggest.extend_from_slice(last_key);
+            } else {
+                info!(
+                    "build extra cf biggest key {:?}, id {}",
+                    hex::encode(&self.biggest),
+                    self.sst_fid
+                );
+            }
             self.block_builder
                 .finish_block(self.sst_fid, self.checksum_type);
         }
@@ -779,7 +802,16 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use bstr::ByteSlice;
+    use bytes::Bytes;
+
     use super::*;
+    use crate::table::{
+        file::InMemFile,
+        sstable::{BlockCache, SsTable},
+    };
     #[test]
     fn test_entry_slice() {
         let mut es = EntrySlice::default();
@@ -794,5 +826,47 @@ mod tests {
     #[test]
     fn test_property_key() {
         assert_eq!("max_ts".as_bytes(), b"max_ts");
+    }
+
+    #[test]
+    fn test_extra_cf_smallest_biggest() {
+        let file_id = 10;
+        let mut builder = Builder::new(
+            file_id,
+            4096,
+            LZ4_COMPRESSION,
+            3,
+            ChecksumType::Crc32,
+            None,
+            EXTRA_CF,
+        );
+
+        // 'abcd' > 'abc', but 'abcdxxxxxxxxx' < 'abcxxxxxxxxx'
+        // the smallest truncated ts should be 'abc'.
+        let mut key1 = r"abcd".as_bytes().to_vec();
+        key1.extend_from_slice(b"xxxxxxxx");
+        let mut key2 = r"abc".as_bytes().to_vec();
+        key2.extend_from_slice(b"xxxxxxxx");
+
+        // 'def' > 'de', but 'defxxxxxxxx' < 'dexxxxxxxx'
+        // the biggest key should be 'def'.
+        let mut key3 = r"def".as_bytes().to_vec();
+        key3.extend_from_slice(b"xxxxxxxx");
+        let mut key4 = r"de".as_bytes().to_vec();
+        key4.extend_from_slice(b"xxxxxxxx");
+
+        let val = b"some_value".as_bytes();
+        let tval = Value::new_with_meta_version(0, 100, 0, val);
+        builder.add(InnerKey::from_inner_buf(&key1), &tval, None);
+        builder.add(InnerKey::from_inner_buf(&key2), &tval, None);
+        builder.add(InnerKey::from_inner_buf(&key3), &tval, None);
+        builder.add(InnerKey::from_inner_buf(&key4), &tval, None);
+        let mut data_buf = Vec::new();
+        builder.finish(0, &mut data_buf);
+        let data = Bytes::from(data_buf);
+        let file = InMemFile::new(file_id, data);
+        let sst = SsTable::new(Arc::new(file), BlockCache::None, None).unwrap();
+        assert_eq!(sst.smallest().deref(), "abc".as_bytes());
+        assert_eq!(sst.biggest().deref(), "def".as_bytes());
     }
 }

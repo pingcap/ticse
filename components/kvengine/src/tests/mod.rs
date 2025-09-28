@@ -1481,6 +1481,7 @@ async fn new_table(
         comp_lvl,
         ChecksumType::Crc32,
         None,
+        WRITE_CF,
     );
     for i in begin..end {
         let key = engine.key_builder.i_to_inner_key(i);
@@ -1570,7 +1571,12 @@ fn load_data(
         for cf in 0..3 {
             let val = key.repeat(cf + 2);
             let version = if cf == 1 { 0 } else { version };
-            wb.put(cf, key.as_bytes(), val.as_bytes(), 0, &[], version);
+            let cf_key = if cf == EXTRA_CF {
+                encode_extra_txn_status_key(key.as_bytes(), version).to_vec()
+            } else {
+                key.as_bytes().to_vec()
+            };
+            wb.put(cf, &cf_key, val.as_bytes(), 0, &[], version);
         }
         if i % 100 == 99 {
             info!("load data {}:{}", i - 99, i);
@@ -1661,7 +1667,12 @@ async fn check_get(
         let snap = SnapAccess::new(&shard);
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
-            let item = snap.get(cf, key.as_bytes(), version).await;
+            let cf_key = if cf == EXTRA_CF {
+                encode_extra_txn_status_key(key.as_bytes(), version - 1).to_vec()
+            } else {
+                key.as_bytes().to_vec()
+            };
+            let item = snap.get(cf, &cf_key, version).await;
             if item.is_valid() {
                 if !exist {
                     if item.is_deleted() {
@@ -1706,7 +1717,11 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
                     break;
                 }
                 let key = i_to_key(i as i32, en.opts.blob_table_build_options.min_blob_size);
-                assert_eq!(iter.key(), key.as_bytes());
+                if cf == EXTRA_CF {
+                    assert!(iter.key().starts_with(key.as_bytes()));
+                } else {
+                    assert_eq!(iter.key(), key.as_bytes());
+                }
                 assert_eq!(iter.val(), key.repeat(cf + 2).as_bytes());
                 i += 1;
                 iter.next().await;

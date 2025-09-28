@@ -19,7 +19,7 @@ use crate::{
         table::{Iterator, Value, VALUE_VERSION_LEN, VALUE_VERSION_OFF},
         InnerKey,
     },
-    SnapAccess,
+    SnapAccess, EXTRA_CF,
 };
 
 pub const MAX_HEIGHT: usize = 14;
@@ -211,16 +211,30 @@ impl SkipList {
         }
     }
 
-    pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+    pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>, cf: usize) -> bool {
         let mut iter = self.new_iterator(false);
         iter.rewind();
-        if iter.valid() && iter.key() < start {
-            return true;
+        if iter.valid() {
+            let key = if cf == EXTRA_CF {
+                iter.key().trim_extra_cf_ts()
+            } else {
+                iter.key()
+            };
+            if key < start {
+                return true;
+            }
         }
         let mut rev_iter = self.new_iterator(true);
         rev_iter.rewind();
-        if rev_iter.valid() && rev_iter.key() >= end {
-            return true;
+        if rev_iter.valid() {
+            let key = if cf == EXTRA_CF {
+                rev_iter.key().trim_extra_cf_ts()
+            } else {
+                rev_iter.key()
+            };
+            if key >= end {
+                return true;
+            }
         }
         false
     }
@@ -920,7 +934,7 @@ mod tests {
     use rand::Rng;
 
     use super::*;
-    use crate::table::memtable::WriteBatch;
+    use crate::{table::memtable::WriteBatch, WRITE_CF};
 
     const ARENA_SIZE: usize = 1 << 20;
 
@@ -1470,6 +1484,7 @@ mod tests {
         assert!(!l.has_over_bound_data(
             InnerKey::from_inner_buf(b"0"),
             InnerKey::from_inner_buf(b"1"),
+            WRITE_CF,
         ));
 
         let val = new_value(42);
@@ -1502,6 +1517,7 @@ mod tests {
                 l.has_over_bound_data(
                     InnerKey::from_inner_buf(start.as_bytes()),
                     InnerKey::from_inner_buf(end.as_bytes()),
+                    WRITE_CF,
                 ),
                 expect,
                 "start: {}, end: {}, expect {}",
