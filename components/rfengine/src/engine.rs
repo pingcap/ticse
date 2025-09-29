@@ -730,8 +730,6 @@ impl RfEngineCore {
         region_to_peer
     }
 
-    // This is used in test only.
-    #[cfg(test)]
     pub fn get_raft_entry(&self, peer_id: u64, index: u64) -> Option<Entry> {
         let peer_data_ref = self.peers.get(&peer_id)?;
         let data = peer_data_ref.read().unwrap();

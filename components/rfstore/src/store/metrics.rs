@@ -2,6 +2,21 @@
 
 use lazy_static::lazy_static;
 use prometheus::*;
+use prometheus_static_metric::*;
+
+make_auto_flush_static_metric! {
+    pub label_enum RaftEntryFetchKind {
+        async_fetch,
+        sync_fetch,
+        fallback_fetch,
+        fetch_invalid,
+        fetch_unused,
+    }
+
+    pub struct RaftEntryFetches : LocalIntCounter {
+        "kind" => RaftEntryFetchKind,
+    }
+}
 
 lazy_static! {
     pub static ref STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER: IntCounter = register_int_counter!(
@@ -29,6 +44,8 @@ lazy_static! {
         &["kind"]
     )
     .unwrap();
+ pub static ref RAFT_ENTRY_FETCHES: RaftEntryFetches =
+        auto_flush_from!(RAFT_ENTRY_FETCHES_VEC, RaftEntryFetches);
 
     // Duration of async raft entry fetch tasks from schedule to result consumption
     pub static ref RAFT_ENTRY_FETCH_TASK_DURATION_HISTOGRAM: Histogram = register_histogram!(
@@ -49,4 +66,11 @@ lazy_static! {
         &["status"] // started | finished
     )
     .unwrap();
+
+    pub static ref RAFT_ENTRY_FETCHES_TASK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_entry_fetches_task_duration_seconds",
+            "Bucketed histogram of raft entry fetches task duration.",
+            exponential_buckets(0.0005, 2.0, 21).unwrap()  // 500us ~ 8.7m
+        ).unwrap();
 }

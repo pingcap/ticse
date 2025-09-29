@@ -30,7 +30,6 @@ fn test_node_async_fetch() {
     // Stop one node to cause log lag
     cluster.stop_node(1);
 
-    println!("stopped node 1--------------------");
     // Generate more entries while node is down - equivalent to the loop in original
     // test
     for i in 2..60usize {
@@ -38,7 +37,6 @@ fn test_node_async_fetch() {
         let v = format!("v{}", i);
         cluster.must_put(k.as_bytes(), v.as_bytes());
     }
-    println!("finish putting--------------------");
 
     // Set up callback to detect async fetch completion
     let (sender, receiver) = mpsc::channel();
@@ -69,5 +67,16 @@ fn test_node_async_fetch() {
         let v = format!("v{}", i);
         must_get_equal(&engine, region.get_id(), k.as_bytes(), v.as_bytes());
     }
+
+    // Verify that async fetch metrics were tracked
+    let async_fetch_count = rfstore::store::metrics::RAFT_ENTRY_FETCHES
+        .async_fetch
+        .get();
+    let sync_fetch_count = rfstore::store::metrics::RAFT_ENTRY_FETCHES.sync_fetch.get();
+
+    // We expect some async fetch activity during this test
+    assert!(async_fetch_count > 0);
+    assert_eq!(sync_fetch_count, 0);
+
     fail::remove("on_async_fetch_return");
 }

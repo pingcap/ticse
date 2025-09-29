@@ -1,6 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, collections::HashMap, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    time::Instant,
+};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -119,6 +123,38 @@ pub struct RestoreSnapResult {
     pub snap_last_index: u64,
 }
 
+/// Statistics for tracking different types of async fetch operations
+#[derive(Default)]
+struct AsyncFetchStats {
+    async_fetch: Cell<u64>,
+    sync_fetch: Cell<u64>,
+    fallback_fetch: Cell<u64>,
+    fetch_invalid: Cell<u64>,
+    fetch_unused: Cell<u64>,
+}
+
+impl AsyncFetchStats {
+    fn flush_stats(&mut self) {
+        use crate::store::metrics::RAFT_ENTRY_FETCHES;
+
+        RAFT_ENTRY_FETCHES
+            .async_fetch
+            .inc_by(self.async_fetch.replace(0));
+        RAFT_ENTRY_FETCHES
+            .sync_fetch
+            .inc_by(self.sync_fetch.replace(0));
+        RAFT_ENTRY_FETCHES
+            .fallback_fetch
+            .inc_by(self.fallback_fetch.replace(0));
+        RAFT_ENTRY_FETCHES
+            .fetch_invalid
+            .inc_by(self.fetch_invalid.replace(0));
+        RAFT_ENTRY_FETCHES
+            .fetch_unused
+            .inc_by(self.fetch_unused.replace(0));
+    }
+}
+
 pub(crate) struct PeerStorage {
     pub(crate) engines: Engines,
 
@@ -155,6 +191,9 @@ pub(crate) struct PeerStorage {
 
     /// Async fetch results storage
     async_fetch_results: RefCell<HashMap<u64, RaftlogFetchState>>,
+
+    /// Statistics for async fetch operations
+    async_fetch_stats: AsyncFetchStats,
 }
 
 impl raft::Storage for PeerStorage {
@@ -300,6 +339,7 @@ impl raft::Storage for PeerStorage {
                         }
                         // The fetched result doesn't match our current request parameters,
                         // will retry with increased tried_cnt
+                        self.async_fetch_stats.fetch_invalid.update(|m| m + 1);
                         info!(
                             "async fetch result mismatch, retrying";
                             "region_id" => self.region().get_id(),
@@ -353,6 +393,7 @@ impl raft::Storage for PeerStorage {
                     &mut ents,
                     None, // Sync fetch, no context needed
                 )?;
+                self.async_fetch_stats.fallback_fetch.update(|m| m + 1);
                 return Ok(ents);
             }
 
@@ -368,6 +409,7 @@ impl raft::Storage for PeerStorage {
             ) {
                 Ok(_count) => {
                     // Entries were already in memory, return them
+                    self.async_fetch_stats.sync_fetch.update(|m| m + 1);
                     return Ok(ents);
                 }
                 Err(rfengine::Error::AsyncFetch(async_info)) => {
@@ -389,6 +431,7 @@ impl raft::Storage for PeerStorage {
                             self.async_fetch_results
                                 .borrow_mut()
                                 .insert(low, RaftlogFetchState::Fetching(Instant::now()));
+                            self.async_fetch_stats.async_fetch.update(|m| m + 1);
                             // Successfully submitted async task
                             return Err(raft::Error::Store(
                                 StorageError::LogTemporarilyUnavailable,
@@ -397,7 +440,7 @@ impl raft::Storage for PeerStorage {
                         Err(e) => {
                             warn!(
                                 "failed to schedule async read task, falling back to sync";
-                                "peer_id" => async_info.peer_id,
+                                "region_id" => async_info.region_id,
                                 "peer_id" => async_info.peer_id,
                                 "async_info" => %async_info,
                                 "error" => ?e,
@@ -423,6 +466,7 @@ impl raft::Storage for PeerStorage {
             &mut ents,
             None, // Sync fetch, no context needed
         )?;
+        self.async_fetch_stats.sync_fetch.update(|m| m + 1);
         Ok(ents)
     }
 
@@ -542,6 +586,7 @@ impl PeerStorage {
             snapshot_not_ready_peers: RefCell::default(),
             read_scheduler,
             async_fetch_results: RefCell::new(HashMap::default()),
+            async_fetch_stats: AsyncFetchStats::default(),
         })
     }
 
@@ -688,7 +733,8 @@ impl PeerStorage {
     }
 
     pub fn flush_cache_metrics(&mut self) {
-        // TODO(x)
+        // Flush async fetch statistics to global metrics
+        self.async_fetch_stats.flush_stats();
     }
 
     pub fn handle_raft_ready(
@@ -845,7 +891,10 @@ impl PeerStorage {
 
     /// Clean async fetch result for a given low index
     pub fn clean_async_fetch_res(&mut self, low: u64) {
-        self.async_fetch_results.borrow_mut().remove(&low);
+        if self.async_fetch_results.borrow_mut().remove(&low).is_some() {
+            // Track fetch unused metric when cleaning up async fetch results
+            self.async_fetch_stats.fetch_unused.update(|m| m + 1);
+        }
     }
 
     /// Update async fetch result for a given low index
@@ -862,6 +911,12 @@ impl PeerStorage {
         if should_update {
             let mut fetch_results = self.async_fetch_results.borrow_mut();
             if let Some(res) = res {
+                // Track duration if this was a fetching task
+                if let Some(RaftlogFetchState::Fetching(start_time)) = fetch_results.get(&low) {
+                    let duration = start_time.elapsed().as_secs_f64();
+                    crate::store::metrics::RAFT_ENTRY_FETCHES_TASK_DURATION_HISTOGRAM
+                        .observe(duration);
+                }
                 fetch_results.insert(low, RaftlogFetchState::Fetched(res));
             } else {
                 fetch_results.remove(&low);
