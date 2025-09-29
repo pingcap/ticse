@@ -350,8 +350,8 @@ async fn test_read_iterator_all_versions() {
 // Build two versions of the same key range and verify:
 // - since_ts = 0 returns both versions (2x keys)
 // - since_ts > older_version returns only the newer version (1x keys)
-#[maybe_async::test]
-async fn test_delta_iterator_basic() {
+#[test]
+fn test_delta_iterator_basic() {
     let (engine, _) = new_test_engine_api_v2();
     let shard = engine.get_shard(1).unwrap();
 
@@ -362,11 +362,11 @@ async fn test_delta_iterator_basic() {
 
     // Older version = 100, Newer version = 200.
     cf_builder.add_table(
-        new_table(&engine, 1001, 0, 50, 100, false, &mut saved_vals).await,
+        new_table(&engine, 1001, 0, 50, 100, false, &mut saved_vals),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 1002, 0, 50, 200, false, &mut saved_vals).await,
+        new_table(&engine, 1002, 0, 50, 200, false, &mut saved_vals),
         2,
     );
 
@@ -384,21 +384,21 @@ async fn test_delta_iterator_basic() {
 
     // since_ts = 0 -> expect two versions per key
     let mut it = snap.new_delta_iterator(false, 0);
-    it.set_range(lower.clone(), upper.clone()).await;
+    it.set_range(lower.clone(), upper.clone());
     let mut cnt = 0;
     while it.valid() {
         cnt += 1;
-        it.next().await;
+        it.next();
     }
     assert_eq!(cnt, 50 /* keys */ * 2 /* versions */);
 
     // since_ts = 150 -> expect only version 200
     let mut it2 = snap.new_delta_iterator(false, 150);
-    it2.set_range(lower.clone(), upper.clone()).await;
+    it2.set_range(lower.clone(), upper.clone());
     let mut cnt2 = 0;
     while it2.valid() {
         cnt2 += 1;
-        it2.next().await;
+        it2.next();
     }
     assert_eq!(cnt2, 50);
 }
