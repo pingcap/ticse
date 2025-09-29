@@ -220,7 +220,7 @@ impl<Info, Pk: PkType> DedicatedFilePkIterator<Info, Pk> {
     }
 }
 
-impl<Info: Send + Sync, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk>
+impl<Info, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk>
 where
     HandleBlockAccessor: PkAt<Pk>,
 {

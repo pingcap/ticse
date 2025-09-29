@@ -88,7 +88,7 @@ impl PkAt<IntPk> for PackedFileLp {
         #[cfg(debug_assertions)]
         {
             if !self.is_pk_int() {
-                bail!("HandleBlockAccessor PK type mismatch: expected int PK");
+                bail!("Logical partition PK type mismatch: expected int PK");
             }
         }
 
@@ -106,7 +106,7 @@ impl PkAt<CommonPk> for PackedFileLp {
         #[cfg(debug_assertions)]
         {
             if self.is_pk_int() {
-                bail!("HandleBlockAccessor PK type mismatch: expected common PK");
+                bail!("Logical partition PK type mismatch: expected common PK");
             }
         }
 
