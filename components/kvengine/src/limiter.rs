@@ -160,8 +160,8 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         Self::new_impl(options, None)
     }
 
-    fn update_speed_limit(&self, tag: &ShardTag, throttle: f64) {
-        let pre = self.limiter.speed_limit();
+    fn update_speed_limit(&self, throttle: f64) {
+        self.limiter.speed_limit();
         self.limiter.set_speed_limit(throttle);
         self.update_statistics();
     }
@@ -207,7 +207,7 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
                 "throttle" => throttle,
             );
         }
-        self.update_speed_limit(tag, throttle);
+        self.update_speed_limit(throttle);
     }
 
     /// Calculate throttle according to current usage.
