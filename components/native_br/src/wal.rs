@@ -348,7 +348,11 @@ impl LocalWalChunksReader {
         if self.read_off >= current_chunk.end_off() {
             debug_assert_eq!(self.read_off, current_chunk.end_off());
             self.current_chunk = None;
-            *self.current_chunk_idx.as_mut().unwrap() += 1;
+            let current_chunk_idx = self.current_chunk_idx.as_mut().unwrap();
+            if let Some(local_obj) = self.chunks.local_objs.get_mut(*current_chunk_idx) {
+                local_obj.close();
+            }
+            *current_chunk_idx += 1;
         }
         Ok(n)
     }
