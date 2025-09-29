@@ -10,7 +10,7 @@ use bytes::{Buf, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use xorf::{BinaryFuse8, Filter};
+use xorf::BinaryFuse8;
 
 use crate::{
     codecutil::BytesExt,
@@ -24,12 +24,14 @@ use crate::{
 
 mod builder;
 mod bytes_directory;
+mod iter;
 
 #[cfg(test)]
 mod test;
 
 pub use builder::*;
 pub use bytes_directory::*;
+pub use iter::*;
 
 /// Magic number for FTS DedicatedFile format
 pub const FTS_DEDICATED_FILE_MAGIC: u32 = 0xFEE74B2F;
@@ -203,8 +205,13 @@ impl DedicatedFileFooter {
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
 /// Main data is accessed through mmap, accelerated data is cached through
 /// TtlCache.
-#[derive(Clone)]
 pub struct DedicatedFile<Info>(Arc<DedicatedFileCore<Info>>);
+
+impl<Info> Clone for DedicatedFile<Info> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Info> {
@@ -437,10 +444,6 @@ impl<Info: Debug> Debug for DedicatedFile<Info> {
 }
 
 impl<Info> DedicatedFile<Info> {
-    // ... new, load_footer, load_props, load_pk_filter and other methods ...
-    // [These method implementations are very similar to PackedFile, just with
-    // different offsets and metadata structures]
-
     pub fn new_with_info(
         file: Arc<IaFile>,
         handle_cache: HandleBlockCache,
@@ -466,6 +469,11 @@ impl<Info> DedicatedFile<Info> {
             handle_block_accessor_cache: handle_cache,
             additional_info,
         })))
+    }
+
+    /// Returns whether the primary key is int.
+    pub fn is_pk_int(&self) -> bool {
+        self.props().get_is_int_handle()
     }
 
     /// Get or load Handle index block.
@@ -494,76 +502,12 @@ impl<Info> DedicatedFile<Info> {
         &self.0.props
     }
 
-    /// Check if this file stores the specified integer PK with version >
-    /// given_version and <= max_version. This is used for MVCC checks.
-    pub async fn has_newer_version_int(
-        &self,
-        pk: i64,
-        version: u64,
-        max_version: u64,
-    ) -> Result<bool> {
-        // 1. First check file-level PK filter
-        let pk_filter = self.get_pk_filter()?;
-        if !pk_filter.contains(&(pk as u64)) {
-            return Ok(false);
-        }
-
-        let mut pk_key = [0u8; 8];
-        codec::number::NumberCodec::encode_i64(&mut pk_key[..], pk);
-
-        // 2. Find Handle Block that might contain this PK in Handle index block
-        let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self.find_handle_block_index(&pk_key)? {
-            Some(idx) => idx,
-            None => return Ok(false),
-        };
-
-        // 3. Get Handle Block data and verify
-        let block_accessor = self
-            .get_handle_block_accessor(block_idx, &handle_index, true)
-            .await?;
-
-        block_accessor.has_newer_version_int(pk, version, max_version)
-    }
-
-    /// Check if this file stores the specified common PK with version >
-    /// given_version and <= max_version. This is used for MVCC checks.
-    pub async fn has_newer_version_common(
-        &self,
-        pk: &[u8],
-        version: u64,
-        max_version: u64,
-    ) -> Result<bool> {
-        // 1. First check file-level PK filter
-        let pk_filter = self.get_pk_filter()?;
-        let pk_hash = farmhash::fingerprint64(pk);
-        if !pk_filter.contains(&pk_hash) {
-            return Ok(false);
-        }
-
-        // 2. Find Handle Block that might contain this PK in Handle index block
-        let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self.find_handle_block_index(pk)? {
-            Some(idx) => idx,
-            None => return Ok(false),
-        };
-
-        // 3. Get Handle Block data and verify
-        let block_accessor = self
-            .get_handle_block_accessor(block_idx, &handle_index, false)
-            .await?;
-
-        block_accessor.has_newer_version_common(pk, version, max_version)
-    }
-
     async fn get_handle_block_accessor(
         &self,
         block_idx: usize,
-        handle_index: &ftspb::DedicatedFileHandleIndexBlock,
-        is_int_handle: bool,
     ) -> Result<Arc<HandleBlockAccessor>> {
         let cache_key = HandleBlockCacheKey::new(self.0.file.id(), block_idx);
-        let init = self.load_handle_block_accessor(block_idx, handle_index, is_int_handle);
+        let init = self.load_handle_block_accessor(block_idx);
 
         self.0
             .handle_block_accessor_cache
@@ -572,12 +516,10 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Load handle block from disk with checksum verification
-    async fn load_handle_block_accessor(
-        &self,
-        block_idx: usize,
-        handle_index: &ftspb::DedicatedFileHandleIndexBlock,
-        is_int_handle: bool,
-    ) -> Result<HandleBlockAccessor> {
+    async fn load_handle_block_accessor(&self, block_idx: usize) -> Result<HandleBlockAccessor> {
+        // Get handle index block
+        let handle_index = self.get_handle_index_block()?;
+
         // Get Handle Block data
         if block_idx + 1 >= handle_index.handle_block_offsets.len() {
             bail!("Handle block index {} out of bounds", block_idx);
@@ -595,7 +537,7 @@ impl<Info> DedicatedFile<Info> {
             .await?;
 
         // Use HandleBlockAccessor to search within the block
-        let block_accessor = HandleBlockAccessor::new(data, is_int_handle)?;
+        let block_accessor = HandleBlockAccessor::new(data, self.props().is_int_handle)?;
 
         // Verify checksum if not already verified
         let need_checksum = {
@@ -650,7 +592,8 @@ pub struct HandleBlockAccessor {
     delete_marks: &'static [u8],
     pk_common_offsets: &'static [u64],
     pk_data: Bytes,
-    pks_int: &'static [i64],
+
+    is_pk_int: bool,
 }
 
 impl HandleBlockAccessor {
@@ -733,13 +676,6 @@ impl HandleBlockAccessor {
         // 8. Read Primary Key Data Bytes (mmap mapped)
         let pk_data = data.try_get_first(pk_data_size)?;
 
-        let pks_int = if is_pk_int {
-            let slice = pk_data.try_as_slice::<i64>()?;
-            unsafe { extend_lifetime(slice) }
-        } else {
-            &[]
-        };
-
         // Use unsafe extend_lifetime to avoid lifetime issues
         // This is safe because versions and delete_marks have the same lifetime as
         // original_data
@@ -753,7 +689,8 @@ impl HandleBlockAccessor {
             delete_marks: delete_marks_static,
             pk_common_offsets,
             pk_data,
-            pks_int,
+
+            is_pk_int,
         })
     }
 
@@ -782,114 +719,6 @@ impl HandleBlockAccessor {
 
         Ok(())
     }
-
-    fn int_pk_at(&self, i: usize) -> Result<i64> {
-        if i >= self.n_pk as usize {
-            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
-        }
-
-        // Integer PK: directly read from the pre-casted slice
-        Ok(self.pks_int[i])
-    }
-
-    fn common_pk_at(&self, i: usize) -> Result<&[u8]> {
-        if i >= self.n_pk as usize {
-            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
-        }
-        // Common PK: use offset array to extract data
-        let start_offset = self.pk_common_offsets[i] as usize;
-        let end_offset = self.pk_common_offsets[i + 1] as usize;
-
-        if start_offset > end_offset || end_offset > self.pk_data.len() {
-            bail!(
-                "Invalid PK offsets: start={}, end={}, pk_data_len={}",
-                start_offset,
-                end_offset,
-                self.pk_data.len()
-            );
-        }
-
-        Ok(&self.pk_data[start_offset..end_offset])
-    }
-
-    fn version_at(&self, i: usize) -> Result<u64> {
-        if i >= self.n_pk as usize {
-            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
-        }
-        Ok(self.versions[i])
-    }
-
-    #[allow(unused)]
-    fn delete_mark_at(&self, i: usize) -> Result<bool> {
-        if i >= self.n_pk as usize {
-            bail!("Version index {} out of bounds, n_pk={}", i, self.n_pk);
-        }
-        // In delete_marks array, 0 means not deleted, non-0 means deleted
-        Ok(self.delete_marks[i] != 0)
-    }
-
-    /// Search for newer versions within this Handle Block for integer PK.
-    fn has_newer_version_int(&self, pk: i64, version: u64, max_version: u64) -> Result<bool> {
-        // For integer PK, can directly use helper function
-        has_newer_version(
-            pk,
-            version,
-            max_version,
-            self.n_pk as usize,
-            |i| self.version_at(i),
-            |i| self.int_pk_at(i),
-        )
-    }
-
-    /// Search for newer versions within this Handle Block for common PK.
-    fn has_newer_version_common(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
-        has_newer_version(
-            pk,
-            version,
-            max_version,
-            self.n_pk as usize,
-            |i| self.version_at(i),
-            |i| self.common_pk_at(i),
-        )
-    }
-}
-
-/// Find whether there is a newer version of a specified PK.
-/// This function is the same as the implementation in PackedFile, used for
-/// binary search within Handle Block
-fn has_newer_version<PK: Ord>(
-    target_pk: PK,
-    target_version: u64,
-    target_max_version: u64,
-    n: usize,
-    version_at: impl Fn(usize) -> Result<u64>,
-    pk_at: impl Fn(usize) -> Result<PK>,
-) -> Result<bool> {
-    use std::cmp::Ordering;
-
-    // Find the first position `pos` such that:
-    // `pk_at(pos) >= target_pk` and `version_at(pos) <= target_max_version`
-    let pos = crate::table::try_search::<anyhow::Error>(n, |i| match pk_at(i)?.cmp(&target_pk) {
-        Ordering::Less => Ok(false),
-        Ordering::Greater => Ok(true),
-        Ordering::Equal => Ok(version_at(i)? <= target_max_version),
-    })?;
-
-    if pos >= n {
-        return Ok(false);
-    }
-
-    let pk = pk_at(pos)?;
-    if pk == target_pk {
-        let version = version_at(pos)?;
-        // We already know version <= target_max_version (from search condition)
-        // Only need to check version > target_version
-        if version > target_version {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
 }
 
 /// Unsafe function to extend lifetime

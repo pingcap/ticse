@@ -51,7 +51,7 @@ struct CurrentLp {
     unique_pk_hashes: HashSet<u64>,
 
     // PK data stored in efficient flat buffers
-    pks_int: Vec<i64>,
+    pks_int_encoded: Vec<u8>, // i64 PKs in memory-comparable form
     pk_common_data: Vec<u8>,
     // n_pk + 1 elements. For a blank LP it always has one element, which is always 0.
     // For each new PK, the end offset is added.
@@ -82,7 +82,7 @@ impl CurrentLp {
         self.lp_key.clear();
         self.tantivy_index_data.clear();
         self.unique_pk_hashes.clear();
-        self.pks_int.clear();
+        self.pks_int_encoded.clear();
         self.pk_common_data.clear();
         self.pk_common_offsets.clear();
         self.versions.clear();
@@ -214,6 +214,8 @@ impl<W: Write> PackedFileBuilder<W> {
 
     /// Adds a primary key to the current logical partition (for int PK).
     pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
+        use codec::number::NumberEncoder;
+
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before adding PKs.");
         }
@@ -244,7 +246,8 @@ impl<W: Write> PackedFileBuilder<W> {
             self.biggest_key = row_key;
         }
 
-        self.this_lp.pks_int.push(pk);
+        // Encode i64 PK using NumberEncoder for memory-comparable bytes
+        self.this_lp.pks_int_encoded.write_i64(pk)?;
         self.this_lp.versions.push(version);
         self.this_lp.delete_marks.push(is_delete as u8);
         self.this_lp.unique_pk_hashes.insert(pk as u64);
@@ -367,7 +370,7 @@ impl<W: Write> PackedFileBuilder<W> {
 
         // --- PK Data ---
         if lp.is_int_pk {
-            buf.put_slice(bytemuck::cast_slice(&lp.pks_int));
+            buf.put_slice(&lp.pks_int_encoded);
         } else {
             buf.put_slice(&lp.pk_common_data);
         }

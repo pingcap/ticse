@@ -80,61 +80,6 @@ fn footer_unmarshal_invalid_magic() {
     PackedFileFooter::unmarshal(&buf).unwrap_err();
 }
 
-#[test]
-fn test_has_newer_version() {
-    // Test data: PK: [1, 1, 3, 7], Version: [3, 1, 100, 2]
-    // This represents: (1,3), (1,1), (3,100), (7,2)
-    let pk_data = [1u64, 1, 3, 7];
-    let versions = [3u64, 1, 100, 2];
-
-    let version_at = |i: usize| -> Result<u64> { Ok(versions[i]) };
-    let pk_at = |i: usize| -> Result<u64> { Ok(pk_data[i]) };
-
-    // PK=1, version=0, max_version=5 -> should find (1,v3) and (1,v1)
-    assert!(has_newer_version(1u64, 0, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=1, max_version=5 -> should find (1,v3)
-    assert!(has_newer_version(1u64, 1, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=2, max_version=5 -> should find (1,v3)
-    assert!(has_newer_version(1u64, 2, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=3, max_version=5 -> no version > 3
-    assert!(!has_newer_version(1u64, 3, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=10, max_version=150 -> no version > 10
-    assert!(!has_newer_version(1u64, 10, 150, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=0, max_version=2 -> should find (1,v3)
-    assert!(has_newer_version(1u64, 0, 2, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=2, not exists
-    assert!(!has_newer_version(2u64, 0, 1000, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=3, version=50, max_version=150 -> should find (3,100)
-    assert!(has_newer_version(3u64, 50, 150, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=3, version=50, max_version=100 -> should find (3,100)
-    assert!(has_newer_version(3u64, 50, 100, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=3, version=1, max_version=50 -> (3,100) is newer than
-    // 1 but exceeds max_version
-    assert!(!has_newer_version(3u64, 1, 50, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=7, version=1, max_version=3 -> should find (7,2)
-    assert!(has_newer_version(7u64, 1, 3, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=999, not exists
-    assert!(!has_newer_version(999u64, 0, 1000, pk_data.len(), version_at, pk_at).unwrap());
-
-    // Edge case: empty data
-    assert!(!has_newer_version(1u64, 0, 1000, 0, version_at, pk_at).unwrap());
-
-    // Edge case: exact version match with max_version
-    assert!(!has_newer_version(1u64, 3, 3, pk_data.len(), version_at, pk_at).unwrap());
-    assert!(has_newer_version(1u64, 2, 3, pk_data.len(), version_at, pk_at).unwrap());
-}
-
 #[tokio::test]
 async fn test_int_pk() -> Result<()> {
     let mut buffer = Vec::new();

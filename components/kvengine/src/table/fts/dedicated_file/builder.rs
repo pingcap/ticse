@@ -12,7 +12,6 @@ use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
-use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
 use super::DedicatedFileFooter;
@@ -54,7 +53,7 @@ struct CurrentHandleBlock {
     current_size: usize,
 
     // Flattened buffers for efficient PK data storage
-    pks_int: Vec<i64>,
+    pks_int_encoded: Vec<u8>, // i64 PKs in memory-comparable form
     pk_common_data: Vec<u8>,
     // Contains n_pk + 1 elements. For an empty Handle Block, it always contains one element 0.
     // Each time a new PK is added, its end offset is appended.
@@ -79,7 +78,7 @@ impl CurrentHandleBlock {
     fn clear(&mut self) {
         self.start_key.clear();
         self.current_size = 0;
-        self.pks_int.clear();
+        self.pks_int_encoded.clear();
         self.pk_common_data.clear();
         self.pk_common_offsets.clear();
         self.versions.clear();
@@ -172,6 +171,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
     /// Add an integer primary key (int PK).
     pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
+        use codec::number::NumberEncoder;
+
         if !self.is_int_handle {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
@@ -193,7 +194,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
             }
         } else {
             // This is the first PK in the block, record it as start_key
-            self.this_handle_block.start_key.encode_i64(pk)?;
+            self.this_handle_block.start_key.write_i64(pk)?;
         }
 
         // Track smallest/biggest row keys (following vector index pattern)
@@ -208,7 +209,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let block = &mut self.this_handle_block;
 
         // Update Handle Block internal state for integer PK
-        block.pks_int.push(pk);
+        block.pks_int_encoded.write_i64(pk)?;
         block.current_size += 8;
         block.versions.push(version);
         block.delete_marks.push(is_delete as u8);
@@ -367,7 +368,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // 8. PK data bytes (mmap mapped)
         if self.is_int_handle {
-            buf.put_slice(bytemuck::cast_slice(&block.pks_int));
+            buf.put_slice(&block.pks_int_encoded);
         } else {
             buf.put_slice(&block.pk_common_data);
         }
