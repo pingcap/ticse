@@ -1064,7 +1064,7 @@ impl ReplicationWorker {
 
         // Assemble WAL chunks.
         let mut epoch_wal = assemble_wal_chunks(chunks)?;
-        box_try!(epoch_wal.freeze());
+        epoch_wal.freeze();
         Ok(epoch_wal)
     }
 
