@@ -19,6 +19,7 @@ use crate::storage::{
             MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC,
             MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC,
         },
+        reader::MvccReaderType,
         Error, ErrorInner, Lock, LockType, MvccTxn, Result, SnapshotReader,
     },
     txn::{
@@ -375,7 +376,7 @@ impl<'a> PrewriteMutation<'a> {
         reader: &mut SnapshotReader<S>,
     ) -> Result<Option<(Write, TimeStamp)>> {
         // Check if this txn rolled back for cloud_reader.
-        if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
+        if let MvccReaderType::Cloud(cloud_reader) = &mut reader.reader {
             if let Some((ts, write)) = cloud_reader.get_extra(&self.key, self.txn_props.start_ts) {
                 MVCC_CONFLICT_COUNTER.rolled_back.inc();
                 self.write_conflict_error(&write, ts, WriteConflictReason::SelfRolledBack)?;
@@ -828,7 +829,7 @@ async fn amend_pessimistic_lock<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
 ) -> Result<()> {
     // Check if this txn rolled back for cloud_reader.
-    if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
+    if let MvccReaderType::Cloud(cloud_reader) = &mut reader.reader {
         if let Some((ts, _write)) =
             cloud_reader.get_extra(&mutation.key, mutation.txn_props.start_ts)
         {
@@ -1948,7 +1949,7 @@ pub mod tests {
                 let mut reader = SnapshotReader::new(start_ts, snapshot.clone(), true);
                 if let Some(write) = reader
                     .reader
-                    .get_write(&Key::from_raw(key), start_ts, Some(start_ts))
+                    .get_write(&Key::from_raw(key), start_ts, start_ts)
                     .unwrap()
                 {
                     assert_eq!(write.write_type, WriteType::Put);

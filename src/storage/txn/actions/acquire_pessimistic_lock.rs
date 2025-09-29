@@ -7,6 +7,7 @@ use txn_types::{Key, LockType, OldValue, PessimisticLock, TimeStamp, Value, Writ
 use crate::storage::{
     mvcc::{
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
+        reader::MvccReaderType,
         ErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
     },
     txn::{
@@ -214,7 +215,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     let (mut last_change_ts, mut versions_to_last_change);
 
     // Check EXTRA_CF for cloud_reader.
-    if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
+    if let MvccReaderType::Cloud(cloud_reader) = &mut reader.reader {
         if let Some((ts, write)) = cloud_reader.get_extra(&key, reader.start_ts) {
             return if write.write_type == WriteType::Rollback {
                 Err(ErrorInner::PessimisticLockRolledBack {

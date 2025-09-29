@@ -73,7 +73,7 @@ use crate::storage::{
         WaitTimeout,
     },
     metrics,
-    mvcc::{Lock as MvccLock, ReleasedLock, SnapshotReader},
+    mvcc::{reader::MvccReaderType, Lock as MvccLock, ReleasedLock, SnapshotReader},
     txn::{commands::txn_file::TxnFileCommand, latch, ProcessResult, Result},
     types::{
         MvccInfo, PessimisticLockParameters, PessimisticLockResults, PrewriteResult,
@@ -566,7 +566,7 @@ pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
             None => break,
         };
     }
-    if let Some(reader) = reader.cloud_reader.as_mut() {
+    if let MvccReaderType::Cloud(reader) = &mut reader.reader {
         writes.extend(reader.get_extras(key));
     }
     for (ts, v) in reader.scan_values_in_default(key)? {

@@ -12,7 +12,7 @@ pub use self::reader::tests as reader_tests;
 pub use self::{
     cloud_reader::{parse_write, CloudReader},
     point_getter::{PointGetter, PointGetterBuilder},
-    reader::{MvccReader, SnapshotReader},
+    reader::{MvccReader, MvccReaderType, SnapshotReader},
     scanner::{
         has_data_in_range, has_data_in_range_async, near_load_data_by_write, seek_for_valid_write,
         test_util, DeltaScanner, EntryScanner, Scanner, ScannerBuilder,

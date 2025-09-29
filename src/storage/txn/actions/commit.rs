@@ -9,6 +9,7 @@ use crate::storage::{
             MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC, MVCC_CONFLICT_COUNTER,
             MVCC_DUPLICATE_CMD_COUNTER_VEC,
         },
+        reader::MvccReaderType,
         ErrorInner, LockType, MvccTxn, ReleasedLock, Result as MvccResult, SnapshotReader,
     },
     txn::commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
@@ -116,9 +117,10 @@ pub async fn commit<S: Snapshot>(
             };
         }
     };
-    let short_value = match reader.cloud_reader {
-        Some(_) => None, // cloud reader doesn't need to put short value to commit entry.
-        None => lock.short_value.take(),
+    let short_value = match reader.reader {
+        MvccReaderType::Cloud(_) => None, // cloud reader doesn't need to put short value to
+        // commit entry.
+        MvccReaderType::Classic(_) => lock.short_value.take(),
     };
     let mut write = Write::new(
         WriteType::from_lock_type(lock.lock_type).unwrap(),
