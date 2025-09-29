@@ -1953,13 +1953,20 @@ impl StatusServer {
     }
 
     pub fn stop(self) {
+        let timeout = Duration::from_secs(3);
         let _ = self.tx.send(());
-        self.thread_pool.shutdown_timeout(Duration::from_secs(3));
+        self.thread_pool.shutdown_timeout(timeout);
         // SAFETY: won't access s3fs pool after stopped.
         let s3fs_pool = self.s3fs_pool.unwrap();
-        if let Some(runtime) = Arc::into_inner(s3fs_pool) {
-            // The final referee could shutdown all background tasks.
-            runtime.shutdown_background();
+        let ts = Instant::now();
+        while ts.elapsed() <= timeout {
+            let s3fs_pool = s3fs_pool.clone();
+            if let Some(runtime) = Arc::into_inner(s3fs_pool) {
+                // The final referee could shutdown all background tasks.
+                runtime.shutdown_background();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
