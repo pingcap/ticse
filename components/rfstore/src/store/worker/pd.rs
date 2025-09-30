@@ -953,7 +953,7 @@ impl PdRunner {
 
         // TODO(x): set slow score
 
-        info!("Sending store heartbeat."; "stats" => ?stats);
+        debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
         let f = async move {
