@@ -578,7 +578,7 @@ impl CloudWorker {
             }
         }
         if let Some(handle) = self.svc_handle.take() {
-            if let Err(_) = self.close_tx.send(()) {
+            if self.close_tx.send(()).is_err() {
                 warn!("notify shutdown failed");
             }
             handle.join().unwrap();
