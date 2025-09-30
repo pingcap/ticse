@@ -10,6 +10,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
+use engine_traits::RAFT_LOG_MULTI_GET_CNT;
 use fail::fail_point;
 use kvengine::{encryption_key_from_shard_properties, ShardMeta};
 use kvproto::{
@@ -17,7 +18,7 @@ use kvproto::{
     *,
 };
 use protobuf::Message;
-use raft::{GetEntriesContext, Ready, StorageError};
+use raft::{util::limit_size, GetEntriesContext, Ready, StorageError};
 use raft_proto::{
     eraftpb,
     eraftpb::{ConfState, Entry, HardState},
@@ -230,7 +231,7 @@ impl raft::Storage for PeerStorage {
             return Ok(ents);
         }
 
-        let max_size_bytes = max_size.into().map(|x| x as usize);
+        let max_size_bytes = max_size.into();
 
         // Check if async read is requested and possible
         if context.can_async() {
@@ -259,82 +260,51 @@ impl raft::Storage for PeerStorage {
                         if last + 1 >= high {
                             // async fetch res covers [low, high)
                             fetched_ents.truncate((high - first) as usize);
-                            if let Some(max_bytes) = max_size_bytes {
-                                // Apply size limit if necessary
-                                let mut total_size = 0usize;
-                                let mut truncate_at = fetched_ents.len();
-                                for (i, ent) in fetched_ents.iter().enumerate() {
-                                    total_size += ent.compute_size() as usize;
-                                    if total_size > max_bytes {
-                                        truncate_at = i;
-                                        break;
-                                    }
+                            assert_eq!(fetched_ents.last().map(|e| e.index).unwrap(), high - 1);
+                            if let Some(max_size) = max_size_bytes {
+                                if max_size < res_max_size {
+                                    limit_size(&mut fetched_ents, Some(max_size));
                                 }
-                                fetched_ents.truncate(truncate_at);
                             }
                             fail_point!("on_async_fetch_return");
                             return Ok(fetched_ents);
                         } else if hit_size_limit
-                            && max_size_bytes.map_or(true, |max| max <= res_max_size as usize)
+                            && max_size_bytes.map_or(true, |max_size| max_size <= res_max_size)
                         {
                             // async fetch res doesn't cover [low, high) due to hit size limit
-                            if let Some(max_bytes) = max_size_bytes {
-                                if max_bytes < res_max_size as usize {
-                                    // Apply stricter size limit
-                                    let mut total_size = 0usize;
-                                    let mut truncate_at = fetched_ents.len();
-                                    for (i, ent) in fetched_ents.iter().enumerate() {
-                                        total_size += ent.compute_size() as usize;
-                                        if total_size > max_bytes {
-                                            truncate_at = i;
-                                            break;
-                                        }
-                                    }
-                                    fetched_ents.truncate(truncate_at);
+                            if let Some(max_size) = max_size_bytes {
+                                if max_size < res_max_size {
+                                    limit_size(&mut fetched_ents, Some(max_size));
                                 }
                             }
                             return Ok(fetched_ents);
-                        } else if current_tried_cnt + 1 == MAX_ASYNC_FETCH_TRY_CNT {
+                        } else if last + RAFT_LOG_MULTI_GET_CNT > high - 1
+                            && current_tried_cnt + 1 == MAX_ASYNC_FETCH_TRY_CNT
+                        {
                             // On the last try, attempt hybrid fetch: use what we have + sync fetch
                             // remaining
-                            let mut total_size = fetched_ents
+                            let fetched_size = fetched_ents
                                 .iter()
-                                .fold(0usize, |acc, e| acc + e.compute_size() as usize);
-                            if let Some(max_bytes) = max_size_bytes {
-                                if total_size >= max_bytes {
-                                    // Already at size limit with what we have
-                                    let mut truncate_at = fetched_ents.len();
-                                    let mut cur_size = 0usize;
-                                    for (i, ent) in fetched_ents.iter().enumerate() {
-                                        cur_size += ent.compute_size() as usize;
-                                        if cur_size > max_bytes {
-                                            truncate_at = i;
-                                            break;
-                                        }
-                                    }
-                                    fetched_ents.truncate(truncate_at);
+                                .fold(0usize, |acc, e| acc + e.compute_size() as usize)
+                                as u64;
+                            if let Some(max_size) = max_size_bytes {
+                                if max_size <= fetched_size {
+                                    limit_size(&mut fetched_ents, Some(max_size));
                                     return Ok(fetched_ents);
                                 }
                             }
 
-                            // Try to fetch remaining entries synchronously
-                            for idx in last + 1..high {
-                                match self.engines.raft.get_raft_entry(self.peer_id, idx) {
-                                    Some(ent) => {
-                                        let size = ent.compute_size() as usize;
-                                        if let Some(max_bytes) = max_size_bytes {
-                                            if total_size + size > max_bytes {
-                                                break;
-                                            }
-                                        }
-                                        total_size += size;
-                                        fetched_ents.push(ent);
-                                    }
-                                    None => {
-                                        return Err(raft::Error::Store(StorageError::Unavailable));
-                                    }
-                                }
-                            }
+                            // the count of left entries isn't too large, fetch the remaining
+                            // entries synchronously
+                            self.engines.raft.fetch_raft_entries_to(
+                                self.peer_id,
+                                last + 1,
+                                high,
+                                max_size_bytes.map(|s| (s - fetched_size) as usize),
+                                &mut fetched_ents,
+                                None, // Sync fetch, no context needed
+                            )?;
+
                             return Ok(fetched_ents);
                         }
                         // The fetched result doesn't match our current request parameters,
@@ -389,7 +359,7 @@ impl raft::Storage for PeerStorage {
                     peer_id,
                     low,
                     high,
-                    max_size_bytes,
+                    max_size_bytes.map(|s| s as usize),
                     &mut ents,
                     None, // Sync fetch, no context needed
                 )?;
@@ -403,7 +373,7 @@ impl raft::Storage for PeerStorage {
                 peer_id,
                 low,
                 high,
-                max_size_bytes,
+                max_size_bytes.map(|s| s as usize),
                 &mut ents,
                 Some(context),
             ) {
@@ -462,7 +432,7 @@ impl raft::Storage for PeerStorage {
             peer_id,
             low,
             high,
-            max_size_bytes,
+            max_size_bytes.map(|s| s as usize),
             &mut ents,
             None, // Sync fetch, no context needed
         )?;

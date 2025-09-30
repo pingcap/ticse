@@ -18,14 +18,13 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
+use tikv_util::worker::Worker;
 
 use super::*;
 use crate::{
     store::{initial_region, *},
-    Error,
-    RaftRouter,
+    Error, RaftRouter,
 };
-use tikv_util::worker::Worker;
 
 #[derive(Default)]
 struct TestConfig {
@@ -74,7 +73,14 @@ fn test_peer_fsm_create() {
     );
 
     assert!(
-        PeerFsm::create(1, &Config::default(), engines, &empty_region, read_scheduler).is_err()
+        PeerFsm::create(
+            1,
+            &Config::default(),
+            engines,
+            &empty_region,
+            read_scheduler
+        )
+        .is_err()
     );
 }
 
