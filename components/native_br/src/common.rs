@@ -440,31 +440,31 @@ fn replay_wal_logs_from_archive(
     Ok(())
 }
 
-pub struct CollectWalChunksContext<'a> {
+pub struct CollectWalChunksContext {
     pub pd_client: Arc<dyn PdClient>,
     pub dfs: Arc<S3Fs>,
     pub store_id: u64,
     pub complete_wal_chunks: bool,
     pub fetch_wal_timeout: Duration,
-    pub cache_dir: Option<&'a Path>,
+    pub cache_dir: Option<PathBuf>,
 }
 
-impl<'a> From<&'a ReplayWalLogsContext<'a>> for CollectWalChunksContext<'a> {
-    fn from(ctx: &'a ReplayWalLogsContext<'a>) -> Self {
+impl From<&ReplayWalLogsContext<'_>> for CollectWalChunksContext {
+    fn from(ctx: &ReplayWalLogsContext<'_>) -> Self {
         Self {
             pd_client: ctx.pd_client.clone(),
             dfs: ctx.dfs.clone(),
             store_id: ctx.store_id,
             complete_wal_chunks: ctx.complete_wal_chunks,
             fetch_wal_timeout: ctx.fetch_wal_timeout,
-            cache_dir: ctx.cache_dir.as_deref(),
+            cache_dir: ctx.cache_dir.clone(),
         }
     }
 }
 
 pub fn collect_wal_chunks_with_retry(
     tag: &str,
-    ctx: &CollectWalChunksContext<'_>,
+    ctx: &CollectWalChunksContext,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
@@ -498,7 +498,7 @@ pub fn collect_wal_chunks_with_retry(
     let chunks_data = with_retry(
         tag,
         || {
-            if let Some(cache_dir) = ctx.cache_dir {
+            if let Some(cache_dir) = &ctx.cache_dir {
                 collect_all_chunk_files_with_cache_dir(
                     ctx.dfs.as_ref(),
                     epoch_id,
@@ -531,7 +531,7 @@ pub fn collect_wal_chunks_with_retry(
 /// Return: the `end_off` of the last returned chunk.
 fn collect_wal_chunk_metas(
     tag: &str,
-    ctx: &CollectWalChunksContext<'_>,
+    ctx: &CollectWalChunksContext,
     epoch_id: u32,
     end_off: u64,
 ) -> Result<(Vec<WalChunkMeta>, u64 /* last_end_off */)> {
@@ -594,7 +594,7 @@ fn collect_wal_chunk_metas(
 
 fn collect_complete_wal_chunk_metas_with_retry(
     tag: &str,
-    ctx: &CollectWalChunksContext<'_>,
+    ctx: &CollectWalChunksContext,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
@@ -631,7 +631,7 @@ fn collect_complete_wal_chunk_metas_with_retry(
 
 fn collect_wal_chunk_metas_with_online_rfengine(
     tag: &str,
-    ctx: &CollectWalChunksContext<'_>,
+    ctx: &CollectWalChunksContext,
     backup_epoch: u32,
     backup_offset: u64,
     start_time: Instant,
