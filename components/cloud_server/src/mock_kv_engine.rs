@@ -154,9 +154,6 @@ impl Engine for TestKvEngine {
     }
 
     fn precheck_write_with_ctx(&self, _ctx: &Context) -> EngineResult<()> {
-        // if self.not_leader.load(Ordering::SeqCst) {
-        //     return Err(self.not_leader_error());
-        // }
         Ok(())
     }
 
@@ -174,13 +171,9 @@ impl Engine for TestKvEngine {
         }
         let (mut tx, mut rx) = mpsc::channel::<WriteEvent>(WriteEvent::event_capacity(subscribed));
         let res = (move || {
-            // fail_point!("rockskv_async_write", |_| Err(box_err!("write failed")));
-
             if batch.modifies.is_empty() {
                 return Err(Error::from(ErrorInner::EmptyRequest));
             }
-
-            // let batch = self.pre_propose(batch)?;
 
             if WriteEvent::subscribed_proposed(subscribed) {
                 let _ = tx.try_send(WriteEvent::Proposed);

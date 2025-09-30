@@ -167,7 +167,7 @@ fn get_value_from_kvengine(
     );
     statistics.data.get += 1;
 
-    let item = snapshot.get(WRITE_CF, &key.into_raw().unwrap(), ts - 1);
+    let item = snapshot.get(WRITE_CF, &key.into_raw().unwrap(), ts);
     let val = item.get_value();
     if val.is_empty() {
         None

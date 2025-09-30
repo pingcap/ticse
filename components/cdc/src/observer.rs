@@ -118,6 +118,8 @@ impl CmdObserver<kvengine::Engine> for CdcObserver {
             return;
         }
         let region_id = cmd_batches[0].region_id;
+        // TODO: support comd batch for multiple regions.
+        assert!(cmd_batches.iter().all(|b| b.region_id == region_id));
         // Create a snapshot here for preventing the old value was GC-ed.
         let snapshot = engine.get_shard(region_id).unwrap().new_snap_access();
         let get_old_value = move |key,
