@@ -1008,11 +1008,12 @@ impl ReplicationWorker {
         let wal_data = match self.wal_cache.get_mut(store_id, epoch_id) {
             Some(wal_data) => wal_data,
             None => {
-                let wal_data = self.fetch_store_wal_from_s3(store_id, epoch_id)?;
+                let wal_data = self.fetch_store_wal_complete_epoch_from_s3(store_id, epoch_id)?;
                 self.wal_cache.insert(store_id, epoch_id, wal_data);
                 self.wal_cache.get_mut(store_id, epoch_id).unwrap()
             }
         };
+        debug_assert!(wal_data.must_get_local_chunks().has_last_chunk());
         let end_off = if epoch_id == target.epoch {
             target.offset
         } else {
@@ -1021,7 +1022,7 @@ impl ReplicationWorker {
         let reader = box_try!(wal_data.range_reader(start_off, end_off));
         self.merged_engine
             .update_wal(store_id, epoch_id, start_off, end_off, reader)?;
-        let rotate = end_off == wal_data.len();
+        let rotate = end_off == wal_data.len(); // `wal_data` must be a complete epoch.
         if rotate {
             self.wal_cache.remove_cache(store_id);
             self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
@@ -1030,7 +1031,7 @@ impl ReplicationWorker {
     }
 
     // Fetch the complete WAL of the epoch.
-    fn fetch_store_wal_from_s3(
+    fn fetch_store_wal_complete_epoch_from_s3(
         &mut self,
         store_id: u64,
         epoch_id: u32,
@@ -1058,7 +1059,7 @@ impl ReplicationWorker {
 
         // Assemble WAL chunks.
         let mut epoch_wal = assemble_wal_chunks(chunks)?;
-        box_try!(epoch_wal.freeze());
+        epoch_wal.freeze();
         Ok(epoch_wal)
     }
 

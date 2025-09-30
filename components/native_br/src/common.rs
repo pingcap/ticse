@@ -847,7 +847,7 @@ fn replay_wal_chunks(
 
     let end_offset = if backup_epoch == epoch_id {
         if let Some(online_chunk) = online_chunk {
-            box_try!(epoch_wal.push_online_chunk(online_chunk));
+            epoch_wal.push_online_chunk(online_chunk);
             if backup_offset != epoch_wal.len() as u64 {
                 error!("{} replay wal chunks: unexpected length of epoch WAL", tag;
                     "epoch" => epoch_id, "epoch_wal" => epoch_wal.len(),
@@ -873,7 +873,7 @@ fn replay_wal_chunks(
         epoch_wal.len(),
         end_offset
     );
-    box_try!(epoch_wal.freeze());
+    epoch_wal.freeze();
     let wal_reader = epoch_wal.reader();
     ctx.rf_engine
         .replay_wal_file(wal_reader, epoch_id, end_offset, ctx.full_restore)?;
@@ -1419,29 +1419,15 @@ where
         let path = dir.join(meta_key.replace('/', "_"));
         let dfs = dfs.clone();
         async move {
-            let file = box_try!(
-                OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .read(true)
-                    .open(&path)
-            );
-            // To remove the cache file on error.
-            let obj = LocalObject {
-                file: Arc::new(file),
-                path: Arc::new(path),
-                len: 0,
-            };
-            let temp_obj = TempLocalObject::from(obj);
+            let temp_obj = box_try!(TempLocalObject::create(path));
             let mut writer = BufWriter::new(temp_obj);
             match dfs
                 .get_object_to_writer(full_key, meta_key, opts, &mut writer)
                 .await
             {
                 Ok(len) => {
-                    let mut temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
-                    temp_obj.len = len;
+                    let temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
+                    debug_assert_eq!(temp_obj.len, len);
                     Ok((meta, temp_obj))
                 }
                 Err(err) => Err(Error::DfsError(err)),

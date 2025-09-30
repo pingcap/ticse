@@ -109,7 +109,6 @@ RUN_ARGS=(
     "--no-jepsen"
     "--async-commit-ratio" "0.0"
     "--ia-table-ratio" "0.0"
-    "--oss-chaos-ratio" "0.0"
 )
 
 if [ "$MEMORY_PROFILE" -eq 1 ]; then
