@@ -227,6 +227,7 @@ fn create_check_table_tasks(
     for db in dbs {
         for tbl in db.tables {
             if tbl.index_info.is_none() {
+                info!("skip table with no index to check: {}", &tbl.name.o);
                 continue;
             }
             let idx_infos = tbl.index_info.as_ref().unwrap();
@@ -246,6 +247,7 @@ fn create_check_table_tasks(
                 }
             }
             if indices.is_empty() {
+                info!("skip table with no index to check: {}", &tbl.name.o);
                 continue;
             }
             // sort the indices by id to increase the hit rate of the shard cache.
