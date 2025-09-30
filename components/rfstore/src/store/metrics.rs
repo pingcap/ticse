@@ -59,14 +59,6 @@ lazy_static! {
     )
     .unwrap();
 
-    // Entry cache warm-up events: started/finished
-    pub static ref ENTRY_CACHE_WARMUP_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "rfstore_entry_cache_warmup_total",
-        "Entry cache warm-up events",
-        &["status"] // started | finished
-    )
-    .unwrap();
-
     pub static ref RAFT_ENTRY_FETCHES_TASK_DURATION_HISTOGRAM: Histogram =
         register_histogram!(
             "tikv_rfstore_entry_fetches_task_duration_seconds",
