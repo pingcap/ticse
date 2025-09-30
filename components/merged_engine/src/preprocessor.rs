@@ -168,21 +168,27 @@ impl Preprocessor {
         while fetch_low < high_idx {
             let fetch_high = fetch_low.saturating_add(FETCH_BATCH).min(high_idx);
             entry_buf.clear();
-            raft.fetch_raft_entries_to(region_id, fetch_low, fetch_high, None, &mut entry_buf)
-                .map_err(|err| -> Error {
-                    let stats = raft.get_peer_stats(region_id);
-                    let truncated_state =
-                        rfstore::store::load_raft_truncated_state(raft, region_id);
-                    error!(
-                        "{} recover_txn_file_locks: fetch raft entries failed", tag;
-                        "low" => fetch_low,
-                        "high" => fetch_high,
-                        "stats" => ?stats,
-                        "truncated_state" => ?truncated_state,
-                        "err" => ?err,
-                    );
-                    box_err!(err)
-                })?;
+            raft.fetch_raft_entries_to(
+                region_id,
+                fetch_low,
+                fetch_high,
+                None,
+                &mut entry_buf,
+                None,
+            )
+            .map_err(|err| -> Error {
+                let stats = raft.get_peer_stats(region_id);
+                let truncated_state = rfstore::store::load_raft_truncated_state(raft, region_id);
+                error!(
+                    "{} recover_txn_file_locks: fetch raft entries failed", tag;
+                    "low" => fetch_low,
+                    "high" => fetch_high,
+                    "stats" => ?stats,
+                    "truncated_state" => ?truncated_state,
+                    "err" => ?err,
+                );
+                box_err!(err)
+            })?;
             for entry in &entry_buf {
                 let Some(cmd) = get_preprocess_cmd(entry) else {
                     continue;

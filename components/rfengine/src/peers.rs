@@ -11,10 +11,10 @@ use bytes::Bytes;
 use kvproto::raft_serverpb;
 use protobuf::Message;
 use raft_proto::eraftpb::Entry;
-use tikv_util::{debug, defer, time::Instant};
+use tikv_util::{debug, defer, info, time::Instant};
 
 use crate::{
-    Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
+    AsyncFetchInfo, Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
     compact_worker::fetch_entries_from_rlog,
     engine::PeerData,
     log_batch::{RaftLogBlock, RaftLogs},
@@ -323,8 +323,6 @@ impl RaftPeers {
         region_to_peer
     }
 
-    // This is used in test only.
-    #[cfg(test)]
     pub fn get_raft_entry(&self, peer_id: u64, index: u64) -> Option<Entry> {
         let peers = self.peers.pin();
         let peer_data_ref = peers.get(&peer_id)?;
@@ -350,22 +348,21 @@ impl RaftPeers {
     pub fn fetch_raft_entries_to(
         &self,
         peer_id: u64,
-        low: u64,                // inclusive
-        high: u64,               // exclusive
-        max_size: Option<usize>, // size limit of fetched entries
+        low: u64,
+        high: u64,
+        max_size: Option<usize>,
         buf: &mut Vec<Entry>,
-    ) -> engine_traits::Result<usize> /* entry count */ {
+        context: Option<raft::GetEntriesContext>,
+    ) -> crate::Result<usize> {
         if high <= low {
             return Ok(0);
         }
         let old_len = buf.len();
         let peers = self.peers.pin();
-        let peer_data = peers
-            .get(&peer_id)
-            .ok_or(engine_traits::Error::EntriesCompacted)?;
+        let peer_data = peers.get(&peer_id).ok_or(crate::Error::EntriesCompacted)?;
         let peer_data = peer_data.read().unwrap();
         if low <= peer_data.meta.truncated_idx {
-            return Err(engine_traits::Error::EntriesCompacted);
+            return Err(crate::Error::EntriesCompacted);
         }
 
         let timer = Instant::now_coarse();
@@ -383,7 +380,7 @@ impl RaftPeers {
         let first_idx_in_mem = peer_data.raft_logs.first_index();
         let need_read_from_disk = first_idx_in_mem == 0 || low < first_idx_in_mem;
         if need_read_from_disk {
-            debug!(
+            info!(
                 "peer {}: fetch_raft_entries_to entries [{},{}), first_idx_in_mem: {}",
                 peer_id, low, high, first_idx_in_mem
             );
@@ -396,13 +393,26 @@ impl RaftPeers {
                 self.peer_rlog_files
                     .load()
                     .get(&peer_id)
-                    .ok_or(engine_traits::Error::EntriesUnavailable)?,
+                    .ok_or(crate::Error::EntriesUnavailable)?,
                 disk_fetch_low,
                 disk_fetch_high,
             )?;
+
+            if let Some(ctx) = &context {
+                if ctx.can_async() {
+                    return Err(crate::Error::AsyncFetch(AsyncFetchInfo {
+                        peer_id,
+                        low,
+                        high,
+                        max_size,
+                        region_id: peer_data.region_id,
+                    }));
+                }
+            }
+
             let mut expected_idx = disk_fetch_low;
             for (range, peer_file) in read_plan {
-                debug!(
+                info!(
                     "peer {}: loading offloaded entries [{},{}] from file={:?}",
                     peer_id, range.start, range.end, peer_file
                 );
@@ -414,7 +424,7 @@ impl RaftPeers {
                     range.start,
                     range.end,
                 )
-                .map_err(|_| engine_traits::Error::EntriesUnavailable)?;
+                .map_err(|_| crate::Error::EntriesUnavailable)?;
                 for entry in entries {
                     let entry = entry.to_entry();
                     debug_assert!(
@@ -451,12 +461,10 @@ impl RaftPeers {
         if need_read_from_mem {
             let start = low.max(first_idx_in_mem);
             for i in start..high {
-                let entry = peer_data
-                    .get(i)
-                    .ok_or(engine_traits::Error::EntriesUnavailable)?;
+                let entry = peer_data.get(i).ok_or(crate::Error::EntriesUnavailable)?;
                 total_size += entry.compute_size() as usize;
                 buf.push(entry);
-                if max_size.is_some_and(|s| total_size >= s) {
+                if max_size.map_or(false, |s| total_size >= s) {
                     // At least return one entry regardless of size limit.
                     break;
                 }

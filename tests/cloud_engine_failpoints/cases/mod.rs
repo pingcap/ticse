@@ -4,6 +4,7 @@ use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
 
+mod test_async_fetch;
 mod test_compaction;
 mod test_load_data;
 mod test_merge;

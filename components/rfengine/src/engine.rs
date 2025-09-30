@@ -1183,7 +1183,6 @@ mod tests {
     };
 
     use ::test_util::eventually;
-    use engine_traits::Error as TraitError;
     use eraftpb::{Entry, EntryType};
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
@@ -1443,7 +1442,7 @@ mod tests {
                 for high in low + 1..=11 {
                     assert_eq!(
                         engine
-                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf)
+                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf, None)
                             .unwrap(),
                         (high - low) as usize
                     );
@@ -1460,15 +1459,15 @@ mod tests {
         for i in 1..=10 {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf, None)
                     .unwrap(),
                 1
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
         assert_matches!(
-            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         );
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;
@@ -1477,7 +1476,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf, None)
                     .unwrap(),
                 i + 1
             );
@@ -1488,7 +1487,7 @@ mod tests {
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf, None)
                 .unwrap(),
             0
         );
@@ -2131,7 +2130,7 @@ mod tests {
         for (low, high) in [(100, 200), (900, 1100), (1200, 1300), (1, 2001)] {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, low, high, None, &mut buf)
+                    .fetch_raft_entries_to(1, low, high, None, &mut buf, None)
                     .unwrap(),
                 (high - low) as usize
             );
@@ -2144,15 +2143,15 @@ mod tests {
 
         // Test fetch unavailable entries.
         assert!(matches!(
-            engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         ));
 
         // Test fetch empty logs.
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf, None)
                 .unwrap(),
             0
         );
@@ -2163,7 +2162,7 @@ mod tests {
         for i in 1..=10 {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf, None)
                     .unwrap(),
                 1
             );
@@ -2180,7 +2179,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf, None)
                     .unwrap(),
                 i + 1
             );
@@ -2194,14 +2193,14 @@ mod tests {
         assert_eq!(engine.get_term(2, 500), Some(10));
         assert_eq!(engine.get_term(2, 501), None);
         assert!(matches!(
-            engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         ));
 
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(2, 1, 501, None, &mut buf)
+                .fetch_raft_entries_to(2, 1, 501, None, &mut buf, None)
                 .unwrap(),
             500
         );
