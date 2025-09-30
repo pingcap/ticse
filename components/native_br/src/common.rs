@@ -1426,8 +1426,8 @@ where
                 .await
             {
                 Ok(len) => {
-                    let mut temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
-                    temp_obj.len = len;
+                    let temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
+                    debug_assert_eq!(temp_obj.len, len);
                     Ok((meta, temp_obj))
                 }
                 Err(err) => Err(Error::DfsError(err)),

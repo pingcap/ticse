@@ -76,6 +76,14 @@ impl AssembledWalData {
         }
     }
 
+    pub fn must_get_local_chunks(&self) -> &LocalWalChunks {
+        match self {
+            Self::BytesMut(_) => unreachable!(),
+            Self::Bytes(_) => unreachable!(),
+            Self::LocalChunks(chunks) => chunks,
+        }
+    }
+
     pub fn freeze(&mut self) {
         match self {
             Self::BytesMut(bytes_mut) => {
@@ -194,6 +202,10 @@ impl LocalWalChunks {
             current_chunk_idx: None,
             current_chunk: None,
         }
+    }
+
+    pub fn has_last_chunk(&self) -> bool {
+        self.online_chunk.is_none() && self.metas.last().is_some_and(|x| x.last)
     }
 }
 
