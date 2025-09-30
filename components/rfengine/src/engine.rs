@@ -1707,10 +1707,7 @@ impl Display for PeerTag {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap, fs::OpenOptions, 
-        os::unix::prelude::FileExt, time::Duration,
-    };
+    use std::{collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, time::Duration};
 
     use ::test_util::eventually;
     use eraftpb::EntryType;

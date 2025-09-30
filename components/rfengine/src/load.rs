@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
+
 use tikv_util::{info, warn};
 
 use crate::{
@@ -96,10 +97,8 @@ impl RfEngineCore {
                 None
             };
             iterate_peer_batch(data, |peer_batch| {
-                let peer_ref = self.get_or_init_peer_data(
-                    peer_batch.peer_id,
-                    peer_batch.meta.region_id,
-                );
+                let peer_ref =
+                    self.get_or_init_peer_data(peer_batch.peer_id, peer_batch.meta.region_id);
                 let mut peer_data = peer_ref.write().unwrap();
                 let _ = peer_data.apply(&peer_batch);
                 if let Some(wb) = &mut wb {
