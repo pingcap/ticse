@@ -88,6 +88,6 @@ impl AsyncReadNotifier for RaftRouter {
     #[inline]
     fn notify_logs_fetched(&self, region_id: u64, fetched: FetchedLogs) {
         // Ignore region not found as it may be removed.
-        let _ = self.send(region_id, PeerMsg::RaftlogFetched(fetched));
+        self.send(region_id, PeerMsg::RaftlogFetched(fetched));
     }
 }

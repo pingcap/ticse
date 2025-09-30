@@ -923,26 +923,6 @@ impl PeerStorage {
             }
         }
     }
-
-    /// Get the number of async fetch results (for testing)
-    #[cfg(test)]
-    pub fn async_fetch_results_len(&self) -> usize {
-        self.async_fetch_results.borrow().len()
-    }
-
-    /// Check if async fetch result exists for given low index (for testing)
-    #[cfg(test)]
-    pub fn has_async_fetch_result(&self, low: u64) -> bool {
-        self.async_fetch_results.borrow().contains_key(&low)
-    }
-
-    /// Set up fetching state for testing
-    #[cfg(test)]
-    pub fn set_fetching_state(&mut self, low: u64) {
-        self.async_fetch_results
-            .borrow_mut()
-            .insert(low, RaftlogFetchState::Fetching(Instant::now()));
-    }
 }
 
 fn init_raft_state(

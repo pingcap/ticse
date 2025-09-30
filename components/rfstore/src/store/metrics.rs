@@ -44,7 +44,7 @@ lazy_static! {
         &["kind"]
     )
     .unwrap();
- pub static ref RAFT_ENTRY_FETCHES: RaftEntryFetches =
+    pub static ref RAFT_ENTRY_FETCHES: RaftEntryFetches =
         auto_flush_from!(RAFT_ENTRY_FETCHES_VEC, RaftEntryFetches);
 
     // Duration of async raft entry fetch tasks from schedule to result consumption

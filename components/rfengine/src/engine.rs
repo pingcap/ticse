@@ -1614,7 +1614,6 @@ mod tests {
     };
 
     use ::test_util::eventually;
-    use engine_traits::Error as TraitError;
     use eraftpb::EntryType;
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
@@ -1912,7 +1911,7 @@ mod tests {
         }
         assert!(matches!(
             engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf, None),
-            Err(TraitError::EntriesUnavailable),
+            Err(Error::EntriesUnavailable),
         ));
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;
@@ -2518,7 +2517,7 @@ mod tests {
         // Test fetch unavailable entries.
         assert!(matches!(
             engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf, None),
-            Err(TraitError::EntriesUnavailable),
+            Err(Error::EntriesUnavailable),
         ));
 
         // Test fetch empty logs.
@@ -2568,7 +2567,7 @@ mod tests {
         assert_eq!(engine.get_term(2, 501), None);
         assert!(matches!(
             engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf, None),
-            Err(TraitError::EntriesUnavailable),
+            Err(Error::EntriesUnavailable),
         ));
 
         buf.clear();
