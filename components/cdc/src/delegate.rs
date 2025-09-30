@@ -878,6 +878,7 @@ impl Delegate {
                 if !downstream.observed_range.contains_raw_key(&v.key) {
                     continue;
                 }
+
                 if let Some(read_old_ts) = needs_old_value {
                     read_old_value(v, *read_old_ts)?;
                     *needs_old_value = None;
@@ -906,6 +907,7 @@ impl Delegate {
                 if TxnSource::is_lightning_physical_import(v.txn_source)
                     || TxnSource::is_lossy_ddl_reorg_source_set(v.txn_source)
                     || downstream.filter_loop && TxnSource::is_cdc_write_source_set(v.txn_source)
+                    || /* Ignored Prewrite */ v.r_type == EventLogType::Unknown
                 {
                     continue;
                 }
@@ -944,18 +946,20 @@ impl Delegate {
                     return Ok(());
                 }
 
-                let read_old_ts = TimeStamp::from(row.v.commit_ts).prev();
-                row.needs_old_value = Some(read_old_ts);
-                assert_eq!(row.lock_count_modify, 0);
                 let start_ts = TimeStamp::from(row.v.start_ts);
-                // In next-gen, here must be a write cf modification or short value.
-                set_event_row_type(&mut row.v, EventLogType::Committed);
+                if row.v.r_type == EventLogType::Commit {
+                    let read_old_ts = TimeStamp::from(row.v.commit_ts).prev();
+                    row.needs_old_value = Some(read_old_ts);
+                    assert_eq!(row.lock_count_modify, 0);
+                    // In next-gen, here must be a default cf modification or short value.
+                    set_event_row_type(&mut row.v, EventLogType::Committed);
+                }
                 row.lock_count_modify = self.pop_lock(key, start_ts)?;
             }
             "lock" => {
                 let lock = Lock::parse(put.get_value()).unwrap();
                 let txn_source = lock.txn_source;
-
+                // let for_update_ts = lock.for_update_ts;
                 let key = Key::from_encoded_slice(&put.key);
                 let row = rows.txns_by_key.entry(key.clone()).or_default();
                 if decode_lock(put.take_key(), lock, &mut row.v, &mut row.has_value) {
@@ -966,7 +970,9 @@ impl Delegate {
                 let mini_lock = MiniLock::new(row.v.start_ts, txn_source);
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
                 // No need to fetch old_value in next-gen.
-                row.needs_old_value = None;
+                // let read_old_ts = std::cmp::max(for_update_ts,
+                // row.v.start_ts.into()); row.needs_old_value =
+                // Some(read_old_ts);
             }
             "" | "default" => {
                 let key = Key::from_encoded(put.take_key()).truncate_ts().unwrap();
@@ -1153,7 +1159,7 @@ fn decode_write(
     false
 }
 
-fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, _has_value: &mut bool) -> bool {
+fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, has_value: &mut bool) -> bool {
     let key = Key::from_encoded(key);
     let op_type = match lock.lock_type {
         LockType::Put => EventRowOpType::Put,
@@ -1195,8 +1201,8 @@ pub struct ObservedRange {
 impl Default for ObservedRange {
     fn default() -> Self {
         ObservedRange {
-            start_key_encoded: Key::from_encoded(vec![]),
-            end_key_encoded: Key::from_encoded(vec![]),
+            start_key_encoded: Key::from_raw(&[]),
+            end_key_encoded: Key::from_raw(&[]),
             start_key_raw: vec![],
             end_key_raw: vec![],
             all_key_covered: false,
