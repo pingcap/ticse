@@ -51,7 +51,7 @@ struct CurrentLp {
     unique_pk_hashes: HashSet<u64>,
 
     // PK data stored in efficient flat buffers
-    pks_int_encoded: Vec<u8>, // i64 PKs in memory-comparable form
+    pk_int_data: Vec<u8>, // i64 PKs in memory-comparable form
     pk_common_data: Vec<u8>,
     // n_pk + 1 elements. For a blank LP it always has one element, which is always 0.
     // For each new PK, the end offset is added.
@@ -82,7 +82,7 @@ impl CurrentLp {
         self.lp_key.clear();
         self.tantivy_index_data.clear();
         self.unique_pk_hashes.clear();
-        self.pks_int_encoded.clear();
+        self.pk_int_data.clear();
         self.pk_common_data.clear();
         self.pk_common_offsets.clear();
         self.versions.clear();
@@ -148,7 +148,7 @@ pub struct PackedFileBuilder<W: Write> {
     footer: PackedFileFooter,
     index_block: ftspb::PackedFileIndexBlock,
     lp_key_hashes: Vec<u64>, // For building the final LP filter
-    props: ftspb::PackedFilePropertyBlock,
+    props: ftspb::PackedFilePropBlock,
 
     // For tracking smallest and biggest row keys across all tables/LPs
     smallest_key: Vec<u8>,
@@ -177,7 +177,7 @@ impl<W: Write> PackedFileBuilder<W> {
             footer,
             index_block: ftspb::PackedFileIndexBlock::new(),
             lp_key_hashes: Vec::new(),
-            props: ftspb::PackedFilePropertyBlock::new(),
+            props: ftspb::PackedFilePropBlock::new(),
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
             last_lp_key: Vec::new(),
@@ -214,8 +214,6 @@ impl<W: Write> PackedFileBuilder<W> {
 
     /// Adds a primary key to the current logical partition (for int PK).
     pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
-        use codec::number::NumberEncoder;
-
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before adding PKs.");
         }
@@ -246,11 +244,14 @@ impl<W: Write> PackedFileBuilder<W> {
             self.biggest_key = row_key;
         }
 
-        // Encode i64 PK using NumberEncoder for memory-comparable bytes
-        self.this_lp.pks_int_encoded.write_i64(pk)?;
+        let pk_encoded = crate::table::fts::iter::IntPk::encode(pk);
+
+        self.this_lp.pk_int_data.extend_from_slice(&pk_encoded);
         self.this_lp.versions.push(version);
         self.this_lp.delete_marks.push(is_delete as u8);
-        self.this_lp.unique_pk_hashes.insert(pk as u64);
+        self.this_lp
+            .unique_pk_hashes
+            .insert(farmhash::fingerprint64(&pk_encoded));
         self.this_lp.pk_count = self
             .this_lp
             .pk_count
@@ -370,7 +371,7 @@ impl<W: Write> PackedFileBuilder<W> {
 
         // --- PK Data ---
         if lp.is_int_pk {
-            buf.put_slice(&lp.pks_int_encoded);
+            buf.put_slice(&lp.pk_int_data);
         } else {
             buf.put_slice(&lp.pk_common_data);
         }

@@ -53,7 +53,7 @@ struct CurrentHandleBlock {
     current_size: usize,
 
     // Flattened buffers for efficient PK data storage
-    pks_int_encoded: Vec<u8>, // i64 PKs in memory-comparable form
+    pk_int_data: Vec<u8>, // i64 PKs in memory-comparable form
     pk_common_data: Vec<u8>,
     // Contains n_pk + 1 elements. For an empty Handle Block, it always contains one element 0.
     // Each time a new PK is added, its end offset is appended.
@@ -78,7 +78,7 @@ impl CurrentHandleBlock {
     fn clear(&mut self) {
         self.start_key.clear();
         self.current_size = 0;
-        self.pks_int_encoded.clear();
+        self.pk_int_data.clear();
         self.pk_common_data.clear();
         self.pk_common_offsets.clear();
         self.versions.clear();
@@ -120,9 +120,9 @@ pub struct DedicatedFileBuilder<W: Write> {
     // Global file state
     offset: u64,
     footer: DedicatedFileFooter,
-    handle_index_block: ftspb::DedicatedFileHandleIndexBlock,
+    iblock: ftspb::DedFileIBlock,
     pk_hashes: HashSet<u64>, // For building the final PK filter (deduplicated)
-    props: ftspb::DedicatedFilePropertyBlock,
+    props: ftspb::DedFilePropBlock,
 
     // For tracking smallest and biggest row keys across all handles
     smallest_key: Vec<u8>,
@@ -149,7 +149,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let mut footer = DedicatedFileFooter::new();
         footer.checksum_type = options.checksum_type;
 
-        let mut props = ftspb::DedicatedFilePropertyBlock::new();
+        let mut props = ftspb::DedFilePropBlock::new();
         props.set_is_int_handle(is_int_handle);
         props.set_lp_key(lp_key.to_vec());
 
@@ -160,7 +160,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
             table_id,
             offset: 0,
             footer,
-            handle_index_block: ftspb::DedicatedFileHandleIndexBlock::new(),
+            iblock: ftspb::DedFileIBlock::new(),
             pk_hashes: HashSet::new(),
             props,
             smallest_key: Vec::new(),
@@ -209,7 +209,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let block = &mut self.this_handle_block;
 
         // Update Handle Block internal state for integer PK
-        block.pks_int_encoded.write_i64(pk)?;
+        block.pk_int_data.write_i64(pk)?;
         block.current_size += 8;
         block.versions.push(version);
         block.delete_marks.push(is_delete as u8);
@@ -230,7 +230,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // If it's a new, unique PK, add its hash to the set for the file's PK filter.
         // This is only done once per unique PK because the input is sorted.
         if is_new_pk {
-            self.pk_hashes.insert(pk as u64);
+            use crate::table::fts::iter::IntPk;
+            let pk_encoded = IntPk::encode(pk);
+            self.pk_hashes.insert(farmhash::fingerprint64(&pk_encoded));
         }
 
         // A handle block can only be flushed after all versions of a PK have been
@@ -368,7 +370,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // 8. PK data bytes (mmap mapped)
         if self.is_int_handle {
-            buf.put_slice(&block.pks_int_encoded);
+            buf.put_slice(&block.pk_int_data);
         } else {
             buf.put_slice(&block.pk_common_data);
         }
@@ -382,12 +384,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
         Self::write_align_padding(buf, 8);
 
         // --- Write Handle Block to writer ---
-        self.handle_index_block
-            .handle_block_start_key
-            .push(block.start_key.clone());
-        self.handle_index_block
-            .handle_block_offsets
-            .push(self.offset);
+        self.iblock.hblock_start_key.push(block.start_key.clone());
+        self.iblock.hblock_offsets.push(self.offset);
 
         self.writer.write_all(buf)?;
         self.offset += buf.len() as u64;
@@ -409,14 +407,12 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // Flush the last Handle Block (if it has data)
         self.finish_handle_block()?;
 
-        // Add the final offset to handle_block_offsets to ensure N+1 length.
+        // Add the final offset to hblock_offsets to ensure N+1 length.
         // This represents the end of the last handle block.
-        self.handle_index_block
-            .handle_block_offsets
-            .push(self.offset);
+        self.iblock.hblock_offsets.push(self.offset);
 
         // --- Write Data Block (containing all Tantivy files) ---
-        let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
+        let mut tantivy_props = ftspb::DedFileTFiles::new();
         let data_block_start_offset = self.offset;
 
         // Set data block offset in footer
@@ -435,7 +431,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         ];
         for name in file_order {
             if let Some(data) = tantivy_files.get(name) {
-                let mut range = ftspb::DedicatedFileFileRange::new();
+                let mut range = ftspb::DedFileTFileRange::new();
                 range.set_offset(self.offset - data_block_start_offset);
                 range.set_size(data.len() as u64);
 
@@ -467,8 +463,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let mut meta_checksum = 0;
 
         // Write Handle Index Block
-        self.footer.handle_index_block_offset = self.offset;
-        let index_data = self.handle_index_block.write_to_bytes()?;
+        self.footer.iblock_offset = self.offset;
+        let index_data = self.iblock.write_to_bytes()?;
         self.writer.write_all(&index_data)?;
         self.offset += index_data.len() as u64;
         meta_checksum = self
@@ -582,7 +578,7 @@ mod tests {
         builder.finish_handle_block()?;
 
         // same handle shoule be in one handle block.
-        assert_eq!(builder.handle_index_block.handle_block_start_key.len(), 1);
+        assert_eq!(builder.iblock.hblock_start_key.len(), 1);
 
         Ok(())
     }
@@ -604,7 +600,7 @@ mod tests {
         builder.finish_handle_block()?;
 
         // same handle shoule be in one handle block.
-        assert_eq!(builder.handle_index_block.handle_block_start_key.len(), 1);
+        assert_eq!(builder.iblock.hblock_start_key.len(), 1);
 
         Ok(())
     }

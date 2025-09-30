@@ -12,12 +12,13 @@ use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
+use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
     ia::ia_file::IaFile,
     table::{
         file::{File, TtlCache},
-        fts::{HandleBlockCache, HandleBlockCacheKey},
+        fts::{HBlockCache, HBlockCacheKey},
         ChecksumType,
     },
 };
@@ -69,7 +70,7 @@ pub struct DedicatedFileFooter {
     pub checksum_other_meta: u32,
     pub data_block_offset: u64,
     pub pk_filter_block_offset: u64,
-    pub handle_index_block_offset: u64,
+    pub iblock_offset: u64,
     pub prop_offset: u64,
     pub magic: u32,
 }
@@ -88,7 +89,7 @@ impl DedicatedFileFooter {
             checksum_other_meta: 0,
             data_block_offset: 0,
             pk_filter_block_offset: 0,
-            handle_index_block_offset: 0,
+            iblock_offset: 0,
             prop_offset: 0,
             magic: FTS_DEDICATED_FILE_MAGIC,
         }
@@ -109,7 +110,7 @@ impl DedicatedFileFooter {
         data.put_u32_le(self.checksum_other_meta); // 4 bytes: checksum of remaining meta blocks
         data.put_u64_le(self.data_block_offset); // 8 bytes: data block offset (Tantivy data)
         data.put_u64_le(self.pk_filter_block_offset); // 8 bytes: pk filter block offset
-        data.put_u64_le(self.handle_index_block_offset); // 8 bytes: handle index block offset
+        data.put_u64_le(self.iblock_offset); // 8 bytes: handle index block offset
         data.put_u64_le(self.prop_offset); // 8 bytes: property block offset
         data.put_u32_le(self.magic); // 4 bytes: magic number
 
@@ -143,7 +144,7 @@ impl DedicatedFileFooter {
         let checksum_other_meta = data.get_u32_le(); // 4 bytes: checksum of remaining meta blocks
         let data_block_offset = data.get_u64_le(); // 8 bytes: data block offset (Tantivy data)
         let pk_filter_block_offset = data.get_u64_le(); // 8 bytes: pk filter block offset
-        let handle_index_block_offset = data.get_u64_le(); // 8 bytes: handle index block offset
+        let iblock_offset = data.get_u64_le(); // 8 bytes: handle index block offset
         let prop_offset = data.get_u64_le(); // 8 bytes: property block offset
         let magic = data.get_u32_le(); // 4 bytes: magic number
 
@@ -187,7 +188,7 @@ impl DedicatedFileFooter {
             checksum_other_meta,
             data_block_offset,
             pk_filter_block_offset,
-            handle_index_block_offset,
+            iblock_offset,
             prop_offset,
             magic,
         })
@@ -198,123 +199,48 @@ impl DedicatedFileFooter {
     ///
     /// As undex Block is the first metadata block, its offset is returned.
     pub fn metadata_offset(&self) -> u64 {
-        self.handle_index_block_offset
+        self.iblock_offset
     }
+}
+
+/// Enum wrapper for DedicatedFile that determines PK type at runtime.
+pub enum EDedicatedFile<Info> {
+    Int(DedicatedFile<Info, IntPk>),
+    Common(DedicatedFile<Info, CommonPk>),
 }
 
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
 /// Main data is accessed through mmap, accelerated data is cached through
 /// TtlCache.
-pub struct DedicatedFile<Info>(Arc<DedicatedFileCore<Info>>);
+pub struct DedicatedFile<Info, Pk>(Arc<DedicatedFileCore<Info, Pk>>);
 
-impl<Info> Clone for DedicatedFile<Info> {
+impl<Info, Pk> Clone for DedicatedFile<Info, Pk> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
 /// Core implementation of DedicatedFile
-struct DedicatedFileCore<Info> {
+struct DedicatedFileCore<Info, Pk> {
     file: Arc<IaFile>,
 
-    handle_index_block: TtlCache<ftspb::DedicatedFileHandleIndexBlock>,
+    iblock: TtlCache<ftspb::DedFileIBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
-    props: ftspb::DedicatedFilePropertyBlock,
+    props: ftspb::DedFilePropBlock,
     footer: DedicatedFileFooter,
-    handle_block_checked: RwLock<Vec<bool>>, // AtomicBool would be better
+    hblock_checked: RwLock<Vec<bool>>, // AtomicBool would be better
 
-    handle_block_accessor_cache: HandleBlockCache,
+    hblock_accessor_cache: HBlockCache,
 
     // Tantivy index cache - Caches initialized tantivy Index.
     // tantivy_index_cache: OnceCell<tantivy::Index>,
     additional_info: Info,
+
+    _marker: std::marker::PhantomData<Pk>,
 }
 
-impl DedicatedFile<()> {
-    /// Create a new PackedFile from a remote file.
-    pub fn new(file: Arc<IaFile>, handle_cache: HandleBlockCache) -> Result<DedicatedFile<()>> {
-        DedicatedFile::<()>::new_with_info(file, handle_cache, ())
-    }
-
-    /// Calculate IA segment offsets for an FTS dedicated file based on handle
-    /// blocks and data block. This function reads the handle index block and
-    /// calculates segment boundaries based on the standard IA segment size.
-    ///
-    /// DedicatedFile layout: Handle Blocks -> Data Block -> Metadata Blocks ->
-    /// Footer We need to create segments that respect both handle block
-    /// boundaries and the large data block.
-    pub fn generate_ia_segment_boundaries(file: &IaFile, segment_size: u64) -> Result<Vec<u64>> {
-        let footer = Self::load_footer(file)?;
-        let handle_index_block = Self::load_handle_index_block(file, &footer)?;
-
-        let mut segment_offsets = vec![0]; // Always start with offset 0
-        let mut current_segment_start = 0u64;
-
-        // 1. First, create segments based on handle block boundaries
-        // Handle blocks are typically small and numerous, so we group them into
-        // segments
-        for &block_offset in &handle_index_block.handle_block_offsets {
-            // If this handle block would make the current segment exceed the segment size,
-            // start a new segment
-            if block_offset >= current_segment_start + segment_size {
-                segment_offsets.push(block_offset);
-                current_segment_start = block_offset;
-            }
-        }
-
-        // 2. Handle the data block (Tantivy data) which is typically very large
-        // The data block starts after all handle blocks
-        let data_block_start = footer.data_block_offset;
-        if data_block_start >= current_segment_start + segment_size {
-            segment_offsets.push(data_block_start);
-            current_segment_start = data_block_start;
-        }
-
-        // 3. Create segment boundaries based on individual Tantivy files within the
-        //    data_block
-        // Load props to get Tantivy file information
-        let props = Self::load_props(file, &footer)?;
-        let tantivy_files = props.get_tantivy_files();
-
-        // Collect boundaries of all Tantivy files
-        let mut tantivy_file_boundaries = Vec::new();
-        let file_ranges = [
-            tantivy_files.get_meta(),
-            tantivy_files.get_managed(),
-            tantivy_files.get_term(),
-            tantivy_files.get_idx(),
-            tantivy_files.get_pos(),
-            tantivy_files.get_store(),
-            tantivy_files.get_fast(),
-            tantivy_files.get_fieldnorm(),
-        ];
-
-        for file_range in file_ranges {
-            if file_range.get_size() > 0 {
-                let file_start = data_block_start + file_range.get_offset();
-                tantivy_file_boundaries.push(file_start);
-            }
-        }
-
-        // Sort by file start position and remove duplicates.
-        tantivy_file_boundaries.sort_unstable();
-        tantivy_file_boundaries.dedup();
-
-        // Create segment boundaries for each Tantivy file.
-        for &file_start in &tantivy_file_boundaries {
-            // If the file start is far enough from the current segment start, create a new
-            // segment.
-            if file_start >= current_segment_start + segment_size {
-                segment_offsets.push(file_start);
-                current_segment_start = file_start;
-            }
-        }
-
-        segment_offsets.push(footer.handle_index_block_offset);
-
-        Ok(segment_offsets)
-    }
-
+// Static helper methods on DedicatedFile<(), ()>
+impl DedicatedFile<(), ()> {
     /// Load the footer from the packed file.
     fn load_footer(file: &IaFile) -> Result<DedicatedFileFooter> {
         let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
@@ -327,10 +253,7 @@ impl DedicatedFile<()> {
     /// Property block is the last metadata block, located between prop_offset
     /// and footer. According to DedicatedFileBuilder write order: Handle
     /// Index -> PK Filter -> Property -> Footer
-    fn load_props(
-        file: &IaFile,
-        footer: &DedicatedFileFooter,
-    ) -> Result<ftspb::DedicatedFilePropertyBlock> {
+    fn load_props(file: &IaFile, footer: &DedicatedFileFooter) -> Result<ftspb::DedFilePropBlock> {
         let prop_offset = footer.prop_offset;
         let file_size = file.size();
         let footer_start = file_size - FTS_DEDICATED_FILE_FOOTER_SIZE as u64;
@@ -351,7 +274,7 @@ impl DedicatedFile<()> {
         }
 
         let data = file.read_table_meta(prop_offset, prop_len)?;
-        let mut prop = ftspb::DedicatedFilePropertyBlock::new();
+        let mut prop = ftspb::DedFilePropBlock::new();
         prop.merge_from_bytes(&data)
             .map_err(|e| anyhow!("Failed to parse property block: {}", e))?;
 
@@ -390,35 +313,26 @@ impl DedicatedFile<()> {
     }
 
     /// Load the handle index block from the dedicated file.
-    fn load_handle_index_block(
-        file: &IaFile,
-        footer: &DedicatedFileFooter,
-    ) -> Result<ftspb::DedicatedFileHandleIndexBlock> {
-        let offset = footer.handle_index_block_offset;
-        let length = footer.pk_filter_block_offset - footer.handle_index_block_offset;
+    fn load_iblock(file: &IaFile, footer: &DedicatedFileFooter) -> Result<ftspb::DedFileIBlock> {
+        let offset = footer.iblock_offset;
+        let length = footer.pk_filter_block_offset - footer.iblock_offset;
         let data = file.read_table_meta(offset, length as usize)?;
 
-        let mut handle_index_block = ftspb::DedicatedFileHandleIndexBlock::new();
-        handle_index_block.merge_from_bytes(&data)?;
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.merge_from_bytes(&data)?;
 
-        if handle_index_block.handle_block_start_key.is_empty()
-            || handle_index_block.handle_block_offsets.is_empty()
-        {
-            bail!(
-                "handle_index_block broken: handle_block_start_key and handle_block_offsets must not be empty"
-            );
+        if iblock.hblock_start_key.is_empty() || iblock.hblock_offsets.is_empty() {
+            bail!("iblock broken: hblock_start_key and hblock_offsets must not be empty");
         }
-        if handle_index_block.handle_block_start_key.len() + 1
-            != handle_index_block.handle_block_offsets.len()
-        {
+        if iblock.hblock_start_key.len() + 1 != iblock.hblock_offsets.len() {
             bail!(
-                "handle_index_block broken: handle_block_start_key.len={} but handle_block_offsets.len={}, expected N+1 relationship",
-                handle_index_block.handle_block_start_key.len(),
-                handle_index_block.handle_block_offsets.len()
+                "iblock broken: hblock_start_key.len={} but hblock_offsets.len={}, expected N+1 relationship",
+                iblock.hblock_start_key.len(),
+                iblock.hblock_offsets.len()
             );
         }
 
-        Ok(handle_index_block)
+        Ok(iblock)
     }
 
     /// Load the PK filter block from the dedicated file.
@@ -431,9 +345,93 @@ impl DedicatedFile<()> {
             BinaryFuse8::try_from_bytes(&data).map_err(|e| anyhow!("Bad pk filter: {}", e))?;
         Ok(filter)
     }
+
+    /// Create a new DedicatedFile from a remote file.
+    pub fn new(file: Arc<IaFile>, hblock_cache: HBlockCache) -> Result<EDedicatedFile<()>> {
+        EDedicatedFile::<()>::new_with_info(file, hblock_cache, ())
+    }
+
+    /// Calculate IA segment offsets for an FTS dedicated file based on handle
+    /// blocks and data block. This function reads the handle index block and
+    /// calculates segment boundaries based on the standard IA segment size.
+    ///
+    /// DedicatedFile layout: Handle Blocks -> Data Block -> Metadata Blocks ->
+    /// Footer We need to create segments that respect both handle block
+    /// boundaries and the large data block.
+    pub fn generate_ia_segment_boundaries(file: &IaFile, segment_size: u64) -> Result<Vec<u64>> {
+        let footer = DedicatedFile::load_footer(file)?;
+        let iblock = DedicatedFile::load_iblock(file, &footer)?;
+
+        let mut segment_offsets = vec![0]; // Always start with offset 0
+        let mut current_segment_start = 0u64;
+
+        // 1. First, create segments based on handle block boundaries
+        // Handle blocks are typically small and numerous, so we group them into
+        // segments
+        for &block_offset in &iblock.hblock_offsets {
+            // If this handle block would make the current segment exceed the segment size,
+            // start a new segment
+            if block_offset >= current_segment_start + segment_size {
+                segment_offsets.push(block_offset);
+                current_segment_start = block_offset;
+            }
+        }
+
+        // 2. Handle the data block (Tantivy data) which is typically very large
+        // The data block starts after all handle blocks
+        let data_block_start = footer.data_block_offset;
+        if data_block_start >= current_segment_start + segment_size {
+            segment_offsets.push(data_block_start);
+            current_segment_start = data_block_start;
+        }
+
+        // 3. Create segment boundaries based on individual Tantivy files within the
+        //    data_block
+        // Load props to get Tantivy file information
+        let props = DedicatedFile::load_props(file, &footer)?;
+        let tantivy_files = props.get_tantivy_files();
+
+        // Collect boundaries of all Tantivy files
+        let mut tantivy_file_boundaries = Vec::new();
+        let file_ranges = [
+            tantivy_files.get_meta(),
+            tantivy_files.get_managed(),
+            tantivy_files.get_term(),
+            tantivy_files.get_idx(),
+            tantivy_files.get_pos(),
+            tantivy_files.get_store(),
+            tantivy_files.get_fast(),
+            tantivy_files.get_fieldnorm(),
+        ];
+
+        for file_range in file_ranges {
+            if file_range.get_size() > 0 {
+                let file_start = data_block_start + file_range.get_offset();
+                tantivy_file_boundaries.push(file_start);
+            }
+        }
+
+        // Sort by file start position and remove duplicates.
+        tantivy_file_boundaries.sort_unstable();
+        tantivy_file_boundaries.dedup();
+
+        // Create segment boundaries for each Tantivy file.
+        for &file_start in &tantivy_file_boundaries {
+            // If the file start is far enough from the current segment start, create a new
+            // segment.
+            if file_start >= current_segment_start + segment_size {
+                segment_offsets.push(file_start);
+                current_segment_start = file_start;
+            }
+        }
+
+        segment_offsets.push(footer.iblock_offset);
+
+        Ok(segment_offsets)
+    }
 }
 
-impl<Info: Debug> Debug for DedicatedFile<Info> {
+impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DedicateddFile")
             .field("file", &self.0.file)
@@ -443,12 +441,12 @@ impl<Info: Debug> Debug for DedicatedFile<Info> {
     }
 }
 
-impl<Info> DedicatedFile<Info> {
+impl<Info> EDedicatedFile<Info> {
     pub fn new_with_info(
         file: Arc<IaFile>,
-        handle_cache: HandleBlockCache,
+        hblock_cache: HBlockCache,
         additional_info: Info,
-    ) -> Result<DedicatedFile<Info>> {
+    ) -> Result<Self> {
         if file.is_sync() {
             // Currently local file is not supported.
             bail!(
@@ -459,29 +457,55 @@ impl<Info> DedicatedFile<Info> {
 
         let footer = DedicatedFile::load_footer(file.as_ref())?;
         let props = DedicatedFile::load_props(file.as_ref(), &footer)?;
-        Ok(Self(Arc::new(DedicatedFileCore::<_> {
-            file,
-            handle_index_block: TtlCache::default(),
-            pk_filter: TtlCache::default(),
-            props,
-            footer,
-            handle_block_checked: RwLock::new(vec![]),
-            handle_block_accessor_cache: handle_cache,
-            additional_info,
-        })))
-    }
 
+        let is_int_handle = props.get_is_int_handle();
+
+        if is_int_handle {
+            Ok(EDedicatedFile::Int(DedicatedFile(Arc::new(
+                DedicatedFileCore {
+                    file,
+                    iblock: TtlCache::default(),
+                    pk_filter: TtlCache::default(),
+                    props,
+                    footer,
+                    hblock_checked: RwLock::new(vec![]),
+                    hblock_accessor_cache: hblock_cache,
+                    additional_info,
+
+                    _marker: std::marker::PhantomData,
+                },
+            ))))
+        } else {
+            Ok(EDedicatedFile::Common(DedicatedFile(Arc::new(
+                DedicatedFileCore {
+                    file,
+                    iblock: TtlCache::default(),
+                    pk_filter: TtlCache::default(),
+                    props,
+                    footer,
+                    hblock_checked: RwLock::new(vec![]),
+                    hblock_accessor_cache: hblock_cache,
+                    additional_info,
+
+                    _marker: std::marker::PhantomData,
+                },
+            ))))
+        }
+    }
+}
+
+impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     /// Returns whether the primary key is int.
     pub fn is_pk_int(&self) -> bool {
-        self.props().get_is_int_handle()
+        Pk::IS_INT
     }
 
     /// Get or load Handle index block.
-    fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
+    fn get_iblock(&self) -> Result<Arc<ftspb::DedFileIBlock>> {
         // ... TtlCache get-or-create implementation ...
         self.0
-            .handle_index_block
-            .get(|| DedicatedFile::load_handle_index_block(&self.0.file, &self.0.footer))
+            .iblock
+            .get(|| DedicatedFile::load_iblock(&self.0.file, &self.0.footer))
     }
 
     /// Get or load primary key filter.
@@ -498,36 +522,23 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get property block.
-    pub fn props(&self) -> &ftspb::DedicatedFilePropertyBlock {
+    pub fn props(&self) -> &ftspb::DedFilePropBlock {
         &self.0.props
     }
 
-    async fn get_handle_block_accessor(
-        &self,
-        block_idx: usize,
-    ) -> Result<Arc<HandleBlockAccessor>> {
-        let cache_key = HandleBlockCacheKey::new(self.0.file.id(), block_idx);
-        let init = self.load_handle_block_accessor(block_idx);
-
-        self.0
-            .handle_block_accessor_cache
-            .try_get_with_async(cache_key, async { init.await.map(Arc::new) })
-            .await
-    }
-
     /// Load handle block from disk with checksum verification
-    async fn load_handle_block_accessor(&self, block_idx: usize) -> Result<HandleBlockAccessor> {
+    async fn load_hblock_accessor(&self, hblock_idx: usize) -> Result<HBlockAccessor<Pk>> {
         // Get handle index block
-        let handle_index = self.get_handle_index_block()?;
+        let iblock = self.get_iblock()?;
 
         // Get Handle Block data
-        if block_idx + 1 >= handle_index.handle_block_offsets.len() {
-            bail!("Handle block index {} out of bounds", block_idx);
+        if hblock_idx + 1 >= iblock.hblock_offsets.len() {
+            bail!("Handle block index {} out of bounds", hblock_idx);
         }
-        let block_offset = handle_index.handle_block_offsets[block_idx];
+        let block_offset = iblock.hblock_offsets[hblock_idx];
 
         // Calculate block end offset using N+1 offset array
-        let block_end_offset = handle_index.handle_block_offsets[block_idx + 1];
+        let block_end_offset = iblock.hblock_offsets[hblock_idx + 1];
         let block_len = block_end_offset - block_offset;
 
         let (data, _) = self
@@ -536,14 +547,14 @@ impl<Info> DedicatedFile<Info> {
             .mmap_range(block_offset, block_len as usize)
             .await?;
 
-        // Use HandleBlockAccessor to search within the block
-        let block_accessor = HandleBlockAccessor::new(data, self.props().is_int_handle)?;
+        // Use HBlockAccessor to search within the block
+        // The Pk type parameter is already known from DedicatedFile<Info, Pk>
+        let block_accessor = HBlockAccessor::<Pk>::new(data)?;
 
         // Verify checksum if not already verified
         let need_checksum = {
-            let handle_block_checked = self.0.handle_block_checked.read().unwrap();
-            handle_block_checked.is_empty()
-                || !handle_block_checked.get(block_idx).unwrap_or(&false)
+            let checked_hblock = self.0.hblock_checked.read().unwrap();
+            checked_hblock.is_empty() || !checked_hblock.get(hblock_idx).unwrap_or(&false)
         };
 
         if need_checksum {
@@ -552,12 +563,12 @@ impl<Info> DedicatedFile<Info> {
 
             // Mark this handle block as verified
             {
-                let mut handle_block_checked = self.0.handle_block_checked.write().unwrap();
-                if handle_block_checked.is_empty() {
-                    handle_block_checked.resize(handle_index.handle_block_offsets.len(), false);
+                let mut hblock_checked = self.0.hblock_checked.write().unwrap();
+                if hblock_checked.is_empty() {
+                    hblock_checked.resize(iblock.hblock_offsets.len(), false);
                 }
-                if block_idx < handle_block_checked.len() {
-                    handle_block_checked[block_idx] = true;
+                if hblock_idx < hblock_checked.len() {
+                    hblock_checked[hblock_idx] = true;
                 }
             }
         }
@@ -566,12 +577,13 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Find the index of Handle Block that might contain the given primary key.
-    fn find_handle_block_index(&self, pk: &[u8]) -> Result<Option<usize>> {
-        let index_block = self.get_handle_index_block()?;
-        let n = index_block.handle_block_start_key.len();
+    fn find_hblock_offset(&self, pk_encoded: &[u8]) -> Result<Option<usize>> {
+        let index_block = self.get_iblock()?;
+        let n = index_block.hblock_start_key.len();
 
-        let pos =
-            crate::table::search(n, |i| index_block.handle_block_start_key[i].as_slice() > pk);
+        let pos = crate::table::search(n, |i| {
+            index_block.hblock_start_key[i].as_slice() > pk_encoded
+        });
 
         if pos == 0 {
             return Ok(None);
@@ -579,11 +591,32 @@ impl<Info> DedicatedFile<Info> {
 
         Ok(Some(pos - 1))
     }
+
+    async fn access_hblock(&self, block_idx: usize) -> Result<Arc<HBlockAccessor<Pk>>> {
+        let cache_key = HBlockCacheKey::new(self.0.file.id(), block_idx);
+        let init = async {
+            let accessor = self.load_hblock_accessor(block_idx).await?;
+            // Wrap in Arc<dyn Any> for type-erased storage
+            let arc_accessor: Arc<HBlockAccessor<Pk>> = Arc::new(accessor);
+            Ok::<_, anyhow::Error>(arc_accessor as Arc<dyn std::any::Any + Send + Sync>)
+        };
+
+        let cached = self
+            .0
+            .hblock_accessor_cache
+            .try_get_with_async(cache_key, init)
+            .await?;
+
+        // Downcast from Arc<dyn Any> back to Arc<HBlockAccessor<Pk>>
+        cached
+            .downcast::<HBlockAccessor<Pk>>()
+            .map_err(|_| anyhow!("PK type mismatch in cache"))
+    }
 }
 
 /// A zero-copy accessor for reading Handle Block.
 #[derive(Clone)]
-pub struct HandleBlockAccessor {
+pub struct HBlockAccessor<Pk: PkType> {
     data: Bytes,
     n_pk: u32,
     // Following fields are slices of data, do not own the data
@@ -593,10 +626,10 @@ pub struct HandleBlockAccessor {
     pk_common_offsets: &'static [u64],
     pk_data: Bytes,
 
-    is_pk_int: bool,
+    _marker: std::marker::PhantomData<Pk>,
 }
 
-impl HandleBlockAccessor {
+impl<Pk: PkType> HBlockAccessor<Pk> {
     /// Parse Handle Block binary layout
     /// Handle Block structure:
     /// u32    Number of Primary Keys
@@ -609,7 +642,7 @@ impl HandleBlockAccessor {
     /// ...    Primary Key Data Bytes (mmap mapped)
     /// u32    Checksum (checksum of all above fields)
     /// ...    Align to 8 bytes
-    fn new(mut data: Bytes, is_pk_int: bool) -> Result<Self> {
+    fn new(mut data: Bytes) -> Result<Self> {
         use crate::codecutil::next_aligned_offset;
 
         let original_data = data.clone();
@@ -649,7 +682,7 @@ impl HandleBlockAccessor {
 
         // 6. Handle Common Handle Offsets [u64] (only exists for Common Handle, mmap
         //    mapped, has n+1 items)
-        let (pk_common_offsets, pk_data_size) = if !is_pk_int {
+        let (pk_common_offsets, pk_data_size) = if !Pk::IS_INT {
             let offsets_size = ((n_pk + 1) as usize) * 8; // n_pk + 1 u64s
             let offsets_data = data.try_get_first(offsets_size)?;
             let offsets = offsets_data.try_as_slice::<u64>()?;
@@ -690,7 +723,7 @@ impl HandleBlockAccessor {
             pk_common_offsets,
             pk_data,
 
-            is_pk_int,
+            _marker: std::marker::PhantomData,
         })
     }
 
