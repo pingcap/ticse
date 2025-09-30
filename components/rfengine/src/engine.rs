@@ -227,7 +227,7 @@ impl RfEngineCore {
             _lock: lock,
         };
         let async_offset = en.load(&manifest)?;
-        if cfg.cli_mode {
+        if cfg.disable_compaction {
             return Ok(en);
         }
         {
