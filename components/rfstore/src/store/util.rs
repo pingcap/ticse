@@ -16,11 +16,13 @@ use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
-use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
+use kvenginepb::EncryptionMeta;
+use kvproto::{
+    metapb::{self},
+    raft_cmdpb::RaftCmdRequest,
+};
 use protobuf::Message;
 use raft_proto::eraftpb;
-// Re-export for convenience.
-pub use raftstore::store::util::is_region_initialized;
 use slog::{Key, Record, Serializer};
 use tikv_util::{
     box_err,
@@ -33,7 +35,7 @@ use tikv_util::{
 
 use crate::{
     Error, RaftRouter, Result,
-    store::{ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, StoreMsg},
+    store::{ProposalContext, SPLIT_FLAG_ENCRYPTION_METAS, StoreMsg},
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
@@ -117,6 +119,14 @@ pub fn compare_region_epoch(
     }
 
     Ok(())
+}
+
+pub fn is_region_epoch_equal(
+    from_epoch: &metapb::RegionEpoch,
+    current_epoch: &metapb::RegionEpoch,
+) -> bool {
+    from_epoch.get_conf_ver() == current_epoch.get_conf_ver()
+        && from_epoch.get_version() == current_epoch.get_version()
 }
 
 #[inline]
@@ -207,7 +217,7 @@ pub fn cf_name_to_num(cf_name: &str) -> usize {
 /// If `data` is corrupted, this function will panic.
 // TODO: make sure received entries are not corrupted
 #[inline]
-pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag) -> T {
+pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: &PeerTag) -> T {
     let mut result = T::default();
     result.merge_from_bytes(data).unwrap_or_else(|e| {
         panic!("{} data is corrupted at {}: {:?}", tag, index, e);
@@ -216,7 +226,7 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
 }
 
 pub fn parse_raft_cmd(
-    tag: PeerTag,
+    tag: &PeerTag,
     entry: &eraftpb::Entry,
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
@@ -225,20 +235,19 @@ pub fn parse_raft_cmd(
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
-        let key_ver = data.get_u32();
+        let encryption_header = data.get_u32();
+        let encryption_key = encryption_key
+            .unwrap()
+            .switch_if_header_mismatch(encryption_header)
+            .unwrap();
         decryption_buf.truncate(0);
-        encryption_key.unwrap().decrypt(
-            data,
-            tag.id_ver.id(),
-            entry.index as u32,
-            key_ver,
-            decryption_buf,
-        );
+        encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         parse_data_at(decryption_buf, index, tag)
     } else {
         parse_data_at(data, index, tag)
     }
 }
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PeerTag {
     pub store_id: u64,
@@ -269,15 +278,6 @@ impl slog::Value for PeerTag {
         serializer: &mut dyn Serializer,
     ) -> slog::Result {
         serializer.emit_str(key, &self.to_string())
-    }
-}
-
-impl From<kvengine::ShardTag> for PeerTag {
-    fn from(tag: kvengine::ShardTag) -> Self {
-        Self {
-            store_id: tag.engine_id,
-            id_ver: RegionIdVer::new(tag.id_ver.id, tag.id_ver.ver),
-        }
     }
 }
 
@@ -334,32 +334,33 @@ pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
 }
 
-pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+pub(crate) fn encode_split_flag_encryption_metas(encryption_metas: Vec<EncryptionMeta>) -> Vec<u8> {
     let mut buf = vec![];
-    buf.put_u64(SPLIT_FLAG_ENCRYPTION_KEYS);
-    buf.put_u32(encryption_keys.len() as u32);
-    for (keyspace_id, key) in encryption_keys {
-        buf.put_u32(keyspace_id);
-        buf.put_u32(key.len() as u32);
-        buf.extend_from_slice(&key);
+    buf.put_u64(SPLIT_FLAG_ENCRYPTION_METAS);
+    buf.put_u32(encryption_metas.len() as u32);
+    for k in encryption_metas {
+        let encoded = k.write_to_bytes().unwrap();
+        buf.put_u32(encoded.len() as u32);
+        buf.extend_from_slice(&encoded);
     }
     buf
 }
 
-pub(crate) fn decode_split_flag_encryption_keys(mut flag_data: &[u8]) -> HashMap<u32, Vec<u8>> {
-    let mut keyspace_encryption_keys = HashMap::new();
-    let flag = flag_data.get_u64();
-    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_KEYS);
-    let mut num_keys = flag_data.get_u32();
+pub(crate) fn decode_split_flag_encryption_metas(mut buf: &[u8]) -> HashMap<u32, EncryptionMeta> {
+    let mut keyspace_encryption_metas = HashMap::new();
+    let flag = buf.get_u64();
+    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_METAS);
+    let mut num_keys = buf.get_u32();
     while num_keys > 0 {
-        let keyspace_id = flag_data.get_u32();
-        let key_len = flag_data.get_u32();
-        let key = &flag_data[..key_len as usize];
-        keyspace_encryption_keys.insert(keyspace_id, key.to_vec());
-        flag_data = &flag_data[key_len as usize..];
+        let key_len = buf.get_u32() as usize;
+        let key_bytes = &buf[..key_len];
+        let mut m = EncryptionMeta::default();
+        m.merge_from_bytes(key_bytes).unwrap();
+        keyspace_encryption_metas.insert(m.keyspace_id, m);
+        buf = &buf[key_len..];
         num_keys -= 1;
     }
-    keyspace_encryption_keys
+    keyspace_encryption_metas
 }
 
 pub struct PdIdAllocator {
@@ -491,8 +492,27 @@ impl CpuUtilCollector {
         self.cpu_total = new_cpu_total;
     }
 
-    pub(crate) fn get_cpu_util_ref(&self) -> Arc<AtomicUsize> {
-        self.cpu_util.clone()
+    pub(crate) fn get_cpu_util_ref(&self) -> CpuUtilRef {
+        CpuUtilRef {
+            cpu_util: self.cpu_util.clone(),
+            thread_prefix: self.thread_prefix.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CpuUtilRef {
+    cpu_util: Arc<AtomicUsize>,
+    thread_prefix: String,
+}
+
+impl CpuUtilRef {
+    pub fn get_cpu_util(&self) -> usize {
+        self.cpu_util.load(Relaxed)
+    }
+
+    pub fn thread_prefix(&self) -> &str {
+        &self.thread_prefix
     }
 }
 
@@ -505,13 +525,15 @@ mod tests {
     #[test]
     #[ignore]
     fn test_cpu_util_collector() {
-        let mut collector = CpuUtilCollector::new("cpu_util_test".to_string());
+        let prefix = "cpu_util_test".to_string();
+        let mut collector = CpuUtilCollector::new(prefix.clone());
+        let cpu_ref = collector.get_cpu_util_ref();
         let mut handles = vec![];
         let sleep_micros = Arc::new(AtomicUsize::new(10));
         for i in 0..3 {
             let sleep_micros = sleep_micros.clone();
             let handle = std::thread::Builder::new()
-                .name(format!("cpu_util_test_{}", i))
+                .name(format!("{}_{}", cpu_ref.thread_prefix(), i))
                 .spawn_wrapper(move || {
                     let mut counter = 0u64;
                     loop {
@@ -526,15 +548,15 @@ mod tests {
                 .unwrap();
             handles.push(handle);
         }
-        let cpu_ref = collector.get_cpu_util_ref();
         for sleep_dur in [10, 100, 1000] {
             sleep_micros.store(sleep_dur, Relaxed);
             println!("sleep {}us", sleep_dur);
             for _ in 0..5 {
                 std::thread::sleep(Duration::from_millis(100));
                 collector.update();
-                println!("cpu:{}", cpu_ref.load(Relaxed));
+                println!("cpu:{}", cpu_ref.get_cpu_util());
             }
         }
+        assert_eq!(prefix, cpu_ref.thread_prefix());
     }
 }

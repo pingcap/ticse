@@ -15,19 +15,24 @@ use std::{
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
+use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PrepareOpts, SnapAccess,
-    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WriteBatch,
-    encode_extra_txn_status_key, get_shard_property, mvcc, table::InnerKey, util::PropertiesHelper,
+    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, LOCK_CF, SnapAccess, TRIM_OVER_BOUND,
+    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key,
+    mvcc, shard::get_shard_property,
+    table::{InnerKey, memtable::WriteBatchEntry},
+    util::PropertiesHelper,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
+    kvrpcpb::ExtraOp as TxnExtraOp,
     metapb,
     metapb::{PeerRole, Region},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, AdminResponse, BatchSplitRequest, BatchSplitResponse,
-        ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
+        ChangePeerRequest, CmdType, DeleteRequest, PutRequest, RaftCmdRequest, RaftCmdResponse,
+        RaftRequestHeader, RaftResponseHeader, Request,
     },
 };
 use log_wrappers::Value;
@@ -39,11 +44,14 @@ use raft::{
     eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, EntryType},
 };
 use raft_proto::eraftpb;
-use raftstore::store::{
-    fsm::metrics::*,
-    metrics::*,
-    util,
-    util::{ChangePeerI, ConfChangeKind},
+use raftstore::{
+    coprocessor::{Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle},
+    store::{
+        fsm::{ChangeObserver, ObserverType, metrics::*},
+        metrics::*,
+        util,
+        util::{ChangePeerI, ConfChangeKind},
+    },
 };
 use rand::Rng;
 use tikv_alloc::TraceEvent;
@@ -57,7 +65,7 @@ use tikv_util::{
     warn,
 };
 use time::Timespec;
-use txn_types::LockType;
+use txn_types::{Key, LockType, Write, WriteType};
 
 use self::memory::MEMTRACE_APPLYS;
 use super::*;
@@ -67,11 +75,9 @@ use crate::{
     store::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
-        metrics::{LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER},
+        metrics::STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
     },
 };
-
-const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
 
 pub(crate) struct PendingCmd {
     pub(crate) index: u64,
@@ -172,17 +178,32 @@ pub struct NewSplitPeer {
 #[allow(clippy::large_enum_variant)]
 pub enum ExecResult {
     ChangePeer(ChangePeer),
-    SplitRegion { regions: Vec<Region> },
-    DeleteRange { ranges: Vec<Range> },
+    SplitRegion {
+        regions: Vec<Region>,
+    },
+    DeleteRange {
+        ranges: Vec<Range>,
+    },
     UnsafeDestroy,
-    PrepareMerge { region: Region },
-    CommitMerge { region: Region, source: Region },
-    RollbackMerge { region: Region, commit: u64 },
-    RestoreShard { cs: kvenginepb::ChangeSet },
+    PrepareMerge {
+        region: Region,
+    },
+    CommitMerge {
+        index: u64,
+        region: Region,
+        source: Region,
+    },
+    RollbackMerge {
+        region: Region,
+        commit: u64,
+    },
+    RestoreShard {
+        cs: kvenginepb::ChangeSet,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum ApplyResult {
+pub enum ApplyResult {
     None,
     /// Additional result that needs to be sent back to raftstore.
     Res(ExecResult),
@@ -216,18 +237,6 @@ impl ApplyMsgs {
             _ => None,
         }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.msgs.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.msgs.len()
-    }
-
-    pub fn clear(&mut self) {
-        self.msgs.clear();
-    }
 }
 
 pub(crate) struct ApplyBatch {
@@ -250,7 +259,6 @@ pub(crate) struct ApplyBatch {
 /// The raft worker receives all the apply tasks of different Regions
 /// located at this store, and it will get the corresponding applier to
 /// handle the apply task to make the code logic more clear.
-#[derive(Default)]
 pub struct Applier {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
@@ -271,8 +279,6 @@ pub struct Applier {
     pub(crate) apply_state: RaftApplyState,
 
     pub(crate) lock_cache: HashMap<Vec<u8>, Vec<u8>>,
-    last_lock_cache_len: i64,
-    last_lock_cache_cap: i64,
 
     pub(crate) snap: Option<SnapAccess>,
 
@@ -298,6 +304,7 @@ pub struct Applier {
     buckets: Option<BucketStat>,
 
     encryption_key: Option<EncryptionKey>,
+
     decryption_buf: Vec<u8>,
 
     /// Shard is waiting to be active/inactive until the raft logs of previous
@@ -311,6 +318,17 @@ pub struct Applier {
     )>,
 
     trace: ApplyMemoryTrace,
+    /// Info about cmd observer.
+    observe_info: CmdObserveInfo,
+
+    apply_log_histogram: LocalHistogram,
+
+    apply_histogram: LocalHistogram,
+
+    pub(crate) store_time_histogram: LocalHistogram,
+
+    last_meterics_flush_time: Instant,
+    keyspace_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -333,17 +351,7 @@ impl ChangeSetType {
             ChangeSetType::InitialFlush
         } else if cs.has_destroy_range() {
             ChangeSetType::DestroyRange
-        } else if cs.has_compaction()
-            || cs.has_major_compaction()
-            || cs.has_columnar_compaction()
-            || cs.has_update_vector_index()
-            || cs.has_fts_update()
-        {
-            // `update_vector_index` and `fts_update` are also generated by background
-            // compaction tasks (remote compactor) and can race with leader change.
-            //
-            // Treat them as compaction so leader activation can pause new compactions
-            // until all scheduled updates are applied, avoiding duplicated indexing.
+        } else if cs.has_compaction() || cs.has_major_compaction() || cs.has_columnar_compaction() {
             ChangeSetType::Compaction {
                 shard_ver: cs.shard_ver,
             }
@@ -367,13 +375,58 @@ impl Applier {
     }
 
     pub fn new_from_reg(reg: MsgRegistration) -> Self {
+        let mut applier = Self::default(reg.peer, reg.region, reg.apply_state);
+        applier.encryption_key = reg.encryption_key;
+        applier.term = reg.term;
+        applier
+    }
+
+    pub fn new_for_test() -> Self {
+        let mut region = metapb::Region::default();
+        region.id = 1;
+        let keyspace_name = "test".to_string();
+        let apply_log_histogram = STORE_APPLY_LOG_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
+        let apply_histogram = APPLY_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
+        let store_time_histogram = STORE_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
         Self {
-            peer: reg.peer,
-            term: reg.term,
-            region: reg.region,
-            apply_state: reg.apply_state,
-            encryption_key: reg.encryption_key,
-            ..Default::default()
+            peer: metapb::Peer::default(),
+            term: 1,
+            region,
+            apply_state: RaftApplyState {
+                applied_index: 5,
+                applied_index_term: 1,
+            },
+            encryption_key: None,
+            decryption_buf: vec![],
+            shard_pending_active: None,
+            trace: ApplyMemoryTrace::default(),
+            stopped: false,
+            pending_remove: false,
+            pending_cmds: PendingCmdQueue::default(),
+            lock_cache: HashMap::default(),
+            snap: None,
+            metrics: ApplyMetrics::default(),
+            pending_split: HashMap::default(),
+            commit_merge_source_tables: HashMap::default(),
+            paused_apply_queue: PausedApplyQueue::default(),
+            scheduled_change_sets: VecDeque::new(),
+            prepared_change_sets: HashMap::new(),
+            role: raft::StateRole::Follower,
+            mem_table_state: None,
+            last_property_term: 0,
+            buckets: None,
+            observe_info: CmdObserveInfo::default(),
+            apply_log_histogram,
+            apply_histogram,
+            store_time_histogram,
+            last_meterics_flush_time: Instant::now_coarse(),
+            keyspace_name,
         }
     }
 
@@ -411,15 +464,11 @@ impl Applier {
             })
             .clone();
         let encryption_key = snap.get_encryption_key();
-        Self {
-            peer,
-            term: RAFT_INIT_LOG_TERM,
-            region,
-            apply_state,
-            snap: Some(snap),
-            encryption_key,
-            ..Default::default()
-        }
+        let mut applier = Self::default(peer, region, apply_state);
+        applier.encryption_key = encryption_key;
+        applier.snap = Some(snap);
+        applier.term = RAFT_INIT_LOG_TERM;
+        applier
     }
 
     pub fn new_for_replication(
@@ -428,36 +477,63 @@ impl Applier {
         apply_state: RaftApplyState,
     ) -> Self {
         let peer = region.peers.first().cloned().unwrap();
+        let mut applier = Self::default(peer, region, apply_state);
+        applier.encryption_key = encryption_key;
+        applier.term = apply_state.applied_index_term;
+        applier
+    }
+
+    fn default(peer: metapb::Peer, region: metapb::Region, apply_state: RaftApplyState) -> Self {
+        let keyspace_id = rfengine::get_region_keyspace_id_u32(&region).unwrap_or(0);
+        let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        let apply_log_histogram = STORE_APPLY_LOG_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
+        let apply_histogram = APPLY_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
+        let store_time_histogram = STORE_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
         Self {
             peer,
-            term: apply_state.applied_index_term,
+            term: 0,
             region,
             apply_state,
             snap: None,
-            encryption_key,
-            ..Default::default()
+            encryption_key: None,
+            decryption_buf: vec![],
+            shard_pending_active: None,
+            trace: ApplyMemoryTrace::default(),
+            stopped: false,
+            pending_remove: false,
+            pending_cmds: PendingCmdQueue::default(),
+            lock_cache: HashMap::default(),
+            metrics: ApplyMetrics::default(),
+            pending_split: HashMap::default(),
+            commit_merge_source_tables: HashMap::default(),
+            paused_apply_queue: PausedApplyQueue::default(),
+            scheduled_change_sets: VecDeque::new(),
+            prepared_change_sets: HashMap::new(),
+            role: raft::StateRole::Follower,
+            mem_table_state: None,
+            last_property_term: 0,
+            buckets: None,
+            observe_info: CmdObserveInfo::default(),
+            apply_log_histogram,
+            apply_histogram,
+            store_time_histogram,
+            last_meterics_flush_time: Instant::now_coarse(),
+            keyspace_name,
         }
     }
 
     fn clear_caches(&mut self) {
         self.snap.take();
-        self.lock_cache = HashMap::new();
+        self.lock_cache.clear();
         self.mem_table_state.take();
-    }
-
-    fn update_lock_cache_metrics(&mut self) {
-        let current_len = self.lock_cache.len() as i64;
-        let len_diff = current_len - self.last_lock_cache_len;
-        self.last_lock_cache_len = current_len;
-        if len_diff != 0 {
-            LOCK_CACHE_LEN.add(len_diff);
-        }
-        let current_cap = self.lock_cache.capacity() as i64;
-        let cap_diff = current_cap - self.last_lock_cache_cap;
-        self.last_lock_cache_cap = current_cap;
-        if cap_diff != 0 {
-            LOCK_CACHE_CAPCITY.add(cap_diff);
-        }
     }
 
     pub(crate) fn get_peer(&self) -> &metapb::Peer {
@@ -470,10 +546,6 @@ impl Applier {
 
     pub fn region_id(&self) -> u64 {
         self.region.get_id()
-    }
-
-    pub fn region_version(&self) -> u64 {
-        self.region.get_region_epoch().version
     }
 
     pub(crate) fn commit_lock(
@@ -678,10 +750,6 @@ impl Applier {
                     }
                 }
             }
-
-            if txn_file_um.is_commit() {
-                self.record_write_stat_txn_file(&lock_txn_file);
-            }
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
@@ -741,20 +809,12 @@ impl Applier {
         }
     }
 
-    fn record_write_stat_txn_file(&mut self, txn_file: &kvengine::table::TxnFile) {
-        let size = txn_file.size();
-        // Txn file does not have easy way to get keys count, so we estimate it here.
-        let estimated_keys = (size / TXN_FILE_AVERAGE_ENTRY_SIZE).max(1);
-        self.metrics.written_keys += estimated_keys as u64;
-        self.metrics.written_bytes += size as u64;
-    }
-
-    pub(crate) fn exec_custom_log(
+    pub fn exec_custom_log(
         &mut self,
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
-    ) -> Result<(RaftCmdResponse, ApplyResult)> {
+    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>)> {
         let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
@@ -813,6 +873,15 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                         }
+                        if cs.has_major_compaction()
+                            && cs.get_major_compaction().get_update_inner_key_offset()
+                        {
+                            info!("{} exec custom log: update inner key offset", self.tag(); "log_index" => log_index);
+                            wb.set_update_inner_key_offset();
+                            // When inner key offset is updated, the size of mem table will be
+                            // changed. So we need to clear the cached mem table state.
+                            self.clear_mem_table_state();
+                        }
                     } else {
                         warn!("{} exec custom log: shard version not match", self.tag();
                             "cs.ver" => cs.shard_ver, "log_index" => log_index);
@@ -843,7 +912,18 @@ impl Applier {
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
-            observer.on_apply(self.region_id(), self.region_version(), log_index, wb);
+            observer.on_apply(self.region_id(), log_index, wb);
+        }
+        let mut kv_requests = vec![];
+        if self.observe_info.cdc_id.is_observing() {
+            let shard = ctx.engine.get_shard(self.region_id()).unwrap_or_else(|| {
+                panic!(
+                    "shard for region <{:?}> not found right after writting",
+                    self.region
+                )
+            });
+            let reqs = wb_to_requests(wb, shard.keyspace_id);
+            kv_requests = reqs;
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -854,60 +934,100 @@ impl Applier {
         let (mem_table_size, unpersisted_props_size) = writable_mem_tbl_state.unwrap_or_default();
         mem_states.update(mem_table_size, unpersisted_props_size);
         self.maybe_propose_switch_mem_table(ctx, timer);
-        let elapsed = timer.saturating_elapsed_secs();
-        ctx.apply_time.observe(elapsed); // waterfall
-        STORE_APPLY_LOG_HISTOGRAM.observe(elapsed);
+        self.record_apply_metry(timer.saturating_elapsed());
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
         let mut resp = RaftCmdResponse::default();
         let header = RaftResponseHeader::default();
         resp.set_header(header);
-        Ok((resp, ApplyResult::None))
+        Ok((resp, ApplyResult::None, kv_requests))
+    }
+
+    fn record_apply_metry(&mut self, dur: Duration) {
+        self.apply_histogram.observe(dur.as_secs_f64()); // waterfall
+        self.apply_log_histogram.observe(dur.as_secs_f64());
+        let now = Instant::now_coarse();
+        if now.duration_since(self.last_meterics_flush_time) >= Duration::from_secs(1) {
+            self.apply_histogram.flush();
+            self.apply_log_histogram.flush();
+            self.store_time_histogram.flush();
+            self.last_meterics_flush_time = now;
+            // Try to update keyspace name in case it is empty string.
+            if !self.keyspace_name.is_empty() {
+                return;
+            }
+            let keyspace_name = pd_client::keyspace::to_keyspace_name(
+                rfengine::get_region_keyspace_id_u32(&self.region).unwrap_or(0),
+            )
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+            if self.keyspace_name == keyspace_name {
+                return;
+            }
+            self.keyspace_name = keyspace_name;
+            self.apply_log_histogram = STORE_APPLY_LOG_HISTOGRAM
+                .with_label_values(&[self.keyspace_name.as_ref()])
+                .local();
+            self.apply_histogram = APPLY_TIME_HISTOGRAM
+                .with_label_values(&[self.keyspace_name.as_ref()])
+                .local();
+            self.store_time_histogram = STORE_TIME_HISTOGRAM
+                .with_label_values(&[self.keyspace_name.as_ref()])
+                .local();
+        }
     }
 
     /// Applies raft command.
     ///
     /// An apply operation can fail in the following situations:
     ///   1. it encounters an error that will occur on all stores, it can
-    ///      continue applying next entry safely, like epoch not match for
-    ///      example;
-    ///   2. it encounters an error that may not occur on all stores, in this
-    ///      case we should try to apply the entry again or panic. Considering
-    ///      that this usually due to disk operation fail, which is rare, so
-    ///      just panic is ok.
+    /// continue applying next entry safely, like epoch not match for
+    /// example;   2. it encounters an error that may not occur on all
+    /// stores, in this case we should try to apply the entry again or
+    /// panic. Considering that this usually due to disk operation fail,
+    /// which is rare, so just panic is ok.
     fn apply_raft_log(
         &mut self,
         ctx: &mut ApplyContext,
-        req: &RaftCmdRequest,
-    ) -> (RaftCmdResponse, ApplyResult) {
-        if let Err(err) = check_region_epoch(req, &self.region, true) {
+        mut req: RaftCmdRequest,
+        index: u64,
+        term: u64,
+    ) -> (Cmd, ApplyResult) {
+        if let Err(err) = check_region_epoch(&req, &self.region, true) {
             let mut check_in_region_worker = false;
-            if let Some(custom) = rlog::get_custom_log(req) {
+            if let Some(custom) = rlog::get_custom_log(&req) {
                 if custom.get_type() == rlog::CustomRaftLogType::EngineMeta {
                     check_in_region_worker = true;
                 }
             }
             if !check_in_region_worker {
-                return (err_resp(err, ctx.exec_log_term), ApplyResult::None);
+                return (
+                    Cmd::new(index, term, req, err_resp(err, ctx.exec_log_term)),
+                    ApplyResult::None,
+                );
             }
         }
-        if req.has_admin_request() {
-            return match self.exec_admin_cmd(ctx, req) {
-                Ok((resp, result)) => (resp, result),
-                Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
-            };
-        }
-        let custom = rlog::get_custom_log(req).unwrap();
-        match self.exec_custom_log(ctx, &custom, None) {
+        let res = if req.has_admin_request() {
+            self.exec_admin_cmd(ctx, &req)
+        } else {
+            let custom = rlog::get_custom_log(&req).unwrap();
+            self.exec_custom_log(ctx, &custom, None)
+                .map(|(resp, res, requests)| {
+                    req.set_requests(requests.into());
+                    (resp, res)
+                })
+        };
+        let (resp, result) = match res {
             Ok((resp, result)) => (resp, result),
             Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
-        }
+        };
+        (Cmd::new(index, term, req, resp), result)
     }
 
     fn handle_apply_result(
         &mut self,
         ctx: &mut ApplyContext,
-        mut resp: RaftCmdResponse,
+        mut cmd: Cmd,
         result: &ApplyResult,
         is_conf_change: bool,
     ) {
@@ -929,7 +1049,7 @@ impl Applier {
                     self.region = regions.last().unwrap().clone();
                 }
                 ExecResult::DeleteRange { .. } => {}
-                ExecResult::UnsafeDestroy => {}
+                ExecResult::UnsafeDestroy { .. } => {}
                 ExecResult::PrepareMerge { region } => {
                     self.region = region.clone();
                 }
@@ -944,11 +1064,17 @@ impl Applier {
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
         // store will call it after handing exec result.
-        bind_term(&mut resp, ctx.exec_log_term);
-        if let Some(cmd_cb) =
-            self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change)
-        {
-            cmd_cb.invoke_with_response(resp);
+        bind_term(&mut cmd.response, ctx.exec_log_term);
+        let cmd_cb = self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change);
+        let response = cmd.response.clone();
+
+        if ctx.coprocessor_host.is_some() {
+            debug_assert_eq!(ctx.cmd_batch.len(), 1);
+            ctx.cmd_batch[0].push(&self.observe_info, self.region_id(), cmd);
+        }
+
+        if let Some(cmd_cb) = cmd_cb {
+            cmd_cb.invoke_with_response(response);
         }
     }
 
@@ -986,7 +1112,7 @@ impl Applier {
 
     pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
         parse_raft_cmd(
-            self.tag(),
+            &self.tag(),
             entry,
             self.encryption_key.as_ref(),
             &mut self.decryption_buf,
@@ -1012,7 +1138,7 @@ impl Applier {
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
-            let (resp, result) = self.apply_raft_log(ctx, &cmd);
+            let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
             self.handle_apply_result(ctx, resp, &result, false);
             return result;
         }
@@ -1128,8 +1254,9 @@ impl Applier {
         // ApplyResult::Yield
         // });
         let index = entry.get_index();
-        let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
-        let (resp, result) = self.apply_raft_log(ctx, &cmd);
+        let term = entry.get_term();
+        let (cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
+        let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
         self.handle_apply_result(ctx, resp, &result, true);
         match result {
             ApplyResult::None => {
@@ -1158,6 +1285,11 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        fail_point!(
+            "apply_before_split_1_3",
+            self.id() == 3 && self.region_id() == 1,
+            |_| { unreachable!() }
+        );
         let star_time = Instant::now();
         // Write the engine before run finish split, or we will get shard not match
         // error.
@@ -1195,7 +1327,7 @@ impl Applier {
         self.snap.take(); // snapshot is outdated.
         // clear the cache here or the locks doesn't belong to the new range would never
         // have chance to delete.
-        self.lock_cache = HashMap::new();
+        self.lock_cache.clear();
         let mut splits = BatchSplitResponse::default();
         let regions =
             split_gen_new_region_metas(self.peer.store_id, &self.region, request.get_splits())
@@ -1222,11 +1354,7 @@ impl Applier {
         let mut region = self.region.clone();
         let epoch = region.mut_region_epoch();
         epoch.version += 1;
-        // Change conf version only when there are multiple peers, to meet the
-        // requirement of merged engine which has no conf change.
-        if self.region.get_peers().len() > 1 {
-            epoch.conf_ver += 1;
-        }
+        epoch.conf_ver += 1;
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .prepare_merge
             .observe(duration_to_sec(star_time.saturating_elapsed()));
@@ -1288,7 +1416,11 @@ impl Applier {
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
-            ApplyResult::Res(ExecResult::CommitMerge { region, source }),
+            ApplyResult::Res(ExecResult::CommitMerge {
+                index: ctx.exec_log_index,
+                region,
+                source,
+            }),
         ))
     }
 
@@ -1331,6 +1463,10 @@ impl Applier {
         if committed_entries_drainer.len() == 0 {
             return;
         }
+        if ctx.coprocessor_host.is_some() {
+            ctx.cmd_batch
+                .push(CmdBatch::new(&self.observe_info, self.region_id()));
+        }
 
         // If we send multiple ConfChange commands, only first one will be proposed
         // correctly, others will be saved as a normal entry with no data, so we
@@ -1365,6 +1501,13 @@ impl Applier {
                 }
             }
         }
+
+        if let Some(host) = &ctx.coprocessor_host {
+            let batches = std::mem::take(&mut ctx.cmd_batch);
+            if !batches.is_empty() {
+                host.on_flush_applied_cmd_batch(batches[0].level, batches, &ctx.engine);
+            }
+        }
         ctx.finish_for(self, results);
     }
 
@@ -1396,6 +1539,10 @@ impl Applier {
         {
             return;
         }
+
+        fail_point!("rfstore_on_handle_apply", |_| {});
+        fail_point!("on_handle_apply_1003", self.peer.id == 1003, |_| {});
+        fail_point!("on_handle_apply_2", self.peer.id == 2, |_| {});
 
         if self.paused_apply_queue.must_not_paused() {
             self.process_apply_msg(ctx, apply);
@@ -1459,9 +1606,6 @@ impl Applier {
             let label = change_set_label(&cs.change_set);
             let cs_pb = cs.change_set.clone();
             let result = if cs.has_snapshot() {
-                // The lock may already committed in the snapshot.
-                // clear_caches to avoid memory leak.
-                self.clear_caches();
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
                 ctx.engine.ingest(cs, false)
             } else {
@@ -1512,10 +1656,8 @@ impl Applier {
             // enabled.
             let snap = cs.get_restore_shard();
             let master_key = ctx.engine.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
+            self.encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
-            self.encryption_key = encryption_key;
-
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
         }
@@ -1583,7 +1725,6 @@ impl Applier {
             "peer_id" => peer_id,
         );
         self.stopped = true;
-        self.lock_cache = HashMap::new();
         for mut apply in self.paused_apply_queue.drain(..) {
             for proposal in apply.cbs.drain(..) {
                 notify_req_region_removed(self.region.get_id(), proposal.cb);
@@ -1622,7 +1763,7 @@ impl Applier {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        prepare_type: FilePrepareType,
+        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
     ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
@@ -1641,13 +1782,11 @@ impl Applier {
             tikv_util::set_current_region(id);
             let res = engine.prepare_change_set(
                 cs,
-                PrepareOpts {
-                    use_direct_io: !is_leader,
-                    prepare_type,
-                    reload_snap,
-                    encryption_key,
-                    ..Default::default()
-                },
+                !is_leader,
+                shard_use_ia,
+                reload_snap,
+                None,
+                encryption_key,
             );
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
@@ -1661,6 +1800,10 @@ impl Applier {
             let (size, unpersisted_props_size) = shard.get_writable_mem_table_state();
             MemTableState::new(size, unpersisted_props_size, max_mem_table_size)
         })
+    }
+
+    fn clear_mem_table_state(&mut self) {
+        self.mem_table_state.take();
     }
 
     fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
@@ -1685,9 +1828,8 @@ impl Applier {
         }
     }
 
-    fn handle_maintenance(&mut self, ctx: &mut ApplyContext, region_id: u64) {
+    fn handle_check_switch_mem_table(&mut self, ctx: &mut ApplyContext, region_id: u64) {
         assert_eq!(self.region_id(), region_id);
-        self.lock_cache.shrink_to_fit();
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
     }
 
@@ -1720,15 +1862,8 @@ impl Applier {
         let encryption_key = self.encryption_key.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
-            let res = engine.prepare_change_set(
-                source,
-                PrepareOpts {
-                    use_direct_io: !is_leader,
-                    prepare_type: FilePrepareType::Local, // reset by snapshot
-                    encryption_key,
-                    ..Default::default()
-                },
-            );
+            let res =
+                engine.prepare_change_set(source, !is_leader, false, None, None, encryption_key);
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -1880,6 +2015,80 @@ impl Applier {
         self.apply_prepared_change_set(ctx);
     }
 
+    fn handle_change(
+        &mut self,
+        ctx: &mut ApplyContext,
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    ) {
+        let ChangeObserver { region_id, ty } = cmd;
+
+        let is_stale_cmd = match ty {
+            ObserverType::Cdc(ObserveHandle { id, .. }) => self.observe_info.cdc_id.id > id,
+            ObserverType::Rts(ObserveHandle { id, .. }) => self.observe_info.rts_id.id > id,
+            ObserverType::Pitr(ObserveHandle { id, .. }) => self.observe_info.pitr_id.id > id,
+        };
+        if is_stale_cmd {
+            notify_stale_req_with_msg(
+                self.term,
+                format!(
+                    "stale observe id {:?}, current id: {:?}",
+                    ty.handle().id,
+                    self.observe_info.pitr_id.id
+                ),
+                cb,
+            );
+            return;
+        }
+
+        assert_eq!(self.region_id(), region_id);
+        let resp = match compare_region_epoch(
+            &region_epoch,
+            &self.region,
+            false, // check_conf_ver
+            true,  // check_ver
+            true,  // include_region
+        )
+        .and_then(|_| {
+            ctx.engine
+                .get_shard(region_id)
+                .map(|s| s.new_snap_access())
+                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
+        }) {
+            Ok(s) => ReadResponse {
+                response: Default::default(),
+                snapshot: Some(RegionSnapshot::from_snapshot(
+                    s,
+                    Some(Arc::new(self.region.clone())),
+                )),
+                txn_extra_op: TxnExtraOp::Noop,
+            },
+            Err(e) => {
+                // Return error if epoch not match
+                cb.invoke_read(ReadResponse {
+                    response: cmd_resp::new_error(e),
+                    snapshot: None,
+                    txn_extra_op: TxnExtraOp::Noop,
+                });
+                return;
+            }
+        };
+
+        match ty {
+            ObserverType::Cdc(id) => {
+                self.observe_info.cdc_id = id;
+            }
+            ObserverType::Rts(id) => {
+                self.observe_info.rts_id = id;
+            }
+            ObserverType::Pitr(id) => {
+                self.observe_info.pitr_id = id;
+            }
+        }
+        cb.invoke_read(resp);
+    }
+
     pub(crate) fn handle_msg(&mut self, ctx: &mut ApplyContext, msg: ApplyMsg) {
         if self.stopped {
             info!("{} skip apply msg {:?}", self.tag(), msg);
@@ -1905,15 +2114,15 @@ impl Applier {
                 cs,
                 encryption_key,
                 reload_snap,
-                prepare_type,
+                shard_use_ia,
             } => {
-                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, prepare_type);
+                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, shard_use_ia);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
             }
-            ApplyMsg::Maintenance { region_id } => {
-                self.handle_maintenance(ctx, region_id);
+            ApplyMsg::CheckSwitchMemTable { region_id } => {
+                self.handle_check_switch_mem_table(ctx, region_id);
             }
             ApplyMsg::PrepareMerge => {
                 self.maybe_pause_for_merge();
@@ -1943,11 +2152,14 @@ impl Applier {
             ApplyMsg::ResumeTxnFile(commit_index) => {
                 self.handle_resume_txn_file(ctx, commit_index);
             }
-            ApplyMsg::TriggerRefreshShardStates => {
-                self.trigger_refresh_shard_states(ctx);
+            ApplyMsg::Change {
+                cmd,
+                region_epoch,
+                cb,
+            } => {
+                self.handle_change(ctx, cmd, region_epoch, cb);
             }
         }
-        self.update_lock_cache_metrics();
     }
 
     fn trigger_trim_over_bound(
@@ -1991,20 +2203,11 @@ impl Applier {
         }
     }
 
-    fn trigger_refresh_shard_states(&self, ctx: &mut ApplyContext) {
-        info!("{} apply trigger_refresh_shard_states", self.tag());
-        let engine = &ctx.engine;
-        let Some(shard) = engine.get_shard(self.region_id()) else {
-            return;
-        };
-        engine.refresh_shard_states(&shard);
-    }
-
     /// Sequence of applying:
     ///
     /// 1. Preprocess restore shard
     /// 2. Prepare restore shard, pause applying of custom logs (until seq of
-    ///    restore shard)
+    /// restore shard)
     /// 3. Apply custom logs before seq of restore shard
     /// 4. Apply restore shard, resume applying of custom logs
     /// 5. Apply custom logs after seq of restore shard
@@ -2021,7 +2224,7 @@ impl Applier {
     }
 
     pub(crate) fn update_memory_trace(&mut self, event: &mut TraceEvent) {
-        let pending_cmds = self.pending_cmds.heap_size();
+        let pending_cmds = self.pending_cmds.approximate_heap_size();
         let task = ApplyMemoryTrace { pending_cmds };
 
         if let Some(e) = self.trace.reset(task) {
@@ -2042,6 +2245,7 @@ pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
 // Used in recover. These change sets have side effect of switch mem-table.
 pub(crate) fn is_change_set_affect_mem_table(cs: &kvenginepb::ChangeSet) -> bool {
     is_property_change_set(cs)
+        || (cs.has_major_compaction() && cs.get_major_compaction().get_update_inner_key_offset())
 }
 
 struct MemTableState {
@@ -2263,9 +2467,10 @@ pub(crate) fn build_split_pb(
                 .mut_values()
                 .push(RAFT_INIT_LOG_TERM.to_le_bytes().to_vec());
         }
-        if let Some(encryption_key) = parent_encryption_key.as_ref() {
+
+        if let Some(encryption_key_bytes) = parent_encryption_key.as_ref() {
             props.mut_keys().push(ENCRYPTION_KEY.to_string());
-            props.mut_values().push(encryption_key.to_vec());
+            props.mut_values().push(encryption_key_bytes.to_vec());
         } else if is_whole_keyspace_range(&raw_start, &raw_end)
             && !keyspace_encryption_keys.is_empty()
         {
@@ -2287,7 +2492,7 @@ pub(crate) fn build_split_pb(
 
 pub(crate) fn parse_conf_change_cmd(
     entry: &eraftpb::Entry,
-    tag: PeerTag,
+    tag: &PeerTag,
 ) -> (RaftCmdRequest, ConfChangeV2) {
     let (index, _) = (entry.get_index(), entry.get_term());
     let conf_change: ConfChangeV2 = match entry.get_entry_type() {
@@ -2458,10 +2663,13 @@ pub(crate) fn region_apply_conf_change(
     Ok(region)
 }
 
+#[derive(Clone)]
+pub(crate) struct ApplyRouter {}
+
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
-    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch);
+    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);
 
     fn on_apply_admin(
         &mut self,
@@ -2472,25 +2680,28 @@ pub trait ApplyObserver: Send {
     );
 
     fn flush(&mut self);
-
-    fn flush_region(&mut self, region_id: u64);
 }
 
 pub struct ApplyContext {
     pub(crate) engine: kvengine::Engine,
     pub(crate) router: Option<RaftRouter>, // None in recover mode.
-    pub(crate) exec_log_index: u64,
+    pub exec_log_index: u64,
     pub(crate) exec_log_term: u64,
     // NOTE: `wb` must be `reset` before use.
     // Use `RefCell` to work around the borrow check.
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
-    pub(crate) apply_time: LocalHistogram,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
+    pub(crate) coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
+    pub(crate) cmd_batch: Vec<CmdBatch>,
 }
 
 impl ApplyContext {
-    pub fn new(engine: kvengine::Engine, router: Option<RaftRouter>) -> Self {
+    pub fn new(
+        engine: kvengine::Engine,
+        router: Option<RaftRouter>,
+        coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
+    ) -> Self {
         Self {
             engine,
             router,
@@ -2498,8 +2709,9 @@ impl ApplyContext {
             exec_log_term: Default::default(),
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
-            apply_time: APPLY_TIME_HISTOGRAM.local(),
             observer: None,
+            coprocessor_host,
+            cmd_batch: vec![],
         }
     }
 
@@ -2514,12 +2726,6 @@ impl ApplyContext {
     pub fn flush_observer(&mut self) {
         if let Some(observer) = &mut self.observer {
             observer.flush();
-        }
-    }
-
-    pub fn flush_observer_region(&mut self, region_id: u64) {
-        if let Some(observer) = &mut self.observer {
-            observer.flush_region(region_id);
         }
     }
 
@@ -2636,7 +2842,7 @@ impl PausedApplyQueue {
             // Otherwise, this message would block following available entries.
             if front
                 .last_raft_index()
-                .is_none_or(|idx| !Self::index_should_pause(idx, seq))
+                .map_or(true, |idx| !Self::index_should_pause(idx, seq))
             {
                 self.queue.pop_front()
             } else if Self::index_should_pause(front.first_raft_index().unwrap(), seq) {
@@ -2697,10 +2903,175 @@ mod memtrace {
     }
 
     impl HeapSize for PendingCmdQueue {
-        fn heap_size(&self) -> usize {
+        fn approximate_heap_size(&self) -> usize {
             self.normals.capacity() * mem::size_of::<PendingCmd>()
         }
     }
+}
+
+fn to_request(
+    cf: usize,
+    entry: &WriteBatchEntry,
+    buf: &[u8],
+    requests: &mut Vec<Request>,
+    keyspace_id: u32,
+) {
+    let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    key.extend_from_slice(entry.key(buf));
+    let key = match cf {
+        WRITE_CF => Key::from_raw(&key)
+            .append_ts(entry.version.into())
+            .into_encoded(),
+        LOCK_CF => Key::from_raw(&key).into_encoded(),
+        EXTRA_CF => {
+            // Maybe remove it after we figured out why.
+            if entry.key(buf).len() < 8 {
+                warn!("there is a key in CF_EXTRA without ts, will skip it."; 
+                    "key" => %log_wrappers::Value::key(&key), 
+                    "raw_key" => log_wrappers::Value::key(entry.key(buf)));
+                return;
+            }
+
+            Key::from_raw(Key::truncate_ts_for(&key).unwrap_or_else(|err| {
+                panic!(
+                    "CF_EXTRA has a key {} without ts: {}",
+                    log_wrappers::Value::key(&key),
+                    err
+                )
+            }))
+            .into_encoded()
+        }
+        _ => unreachable!(),
+    };
+    let val = entry.value(buf);
+    let is_delete = val.is_empty();
+
+    match (is_delete, cf) {
+        (true, WRITE_CF) => {
+            let mut req = Request::default();
+            let mut del_put_req = PutRequest::default();
+            let user_meta = entry.user_meta(buf);
+            let user_meta = UserMeta::from_slice(user_meta);
+            let write = Write::new(WriteType::Delete, user_meta.start_ts.into(), None);
+            del_put_req.set_cf(CF_WRITE.to_string());
+            del_put_req.set_key(key);
+            del_put_req.set_value(write.as_ref().to_bytes());
+            req.set_put(del_put_req);
+            req.set_cmd_type(CmdType::Put);
+            requests.push(req);
+        }
+        (false, WRITE_CF) => {
+            let mut req = Request::default();
+            let mut put_req = PutRequest::default();
+            let user_meta = entry.user_meta(buf);
+            let user_meta = UserMeta::from_slice(user_meta);
+            let has_default = entry.val_len >= u8::MAX as u32;
+            if has_default {
+                let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+                key.extend_from_slice(entry.key(buf));
+                let mut default_req = Request::default();
+                let mut default_put_req = PutRequest::default();
+                let default_key = Key::from_raw(&key).append_ts(user_meta.start_ts.into());
+
+                default_put_req.set_key(default_key.into_encoded());
+                default_put_req.set_value(entry.value(buf).to_vec());
+                default_req.set_cmd_type(CmdType::Put);
+                default_req.set_put(default_put_req);
+                requests.push(default_req);
+            }
+            let write = Write::new(
+                txn_types::WriteType::Put,
+                user_meta.start_ts.into(),
+                (!has_default).then(|| entry.value(buf).to_vec()),
+            );
+            put_req.set_cf(CF_WRITE.to_string());
+            put_req.set_key(key);
+            put_req.set_value(write.as_ref().to_bytes());
+            req.set_cmd_type(CmdType::Put);
+            req.set_put(put_req);
+            requests.push(req);
+        }
+        (false, LOCK_CF) => {
+            let mut req = Request::default();
+            let mut put_req = PutRequest::default();
+            put_req.set_cf(CF_LOCK.to_string());
+            put_req.set_key(key);
+            put_req.set_value(val.to_vec());
+            req.set_cmd_type(CmdType::Put);
+            req.set_put(put_req);
+            requests.push(req);
+        }
+        (true, LOCK_CF) => {
+            let mut req = Request::default();
+            let mut del_req = DeleteRequest::default();
+            del_req.set_cf(CF_LOCK.to_string());
+            del_req.set_key(key);
+            req.set_cmd_type(CmdType::Delete);
+            req.set_delete(del_req);
+            requests.push(req);
+        }
+        (false, EXTRA_CF) => {
+            let mut req = Request::default();
+            // From `CloudReader::get_extras`.
+            let um = UserMeta::from_slice(entry.user_meta(buf));
+            let (ts, write_type) = if um.commit_ts == 0 {
+                (um.start_ts, WriteType::Rollback)
+            } else {
+                (um.commit_ts, WriteType::Lock)
+            };
+            let mut put_req = PutRequest::new();
+            let write = Write::new(write_type, um.start_ts.into(), None);
+            let key_with_ts = Key::from_encoded(key).append_ts(ts.into()).into_encoded();
+            put_req.set_cf(CF_WRITE.to_string());
+            put_req.set_key(key_with_ts);
+            put_req.set_value(write.as_ref().to_bytes());
+            req.set_put(put_req);
+            req.set_cmd_type(CmdType::Put);
+            requests.push(req);
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
+    let write_cf = wb.get_cf(WRITE_CF);
+    let lock_cf = wb.get_cf(LOCK_CF);
+    let extra_cf = wb.get_cf(EXTRA_CF);
+    let mut requests = Vec::with_capacity(write_cf.len() + lock_cf.len());
+    write_cf.iterate(|entry, buf| {
+        if is_index_key(entry.key(buf)) {
+            // Skip index keys as CDC does not need them.
+            return;
+        }
+        to_request(WRITE_CF, entry, buf, &mut requests, keyspace_id);
+    });
+    lock_cf.iterate(|entry, buf| {
+        let entry_key = entry.key(buf);
+        if is_index_key(entry_key) {
+            // Skip index keys as CDC does not need them.
+            return;
+        }
+        to_request(LOCK_CF, entry, buf, &mut requests, keyspace_id);
+    });
+    extra_cf.iterate(|entry, buf| {
+        let entry_key = entry.key(buf);
+        if is_index_key(entry_key) {
+            // Skip index keys as CDC does not need them.
+            return;
+        }
+        to_request(EXTRA_CF, entry, buf, &mut requests, keyspace_id);
+    });
+    requests
+}
+
+pub(crate) fn is_index_key(key: &[u8]) -> bool {
+    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
+
+    if key.len() < PREFIX_LEN {
+        return false;
+    }
+    let trimmed_key = &key[..PREFIX_LEN];
+    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
 }
 
 #[cfg(test)]
@@ -2708,28 +3079,6 @@ mod tests {
     use raft_proto::eraftpb::Entry;
 
     use super::*;
-
-    #[test]
-    fn test_change_set_type_compaction_includes_fts_and_vector_index_update() {
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.set_shard_ver(7);
-
-        let mut vec = kvenginepb::UpdateVectorIndex::default();
-        vec.set_snap_version(1);
-        cs.set_update_vector_index(vec);
-        assert_eq!(
-            ChangeSetType::from_change_set(&cs),
-            ChangeSetType::Compaction { shard_ver: 7 }
-        );
-
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.set_shard_ver(9);
-        cs.set_fts_update(kvenginepb::FtsUpdate::default());
-        assert_eq!(
-            ChangeSetType::from_change_set(&cs),
-            ChangeSetType::Compaction { shard_ver: 9 }
-        );
-    }
 
     #[test]
     fn test_mem_table_state() {

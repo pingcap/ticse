@@ -61,7 +61,9 @@ use tikv_util::{
     time::Instant,
 };
 use tracker::TrackerToken;
-use txn_types::{Key, Lock, LockType, ReqType, WriteBatchFlags, WriteRef, WriteType};
+use txn_types::{
+    Key, Lock, LockType, ReqType, TxnExtra, TxnExtraScheduler, WriteBatchFlags, WriteRef, WriteType,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -250,6 +252,7 @@ impl WriteResFeed {
 #[derive(Clone)]
 pub struct RaftKv {
     reader: Arc<LocalReader>,
+    txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
 }
 
 impl Deref for RaftKv {
@@ -300,7 +303,12 @@ impl RaftKv {
     pub fn new(reader: LocalReader) -> RaftKv {
         RaftKv {
             reader: Arc::new(reader),
+            txn_extra_scheduler: None,
         }
+    }
+
+    pub fn set_txn_extra_scheduler(&mut self, txn_extra_scheduler: Arc<dyn TxnExtraScheduler>) {
+        self.txn_extra_scheduler = Some(txn_extra_scheduler);
     }
 
     fn new_request_header(&self, ctx: &Context) -> RaftRequestHeader {
@@ -618,6 +626,14 @@ impl Engine for RaftKv {
                     ASYNC_REQUESTS_COUNTER_VEC.snapshot.get(status_kind).inc();
                     Err(e)
                 }
+            }
+        }
+    }
+
+    fn schedule_txn_extra(&self, txn_extra: TxnExtra) {
+        if let Some(tx) = self.txn_extra_scheduler.as_ref() {
+            if !txn_extra.is_empty() {
+                tx.schedule(txn_extra);
             }
         }
     }

@@ -3,15 +3,15 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use futures::executor::block_on;
-use kvengine::{WRITE_CF, dfs::new_dfs_from_config, table::BIT_DELETE};
+use kvengine::{WRITE_CF, dfs::S3Fs, table::BIT_DELETE};
 use kvproto::metapb;
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
-use native_br::{backup, common::send_request_to_store};
+use native_br::{backup, backup::BackupType, common::send_request_to_store};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::{ApplyContext, RAFT_INIT_LOG_INDEX, load_raft_engine_meta};
+use rfstore::store::{ApplyContext, load_raft_engine_meta};
 use security::{GetSecurityManager, SecurityManager};
 use test_cloud_server::{
     ServerCluster,
@@ -65,34 +65,40 @@ fn test_merged_engine_once() {
     };
     let (_backup_key, backup_meta) = backup::backup_cluster(
         backup_config.clone(),
+        BackupType::Lightweight,
         "merged_engine_restart".to_string(),
         pd_client.as_ref(),
         None,
     )
     .unwrap();
-    let s3fs = new_dfs_from_config(dfs_conf);
+    let s3fs = Arc::new(S3Fs::new_from_config(dfs_conf));
     let ctx = MergedEngineContext {
         pd: pd_client.clone(),
         fs: s3fs,
         local_dir: base_dir.path().join("merged_engine_restart"),
         master_key: cluster.get_kvengine(node_ids[0]).get_master_key(),
         config: MergedEngineConfig {
-            block_cache_size: ReadableSize::mb(1).into(),
+            block_cache_size: ReadableSize::mb(1),
             timeout_fetch_wal: ReadableDuration::secs(10),
             merged_store_id: 1024,
             force_ia: false,
-            mem_table_size: cluster.get_mem_table_size(),
-            raft_write_batch_size: ReadableSize::kb(256),
-            ..Default::default()
+            mem_table_size: cluster
+                .get_node_config(node_ids[0])
+                .rocksdb
+                .writecf
+                .write_buffer_size,
         },
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
-        force_stop: Default::default(),
+        encryption_key_manager: cluster
+            .get_kvengine(node_ids[0])
+            .get_encryption_key_manager(),
     };
-    let mut merged_engine = MergedEngine::new(ctx.clone(), Some(backup_meta.clone())).unwrap();
+    let mut merged_engine = MergedEngine::new(ctx.clone(), backup_meta.clone()).unwrap();
+    let recover_handle = merged_engine.recover_handler.clone();
     let merged_kv = merged_engine.get_kv();
     let mut keyspaces = HashMap::default();
     keyspaces.insert(keyspace_id, Bytes::new());
-    merged_engine.load_shards(&keyspaces).unwrap();
+    MergedEngine::load_shards(&ctx, &merged_kv, recover_handle, &keyspaces).unwrap();
     merged_engine
         .set_keyspace_states(keyspace_id, vec![0].into())
         .unwrap();
@@ -134,36 +140,16 @@ fn test_merged_engine_once() {
     for (region_id, _) in region_peers {
         if let Some(progress) = merged_engine.get_region_progress(region_id) {
             let truncated_index = merged_raft.get_truncated_index(region_id).unwrap();
-
-            if progress.keyspace_id != keyspace_id {
-                // Regions out of the keyspace may have no change (when all peers split fast
-                // enough). Then truncated index will not be updated.
-                assert!(
-                    truncated_index == progress.data_persisted_log_index()
-                        || truncated_index == RAFT_INIT_LOG_INDEX
-                );
-                continue;
-            }
-
-            if progress.data_persisted_log_index() != truncated_index {
+            if progress.truncated_index != truncated_index {
                 if let Some(cs) = load_raft_engine_meta(&merged_raft, region_id) {
-                    // When the shard has parent/dependents, raft logs are not truncated to
-                    // `progress.truncated_index`.
-                    let has_dependents = merged_raft.has_dependents(region_id);
-                    assert!(
-                        cs.has_parent() || has_dependents,
-                        "truncated index mismatch: cs: {:?}, has_dependents {}, progress: {:?}, truncated_index: {}",
-                        cs,
-                        has_dependents,
-                        progress,
-                        truncated_index
-                    );
+                    // When the shard is not initial flushed, the truncated index is not updated.
+                    assert!(cs.has_parent());
                 }
             }
         }
     }
     merged_engine.close();
-    let mut merged_engine = MergedEngine::new(ctx.clone(), Some(backup_meta.clone())).unwrap();
+    let mut merged_engine = MergedEngine::new(ctx.clone(), backup_meta.clone()).unwrap();
     let merged_kv = merged_engine.get_kv();
     let ref_store = kv_engine_to_ref_store(&merged_kv);
     client
@@ -199,16 +185,7 @@ fn test_merged_engine_once() {
     for (region_id, _) in region_peers {
         if let Some(progress) = merged_engine.get_region_progress(region_id) {
             let truncated_index = merged_raft.get_truncated_index(region_id).unwrap();
-
-            if progress.keyspace_id != keyspace_id {
-                assert!(
-                    truncated_index == progress.data_persisted_log_index()
-                        || truncated_index == RAFT_INIT_LOG_INDEX
-                );
-                continue;
-            }
-
-            assert_eq!(progress.data_persisted_log_index(), truncated_index);
+            assert_eq!(progress.truncated_index, truncated_index);
         }
     }
     cluster.stop();
@@ -227,8 +204,8 @@ fn update_merged_engine(
         update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
     }
     let router = merged_engine.get_router();
-    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router));
-    merged_engine.sync_merged(&mut apply_ctx, None).unwrap();
+    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router), None);
+    merged_engine.sync_merged(&mut apply_ctx).unwrap();
 }
 
 fn update_merged_engine_for_store(
@@ -241,7 +218,6 @@ fn update_merged_engine_for_store(
     let store_progress = merged_engine.get_store_progress(store_id).unwrap();
     let mut epoch = store_progress.epoch;
     let mut start_off = store_progress.offset;
-    let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     loop {
         let uri = security_mgr
             .build_uri(format!(
@@ -256,16 +232,18 @@ fn update_merged_engine_for_store(
             .block_on(send_request_to_store(
                 req,
                 store,
-                &http_client,
+                security_mgr,
                 Duration::from_secs(10),
             ))
             .unwrap();
-        let end_off = start_off + data.len() as u64;
+        let data_len = data.len();
         merged_engine
-            .update_wal(store_id, epoch, start_off, end_off, data.reader())
+            .update_wal(store_id, epoch, start_off, data)
             .unwrap();
         if status == http::StatusCode::PARTIAL_CONTENT {
-            merged_engine.rotate_wal(store_id, epoch, end_off).unwrap();
+            merged_engine
+                .rotate_wal(store_id, epoch, start_off + data_len as u64)
+                .unwrap();
             epoch += 1;
             start_off = 0;
             continue;

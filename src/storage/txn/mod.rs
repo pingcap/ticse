@@ -29,16 +29,21 @@ pub use self::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},
         cleanup::{cleanup, cleanup_async},
         commit::{commit, commit_async},
+        flashback_to_version::{
+            FLASHBACK_BATCH_SIZE, flashback_to_version_read_lock, flashback_to_version_read_write,
+            flashback_to_version_write, rollback_locks,
+        },
+        gc::gc,
         prewrite::{CommitKind, TransactionKind, TransactionProperties, prewrite, prewrite_async},
     },
-    cloud_store::{CloudStore, CloudStoreScanner, check_locks},
+    cloud_store::{CloudDeltaScanner, CloudStore, CloudStoreScanner, check_locks},
     commands::{Command, RESOLVE_LOCK_BATCH_SIZE},
     latch::{Latches, Lock},
     region_latch::GlobalLatches,
     scheduler::Scheduler,
     store::{
-        EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, Store, TxnEntry, TxnEntryScanner,
-        TxnEntryStore,
+        EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, SnapshotStore, Store, TxnEntry,
+        TxnEntryScanner, TxnEntryStore,
     },
 };
 use crate::storage::{
@@ -256,6 +261,7 @@ pub mod tests {
             must_err as must_commit_err, must_succeed as must_commit,
             must_succeed_on_region as must_commit_on_region,
         },
+        gc::tests::must_succeed as must_gc,
         prewrite::tests::{
             try_pessimistic_prewrite_check_not_exists, try_prewrite_check_not_exists,
             try_prewrite_insert,

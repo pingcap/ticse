@@ -1,28 +1,30 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
-use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
+use kvengine::table::columnar::SchemaFile;
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb, pdpb,
+    pdpb::SyncRegionResponse,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
     raft_serverpb as rspb,
     raft_serverpb::RaftMessage,
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use raftstore::store::util::KeysInfoFormatter;
+use raftstore::store::{fsm::ChangeObserver, util::KeysInfoFormatter};
+use strum::{EnumCount, EnumVariantNames};
 use tikv_util::time::Instant;
 
-use super::{Peer, PeerInbox, RaftApplyState};
+use super::{Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
 };
 
-#[derive(Debug)]
+#[derive(EnumCount, EnumVariantNames, Debug)]
 pub enum PeerMsg {
     RaftMessage(rspb::RaftMessage),
     RaftCommand(RaftCommand),
@@ -34,7 +36,7 @@ pub enum PeerMsg {
     /// bad things happen like some peers will be considered dead in the
     /// group.
     SignificantMsg(SignificantMsg),
-    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    GenerateEngineChangeSet(kvenginepb::ChangeSet),
     ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -49,9 +51,6 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
-    Idle(PeerInbox),
-    WakeUp(PeerInbox),
-    StoreMsgForWakeUp(StoreMsg),
 }
 
 impl PeerMsg {
@@ -75,45 +74,21 @@ impl PeerMsg {
         }
     }
 
-    pub(crate) fn type_str(&self) -> &str {
+    pub(crate) fn discriminant(&self) -> usize {
         match self {
-            PeerMsg::RaftMessage(_) => "RaftMessage",
-            PeerMsg::RaftCommand(_) => "RaftCommand",
-            PeerMsg::Tick => "Tick",
-            PeerMsg::Start => "Start",
-            PeerMsg::ApplyResult(_) => "ApplyResult",
-            PeerMsg::CasualMessage(_) => "CasualMessage",
-            PeerMsg::SignificantMsg(_) => "SignificantMsg",
-            PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
-            PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
-            PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
-            PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
-            PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
-            PeerMsg::Persisted(_) => "Persisted",
-            PeerMsg::Idle(_) => "Idle",
-            PeerMsg::WakeUp(_) => "WakeUp",
-            PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
-        }
-    }
-
-    pub(crate) fn type_code(&self) -> u8 {
-        match self {
-            PeerMsg::RaftMessage(_) => 1,
-            PeerMsg::RaftCommand(_) => 2,
-            PeerMsg::Tick => 3,
-            PeerMsg::Start => 4,
-            PeerMsg::ApplyResult(_) => 5,
-            PeerMsg::CasualMessage(_) => 6,
-            PeerMsg::SignificantMsg(_) => 7,
-            PeerMsg::GenerateEngineChangeSet(..) => 8,
-            PeerMsg::ApplySnapshotResult(_) => 9,
-            PeerMsg::PrepareChangeSetResult(..) => 10,
-            PeerMsg::PrepareCommitMergeResult(..) => 11,
-            PeerMsg::PrepareTxnFileResult { .. } => 12,
-            PeerMsg::Persisted(_) => 13,
-            PeerMsg::Idle(_) => 14,
-            PeerMsg::WakeUp(_) => 15,
-            PeerMsg::StoreMsgForWakeUp(_) => 16,
+            PeerMsg::RaftMessage(_) => 0,
+            PeerMsg::RaftCommand(_) => 1,
+            PeerMsg::Tick => 2,
+            PeerMsg::Start => 3,
+            PeerMsg::ApplyResult(_) => 4,
+            PeerMsg::CasualMessage(_) => 5,
+            PeerMsg::SignificantMsg(_) => 6,
+            PeerMsg::GenerateEngineChangeSet(_) => 7,
+            PeerMsg::ApplySnapshotResult(_) => 8,
+            PeerMsg::PrepareChangeSetResult(..) => 9,
+            PeerMsg::PrepareCommitMergeResult(..) => 10,
+            PeerMsg::PrepareTxnFileResult { .. } => 11,
+            PeerMsg::Persisted(_) => 12,
         }
     }
 }
@@ -129,7 +104,7 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        prepare_type: FilePrepareType,
+        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
     },
     PrepareMerge,
     PrepareCommitMerge {
@@ -144,7 +119,7 @@ pub(crate) enum ApplyMsg {
     UnsafeDestroy {
         region_id: u64,
     },
-    Maintenance {
+    CheckSwitchMemTable {
         region_id: u64,
     },
     PrepareTxnFile {
@@ -153,7 +128,11 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
     },
     ResumeTxnFile(u64 /* commit index */),
-    TriggerRefreshShardStates,
+    Change {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    },
 }
 
 impl ApplyMsg {
@@ -175,7 +154,7 @@ pub enum StoreMsg {
     StoreUnreachable {
         store_id: u64,
     },
-    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    GenerateEngineChangeSet(kvenginepb::ChangeSet),
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {
@@ -183,9 +162,16 @@ pub enum StoreMsg {
         end: Vec<u8>,
         callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
     },
-    GetRegionById {
+    SyncRegion {
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    },
+    SyncRegionById {
         region_id: u64,
-        callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     ApplyResult {
         region_id: u64,
@@ -195,16 +181,116 @@ pub enum StoreMsg {
     PrepareMerge {
         region_id: u64,
         req: RaftCmdRequest,
+        callback: Callback,
     },
     CheckMerge(u64),
     Stop,
 }
 
-impl fmt::Debug for StoreMsg {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        // dummy implementation for debug peer message.
-        write!(f, "StoreMsg")
+impl StoreMsg {
+    pub(crate) fn to_debug(&self) -> StoreMsgDebug {
+        match self {
+            StoreMsg::Tick => StoreMsgDebug::Tick,
+            StoreMsg::Start { store } => StoreMsgDebug::Start {
+                store: store.clone(),
+            },
+            StoreMsg::StoreUnreachable { store_id } => StoreMsgDebug::StoreUnreachable {
+                store_id: *store_id,
+            },
+            StoreMsg::GenerateEngineChangeSet(cs) => StoreMsgDebug::GenerateEngineChangeSet {
+                shard_id: cs.shard_id,
+                shard_ver: cs.shard_ver,
+            },
+            StoreMsg::RaftMessage(msg) => StoreMsgDebug::RaftMessage {
+                region_id: msg.region_id,
+                from_peer: msg.get_from_peer().id,
+                to_peer: msg.get_to_peer().id,
+                msg_type: msg.get_message().msg_type,
+                is_tombstone: msg.is_tombstone,
+            },
+            StoreMsg::SnapshotReady(region_id) => StoreMsgDebug::SnapshotReady(*region_id),
+            StoreMsg::GetRegionsInRange { start, end, .. } => StoreMsgDebug::GetRegionsInRange {
+                start: start.clone(),
+                end: end.clone(),
+            },
+            StoreMsg::SyncRegion {
+                start,
+                end,
+                limit,
+                reverse,
+                ..
+            } => StoreMsgDebug::SyncRegion {
+                start: start.clone(),
+                end: end.clone(),
+                limit: *limit,
+                reverse: *reverse,
+            },
+            StoreMsg::SyncRegionById { region_id, .. } => StoreMsgDebug::SyncRegionById {
+                region_id: *region_id,
+            },
+            StoreMsg::ApplyResult { region_id, peer_id } => StoreMsgDebug::ApplyResult {
+                region_id: *region_id,
+                peer_id: *peer_id,
+            },
+            StoreMsg::DependentsEmpty(region_id) => StoreMsgDebug::DependentsEmpty(*region_id),
+            StoreMsg::PrepareMerge { region_id, .. } => StoreMsgDebug::PrepareMerge {
+                region_id: *region_id,
+            },
+            StoreMsg::CheckMerge(region_id) => StoreMsgDebug::CheckMerge(*region_id),
+            StoreMsg::Stop => StoreMsgDebug::Stop,
+        }
     }
+}
+
+/// A clone of [`StoreMsg`] which is cheap to clone from [`StoreMsg`] and have
+/// enough information for debugging.
+// allow dead_code because there is a false positive where enum fields are used
+// in derived Debug.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum StoreMsgDebug {
+    Tick,
+    Start {
+        store: metapb::Store,
+    },
+    StoreUnreachable {
+        store_id: u64,
+    },
+    GenerateEngineChangeSet {
+        shard_id: u64,
+        shard_ver: u64,
+    },
+    RaftMessage {
+        region_id: u64,
+        from_peer: u64,
+        to_peer: u64,
+        msg_type: eraftpb::MessageType,
+        is_tombstone: bool,
+    },
+    SnapshotReady(u64),
+    GetRegionsInRange {
+        start: Vec<u8>,
+        end: Vec<u8>,
+    },
+    SyncRegion {
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+    },
+    SyncRegionById {
+        region_id: u64,
+    },
+    ApplyResult {
+        region_id: u64,
+        peer_id: u64,
+    },
+    DependentsEmpty(u64 /* region id */),
+    PrepareMerge {
+        region_id: u64,
+    },
+    CheckMerge(u64),
+    Stop,
 }
 
 #[derive(Debug)]
@@ -480,7 +566,17 @@ impl fmt::Debug for Callback {
 /// messages to Raft groups to update some important internal status.
 #[derive(Debug)]
 pub enum SignificantMsg {
-    StoreUnreachable { store_id: u64 },
+    StoreUnreachable {
+        store_id: u64,
+    },
+    /// Capture changes of a region.
+    CaptureChange {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        callback: Callback,
+        can_apply: bool,
+    },
+    LeaderCallback(Callback),
 }
 
 /// Message that will be sent to a peer.
@@ -521,7 +617,6 @@ pub enum CasualMessage {
     TriggerTrimOverBound(TrimOverBoundParameter),
     MajorCompact {
         major_compact: bool,
-        columnar: bool,
         callback: Callback,
     },
     UpdateSchemaFile(SchemaFile),
@@ -529,15 +624,7 @@ pub enum CasualMessage {
         shard_ver: u64,
         callback: Callback,
     },
-    ClearColumnar {
-        restore_version: Option<u64>,
-    },
-    ClearFtsIndex,
-    TriggerRefreshShardStates,
-    ForceSwitchMemTable {
-        current_size: u64,
-        callback: Callback,
-    },
+    ClearColumnar,
 }
 
 impl fmt::Debug for CasualMessage {
@@ -568,16 +655,8 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::TriggerTrimOverBound(param) => {
                 write!(fmt, "trigger trim over bound {:?}", param)
             }
-            CasualMessage::MajorCompact {
-                major_compact,
-                columnar,
-                ..
-            } => {
-                write!(
-                    fmt,
-                    "major compact {:?}, columnar: {}",
-                    major_compact, columnar
-                )
+            CasualMessage::MajorCompact { major_compact, .. } => {
+                write!(fmt, "major compact {:?}", major_compact)
             }
             CasualMessage::UpdateSchemaFile(schema_file) => {
                 write!(
@@ -590,21 +669,8 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::CheckLeader { shard_ver, .. } => {
                 write!(fmt, "check leader with version {}", shard_ver)
             }
-            CasualMessage::ClearColumnar { restore_version } => {
-                write!(
-                    fmt,
-                    "clear columnar, restore_version: {:?}",
-                    restore_version
-                )
-            }
-            CasualMessage::ClearFtsIndex => {
-                write!(fmt, "clear fts index")
-            }
-            CasualMessage::TriggerRefreshShardStates => {
-                write!(fmt, "trigger refresh shard states")
-            }
-            CasualMessage::ForceSwitchMemTable { .. } => {
-                write!(fmt, "manual flush")
+            CasualMessage::ClearColumnar => {
+                write!(fmt, "clear columnar",)
             }
         }
     }
