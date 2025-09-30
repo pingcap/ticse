@@ -15,7 +15,6 @@ cloud_encryption = { workspace = true }
 cloud_worker = { workspace = true }
 colored = "2.0"
 engine_traits = { workspace = true }
-security = { workspace = true }
 futures = "0.3"
 hex = "0.4"
 http = "0.2.8"
@@ -31,6 +30,7 @@ raft-proto = { version = "0.7.0", default-features = false }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+security = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
 serde_json = "1.0"
