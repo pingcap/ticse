@@ -662,6 +662,9 @@ impl Delegate {
                 .physical()
                 .saturating_sub(d.advanced_to.physical());
             if Duration::from_millis(lag) > WARN_LAG_THRESHOLD {
+                info!("found slow connection"; "region_id" => self.region_id,
+                    "downstream_id" => ?d.id, "request_id" => ?d.req_id,
+                    "conn_id" => ?d.conn_id, "lag_ms" => lag);
                 slow_downstreams.push(d.id);
             }
         }
@@ -941,20 +944,16 @@ impl Delegate {
                     return Ok(());
                 }
 
-                if rows.is_one_pc {
-                    assert_eq!(row.v.r_type, EventLogType::Commit);
-                    set_event_row_type(&mut row.v, EventLogType::Committed);
-                    let read_old_ts = TimeStamp::from(row.v.commit_ts).prev();
-                    row.needs_old_value = Some(read_old_ts);
-                } else {
-                    assert_eq!(row.lock_count_modify, 0);
-                    let start_ts = TimeStamp::from(row.v.start_ts);
-                    row.lock_count_modify = self.pop_lock(key, start_ts)?;
-                }
+                let read_old_ts = TimeStamp::from(row.v.commit_ts).prev();
+                row.needs_old_value = Some(read_old_ts);
+                assert_eq!(row.lock_count_modify, 0);
+                let start_ts = TimeStamp::from(row.v.start_ts);
+                // In next-gen, here must be a write cf modification or short value.
+                set_event_row_type(&mut row.v, EventLogType::Committed);
+                row.lock_count_modify = self.pop_lock(key, start_ts)?;
             }
             "lock" => {
                 let lock = Lock::parse(put.get_value()).unwrap();
-                let for_update_ts = lock.for_update_ts;
                 let txn_source = lock.txn_source;
 
                 let key = Key::from_encoded_slice(&put.key);
@@ -966,8 +965,8 @@ impl Delegate {
                 assert_eq!(row.lock_count_modify, 0);
                 let mini_lock = MiniLock::new(row.v.start_ts, txn_source);
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
-                let read_old_ts = std::cmp::max(for_update_ts, row.v.start_ts.into());
-                row.needs_old_value = Some(read_old_ts);
+                // No need to fetch old_value in next-gen.
+                row.needs_old_value = None;
             }
             "" | "default" => {
                 let key = Key::from_encoded(put.take_key()).truncate_ts().unwrap();
@@ -1154,7 +1153,7 @@ fn decode_write(
     false
 }
 
-fn decode_lock(key: Vec<u8>, mut lock: Lock, row: &mut EventRow, has_value: &mut bool) -> bool {
+fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, _has_value: &mut bool) -> bool {
     let key = Key::from_encoded(key);
     let op_type = match lock.lock_type {
         LockType::Put => EventRowOpType::Put,
@@ -1169,12 +1168,8 @@ fn decode_lock(key: Vec<u8>, mut lock: Lock, row: &mut EventRow, has_value: &mut
     row.key = key.into_raw().unwrap();
     row.op_type = op_type as _;
     row.txn_source = lock.txn_source;
-    set_event_row_type(row, EventLogType::Prewrite);
-    if let Some(value) = lock.short_value.take() {
-        assert!(!*has_value, "unexpected lock with value: {:?}", lock);
-        *has_value = true;
-        row.value = value;
-    }
+    // Downstream should ignore this write.
+    set_event_row_type(row, EventLogType::Unknown);
 
     false
 }

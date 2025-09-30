@@ -3,6 +3,7 @@
 #![feature(box_patterns)]
 #![feature(assert_matches)]
 #![feature(impl_trait_in_assoc_type)]
+#![feature(debug_closure_helpers)]
 
 mod channel;
 mod config;

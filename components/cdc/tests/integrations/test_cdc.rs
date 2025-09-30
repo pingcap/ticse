@@ -71,7 +71,7 @@ fn test_cdc_basic() {
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(entries) => {
             assert_eq!(entries.entries.len(), 1);
-            assert_eq!(entries.entries[0].get_type(), EventLogType::Prewrite);
+            assert_eq!(entries.entries[0].get_type(), EventLogType::Unknown);
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -98,7 +98,7 @@ fn test_cdc_basic() {
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(entries) => {
             assert_eq!(entries.entries.len(), 1);
-            assert_eq!(entries.entries[0].get_type(), EventLogType::Commit);
+            assert_eq!(entries.entries[0].get_type(), EventLogType::Committed);
         }
         other => panic!("unknown event {:?}", other),
     }
