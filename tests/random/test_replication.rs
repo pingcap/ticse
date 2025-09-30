@@ -365,10 +365,11 @@ fn test_random_replication() {
 
     if !async_handles.is_empty() {
         while start_time.saturating_elapsed() < TEST_DURATION {
-            if rng.gen_ratio(3, 4) {
-                // Restart nodes.
-                random_node_restart(&mut cluster, |_, _| {}, false);
-            } else {
+            // Restart nodes.
+            random_node_restart(&mut cluster, |_, _| {}, false);
+
+            if rng.gen_ratio(1, 4) {
+                // TODO: restart node & replication worker at the same time.
                 info!("shutdown replication worker");
                 worker.shutdown();
 
@@ -378,6 +379,9 @@ fn test_random_replication() {
                 info!("restart replication worker");
                 worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
                 worker.start();
+
+                let wait_secs = rng.gen_range(0..=3);
+                thread::sleep(Duration::from_secs(wait_secs));
             }
         }
 
