@@ -300,15 +300,32 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                         legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
                     ),
                 ],
             ),
@@ -320,15 +337,32 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                         legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
                     ),
                 ],
             ),
@@ -474,7 +508,7 @@ def Cluster() -> RowPanel:
                             "-",
                             expr_simple(
                                 "process_start_time_seconds",
-                                label_selectors=['job=~".*tikv"'],
+                                label_selectors=['job=~".*(tikv|copr).*"'],
                             ),
                         ),
                         legend_format=r"{{instance}}",
@@ -5810,6 +5844,48 @@ def RaftEngine() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            stat_panel(
+                title="Total Uploaded Bytes to DFS",
+                description="Total number of bytes uploaded to DFS",
+                format=UNITS.BYTES_IEC,
+                targets=[
+                    target(
+                        expr=expr_simple("raft_engine_dfs_uploaded_bytes_total"),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+                mappings=[],
+            )
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="DFS Request Rate",
+                description="The count of DFS requests issued by rfengine.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate("raft_engine_dfs_requests_total"),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS Upload Rate",
+                description="The byte rates of uploading WAL to DFS.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate("raft_engine_dfs_uploaded_bytes_total"),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
@@ -5868,8 +5944,8 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Concurrent Compaction Requests",
-                description="Number of remote compaction requests being processed or waiting",
+                title="Remote Processing Requests",
+                description="Number of remote compaction or coprocessor requests are under processing",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
@@ -5880,13 +5956,23 @@ def CloudWorkerService() -> RowPanel:
                             skip_default_instance=True,
                         ),
                         additional_groupby=True,
-                        legend_format="processing",
+                        legend_format="compact-processing",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_processing_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-processing",
                     ),
                 ],
             ),
             graph_panel(
-                title="Compaction Request Failures",
-                description="The number of compaction requests that failed to acquire permit, by failure reason",
+                title="Remote Requests Failures",
+                description="The number of remote requests that failed to acquire permit, by failure reason",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
@@ -5897,6 +5983,17 @@ def CloudWorkerService() -> RowPanel:
                             skip_default_instance=True,
                         ),
                         additional_groupby=True,
+                        legend_format="compact-failure",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_failed_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-failure",
                     ),
                 ],
             ),

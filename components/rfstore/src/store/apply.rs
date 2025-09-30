@@ -221,6 +221,7 @@ pub(crate) struct ApplyBatch {
     pub(crate) msgs: Vec<ApplyMsg>,
     pub(crate) applying_cnt: Arc<AtomicU64>,
     pub(crate) send_time: Instant,
+    pub(crate) estimated_size: usize,
 }
 
 /// The Applier of a Region which is responsible for handling committed
@@ -235,7 +236,6 @@ pub(crate) struct ApplyBatch {
 /// The raft worker receives all the apply tasks of different Regions
 /// located at this store, and it will get the corresponding applier to
 /// handle the apply task to make the code logic more clear.
-#[derive(Default)]
 pub struct Applier {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
@@ -295,6 +295,15 @@ pub struct Applier {
     )>,
 
     trace: ApplyMemoryTrace,
+
+    apply_log_histogram: LocalHistogram,
+
+    apply_histogram: LocalHistogram,
+
+    pub(crate) store_time_histogram: LocalHistogram,
+
+    last_meterics_flush_time: Instant,
+    keyspace_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -341,14 +350,10 @@ impl Applier {
     }
 
     pub fn new_from_reg(reg: MsgRegistration) -> Self {
-        Self {
-            peer: reg.peer,
-            term: reg.term,
-            region: reg.region,
-            apply_state: reg.apply_state,
-            encryption_key: reg.encryption_key,
-            ..Default::default()
-        }
+        let mut applier = Self::default(reg.peer, reg.region, reg.apply_state);
+        applier.encryption_key = reg.encryption_key;
+        applier.term = reg.term;
+        applier
     }
 
     pub fn is_paused(&self) -> bool {
@@ -385,15 +390,11 @@ impl Applier {
             })
             .clone();
         let encryption_key = snap.get_encryption_key();
-        Self {
-            peer,
-            term: RAFT_INIT_LOG_TERM,
-            region,
-            apply_state,
-            snap: Some(snap),
-            encryption_key,
-            ..Default::default()
-        }
+        let mut applier = Self::default(peer, region, apply_state);
+        applier.encryption_key = encryption_key;
+        applier.snap = Some(snap);
+        applier.term = RAFT_INIT_LOG_TERM;
+        applier
     }
 
     pub fn new_for_replication(
@@ -402,14 +403,55 @@ impl Applier {
         apply_state: RaftApplyState,
     ) -> Self {
         let peer = region.peers.first().cloned().unwrap();
+        let mut applier = Self::default(peer, region, apply_state);
+        applier.encryption_key = encryption_key;
+        applier.term = apply_state.applied_index_term;
+        applier
+    }
+
+    fn default(peer: metapb::Peer, region: metapb::Region, apply_state: RaftApplyState) -> Self {
+        let keyspace_id = rfengine::get_region_keyspace_id_u32(&region).unwrap_or(0);
+        let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        let apply_log_histogram = STORE_APPLY_LOG_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
+        let apply_histogram = APPLY_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
+        let store_time_histogram = STORE_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_name])
+            .local();
         Self {
             peer,
-            term: apply_state.applied_index_term,
+            term: 0,
             region,
             apply_state,
             snap: None,
-            encryption_key,
-            ..Default::default()
+            encryption_key: None,
+            decryption_buf: vec![],
+            shard_pending_active: None,
+            trace: ApplyMemoryTrace::default(),
+            stopped: false,
+            pending_remove: false,
+            pending_cmds: PendingCmdQueue::default(),
+            lock_cache: HashMap::default(),
+            metrics: ApplyMetrics::default(),
+            pending_split: HashMap::default(),
+            commit_merge_source_tables: HashMap::default(),
+            paused_apply_queue: PausedApplyQueue::default(),
+            scheduled_change_sets: VecDeque::new(),
+            prepared_change_sets: HashMap::new(),
+            role: raft::StateRole::Follower,
+            mem_table_state: None,
+            last_property_term: 0,
+            buckets: None,
+            apply_log_histogram,
+            apply_histogram,
+            store_time_histogram,
+            last_meterics_flush_time: Instant::now_coarse(),
+            keyspace_name,
         }
     }
 
@@ -710,39 +752,41 @@ impl Applier {
         }
         let timer = Instant::now();
         match cl.get_type() {
-            TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+            CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
             }),
-            TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+            CustomRaftLogType::PessimisticLock => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
-            TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+            CustomRaftLogType::Commit => cl.iterate_commit(|k, commit_ts| {
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
             }),
-            TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
-                self.record_write_stat(k, v);
-                let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
-                if is_extra {
-                    let op_lock_key = mvcc::encode_extra_txn_status_key(k, start_ts);
-                    wb.put(mvcc::EXTRA_CF, &op_lock_key, &[0], 0, &user_meta, commit_ts);
-                } else {
-                    wb.put(mvcc::WRITE_CF, k, v, 0, &user_meta, commit_ts);
-                }
-                if del_lock {
-                    wb.delete(mvcc::LOCK_CF, k, 0);
-                }
-            }),
-            TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+            CustomRaftLogType::OnePc => {
+                cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                    self.record_write_stat(k, v);
+                    let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
+                    if is_extra {
+                        let op_lock_key = mvcc::encode_extra_txn_status_key(k, start_ts);
+                        wb.put(mvcc::EXTRA_CF, &op_lock_key, &[0], 0, &user_meta, commit_ts);
+                    } else {
+                        wb.put(mvcc::WRITE_CF, k, v, 0, &user_meta, commit_ts);
+                    }
+                    if del_lock {
+                        wb.delete(mvcc::LOCK_CF, k, 0);
+                    }
+                })
+            }
+            CustomRaftLogType::Rollback => cl.iterate_rollback(|k, start_ts, del_lock| {
                 self.rollback(wb, k, start_ts, del_lock);
             }),
-            TYPE_PESSIMISTIC_ROLLBACK => {
+            CustomRaftLogType::PessimisticRollback => {
                 cl.iterate_del_lock(|k| {
                     wb.delete(mvcc::LOCK_CF, k, 0);
                 });
             }
-            TYPE_ENGINE_META => {
+            CustomRaftLogType::EngineMeta => {
                 let cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
                 // Checking kind of change set is duplicated, but it ensures the consistency of
                 // online and recovery process.
@@ -769,26 +813,27 @@ impl Applier {
                     }
                 }
             }
-            TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
-                TYPE_ROLLBACK => self.rollback(wb, k, ts, del_lock),
-                _ => unreachable!("unexpected custom log type: {:?}", tp),
-            }),
-            TYPE_SWITCH_MEM_TABLE => {
+            CustomRaftLogType::ResolveLock => {
+                cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
+                    CustomRaftLogType::Commit => self.commit_lock(engine, wb, k, ts, log_index),
+                    CustomRaftLogType::Rollback => self.rollback(wb, k, ts, del_lock),
+                    _ => unreachable!("unexpected custom log type: {:?}", tp),
+                })
+            }
+            CustomRaftLogType::SwitchMemTable => {
                 let switch_mem_table_size = cl.get_switch_mem_table();
                 if self.mut_mem_table_state(engine).mem_table_size >= switch_mem_table_size {
                     wb.set_switch_mem_table();
                 }
             }
-            TYPE_TRIGGER_TRIM_OVER_BOUND => {
+            CustomRaftLogType::TriggerTrimOverBound => {
                 let parameter = cl.get_trigger_trim_over_bound();
                 self.trigger_trim_over_bound(parameter, wb, engine, ctx.router.as_ref());
             }
-            TYPE_TXN_FILE_REF => {
+            CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 self.exec_txn_file_ref(engine, wb, txn_file_ref);
             }
-            _ => panic!("unknown custom log type"),
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
@@ -803,15 +848,47 @@ impl Applier {
         let (mem_table_size, unpersisted_props_size) = writable_mem_tbl_state.unwrap_or_default();
         mem_states.update(mem_table_size, unpersisted_props_size);
         self.maybe_propose_switch_mem_table(ctx, timer);
-        let elapsed = timer.saturating_elapsed_secs();
-        ctx.apply_time.observe(elapsed); // waterfall
-        STORE_APPLY_LOG_HISTOGRAM.observe(elapsed);
+        self.record_apply_metry(timer.saturating_elapsed());
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
         let mut resp = RaftCmdResponse::default();
         let header = RaftResponseHeader::default();
         resp.set_header(header);
         Ok((resp, ApplyResult::None))
+    }
+
+    fn record_apply_metry(&mut self, dur: Duration) {
+        self.apply_histogram.observe(dur.as_secs_f64()); // waterfall
+        self.apply_log_histogram.observe(dur.as_secs_f64());
+        let now = Instant::now_coarse();
+        if now.duration_since(self.last_meterics_flush_time) >= Duration::from_secs(1) {
+            self.apply_histogram.flush();
+            self.apply_log_histogram.flush();
+            self.store_time_histogram.flush();
+            self.last_meterics_flush_time = now;
+            // Try to update keyspace name in case it is empty string.
+            if !self.keyspace_name.is_empty() {
+                return;
+            }
+            let keyspace_name = pd_client::keyspace::to_keyspace_name(
+                rfengine::get_region_keyspace_id_u32(&self.region).unwrap_or(0),
+            )
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+            if self.keyspace_name == keyspace_name {
+                return;
+            }
+            self.keyspace_name = keyspace_name;
+            self.apply_log_histogram = STORE_APPLY_LOG_HISTOGRAM
+                .with_label_values(&[self.keyspace_name.as_ref()])
+                .local();
+            self.apply_histogram = APPLY_TIME_HISTOGRAM
+                .with_label_values(&[self.keyspace_name.as_ref()])
+                .local();
+            self.store_time_histogram = STORE_TIME_HISTOGRAM
+                .with_label_values(&[self.keyspace_name.as_ref()])
+                .local();
+        }
     }
 
     /// Applies raft command.
@@ -831,7 +908,7 @@ impl Applier {
         if let Err(err) = check_region_epoch(req, &self.region, true) {
             let mut check_in_region_worker = false;
             if let Some(custom) = rlog::get_custom_log(req) {
-                if custom.get_type() == rlog::TYPE_ENGINE_META {
+                if custom.get_type() == rlog::CustomRaftLogType::EngineMeta {
                     check_in_region_worker = true;
                 }
             }
@@ -2426,7 +2503,6 @@ pub struct ApplyContext {
     // Use `RefCell` to work around the borrow check.
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
-    pub(crate) apply_time: LocalHistogram,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
 }
 
@@ -2439,7 +2515,6 @@ impl ApplyContext {
             exec_log_term: Default::default(),
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
-            apply_time: APPLY_TIME_HISTOGRAM.local(),
             observer: None,
         }
     }

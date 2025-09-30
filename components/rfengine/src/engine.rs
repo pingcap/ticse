@@ -47,6 +47,7 @@ use crate::{
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 const RAFT_INIT_LOG_INDEX: u64 = 5;
+const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -174,6 +175,9 @@ pub struct RfEngineCore {
     /// Calculated from the rlog memory limit and the WAL file size.
     pub(crate) in_mem_rlog_epoch_count: u32,
 
+    /// DFS statistics collected by DFS worker.
+    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 }
 
@@ -190,6 +194,14 @@ impl RfEngineCore {
                 "invalid config: wal_size must be non-zero".to_owned(),
             ));
         }
+
+        if cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64 {
+            return Err(Error::Other(
+                "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
+            ));
+        }
+        let rlog_file_size = cfg.rlog_file_size.0 as u32;
+
         let in_mem_rlog_epoch_count = cfg.rlog_soft_memory_limit.0.div_ceil(wal_size);
         info!(
             "rfengine in_mem_rlog_epoch_count: {}",
@@ -241,6 +253,7 @@ impl RfEngineCore {
             peer_rlog_files: peer_rlog_files.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             _lock: lock,
+            dfs_statistics: Arc::default(),
         };
         let async_offset = en.load(&manifest)?;
         {
@@ -300,8 +313,12 @@ impl RfEngineCore {
                 dfs_worker_healthy,
                 compact_rate_limiter,
                 cfg.compact_wal_sync_concurrency,
+                rlog_file_size,
                 peer_rlog_files,
             );
+            if let Some(dfs_statistic) = service_worker.dfs_statistic() {
+                en.dfs_statistics = dfs_statistic
+            }
             let join_handle = spawn_anonymous_thread_with!(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
             *guard = Some(join_handle);
@@ -671,6 +688,10 @@ impl RfEngineCore {
             .set(total_offloaded_entries as i64);
         ENGINE_TOTAL_WALS_GAUGE.set(num_files as i64);
 
+        let dfs = self.dfs_statistics.record_and_reset();
+        RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
+        RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
+
         EngineStats {
             total_mem_size,
             total_mem_entries,
@@ -678,6 +699,9 @@ impl RfEngineCore {
             num_files,
             pending_compaction_wals,
             top_10_size_peers: peers_stats,
+
+            dfs_requests: dfs.request_count,
+            dfs_uploaded_bytes: dfs.uploaded_bytes,
         }
     }
 
@@ -1385,7 +1409,10 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
+    pub(crate) states_encoded_len: usize,
 }
+
+const ENTRY_BASE_LEN: usize = 2 /* key len */ + 4 /* value len */;
 
 impl PeerMeta {
     pub(crate) fn new(region_id: u64) -> Self {
@@ -1395,16 +1422,48 @@ impl PeerMeta {
         }
     }
 
+    pub fn set_state(&mut self, key: &[u8], val: &[u8]) {
+        self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+        let old = self
+            .states
+            .insert(Bytes::copy_from_slice(key), Bytes::copy_from_slice(val));
+        if let Some(old) = old {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn remove_state(&mut self, key: &[u8]) {
+        if let Some(old) = self.states.remove(key) {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn get_state(&self, key: &[u8]) -> Option<&[u8]> {
+        self.states.get(key).map(|v| v.chunk())
+    }
+
+    pub fn get_latest_state(&self, key_prefix: &[u8]) -> Option<&[u8]> {
+        self.states
+            .iter()
+            .rev()
+            .find(|(k, _)| k.starts_with(key_prefix))
+            .map(|(_, v)| v.chunk())
+    }
+
     pub(crate) fn merge(&mut self, other: &PeerMeta, keep_empty: bool) {
         assert_eq!(self.region_id, other.region_id);
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
         for (key, val) in &other.states {
-            if keep_empty || !val.is_empty() {
-                self.states.insert(key.clone(), val.clone());
+            let old = if keep_empty || !val.is_empty() {
+                self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+                self.states.insert(key.clone(), val.clone())
             } else {
-                self.states.remove(key);
+                self.states.remove(key)
+            };
+            if let Some(old) = old {
+                self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
             }
         }
     }
@@ -1477,13 +1536,7 @@ impl PeerData {
             );
             self.truncated_idx = truncated_index;
         }
-        for (key, val) in &batch.states {
-            if val.is_empty() {
-                self.states.remove(key.chunk());
-            } else {
-                self.states.insert(key.clone(), val.clone());
-            }
-        }
+        self.meta.merge(&batch.meta, false);
         truncated_blocks
     }
 
@@ -1569,6 +1622,9 @@ pub struct EngineStats {
     pub disk_size: u64,
     pub pending_compaction_wals: u8,
     pub top_10_size_peers: Vec<PeerStats>,
+
+    pub dfs_uploaded_bytes: u64,
+    pub dfs_requests: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
