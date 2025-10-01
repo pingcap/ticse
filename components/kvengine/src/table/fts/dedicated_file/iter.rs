@@ -160,19 +160,18 @@ mod tests {
     async fn test_int_pk_iterator() -> Result<()> {
         // Create test data with int PKs in sorted order
         let mut buffer = Vec::new();
-        let mut builder = DedicatedFileBuilder::new(
+        let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
             1,
-            true, // int handle
             b"lp_test",
         )?;
 
         // Add int PKs with multiple versions
-        builder.add_pk_int(1, 100, false)?; // pk=1, version=100, not deleted
-        builder.add_pk_int(1, 50, true)?; // pk=1, version=50, deleted (older version)
-        builder.add_pk_int(3, 200, false)?; // pk=3, version=200, not deleted
-        builder.add_pk_int(5, 300, true)?; // pk=5, version=300, deleted
+        builder.add_pk(1, 100, false)?; // pk=1, version=100, not deleted
+        builder.add_pk(1, 50, true)?; // pk=1, version=50, deleted (older version)
+        builder.add_pk(3, 200, false)?; // pk=3, version=200, not deleted
+        builder.add_pk(5, 300, true)?; // pk=5, version=300, deleted
 
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
@@ -230,19 +229,18 @@ mod tests {
     async fn test_common_pk_iterator() -> Result<()> {
         // Create test data with common PKs in sorted order
         let mut buffer = Vec::new();
-        let mut builder = DedicatedFileBuilder::new(
+        let mut builder: DedicatedFileBuilder<_, CommonPk> = DedicatedFileBuilder::new(
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
             1,
-            false, // common handle
             b"lp_common",
         )?;
 
         // Add common PKs with multiple versions
-        builder.add_pk_common(b"key_a", 100, false)?; // pk="key_a", version=100, not deleted
-        builder.add_pk_common(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
-        builder.add_pk_common(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
-        builder.add_pk_common(b"key_c", 300, true)?; // pk="key_c", version=300, deleted
+        builder.add_pk(b"key_a", 100, false)?; // pk="key_a", version=100, not deleted
+        builder.add_pk(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
+        builder.add_pk(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
+        builder.add_pk(b"key_c", 300, true)?; // pk="key_c", version=300, deleted
 
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
@@ -293,18 +291,13 @@ mod tests {
         let mut options = DedicatedFileBuilderOptions::default();
         options.handle_block_size = 1; // Very small block size to force multiple blocks
 
-        let mut builder = DedicatedFileBuilder::new(
-            &mut buffer,
-            options,
-            1,
-            true, // int handle
-            b"lp_multi_block",
-        )?;
+        let mut builder: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(&mut buffer, options, 1, b"lp_multi_block")?;
 
         // Add multiple PKs that will be split across blocks
         for i in 1..10 {
-            builder.add_pk_int(i * 10, (i * 100) as u64, false)?; // pk=10,20,30..., version=100,200,300...
-            builder.add_pk_int(i * 10, (i * 50) as u64, true)?; // pk=10,20,30..., version=50,100,150... (older versions)
+            builder.add_pk(i * 10, (i * 100) as u64, false)?; // pk=10,20,30..., version=100,200,300...
+            builder.add_pk(i * 10, (i * 50) as u64, true)?; // pk=10,20,30..., version=50,100,150... (older versions)
         }
 
         let tantivy_files = BTreeMap::new();

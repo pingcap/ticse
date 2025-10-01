@@ -4,6 +4,7 @@ use anyhow::Result;
 
 pub trait PkType: Send + Sync + 'static {
     const IS_INT: bool;
+    type T<'a>;
 }
 
 pub struct IntPk;
@@ -20,10 +21,12 @@ pub struct CommonPk;
 
 impl PkType for IntPk {
     const IS_INT: bool = true;
+    type T<'a> = i64;
 }
 
 impl PkType for CommonPk {
     const IS_INT: bool = false;
+    type T<'a> = &'a [u8];
 }
 
 /// (super) visibility to restrict the usage within this module. It should be
