@@ -182,7 +182,7 @@ macro_rules! txn_debug {
         }
         #[cfg(not(feature = "jepsen-debug"))]
         {
-            debug!($msg; $($args)*);
+            info!($msg; $($args)*);
         }
     };
     // Standard format string style: message with format args
@@ -193,7 +193,7 @@ macro_rules! txn_debug {
         }
         #[cfg(not(feature = "jepsen-debug"))]
         {
-            log::debug!($($arg)+);
+            log::info!($($arg)+);
         }
     };
 }
