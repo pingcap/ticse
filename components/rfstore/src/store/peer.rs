@@ -31,6 +31,7 @@ use kvproto::{
     raft_serverpb::{ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage},
     *,
 };
+use memory::MEMTRACE_APPLY_INFLIGHT;
 use pd_client::{
     keyspace::to_keyspace_name, new_bucket_write_stats, simple_merge_bucket_write_stats,
     BucketMeta, BucketStat,
@@ -63,6 +64,7 @@ use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error, info,
+    sys::memory_usage_reaches_high_water,
     time::{duration_to_sec, monotonic_raw_now, InstantExt},
     warn,
     worker::Scheduler,
@@ -1085,6 +1087,14 @@ impl Peer {
         raft_msgs
     }
 
+    fn should_reject_append(&self) -> bool {
+        let mut _usage = 0;
+        if memory_usage_reaches_high_water(&mut _usage) {
+            return MEMTRACE_APPLY_INFLIGHT.sum() > 5 * 1024 * 1024 * 1024; // 5GB    
+        }
+        false
+    }
+
     /// Steps the raft message.
     pub fn step(&mut self, ctx: &mut RaftContext, mut m: eraftpb::Message) -> Result<()> {
         fail_point!(
@@ -1130,6 +1140,17 @@ impl Peer {
                     return Ok(());
                 }
             }
+        } else if msg_type == MessageType::MsgAppend && self.should_reject_append() {
+            // send unreachable message back to the leader.
+            let mut resp = eraftpb::Message::default();
+            resp.set_msg_type(MessageType::MsgUnreachable);
+            resp.to = m.from;
+            resp.from = self.peer_id();
+            self.raft_group.raft.msgs.push(resp);
+            return Ok(());
+        } else if msg_type == MessageType::MsgUnreachable {
+            self.raft_group.report_unreachable(m.get_from());
+            return Ok(());
         }
         self.raft_group.step(m)?;
         Ok(())

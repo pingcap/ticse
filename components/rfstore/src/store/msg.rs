@@ -637,6 +637,9 @@ pub enum CasualMessage {
         callback: Callback,
     },
     ClearColumnar,
+    // RejectRaftAppend{
+    //     peer_id: u64,
+    // },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -683,7 +686,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::ClearColumnar => {
                 write!(fmt, "clear columnar",)
-            }
+            } /* CasualMessage::RejectRaftAppend { peer_id } => {
+               *     write!(fmt, "RejectRaftAppend(peer_id={})", peer_id)
+               * } */
         }
     }
 }

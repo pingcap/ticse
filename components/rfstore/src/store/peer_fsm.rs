@@ -362,6 +362,9 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            // CasualMessage::RejectRaftAppend { peer_id } => {
+            //     self.fsm.peer.raft_group.report_unreachable(peer_id);
+            // }
         }
     }
 

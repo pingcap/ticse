@@ -89,6 +89,8 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
 
     // For handling `CheckLeader` request.
     check_leader_scheduler: Scheduler<CheckLeaderTask>,
+    // // Go `server::Config` to get more details.
+    // reject_messages_on_inflight_apply_amount: u64,
 }
 
 impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat + Clone> Clone
@@ -105,6 +107,8 @@ impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat +
             grpc_thread_load: self.grpc_thread_load.clone(),
             proxy: self.proxy.clone(),
             check_leader_scheduler: self.check_leader_scheduler.clone(),
+            // reject_messages_on_inflight_apply_amount:
+            // self.reject_messages_on_inflight_apply_amount,
         }
     }
 }
@@ -134,6 +138,32 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             check_leader_scheduler,
         }
     }
+
+    // fn handle_raft_message(
+    //     store_id: u64,
+    //     ch: &T,
+    //     msg: RaftMessage,
+    //     reject: bool,
+    // ) -> ServerResult<()> {
+    //     let to_store_id = msg.get_to_peer().get_store_id();
+    //     if to_store_id != store_id {
+    //         return future::err(Error::from(RaftStoreError::StoreNotMatch {
+    //             to_store_id,
+    //             my_store_id: store_id,
+    //         }));
+    //     }
+    //     if reject && msg.get_message().get_msg_type() == MessageType::MsgAppend {
+    //         RAFT_APPEND_REJECTS.inc();
+    //         let id = msg.get_region_id();
+    //         let peer_id = msg.get_message().get_from();
+    //         let m = CasualMessage::RejectRaftAppend { peer_id };
+    //         let _ = ch.send_casual_msg(id, m);
+    //         return future::ready(Ok(()));
+    //     }
+
+    //     ch.send_raft_msg(msg);
+    //     future::ready(Ok(()))
+    // }
 }
 
 macro_rules! handle_request {
@@ -524,6 +554,17 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     ) {
         let store_id = self.store_id;
         let ch = self.ch.clone();
+
+        // let threshold = self.reject_messages_on_inflight_apply_amount;
+        // let res = async move {
+        //     let mut stream = stream.map_err(Error::from);
+        //     while let Some(msg) = stream.try_next().await? {
+        //         RAFT_MESSAGE_RECV_COUNTER.inc();
+        //         let reject = needs_reject_raft_append(threshold);
+        //         Self::handle_raft_message(store_id, &ch, msg, reject)?;
+        //     }
+        // };
+
         ctx.spawn(async move {
             let res = stream.map_err(Error::from).try_for_each(move |msg| {
                 RAFT_MESSAGE_RECV_COUNTER.inc();
