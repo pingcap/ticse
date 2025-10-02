@@ -29,7 +29,7 @@ pub(crate) const INITIAL_BUF_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(PartialEq, Debug)]
 pub enum WriterType {
-    BufferedIO,
+    BufferedIo,
     Sync,
     Async,
     CliMode, // Used for cli tools like full restoration.
@@ -333,7 +333,7 @@ impl WalWriter {
         let filename = wal_file_name(&self.dir, epoch_id);
         let file = match self.writer_type {
             WriterType::Sync => open_direct_file(&filename, true)?,
-            WriterType::Async | WriterType::BufferedIO => {
+            WriterType::Async | WriterType::BufferedIo => {
                 if let Some(fd) = &self.fd {
                     fd.sync_all()?;
                 }
@@ -430,7 +430,7 @@ impl WalWriter {
         let timer = Instant::now();
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         // Manually flush the write batch into disk if using buffered-io.
-        if self.writer_type == WriterType::BufferedIO {
+        if self.writer_type == WriterType::BufferedIo {
             self.file().sync_all()?;
         }
         let write_duration = timer.saturating_elapsed();

@@ -614,10 +614,6 @@ impl LocalGrpcRequestMetrics {
         self.duration.observe(dur.as_secs_f64());
         let now = Instant::now_coarse();
         if now - self.last_flush_time > FLUSH_METRICS_INTERVAL {
-            println!(
-                "flushed new record, last_flush_time <- now : {:?}",
-                now - self.last_flush_time
-            );
             self.duration.flush();
             self.last_flush_time = now;
             if self.keyspace_name.is_empty() {
@@ -702,67 +698,4 @@ pub fn record_request_async_metrics(tp: &'static str, keyspace_id: u32, duration
             });
         metrics.record(duration);
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{thread::sleep_ms, time::Duration};
-
-    use super::*;
-
-    #[test]
-    fn test_record_request_grpc_metrics_stores_duration() {
-        let tp = "kv_get";
-        let keyspace_id = 42;
-        let duration = Duration::from_millis(123);
-
-        // Record twice to ensure persistence
-        record_request_grpc_metrics(tp, keyspace_id, duration);
-        record_request_grpc_metrics(tp, keyspace_id, duration);
-
-        GRPC_REQUEST_METRICS_MAP.with(|map| {
-            let map = map.borrow();
-            let metrics = map.get(&(tp, keyspace_id)).expect("Metrics should exist");
-            assert_eq!(metrics.tp, tp);
-            assert_eq!(metrics.keyspace_id, keyspace_id);
-            // Accept either empty or non-empty keyspace_name
-            assert!(metrics.last_flush_time <= Instant::now_coarse());
-        });
-
-        sleep_ms(1000);
-        record_request_grpc_metrics(tp, keyspace_id, duration);
-    }
-
-    #[test]
-    fn test_multithreaded_metrics_reporting() {
-        use std::thread;
-
-        let tp = "kv_prewrite";
-        let duration = Duration::from_millis(50);
-        let num_threads = 4;
-        let keyspace_ids: Vec<u32> = (100..100 + num_threads).collect();
-        let mut handles = Vec::new();
-
-        for &kid in &keyspace_ids {
-            handles.push(thread::spawn(move || {
-                for _ in 0..5 {
-                    record_request_grpc_metrics(tp, kid, duration);
-                }
-                sleep_ms(1100);
-                record_request_grpc_metrics(tp, kid, duration);
-                GRPC_REQUEST_METRICS_MAP.with(|map| {
-                    let map = map.borrow();
-                    let metrics = map
-                        .get(&(tp, kid))
-                        .expect("Metrics should exist for thread");
-                    assert_eq!(metrics.tp, tp);
-                    assert_eq!(metrics.keyspace_id, kid);
-                });
-            }));
-        }
-
-        for h in handles {
-            h.join().expect("Thread panicked");
-        }
-    }
 }

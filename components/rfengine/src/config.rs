@@ -6,10 +6,10 @@ use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 #[serde(rename_all = "kebab-case")]
 pub enum WriteMode {
     #[serde(alias = "direct-io")]
-    DirectIO,
+    DirectIo,
     Cli,
     #[serde(alias = "buffered-io")]
-    BufferedIO,
+    BufferedIo,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -112,7 +112,7 @@ impl Default for Config {
             wal_sync_dir: "".to_owned(),
             lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
-            write_mode: WriteMode::DirectIO,
+            write_mode: WriteMode::DirectIo,
             rlog_cache_capacity: ReadableSize::mb(128),
             rlog_cache_size_threshold: ReadableSize::kb(4),
             dfs_worker_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
@@ -144,7 +144,7 @@ mod tests {
         let dump = toml::to_string_pretty(&value).unwrap();
         let load = toml::from_str(&dump).unwrap();
         assert_eq!(value, load);
-        assert_eq!(load.write_mode, WriteMode::DirectIO);
+        assert_eq!(load.write_mode, WriteMode::DirectIo);
     }
 
     #[test]
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(load.wal_sync_dir, "custom_dir");
         assert_eq!(load.compact_bytes_per_sec, ReadableSize::kb(2));
         assert_eq!(load.target_file_size, ReadableSize::mb(1));
-        assert_eq!(load.write_mode, WriteMode::BufferedIO);
+        assert_eq!(load.write_mode, WriteMode::BufferedIo);
         assert!(load.lightweight_backup);
         assert_eq!(load.rlog_cache_capacity, ReadableSize::mb(1));
         assert_eq!(load.rlog_file_size, ReadableSize::mb(32));

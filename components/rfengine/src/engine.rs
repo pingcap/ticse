@@ -224,7 +224,7 @@ impl RfEngineCore {
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
         let writer_type = match cfg.write_mode {
             WriteMode::Cli => WriterType::CliMode,
-            WriteMode::BufferedIO => WriterType::BufferedIO,
+            WriteMode::BufferedIo => WriterType::BufferedIo,
             _ => WriterType::Sync,
         };
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
@@ -1806,7 +1806,7 @@ mod tests {
     }
     #[test]
     fn test_rfengine() {
-        for mode in [WriteMode::DirectIO, WriteMode::Cli, WriteMode::BufferedIO] {
+        for mode in [WriteMode::DirectIo, WriteMode::Cli, WriteMode::BufferedIo] {
             test_rfengine_with_different_mode(mode);
         }
     }
