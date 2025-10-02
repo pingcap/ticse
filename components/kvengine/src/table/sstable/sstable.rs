@@ -571,7 +571,7 @@ impl SsTableCore {
             .await
     }
 
-    fn get_filter(&self) -> Arc<BinaryFuse8> {
+    pub fn get_filter(&self) -> Arc<BinaryFuse8> {
         self.filter
             .get(|| {
                 let filter_data = self.read_filter_data_from_file()?;
@@ -811,7 +811,7 @@ impl Index {
         (&self.block_key_offs[i * 4..]).get_u32_le() as usize
     }
 
-    pub(crate) fn clone_block_key(&self, i: usize) -> OwnedInnerKey {
+    pub fn clone_block_key(&self, i: usize) -> OwnedInnerKey {
         let diff_key = self.block_diff_key(i);
         let mut buf = BytesMut::new();
         buf.extend_from_slice(self.common_prefix.chunk());

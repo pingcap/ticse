@@ -43,7 +43,10 @@ use crate::{
     recovery::{execute_recovery, RecoveryArgs},
     resolve_lock::{execute_resolve_lock, ResolveLockArgs},
     restore::{execute_restore_command, RestoreCommand},
-    sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
+    sst::{
+        execute_check_sst, execute_scan_bad_table, execute_show_sst, CheckSstArgs,
+        ScanBadTableFileArgs, ShowSstArgs,
+    },
     stats::{execute_stats, StatsArgs},
     test::{execute_test, TestArgs},
     txn_file::{execute_show_txn_chunk, ShowTxnChunkArgs},
@@ -199,6 +202,8 @@ enum ShowCommands {
     Backup(ShowBackupArgs),
     BackupList(ShowBackupListArgs),
     Sst(ShowSstArgs),
+    /// Check one SST's bloom filter consistency by sampling keys.
+    CheckSst(CheckSstArgs),
     ScanBadTableFile(ScanBadTableFileArgs),
     Archive(ShowArchiveArgs),
     TxnChunk(ShowTxnChunkArgs),
@@ -215,6 +220,9 @@ fn execute_show(args: ShowArgs) {
         }
         ShowCommands::Sst(args) => {
             execute_show_sst(args);
+        }
+        ShowCommands::CheckSst(args) => {
+            execute_check_sst(args);
         }
         ShowCommands::ScanBadTableFile(args) => {
             execute_scan_bad_table(args);

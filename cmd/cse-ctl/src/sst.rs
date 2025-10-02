@@ -19,6 +19,7 @@ use kvengine::{
     },
     IoContext,
 };
+use xorf::Filter;
 
 #[derive(Args)]
 pub struct ShowSstArgs {
@@ -211,6 +212,114 @@ pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
 
     let idx = tbl.load_index();
     println!("{}num_blocks: {}", indent, idx.num_blocks());
+}
+
+#[derive(Args, Clone)]
+pub struct CheckSstArgs {
+    /// The path of the config file.
+    #[clap(long, default_value = "")]
+    pub config: PathBuf,
+    /// The id of the SST file.
+    #[clap(long, default_value_t = 0)]
+    pub id: u64,
+    /// The path of local SST file.
+    #[clap(long)]
+    pub local: Option<PathBuf>,
+    /// Sample step when walking index blocks (>=1 means every N-th block key).
+    #[clap(long, default_value_t = 1)]
+    pub sample_step: usize,
+}
+
+pub fn execute_check_sst(args: CheckSstArgs) {
+    let mut config = ShowSstConfig::default();
+    if args.config.exists() {
+        let data = std::fs::read(args.config.clone()).expect("failed to read config file");
+        config = toml::from_slice(&data).unwrap();
+    }
+    config.dfs.override_from_env();
+
+    let data = match args.local {
+        Some(local) => get_file_data_from_local(&local),
+        None => get_file_data_from_dfs(args.id, config),
+    };
+    let file = Arc::new(InMemFile::new(args.id, data));
+    let sst_type = detect_sst_type(file.as_ref());
+    match sst_type {
+        SstType::L1Plus => {
+            let tbl = SsTable::new(file, BlockCache::None, None).unwrap();
+            println!("[SST {}, level 1+] verifying bloom filter...", tbl.id());
+            println!("  entries: {}", tbl.entries);
+            println!("  filter_size: {}", tbl.filter_size());
+            let idx = tbl.load_index();
+            println!("  num_blocks: {}", idx.num_blocks());
+
+            if tbl.filter_size() == 0 {
+                println!("  filter: absent (skip)");
+                return;
+            }
+
+            let filter = tbl.get_filter();
+            let mut mismatches = 0usize;
+
+            // Check smallest and biggest keys
+            let smallest = kvengine::table::OwnedInnerKey::from(tbl.smallest());
+            let biggest = kvengine::table::OwnedInnerKey::from(tbl.biggest());
+
+            for k in [smallest, biggest] {
+                let inner_key = k.as_ref();
+                // Use the same logic as builder: always use inner key hash
+                let key_hash = farmhash::fingerprint64(inner_key.deref());
+                let contains = filter.contains(&key_hash);
+                if !contains {
+                    println!(
+                        "  MISMATCH: key={} hash={} not in filter",
+                        log_wrappers::hex_encode_upper(inner_key.deref()),
+                        key_hash
+                    );
+                    mismatches += 1;
+                }
+            }
+
+            // Check sampled block boundary keys
+            let step = if args.sample_step == 0 {
+                1
+            } else {
+                args.sample_step
+            };
+            for i in (step..idx.num_blocks()).step_by(step) {
+                let block_key = idx.clone_block_key(i);
+                let inner_key = block_key.as_ref();
+                // Use the same logic as builder: always use inner key hash
+                let key_hash = farmhash::fingerprint64(inner_key.deref());
+                let contains = filter.contains(&key_hash);
+                if !contains {
+                    println!(
+                        "  MISMATCH: key={} hash={} not in filter",
+                        log_wrappers::hex_encode_upper(inner_key.deref()),
+                        key_hash
+                    );
+                    mismatches += 1;
+                }
+            }
+            if mismatches == 0 {
+                println!("  result: OK (no mismatches)");
+            } else {
+                println!("  result: FAILED ({} mismatches)", mismatches);
+            }
+        }
+        SstType::L0 => {
+            let _ = L0Table::new(file, BlockCache::None, false, None)
+                .unwrap()
+                .unwrap();
+            println!("[SST level 0] no bloom filter to verify");
+        }
+        SstType::Blob => {
+            println!("[BLOB] no bloom filter to verify");
+        }
+        SstType::Unknown => {
+            eprintln!("Not a valid SST file");
+        }
+    }
 }
 
 #[derive(Args)]
