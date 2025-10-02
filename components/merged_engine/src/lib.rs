@@ -23,14 +23,17 @@ use collections::{HashMap, HashMapExt, HashSet};
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use kvengine::{
-    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, IdVer, MetaIterator, Shard, ShardMeta,
-    ShardTag, TERM_KEY,
+    dfs::{Dfs, S3Fs},
+    ia::util::IaConfig,
+    limiter::StoreLimiter,
+    IdVer, MetaIterator, Shard, ShardMeta, ShardTag, TERM_KEY,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{metapb, metapb::Peer, raft_cmdpb::AdminRequest, raft_serverpb::StoreIdent};
 use log_wrappers::Value as LogValue;
 use native_br::common::{
-    collect_snapshot_meta_rlog_files, replay_wal_logs_from_backup, ReplayWalLogsContext,
+    collect_snapshot_meta_rlog_files, get_latest_backup_meta, replay_wal_logs_from_backup,
+    ReplayWalLogsContext,
 };
 use pd_client::PdClient;
 use protobuf::Message;
@@ -256,7 +259,7 @@ pub struct MergedEngine {
 }
 
 impl MergedEngine {
-    pub fn new(ctx: MergedEngineContext, backup_meta: ClusterBackupMeta) -> Result<Self> {
+    pub fn new(ctx: MergedEngineContext, backup_meta: Option<ClusterBackupMeta>) -> Result<Self> {
         let merged_dir = ctx.local_dir.join("merged");
         let merged_cfg = rfengine::RfEngineConfig::default();
         let raft = RfEngine::open(merged_dir.as_path(), &merged_cfg, None, None)?;
@@ -279,7 +282,7 @@ impl MergedEngine {
         let mut manifest = Manifest::open(&manifest_dir)?;
         let region_progresses = if manifest.store_progresses.is_empty() {
             let (region_progresses, store_progresses) =
-                Self::recover_from_backup(&ctx, &backup_meta, &raft)?;
+                Self::recover_from_backup(&ctx, backup_meta, &raft)?;
             manifest.store_progresses = store_progresses;
             // Note: manifest is not persisted here to avoid saving all entries. If
             // replication worker restart before next loop, we will recover from backup
@@ -430,9 +433,18 @@ impl MergedEngine {
 
     fn recover_from_backup(
         ctx: &MergedEngineContext,
-        backup_meta: &ClusterBackupMeta,
+        backup_meta: Option<ClusterBackupMeta>,
         merged_raft: &RfEngine,
     ) -> Result<(HashMap<u64, RegionProgress>, HashMap<u64, StoreProgress>)> {
+        let backup_meta = match backup_meta {
+            Some(backup_meta) => backup_meta,
+            None => {
+                let cluster_id = ctx.pd.get_cluster_id().unwrap();
+                let runtime = ctx.fs.get_runtime();
+                runtime.block_on(get_latest_backup_meta(&ctx.fs, cluster_id))?
+            }
+        };
+
         let mut region_progresses = HashMap::default();
         let mut store_progresses = HashMap::default();
         let mut raftdb_paths = Vec::new();
@@ -449,7 +461,7 @@ impl MergedEngine {
             store_config.raft_store.raftdb_path =
                 store_path.join("raft").to_str().unwrap().to_string();
             store_config.rfengine.lightweight_backup = false;
-            let origin = Self::setup_raft_engine(ctx, backup_meta, store).unwrap();
+            let origin = Self::setup_raft_engine(ctx, &backup_meta, store).unwrap();
             raftdb_paths.push(store_config.raft_store.raftdb_path);
             let region_peers_map = origin.get_region_peer_map();
             for (region_id, peer_id) in region_peers_map {
@@ -606,29 +618,30 @@ impl MergedEngine {
                 continue;
             }
             let region_state = rfstore::store::load_last_peer_state(merged_raft, peer_id).unwrap();
-            debug!(
-                "{} recover_from_merged_raft_engine: new_region: {:?}",
-                ShardTag::from_region(None, region_state.get_region()),
-                region_state.get_region(),
-            );
+            let tag = ShardTag::from_region(None, region_state.get_region());
             let region_version = region_state.get_region().get_region_epoch().get_version();
             let raft_state =
                 rfstore::store::load_peer_raft_state(merged_raft, peer_id, region_version).unwrap();
-            let commit = raft_state.get_commit();
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
                     .unwrap_or_default();
             let region_progress = region_progresses
                 .entry(region_id)
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
-            region_progress.commit_index = commit;
-            region_progress.synced_index = commit;
+            region_progress.commit_index = raft_state.get_commit();
+            region_progress.synced_index = raft_state.get_last_preprocessed_index();
             region_progress.truncated_index = merged_raft
                 .get_truncated_index(region_id)
                 .unwrap_or(RAFT_INIT_LOG_INDEX);
             if let Some(entries) = uncommitted_entries.get_region_entries(region_id) {
                 region_progress.entries = entries.clone();
             }
+            debug!(
+                "{} recover_from_merged_raft_engine", tag;
+                "region" => ?region_state.get_region(),
+                "raft_state" => ?raft_state,
+                "progress" => ?region_progress,
+            );
         }
 
         Ok(region_progresses)
@@ -1395,6 +1408,7 @@ fn merged_region_meta(origin_region: &metapb::Region, store_id: u64) -> metapb::
     merged_peer.set_store_id(store_id);
     let mut merged_region = origin_region.clone();
     merged_region.set_peers(vec![merged_peer].into());
+    merged_region.mut_region_epoch().set_conf_ver(1);
     merged_region
 }
 
