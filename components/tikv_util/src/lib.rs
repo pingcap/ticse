@@ -1,10 +1,8 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![cfg_attr(test, feature(test))]
-#![allow(internal_features)]
 #![feature(thread_id_value)]
 #![feature(box_patterns)]
-#![feature(core_intrinsics)]
 #![feature(vec_into_raw_parts)]
 #![feature(alloc_error_hook)]
 #![feature(let_chains)]
