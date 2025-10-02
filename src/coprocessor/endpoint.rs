@@ -30,7 +30,7 @@ use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
 use tikv_util::{
-    codec::bytes::encode_bytes, deadline::set_deadline_exceeded_busy_error, log_wrappers,
+    codec::bytes::encode_bytes, deadline::set_deadline_exceeded_busy_error,
     quota_limiter::QuotaLimiter, time::Instant,
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};

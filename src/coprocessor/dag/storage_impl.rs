@@ -3,7 +3,6 @@
 use tidb_query_common::storage::{
     IntervalRange, OwnedKvPair, PointRange, Result as QeResult, Storage,
 };
-use tikv_util::log_wrappers;
 use txn_types::Key;
 
 use crate::{
