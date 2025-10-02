@@ -672,6 +672,7 @@ impl<E: Engine> Endpoint<E> {
             "first_range_end" => first_range.as_ref().map(|r| log_wrappers::Value::key(&r.1)),
             "last_range_start" => last_range.as_ref().map(|r| log_wrappers::Value::key(&r.0)),
             "last_range_end" => last_range.as_ref().map(|r| log_wrappers::Value::key(&r.1)),
+            "request_source" => %ctx_ref.get_request_source(),
             "peer" => ?peer
         );
 
