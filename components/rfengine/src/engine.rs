@@ -32,7 +32,7 @@ use tikv_util::{
 };
 
 use crate::{
-    config::Config,
+    config::{Config, WriteMode},
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{
         generate_rlog_read_plan, manifest_path, persist_change_set, rlog_by_entry_index, Manifest,
@@ -222,10 +222,10 @@ impl RfEngineCore {
         let (service_tx, service_rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
-        let writer_type = if cfg.cli_mode {
-            WriterType::CliMode
-        } else {
-            WriterType::Sync
+        let writer_type = match cfg.write_mode {
+            WriteMode::Cli => WriterType::CliMode,
+            WriteMode::BufferedIO => WriterType::BufferedIO,
+            _ => WriterType::Sync,
         };
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
         let writer = WalWriter::new(
@@ -1680,11 +1680,11 @@ mod tests {
         test_util::{init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry},
     };
 
-    #[test]
-    fn test_rfengine() {
+    fn test_rfengine_with_different_mode(write_mode: WriteMode) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        let cfg = Config::new(128 * 1024_usize);
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.write_mode = write_mode; // different mode
         let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
         assert!(engine.is_empty());
 
@@ -1802,6 +1802,12 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+    #[test]
+    fn test_rfengine() {
+        for mode in [WriteMode::DirectIO, WriteMode::Cli, WriteMode::BufferedIO] {
+            test_rfengine_with_different_mode(mode);
         }
     }
 

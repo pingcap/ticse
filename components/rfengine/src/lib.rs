@@ -13,7 +13,7 @@ extern crate serde_derive;
 
 mod config;
 
-pub use config::Config as RfEngineConfig;
+pub use config::{Config as RfEngineConfig, WriteMode as RfEngineWriteMode};
 
 pub mod compact_worker;
 pub mod dfs_worker;

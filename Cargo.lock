@@ -7342,6 +7342,7 @@ dependencies = [
  "thiserror",
  "tikv_alloc",
  "tikv_util",
+ "toml",
  "tracker",
 ]
 
