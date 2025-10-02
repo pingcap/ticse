@@ -194,7 +194,7 @@ pub(crate) struct Proposal {
     pub must_pass_epoch_check: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct ApplyMsgs {
     pub(crate) msgs: Vec<ApplyMsg>,
 }
