@@ -1680,7 +1680,7 @@ mod tests {
         test_util::{init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry},
     };
 
-    fn test_rfengine_with_different_mode(write_mode: WriteMode) {
+    fn test_rfengine_with_different_mode(write_mode: WriteMode, read_mode: WriteMode) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::new(128 * 1024_usize);
@@ -1770,6 +1770,8 @@ mod tests {
         assert_eq!(old_entries_map.len(), 10);
         engine.stop_worker(true);
 
+        // Reset write-mode for the next validation.
+        cfg.write_mode = read_mode;
         for _ in 0..2 {
             let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
             let mut wb = WriteBatch::new();
@@ -1807,8 +1809,11 @@ mod tests {
     #[test]
     fn test_rfengine() {
         for mode in [WriteMode::DirectIo, WriteMode::Cli, WriteMode::BufferedIo] {
-            test_rfengine_with_different_mode(mode);
+            test_rfengine_with_different_mode(mode, mode);
         }
+        // Test write with direct-io but read with buffered-io and versa.
+        test_rfengine_with_different_mode(WriteMode::DirectIo, WriteMode::BufferedIo);
+        test_rfengine_with_different_mode(WriteMode::BufferedIo, WriteMode::DirectIo);
     }
 
     #[test]
