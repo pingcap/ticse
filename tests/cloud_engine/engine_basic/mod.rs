@@ -26,6 +26,7 @@ use test_cloud_server::{
 use test_util::init_log_for_test;
 use tikv::storage::{mvcc::CloudReader, txn::CloudStoreScanner, Scanner};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
+use txn_types::{Key, TsSet};
 
 use crate::alloc_node_id;
 
