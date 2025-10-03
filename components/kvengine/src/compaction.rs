@@ -47,6 +47,7 @@ use tokio::sync::mpsc;
 use crate::{
     dfs,
     dfs::FileType,
+    metrics::ENGINE_COMPACTION_RESULT_COUNTER,
     table::{
         blobtable::{
             blobtable::BlobTable,
@@ -5538,20 +5539,32 @@ impl CompactRunner {
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["success"])
+                    .inc();
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
                 false
             }
             Some(Err(FallbackLocalCompactorDisabled)) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["local_compaction_disabled"])
+                    .inc();
                 error!("shard {} local compaction disabled, no need retry", tag);
                 true
             }
             Some(Err(CompactionNotRetryable(e))) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["not_retryable"])
+                    .inc();
                 error!("shard {} compaction failed {}, not retryable", tag, e);
                 true
             }
             Some(Err(TableError(table::Error::SchemaOutOfDate(e)))) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["schema_out_of_date"])
+                    .inc();
                 error!("shard {} decode row to columnar failed {}", tag, e);
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if let Some(schema_file) = shard.get_schema_file() {
@@ -5561,11 +5574,17 @@ impl CompactRunner {
                 true
             }
             Some(Err(e)) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["failure"])
+                    .inc();
                 error!("shard {} compaction failed {}, retrying", tag, e);
                 self.compact(id_ver);
                 false
             }
             None => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["empty"])
+                    .inc();
                 info!("shard {} got empty compaction result", tag);
                 // The compaction result can be none under complex situations. To avoid
                 // compaction not making progress, we trigger it actively.
