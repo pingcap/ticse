@@ -2,16 +2,18 @@
 
 use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Error, Result};
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
-use tikv_util::{error, future::paired_future_callback, info};
+use tikv_util::{error, future::paired_future_callback, info, warn};
 
 use crate::tidb::ConnParams;
 
 const OUTPUT_DIR: &str = "output";
 const DIFF_CONFIG_FILE: &str = "diff_config.toml";
 const SYNC_DIFF_INSPECTOR_BIN: &str = "/usr/bin/sync_diff_inspector";
+
+const SUMMARY_FILE_NOT_EXISTS_MSG: &str = "summary file not exists";
 
 /// Wrapper of sync_diff_inspector https://github.com/pingcap/tidb-tools/tree/master/sync_diff_inspector
 pub struct SyncDiffInspector {
@@ -68,6 +70,10 @@ impl SyncDiffInspector {
         }
 
         let summary_file = self.work_dir.join(OUTPUT_DIR).join("summary.txt");
+        if !summary_file.try_exists().unwrap() {
+            warn!("summary file not exists"; "path" => %summary_file.display());
+            bail!(SUMMARY_FILE_NOT_EXISTS_MSG);
+        }
         let mut summary = CompareSummary {
             success,
             ..Default::default()
@@ -301,6 +307,7 @@ impl SyncDiffer {
                 task_rx,
                 compare_interval,
                 skip_until_snapshot: None,
+                compare_ok: false,
             };
             runner.run();
         });
@@ -339,6 +346,8 @@ struct SyncDiffRunner {
     task_rx: tikv_util::mpsc::Receiver<SyncDiffTask>,
     compare_interval: Duration,
     skip_until_snapshot: Option<u64>,
+    // To check that not all compare result are ignored errors.
+    compare_ok: bool,
 }
 
 impl SyncDiffRunner {
@@ -351,6 +360,7 @@ impl SyncDiffRunner {
                         cb(summary);
                     }
                     SyncDiffTask::Stop(cb) => {
+                        assert!(self.compare_ok);
                         cb(());
                         return;
                     }
@@ -369,7 +379,17 @@ impl SyncDiffRunner {
 
     /// Return `None` when the snapshot of compare result is skipped.
     fn compare(&mut self) -> Option<CompareSummary> {
-        let summary = self.sync_diff_inspector.compare().unwrap();
+        let summary = match self.sync_diff_inspector.compare() {
+            Ok(summary) => {
+                self.compare_ok = true;
+                summary
+            }
+            Err(e) if self.is_err_retryable(&e) => {
+                info!("sync_diff_inspector ignore error: {:?}", e);
+                return None;
+            }
+            Err(e) => panic!("compare failed: {:?}", e),
+        };
         if let (Some(skip_until), Some(upstream_snapshot)) =
             (self.skip_until_snapshot, summary.upstream_snapshot)
         {
@@ -381,6 +401,12 @@ impl SyncDiffRunner {
             }
         }
         Some(summary)
+    }
+
+    fn is_err_retryable(&self, err: &Error) -> bool {
+        // Happens when table 'tidb_cdc.syncpoint_v1' is not created yet.
+        // The first sync point is later than first resolved ts (in v8.5).
+        err.to_string().contains(SUMMARY_FILE_NOT_EXISTS_MSG)
     }
 }
 

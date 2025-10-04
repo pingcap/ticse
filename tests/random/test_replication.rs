@@ -30,10 +30,10 @@ const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const KEYSPACE_ID: u32 = 1;
-const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(3);
-// The minimum value TiCDC `sync_point_interval` is `30s`, so use `90s` for wait
-// sync timeout. TODO: shorten the `sync_point_interval` for test purpose.
-const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
+
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5); // Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
+const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
+const WAIT_SYNC_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
 fn test_random_replication() {
@@ -213,7 +213,7 @@ fn test_random_replication() {
         start_ts: Some(start_ts),
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
-            sync_point_interval: "30s".into(),
+            sync_point_interval: format!("{}s", SYNC_POINT_INTERVAL.as_secs()),
             ..Default::default()
         },
     };
@@ -243,7 +243,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
-        SYNC_DIFF_COMPARE_INTERVAL,
+        SYNC_POINT_INTERVAL,
     );
 
     // Start workload.
@@ -394,16 +394,29 @@ fn test_random_replication() {
 
     // Verify.
     let verify_ts = client.get_ts().into_inner();
+    let mut last_upstream_snapshot = 0;
+    let mut last_upstream_time = Instant::now_coarse();
     TryWaiter::timeout_dur(WAIT_SYNC_TIMEOUT)
-        .interval(1)
+        .interval_dur(SYNC_POINT_INTERVAL)
         .must_wait(
             || {
                 let Some(summary) = runtime.block_on(sync_differ.compare()) else {
                     return false;
                 };
-                info!("compare result: {:?}", summary; "verify_ts" => verify_ts);
+                info!("sync_diff: compare result: {:?}", summary; "verify_ts" => verify_ts);
                 assert!(summary.success);
-                summary.upstream_snapshot.unwrap_or_default() >= verify_ts
+
+                let upstream_snapshot = summary.upstream_snapshot.unwrap_or_default();
+                let ok = upstream_snapshot >= verify_ts;
+                if !ok {
+                    if last_upstream_snapshot != upstream_snapshot {
+                        last_upstream_snapshot = upstream_snapshot;
+                        last_upstream_time = Instant::now_coarse();
+                    } else if last_upstream_time.saturating_elapsed() > WAIT_SYNC_PROGRESS_TIMEOUT {
+                        panic!("sync_diff: no progress");
+                    }
+                }
+                ok
             },
             || "wait for sync timeout".into(),
         );
