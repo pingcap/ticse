@@ -180,6 +180,7 @@ pub enum CdcMsg {
         event: cdcpb::Event,
         conn_id: ConnId,
         initialized: bool,
+        init_id: u64,
     },
     ScanLocksResult {
         region_id: u64,

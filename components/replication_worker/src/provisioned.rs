@@ -125,9 +125,13 @@ pub mod local_provider {
             }
         }
 
-        pub fn start(&mut self, timeout: Duration) {
+        pub fn start(&mut self, timeout: Duration, cdc_log_level: &str) {
             self.start_local_pd();
-            self.start_local_cdc(&self.cdc_server_addr(), &self.pd_client_url());
+            self.start_local_cdc(
+                &self.cdc_server_addr(),
+                &self.pd_client_url(),
+                cdc_log_level,
+            );
             self.tidb_child = Some(self.start_local_tidb());
 
             let wait_healthy = async {
@@ -162,7 +166,7 @@ pub mod local_provider {
             self.pd_child = Some(cmd.spawn().unwrap())
         }
 
-        pub fn start_local_cdc(&mut self, cdc_addr: &str, pd_url: &str) {
+        pub fn start_local_cdc(&mut self, cdc_addr: &str, pd_url: &str, log_level: &str) {
             let keyspace_id = self.keyspace_id;
             let data_dir = self.data_dir.join(format!("cdc-{keyspace_id}"));
             let log_file = self.data_dir.join(format!("cdc-{keyspace_id}.log"));
@@ -170,6 +174,7 @@ pub mod local_provider {
             cmd.arg("server")
                 .arg(format!("--addr={}", cdc_addr))
                 .arg(format!("--log-file={}", log_file.display()))
+                .arg(format!("--log-level={}", log_level))
                 .arg(format!("--data-dir={}", data_dir.display()))
                 .arg(format!("--pd={}", pd_url));
             info!("start cdc-server"; "cmd" => ?cmd);

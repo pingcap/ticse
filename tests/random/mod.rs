@@ -749,6 +749,29 @@ pub(crate) fn init_logger() {
     cloud_server::setup::initial_logger(&tikv_config);
 }
 
+#[cfg(feature = "env-logger")]
+fn get_log_level() -> slog::Level {
+    // Critical < Error < Warning < Info < Debug < Trace.
+    let mut max_level = slog::Level::Info;
+    if let Ok(log_env) = std::env::var("RUST_LOG") {
+        // E.g., "info,raft=debug"
+        for part in log_env.split(',') {
+            let level = part.split('=').last().unwrap_or(part);
+            if let Ok(level) = level.parse::<slog::Level>() {
+                if max_level < level {
+                    max_level = level;
+                }
+            }
+        }
+    }
+    max_level
+}
+
+#[cfg(not(feature = "env-logger"))]
+fn get_log_level() -> slog::Level {
+    slog::Level::Info
+}
+
 pub(crate) fn test_id() -> String {
     std::env::var("TEST_ID").unwrap_or_default()
 }

@@ -1064,6 +1064,7 @@ pub(crate) struct Switches {
     pub tidb_gc_lifetime: String, // ReadableDuration, e.g. "90s".
     pub rfengine_target_file_size: ReadableSize,
     pub enable_oss_chaos: bool,
+    pub rep_cdc_log_level: String, // "info", "debug".
 }
 
 impl Switches {
@@ -1096,6 +1097,8 @@ impl Switches {
         let rfengine_target_file_size = ReadableSize::mb(8);
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
 
+        let rep_cdc_log_level = env_param("REP_CDC_LOG_LEVEL", "info".to_string());
+
         Self {
             remote_cop_min_block_size,
             columnar_switch_on,
@@ -1118,6 +1121,7 @@ impl Switches {
             tidb_gc_lifetime,
             rfengine_target_file_size,
             enable_oss_chaos,
+            rep_cdc_log_level,
         }
     }
 }

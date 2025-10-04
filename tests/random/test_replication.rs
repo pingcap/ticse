@@ -38,10 +38,7 @@ const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
 #[test]
 fn test_random_replication() {
     init_logger();
-    // Log level is controlled by "RUST_LOG". The log level here should not be
-    // higher than "RUST_LOG".
-    // TODO: auto adjust log level according to "RUST_LOG".
-    logger::set_log_level(slog::Level::Debug);
+    logger::set_log_level(get_log_level());
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -66,9 +63,10 @@ fn test_random_replication() {
     let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
     let rep_dir = rep_dir.path();
     let rep_dir_copy = rep_dir.to_path_buf();
+    let rep_cdc_log_level = switches.rep_cdc_log_level.clone();
     let local_provider_task = runtime.spawn_blocking(move || {
         let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000);
-        local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
+        local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT, &rep_cdc_log_level);
         local_provider
     });
 

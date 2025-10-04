@@ -145,6 +145,9 @@ while [[ $# -gt 0 ]]; do
 	--tidb-next-gen)
 		RUN_ARGS+=("--tidb-next-gen")
 		;;
+  --rep-cdc-debug-log)
+    RUN_ARGS+=("--rep-cdc-debug-log")
+    ;;
 	--help)
 		show_help
 		exit 0
