@@ -597,6 +597,7 @@ impl ReplicationWorker {
             info!("{} handle_register_result: ignore stale result", tag;
                 "conn" => ?conn_id, "request" => %request_id,
                 "init_id" => init_id, "current" => ?request_info.state);
+            return Ok(());
         }
         let Some(conn) = self.conns.get(&conn_id) else {
             warn!("{} handle_register_result: conn not found", tag; "conn" => ?conn_id, "request" => %request_id);
