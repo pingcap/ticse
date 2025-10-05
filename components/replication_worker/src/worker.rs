@@ -393,6 +393,9 @@ impl ReplicationWorker {
                 let res = self.handle_register(request, conn_id);
                 self.handle_result(res, "register");
             }
+            CdcMsg::RegisterSpawnHandler(register_handler) => {
+                self.handler_register_spawn_handler(register_handler);
+            }
             CdcMsg::RegisterResult {
                 event,
                 conn_id,
@@ -568,11 +571,22 @@ impl ReplicationWorker {
             .entry(conn_id)
             .or_default()
             .insert(region_id);
-        let mut register_handler =
+
+        // Flush observer for region.
+        // Otherwise, the incremental scan may get data duplicated with pending events.
+        self.apply_ctx.flush_observer_region(region_id);
+
+        let register_handler =
             RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
+        if let Err(e) = self.tx.send(CdcMsg::RegisterSpawnHandler(register_handler)) {
+            self.send_server_is_busy(conn_id, &request, format!("handle_register failed: {}", e));
+        }
+        Ok(())
+    }
+
+    fn handler_register_spawn_handler(&mut self, mut register_handler: RegisterHandler) {
         self.runtime
             .spawn(async move { register_handler.handle_register().await });
-        Ok(())
     }
 
     fn handle_register_result(
@@ -688,6 +702,12 @@ impl ReplicationWorker {
         if let Some(rep_region) = rep_region {
             epoch_not_match.mut_current_regions().push(rep_region);
         }
+        self.send_error_event(conn_id, request, error);
+    }
+
+    fn send_server_is_busy(&self, conn_id: ConnId, request: &ChangeDataRequest, reason: String) {
+        let mut error = cdcpb::Error::new();
+        error.mut_server_is_busy().set_reason(reason);
         self.send_error_event(conn_id, request, error);
     }
 
@@ -1617,7 +1637,7 @@ impl ReplicationWorker {
     }
 }
 
-struct RegisterHandler {
+pub struct RegisterHandler {
     conn_id: ConnId,
     request_id: RequestId,
     snap_access: SnapAccess,
@@ -1657,8 +1677,8 @@ impl RegisterHandler {
     }
 
     async fn handle_register(&mut self) {
-        let region_id = self.snap_access.get_id();
-        info!("{} cdc register", region_id; "request" => %self.request_id, "conn" => ?self.conn_id);
+        let tag = self.snap_access.get_tag();
+        info!("{} cdc register", tag; "request" => %self.request_id, "conn" => ?self.conn_id);
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);
@@ -1699,7 +1719,7 @@ impl RegisterHandler {
             lock_iter.next();
         }
 
-        info!("{} start incremental scan", region_id; "request" => %self.request_id, "checkpoint_ts" => self.checkpoint_ts);
+        info!("{} start incremental scan", tag; "request" => %self.request_id, "checkpoint_ts" => self.checkpoint_ts);
         // scan incremental write after checkpoint ts;
         let mut write_iter = self
             .snap_access
@@ -1742,7 +1762,7 @@ impl RegisterHandler {
             }
             event_row.set_type(EventLogType::Committed);
             entries_bytes += event_row.get_key().len() + event_row.get_value().len();
-            trace!("delta add event row {:?}", event_row);
+            trace!("{} delta add event row {:?}", tag, event_row);
             self.event_rows.push(event_row);
             if entries_bytes > MAX_INITIALIZE_SCAN_BATCH_BYTES {
                 self.send_rows();
@@ -1764,7 +1784,7 @@ impl RegisterHandler {
         new_event.set_request_id(self.request_id.into_inner());
         new_event.mut_entries().set_entries(event_rows.into());
 
-        trace!("send event {:?}", new_event);
+        trace!("{} send event {:?}", self.snap_access.get_tag(), new_event);
         let _ = self.sender.send(CdcMsg::RegisterResult {
             event: new_event,
             conn_id: self.conn_id,

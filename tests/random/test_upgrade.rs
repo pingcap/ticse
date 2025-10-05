@@ -323,7 +323,7 @@ fn prepare_cluster(
     tikv_workers.start_all(cluster.tikv_worker_configs());
     block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_is_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);

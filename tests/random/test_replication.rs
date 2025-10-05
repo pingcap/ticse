@@ -238,12 +238,16 @@ fn test_random_replication() {
     let mut check_tables = vec!["test.*".into()];
     check_tables.extend(db_names.iter().map(|db| format!("{db}.*")));
     info!("check tables: {:?}", check_tables);
+    // TiCDC does not support DDL "ALTER ENGINE_ATTRIBUTE".
+    let check_data_only = switches.ia_is_enabled();
     let sync_differ = SyncDiffer::new(
         rep_dir.join("sync_diff"),
         upstream,
         downstream,
         check_tables,
         SYNC_POINT_INTERVAL,
+        check_data_only,
+        "debug".into(),
     );
 
     // Start workload.

@@ -1118,4 +1118,6 @@ impl ApplyObserver for ApplyLogger {
     }
 
     fn flush(&mut self) {}
+
+    fn flush_region(&mut self, _region_id: u64) {}
 }

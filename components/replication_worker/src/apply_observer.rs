@@ -59,7 +59,7 @@ impl CdcApplyObserver {
         }
     }
 
-    async fn flush_region(&mut self, region_id: u64) {
+    async fn flush_region_async(&mut self, region_id: u64) {
         if let Some(handles) = self.join_handles.remove(&region_id) {
             Self::flush_region_impl(region_id, handles, self.sender.clone()).await;
         };
@@ -74,7 +74,9 @@ impl CdcApplyObserver {
 
         let mut events = RegionEvents::default();
         for (idx, handle) in handles.into_iter().enumerate() {
-            let mut event_builder = handle.await.expect("task panic");
+            // It's verbose to handle the task panic/cancelled here.
+            // Make sure the replication worker is stopped before tokio runtime shutdown.
+            let mut event_builder = handle.await.expect("task panic/cancelled");
 
             if idx == 0 {
                 events.region_version = event_builder.region_version();
@@ -106,7 +108,9 @@ impl CdcApplyObserver {
             );
         }
         while let Some(res) = join_set.join_next().await {
-            res.expect("task panic");
+            // It's verbose to handle the task panic/cancelled here.
+            // Make sure the replication worker is stopped before tokio runtime shutdown.
+            res.expect("task panic/cancelled");
         }
     }
 }
@@ -144,7 +148,7 @@ impl ApplyObserver for CdcApplyObserver {
             || admin.has_rollback_merge()
         {
             let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
-            self.runtime.clone().block_on(self.flush_region(region_id));
+            self.flush_region(region_id);
             info!("{} on apply admin {:?}", tag, admin; "log_index" => log_index);
             let msg = CdcMsg::AppliedAdmin {
                 region_id,
@@ -159,6 +163,12 @@ impl ApplyObserver for CdcApplyObserver {
 
     fn flush(&mut self) {
         self.runtime.clone().block_on(self.flush_all());
+    }
+
+    fn flush_region(&mut self, region_id: u64) {
+        self.runtime
+            .clone()
+            .block_on(self.flush_region_async(region_id));
     }
 }
 

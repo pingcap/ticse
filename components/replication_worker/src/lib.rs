@@ -176,6 +176,7 @@ pub enum CdcMsg {
         request: ChangeDataRequest,
         conn_id: ConnId,
     },
+    RegisterSpawnHandler(worker::RegisterHandler),
     RegisterResult {
         event: cdcpb::Event,
         conn_id: ConnId,

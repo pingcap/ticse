@@ -319,7 +319,7 @@ pub(crate) fn prepare_cluster(
             ..Default::default()
         },
     );
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_is_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
@@ -614,7 +614,7 @@ pub(crate) async fn collect_tables(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
 ) -> Vec<Arc<TableMeta>> {
-    if switches.ia_table_ratio <= 0.0 {
+    if !switches.ia_is_enabled() {
         return vec![];
     }
     let mut tables = vec![];
@@ -738,7 +738,7 @@ pub(crate) fn start_workloads(
             switches.vector_common_handle,
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if switches.ia_is_enabled() && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),
@@ -841,7 +841,7 @@ pub(crate) async fn verify_cluster(
     switches: &Switches,
     tables: &[Arc<TableMeta>],
 ) {
-    if switches.ia_table_ratio > 0.0 {
+    if switches.ia_is_enabled() {
         check_storage_class(cluster, tables, Duration::from_secs(240));
     }
     assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
@@ -1123,6 +1123,10 @@ impl Switches {
             enable_oss_chaos,
             rep_cdc_log_level,
         }
+    }
+
+    pub fn ia_is_enabled(&self) -> bool {
+        self.ia_table_ratio > 0.0
     }
 }
 
