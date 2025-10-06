@@ -44,8 +44,9 @@ pub fn init_task(
         encryption_key: None,
         keyspace_id: None,
     };
-    let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone());
-    let mut dispatcher = Dispatcher::new(config.clone(), ctx.clone(), task_ctx, checkpoint_ctx);
+    let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone(), true);
+    let mut dispatcher =
+        Dispatcher::new(config.clone(), ctx.clone(), task_ctx, checkpoint_ctx).unwrap();
     let scheduler = dispatcher.get_scheduler();
     let worker_handle = std::thread::spawn(move || {
         dispatcher.run();

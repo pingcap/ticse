@@ -15,7 +15,8 @@ use serde_derive::{Deserialize, Serialize};
 use tikv_util::{mpsc::Sender, warn};
 
 use crate::{
-    checkpoint::LocalFileCheckpointStorage, kv::DuplicateEntry, metrics::LOAD_DATA_TASK_STATE,
+    checkpoint::LocalFileCheckpointStorage, checkpoint_v2::LocalFileCheckpointStorageV2,
+    kv::DuplicateEntry, metrics::LOAD_DATA_TASK_STATE,
 };
 
 const DEFAULT_MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024; // 256MB
@@ -27,6 +28,7 @@ const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECKPOINT: bool = false;
+const DEFAULT_ENABLE_CHECKPOINT_V2: bool = true;
 
 pub enum LoadTaskMsg {
     AddChunk {
@@ -99,6 +101,7 @@ pub struct LoadDataConfig {
     pub region_size: usize,
     pub coarse_split_size: usize,
     pub enable_checkpoint: bool,
+    pub enable_checkpoint_v2: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
 }
@@ -115,6 +118,7 @@ impl Default for LoadDataConfig {
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
             enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
+            enable_checkpoint_v2: DEFAULT_ENABLE_CHECKPOINT_V2,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
         }
@@ -162,7 +166,8 @@ pub struct LoadTaskScheduler {
     pub sender: Sender<LoadTaskMsg>,
     pub states: Arc<RwLock<LoadTaskStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
-    pub checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
+    pub checkpoint_store: Option<Arc<Mutex<LocalFileCheckpointStorage>>>,
+    pub checkpoint_store_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
     pub io_runtime: Arc<tokio::runtime::Runtime>,
 }
 
@@ -172,20 +177,24 @@ impl LoadTaskScheduler {
         if states.canceled {
             return;
         }
+        let task_id = states.task_id.clone();
         warn!("{} canceled {}", states.task_id, err);
         states.canceled = true;
         states.error = err.clone();
         drop(states);
 
-        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        checkpoint_guard
-            .update_cancel_and_errmsg(true, err)
+        self.checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.update_cancel_and_errmsg(true, err.clone()))
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.update_cancel_and_errmsg(true, err)
+            })
             .unwrap();
-        let task_id = &checkpoint_guard.checkpoint_ctx.task_id;
 
         let ts = Utc::now().timestamp();
         LOAD_DATA_TASK_STATE
-            .with_label_values(&[task_id, "cancel"])
+            .with_label_values(&[&task_id, "cancel"])
             .set(ts as f64);
     }
 

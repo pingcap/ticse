@@ -127,6 +127,7 @@ fn test_random_all() {
             region_size,
             coarse_split_size: region_size * 4,
             enable_checkpoint: false,
+            enable_checkpoint_v2: false,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
         }

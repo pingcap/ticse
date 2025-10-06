@@ -20,6 +20,7 @@ use load_data::{
         LocalFileCheckpointStorage, CANCELLED_TASK_EXPIRE_SEC, CLEANUP_INTERVAL_SEC,
         FINISHED_TASK_EXPIRE_SEC, IDLE_TASK_EXPIRE_SEC,
     },
+    checkpoint_v2::{CHECKPOINT_DIR_NAME, ROOT_CHECKPOINT_FILE_NAME},
     dispatcher::Dispatcher,
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
@@ -31,6 +32,7 @@ use tikv_util::{debug, error, info};
 
 use crate::{
     common::{get_param, make_response},
+    error::Result,
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
@@ -225,7 +227,13 @@ pub(crate) async fn handle_load_data(
                     keyspace_id: None,
                 };
                 // step 1: on start, client call init task
-                manager.init_task(task_ctx);
+                if let Err(err) = manager.init_task(task_ctx) {
+                    error!("{} failed to init task, error {:?}", task_id, err);
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err.to_string(),
+                    ));
+                }
                 info!("{} init task successfully", task_id);
                 Ok(make_response(StatusCode::OK, ""))
             }
@@ -368,7 +376,7 @@ impl LoadDataManager {
         });
 
         // recover tasks from checkpoint files
-        let files = fs::read_dir(checkpoint_dir).unwrap();
+        let files = fs::read_dir(&checkpoint_dir).unwrap();
         let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
         for file in dir_entries {
             let file_name = file.file_name();
@@ -382,6 +390,21 @@ impl LoadDataManager {
                     }
                 } else {
                     self.recover_task_by_checkpoint_file(path.clone());
+                }
+            }
+        }
+
+        // recover tasks from checkpoint_v2 files
+        let checkpoint_dir_v2 = checkpoint_dir.join(CHECKPOINT_DIR_NAME);
+        if checkpoint_dir_v2.exists() {
+            if let Ok(subdirs) = fs::read_dir(&checkpoint_dir_v2) {
+                for subdir in subdirs.flatten() {
+                    if subdir.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                        let root_checkpoint_path = subdir.path().join(ROOT_CHECKPOINT_FILE_NAME);
+                        if root_checkpoint_path.exists() {
+                            self.recover_task_by_checkpoint_file(root_checkpoint_path);
+                        }
+                    }
                 }
             }
         }
@@ -425,7 +448,8 @@ impl LoadDataManager {
             self.ctx.clone(),
             task_ctx,
             checkpoint_ctx,
-        );
+        )
+        .unwrap();
         let mut scheduler = dispatcher.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
             dispatcher.run();
@@ -435,20 +459,22 @@ impl LoadDataManager {
         self.running_tasks.insert(task_id, scheduler);
     }
 
-    pub(crate) fn init_task(&self, task_ctx: TaskContext) {
+    pub(crate) fn init_task(&self, task_ctx: TaskContext) -> Result<()> {
         let task_id = task_ctx.task_id.clone();
+        let enable_checkpoint_v2 = self.config.enable_checkpoint_v2;
         match self.running_tasks.entry(task_id.clone()) {
             Entry::Occupied(_) => {
                 info!("task {} already exists", task_id);
             }
             Entry::Vacant(entry) => {
-                let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone());
+                let checkpoint_ctx =
+                    LoadDataCheckpointCtx::new(task_ctx.clone(), enable_checkpoint_v2);
                 let mut dispatcher = Dispatcher::new(
                     self.config.clone(),
                     self.ctx.clone(),
                     task_ctx,
                     checkpoint_ctx,
-                );
+                )?;
                 let mut scheduler = dispatcher.get_scheduler();
                 let thread_handle = std::thread::spawn(move || {
                     dispatcher.run();
@@ -458,6 +484,7 @@ impl LoadDataManager {
                 entry.insert(scheduler);
             }
         }
+        Ok(())
     }
 
     fn compression_num_to_str(compression_type: u8) -> &'static str {

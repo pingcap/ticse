@@ -145,25 +145,28 @@ pub struct BuildingWorkerCtx {
 pub struct LoadDataCheckpointCtx {
     // TaskContext
     pub task_id: String,
-    start_ts: u64,
-    commit_ts: u64,
-    first_key: Bytes,
+    pub start_ts: u64,
+    pub commit_ts: u64,
+    pub first_key: Bytes,
 
     // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
     building_workers_ctx: HashMap<u64 /* worker_id */, BuildingWorkerCtx>,
 
     // common
-    compression: u8,
-    state: LoadDataWorkerState,
-    duplicated_entries: Vec<DuplicateEntry>,
-    is_recover: bool,
+    pub compression: u8,
+    pub state: LoadDataWorkerState,
+    pub duplicated_entries: Vec<DuplicateEntry>,
+    pub is_recover: bool,
     pub canceled: bool,
     pub error: String,
+
+    // TODO(zeminzhou): remove this field after the upgrade is complete
+    pub enable_checkpoint_v2: bool,
 }
 
 impl LoadDataCheckpointCtx {
-    pub fn new(task_ctx: TaskContext) -> Self {
+    pub fn new(task_ctx: TaskContext, enable_checkpoint_v2: bool) -> Self {
         let now = Utc::now();
         let millis = now.timestamp_millis();
         LOAD_DATA_TASK_STATE
@@ -183,6 +186,7 @@ impl LoadDataCheckpointCtx {
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
             building_workers_ctx: HashMap::default(),
+            enable_checkpoint_v2,
         }
     }
 
@@ -592,7 +596,7 @@ mod tests {
             encryption_key: None,
             keyspace_id: None,
         };
-        let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx);
+        let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx, false);
         let checkpoint_dir = TempDir::new().unwrap();
 
         let mut store =
@@ -807,7 +811,8 @@ mod tests {
             sender,
             states: Arc::new(RwLock::new(LoadTaskStates::default())),
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
-            checkpoint_store: Arc::new(Mutex::new(checkpoint_store)),
+            checkpoint_store: Some(Arc::new(Mutex::new(checkpoint_store))),
+            checkpoint_store_v2: None,
             io_runtime: Arc::new(tokio::runtime::Runtime::new().unwrap()),
         };
         let mut states = scheduler.states.write().unwrap();
@@ -830,7 +835,7 @@ mod tests {
             keyspace_id: None,
         };
 
-        let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
+        let checkpoint = LoadDataCheckpointCtx::new(task_ctx, false);
         let mut store = LocalFileCheckpointStorage::new(checkpoint, checkpoint_dir).unwrap();
         store.flush_checkpoint_ctx().unwrap();
         store

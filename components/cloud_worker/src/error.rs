@@ -36,6 +36,8 @@ pub enum Error {
     SchemaError(String),
     #[error("file corrupted")]
     FileCorrupted,
+    #[error("load data error {0}")]
+    LoadDataError(#[from] load_data::error::Error),
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

@@ -634,6 +634,7 @@ fn init_load_data_config(
 ) -> LoadDataConfig {
     let mut load_data_config = LoadDataConfig::default();
     load_data_config.enable_checkpoint = config.enable_load_data_check_point;
+    load_data_config.enable_checkpoint_v2 = config.enable_load_data_checkpoint_v2;
     load_data_config.checksum_type = config.checksum_type;
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
@@ -771,6 +772,7 @@ pub struct Config {
     pub thread_pool_size_factor: f64,
     pub report_wru: bool,
     pub enable_load_data_check_point: bool,
+    pub enable_load_data_checkpoint_v2: bool,
     pub checksum_type: ChecksumType,
 
     pub txn_chunk_target_block_size: usize,
@@ -831,6 +833,7 @@ impl Default for Config {
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
             enable_load_data_check_point: false,
+            enable_load_data_checkpoint_v2: false,
             checksum_type: ChecksumType::Crc32,
             worker_limiter: WorkerLimiterConfig::default(),
             schema_manager: SchemaManagerConfig::default(),

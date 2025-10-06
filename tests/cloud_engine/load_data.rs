@@ -97,6 +97,7 @@ fn test_load_data() {
         region_size: 16 * 1024,
         coarse_split_size: 128 * 1024,
         enable_checkpoint: false,
+        enable_checkpoint_v2: false,
         rg_config: None,
         checksum_type: ChecksumType::Crc32,
     };
@@ -253,6 +254,7 @@ fn test_load_data_overlap() {
         region_size: 16 * 1024,
         coarse_split_size: 128 * 1024,
         enable_checkpoint: false,
+        enable_checkpoint_v2: false,
         rg_config: None,
         checksum_type: ChecksumType::Crc32,
     };
