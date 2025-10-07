@@ -346,7 +346,7 @@ impl ClusterClient {
         must_wait_result(
             || {
                 block_on(self.pd_client.get_tso()).map_err(|e| {
-                    warn!("get_tso failed: {:?}", e);
+                    warn!("get_ts failed: {:?}", e);
                     e
                 })
             },
