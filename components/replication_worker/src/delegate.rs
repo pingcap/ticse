@@ -209,6 +209,25 @@ impl RegionRequests {
         debug_assert!(old.is_none());
         Ok(init_id)
     }
+
+    pub(crate) fn check_duplicated(
+        &self,
+        request: &cdcpb::ChangeDataRequest,
+        conn_id: ConnId,
+    ) -> Result<()> {
+        let request_id: RequestId = request.get_request_id().into();
+        let request_key = RequestKey::new(conn_id, request_id);
+        if let Some(request_info) = self.inner.get(&request_key) {
+            debug!("duplicated request";
+                "conn" => ?conn_id, "request" => %request_id, "current" => ?request_info.state);
+            Err(Error::DuplicatedRegister {
+                conn_id,
+                request_id,
+            })
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub(crate) enum PendingLock {

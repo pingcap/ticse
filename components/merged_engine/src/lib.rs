@@ -636,8 +636,8 @@ impl MergedEngine {
         for raftdb_path in raftdb_paths {
             let raft_path = Path::new(&raftdb_path);
             // clean up dir
-            if let Err(e) = std::fs::remove_dir_all(&raft_path) {
-                warn!("remove raft path failed: {:?}", e ; "path" => ?raft_path);
+            if let Err(e) = std::fs::remove_dir_all(raft_path) {
+                warn!("remove raft path failed: {:?}", e; "path" => ?raft_path);
             }
         }
         Ok((region_progresses, store_progresses))

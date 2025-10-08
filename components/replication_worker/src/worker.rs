@@ -47,7 +47,7 @@ use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig};
 use tikv_util::{
     box_err, box_try, codec, debug, error, info,
-    mpsc::{Receiver, Sender},
+    mpsc::{Receiver, SendError, Sender},
     thd_name,
     time::Instant,
     trace, warn,
@@ -393,8 +393,14 @@ impl ReplicationWorker {
                 let res = self.handle_register(request, conn_id);
                 self.handle_result(res, "register");
             }
-            CdcMsg::RegisterSpawnHandler(register_handler) => {
-                self.handler_register_spawn_handler(register_handler);
+            CdcMsg::RegisterSpawnHandler {
+                request,
+                conn_id,
+                snap_access,
+            } => {
+                tikv_util::set_current_region(request.region_id);
+                let res = self.handler_register_spawn_handler(request, conn_id, snap_access);
+                self.handle_result(res, "register_spawn_handler");
             }
             CdcMsg::RegisterResult {
                 event,
@@ -559,6 +565,49 @@ impl ReplicationWorker {
             });
         }
 
+        if let Err(err) = delegate.requests.check_duplicated(&request, conn_id) {
+            info!("{} cdc register: ignore duplicated request", tag; "err" => ?err);
+            return Ok(());
+        }
+
+        // Flush observer for region.
+        // Otherwise, the incremental scan may get data duplicated with pending events.
+        self.apply_ctx.flush_observer_region(region_id);
+
+        if let Err(SendError(msg)) = self.tx.send(CdcMsg::RegisterSpawnHandler {
+            request,
+            conn_id,
+            snap_access,
+        }) {
+            let CdcMsg::RegisterSpawnHandler {
+                request, conn_id, ..
+            } = msg
+            else {
+                unreachable!()
+            };
+            self.send_server_is_busy(
+                conn_id,
+                &request,
+                "handle_register: send msg failed".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn handler_register_spawn_handler(
+        &mut self,
+        request: ChangeDataRequest,
+        conn_id: ConnId,
+        snap_access: SnapAccess,
+    ) -> Result<()> {
+        let tag = snap_access.get_tag();
+        let merged_store_id = self.merged_store_id();
+        let region_id = request.region_id;
+        let delegate = self
+            .region_delegates
+            .entry(region_id)
+            .or_insert_with(|| RegionDelegate::new(merged_store_id, region_id));
+
         let init_id = match delegate.requests.add(&request, conn_id) {
             Ok(init_id) => init_id,
             Err(current_state) => {
@@ -571,22 +620,12 @@ impl ReplicationWorker {
             .entry(conn_id)
             .or_default()
             .insert(region_id);
-
-        // Flush observer for region.
-        // Otherwise, the incremental scan may get data duplicated with pending events.
-        self.apply_ctx.flush_observer_region(region_id);
-
-        let register_handler =
+        let mut register_handler =
             RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
-        if let Err(e) = self.tx.send(CdcMsg::RegisterSpawnHandler(register_handler)) {
-            self.send_server_is_busy(conn_id, &request, format!("handle_register failed: {}", e));
-        }
-        Ok(())
-    }
-
-    fn handler_register_spawn_handler(&mut self, mut register_handler: RegisterHandler) {
+        debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
         self.runtime
             .spawn(async move { register_handler.handle_register().await });
+        Ok(())
     }
 
     fn handle_register_result(
