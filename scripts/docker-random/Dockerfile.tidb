@@ -9,8 +9,8 @@ FROM hub-new.pingcap.net/keyspace/pd:${PD_VERSION} as pd
 FROM hub-new.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
 FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 FROM hub-new.pingcap.net/kvaas/ticdc:${TICDC_VERSION} as ticdc
-# Source: pingcap/tidb-tools:latest
-FROM hub-new.pingcap.net/pingcap/tidb-tools/image:v8.5.3 as tidb-tools
+#FROM hub-new.pingcap.net/pingcap/tidb-tools/image:v8.5.3 as tidb-tools
+FROM hub-new.pingcap.net/kvaas/tidb-tools:latest as tidb-tools
 
 # To sync the external images:
 #   1. brew install skopeo (macOS)
