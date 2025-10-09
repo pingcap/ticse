@@ -154,10 +154,9 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction type triggered",
         &["type"]
     ).unwrap();
-    pub static ref ENGINE_COMPACTION_DUPLICATED_CS_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_duplicated_changeset_counter",
-        "Total number of kvengine compaction with a label of duplicated change set",
-        &["type"]
+    pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_duplicated_changeset_counter",
+        "Total number of kvengine duplicated change set",
     ).unwrap();
     pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_compaction_result_counter",

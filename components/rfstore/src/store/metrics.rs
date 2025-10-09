@@ -11,9 +11,4 @@ lazy_static! {
     .unwrap();
     pub static ref IDLE_PEER_COUNT: IntGauge =
         register_int_gauge!("rfstore_idle_peers_count", "The number of idle peers").unwrap();
-    pub static ref STORE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
-        "rfstore_duplicated_change_set_counter",
-        "Counter of rfstore duplicated change set",
-    )
-    .unwrap();
 }

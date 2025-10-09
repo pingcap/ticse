@@ -15,8 +15,8 @@ use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    get_shard_property, set_shard_property, util::PropertiesHelper, FilePrepareType, ShardMeta,
-    ENCRYPTION_KEY, STORAGE_CLASS_KEY,
+    get_shard_property, metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER, set_shard_property,
+    util::PropertiesHelper, FilePrepareType, ShardMeta, ENCRYPTION_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -1954,7 +1954,10 @@ impl<'a> PreprocessRef<'a> {
                 "shard_meta_ver" => shard_meta.ver,
                 "version" => cs.get_shard_ver(),
             );
-        } else if shard_meta.is_duplicated_change_set(&mut cs, self.is_leader) {
+        } else if shard_meta.is_duplicated_change_set(&mut cs) {
+            if self.is_leader {
+                ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
+            }
             rejected = true;
             warn!(
                 "shard meta is duplicated change set";
