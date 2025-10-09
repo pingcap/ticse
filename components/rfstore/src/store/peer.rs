@@ -4070,7 +4070,7 @@ pub struct PreprocessRef<'a> {
 impl<'a> PreprocessRef<'a> {
     pub(crate) fn from_peer(peer: &'a mut Peer) -> PreprocessRef<'a> {
         let raft_hard_state = peer.raft_group.raft.hard_state();
-        let is_leader = peer.raft_group.raft.state == raft::StateRole::Leader;
+        let is_leader = peer.is_leader();
 
         let (
             pb_peer,
