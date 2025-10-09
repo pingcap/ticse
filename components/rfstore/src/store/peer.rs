@@ -1954,7 +1954,7 @@ impl<'a> PreprocessRef<'a> {
                 "shard_meta_ver" => shard_meta.ver,
                 "version" => cs.get_shard_ver(),
             );
-        } else if shard_meta.is_duplicated_change_set(&mut cs) {
+        } else if shard_meta.is_duplicated_change_set(&mut cs, self.is_leader) {
             rejected = true;
             warn!(
                 "shard meta is duplicated change set";
@@ -4054,6 +4054,7 @@ pub struct PreprocessRef<'a> {
     // `raft_hard_state` is not reference as we don't have `raft::Raft` during restore.
     // Note: `raft_hard_state` should be updated before handle every batch of Raft entries.
     pub raft_hard_state: eraftpb::HardState,
+    pub is_leader: bool,
 
     pub preprocessed_index: &'a mut u64,
 
@@ -4069,6 +4070,7 @@ pub struct PreprocessRef<'a> {
 impl<'a> PreprocessRef<'a> {
     pub(crate) fn from_peer(peer: &'a mut Peer) -> PreprocessRef<'a> {
         let raft_hard_state = peer.raft_group.raft.hard_state();
+        let is_leader = peer.raft_group.raft.state == raft::StateRole::Leader;
 
         let (
             pb_peer,
@@ -4105,6 +4107,7 @@ impl<'a> PreprocessRef<'a> {
             shard_meta,
             raft_state,
             raft_hard_state,
+            is_leader,
             preprocessed_index,
             last_committed_split_idx,
             pending_truncate,

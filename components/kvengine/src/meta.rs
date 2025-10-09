@@ -22,6 +22,7 @@ use util::TxnFileRefExt as _;
 use super::*;
 use crate::{
     dfs::FileType,
+    metrics::ENGINE_COMPACTION_DUPLICATED_CS_COUNTER,
     table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
     table_id::{
         get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
@@ -493,7 +494,7 @@ impl ShardMeta {
         false
     }
 
-    pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
+    pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet, is_leader: bool) -> bool {
         // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
         if self.seq >= cs.sequence {
@@ -543,6 +544,11 @@ impl ShardMeta {
                 self.tag(),
                 cs
             );
+            if is_leader {
+                ENGINE_COMPACTION_DUPLICATED_CS_COUNTER
+                    .with_label_values(&["columnar_compaction"])
+                    .inc();
+            }
             return true;
         }
         if cs.has_destroy_range() && self.is_duplicated_table_change(cs.get_destroy_range()) {
@@ -2017,7 +2023,7 @@ mod tests {
 
                     let mut meta = meta.clone();
                     assert_eq!(
-                        meta.is_duplicated_change_set(&mut cs),
+                        meta.is_duplicated_change_set(&mut cs, true),
                         is_duplicated,
                         "case {} cs {:?}",
                         idx,

@@ -149,6 +149,16 @@ lazy_static! {
         "kv_engine_value_cache_hit",
         "Total number of value cache hit",
     ).unwrap();
+    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_trigger_counter",
+        "Total number of kvengine compaction with a label of compaction type triggered",
+        &["type"]
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_DUPLICATED_CS_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_duplicated_changeset_counter",
+        "Total number of kvengine compaction with a label of duplicated change set",
+        &["type"]
+    ).unwrap();
     pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_compaction_result_counter",
         "Total number of kvengine compaction with a label of compaction result",
