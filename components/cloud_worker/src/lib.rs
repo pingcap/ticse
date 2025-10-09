@@ -156,7 +156,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     });
 
     drop(running_ctl);
-    stop_server(ctx, svc_handles);
+    stop_services(ctx, svc_handles);
 }
 
 // `config_file_path`: optional path to the config file which cloud_worker will
@@ -423,7 +423,7 @@ fn start_server_impl(
     (ServerFuture::new(server, cop_server_opt), ctx, svc_handles)
 }
 
-fn stop_server(ctx: Arc<server::Context>, svc_handles: ServiceHandles) {
+fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles) {
     if let Some(rep_scheduler) = &ctx.rep_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
     }
@@ -593,7 +593,7 @@ impl CloudWorker {
     pub fn shutdown(mut self) {
         self.running_ctl.stop();
         if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
-            stop_server(ctx, svc_handles);
+            stop_services(ctx, svc_handles);
         }
         if let Some(handle) = self.server_handle.take() {
             if self.close_tx.send(()).is_err() {
