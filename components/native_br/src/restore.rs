@@ -535,6 +535,7 @@ impl Default for RestoreConfig {
 impl RestoreConfig {
     pub fn default_for_test() -> Self {
         Self {
+            tolerate_err: 1,
             lower_memory: Self::use_lower_memory(),
             ..Default::default()
         }
