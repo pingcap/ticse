@@ -1,10 +1,12 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::time::Duration;
+
 use futures::executor::block_on;
 use pd_client::PdClient;
 use test_cloud_server::{alloc_node_id_vec, ServerCluster};
 use tikv_util::codec::bytes::encode_bytes;
+
 use crate::i_to_key;
 
 #[test]
@@ -24,11 +26,10 @@ fn test_split_regions_exceed_limit() {
             .into_iter()
             .map(|i| encode_bytes(&i_to_key(i)))
             .collect();
-        let err = block_on(pd_client.split_regions(split_keys)).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("number of split keys exceeds limit")
-        );
+        let (region_ids, percent) =
+            block_on(pd_client.split_regions_opt(split_keys, Duration::from_secs(3), 1)).unwrap();
+        assert!(region_ids.is_empty());
+        assert_eq!(percent, 0);
     }
 
     {
@@ -36,7 +37,10 @@ fn test_split_regions_exceed_limit() {
             .into_iter()
             .map(|i| encode_bytes(&i_to_key(i)))
             .collect();
-        block_on(pd_client.split_regions_with_retry(split_keys, Duration::from_secs(60))).unwrap();
+        let region_ids =
+            block_on(pd_client.split_regions_with_retry(split_keys, Duration::from_secs(60)))
+                .unwrap();
+        assert!(!region_ids.is_empty());
     }
 
     cluster.stop();
