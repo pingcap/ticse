@@ -789,6 +789,9 @@ impl Delegate {
             if TxnSource::is_lightning_physical_import(row.txn_source)
                 || TxnSource::is_lossy_ddl_reorg_source_set(row.txn_source)
                 || filter_loop && TxnSource::is_cdc_write_source_set(row.txn_source)
+                // In next-gen, all events become `Committed` as we can always observe the value when committing.
+                // Hence `Prewrite` entries is nolonger needed by the client.
+                || row.get_type() == EventLogType::Prewrite || row.get_type() == EventLogType::Unknown
             {
                 continue;
             }
@@ -907,7 +910,8 @@ impl Delegate {
                 if TxnSource::is_lightning_physical_import(v.txn_source)
                     || TxnSource::is_lossy_ddl_reorg_source_set(v.txn_source)
                     || downstream.filter_loop && TxnSource::is_cdc_write_source_set(v.txn_source)
-                    || /* Ignored Prewrite */ v.r_type == EventLogType::Unknown
+                    // In next-gen, all events become `Committed` as we can always observe the value when committing.
+                    || v.get_type() == EventLogType::Prewrite || v.get_type() == EventLogType::Unknown
                 {
                     continue;
                 }
@@ -1084,6 +1088,14 @@ impl RowsBuilder {
                 // Large-Transaction. Those prewrites are not complete, we must skip them.
                 continue;
             }
+            // defensive assertion for next-gen TiKV: where `Prewrite` and `Commit` are no
+            // longer used and only `Committed`s are sent.
+            assert!(
+                !(row.v.r_type == EventLogType::Committed
+                    && row.v.op_type == EventRowOpType::Put
+                    && row.v.value.is_empty()),
+                "committed put event without value, this can be a bug; row = {row:?}"
+            );
             txns.push(row);
         }
         txns
@@ -1159,7 +1171,7 @@ fn decode_write(
     false
 }
 
-fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, has_value: &mut bool) -> bool {
+fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, _has_value: &mut bool) -> bool {
     let key = Key::from_encoded(key);
     let op_type = match lock.lock_type {
         LockType::Put => EventRowOpType::Put,
@@ -1170,6 +1182,7 @@ fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, has_value: &mut boo
         }
     };
 
+    // We need to fill some metadata used internally in cse-cdc.
     row.start_ts = lock.ts.into_inner();
     row.key = key.into_raw().unwrap();
     row.op_type = op_type as _;
@@ -1202,7 +1215,7 @@ impl Default for ObservedRange {
     fn default() -> Self {
         ObservedRange {
             start_key_encoded: Key::from_raw(&[]),
-            end_key_encoded: Key::from_encoded(vec![]),
+            end_key_encoded: Key::from_encoded_slice(&[]),
             start_key_raw: vec![],
             end_key_raw: vec![],
             all_key_covered: false,
