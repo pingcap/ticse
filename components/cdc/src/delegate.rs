@@ -1214,8 +1214,8 @@ pub struct ObservedRange {
 impl Default for ObservedRange {
     fn default() -> Self {
         ObservedRange {
-            start_key_encoded: Key::from_raw(&[]),
-            end_key_encoded: Key::from_encoded_slice(&[]),
+            start_key_encoded: Key::from_encoded(vec![]),
+            end_key_encoded: Key::from_encoded(vec![]),
             start_key_raw: vec![],
             end_key_raw: vec![],
             all_key_covered: false,
@@ -1599,19 +1599,13 @@ mod tests {
         let mut rows_builder = RowsBuilder::default();
         for k in b'a'..=b'e' {
             let mut put = PutRequest::default();
-            put.key = Key::from_raw(&[k]).into_encoded();
-            put.cf = "lock".to_owned();
-            put.value = Lock::new(
-                LockType::Put,
-                put.key.clone(),
-                1.into(),
-                10,
-                Some(b"test".to_vec()),
-                TimeStamp::zero(),
-                0,
-                TimeStamp::zero(),
-            )
-            .to_bytes();
+            put.key = Key::from_raw(&[k])
+                .append_ts(TimeStamp::new(2))
+                .into_encoded();
+            put.cf = "write".to_owned();
+            put.value = txn_types::Write::new(WriteType::Put, 1.into(), Some(b"test".to_vec()))
+                .as_ref()
+                .to_bytes();
             delegate.sink_txn_put(put, &mut rows_builder).unwrap();
         }
         assert_eq!(rows_builder.txns_by_key.len(), 5);
@@ -1660,23 +1654,16 @@ mod tests {
         let mut rows_builder = RowsBuilder::default();
         for k in b'a'..=b'e' {
             let mut put = PutRequest::default();
-            put.key = Key::from_raw(&[k]).into_encoded();
-            put.cf = "lock".to_owned();
-            let mut lock = Lock::new(
-                LockType::Put,
-                put.key.clone(),
-                1.into(),
-                10,
-                Some(b"test".to_vec()),
-                TimeStamp::zero(),
-                0,
-                TimeStamp::zero(),
-            );
+            put.key = Key::from_raw(&[k])
+                .append_ts(TimeStamp::new(2))
+                .into_encoded();
+            put.cf = "write".to_owned();
+            let mut write = txn_types::Write::new(WriteType::Put, 1.into(), Some(b"test".to_vec()));
             // Only the key `a` is a normal write.
             if k != b'a' {
-                lock = lock.set_txn_source(txn_source.into());
+                write = write.set_txn_source(txn_source.into());
             }
-            put.value = lock.to_bytes();
+            put.value = write.as_ref().to_bytes();
             delegate.sink_txn_put(put, &mut rows_builder).unwrap();
         }
         assert_eq!(rows_builder.txns_by_key.len(), 5);
