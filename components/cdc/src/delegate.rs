@@ -1202,7 +1202,7 @@ impl Default for ObservedRange {
     fn default() -> Self {
         ObservedRange {
             start_key_encoded: Key::from_raw(&[]),
-            end_key_encoded: Key::from_raw(&[]),
+            end_key_encoded: Key::from_encoded(vec![]),
             start_key_raw: vec![],
             end_key_raw: vec![],
             all_key_covered: false,
