@@ -370,6 +370,7 @@ pub struct ShardStats {
     pub columnar_tables: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub vector_indexes: VectorIndexStats,
+    pub encryption: bool,
 }
 
 impl ShardStats {
@@ -810,6 +811,7 @@ impl super::Shard {
             columnar_tables,
             columnar_levels,
             vector_indexes,
+            encryption: self.is_encrypted(),
         }
     }
 

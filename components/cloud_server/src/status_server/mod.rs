@@ -17,7 +17,7 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
@@ -40,7 +40,7 @@ use hyper::{
 use kvengine::{
     dfs::{DFSConfig, FileType},
     table::{BoundedDataSet, InnerKey},
-    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
+    IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
@@ -206,6 +206,7 @@ impl StatusServer {
         index: u64,
         term: u64,
         inner_key_off: u32,
+        prop_encryption_val: Option<&Bytes>,
     ) -> Result<kvenginepb::ChangeSet> {
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
@@ -233,6 +234,11 @@ impl StatusServer {
         props.set_shard_id(region_id);
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(term.to_le_bytes().to_vec());
+        if let Some(prop_encryption_val) = prop_encryption_val {
+            props.mut_keys().push(ENCRYPTION_KEY.to_string());
+            props.mut_values().push(prop_encryption_val.to_vec());
+        }
+
         let cs_val = cs.write_to_bytes().unwrap();
         write_engine_meta_bytes(wb, peer_id, region_id, &cs_val);
         Ok(cs)
@@ -1130,6 +1136,23 @@ impl StatusServer {
             return Ok(bad_request_resp("query parameters invalid"));
         };
 
+        let recover_encryption_key_from_region: Option<u64> = query_pairs
+            .get("recover_encryption_key_from")
+            .and_then(|s| u64::from_str(s).ok());
+        let prop_encryption_val = if let Some(from_region) = recover_encryption_key_from_region {
+            let Some(shard) = engine.get_shard(from_region) else {
+                let msg = format!("recover_encryption_key_from region({from_region}) not found");
+                return Ok(bad_request_resp(&msg));
+            };
+            let Some(prop_val) = shard.get_property(ENCRYPTION_KEY) else {
+                let msg = format!("region {from_region} is not encrypted");
+                return Ok(bad_request_resp(&msg));
+            };
+            Some(prop_val)
+        } else {
+            None
+        };
+
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
         for (peer_id, region_id, region_version) in target_regions {
@@ -1197,6 +1220,7 @@ impl StatusServer {
                 last_index,
                 term,
                 inner_key_off,
+                prop_encryption_val.as_ref(),
             ) {
                 Ok(cs) => {
                     info!(
