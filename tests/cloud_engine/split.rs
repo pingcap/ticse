@@ -23,7 +23,6 @@ fn test_split_regions_exceed_limit() {
 
     {
         let split_keys: Vec<Vec<u8>> = (0..=SPLIT_REGION_MAX_KEYS)
-            .into_iter()
             .map(|i| encode_bytes(&i_to_key(i)))
             .collect();
         let (region_ids, percent) =
@@ -34,7 +33,6 @@ fn test_split_regions_exceed_limit() {
 
     {
         let split_keys: Vec<Vec<u8>> = (0..SPLIT_REGION_MAX_KEYS)
-            .into_iter()
             .map(|i| encode_bytes(&i_to_key(i)))
             .collect();
         let region_ids =
