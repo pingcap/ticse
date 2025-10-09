@@ -58,7 +58,7 @@ use slog_global::{error, info, warn};
 use tikv::config::MemoryConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    memory::MemoryLimiter,
+    memory::SimpleLimiter,
     quota_limiter::QuotaLimiter,
     sys::{record_global_memory_usage, SysQuota},
     time::Instant,
@@ -283,7 +283,7 @@ fn start_server_impl(
     let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
 
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
-    let memory_limiter = MemoryLimiter::new(
+    let memory_limiter = SimpleLimiter::new(
         memory_upper_threshold,
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );

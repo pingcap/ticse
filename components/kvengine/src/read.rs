@@ -19,7 +19,7 @@ use protobuf::Message;
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
-    memory::{MemoryLimiter, MemoryLimiterGuard},
+    memory::{SimpleLimiter, SimpleLimiterGuard},
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use txn_types::Lock;
@@ -155,8 +155,8 @@ impl SnapAccess {
         ctx: &SnapCtx,
         mem_table_data: &[u8],
         snapshot: &[u8],
-        memory_limiter: MemoryLimiter,
-    ) -> Result<(Self, MemoryLimiterGuard)> {
+        memory_limiter: SimpleLimiter,
+    ) -> Result<(Self, SimpleLimiterGuard)> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
         if !change_set.has_snapshot() {
@@ -2191,7 +2191,7 @@ mod tests {
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
-    use tikv_util::memory::MemoryLimiter;
+    use tikv_util::memory::SimpleLimiter;
 
     use crate::{
         apply::create_snapshot_tables,

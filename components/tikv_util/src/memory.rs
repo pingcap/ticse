@@ -73,22 +73,22 @@ impl HeapSize for RaftCmdRequest {
 }
 
 #[derive(Clone)]
-pub struct MemoryLimiter {
+pub struct SimpleLimiter {
     cap: u64,
     used: Arc<AtomicU64>,
     metric: Option<prometheus::IntGauge>,
 }
 
-impl fmt::Debug for MemoryLimiter {
+impl fmt::Debug for SimpleLimiter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MemoryLimiter")
+        f.debug_struct("SimpleLimiter")
             .field("cap", &self.cap)
             .field("used", &self.used())
             .finish()
     }
 }
 
-impl MemoryLimiter {
+impl SimpleLimiter {
     pub fn new(cap: u64, metric: Option<prometheus::IntGauge>) -> Self {
         Self {
             cap,
@@ -97,7 +97,7 @@ impl MemoryLimiter {
         }
     }
 
-    pub fn acquire(&self, request: u64) -> Result<MemoryLimiterGuard, u64 /* exceeded size */> {
+    pub fn acquire(&self, request: u64) -> Result<SimpleLimiterGuard, u64 /* exceeded size */> {
         if request > self.cap {
             return Err(request - self.cap);
         }
@@ -110,7 +110,7 @@ impl MemoryLimiter {
             }
             self.set_metric(after);
         }
-        Ok(MemoryLimiterGuard {
+        Ok(SimpleLimiterGuard {
             limiter: self.clone(),
             request,
         })
@@ -144,12 +144,12 @@ impl MemoryLimiter {
     }
 }
 
-pub struct MemoryLimiterGuard {
-    limiter: MemoryLimiter,
+pub struct SimpleLimiterGuard {
+    limiter: SimpleLimiter,
     request: u64,
 }
 
-impl Drop for MemoryLimiterGuard {
+impl Drop for SimpleLimiterGuard {
     fn drop(&mut self) {
         self.limiter.release(self.request, true);
     }
@@ -160,9 +160,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_memory_limiter() {
+    fn test_simple_limiter() {
         let cap = 1024;
-        let limiter = MemoryLimiter::new(cap, None);
+        let limiter = SimpleLimiter::new(cap, None);
         assert_eq!(limiter.used(), 0);
         assert_eq!(limiter.cap, cap);
 

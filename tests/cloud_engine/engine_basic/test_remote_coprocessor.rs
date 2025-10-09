@@ -44,7 +44,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     deadline::Deadline,
     info,
-    memory::MemoryLimiter,
+    memory::SimpleLimiter,
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
@@ -2404,7 +2404,7 @@ pub(crate) struct DagTest<'a> {
     pub client: ClusterClient,
     pub ctx: DagTestContext,
     snap_ctx: SnapCtx,
-    mem_limiter: MemoryLimiter,
+    mem_limiter: SimpleLimiter,
 }
 
 impl<'a> DagTest<'a> {
@@ -2457,7 +2457,7 @@ impl<'a> DagTest<'a> {
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
         };
-        let mem_limiter = MemoryLimiter::new(u64::MAX, None);
+        let mem_limiter = SimpleLimiter::new(u64::MAX, None);
 
         Self {
             table,

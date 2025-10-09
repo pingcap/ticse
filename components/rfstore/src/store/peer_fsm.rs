@@ -40,6 +40,7 @@ use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info,
+    memory::SimpleLimiterGuard,
     store::{find_peer, is_learner, region_on_same_stores},
     time::duration_to_sec,
     trace, warn,
@@ -1402,19 +1403,26 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         source: &str,
     ) {
-        if let Err(e) = self.validate_split_region(&region_epoch, &split_keys) {
-            info!(
-                "prepare split error";
-                "tag" => self.peer.tag(),
-                "peer_id" => self.fsm.peer_id(),
-                "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
-                "source" => source,
-                "error" => ?e,
-            );
-            let (resp, key_errs) = new_with_key_error(e);
-            cb.invoke_with_response_ext(resp, key_errs);
-            return;
-        }
+        let split_keys_guard = match self.validate_split_region(&region_epoch, &split_keys) {
+            Ok(split_keys_guard) => split_keys_guard,
+            Err(e) => {
+                info!(
+                    "prepare split error";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
+                    "source" => source,
+                    "error" => ?e,
+                );
+                let (resp, key_errs) = new_with_key_error(e);
+                cb.invoke_with_response_ext(resp, key_errs);
+                return;
+            }
+        };
+        let cb_with_guard = Callback::write(Box::new(|resp| {
+            drop(split_keys_guard);
+            cb.invoke_with_response(resp.response);
+        }));
         info!(
             "on split";
             "tag" => self.peer.tag(),
@@ -1427,7 +1435,7 @@ impl<'a> PeerMsgHandler<'a> {
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
-            callback: cb,
+            callback: cb_with_guard,
         };
         self.ctx.global.pd_scheduler.schedule(task).unwrap();
     }
@@ -1436,7 +1444,7 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         epoch: &metapb::RegionEpoch,
         split_keys: &[Vec<u8>],
-    ) -> Result<()> {
+    ) -> Result<SimpleLimiterGuard /* split_keys_guard */> {
         let tag = self.peer.tag();
         if split_keys.is_empty() {
             error!(
@@ -1446,13 +1454,22 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return Err(box_err!("{} no split key is specified.", tag));
         }
-        if split_keys.len() > self.ctx.cfg.split_region_max_keys {
-            error!(
-                "number of split keys exceeds limit";
-                "tag" => tag,
-            );
-            return Err(box_err!("{} number of split keys exceeds limit", tag));
-        }
+        let split_keys_guard = match self
+            .ctx
+            .global
+            .split_keys_limiter
+            .acquire(split_keys.len() as u64)
+        {
+            Ok(split_keys_guard) => split_keys_guard,
+            Err(exceeded_count) => {
+                error!(
+                    "number of split keys exceeds limit";
+                    "tag" => tag,
+                    "exceeded" => exceeded_count,
+                );
+                return Err(box_err!("{} number of split keys exceeds limit", tag));
+            }
+        };
         for key in split_keys {
             if key.is_empty() {
                 error!(
@@ -1531,7 +1548,7 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
 
-        Ok(())
+        Ok(split_keys_guard)
     }
 
     fn on_delete_prefix(&mut self, region_version: u64, prefix: Vec<u8>, callback: Callback) {

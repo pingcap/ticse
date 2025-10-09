@@ -35,7 +35,7 @@ use protobuf::Message;
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::codec::table::{decode_common_handle, decode_int_handle, decode_table_id};
 use tikv_util::{
-    config::AbsoluteOrPercentSize, error, info, memory::MemoryLimiter, worker_pool::WorkerPool,
+    config::AbsoluteOrPercentSize, error, info, memory::SimpleLimiter, worker_pool::WorkerPool,
 };
 use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Semaphore};
 const CHECK_RESULT_FILE: &str = "check_columnar_result.txt";
@@ -353,7 +353,7 @@ async fn request_snapshot_from_shard(
     stores: &[Store],
     check_type: &str,
 ) -> Result<SnapAccess, String> {
-    let memory_limiter = MemoryLimiter::new(u64::MAX, None);
+    let memory_limiter = SimpleLimiter::new(u64::MAX, None);
     let Some(leader_store_id) = get_leader_store(ctx.pd.clone(), shard.id).await else {
         return Err(format!(
             "get leader store failed for shard {}:{}, ignore, region has no leader",

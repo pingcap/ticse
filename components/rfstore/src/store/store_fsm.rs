@@ -45,6 +45,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::VersionTrack,
     debug, error, info,
+    memory::SimpleLimiter,
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
     sys::thread::StdThreadBuildWrapper,
@@ -148,6 +149,7 @@ impl RaftBatchSystem {
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
+        let split_keys_limiter = SimpleLimiter::new(cfg.value().split_region_max_keys as u64, None);
         let ctx = GlobalContext {
             cfg,
             engines,
@@ -164,6 +166,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            split_keys_limiter,
         };
         let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
         let readers = store_meta.readers.pin();
@@ -585,6 +588,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) split_keys_limiter: SimpleLimiter,
 }
 
 pub(crate) struct RaftContext {

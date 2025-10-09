@@ -43,7 +43,7 @@ use tidb_query_datatype::{
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2,
     VECTOR_INDEX_TYPE_VECTOR32_HNSW,
 };
-use tikv_util::memory::MemoryLimiter;
+use tikv_util::memory::SimpleLimiter;
 use tipb::{AnnQueryInfo, ColumnInfo};
 use txn_types::Key;
 
@@ -247,7 +247,7 @@ fn test_build_vector_index() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
-    let mem_limiter = MemoryLimiter::new(u64::MAX, None);
+    let mem_limiter = SimpleLimiter::new(u64::MAX, None);
     let remote_snap = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
