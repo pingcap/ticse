@@ -402,12 +402,11 @@ impl<'a> PrewriteMutation<'a> {
         need_load_data: bool,
     ) -> Result<LastWrite> {
         // Check EXTRA_CF first
-        let cloud_reader = &mut reader.cloud_reader;
         // Determine the threshold for newer conflict checking
         let max_allowed_write = Some(self.determine_conflict_check_params().0);
 
         find_extra_cf_conflict(
-            cloud_reader,
+            &mut reader.cloud_reader,
             &self.key,
             self.txn_props.start_ts,
             max_allowed_write,
@@ -484,8 +483,7 @@ impl<'a> PrewriteMutation<'a> {
     ) -> Result<()> {
         let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
-        let cloud_reader = &mut reader.cloud_reader;
-        if let Some((commit_ts, write)) = cloud_reader
+        if let Some((commit_ts, write)) = reader.cloud_reader
             .get_newer_from_write_cf(&self.key, check_ts)
             .await?
         {
@@ -924,10 +922,9 @@ async fn amend_pessimistic_lock<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
 ) -> Result<()> {
     // Check EXTRA CF
-    let cloud_reader = &mut reader.cloud_reader;
     // For amend, any LOCK with commit_ts >= start_ts means the pessimistic lock was
     // lost Check both self-rollback and newer LOCK records in a single scan
-    if let Some(user_meta) = cloud_reader.find_extra_cf_conflict_record(
+    if let Some(user_meta) = reader.cloud_reader.find_extra_cf_conflict_record(
         &mutation.key,
         Some(mutation.txn_props.start_ts),
         Some(mutation.txn_props.start_ts), // Any LOCK > start_ts is a conflict
