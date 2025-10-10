@@ -10,7 +10,7 @@ use std::{
     collections::{
         hash_map::Entry as HashMapEntry, HashMap as StdHashMap, HashSet as StdHashSet, VecDeque,
     },
-    fmt, fs, mem, ops,
+    fmt, fs, io, mem, ops,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -49,6 +49,7 @@ use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
+    box_try,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     debug, error, info, mpsc, warn,
 };
@@ -57,6 +58,22 @@ use crate::{
     manifest::{Manifest, UncommittedEntries},
     preprocessor::Preprocessor,
 };
+
+macro_rules! try_force_stop {
+    ($self:ident, $expr:expr) => {{
+        #[cfg(feature = "testexport")]
+        if $self.ctx.force_stop.get() {
+            info!("merged engine force stopped");
+            return $expr;
+        }
+    }};
+}
+
+macro_rules! try_force_stop_err {
+    ($self:ident) => {{
+        try_force_stop!($self, Err(Error::ForceStopped));
+    }};
+}
 
 // The quorum size when replicas number is 3.
 // Used to check whether the Raft log is committed.
@@ -70,6 +87,9 @@ pub struct MergedEngineContext {
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
     pub security_config: Arc<SecurityConfig>,
+
+    #[allow(dead_code)]
+    pub force_stop: ForceStop, // For test purpose.
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -626,6 +646,8 @@ impl MergedEngine {
         let raft_db_path = Path::new(&store_config.raft_store.raftdb_path);
         let data_dir = Path::new(&store_config.storage.data_dir);
         let rf_engine = RfEngine::open(raft_db_path, &store_config.rfengine, Some(data_dir), None)?;
+        let cache_dir = store_path.join("cache");
+        box_try!(fs::create_dir_all(&cache_dir));
         let ctx = ReplayWalLogsContext {
             pd_client: ctx.pd.clone(),
             dfs: ctx.fs.clone(),
@@ -635,6 +657,7 @@ impl MergedEngine {
             complete_wal_chunks: false,
             full_restore: false,
             fetch_wal_timeout: ctx.config.timeout_fetch_wal.0,
+            cache_dir: Some(cache_dir),
         };
         let tag = &format!("merged_{}", store_id);
         replay_wal_logs_from_backup(tag, &ctx, rlog_files.snap_epoch)?;
@@ -727,32 +750,33 @@ impl MergedEngine {
         regions
     }
 
-    pub fn update_wal(
+    pub fn update_wal<R: io::Read>(
         &mut self,
         store_id: u64,
         epoch_id: u32,
-        offset: u64,
-        data: Bytes,
+        start_off: u64,
+        end_off: u64,
+        reader: R,
     ) -> Result<()> {
-        let cur_offset = if let Some(store_progress) = self.manifest.store_progresses.get(&store_id)
-        {
-            if store_progress.epoch != epoch_id || store_progress.offset != offset {
-                return Err(Error::StoreProgressMismatch(format!(
-                    "store {} expect ({}, {}), got ({}, {}), wal_len: {}",
+        if let Some(store_progress) = self.manifest.store_progresses.get(&store_id) {
+            if store_progress.epoch != epoch_id || store_progress.offset != start_off {
+                let err_msg = format!(
+                    "store {} expect ({}, {}), got ({}, {}), end_off: {}",
                     store_id,
                     epoch_id,
-                    offset,
+                    start_off,
                     store_progress.epoch,
                     store_progress.offset,
-                    data.len(),
-                )));
+                    end_off,
+                );
+                error!("{}", &err_msg);
+                debug_assert!(false);
+                return Err(Error::StoreProgressMismatch(err_msg));
             }
-            store_progress.offset
         } else {
             return Err(Error::StoreProgressNotFound(store_id));
         };
-        let new_offset = cur_offset + data.len() as u64;
-        let mut wal_iterator = WalIterator::new_from_chunks(data, epoch_id, offset);
+        let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
@@ -811,7 +835,7 @@ impl MergedEngine {
             }
         }
         self.manifest
-            .update_store_progress(store_id, epoch_id, new_offset);
+            .update_store_progress(store_id, epoch_id, end_off);
         Ok(())
     }
 
@@ -862,15 +886,30 @@ impl MergedEngine {
             destroyed_regions: HashSet::default(),
         };
         let updated_regions: Vec<u64> = self.updated_regions.drain().collect();
-        self.sync_merged_for_regions(&mut ctx, &updated_regions)?;
-        self.handle_prepared_msgs(&mut ctx);
+        self.sync_merged_with_ctx(&mut ctx, updated_regions)
+            .map_err(|e| {
+                debug!("sync_merged: clear context on error: {:?}", ctx; "err" => ?e);
+                ctx.clear();
+                e
+            })
+    }
+
+    fn sync_merged_with_ctx(
+        &mut self,
+        ctx: &mut SyncRegionsContext<'_>,
+        updated_regions: Vec<u64>,
+    ) -> Result<()> {
+        self.sync_merged_for_regions(ctx, &updated_regions)?;
+        self.handle_prepared_msgs(ctx);
         self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
-        self.destroy_regions(&mut ctx);
+        self.destroy_regions(ctx);
         if !ctx.raft_wb.is_empty() {
+            try_force_stop_err!(self);
             self.raft.write(mem::take(ctx.raft_wb))?;
         }
         self.manifest
             .update_region_progresses(&self.region_progresses);
+        try_force_stop_err!(self);
         self.manifest.persist()?;
         Ok(())
     }
@@ -887,6 +926,7 @@ impl MergedEngine {
         let mut merged_wb_estimated_size = 0;
         let mut finished_regions = HashSet::default();
         while let Some(updated_region) = update_queue.pop_front() {
+            try_force_stop_err!(self);
             tikv_util::set_current_region(updated_region);
             match self.sync_region(
                 ctx,
@@ -958,6 +998,7 @@ impl MergedEngine {
         let mut res = SyncRegionResult::Finished;
         // preprocess entries.
         for log_index in low..high {
+            try_force_stop_err!(self);
             let mut entry = progress
                 .entries
                 .get(&log_index)
@@ -1064,6 +1105,7 @@ impl MergedEngine {
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
         // We keep waiting for paused region because later region may depend on it.
         while applier.is_paused() {
+            try_force_stop_err!(self);
             let msgs = if let Some(msgs) = ctx.prepared_msgs.remove(&updated_region) {
                 // received by previous region, handle it now.
                 msgs
@@ -1235,6 +1277,24 @@ impl SyncRegionsContext<'_> {
     fn skip_apply(&mut self) {
         self.apply_msgs.clear();
     }
+
+    fn clear(&mut self) {
+        self.apply_msgs.clear();
+        self.prepared_msgs.clear();
+        self.destroyed_regions.clear();
+        self.raft_wb.reset();
+    }
+}
+
+impl fmt::Debug for SyncRegionsContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncRegionsContext")
+            .field("apply_msgs", &self.apply_msgs.len())
+            .field("prepared_msgs", &self.prepared_msgs.len())
+            .field("destroyed_regions", &self.destroyed_regions.len())
+            .field("raft_wb", &self.raft_wb.len())
+            .finish()
+    }
 }
 
 fn update_peer_state(
@@ -1312,6 +1372,7 @@ fn merged_region_meta(origin_region: &metapb::Region, store_id: u64) -> metapb::
     merged_peer.set_store_id(store_id);
     let mut merged_region = origin_region.clone();
     merged_region.set_peers(vec![merged_peer].into());
+    merged_region.mut_region_epoch().set_conf_ver(1);
     merged_region
 }
 
@@ -1370,3 +1431,23 @@ impl RaftLogOpWithCounter {
 fn get_keyspace_id_of_snapshot(snap: &kvenginepb::Snapshot) -> u32 {
     ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default()
 }
+
+#[cfg(feature = "testexport")]
+#[derive(Default, Clone)]
+pub struct ForceStop(Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(feature = "testexport")]
+impl ForceStop {
+    pub fn set(&self) {
+        use std::sync::atomic::Ordering;
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(feature = "testexport"))]
+pub type ForceStop = ();

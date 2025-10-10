@@ -253,7 +253,7 @@ impl super::Engine {
         );
         shard_ids.iter().for_each(|shard_id| {
             if let Some(shard) = self.get_shard(*shard_id) {
-                if shard.overlap_bound(table_bound) {
+                if shard.keyspace_id == keyspace_id && shard.overlap_bound(table_bound) {
                     if shard.has_columnar_table(table_id) {
                         ready += 1;
                     }
@@ -365,6 +365,7 @@ pub struct ShardStats {
     pub schema_version: i64,
     pub schema_restore_version: u64,
     pub columnar_tables: usize,
+    pub unconverted_l0_count: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub vector_indexes: VectorIndexStats,
 }
@@ -403,7 +404,7 @@ impl ShardStats {
     }
 }
 
-#[derive(Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ShardStatsLite {
@@ -753,6 +754,7 @@ impl super::Shard {
         let schema_version = data.schema_version;
         let schema_restore_version = data.restore_version;
         let columnar_tables = data.columnar_table_ids.len();
+        let unconverted_l0_count = data.col_levels.unconverted_l0s.len();
         let mut columnar_levels = vec![ColumnarLevelStats::default(); COLUMNAR_LEVELS];
         for (i, l) in data.col_levels.levels.iter().enumerate() {
             columnar_levels[i].num_files = l.files.len();
@@ -825,6 +827,7 @@ impl super::Shard {
             schema_version,
             schema_restore_version,
             columnar_tables,
+            unconverted_l0_count,
             columnar_levels,
             vector_indexes,
         }

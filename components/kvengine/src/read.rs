@@ -32,8 +32,9 @@ use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
-            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
+            filter::TableScanCtx, ColumnarConcatReader, ColumnarFile, ColumnarMergeReader,
+            ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
+            HANDLE_COL_ID,
         },
         fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
@@ -820,6 +821,20 @@ impl SnapAccessCore {
         self.meta_seq
     }
 
+    pub fn get_columnar_levels(&self) -> Vec<(ColumnarFile, usize)> {
+        self.data
+            .col_levels
+            .levels
+            .iter()
+            .flat_map(|l| {
+                l.files
+                    .iter()
+                    .map(|f| (f.clone(), l.level))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     // Sync only.
     pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
         self.check_sync(cf);
@@ -1422,6 +1437,69 @@ impl SnapAccessCore {
             None,
         );
         Some(Schema::new(schema_buf))
+    }
+
+    pub fn new_columnar_mvcc_reader_from_row(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        read_ts: u64,
+    ) -> Option<ColumnarMvccReader> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return None;
+        };
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for mem in &self.data.mem_tbls {
+            let skl = mem.get_cf(WRITE_CF);
+            if !skl.is_empty() {
+                let iter = skl.new_iterator(false);
+                let row_reader = ColumnarRowTableReader::new(
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                let iter = l0_write.new_iterator(false, false);
+                let row_reader = ColumnarRowTableReader::new(
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        self.data.for_each_level(|cf, lh| {
+            if cf != WRITE_CF {
+                return false;
+            }
+            for tbl in lh.tables.iter() {
+                let iter = tbl.new_iterator(false, false);
+                let row_reader = ColumnarRowTableReader::new(
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+            false
+        });
+
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        Some(ColumnarMvccReader::new(
+            Box::new(merge_reader),
+            &schema,
+            read_ts,
+        ))
     }
 
     /// `new_columnar_mvcc_reader` will try to construct a reader in columnar

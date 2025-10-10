@@ -47,6 +47,7 @@ use tokio::sync::mpsc;
 use crate::{
     dfs,
     dfs::FileType,
+    metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
     table::{
         blobtable::{
             blobtable::BlobTable,
@@ -607,25 +608,65 @@ impl Engine {
             FallbackLocalCompactorDisabled
         )));
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 { .. }) => self.trigger_l0_compaction(&shard).await,
+            Some(CompactionPriority::L0 { .. }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["l0"])
+                    .inc();
+                self.trigger_l0_compaction(&shard).await
+            }
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["l1_plus"])
+                    .inc();
                 self.trigger_l1_plus_compaction(&shard, cf, level).await
             }
             Some(CompactionPriority::Major { is_manual, .. }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["major"])
+                    .inc();
                 self.trigger_major_compaction(&shard, is_manual).await
             }
-            Some(CompactionPriority::DestroyRange) => self.destroy_range(&shard).await.transpose(),
-            Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).await.transpose(),
+            Some(CompactionPriority::DestroyRange) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["destroy_range"])
+                    .inc();
+                self.destroy_range(&shard).await.transpose()
+            }
+            Some(CompactionPriority::TruncateTs) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["truncate_ts"])
+                    .inc();
+                self.truncate_ts(&shard).await.transpose()
+            }
             Some(CompactionPriority::TrimOverBound) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["trim_over_bound"])
+                    .inc();
                 self.trim_over_bound(&shard).await.transpose()
             }
-            Some(CompactionPriority::GcLockFile) => self.trigger_gc_lock_file(&shard).transpose(),
+            Some(CompactionPriority::GcLockFile) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["gc_lock_file"])
+                    .inc();
+                self.trigger_gc_lock_file(&shard).transpose()
+            }
             Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
-            Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard).await,
+            Some(CompactionPriority::L0ToColumnar) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["l0_to_columnar"])
+                    .inc();
+                self.trigger_l0_to_columnar(&shard).await
+            }
             Some(CompactionPriority::ColumnarL0 { .. }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["columnar_l0"])
+                    .inc();
                 self.trigger_columnar_l0_compaction(&shard).await
             }
             Some(CompactionPriority::ColumnarL1 { .. }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["columnar_l1"])
+                    .inc();
                 self.trigger_columnar_l1_compaction(&shard).await
             }
             Some(CompactionPriority::ColumnarMajor {
@@ -635,9 +676,15 @@ impl Engine {
                 schema_version,
             }) => {
                 if is_manual {
+                    ENGINE_COMPACTION_TRIGGER_COUNTER
+                        .with_label_values(&["columnar_major_from_col"])
+                        .inc();
                     self.trigger_columnar_major_compaction_from_col(&shard, schema_version)
                         .await
                 } else {
+                    ENGINE_COMPACTION_TRIGGER_COUNTER
+                        .with_label_values(&["columnar_major_from_sst"])
+                        .inc();
                     self.trigger_columnar_major_compaction_from_sst(
                         &shard,
                         (table_ids_to_add, table_ids_to_clear),
@@ -647,6 +694,9 @@ impl Engine {
                 }
             }
             Some(CompactionPriority::ColumnarClear) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["columnar_clear"])
+                    .inc();
                 self.trigger_remove_columnar_compaction(&shard).await
             }
             Some(CompactionPriority::UpdateVectorIndex {
@@ -656,6 +706,9 @@ impl Engine {
                 rebuild,
                 ..
             }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&["update_vector_index"])
+                    .inc();
                 self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild)
                     .await
             }
@@ -1134,13 +1187,15 @@ impl Engine {
                 .alloc_id_async(over_bounds.len())
                 .await
                 .unwrap();
+            let mut columnar_table_ids = meta.columnar_table_ids.clone();
+            columnar_table_ids.sort();
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: over_bounds,
                 col_file_ids: col_over_bounds,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: Some(meta.schema.file_id()),
-                columnar_table_ids: meta.columnar_table_ids.clone(),
+                columnar_table_ids,
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -1772,6 +1827,7 @@ impl Engine {
             total_size += l0.size();
         }
         let num_l0s = source_row_tables.len();
+        // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let columnar_compaction = ColumnarCompaction {
             level: 0,
@@ -2008,6 +2064,7 @@ impl Engine {
                 total_size += file.get_file().size();
             }
         }
+        // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         if all_columnar_ids.is_empty() {
             info!(
@@ -2085,6 +2142,7 @@ impl Engine {
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files)
             .await;
+        // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let col_compaction = ColumnarCompaction {
             level: 0,
@@ -2175,6 +2233,7 @@ impl Engine {
         )
         .await;
         let schema_file_id = schema_file.get_file_id();
+        // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let columnar_compaction = ColumnarCompaction {
             level,
@@ -2696,7 +2755,8 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         }) => match spec {
             InPlaceCompaction::DestroyRange(del_prefix) => {
                 let row_tb = if !file_ids.is_empty() {
-                    compact_destroy_range(ctx, *block_size, file_ids, del_prefix).await?
+                    compact_destroy_range(ctx, *block_size, file_ids, &mut id_allocator, del_prefix)
+                        .await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2718,7 +2778,7 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             }
             InPlaceCompaction::TrimOverBound => {
                 let row_tb = if !file_ids.is_empty() {
-                    compact_trim_over_bound(ctx, *block_size, file_ids).await?
+                    compact_trim_over_bound(ctx, *block_size, file_ids, &mut id_allocator).await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2739,7 +2799,8 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             }
             InPlaceCompaction::TruncateTs(truncate_ts) => {
                 let row_tb = if !file_ids.is_empty() {
-                    compact_truncate_ts(ctx, *block_size, file_ids, *truncate_ts).await?
+                    compact_truncate_ts(ctx, *block_size, file_ids, &mut id_allocator, *truncate_ts)
+                        .await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2795,6 +2856,7 @@ async fn compact_destroy_range(
     ctx: &CompactionCtx,
     block_size: usize,
     files: &[(u64, u32, i32)],
+    id_allocator: &mut LocalIdAllocator,
     del_prefix: &[u8],
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
@@ -2822,7 +2884,8 @@ async fn compact_destroy_range(
     let mut creates = vec![];
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.keyspace_id());
     let mut tasks = Vec::with_capacity(req.file_ids.len());
-    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+    for &(id, level, cf) in files.iter() {
+        let new_id = id_allocator.alloc_id().await;
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -2983,21 +3046,16 @@ async fn compact_destroy_range_for_columnar(
     let (tx, mut rx) = mpsc::channel(req.file_ids.len());
     let mut cnt = 0;
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file = ColumnarFile::open(file, None).unwrap();
-        let overlap_tables = schema_file
-            .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
         deletes.push(delete);
-        // TODO: disable fallback to overlap_tables after tikv-worker upgraded.
-        let columnar_table_ids = if !columnar_table_ids.is_empty() {
-            columnar_table_ids
-        } else {
-            overlap_tables.as_slice()
-        };
         if columnar_table_ids.is_empty() {
             continue;
         }
@@ -3006,7 +3064,7 @@ async fn compact_destroy_range_for_columnar(
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
-        for &table_id in columnar_table_ids {
+        for &table_id in &columnar_table_ids {
             let table_row_key_prefix = [
                 api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
                 encode_row_key(table_id, 0),
@@ -3071,6 +3129,7 @@ async fn compact_truncate_ts(
     ctx: &CompactionCtx,
     block_size: usize,
     files: &[(u64, u32, i32)],
+    id_allocator: &mut LocalIdAllocator,
     truncate_ts: u64,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
@@ -3096,7 +3155,8 @@ async fn compact_truncate_ts(
     let mut deletes = vec![];
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
-    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+    for &(id, level, cf) in files.iter() {
+        let new_id = id_allocator.alloc_id().await;
         let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -3246,22 +3306,17 @@ async fn compact_truncate_ts_for_columnar(
     let mut creates = vec![];
     let (tx, mut rx) = mpsc::channel(req.file_ids.len());
     let mut cnt = 0;
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file = ColumnarFile::open(file, None).unwrap();
-        let overlap_tables = schema_file
-            .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
         deletes.push(delete);
 
-        // TODO: disable fallback to overlap_tables after tikv-worker upgraded.
-        let columnar_table_ids = if !columnar_table_ids.is_empty() {
-            columnar_table_ids
-        } else {
-            overlap_tables.as_slice()
-        };
         if columnar_table_ids.is_empty() {
             continue;
         }
@@ -3270,7 +3325,7 @@ async fn compact_truncate_ts_for_columnar(
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
-        for &table_id in columnar_table_ids {
+        for &table_id in &columnar_table_ids {
             let schema = schema_file.get_table(table_id).unwrap();
             if !columnar_file.has_table(table_id) {
                 continue;
@@ -3329,6 +3384,7 @@ async fn compact_trim_over_bound(
     ctx: &CompactionCtx,
     block_size: usize,
     files: &[(u64, u32, i32)],
+    id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -3354,7 +3410,8 @@ async fn compact_trim_over_bound(
     let mut deletes = vec![];
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
-    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+    for &(id, level, cf) in files.iter() {
+        let new_id = id_allocator.alloc_id().await;
         let file = table_files.remove(&id).unwrap();
 
         let mut delete = pb::TableDelete::new();
@@ -3500,21 +3557,16 @@ async fn compact_trim_over_bound_for_columnar(
     let mut creates = vec![];
     let (tx, mut rx) = mpsc::channel(req.file_ids.len());
     let mut cnt = 0;
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file = ColumnarFile::open(file, None).unwrap();
-        let overlap_tables = schema_file
-            .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
         deletes.push(delete);
-        // TODO: disable fallback to overlap_tables after tikv-worker upgraded.
-        let columnar_table_ids = if !columnar_table_ids.is_empty() {
-            columnar_table_ids
-        } else {
-            overlap_tables.as_slice()
-        };
         if columnar_table_ids.is_empty() {
             continue;
         }
@@ -3538,7 +3590,7 @@ async fn compact_trim_over_bound_for_columnar(
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
-        for &table_id in columnar_table_ids {
+        for &table_id in &columnar_table_ids {
             let row_key_prefix = encode_row_key_prefix(table_id);
             let mut row_key_prefix_next = row_key_prefix.clone();
             convert_to_prefix_next(&mut row_key_prefix_next);
@@ -4290,7 +4342,8 @@ async fn transform_for_columnar(
         ctx.encryption_key.clone(),
     );
     let mut cnt = 0;
-    for table_id in table_ids {
+    // Please ensure table_ids is sorted.
+    for &table_id in &table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for tbl in tbls {
@@ -4398,7 +4451,9 @@ async fn columnar_major_compact_for_add_tables(
         // l2_snap_version as the new columnar file snap_version.
         Some(major_compaction.snap_version)
     };
-    let table_ids = major_compaction.table_ids.0.clone();
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut table_ids = major_compaction.table_ids.0.clone();
+    table_ids.sort();
     let columnar_creates = transform_for_columnar(
         ctx,
         &tbls,
@@ -4459,11 +4514,12 @@ async fn columnar_major_compact_for_clear_tables(
 
         let file = columnar_files.remove(&file_id).unwrap();
         let columnar_table = ColumnarFile::open(file, None)?;
-        let overlap_tables = schema_file
+        let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
         if overlap_tables.is_empty() {
             continue;
         }
+        overlap_tables.sort();
         let mut file_builder = ColumnarFileBuilder::new(
             id_allocator.alloc_id().await,
             columnar_table.get_snap_version(),
@@ -4660,17 +4716,7 @@ async fn convert_row_file_to_columnar_file(
     )
     .await?;
     let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
-    let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
-    let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
-    let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    // TODO: use columnar_table_ids in compaction directly after tikv-worker
-    // upgraded.
-    let columnar_table_ids = if !columnar_compaction.columnar_table_ids.is_empty() {
-        columnar_compaction.columnar_table_ids.as_slice()
-    } else {
-        overlap_tables.as_slice()
-    };
-    if columnar_table_ids.is_empty() {
+    if columnar_compaction.columnar_table_ids.is_empty() {
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
@@ -4680,7 +4726,10 @@ async fn convert_row_file_to_columnar_file(
     );
     let mut cnt = 0;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
-    for &table_id in columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_compaction.columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for l0_tbl in &l0_tbls {
@@ -4805,24 +4854,8 @@ async fn compact_columnar_l0_files(
         .map(|f| f.get_snap_version().unwrap())
         .max()
         .unwrap();
-    let mut smallest = col_tbls[0].get_smallest();
-    let mut biggest = col_tbls[0].get_biggest();
-    for columnar_file in &col_tbls {
-        if smallest > columnar_file.get_smallest() {
-            smallest = columnar_file.get_smallest();
-        }
-        if biggest < columnar_file.get_biggest() {
-            biggest = columnar_file.get_biggest();
-        }
-    }
-    let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    // TODO: use columnar_table_ids in compaction directly after tikv-worker
-    // upgraded.
-    let columnar_table_ids = if !columnar_compaction.columnar_table_ids.is_empty() {
-        columnar_compaction.columnar_table_ids.as_slice()
-    } else {
-        overlap_tables.as_slice()
-    };
+
+    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
     if columnar_table_ids.is_empty() {
         return Ok(ret);
     }
@@ -4833,7 +4866,10 @@ async fn compact_columnar_l0_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
-    for &table_id in columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &col_tbls {
@@ -4989,7 +5025,10 @@ async fn compact_columnar_l1_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
-    for &table_id in columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {
@@ -5003,9 +5042,6 @@ async fn compact_columnar_l1_files(
                 ctx.encryption_key.clone(),
             );
             readers.push(Box::new(reader));
-        }
-        if readers.is_empty() {
-            continue;
         }
         let concat_reader =
             ColumnarConcatReader::new(&l2_tbls, schema.clone(), None, ctx.encryption_key.clone());
@@ -5082,8 +5118,7 @@ async fn compact_all_columnar_files(
     for (level, file_id) in &columnar_compaction.source_columnar_files {
         col_file_ids.entry(*level).or_default().push(*file_id);
     }
-    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
-    if columnar_table_ids.is_empty() {
+    if columnar_compaction.columnar_table_ids.is_empty() {
         return Ok(ret);
     }
 
@@ -5110,7 +5145,10 @@ async fn compact_all_columnar_files(
         }
         all_col_tbls.insert(level, tbls);
     }
-    for &table_id in columnar_table_ids {
+    // TODO: remove the sort here after tikv-server upgraded.
+    let mut columnar_table_ids = columnar_compaction.columnar_table_ids.to_vec();
+    columnar_table_ids.sort();
+    for &table_id in &columnar_table_ids {
         let Some(schema) = schema_file.get_table(table_id) else {
             continue;
         };
@@ -5548,20 +5586,32 @@ impl CompactRunner {
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["success"])
+                    .inc();
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
                 false
             }
             Some(Err(FallbackLocalCompactorDisabled)) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["local_compaction_disabled"])
+                    .inc();
                 error!("shard {} local compaction disabled, no need retry", tag);
                 true
             }
             Some(Err(CompactionNotRetryable(e))) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["not_retryable"])
+                    .inc();
                 error!("shard {} compaction failed {}, not retryable", tag, e);
                 true
             }
             Some(Err(TableError(table::Error::SchemaOutOfDate(e)))) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["schema_out_of_date"])
+                    .inc();
                 error!("shard {} decode row to columnar failed {}", tag, e);
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if let Some(schema_file) = shard.get_schema_file() {
@@ -5571,11 +5621,17 @@ impl CompactRunner {
                 true
             }
             Some(Err(e)) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["failure"])
+                    .inc();
                 error!("shard {} compaction failed {}, retrying", tag, e);
                 self.compact(id_ver);
                 false
             }
             None => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["empty"])
+                    .inc();
                 info!("shard {} got empty compaction result", tag);
                 // The compaction result can be none under complex situations. To avoid
                 // compaction not making progress, we trigger it actively.

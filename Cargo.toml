@@ -239,6 +239,7 @@ members = [
     "components/case_macros",
     "components/causal_ts",
     "components/cdc",
+    "components/check_table",
     "components/clara_fts",
     "components/cloud",
     "components/cloud/aliyun",
@@ -322,6 +323,7 @@ backup = { path = "components/backup", default-features = false }
 batch-system = { path = "components/batch-system" }
 case_macros = { path = "components/case_macros" }
 causal_ts = { path = "components/causal_ts" }
+check_table = { path = "components/check_table" }
 cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
 cloud_encryption = { path = "components/cloud_encryption" }
@@ -330,7 +332,6 @@ cloud_worker = { path = "components/cloud_worker" }
 codec = { path = "components/codec" }
 collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager" }
-coprocessor_plugin_api = { path = "components/coprocessor_plugin_api" }
 crc32c = "=0.6.4"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
@@ -402,7 +403,7 @@ slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debu
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { version = "0.3.0", git = "https://github.com/tikv/client-rust.git", branch = "cse", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "f08901d17bf4e86d7a1fd0159f5fb72285f21f60" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "8eeada0a8a035926955f8d8610a27a03da8f1eaa" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 

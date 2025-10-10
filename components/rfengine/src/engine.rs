@@ -227,7 +227,7 @@ impl RfEngineCore {
             _lock: lock,
         };
         let async_offset = en.load(&manifest)?;
-        if cfg.cli_mode {
+        if cfg.disable_compaction {
             return Ok(en);
         }
         {
@@ -1038,12 +1038,12 @@ pub fn restore(
         let wal_path = wal_file_name(dir, store_meta.get_manifest().epoch_id + 1);
         let file = OpenOptions::new().write(true).open(wal_path).unwrap();
         for (i, (_, data)) in objects.into_iter().enumerate() {
-            file.write_at(&data, store_meta.get_wal_chunks()[i].start_off)
+            file.write_all_at(&data, store_meta.get_wal_chunks()[i].start_off)
                 .unwrap();
         }
         let end_off = wal_chunks.last().unwrap().end_off;
         let eof = vec![0u8; 4096];
-        file.write_at(&eof, end_off).unwrap();
+        file.write_all_at(&eof, end_off).unwrap();
         file.sync_data().unwrap();
     }
     match keyspace {
@@ -1157,7 +1157,10 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
+    pub(crate) states_encoded_len: usize,
 }
+
+const ENTRY_BASE_LEN: usize = 2 /* key len */ + 4 /* value len */;
 
 impl PeerMeta {
     pub(crate) fn new(region_id: u64) -> Self {
@@ -1167,16 +1170,48 @@ impl PeerMeta {
         }
     }
 
+    pub fn set_state(&mut self, key: &[u8], val: &[u8]) {
+        self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+        let old = self
+            .states
+            .insert(Bytes::copy_from_slice(key), Bytes::copy_from_slice(val));
+        if let Some(old) = old {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn remove_state(&mut self, key: &[u8]) {
+        if let Some(old) = self.states.remove(key) {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn get_state(&self, key: &[u8]) -> Option<&[u8]> {
+        self.states.get(key).map(|v| v.chunk())
+    }
+
+    pub fn get_latest_state(&self, key_prefix: &[u8]) -> Option<&[u8]> {
+        self.states
+            .iter()
+            .rev()
+            .find(|(k, _)| k.starts_with(key_prefix))
+            .map(|(_, v)| v.chunk())
+    }
+
     pub(crate) fn merge(&mut self, other: &PeerMeta, keep_empty: bool) {
         assert_eq!(self.region_id, other.region_id);
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
         for (key, val) in &other.states {
-            if keep_empty || !val.is_empty() {
-                self.states.insert(key.clone(), val.clone());
+            let old = if keep_empty || !val.is_empty() {
+                self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+                self.states.insert(key.clone(), val.clone())
             } else {
-                self.states.remove(key);
+                self.states.remove(key)
+            };
+            if let Some(old) = old {
+                self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
             }
         }
     }
@@ -1249,13 +1284,7 @@ impl PeerData {
             );
             self.truncated_idx = truncated_index;
         }
-        for (key, val) in &batch.states {
-            if val.is_empty() {
-                self.states.remove(key.chunk());
-            } else {
-                self.states.insert(key.clone(), val.clone());
-            }
-        }
+        self.meta.merge(&batch.meta, false);
         truncated_blocks
     }
 
@@ -1330,7 +1359,7 @@ impl Display for PeerTag {
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions, io::BufReader,
+        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions,
         os::unix::prelude::FileExt, time::Duration,
     };
 
@@ -1717,16 +1746,13 @@ mod tests {
             writer.get_epoch_id()
         };
         {
-            let filename = wal_file_name(dir_path, current_epoch + 1);
-            let mut it = WalIterator::new(dir_path.to_owned(), current_epoch + 1);
-            let fd = File::open(filename.clone()).unwrap();
-            let mut buf_reader: Box<dyn std::io::Read> = Box::new(BufReader::new(fd));
+            let mut it = WalIterator::new(dir_path, current_epoch + 1).unwrap();
             let Error::Corruption {
                 msg: _,
                 epoch_id: _,
                 offset,
                 data: _,
-            } = it.check_wal_header(&mut buf_reader).unwrap_err()
+            } = it.check_wal_header().unwrap_err()
             else {
                 panic!("expected corruption error");
             };
@@ -1735,13 +1761,11 @@ mod tests {
         }
         for ep in compacted_epoch + 1..=current_epoch {
             let filename = wal_file_name(dir_path, ep);
-            let mut it = WalIterator::new(dir_path.to_owned(), ep);
-            let fd = File::open(filename.clone()).unwrap();
-            let mut buf_reader: Box<dyn std::io::Read> = Box::new(BufReader::new(fd));
-            it.check_wal_header(&mut buf_reader).unwrap();
+            let mut it = WalIterator::new(dir_path, ep).unwrap();
+            it.check_wal_header().unwrap();
             let mut offsets = vec![it.offset];
             loop {
-                match it.read_batch(&mut buf_reader) {
+                match it.read_batch() {
                     Err(err) => {
                         if let Error::Eof = err {
                             break;
