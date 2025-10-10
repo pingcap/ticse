@@ -310,7 +310,6 @@ impl ReplicationWorker {
         );
 
         loop {
-            try_force_stop!(self);
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             let has_msg = res.is_ok();
             match res {
