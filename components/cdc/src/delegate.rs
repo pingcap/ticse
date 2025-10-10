@@ -1171,7 +1171,7 @@ fn decode_write(
     false
 }
 
-fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, _has_value: &mut bool) -> bool {
+fn decode_lock(key: Vec<u8>, mut lock: Lock, row: &mut EventRow, has_value: &mut bool) -> bool {
     let key = Key::from_encoded(key);
     let op_type = match lock.lock_type {
         LockType::Put => EventRowOpType::Put,
@@ -1187,8 +1187,12 @@ fn decode_lock(key: Vec<u8>, lock: Lock, row: &mut EventRow, _has_value: &mut bo
     row.key = key.into_raw().unwrap();
     row.op_type = op_type as _;
     row.txn_source = lock.txn_source;
-    // Downstream should ignore this write.
-    set_event_row_type(row, EventLogType::Unknown);
+    set_event_row_type(row, EventLogType::Prewrite);
+    if let Some(value) = lock.short_value.take() {
+        assert!(!*has_value, "unexpected lock with value: {:?}", lock);
+        *has_value = true;
+        row.value = value;
+    }
 
     false
 }
