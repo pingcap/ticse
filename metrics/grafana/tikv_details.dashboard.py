@@ -3689,9 +3689,16 @@ def GC() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
-                            1, "tidb_tikvclient_gc_seconds", by_labels=["instance"]
+                            1,
+                            "tidb_tikvclient_gc_seconds",
+                            by_labels=[
+                                "instance",
+                                "stage",
+                                "keyspace_name",
+                                "keyspace_id",
+                            ],
                         ).skip_default_instance_selector(),
-                        legend_format="{{instance}}",
+                        legend_format=r"{{instance}}-{{keyspace_name}}(id={{keyspace_id}})-{{stage}}",
                     ),
                 ],
             ),
@@ -3702,9 +3709,10 @@ def GC() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tidb_tikvclient_gc_worker_actions_total",
-                            by_labels=["type"],
+                            by_labels=["type", "keyspace_name", "keyspace_id"],
                         ).skip_default_instance_selector(),
                         additional_groupby=True,
+                        legend_format=r"{{type}}-{{keyspace_name}}(id={{keyspace_id}}) {{$additional_groupby}}",
                     ),
                 ],
             ),
@@ -3720,9 +3728,10 @@ def GC() -> RowPanel:
                         expr=expr_max(
                             "tidb_tikvclient_range_task_stats",
                             label_selectors=['type=~"resolve-locks.*"'],
-                            by_labels=["result"],
+                            by_labels=["result", "type", "keyspace_name"],
                         ).skip_default_instance_selector(),
                         additional_groupby=True,
+                        legend_format=r"{{type}} {{keyspace_name}} {{result}} {{$additional_groupby}}",
                     ),
                 ],
             ),
@@ -3787,7 +3796,7 @@ def GC() -> RowPanel:
                         )
                         .extra("/ (2^18) != 0")
                         .skip_default_instance_selector(),
-                        legend_format="{{instance}}-keyspace-{{keyspace_id}}",
+                        legend_format="{{instance}}-keyspace_id={{keyspace_id}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -3805,9 +3814,9 @@ def GC() -> RowPanel:
                         expr=expr_max(
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_life_time"'],
-                            by_labels=["keyspace_name"],
+                            by_labels=["keyspace_name", "keyspace_id"],
                         ).skip_default_instance_selector(),
-                        legend_format=r"{{keyspace_name}}",
+                        legend_format=r"{{keyspace_name}}(id={{keyspace_id}})",
                     ),
                 ],
                 legend=graph_legend(
@@ -3823,9 +3832,9 @@ def GC() -> RowPanel:
                         expr=expr_max(
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_run_interval"'],
-                            by_labels=["keyspace_name"],
+                            by_labels=["keyspace_name", "keyspace_id"],
                         ).skip_default_instance_selector(),
-                        legend_format=r"{{keyspace_name}}",
+                        legend_format=r"{{keyspace_name}}(id={{keyspace_id}})",
                     ),
                 ],
                 legend=graph_legend(
