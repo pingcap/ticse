@@ -483,7 +483,8 @@ impl<'a> PrewriteMutation<'a> {
     ) -> Result<()> {
         let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
-        if let Some((commit_ts, write)) = reader.cloud_reader
+        if let Some((commit_ts, write)) = reader
+            .cloud_reader
             .get_newer_from_write_cf(&self.key, check_ts)
             .await?
         {
