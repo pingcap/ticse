@@ -88,12 +88,6 @@ macro_rules! try_force_stop {
     }};
 }
 
-macro_rules! try_force_stop_ok {
-    ($self:ident) => {{
-        try_force_stop!($self, Ok(()));
-    }};
-}
-
 macro_rules! try_force_stop_err {
     ($self:ident) => {{
         try_force_stop!($self, Err(Error::ForceStopped));
@@ -336,6 +330,7 @@ impl ReplicationWorker {
                 info!("replication_worker stopped");
                 return;
             }
+            try_force_stop!(self);
             let should_sync = self.should_sync();
             if has_msg || should_sync {
                 // When has message (e.g. `CdcMsg::Applied`), send resolved_ts in time.
@@ -343,6 +338,7 @@ impl ReplicationWorker {
                     error!("send resolved ts error"; "err" => ?err);
                 }
             }
+            try_force_stop!(self);
             if should_sync {
                 if let Err(err) = self.maybe_update_merged_engine() {
                     error!("update merged engine error"; "err" => ?err);
@@ -352,6 +348,7 @@ impl ReplicationWorker {
     }
 
     fn handle_msg(&mut self, msg: CdcMsg) {
+        try_force_stop!(self);
         match msg {
             CdcMsg::AddKeyspace {
                 keyspace_id,
@@ -867,8 +864,7 @@ impl ReplicationWorker {
         info!("send_resolved_ts"; "last_update_time" => self.last_update_ts);
         self.resolved_regions.clear();
         for (&region_id, delegate) in &mut self.region_delegates {
-            try_force_stop_ok!(self);
-
+            try_force_stop_err!(self);
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
@@ -892,7 +888,7 @@ impl ReplicationWorker {
         // TODO: Send small ts with small batch first.
         // Ref: https://github.com/tikv/tikv/blob/release-7.5/components/cdc/src/endpoint.rs, on_min_ts.
         for ((ts, req_key), regions) in self.resolved_regions.drain() {
-            try_force_stop_ok!(self);
+            try_force_stop_err!(self);
             let Some(conn) = self.conns.get(&req_key.conn_id) else {
                 warn!("send_resolved_ts: conn not found"; "conn_id" => ?req_key.conn_id);
                 continue;
@@ -1510,6 +1506,7 @@ impl ReplicationWorker {
                 continue;
             };
             'EVENTS_LOOP: for event in &region_events.events {
+                // It's OK to not return error. Outer loop will exit before handle next message.
                 try_force_stop!(self, vec![]);
 
                 let mut event_to_send = Event::new();

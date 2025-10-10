@@ -986,7 +986,7 @@ impl MergedEngine {
             destroyed_regions: HashSet::default(),
         };
         let updated_regions: Vec<u64> = self.updated_regions.drain().collect();
-        self.sync_merged_updated_regions(&mut ctx, updated_regions)
+        self.sync_merged_with_ctx(&mut ctx, updated_regions)
             .map_err(|e| {
                 debug!("sync_merged: clear context on error: {:?}", ctx; "err" => ?e);
                 ctx.clear();
@@ -994,7 +994,7 @@ impl MergedEngine {
             })
     }
 
-    fn sync_merged_updated_regions(
+    fn sync_merged_with_ctx(
         &mut self,
         ctx: &mut SyncRegionsContext<'_>,
         updated_regions: Vec<u64>,

@@ -20,7 +20,7 @@ pub enum Error {
     StoreProgressNotFound(u64),
 
     #[cfg(feature = "testexport")]
-    #[error("merged engine for stopped")]
+    #[error("merged engine force stopped")]
     ForceStopped,
 }
 
