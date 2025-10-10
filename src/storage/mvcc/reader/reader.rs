@@ -388,6 +388,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
     /// this function.
     ///
     /// Note that this function does not check for locks on `key`.
+    #[allow(dead_code)]
     fn get(
         &mut self,
         key: &Key,
@@ -482,6 +483,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
         }
     }
 
+    #[allow(dead_code)]
     fn get_txn_commit_record(&mut self, key: &Key, start_ts: TimeStamp) -> Result<TxnCommitRecord> {
         // It's possible a txn with a small `start_ts` has a greater `commit_ts` than a
         // txn with a greater `start_ts` in pessimistic transaction.
@@ -748,6 +750,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
     /// Read the old value for key for CDC.
     /// `prev_write` stands for the previous write record of the key
     /// it must be read in the caller and be passed in for optimization
+    #[allow(dead_code)]
     fn get_old_value(
         &mut self,
         key: &Key,
