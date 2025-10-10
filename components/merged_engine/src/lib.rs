@@ -459,7 +459,7 @@ impl MergedEngine {
         let backup_meta = match backup_meta {
             Some(backup_meta) => backup_meta,
             None => {
-                let cluster_id = ctx.pd.get_cluster_id().unwrap();
+                let cluster_id = box_try!(ctx.pd.get_cluster_id());
                 let runtime = ctx.fs.get_runtime();
                 runtime.block_on(get_latest_backup_meta(&ctx.fs, cluster_id))?
             }

@@ -243,7 +243,7 @@ pub mod local_provider {
             self.base_port + 4000 + self.keyspace_id as u16
         }
 
-        fn kill_process(mut child: Child, tag: &str) -> Result<()> {
+        fn kill_process(tag: &str, mut child: Child) -> Result<()> {
             let pid = child.id();
             assert!(pid > 0);
             let pid = Pid::from_raw(pid as i32);
@@ -259,20 +259,20 @@ pub mod local_provider {
         pub fn destroy(&mut self) -> Result<()> {
             info!("destroy local provider");
             if let Some(cdc) = self.cdc_child.take() {
-                Self::kill_process(cdc, "rep-cdc")?;
+                Self::kill_process("rep-cdc", cdc)?;
             }
             if let Some(pd) = self.pd_child.take() {
-                Self::kill_process(pd, "rep-pd")?;
+                Self::kill_process("rep-pd", pd)?;
             }
             if let Some(tidb) = self.tidb_child.take() {
-                Self::kill_process(tidb, "rep-tidb")?;
+                Self::kill_process("rep-tidb", tidb)?;
             }
             Ok(())
         }
 
         pub fn restart_local_pd(&mut self) -> Result<()> {
             if let Some(pd) = self.pd_child.take() {
-                Self::kill_process(pd, "rep-pd")?;
+                Self::kill_process("rep-pd", pd)?;
             }
             self.start_local_pd();
             std::thread::sleep(Duration::from_secs(1));
