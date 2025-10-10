@@ -75,6 +75,8 @@ impl HeapSize for RaftCmdRequest {
 #[derive(Clone)]
 pub struct SimpleLimiter {
     cap: u64,
+    /// When request <= always_allowed, it will always be allowed.
+    always_allowed: u64,
     used: Arc<AtomicU64>,
     metric: Option<prometheus::IntGauge>,
 }
@@ -83,15 +85,21 @@ impl fmt::Debug for SimpleLimiter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SimpleLimiter")
             .field("cap", &self.cap)
+            .field("always_allowed", &self.always_allowed)
             .field("used", &self.used())
             .finish()
     }
 }
 
 impl SimpleLimiter {
-    pub fn new(cap: u64, metric: Option<prometheus::IntGauge>) -> Self {
+    pub fn new(cap: u64) -> Self {
+        Self::new_opt(cap, None, 0)
+    }
+
+    pub fn new_opt(cap: u64, metric: Option<prometheus::IntGauge>, always_allowed: u64) -> Self {
         Self {
             cap,
+            always_allowed,
             used: Default::default(),
             metric,
         }
@@ -104,7 +112,7 @@ impl SimpleLimiter {
 
         if request > 0 {
             let after = self.used.fetch_add(request, Ordering::AcqRel) + request;
-            if after > self.cap {
+            if request > self.always_allowed && after > self.cap {
                 self.release(request, false);
                 return Err(after - self.cap);
             }
@@ -162,7 +170,7 @@ mod tests {
     #[test]
     fn test_simple_limiter() {
         let cap = 1024;
-        let limiter = SimpleLimiter::new(cap, None);
+        let limiter = SimpleLimiter::new_opt(cap, None, 2);
         assert_eq!(limiter.used(), 0);
         assert_eq!(limiter.cap, cap);
 
@@ -171,9 +179,16 @@ mod tests {
         let guard1 = limiter.acquire(512).unwrap();
         assert_eq!(limiter.used(), cap);
 
-        assert!(matches!(limiter.acquire(1), Err(1)));
+        assert!(matches!(limiter.acquire(3), Err(3)));
+
+        // Always allowed:
+        let guard2 = limiter.acquire(2).unwrap();
+        assert_eq!(limiter.used(), 1026);
+        assert!(matches!(limiter.acquire(3), Err(5)));
 
         drop(guard);
+        assert_eq!(limiter.used(), 514);
+        drop(guard2);
         assert_eq!(limiter.used(), 512);
         drop(guard1);
         assert_eq!(limiter.used(), 0);

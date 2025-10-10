@@ -1420,6 +1420,7 @@ impl<'a> PeerMsgHandler<'a> {
             }
         };
         let cb_with_guard = Callback::write(Box::new(|resp| {
+            fail_point!("on_split_region_cb");
             drop(split_keys_guard);
             cb.invoke_with_response(resp.response);
         }));

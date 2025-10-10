@@ -13,7 +13,6 @@ use bytes::Bytes;
 use chrono::Utc;
 use cloud_worker::native_br::{test_utils::NativeBrSvcClient, BackupItem, RestoreState};
 use collections::HashMap;
-use fail::cfg_callback;
 use futures::executor::block_on;
 use kvengine::dfs::S3Fs;
 use kvproto::{
@@ -43,13 +42,10 @@ use test_cloud_server::{
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
-use tokio::{
-    runtime::Runtime,
-    sync::oneshot::{Receiver, Sender},
-};
+use tokio::runtime::Runtime;
 use txn_types::Key;
 
-use crate::cases::{i_to_keyspace_key, new_security_config, random_value};
+use crate::cases::{cfg_notify_once, i_to_keyspace_key, new_security_config, random_value};
 
 #[test]
 fn test_backup_on_scaling_up() {
@@ -1032,27 +1028,4 @@ fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
     m.set_key(k);
     m.set_value(v);
     m
-}
-
-fn cfg_notify_once(name: &str) -> std::result::Result<Receiver<Sender<()>>, String> {
-    let name_clone = name.to_string();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let pack = std::sync::Mutex::new(Some(tx));
-    cfg_callback(name, move || {
-        info!("injecting failpoint: {}", name_clone);
-        let mut v = pack.lock().unwrap();
-        if v.is_none() {
-            return;
-        }
-        let tx = v.take().unwrap();
-        drop(v);
-        let (tx2, rx) = tokio::sync::oneshot::channel();
-
-        let _ = tx.send(tx2);
-        tokio::task::block_in_place(|| {
-            let _ = rx.blocking_recv();
-        })
-    })?;
-
-    Ok(rx)
 }

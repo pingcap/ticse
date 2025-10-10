@@ -283,9 +283,10 @@ fn start_server_impl(
     let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
 
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
-    let memory_limiter = SimpleLimiter::new(
+    let memory_limiter = SimpleLimiter::new_opt(
         memory_upper_threshold,
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
+        0,
     );
 
     let ia_ctx =

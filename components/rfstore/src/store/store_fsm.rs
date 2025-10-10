@@ -61,6 +61,9 @@ use crate::{store::peer_worker::ApplyWorker, RaftRouter, RaftStoreRouter, Result
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 
+/// Always allow splitting regions with small number of keys.
+const ALWAYS_ALLOWED_SPLIT_KEYS: u64 = 2;
+
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
@@ -149,7 +152,11 @@ impl RaftBatchSystem {
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
-        let split_keys_limiter = SimpleLimiter::new(cfg.value().split_region_max_keys as u64, None);
+        let split_keys_limiter = SimpleLimiter::new_opt(
+            cfg.value().split_region_max_keys as u64,
+            None,
+            ALWAYS_ALLOWED_SPLIT_KEYS,
+        );
         let ctx = GlobalContext {
             cfg,
             engines,
