@@ -2,8 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ops,
-    path::Path,
+    fs, ops,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
@@ -1176,6 +1176,23 @@ impl ServerCluster {
         }
 
         keyspace_id
+    }
+
+    fn panic_region_mark_path(&self, node_id: u16, region_id: u64) -> PathBuf {
+        Path::new(&self.get_node_config(node_id).storage.data_dir)
+            .join(format!("panic_region_{}", region_id))
+    }
+
+    pub fn create_panic_region_mark(&self, node_id: u16, region_id: u64) {
+        let path = self.panic_region_mark_path(node_id, region_id);
+        fs::write(path, "10".to_string()).unwrap();
+    }
+
+    pub fn remove_panic_region_mark(&self, node_id: u16, region_id: u64) {
+        let path = self.panic_region_mark_path(node_id, region_id);
+        if let Err(e) = fs::remove_file(&path) {
+            warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
+        }
     }
 }
 
