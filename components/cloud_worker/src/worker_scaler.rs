@@ -32,7 +32,6 @@ use crate::{
     metrics::WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC,
 };
 
-const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 30;
 const DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB: usize = 20;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
@@ -58,7 +57,11 @@ const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM: f64 = 48.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
-const WORKER_SCALER_QUERY_FAILURES_LIMIT: usize = 100;
+// The max retry time: 30 * 50 * 10 * 1 = 15000s
+const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 30;
+const WORKER_SCALER_QUERY_FAILURES_LIMIT: usize = 50;
+const WORKER_SCALER_QUERY_RETRY_COUNT: usize = 10;
+const WORKER_SCALER_QUERY_RETRY_INTERVAL: u64 = 1;
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
@@ -198,12 +201,18 @@ impl WorkerPod {
 
     fn init(&mut self, task_id: &str, pod: &Pod) {
         let pod_name = pod.name_any();
-        self.name = pod_name.clone();
+        self.name = pod.name_any();
         if let Some(status) = &pod.status {
-            if let Some(start) = &status.start_time {
-                self.started_at = start.0.timestamp();
-                self.updated_at = start.0.timestamp();
-                self.svc_name = new_worker_svc_name_by_pod_name(task_id, &pod_name);
+            if let Some(conditions) = &status.conditions {
+                if let Some(ready_condition) = conditions.iter().find(|c| c.type_ == "Ready") {
+                    if ready_condition.status == "True" {
+                        if let Some(t) = &ready_condition.last_transition_time {
+                            self.started_at = t.0.timestamp();
+                            self.updated_at = t.0.timestamp();
+                            self.svc_name = new_worker_svc_name_by_pod_name(task_id, &pod_name);
+                        }
+                    }
+                }
             }
         }
     }
@@ -727,7 +736,7 @@ impl WorkerScaler {
         worker_pod_name: &str,
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
-        for _ in 0..10 {
+        for _ in 0..WORKER_SCALER_QUERY_RETRY_COUNT {
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
                 return tasks;
@@ -736,7 +745,7 @@ impl WorkerScaler {
                 "{} can't get tasks with addr {}",
                 worker_pod_name, worker_addr
             );
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(WORKER_SCALER_QUERY_RETRY_INTERVAL)).await;
         }
         None
     }
@@ -835,6 +844,9 @@ impl WorkerScaler {
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
         let svc_name = worker_pod.svc_name.as_str();
+        if svc_name.is_empty() {
+            return None;
+        }
         self.security_mgr
             .build_uri(format!(
                 "{}.{}.svc.cluster.local:{}/load_data",
@@ -1070,7 +1082,10 @@ fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfi
 
 #[cfg(test)]
 mod tests {
-    use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Time};
+    use k8s_openapi::{
+        api::core::v1::{Pod, PodCondition},
+        apimachinery::pkg::apis::meta::v1::Time,
+    };
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
 
@@ -1094,8 +1109,15 @@ mod tests {
         let status = pod.status.as_mut().unwrap();
         status.pod_ip = Some("127.0.0.1".to_string());
         let now = chrono::Utc::now();
-        status.start_time = Some(Time(now));
         let now_ts = now.timestamp();
+        status.conditions = Some(vec![PodCondition {
+            last_transition_time: Some(Time(now)),
+            message: Some("pod has been ready".to_string()),
+            reason: Some("PodReady".to_string()),
+            status: "True".to_string(),
+            type_: "Ready".to_string(),
+            ..Default::default()
+        }]);
 
         let mut worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.init(task_id, &pod);
