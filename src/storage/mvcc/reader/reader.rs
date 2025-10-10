@@ -35,8 +35,11 @@ use crate::storage::{
 pub struct SnapshotReader<EngineSnapshot> {
     pub start_ts: TimeStamp,
     pub cloud_reader: CloudReader,
+    // TODO: remove the EngineSnapshot generic type. That changes SnapshotReader
+    // type signature involves more changes.
     _phantom: PhantomData<EngineSnapshot>,
-    // Currently the unit tests cannot run using kvengine.
+    // Currently the unit tests cannot run using rocks engine.
+    // All tests available are integration tests using kvengine.
     // TODO: make unit tests work again!
 }
 
@@ -87,13 +90,15 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     #[maybe_async::both]
     #[inline(always)]
     pub async fn get(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<Value>> {
-        self.cloud_reader.get(key, ts, Some(self.start_ts))
+        self.cloud_reader.get(key, ts, Some(self.start_ts)).await
     }
 
     #[maybe_async::both]
     #[inline(always)]
     pub async fn get_write(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<Write>> {
-        self.cloud_reader.get_write(key, ts, Some(self.start_ts))
+        self.cloud_reader
+            .get_write(key, ts, Some(self.start_ts))
+            .await
     }
 
     #[maybe_async::both]
@@ -122,7 +127,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         key: &Key,
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
-        self.cloud_reader.seek_write(key, ts)
+        self.cloud_reader.seek_write(key, ts).await
     }
 
     #[inline(always)]
@@ -139,7 +144,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         _prev_write_loaded: bool,
         prev_write: Option<Write>,
     ) -> Result<OldValue> {
-        self.cloud_reader.get_old_value(key, ts, prev_write)
+        self.cloud_reader.get_old_value(key, ts, prev_write).await
     }
 
     #[inline(always)]
