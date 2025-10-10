@@ -247,7 +247,7 @@ fn test_build_vector_index() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
-    let mem_limiter = SimpleLimiter::new(u64::MAX, None);
+    let mem_limiter = SimpleLimiter::new(u64::MAX);
     let remote_snap = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(

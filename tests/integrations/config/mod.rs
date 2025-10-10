@@ -196,6 +196,7 @@ fn test_serde_custom_tikv_config() {
         raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
         split_region_check_tick_interval: ReadableDuration::secs(12),
         split_region_max_keys: 256,
+        split_region_always_allowed_keys: 2,
         region_split_check_diff: Some(ReadableSize::mb(20)),
         region_compact_check_interval: ReadableDuration::secs(12),
         clean_stale_peer_delay: ReadableDuration::secs(0),

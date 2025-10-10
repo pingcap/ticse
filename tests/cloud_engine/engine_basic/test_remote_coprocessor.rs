@@ -2457,7 +2457,7 @@ impl<'a> DagTest<'a> {
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
         };
-        let mem_limiter = SimpleLimiter::new(u64::MAX, None);
+        let mem_limiter = SimpleLimiter::new(u64::MAX);
 
         Self {
             table,

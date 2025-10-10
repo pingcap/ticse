@@ -21,12 +21,26 @@ fn test_split_regions_exceed_limit() {
     cluster.wait_region_replicated(&[], 3);
 
     let pd_client = cluster.get_pd_client();
-    block_on(
-        pd_client
-            .split_regions_with_retry(vec![encode_bytes(&i_to_key(100))], Duration::from_secs(60)),
-    )
-    .unwrap();
-    cluster.wait_region_replicated(&i_to_key(100), 3);
+    {
+        // 65 keys, exceed the limit.
+        let split_keys: Vec<Vec<u8>> = (0..65).map(|i| encode_bytes(&i_to_key(i))).collect();
+        let (region_ids, percent) =
+            block_on(pd_client.split_regions_opt(split_keys, Duration::from_secs(3), 1)).unwrap();
+        assert!(region_ids.is_empty());
+        assert_eq!(percent, 0);
+    }
+
+    // Split to 2 regions.
+    {
+        block_on(
+            pd_client.split_regions_with_retry(
+                vec![encode_bytes(&i_to_key(100))],
+                Duration::from_secs(60),
+            ),
+        )
+        .unwrap();
+        cluster.wait_region_replicated(&i_to_key(100), 3);
+    }
 
     thread::scope(|s| {
         let rx1 = cfg_notify_once(on_split_region_cb).unwrap();

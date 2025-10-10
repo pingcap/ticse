@@ -644,7 +644,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
-    let mem_limiter = SimpleLimiter::new(u64::MAX, None);
+    let mem_limiter = SimpleLimiter::new(u64::MAX);
     let snap_access = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
@@ -966,7 +966,7 @@ fn test_columnar_ia_file() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
-    let mem_limiter = SimpleLimiter::new(u64::MAX, None);
+    let mem_limiter = SimpleLimiter::new(u64::MAX);
     let snap_access = runtime
         .block_on(SnapAccess::construct_snapshot(
             "test",
