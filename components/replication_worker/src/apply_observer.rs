@@ -74,7 +74,7 @@ impl CdcApplyObserver {
 
         let mut events = RegionEvents::default();
         for (idx, handle) in handles.into_iter().enumerate() {
-            // It's verbose to handle the task panic/cancelled here.
+            // It's verbose to handle the task cancelled here.
             // Make sure the replication worker is stopped before tokio runtime shutdown.
             let mut event_builder = handle.await.expect("task panic/cancelled");
 
@@ -108,7 +108,7 @@ impl CdcApplyObserver {
             );
         }
         while let Some(res) = join_set.join_next().await {
-            // It's verbose to handle the task panic/cancelled here.
+            // It's verbose to handle the task cancelled here.
             // Make sure the replication worker is stopped before tokio runtime shutdown.
             res.expect("task panic/cancelled");
         }
