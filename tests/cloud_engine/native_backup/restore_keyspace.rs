@@ -1209,7 +1209,7 @@ fn test_restore_keyspace_with_no_chunk() {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
-       None,
+        None,
         &runtime,
         None,
         reporter,
