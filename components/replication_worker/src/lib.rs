@@ -1,13 +1,22 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+#![feature(option_get_or_insert_default)]
+
 mod apply_observer;
-mod config;
+mod delegate;
 mod error;
+mod kube;
 mod provisioned;
 mod scheduler;
+mod ticdc_util;
+mod util;
+mod wal;
 mod worker;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashMap as StdHashMap},
+    sync::Arc,
+};
 
 use api_version::ApiV2;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
@@ -17,40 +26,71 @@ use cdc::{Conn, ConnId, MemoryQuota};
 pub use error::{Error, Result};
 use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
-use kvengine::{Shard, WRITE_CF};
+use http::StatusCode;
+use kvengine::{table::SnapVersion, Shard, ShardMeta, WRITE_CF};
 use kvproto::{
+    cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
     cdcpb_grpc::ChangeData,
     errorpb::EpochNotMatch,
     kvrpcpb::{
         GetRequest, GetResponse, ScanLockRequest, ScanLockResponse, ScanRequest, ScanResponse,
     },
+    metapb,
+    metapb::{NodeState, RegionEpoch},
     raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
 use merged_engine::MergedEngineConfig;
-use pd_client::PdClient;
-pub use provisioned::LocalProvider;
-use resolved_ts::Resolver;
+use pd_client::{PdClient, RpcClient};
+#[cfg(feature = "testexport")]
+pub use provisioned::local_provider::LocalProvider;
 pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{error, info, warn};
+use tikv::tikv_build_version;
+use tikv_util::{config::ReadableDuration, error, info, warn};
+use txn_types::TimeStamp;
 pub use worker::ReplicationWorker;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+use crate::delegate::RequestId;
+
+pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ReplicationWorkerConfig {
     pub enabled: bool,
 
     pub grpc_addr: String,
+    pub advertise_addr: String,
 
     // used for k8s mode.
     pub pd_sts_name: String,
     pub cdc_sts_name: String,
     pub namespace: String,
 
+    /// The interval to sync changes from WAL.
+    pub sync_interval: ReadableDuration,
+
+    pub report_region_interval: ReadableDuration,
     pub merged_engine: MergedEngineConfig,
+}
+
+impl Default for ReplicationWorkerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            grpc_addr: "".to_string(),
+            advertise_addr: "".to_string(),
+            pd_sts_name: "".to_string(),
+            cdc_sts_name: "".to_string(),
+            namespace: "".to_string(),
+            sync_interval: ReadableDuration::secs(3),
+            report_region_interval: ReadableDuration::secs(60),
+            merged_engine: Default::default(),
+        }
+    }
 }
 
 impl ReplicationWorkerConfig {
@@ -64,11 +104,18 @@ impl ReplicationWorkerConfig {
             *val = v;
         }
     }
+
+    pub fn is_kube_mode(&self) -> bool {
+        !self.pd_sts_name.is_empty()
+            && !self.cdc_sts_name.is_empty()
+            && !self.namespace.is_empty()
+            && std::env::var(K8S_SERVICE_HOST).is_ok()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct KeyspaceStates {
-    pub(crate) feeds: HashMap<String, ChangefeedRequest>,
+    pub(crate) feeds: HashMap<String, String>,
     pub(crate) pd_url: String,
     pub(crate) cdc_addr: String,
 
@@ -80,6 +127,10 @@ pub struct KeyspaceStates {
 impl KeyspaceStates {
     pub(crate) fn marshal(&self) -> Bytes {
         serde_json::to_vec(self).unwrap().into()
+    }
+
+    pub(crate) fn is_provisioned(&self) -> bool {
+        self.pd_sts_name.is_empty()
     }
 }
 
@@ -96,8 +147,6 @@ pub trait KeyspaceService: Send {
     fn get_states_mut(&mut self) -> &mut KeyspaceStates;
 
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
-
-    fn get_resolver(&mut self) -> &mut Resolver;
 }
 
 pub enum CdcMsg {
@@ -107,23 +156,35 @@ pub enum CdcMsg {
         cdc_addr: String,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
-    AddKeyspaceResult {
+    LoadKeyspaceShards {
         keyspace_id: u32,
-        result: Result<Box<dyn KeyspaceService>>,
+        task_service: Box<dyn KeyspaceService>,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
+    },
+    LoadKeyspaceShardMetas {
+        keyspace_id: u32,
+        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
     },
     NewTask {
         keyspace_id: u32,
-        request: ChangefeedRequest,
-        cb: Box<dyn FnOnce(Result<()>) + Send>,
-    },
-    RetryReportRegion {
-        region_id: u64,
+        changefeed_id: String,
+        body: Bytes,
+        cb: Box<dyn FnOnce(Result<(StatusCode, Bytes)>) + Send>,
     },
     OpenConn(cdc::Conn),
     Register {
         request: ChangeDataRequest,
         conn_id: ConnId,
+    },
+    RegisterResult {
+        event: cdcpb::Event,
+        conn_id: ConnId,
+        initialized: bool,
+    },
+    ScanLocksResult {
+        region_id: u64,
+        locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
+        snap_version: SnapVersion,
     },
     Applied {
         region_id: u64,
@@ -134,10 +195,10 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
-    Deregister(ConnId),
+    Deregister(Deregister),
     RemoveTask {
         keyspace_id: u32,
-        change_feed_id: String,
+        changefeed_id: String,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     RemoveKeyspace {
@@ -148,6 +209,19 @@ pub enum CdcMsg {
         cb: Box<dyn FnOnce(Vec<u32>) + Send>,
     },
     Stop,
+}
+
+pub enum Deregister {
+    Conn(ConnId),
+    Request {
+        conn_id: ConnId,
+        request_id: RequestId,
+    },
+    Region {
+        conn_id: ConnId,
+        request_id: RequestId,
+        region_id: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -179,13 +253,16 @@ impl ReplicationService {
 
 static CDC_CHANNEL_CAPACITY: usize = 128;
 
-impl ChangeData for ReplicationService {
-    fn event_feed(
+impl ReplicationService {
+    fn handle_event_feed(
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
         mut sink: DuplexSink<ChangeDataEvent>,
+        _event_feed_v2: bool,
     ) {
+        // TODO: parse header for event_feed_v2.
+
         let (event_sink, mut event_drain) =
             cdc::channel(CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
         let peer = ctx.peer();
@@ -206,14 +283,8 @@ impl ChangeData for ReplicationService {
         let scheduler = self.scheduler.clone();
         let recv_req = stream.try_for_each(move |request| {
             info!("got event feed request {:?}", request);
-            let ret = scheduler
-                .send(CdcMsg::Register { request, conn_id })
-                .map_err(|e| {
-                    grpcio::Error::RpcFailure(RpcStatus::with_message(
-                        RpcStatusCode::INVALID_ARGUMENT,
-                        format!("{:?}", e),
-                    ))
-                });
+            let ret = Self::handle_request(&scheduler, request, conn_id)
+                .map_err(|rpc_status| grpcio::Error::RpcFailure(rpc_status));
             future::ready(ret)
         });
 
@@ -222,15 +293,15 @@ impl ChangeData for ReplicationService {
         ctx.spawn(async move {
             let res = recv_req.await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
-                error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
+            if let Err(e) = scheduler.send(CdcMsg::Deregister(Deregister::Conn(conn_id))) {
+                error!("cdc deregister failed"; "error" => ?e, "conn" => ?conn_id);
             }
             match res {
                 Ok(()) => {
-                    info!("cdc receive closed"; "downstream" => peer, "conn_id" => ?conn_id);
+                    info!("cdc receive closed"; "downstream" => peer, "conn" => ?conn_id);
                 }
                 Err(e) => {
-                    warn!("cdc receive failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
+                    warn!("cdc receive failed"; "error" => ?e, "downstream" => peer, "conn" => ?conn_id);
                 }
             }
         });
@@ -241,28 +312,92 @@ impl ChangeData for ReplicationService {
         ctx.spawn(async move {
             let res = event_drain.forward(&mut sink).await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
-                error!("cdc deregister failed"; "error" => ?e);
+            if let Err(e) = scheduler.send(CdcMsg::Deregister(Deregister::Conn(conn_id))) {
+                error!("cdc deregister failed"; "error" => ?e, "conn" => ?conn_id);
             }
             match res {
                 Ok(_s) => {
-                    info!("cdc send closed"; "downstream" => peer, "conn_id" => ?conn_id);
+                    info!("cdc send closed"; "downstream" => peer, "conn" => ?conn_id);
                     let _ = sink.close().await;
                 }
                 Err(e) => {
-                    warn!("cdc send failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
+                    warn!("cdc send failed"; "error" => ?e, "downstream" => peer, "conn" => ?conn_id);
                 }
             }
         });
-        info!("cdc event feed started");
+        info!("cdc event feed started"; "conn" => ?conn_id);
+    }
+
+    fn handle_request(
+        scheduler: &tikv_util::mpsc::Sender<CdcMsg>,
+        request: ChangeDataRequest,
+        conn_id: ConnId,
+    ) -> std::result::Result<(), RpcStatus> {
+        match request.request {
+            None | Some(cdcpb::ChangeDataRequest_oneof_request::Register(_)) => scheduler
+                .send(CdcMsg::Register { request, conn_id })
+                .map_err(|e| {
+                    RpcStatus::with_message(
+                        RpcStatusCode::RESOURCE_EXHAUSTED,
+                        format!("replication worker is busy: {:?}", e),
+                    )
+                }),
+            Some(cdcpb::ChangeDataRequest_oneof_request::Deregister(_)) => {
+                let deregister = if request.region_id == 0 {
+                    Deregister::Request {
+                        conn_id,
+                        request_id: request.request_id.into(),
+                    }
+                } else {
+                    Deregister::Region {
+                        conn_id,
+                        request_id: request.request_id.into(),
+                        region_id: request.region_id,
+                    }
+                };
+                scheduler.send(CdcMsg::Deregister(deregister)).map_err(|e| {
+                    RpcStatus::with_message(
+                        RpcStatusCode::RESOURCE_EXHAUSTED,
+                        format!("replication worker is busy: {:?}", e),
+                    )
+                })
+            }
+            _ => Err(RpcStatus::with_message(
+                RpcStatusCode::INVALID_ARGUMENT,
+                format!("request not supported: {:?}", request),
+            )),
+        }
+    }
+}
+
+impl ChangeData for ReplicationService {
+    fn event_feed(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<ChangeDataRequest>,
+        sink: DuplexSink<ChangeDataEvent>,
+    ) {
+        self.handle_event_feed(ctx, stream, sink, false);
+    }
+
+    fn event_feed_v2(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<ChangeDataRequest>,
+        sink: DuplexSink<ChangeDataEvent>,
+    ) {
+        self.handle_event_feed(ctx, stream, sink, true);
     }
 }
 
 impl Tikv for ReplicationService {
-    fn kv_scan(&mut self, _ctx: RpcContext<'_>, req: ScanRequest, sink: UnarySink<ScanResponse>) {
+    fn kv_scan(&mut self, ctx: RpcContext<'_>, req: ScanRequest, sink: UnarySink<ScanResponse>) {
         if req.reverse {
             let status = RpcStatus::new(RpcStatusCode::INVALID_ARGUMENT);
-            sink.fail(status);
+            ctx.spawn(
+                sink.fail(status.clone())
+                    .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
+            );
             return;
         }
         let mut resp = ScanResponse::default();
@@ -274,7 +409,10 @@ impl Tikv for ReplicationService {
             let epoch_not_match = EpochNotMatch::default();
             region_err.set_epoch_not_match(epoch_not_match);
             resp.set_region_error(region_err);
-            sink.success(resp);
+            ctx.spawn(
+                sink.success(resp)
+                    .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
+            );
             return;
         }
         let shard = res.unwrap();
@@ -284,33 +422,42 @@ impl Tikv for ReplicationService {
             .unwrap_or_else(|| shard.outer_end.clone());
         let read_ts = Some(req.get_version());
         let snap_access = shard.new_snap_access();
-        // TODO: handle locks.
-        let mut iter = snap_access.new_iterator(WRITE_CF, false, false, read_ts, false);
-        iter.set_range(outer_start_key, outer_end_key);
-        let mut kv_pairs = vec![];
-        let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
-        while iter.valid() {
-            if kv_pairs.len() == req.get_limit() as usize {
-                break;
+        let task = async move {
+            // TODO: handle locks.
+            let mut iter = snap_access
+                .new_iterator_async(WRITE_CF, false, false, read_ts, false)
+                .await;
+            iter.set_range_async(outer_start_key, outer_end_key).await;
+            let mut kv_pairs = vec![];
+            let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
+            while iter.valid() {
+                if kv_pairs.len() == req.get_limit() as usize {
+                    break;
+                }
+                let mut kv_pair = kvproto::kvrpcpb::KvPair::default();
+                let key = iter.key();
+                // trim keyspace prefix.
+                kv_pair.set_key(key[keyspace_prefix_len..].to_vec());
+                let val = iter.val();
+                if val.is_empty() {
+                    iter.next_async().await;
+                    continue;
+                }
+                kv_pair.set_value(val.to_vec());
+                kv_pairs.push(kv_pair);
+                iter.next_async().await;
             }
-            let mut kv_pair = kvproto::kvrpcpb::KvPair::default();
-            let key = iter.key();
-            // trim keyspace prefix.
-            kv_pair.set_key(key[keyspace_prefix_len..].to_vec());
-            let val = iter.val();
-            if val.is_empty() {
-                iter.next();
-                continue;
-            }
-            kv_pair.set_value(val.to_vec());
-            kv_pairs.push(kv_pair);
-            iter.next();
-        }
-        resp.set_pairs(kv_pairs.into());
-        sink.success(resp);
+            resp.set_pairs(kv_pairs.into());
+            sink.success(resp)
+                .unwrap_or_else(|e| {
+                    error!("kv_scan failed"; "error" => ?e);
+                })
+                .await
+        };
+        ctx.spawn(task);
     }
 
-    fn kv_get(&mut self, _ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
+    fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
         let mut resp = GetResponse::default();
         let region_id = req.get_context().get_region_id();
         let region_version = req.get_context().get_region_epoch().get_version();
@@ -320,31 +467,68 @@ impl Tikv for ReplicationService {
             let epoch_not_match = EpochNotMatch::default();
             region_err.set_epoch_not_match(epoch_not_match);
             resp.set_region_error(region_err);
-            sink.success(resp);
+            ctx.spawn(
+                sink.success(resp)
+                    .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
+            );
             return;
         }
         let shard = res.unwrap();
         let snap_access = shard.new_snap_access();
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
-        // TODO: handle locks.
-        let item = snap_access.get(WRITE_CF, &key, req.get_version());
-        if !item.get_value().is_empty() {
-            resp.set_value(item.get_value().to_vec());
-        } else {
-            resp.set_not_found(true);
-        }
-        sink.success(resp);
+        let task = async move {
+            // TODO: handle locks.
+            let item = snap_access
+                .get_async(WRITE_CF, &key, req.get_version())
+                .await;
+            if !item.get_value().is_empty() {
+                resp.set_value(item.get_value().to_vec());
+            } else {
+                resp.set_not_found(true);
+            }
+            sink.success(resp)
+                .unwrap_or_else(|e| {
+                    error!("kv_get failed"; "error" => ?e);
+                })
+                .await
+        };
+        ctx.spawn(task);
     }
 
     fn kv_scan_lock(
         &mut self,
-        _ctx: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         req: ScanLockRequest,
         sink: UnarySink<ScanLockResponse>,
     ) {
         // TODO: forward resolve lock request to upstream.
         warn!("received scan lock from CDC {:?}", req);
-        let scan_lock_resp = ScanLockResponse::new();
-        sink.success(scan_lock_resp);
+        let resp = ScanLockResponse::new();
+        ctx.spawn(sink.success(resp).unwrap_or_else(|e| {
+            error!("kv_scan_lock failed"; "error" => ?e);
+        }));
     }
+}
+
+async fn bootstrap(pd_client: Arc<RpcClient>, store_id: u64, advertise_addr: String) -> Result<()> {
+    let bootstrapped = pd_client.is_cluster_bootstrapped()?;
+    if !bootstrapped {
+        let mut store = metapb::Store::new();
+        store.set_id(store_id);
+        store.set_node_state(NodeState::Serving);
+        store.set_address(advertise_addr);
+        store.set_version(tikv_build_version().to_string());
+        let mut initial_region = metapb::Region::new();
+        initial_region.set_id(1);
+        let mut initial_peer = metapb::Peer::new();
+        initial_peer.set_id(1);
+        initial_peer.set_store_id(store_id);
+        initial_region.set_peers(vec![initial_peer].into());
+        let mut initial_epoch = RegionEpoch::new();
+        initial_epoch.set_version(1);
+        initial_epoch.set_conf_ver(1);
+        initial_region.set_region_epoch(initial_epoch);
+        pd_client.bootstrap_cluster(store, initial_region)?;
+    }
+    Ok(())
 }

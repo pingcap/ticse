@@ -2,6 +2,7 @@
 
 use std::{
     io::Write as _,
+    path::Path,
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
@@ -13,7 +14,7 @@ use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, S3Fs},
     ia::util::IaConfig,
     metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
-    table::{columnar::build_schema_file, ChecksumType},
+    table::{schema_file::build_schema_file, ChecksumType},
 };
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
@@ -21,13 +22,14 @@ use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassSpec};
 use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClientOptions,
     keyspace::make_row_key,
     oss::{prepare_dfs, ObjectStorageService},
     tidb::TidbCluster,
+    util::broadcast_schema_file_request_and_check,
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
     IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
 };
@@ -67,8 +69,6 @@ const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to make eviction more frequent.
 
-const OSS_CHAOS_INTERVAL: Duration = Duration::from_secs(10);
-
 #[test]
 fn test_random_all() {
     init_logger();
@@ -100,6 +100,7 @@ fn test_random_all() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
@@ -137,6 +138,7 @@ fn test_random_all() {
     let s3fs = S3Fs::new_from_config(dfs_conf);
 
     // Start workloads & schedulers.
+    let running = Running::new_start();
     let mut handles = vec![
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
@@ -162,6 +164,7 @@ fn test_random_all() {
         tolerate_err: 1,
         strict_tolerate: true,
         max_retry: 20,
+        lower_memory: switches.restore_lower_memory,
         ..Default::default()
     };
     for _ in 0..RESTORE_CONCURRENCY {
@@ -175,7 +178,7 @@ fn test_random_all() {
             TIMEOUT,
         ));
     }
-    let load_data_task_timeout = Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 30));
+    let load_data_task_timeout = Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 90));
     for _i in 0..LOAD_DATA_CONCURRENCY {
         let load_data_config = load_data_config.clone();
         handles.push(spawn_load_data(
@@ -238,7 +241,7 @@ fn test_random_all() {
     }
 
     if switches.enable_oss_chaos {
-        handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, TIMEOUT))
+        handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
 
     // Main loop.
@@ -252,6 +255,7 @@ fn test_random_all() {
 
     // Finish.
     info!("test finished, stopping all workers");
+    running.stop();
     for handle in handles {
         handle.join().unwrap();
     }
@@ -293,7 +297,8 @@ fn test_random_all() {
     let stdout = std::io::stdout();
     writeln!(
         stdout.lock(),
-        "TEST SUCCEED: elapsed {:?},{:?}, region {}, verified_records {}, {:?}",
+        "{} TEST SUCCEED: elapsed {:?},{:?}, region {}, verified_records {}, {:?}",
+        test_id(),
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         region_number,
@@ -376,7 +381,7 @@ fn prepare_cluster(
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
-        conf.enable_inner_key_offset = true;
+        conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
         conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
         conf.security = security_conf.clone();
 
@@ -386,6 +391,7 @@ fn prepare_cluster(
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.raft_store.enable_kv_engine_meta_diff = true;
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
@@ -397,12 +403,20 @@ fn prepare_cluster(
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 8;
         conf.rfengine.dfs_worker_memory_limit = dfs_worker_memory_limit.into();
+        conf.rfengine.wal_secondary_dir = Path::new(&conf.rfengine.wal_sync_dir)
+            .with_file_name("wal2")
+            .to_string_lossy()
+            .to_string();
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
         conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
-        conf.kvengine.update_inner_key_offset = true;
+        conf.kvengine.value_cache_capacity = if switches.enable_value_cache {
+            ReadableSize::mb(1).into()
+        } else {
+            0.into()
+        };
         if enable_ia {
             conf.kvengine.ia = IaConfig {
                 mem_cap: IA_MEM_CAP_DEF.into(),
@@ -414,7 +428,10 @@ fn prepare_cluster(
         }
 
         conf.storage.flow_control.enable = true;
+        conf.storage.flow_control.min_region_speed_limit = ReadableSize(16);
+        conf.storage.flow_control.max_region_speed_limit = ReadableSize::mb(1);
         conf.storage.scheduler_worker_pool_size = cpu_cores;
+        conf.storage.check_backup_ts = switches.txn_check_backup_ts;
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
@@ -475,11 +492,11 @@ fn prepare_cluster(
         .map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16))
         .collect();
     let ia_table_ratio = switches.ia_table_ratio;
-    let storage_class_fn = Box::new(move |_| {
+    let sc_spec_fn = Box::new(move |_| {
         if thread_rng().gen_bool(ia_table_ratio) {
-            StorageClass::Ia
+            StorageClass::Ia.into()
         } else {
-            StorageClass::default()
+            StorageClassSpec::default()
         }
     });
     cluster.keyspace_manager().create_keyspaces(
@@ -488,7 +505,7 @@ fn prepare_cluster(
         &CreateKeyspaceOptions {
             table_count: INITIAL_TABLE_COUNT,
             schema_enable_ratio: TABLE_SCHEMA_ENABLE_RATIO,
-            storage_class_fn,
+            storage_class_spec_fn: sc_spec_fn,
         },
         Some(&mut rng),
     );
@@ -514,21 +531,23 @@ fn prepare_cluster(
             .unwrap();
         if !keyspace_meta.schemas().is_empty() {
             let schema_version = 10;
-            let schema_data =
-                build_schema_file(keyspace_id, schema_version, keyspace_meta.schemas(), 0);
+            let schema_data: Bytes =
+                build_schema_file(keyspace_id, schema_version, keyspace_meta.schemas(), 0).into();
             let schema_file_id = pd_client.alloc_id().unwrap();
             runtime
                 .block_on(fs.create(
                     schema_file_id,
-                    schema_data.into(),
+                    schema_data.clone(),
                     dfs::Options::default().with_type(FileType::Schema),
                 ))
                 .unwrap();
+            let schema_file =
+                SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
             // Setup schema file to stores.
-            runtime.block_on(broadcast_schema_file_request(
+            runtime.block_on(broadcast_schema_file_request_and_check(
                 &stores,
                 keyspace_id,
-                schema_file_id,
+                &schema_file,
                 Duration::from_secs(30),
             ));
         }
@@ -584,17 +603,26 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
 pub(crate) struct Switches {
     pub ia_table_ratio: f64,
     pub enable_oss_chaos: bool,
+    pub txn_check_backup_ts: bool,
+    pub enable_value_cache: bool,
+    pub restore_lower_memory: bool,
 }
 
 impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
-        let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.2);
+        let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.5);
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
+        let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
+        let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
+        let lower_memory = rng.gen_bool(0.5);
 
         Self {
             ia_table_ratio,
             enable_oss_chaos,
+            txn_check_backup_ts,
+            enable_value_cache,
+            restore_lower_memory: lower_memory,
         }
     }
 }

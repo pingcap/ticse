@@ -7,7 +7,7 @@ use futures::{executor::block_on, future::try_join_all};
 use kvengine::ia::util::IaConfig;
 use kvproto::kvrpcpb;
 use rstest::rstest;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
     alloc_node_id_vec,
     client::{
@@ -71,7 +71,7 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
 
     // Commit:
     let new_commit_ts = client
-        .kv_commit(txn_muts.clone(), start_ts, commit_ts)
+        .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
         .unwrap();
     assert!(new_commit_ts > commit_ts);
 
@@ -219,7 +219,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
         .unwrap();
     let commit_ts = client.get_ts();
     client
-        .kv_commit(txn_muts.clone(), start_ts, commit_ts)
+        .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
         .unwrap();
 
     // Another write:
@@ -353,7 +353,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
             .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client
-            .kv_commit(txn_muts.clone(), start_ts, client.get_ts())
+            .kv_commit(txn_muts.clone(), start_ts, client.get_ts(), false)
             .unwrap();
 
         client.put_kv_in_ref_store(vec![mutation]);
@@ -521,7 +521,6 @@ fn prepare_cluster(
     init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.rocksdb.writecf.write_buffer_size = ReadableSize(1024);
         conf.rocksdb.writecf.block_size = ReadableSize(256);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize(2048);
@@ -540,11 +539,11 @@ fn prepare_cluster(
 
     let ks_opts = CreateKeyspaceOptions {
         table_count: 1,
-        storage_class_fn: Box::new(move |_| {
+        storage_class_spec_fn: Box::new(move |_| {
             if enable_ia {
-                StorageClass::Ia
+                StorageClass::Ia.into()
             } else {
-                StorageClass::default()
+                StorageClassSpec::default()
             }
         }),
         ..Default::default()
@@ -580,11 +579,11 @@ fn prepare_cluster(
         .interval_dur(Duration::from_millis(500))
         .must_wait(
             || {
-                let Some(shard) = cluster.get_active_shard_by_key(&table_key) else {
+                let Some(shard) = cluster.get_latest_shard_by_key(&table_key) else {
                     return false;
                 };
                 let stats = shard.get_stats();
-                let compacted = stats.is_major_compacted();
+                let compacted = !stats.write_cf_level_n_is_empty();
                 if !compacted && last_retry_time.saturating_elapsed() >= Duration::from_secs(5) {
                     info!("retry major compaction, stats {:?}", stats);
                     cluster.request_major_compaction(
@@ -601,7 +600,7 @@ fn prepare_cluster(
             },
             || {
                 let stats = cluster
-                    .get_active_shard_by_key(&table_key)
+                    .get_latest_shard_by_key(&table_key)
                     .map(|x| x.get_stats());
                 format!("wait for compacted & async timeout: {:?}", stats)
             },
@@ -620,7 +619,7 @@ fn prepare_cluster(
     info!(
         "shard: {:?}",
         cluster
-            .get_active_shard_by_key(&table_key)
+            .get_latest_shard_by_key(&table_key)
             .map(|x| x.get_stats())
     );
     (cluster, keyspace_id, table_id)
@@ -639,6 +638,7 @@ fn make_put(key: Bytes, value: Bytes) -> Mutation {
         op: kvrpcpb::Op::Put,
         key,
         value,
+        ..Default::default()
     }
 }
 
@@ -647,6 +647,7 @@ fn make_insert(key: Bytes, value: Bytes) -> Mutation {
         op: kvrpcpb::Op::Insert,
         key,
         value,
+        ..Default::default()
     }
 }
 

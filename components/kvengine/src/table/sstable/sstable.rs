@@ -9,17 +9,17 @@ use std::{
     sync::Arc,
 };
 
-use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
-use moka::sync::SegmentedCache;
+use schema::schema::StorageClass;
+use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
-    ia::types::FileSegmentIdent,
+    ia::{ia_auto_file::IaAutoFile, types::FileSegmentIdent},
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -56,7 +56,7 @@ impl fmt::Debug for SsTable {
             .field("tombs", &self.tombs)
             .field("max_ts", &self.max_ts)
             .field("kv_size", &self.kv_size)
-            .field("l0_version", &self.l0_version)
+            .field("snap_version", &self.snap_version)
             .field("is_sync", &self.is_sync())
             .finish()
     }
@@ -103,7 +103,7 @@ impl SsTable {
         &self,
         key: InnerKey<'_>,
         version: u64,
-        mut key_hash: u64,
+        key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
@@ -111,7 +111,6 @@ impl SsTable {
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
-        self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
@@ -133,14 +132,6 @@ impl SsTable {
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
         Value::decode(out_val_owner.as_slice())
-    }
-
-    fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
-        if let Some(keyspace_id) = self.keyspace_id {
-            let mut outer_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-            outer_key.extend_from_slice(key.deref());
-            *key_hash = farmhash::fingerprint64(&outer_key);
-        }
     }
 
     #[maybe_async::both]
@@ -192,13 +183,13 @@ impl SsTable {
         out_val_owner: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
-        if self.max_ts < version {
+        if self.max_ts <= version {
             return table::Value::new();
         }
         let val = self
             .get(key, u64::MAX, key_hash, out_val_owner, level)
             .await;
-        if val.version >= version {
+        if val.version > version {
             return val;
         }
         table::Value::new()
@@ -283,6 +274,7 @@ pub struct SsTableCore {
     smallest_buf: Bytes,
     biggest_buf: Bytes,
     pub max_ts: u64,
+    pub max_lock_ts: u64,
     pub entries: u32,
     pub old_entries: u32,
     pub tombs: u32,
@@ -292,10 +284,11 @@ pub struct SsTableCore {
     old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
-    pub l0_version: u64,
-    // Legacy table has key with keyspace_id prefix,
-    // We need to prepend it to perform bloom filter get.
-    pub keyspace_id: Option<u32>,
+    pub snap_version: SnapVersion,
+}
+
+pub enum SsTableProperty {
+    MaxTs(u64),
 }
 
 impl SsTableCore {
@@ -331,39 +324,41 @@ impl SsTableCore {
         let mut smallest_buf = Bytes::new();
         let mut biggest_buf = Bytes::new();
         let mut max_ts = 0;
+        let mut max_lock_ts = 0;
         let mut entries = 0;
         let mut old_entries = 0;
         let mut tombs = 0;
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut encryption_ver = 0;
-        let mut l0_version = 0;
+        let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
-            if key == PROP_KEY_SMALLEST.as_bytes() {
+            if key == PROP_KEY_SMALLEST {
                 smallest_buf = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_BIGGEST.as_bytes() {
+            } else if key == PROP_KEY_BIGGEST {
                 biggest_buf = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_MAX_TS.as_bytes() {
+            } else if key == PROP_KEY_MAX_TS {
                 max_ts = LittleEndian::read_u64(val);
-            } else if key == PROP_KEY_ENTRIES.as_bytes() {
+            } else if key == PROP_KEY_MAX_LOCK_TS {
+                max_lock_ts = LittleEndian::read_u64(val);
+            } else if key == PROP_KEY_ENTRIES {
                 entries = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_OLD_ENTRIES.as_bytes() {
+            } else if key == PROP_KEY_OLD_ENTRIES {
                 old_entries = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_TOMBS.as_bytes() {
+            } else if key == PROP_KEY_TOMBS {
                 tombs = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_KV_SIZE.as_bytes() {
+            } else if key == PROP_KEY_KV_SIZE {
                 kv_size = Some(LittleEndian::read_u64(val));
-            } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE.as_bytes() {
+            } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
                 in_use_total_blob_size = LittleEndian::read_u64(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+            } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_L0_VERSION.as_bytes() {
-                l0_version = LittleEndian::read_u64(val);
+            } else if key == PROP_KEY_SNAP_VERSION {
+                snap_version = LittleEndian::read_u64(val).into();
             }
         }
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
         let core = Self {
             file,
             cache,
@@ -374,6 +369,7 @@ impl SsTableCore {
             smallest_buf,
             biggest_buf,
             max_ts,
+            max_lock_ts,
             entries,
             old_entries,
             tombs,
@@ -383,10 +379,55 @@ impl SsTableCore {
             old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
-            l0_version,
-            keyspace_id,
+            snap_version,
         };
         Ok(core)
+    }
+
+    // Support max_ts only.
+    // TODO: Support other properties.
+    pub fn extract_property_from_table_meta_file(
+        table_meta_file: &dyn File,
+        prop_key: &[u8],
+    ) -> Result<SsTableProperty> {
+        let mut footer = Footer::default();
+        let footer_data = table_meta_file.read_footer(FOOTER_SIZE)?;
+        footer.unmarshal(footer_data.chunk());
+        if !footer.is_match() {
+            return Err(table::Error::InvalidMagicNumber);
+        }
+
+        let meta_size = table_meta_file.size();
+        let table_meta_off = footer.meta_offset() as u64;
+        let table_size = table_meta_off + meta_size;
+
+        let props_data = table_meta_file.read_table_meta(
+            footer.properties_offset as u64 - table_meta_off,
+            footer.properties_len(table_size as usize),
+        )?;
+        let mut prop_slice = props_data.chunk();
+        validate_checksum_with_fix(prop_slice, &footer, table_meta_file, None)?;
+        prop_slice = &prop_slice[4..];
+        while !prop_slice.is_empty() {
+            let (key, val, remain) = parse_prop_data(prop_slice);
+            prop_slice = remain;
+            if key == prop_key {
+                let v = match key {
+                    PROP_KEY_MAX_TS => SsTableProperty::MaxTs(LittleEndian::read_u64(val)),
+                    _ => {
+                        return Err(table::Error::Other(format!(
+                            "property not supported: {:?}",
+                            key
+                        )));
+                    }
+                };
+                return Ok(v);
+            }
+        }
+        Err(table::Error::Other(format!(
+            "property not found: {:?}",
+            prop_key
+        )))
     }
 
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
@@ -593,6 +634,19 @@ impl SsTableCore {
         self.file.id()
     }
 
+    pub fn file(&self) -> &Arc<dyn File> {
+        &self.file
+    }
+
+    pub fn try_get_auto_ia_file(&self) -> Option<Arc<IaAutoFile>> {
+        self.file.clone().as_any().downcast::<IaAutoFile>().ok()
+    }
+
+    #[inline]
+    pub(crate) fn is_storage_class_ia(&self) -> bool {
+        self.file.storage_class() == StorageClass::Ia
+    }
+
     /// The size on disk in bytes.
     /// Should be equal to `self.file.size()` for L1+, and less than or equal to
     /// for L0.
@@ -668,6 +722,16 @@ impl SsTableCore {
         self.encryption_ver
     }
 
+    pub fn get_max_lock_ts(&self) -> u64 {
+        // For legacy file, the max_lock_ts is zero, we use file id instead.
+        // TODO: use tbl.max_lock_ts directly after all old lock files are GCed.
+        if self.max_lock_ts > 0 {
+            self.max_lock_ts
+        } else {
+            self.file.id()
+        }
+    }
+
     #[inline]
     fn validate_checksum_with_fix(&self, data: &[u8]) -> Result<()> {
         validate_checksum_with_fix(
@@ -690,6 +754,7 @@ impl SsTableCore {
     }
 }
 
+// Used in sstable and blobtable.
 #[derive(Clone)]
 pub struct Index {
     common_prefix: Bytes,
@@ -699,13 +764,21 @@ pub struct Index {
 }
 
 impl Index {
-    pub(crate) fn new(mut data: Bytes) -> Result<Self> {
+    pub(crate) fn new(data: Bytes) -> Result<Self> {
+        Self::new_with_opts(data, BLOCK_ADDR_SIZE)
+    }
+
+    pub(crate) fn new_for_blob(data: Bytes) -> Result<Self> {
+        Self::new_with_opts(data, 4)
+    }
+
+    fn new_with_opts(mut data: Bytes, block_addr_size: usize) -> Result<Self> {
         let _checksum = data.get_u32_le();
         assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
         let num_blocks = data.get_u32_le() as usize;
         let block_key_offs = data.slice(..num_blocks * 4);
         data.advance(block_key_offs.len());
-        let block_addrs = data.slice(..num_blocks * BLOCK_ADDR_SIZE);
+        let block_addrs = data.slice(..num_blocks * block_addr_size);
         data.advance(block_addrs.len());
         let common_prefix_len = data.get_u16_le() as usize;
         let common_prefix = data.slice(..common_prefix_len);
@@ -727,6 +800,11 @@ impl Index {
     pub(crate) fn get_block_addr(&self, pos: usize) -> BlockAddress {
         let off = pos * BLOCK_ADDR_SIZE;
         BlockAddress::from_slice(&self.block_addrs[off..off + BLOCK_ADDR_SIZE])
+    }
+
+    pub(crate) fn get_block_addr_for_blob(&self, pos: usize) -> u32 {
+        let off = pos * 4;
+        LittleEndian::read_u32(&self.block_addrs[off..off + 4])
     }
 
     pub fn num_blocks(&self) -> usize {
@@ -828,7 +906,7 @@ impl BlockCacheKey {
 }
 
 const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
-const BLOCK_CACHE_SHARDS: usize = 256;
+const BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
 
 #[inline]
 fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
@@ -840,14 +918,12 @@ fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
 #[serde(rename_all = "kebab-case")]
 pub enum BlockCacheType {
     #[default]
-    Moka = 0,
     Quick = 1,
     None = 2,
 }
 
 #[derive(Clone)]
 pub enum BlockCache {
-    Moka(SegmentedCache<BlockCacheKey, Bytes>),
     Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>),
     None,
 }
@@ -857,18 +933,12 @@ impl BlockCache {
         if max_capacity == 0 {
             return BlockCache::None;
         }
-
+        let block_cache_shards =
+            (SysQuota::cpu_cores_quota() as usize).max(1) * BLOCK_CACHE_SHARDS_PER_CORE;
         match tp {
-            BlockCacheType::Moka => {
-                let cache = SegmentedCache::builder(BLOCK_CACHE_SHARDS)
-                    .weigher(|k, v| block_weight(k, v) as u32)
-                    .max_capacity(max_capacity)
-                    .build();
-                Self::Moka(cache)
-            }
             BlockCacheType::Quick => {
                 let opts = quick_cache::OptionsBuilder::new()
-                    .shards(BLOCK_CACHE_SHARDS)
+                    .shards(block_cache_shards)
                     .weight_capacity(max_capacity)
                     .estimated_items_capacity(
                         max_capacity as usize / (BLOCK_CACHE_KEY_SIZE + block_size),
@@ -889,7 +959,6 @@ impl BlockCache {
 
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         match self {
-            Self::Moka(cache) => cache.get(key),
             Self::Quick(cache) => cache.get(key),
             Self::None => None,
         }
@@ -905,9 +974,6 @@ impl BlockCache {
             init()
         };
         match self {
-            Self::Moka(cache) => cache
-                .try_get_with(key, init)
-                .map_err(|err| err.as_ref().clone()),
             Self::Quick(cache) => cache.get_or_insert_with(&key, init),
             Self::None => init(),
         }
@@ -939,10 +1005,7 @@ impl BlockCache {
             init.await
         };
         match self {
-            Self::Moka(_) | Self::None => {
-                // Moka does not support async.
-                init.await
-            }
+            Self::None => init.await,
             Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
         }
     }
@@ -965,7 +1028,6 @@ impl BlockCache {
 
     pub fn weighted_size(&self) -> u64 {
         match self {
-            Self::Moka(cache) => cache.weighted_size(),
             Self::Quick(cache) => cache.weight(),
             Self::None => 0,
         }
@@ -973,7 +1035,7 @@ impl BlockCache {
 
     fn report_cache_miss(&self) {
         match self {
-            Self::Moka(_) | Self::Quick(_) => crate::metrics::ENGINE_CACHE_MISS.inc_by(1),
+            Self::Quick(_) => crate::metrics::ENGINE_CACHE_MISS.inc_by(1),
             Self::None => {}
         }
     }

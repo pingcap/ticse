@@ -40,6 +40,8 @@ pub enum Error {
     PitrTsError(u64, u64, u64),
     #[error("PD error {0}")]
     PdError(pd_client::Error),
+    #[error("PD control error {0}")]
+    PdCtlError(#[from] pd_client::pd_control::Error),
     #[error("Split regions error {0}")]
     SpitRegionsError(pd_client::Error),
     #[error("Etcd error {0}")]
@@ -62,6 +64,8 @@ pub enum Error {
     HttpError(http::StatusCode, String),
     #[error("HTTP error {0}:{1:?}")]
     HttpPbError(http::StatusCode, kvproto::errorpb::Error),
+    #[error("Security client error {0}")]
+    SecurityClientError(#[from] security::HttpClientError),
     #[error("Retry limit exceeded, last error {0}")]
     RetryLimitExceeded(Box<Error>),
     #[error("Restore other keyspace from/to default keyspace")]

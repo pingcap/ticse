@@ -2,14 +2,15 @@
 
 use std::{error::Error as StdError, future::Future, sync::Arc, time::Duration};
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
 use cloud_server::StatusServer as CloudStatusServer;
 use dashmap::DashMap;
 use flate2::{write::GzEncoder, Compression};
 use http::{
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
-    HeaderValue, Method, Request, Response,
+    request::Parts,
+    HeaderValue, Method, Request, Response, StatusCode,
 };
 use hyper::{
     server::accept::Accept,
@@ -17,18 +18,22 @@ use hyper::{
     Body,
 };
 use kvengine::{
-    context::{IaCtx, PrepareType, SnapCtx},
+    context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
-    dfs::{CacheFs, S3Fs},
-    table::{columnar::SchemaFile, sstable::BlockCache, ChecksumType},
+    dfs::{S3Fs, DFS_REMOTE_CACHE_ADDR_HEADER},
+    local_compact,
+    metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+    table::{file::File, schema_file::SchemaFile, sstable::BlockCache, ChecksumType},
     txn_chunk_manager::TxnChunkManager,
-    SnapAccess,
+    CompactionCtx, CompactionRequest, CompactionType, IdAllocator, SnapAccess,
+    CURRENT_COMPACTOR_VERSION, INCOMPATIBLE_COMPACTOR_ERROR_CODE,
 };
 use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use replication_worker::ReplicationScheduler;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
+use security::HttpClient;
 use tikv::{
     coprocessor::{
         remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM,
@@ -45,6 +50,7 @@ use tikv_util::{
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
     time::Instant,
+    warn,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -55,17 +61,18 @@ use crate::{
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
+    Config,
 };
 
 pub(crate) struct Context {
+    pub config: Config,
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
     pub s3fs: Arc<S3Fs>,
-    pub cache_fs: Arc<CacheFs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
-    pub replication_scheduler: Option<ReplicationScheduler>,
+    pub rep_scheduler: Option<ReplicationScheduler>,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
@@ -77,25 +84,35 @@ pub(crate) struct Context {
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
+    pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
+    pub http_client: Arc<HttpClient>,
+    pub remote_cache_ttl: Duration,
 }
 
 impl Context {
-    pub(crate) fn get_snap_ctx(&self, use_cache_fs: bool) -> SnapCtx {
-        let dfs: Arc<dyn dfs::Dfs> = if use_cache_fs {
-            self.cache_fs.clone() as _
+    pub(crate) fn get_snap_ctx(&self, dfs_remote_cache_addr: Option<&str>) -> SnapCtx {
+        let dfs: Arc<dyn dfs::Dfs> = if let Some(dfs_cache_addr) = dfs_remote_cache_addr {
+            Arc::new(dfs::RemoteCachedDfs::new(
+                self.s3fs.clone(),
+                dfs_cache_addr.to_string(),
+                self.http_client.clone(),
+                self.remote_cache_ttl,
+            ))
         } else {
-            self.s3fs.clone() as _
+            self.s3fs.clone()
         };
-
         SnapCtx {
             dfs,
             master_key: self.master_key.clone(),
             block_cache: self.block_cache.clone(),
+            vector_index_cache: None,
+            columnar_file_cache: None,
             schema_files: self.schema_files.clone(),
             txn_chunk_manager: self.txn_chunk_manager.clone(),
             ia_ctx: self.ia_ctx.clone(),
             prepare_type: PrepareType::All,
             read_columnar: self.read_columnar,
+            meta_file_cache: self.meta_file_cache.clone(),
         }
     }
 }
@@ -143,17 +160,7 @@ where
                             let ob_start = Instant::now_coarse();
 
                             let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
-                            let resp = kvengine::handle_remote_compaction(
-                                ctx.thread_pool.clone(),
-                                ctx.s3fs.clone(),
-                                req,
-                                ctx.compression_lvl,
-                                ctx.checksum_type,
-                                allocator,
-                                ctx.master_key.clone(),
-                                ctx.memory_limiter.clone(),
-                            )
-                            .await;
+                            let resp = handle_remote_compaction(ctx, req, allocator).await;
 
                             if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
                                 REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM
@@ -162,11 +169,8 @@ where
                             resp
                         }
                         path if path.starts_with("/cdc") => {
-                            replication_worker::handle_cdc_request(
-                                ctx.replication_scheduler.as_ref(),
-                                req,
-                            )
-                            .await
+                            replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
+                                .await
                         }
                         "/coprocessor" => handle_coprocessor(ctx, req).await,
                         "/load_data" => handle_load_data(ctx, req).await,
@@ -228,7 +232,13 @@ async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    spawn_and_await(ctx.thread_pool.clone(), handle_remote_coprocessor(ctx, req)).await
+    let (parts, body) = req.into_parts();
+    let body = hyper::body::to_bytes(body).await?;
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        handle_remote_coprocessor(ctx, parts, body),
+    )
+    .await
 }
 
 async fn handle_load_data(
@@ -236,9 +246,11 @@ async fn handle_load_data(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let load_data_manager = ctx.load_manager.clone();
+    let (parts, body) = req.into_parts();
+    let body = hyper::body::to_bytes(body).await?;
     spawn_and_await(
         ctx.thread_pool.clone(),
-        load_data::handle_load_data(load_data_manager, req),
+        load_data::handle_load_data(load_data_manager, parts, body),
     )
     .await
 }
@@ -248,9 +260,10 @@ async fn handle_restore_keyspace(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let br_manager = ctx.br_manager.clone();
+    let (parts, _) = req.into_parts();
     spawn_and_await(
         ctx.thread_pool.clone(),
-        native_br::handle_restore_keyspace(br_manager, req),
+        native_br::handle_restore_keyspace(br_manager, parts),
     )
     .await
 }
@@ -259,14 +272,16 @@ async fn handle_txn_chunk(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let (parts, body) = req.into_parts();
+    let body = hyper::body::to_bytes(body).await?;
     spawn_and_await(
         ctx.thread_pool.clone(),
-        txn_chunk::handle_txn_chunk(ctx, req),
+        txn_chunk::handle_txn_chunk(ctx, parts, body),
     )
     .await
 }
 
-// Debug API to sleep for 60 seconds
+// Debug API to sleep for 5 seconds
 #[cfg(debug_assertions)]
 async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
     info!("sleep for 5 seconds");
@@ -280,22 +295,30 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
 
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(20);
 
+// Return `StatusCode::SERVICE_UNAVAILABLE` to indicate that the request can be
+// retried later.
 async fn handle_remote_coprocessor(
     ctx: Arc<Context>,
-    req: hyper::Request<hyper::Body>,
+    parts: Parts,
+    req_body: Bytes,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let accept_pb = req.headers().is_accept_protobuf();
-    let req_body = hyper::body::to_bytes(req.into_body()).await?;
+    let accept_pb = parts.headers.is_accept_protobuf();
     let decode_res = decode_remote_cop_request(req_body.chunk());
     if let Err(err) = decode_res {
         let body = hyper::Body::from(format!("{:?}", err));
-        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+        return Ok(hyper::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(body)
+            .unwrap());
     }
     let (req_data, mem_data, snap_data) = decode_res.unwrap();
     let mut cop_req = kvproto::coprocessor::Request::default();
     if let Err(err) = cop_req.merge_from_bytes(req_data) {
         let body = hyper::Body::from(format!("{:?}", err));
-        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+        return Ok(hyper::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(body)
+            .unwrap());
     }
     let cop_ctx = cop_req.get_context();
     let keyspace_id = cop_ctx.keyspace_id;
@@ -314,26 +337,40 @@ async fn handle_remote_coprocessor(
             "tag" => tag,
         );
         let body = hyper::Body::from("wait permit timeout");
-        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+        return Ok(hyper::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(body)
+            .unwrap());
     }
     let _permit = res.unwrap();
 
     let req_type = cop_req.get_tp();
     let snap_start = Instant::now_coarse();
-    let use_cache_fs = matches!(req_type, REQ_TYPE_DAG);
-    let snap_ctx = ctx.get_snap_ctx(use_cache_fs);
+    let snap_ctx = ctx.get_snap_ctx(get_dfs_remote_cache_addr(&parts));
+    let mem_limiter = ctx.memory_limiter.clone();
     let snap_access_res =
-        SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data).await;
+        SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;
     if let Err(err) = snap_access_res.as_ref() {
-        let body = hyper::Body::from(format!("{:?}", err));
-        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+        let body = hyper::Body::from(format!("{:?}", &err));
+        let status_code = if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return Ok(hyper::Response::builder()
+            .status(status_code)
+            .body(body)
+            .unwrap());
     }
     if handle_start.saturating_elapsed() > timeout {
         info!("construct snapshot timeout"; "tag" => tag);
         let body = hyper::Body::from("construct snapshot timeout");
-        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+        return Ok(hyper::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(body)
+            .unwrap());
     }
-    let snap_access = snap_access_res.unwrap();
+    let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
 
     let prefetch_start = Instant::now_coarse();
     if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
@@ -354,26 +391,34 @@ async fn handle_remote_coprocessor(
             Err(err) => {
                 error!("{} prefetch failed, error {:?}", tag, err);
                 let body = hyper::Body::from("prefetch segments failed");
-                return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(body)
+                    .unwrap());
             }
         }
         if deadline.check().is_err() {
             info!("prefetch timeout"; "tag" => tag);
             let body = hyper::Body::from("prefetch segments timeout");
-            return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
         }
     }
 
-    let snap = RegionSnapshot::from_snapshot(snap_access);
+    let snap = RegionSnapshot::from_snapshot(snap_access, None);
     let process_start = Instant::now_coarse();
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
         cop_req,
         None,
         Duration::from_secs(60),
+        ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
         snap,
     )
     .await;
+    drop(mem_limiter_guard);
     if let Err(err) = result {
         error!("{} remote coprocessor failed, error {:?}", tag, err);
         if accept_pb {
@@ -386,7 +431,10 @@ async fn handle_remote_coprocessor(
                 .unwrap());
         } else {
             let body = hyper::Body::from(format!("{:?}", err));
-            return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body)
+                .unwrap());
         }
     }
 
@@ -439,9 +487,20 @@ async fn handle_remote_coprocessor(
         Err(err) => {
             error!("{} serialize response failed, error {:?}", tag, err);
             let body = hyper::Body::from(format!("{:?}", err));
-            Ok(hyper::Response::builder().status(500).body(body).unwrap())
+            Ok(hyper::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body)
+                .unwrap())
         }
     }
+}
+
+fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
+    parts
+        .headers
+        .get(DFS_REMOTE_CACHE_ADDR_HEADER)?
+        .to_str()
+        .ok()
 }
 
 pub fn get_cop_req_tag(cop_req: &kvproto::coprocessor::Request) -> String {
@@ -483,6 +542,125 @@ async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>>
             .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     Ok(resp)
+}
+
+async fn handle_remote_compaction(
+    ctx: Arc<Context>,
+    req: hyper::Request<hyper::Body>,
+    id_allocator: Arc<dyn IdAllocator>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let thread_pool = ctx.thread_pool.clone();
+    let dfs = ctx.s3fs.clone();
+    let compression_lvl = ctx.compression_lvl;
+    let checksum_type = ctx.checksum_type;
+    let master_key = ctx.master_key.clone();
+
+    let req_body = hyper::body::to_bytes(req.into_body()).await?;
+    let result = serde_json::from_slice(req_body.chunk());
+    if result.is_err() {
+        let err_str = result.unwrap_err().to_string();
+        return Ok(hyper::Response::builder()
+            .status(400)
+            .body(err_str.into())
+            .unwrap());
+    }
+    let comp_req: CompactionRequest = result.unwrap();
+
+    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
+        warn!(
+            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
+            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
+        );
+        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
+        return Ok(hyper::Response::builder()
+            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
+            .body(err_str.into())
+            .unwrap());
+    }
+
+    if comp_req.input_size == 0 {
+        warn!("input_size not set: {:?}", comp_req);
+        // TODO: `debug_assert!(false)`.
+    }
+
+    let _permit = if let CompactionType::VectorIndex(vec_idx_update) = &comp_req.compaction_tp {
+        // Try acquire permit without waiting. If failed, return ASAP to make the client
+        // retry request to another worker instance.
+        match ctx.worker_limiter.try_acquire_vector_index_permit() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let err_str = "vector index compaction requests throttled";
+                warn!("{}: {:?}", err_str, vec_idx_update);
+                let body = hyper::Body::from(err_str);
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(body)
+                    .unwrap());
+            }
+        }
+    } else {
+        None
+    };
+
+    let memory_limiter = ctx.memory_limiter.clone();
+    let request_size = comp_req.input_size * 2; // The memory usage is 2x input size for both reading and writing.
+    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
+        Ok(guard) => guard,
+        Err(exceeded_size) => {
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
+            warn!("{} memory limit exceeded", comp_req.get_tag();
+                "request_size" => request_size, "exceeded" => exceeded_size,
+                "limiter" => ?memory_limiter);
+            let body = hyper::Body::from("memory limit exceeded");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
+
+    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
+        None
+    } else {
+        Some(
+            master_key
+                .decrypt_encryption_key(&comp_req.exported_encryption_key)
+                .unwrap(),
+        )
+    };
+    let comp_ctx = CompactionCtx {
+        req: Arc::new(comp_req),
+        dfs,
+        compression_lvl,
+        id_allocator,
+        encryption_key,
+        local_dirs: vec![],
+        for_restore: false,
+        checksum_type,
+    };
+    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
+        tikv_util::set_current_region(comp_ctx.req.shard_id);
+        let _guard = mem_limiter_guard;
+        local_compact(&comp_ctx).await
+    }));
+    match task.await {
+        Ok(Ok(cs)) => {
+            let data = cs.write_to_bytes().unwrap();
+            Ok(hyper::Response::builder()
+                .status(200)
+                .body(data.into())
+                .unwrap())
+        }
+        err @ Err(_) | err @ Ok(Err(_)) => {
+            let err_str = format!("{:?}", err);
+            error!("compaction failed {}", err_str);
+            let body = hyper::Body::from(err_str);
+            Ok(hyper::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body)
+                .unwrap())
+        }
+    }
 }
 
 // check if the client allow return response with gzip compression

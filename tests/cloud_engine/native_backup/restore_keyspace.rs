@@ -16,8 +16,9 @@ use collections::HashSet;
 use engine_traits::ObjectStorage;
 use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
-    table::columnar::{
-        build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
+    table::{
+        columnar::{new_int_handle_column_info, new_version_column_info},
+        schema_file::{build_schema_file, SchemaBuf},
     },
     WRITE_CF,
 };
@@ -29,13 +30,10 @@ use native_br::{
 use pd_client::PdClient;
 use rand::prelude::*;
 use rstest::rstest;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
-    client::{
-        ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, RequestPeerRole,
-        TxnWriteMethod,
-    },
+    client::{ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, TxnWriteMethod},
     must_wait,
     oss::prepare_dfs,
     try_wait, ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
@@ -58,7 +56,7 @@ use crate::{
 
 const BASIC_DATA_COUNT: usize = 10;
 const RANDOM_VALUE_LEN: usize = 64;
-const NODES_COUNT: usize = 4;
+const NODES_COUNT: usize = 5;
 const KEYSPACE_COUNT: usize = 3;
 const DEFAULT_LOOP_COUNT: usize = 3;
 const DEFAULT_TARGET_REGIONS: usize = 4;
@@ -162,7 +160,6 @@ fn test_restore_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
-            conf.enable_inner_key_offset = true;
             conf.memory.enable_heap_profiling = false;
         },
     );
@@ -241,9 +238,11 @@ fn test_restore_keyspace_impl(
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         skip_keyspace_meta: true,
         ..Default::default()
     };
+    let restore_config = RestoreConfig::default_for_test();
     let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
     let reporter = Arc::new(DummyStepReporter::default());
 
@@ -417,7 +416,7 @@ fn test_restore_keyspace_impl(
         &snapshot_backup_name,
         None,
         s3fs.clone(),
-        RestoreConfig::default(),
+        restore_config.clone(),
         cluster.get_pd_client(),
         runtime,
         truncate_ts,
@@ -433,9 +432,7 @@ fn test_restore_keyspace_impl(
         if has_learner {
             verify_options.push((
                 Some((&keyspace_start, &keyspace_end)),
-                RequestOptions {
-                    peer_role: RequestPeerRole::Learner,
-                },
+                RequestOptions::learner(),
             ));
         }
         let mut verify_res = vec![];
@@ -461,7 +458,7 @@ fn test_restore_keyspace_impl(
             &instant_backup_name,
             None,
             s3fs,
-            RestoreConfig::default(),
+            restore_config,
             cluster.get_pd_client(),
             runtime,
             Some(truncate_ts_pitr),
@@ -520,7 +517,6 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.target_file_size = ReadableSize::kb(512);
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
-            conf.enable_inner_key_offset = true;
             conf.security = security_config.clone();
         },
     )
@@ -609,6 +605,7 @@ fn test_restore_archived_keyspace_impl(
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         security: security_config.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
@@ -919,7 +916,6 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.rfengine.lightweight_backup = true;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
-            conf.enable_inner_key_offset = true;
         },
     )
     .pd(pd_wrapper)
@@ -973,8 +969,10 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
     )
     .unwrap();
 
-    // Import data by txn file
-    // Note that txn file does not support async commit.
+    let truncate_ts_a = client.get_ts().into_inner();
+    let ref_store_a = client.dump_ref_store();
+
+    // Import data by async commit / txn file
     {
         for i in [125, 150, 220] {
             // Split region to make secondary batches of txn chunks.
@@ -1020,6 +1018,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1035,45 +1034,71 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         info!("backup_cluster result: {:?}", backup_meta);
     }
 
+    let restore_config = RestoreConfig::default_for_test();
     // Restore keyspace.
-    restore_keyspace::restore_keyspace(
-        KEYSPACE_ID,
-        KEYSPACE_ID,
-        &snapshot_backup_name,
-        None,
-        s3fs,
-        RestoreConfig::default(),
-        cluster.get_pd_client(),
-        &runtime,
-        None,
-        reporter,
-    )
-    .unwrap();
-
-    // Invoke major compaction to reproduce issue by compacting the deletion of
-    // primary key.
-    // If restore keyspace do not resolve locks, the secondary keys of "put_kv" will
-    // not be compacted, and the following `wait_for_keyspace_stats` will fail.
-    let ts = client.get_ts();
-    cluster.set_gc_safe_point(ts.into_inner());
-    request_major_compaction(&runtime, &pd_client, KEYSPACE_ID);
-    wait_for_keyspace_stats(
-        &runtime,
-        &cluster,
-        &pd_client,
-        KEYSPACE_ID,
-        |stats| stats.cfs[WRITE_CF].levels.iter().all(|l| l.num_tables == 0),
-        false,
-        Duration::from_secs(10),
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_secs(10));
-
-    // Verify restored data.
-    let verified_cnt = client
-        .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
+    {
+        restore_keyspace::restore_keyspace(
+            KEYSPACE_ID,
+            KEYSPACE_ID,
+            &snapshot_backup_name,
+            None,
+            s3fs.clone(),
+            restore_config.clone(),
+            cluster.get_pd_client(),
+            &runtime,
+            None,
+            reporter.clone(),
+        )
         .unwrap();
-    assert_eq!(verified_cnt, (0, 200));
+
+        // Invoke major compaction to reproduce issue by compacting the deletion of
+        // primary key.
+        // If restore keyspace do not resolve locks, the secondary keys of "put_kv" will
+        // not be compacted, and the following `wait_for_keyspace_stats` will fail.
+        let ts = client.get_ts();
+        cluster.set_gc_safe_point(ts.into_inner());
+        request_major_compaction(&runtime, &pd_client, KEYSPACE_ID);
+        wait_for_keyspace_stats(
+            &runtime,
+            &cluster,
+            &pd_client,
+            KEYSPACE_ID,
+            |stats| stats.cfs[WRITE_CF].levels.iter().all(|l| l.num_tables == 0),
+            false,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+
+        // Verify restored data.
+        let verified_cnt = client
+            .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
+            .unwrap();
+        assert_eq!(verified_cnt, (0, 200));
+    }
+
+    // Restore keyspace with truncate ts (truncate_ts_a).
+    // To test for resolving locks after truncate ts.
+    {
+        restore_keyspace::restore_keyspace(
+            KEYSPACE_ID,
+            KEYSPACE_ID,
+            &snapshot_backup_name,
+            None,
+            s3fs,
+            restore_config,
+            cluster.get_pd_client(),
+            &runtime,
+            Some(truncate_ts_a),
+            reporter,
+        )
+        .unwrap();
+        // Verify restored data.
+        let verified_cnt = client
+            .verify_data_with_given_ref_store(&ref_store_a, None, &RequestOptions::default())
+            .unwrap();
+        assert_eq!(verified_cnt, (100, 100));
+    }
 
     cluster.stop();
     oss.shutdown();
@@ -1100,7 +1125,6 @@ fn test_restore_keyspace_with_no_chunk() {
             conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1118,6 +1142,7 @@ fn test_restore_keyspace_with_no_chunk() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1134,13 +1159,14 @@ fn test_restore_keyspace_with_no_chunk() {
     }
 
     // Restore keyspace.
+    let restore_config = RestoreConfig::default_for_test();
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
         &snapshot_backup_name,
         None,
         s3fs,
-        RestoreConfig::default(),
+        restore_config,
         cluster.get_pd_client(),
         &runtime,
         None,
@@ -1176,7 +1202,6 @@ fn test_restore_keyspace_with_slow_dfs() {
             conf.rfengine.target_file_size = ReadableSize::kb(512);
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1216,6 +1241,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config.clone(),
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1231,6 +1257,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         info!("backup_cluster result: {:?}", backup_meta);
     }
 
+    let restore_config = RestoreConfig::default_for_test();
     NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR.reset();
     let mut ok = false;
     for _ in 0..30 {
@@ -1241,7 +1268,7 @@ fn test_restore_keyspace_with_slow_dfs() {
             &snapshot_backup_name,
             None,
             s3fs.clone(),
-            RestoreConfig::default(),
+            restore_config.clone(),
             cluster.get_pd_client(),
             &runtime,
             None,
@@ -1282,7 +1309,6 @@ fn test_restore_keyspace_with_schema() {
         |_, conf: &mut TikvConfig| {
             conf.dfs = dfs_config.clone();
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1303,8 +1329,9 @@ fn test_restore_keyspace_with_schema() {
             new_version_column_info(),
             vec![new_int_handle_column_info()],
             vec![],
+            0,
             vec![],
-            StorageClass::default(),
+            StorageClassSpec::default(),
             None,
         )
         .into();
@@ -1323,15 +1350,13 @@ fn test_restore_keyspace_with_schema() {
             .unwrap();
         let stores = client.pd_client().get_all_stores(true).unwrap();
         let security_mgr = Arc::new(SecurityManager::new(&Default::default()).unwrap());
-        runtime
-            .block_on(broadcast_schema_update_to_all_stores(
-                &stores,
-                security_mgr.clone(),
-                time::Duration::from_secs(5),
-                KEYSPACE_ID,
-                file_id,
-            ))
-            .unwrap();
+        runtime.block_on(broadcast_schema_update_to_all_stores(
+            &stores,
+            security_mgr.clone(),
+            time::Duration::from_secs(5),
+            KEYSPACE_ID,
+            file_id,
+        ));
     };
     broadcast_schema_update(schema_file_data);
 
@@ -1359,6 +1384,7 @@ fn test_restore_keyspace_with_schema() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1375,13 +1401,14 @@ fn test_restore_keyspace_with_schema() {
     }
 
     // Restore keyspace.
+    let restore_config = RestoreConfig::default_for_test();
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
         &snapshot_backup_name,
         None,
         s3fs.clone(),
-        RestoreConfig::default(),
+        restore_config,
         cluster.get_pd_client(),
         &runtime,
         None,
@@ -1479,7 +1506,6 @@ fn test_restore_keyspace_with_failed_store(
         conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
         conf.rfengine.lightweight_backup = true;
-        conf.enable_inner_key_offset = true;
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1497,6 +1523,7 @@ fn test_restore_keyspace_with_failed_store(
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             tolerate_err: 1,
             skip_keyspace_meta: true,
             timeout: ReadableDuration::secs(3),
@@ -1555,6 +1582,7 @@ fn test_restore_keyspace_with_failed_store(
         timeout_fetch_wal: ReadableDuration::secs(1),
         timeout_restore_snapshot: ReadableDuration::secs(3),
         strict_tolerate: true,
+        lower_memory: RestoreConfig::use_lower_memory(),
         ..Default::default()
     };
 

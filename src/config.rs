@@ -54,6 +54,7 @@ use raftstore::{
     coprocessor::{Config as CopConfig, RegionInfoAccessor},
     store::{CompactionGuardGeneratorFactory, Config as RaftstoreConfig, SplitConfig},
 };
+use resource_control::Config as ResourceControlConfig;
 use resource_metering::Config as ResourceMeteringConfig;
 use rfengine::RfEngineConfig;
 use security::SecurityConfig;
@@ -71,7 +72,6 @@ use tikv_util::{
 };
 
 use crate::{
-    coprocessor_v2::Config as CoprocessorV2Config,
     import::Config as ImportConfig,
     server::{
         gc_worker::{GcConfig, RawCompactionFilterFactory, WriteCompactionFilterFactory},
@@ -1850,6 +1850,8 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    /// thread couunt is calculated as `num_cores * thread_count_factor`.
+    pub thread_count_factor: f64,
 }
 
 impl UnifiedReadPoolConfig {
@@ -1906,6 +1908,7 @@ impl Default for UnifiedReadPoolConfig {
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            thread_count_factor: 1.0,
         }
     }
 }
@@ -1923,6 +1926,7 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            thread_count_factor: 1.0,
         };
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
@@ -2267,6 +2271,7 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            thread_count_factor: 1.0,
         };
         unified.validate().unwrap_err();
         let storage = StorageReadPoolConfig {
@@ -2962,10 +2967,6 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub recovery_mode: bool,
 
-    #[doc(hidden)]
-    #[online_config(skip)]
-    pub enable_inner_key_offset: bool,
-
     #[online_config(submodule)]
     pub log: LogConfig,
 
@@ -2996,9 +2997,6 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub coprocessor: CopConfig,
-
-    #[online_config(skip)]
-    pub coprocessor_v2: CoprocessorV2Config,
 
     #[online_config(submodule)]
     pub rocksdb: DbConfig,
@@ -3054,6 +3052,9 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub overload: OverloadConfig,
 
+    #[online_config(submodule)]
+    pub resource_control: ResourceControlConfig,
+
     #[online_config(skip)]
     pub causal_ts: CausalTsConfig,
 }
@@ -3076,7 +3077,6 @@ impl Default for TikvConfig {
             memory_usage_high_water: 0.9,
             black_list_path: "".to_owned(),
             recovery_mode: false,
-            enable_inner_key_offset: false,
             log: LogConfig::default(),
             memory: MemoryConfig::default(),
             quota: QuotaConfig::default(),
@@ -3085,7 +3085,6 @@ impl Default for TikvConfig {
             metric: MetricConfig::default(),
             raft_store: RaftstoreConfig::default(),
             coprocessor: CopConfig::default(),
-            coprocessor_v2: CoprocessorV2Config::default(),
             pd: PdConfig::default(),
             rocksdb: DbConfig::default(),
             raftdb: RaftDbConfig::default(),
@@ -3105,6 +3104,7 @@ impl Default for TikvConfig {
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
+            resource_control: ResourceControlConfig::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }
@@ -3158,6 +3158,15 @@ impl TikvConfig {
             .rfengine
             .wal_sync_dir
             .replace("${data-dir}", &self.storage.data_dir);
+        self.rfengine.wal_secondary_dir = self
+            .rfengine
+            .wal_secondary_dir
+            .replace("${data-dir}", &self.storage.data_dir);
+        if !self.rfengine.wal_secondary_dir.is_empty()
+            && self.rfengine.wal_secondary_dir == self.rfengine.wal_sync_dir
+        {
+            return Err("rfengine.wal_secondary_dir can't be same as rfengine.wal_sync_dir".into());
+        }
 
         let kv_db_path = self.infer_kv_engine_path(None)?;
         if kv_db_path == self.raft_store.raftdb_path {
@@ -4029,6 +4038,7 @@ pub enum Module {
     ResolvedTs,
     ResourceMetering,
     Overload,
+    ResourceControl,
     BackupStream,
     Quota,
     Log,
@@ -4060,6 +4070,7 @@ impl From<&str> for Module {
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
             "overload" => Module::Overload,
+            "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
             "log" => Module::Log,
             "memory" => Module::Memory,
@@ -5535,7 +5546,6 @@ mod tests {
         cfg.storage.block_cache.capacity = None; // Either `None` and a value is computed or `Some(_)` fixed value.
         cfg.memory_usage_limit = None;
         cfg.raft_engine.mut_config().memory_limit = None;
-        cfg.coprocessor_v2.coprocessor_plugin_directory = None; // Default is `None`, which is represented by not setting the key.
         cfg.rocksdb.defaultcf.level0_slowdown_writes_trigger = None;
         cfg.rocksdb.defaultcf.level0_stop_writes_trigger = None;
         cfg.rocksdb.defaultcf.soft_pending_compaction_bytes_limit = None;

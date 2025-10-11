@@ -116,9 +116,11 @@ impl Tikv for CopService {
         delegate_req.set_ranges(key_ranges.into());
         delegate_req.set_start_ts(req.get_start_ts());
         let max_handle_duration = self.cfg.max_handle_duration;
-        let snap_ctx = self.ctx.get_snap_ctx(false);
+        let snap_ctx = self.ctx.get_snap_ctx(None);
         let quota_limiter = self.ctx.quota_limiter.clone();
+        let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
+        let max_resp_size = self.ctx.config.cop_max_resp_size.0;
         let future = async move {
             let delegate_start = Instant::now_coarse();
             let mut resp = client
@@ -128,25 +130,28 @@ impl Tikv for CopService {
                 .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
 
             let snap_start = Instant::now_coarse();
-            let snap_access = kvengine::SnapAccess::construct_snapshot(
+            let (snap_access, mem_limiter_guard) = kvengine::SnapAccess::construct_snapshot(
                 &tag,
                 &snap_ctx,
                 &resp.take_mem_table_data(),
                 &resp.take_snapshot(),
+                mem_limiter,
             )
             .await
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
-            let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
+            let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access, None);
 
             let process_start = Instant::now_coarse();
             let result = parse_request_and_handle_remote_cop(
                 req,
                 peer,
                 max_handle_duration,
+                max_resp_size,
                 quota_limiter.clone(),
                 snapshot,
             )
             .await;
+            drop(mem_limiter_guard);
 
             if let Ok(response) = &result {
                 let finish_time = Instant::now_coarse();

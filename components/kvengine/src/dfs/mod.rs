@@ -2,6 +2,7 @@
 
 mod config;
 mod metrics;
+mod remote_cached;
 mod s3;
 
 use std::{
@@ -13,11 +14,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     result,
-    sync::{
-        atomic,
-        atomic::{AtomicBool, AtomicU64},
-        Arc,
-    },
+    sync::{atomic::AtomicU64, Arc},
     time::Duration,
 };
 
@@ -26,7 +23,7 @@ use bytes::Bytes;
 pub use config::{Config as DFSConfig, ConnOptions as DFSConnOptions};
 use file_system;
 use metrics::*;
-use moka::future::ConcurrentCacheExt;
+pub use remote_cached::*;
 pub use s3::*;
 use thiserror::Error;
 use tikv_util::time::Instant;
@@ -35,7 +32,8 @@ use tokio::runtime::Runtime;
 use crate::{
     table::{
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFileFooter, SchemaFileFooter},
+        columnar::ColumnarFileFooter,
+        schema_file::SchemaFileFooter,
         sstable::{L0Table, SsTable},
         TxnChunk,
     },
@@ -216,85 +214,6 @@ impl TryFrom<&str> for FileType {
 }
 
 #[derive(Clone)]
-pub struct CacheFs {
-    cache: moka::future::Cache<u64, Bytes>,
-    s3_fs: Arc<S3Fs>,
-}
-
-impl CacheFs {
-    pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
-        let builder = moka::future::CacheBuilder::new(cache_size);
-        // Do not set TTL to make the memory usage stable over time.
-        let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);
-        let cache = builder.build();
-        Self { cache, s3_fs }
-    }
-
-    async fn read_file_inner(&self, file_id: u64, opts: Options) -> Result<Bytes> {
-        let s3_fs = self.s3_fs.clone();
-        let cache_miss = Arc::new(AtomicBool::new(false));
-        let cache_miss_clone = cache_miss.clone();
-        let file = self
-            .cache
-            .try_get_with(file_id, async move {
-                cache_miss_clone.store(true, atomic::Ordering::Relaxed);
-                let full_range_opts = Options {
-                    file_type: opts.file_type,
-                    shard_id: opts.shard_id,
-                    shard_ver: opts.shard_ver,
-                    start_off: 0,
-                    end_off: None,
-                };
-                s3_fs.read_file(file_id, full_range_opts).await
-            })
-            .await
-            .map_err(|e| e.as_ref().clone())?;
-        if cache_miss.load(atomic::Ordering::Acquire) {
-            // In case the CacheFS exceeds its capacity, we explicitly sync it when new
-            // entry is added.
-            self.cache.sync();
-            KVENGINE_CACHEFS_REQ_COUNTER_VEC
-                .with_label_values(&["miss"])
-                .inc();
-        } else {
-            KVENGINE_CACHEFS_REQ_COUNTER_VEC
-                .with_label_values(&["hit"])
-                .inc();
-        }
-        if let Some(end_off) = opts.end_off {
-            Ok(file.slice(opts.start_off as usize..end_off as usize))
-        } else {
-            Ok(file.slice(opts.start_off as usize..))
-        }
-    }
-}
-
-#[async_trait]
-impl Dfs for CacheFs {
-    /// Note: `CacheFs` will cache the whole object, even if `read_file` just
-    /// read part of it.
-    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
-        self.read_file_inner(file_id, opts).await
-    }
-
-    async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
-        panic!("Do not call");
-    }
-
-    async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {
-        panic!("Do not call");
-    }
-
-    async fn permanently_remove(&self, _file_id: u64, _opts: Options) -> Result<()> {
-        panic!("Do not call");
-    }
-
-    fn get_runtime(&self) -> &Runtime {
-        self.s3_fs.get_runtime()
-    }
-}
-
-#[derive(Clone)]
 pub struct LocalFs {
     core: Arc<LocalFsCore>,
 }
@@ -396,7 +315,7 @@ impl Dfs for LocalFs {
         let mut fd = std::fs::File::open(local_file_name).dfs_ctx(file_id, "open")?;
         let buf = if let Some(end_off) = opts.end_off {
             let mut buf = vec![0; (end_off - opts.start_off) as usize];
-            fd.read_at(&mut buf, opts.start_off)
+            fd.read_exact_at(&mut buf, opts.start_off)
                 .dfs_ctx(file_id, "read")?;
             buf
         } else {
@@ -516,8 +435,10 @@ pub enum Error {
     Other(String),
     #[error("The specified key {0} does not exist.")]
     NoSuchKey(String),
-    #[error("hyper error {0}")]
+    #[error("Hyper error {0}")]
     Hyper(String),
+    #[error("The DFS is read only")]
+    ReadOnly,
 }
 
 impl From<io::Error> for Error {
@@ -538,6 +459,30 @@ impl<E: Debug> From<rusoto_core::RusotoError<E>> for Error {
     fn from(err: rusoto_core::RusotoError<E>) -> Self {
         Error::S3(format!("{:?}", err))
     }
+}
+
+pub trait ReservableWriter: std::io::Write {
+    fn reserve_capacity(&mut self, additional: u64);
+}
+
+impl ReservableWriter for Vec<u8> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for bytes::buf::Writer<bytes::BytesMut> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.get_mut().reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for std::fs::File {
+    fn reserve_capacity(&mut self, _additional: u64) {}
+}
+
+impl<W: std::io::Write> ReservableWriter for std::io::BufWriter<W> {
+    fn reserve_capacity(&mut self, _additional: u64) {}
 }
 
 #[cfg(test)]

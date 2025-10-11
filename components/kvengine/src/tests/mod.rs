@@ -1,7 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_columnar;
+mod test_gc_lock_extra_cf;
+mod test_ia_auto_file;
 mod test_ia_file;
+mod test_storage_class;
 mod test_txn_file;
 
 use std::{
@@ -31,6 +34,7 @@ use util::test_util::KeyBuilder;
 
 use crate::{
     dfs::InMemFs,
+    ia::manager::{IaManager, IaManagerOptions},
     limiter::StoreLimiter,
     table::{
         file::{File, InMemFile},
@@ -84,6 +88,16 @@ impl Drop for TestEngine {
 impl TestEngine {
     fn key_builder(&self) -> &KeyBuilder {
         &self.key_builder
+    }
+
+    fn new_ia_manager(&self, opts: IaManagerOptions) -> IaManager {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("ia-mgr")
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        IaManager::new(opts, self.fs.clone(), None, runtime.into()).unwrap()
     }
 }
 
@@ -556,7 +570,13 @@ fn test_lock_cf_repeatable_read() {
     verify_locks(&snap, 120, 130, 3000, false);
     verify_locks(&snap, 130, 140, 4000, true);
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
-    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        150,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 
     // Write more mem table data.
     {
@@ -573,13 +593,25 @@ fn test_lock_cf_repeatable_read() {
 
     // Verify repeatable read.
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
-    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        150,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 
     // Check latest snapshot.
     let snap = shard.new_snap_access();
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
     verify_locks(&snap, 150, 160, txn_file_ver6, false);
-    verify_locks(&snap, 160, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        160,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 }
 
 #[rstest]
@@ -763,7 +795,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
         shard.set_data_opt(builder.build(), false);
 
-        let key = shard.get_suggest_split_key();
+        let key = shard.get_suggest_split_key(1);
         assert_eq!(
             key.map(|k| k.to_vec()),
             expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
@@ -942,7 +974,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
         shard.set_data_opt(builder.build(), false);
 
-        let split_keys = shard.get_evenly_split_keys(split_count);
+        let split_keys = shard.get_evenly_split_keys(split_count, 1);
         assert_eq!(
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
@@ -1012,7 +1044,7 @@ fn test_refresh_stats() {
 }
 
 #[test]
-fn test_l0table_ignore_lock() {
+fn test_l0table_write_cf_only() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let file = new_l0table_file(
@@ -1027,10 +1059,10 @@ fn test_l0table_ignore_lock() {
     let l0table = L0Table::new(file.clone(), BlockCache::None, false, None).unwrap();
     assert!(l0table.is_some());
 
-    // l0table would be none when `ignore_lock` is true and only LOCK_CF has data.
+    // l0table would be none when `write_cf_only` is true and WRITE_CF is empty.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1026.
-    let l0table_ignore_lock = L0Table::new(file, BlockCache::None, true, None).unwrap();
-    assert!(l0table_ignore_lock.is_none());
+    let l0table_write_cf_only = L0Table::new(file, BlockCache::None, true, None).unwrap();
+    assert!(l0table_write_cf_only.is_none());
 }
 
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
@@ -1257,7 +1289,14 @@ impl Applier {
                         self.engine.apply_change_set(
                             &self
                                 .engine
-                                .prepare_change_set(cs, false, false, None, None, None)
+                                .prepare_change_set(
+                                    cs,
+                                    false,
+                                    FilePrepareType::Local,
+                                    None,
+                                    None,
+                                    None
+                                )
                                 .unwrap()
                         ),
                         "applier apply changeset"
@@ -1381,7 +1420,7 @@ fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
 
 fn new_test_options(
     path: impl AsRef<Path>,
-    enable_inner_key_off: bool,
+    _enable_inner_key_off: bool,
     block_size: usize,
 ) -> Options {
     let min_blob_size: u32 = match env::var("MIN_BLOB_SIZE") {
@@ -1396,7 +1435,7 @@ fn new_test_options(
     };
     info!("MIN_BLOB_SIZE={}", min_blob_size);
     let mut opts = Options::default();
-    opts.local_dir = path.as_ref().to_path_buf();
+    opts.local_dirs = vec![path.as_ref().to_path_buf()];
     opts.base_size = 64 << 10;
     opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 8 << 10;
@@ -1407,8 +1446,8 @@ fn new_test_options(
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
     opts.max_del_range_delay = Duration::from_secs(1);
-    opts.enable_inner_key_offset = enable_inner_key_off;
     opts.read_columnar = true;
+    opts.gc_lock_extra_cf = true;
     opts
 }
 
@@ -1497,7 +1536,7 @@ fn new_l0table_file(
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
 
-    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32, None);
+    let mut builder = L0Builder::new(id, block_size, version.into(), ChecksumType::Crc32, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_inner_key(i);

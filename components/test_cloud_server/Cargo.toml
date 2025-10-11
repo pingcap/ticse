@@ -6,6 +6,7 @@ edition = "2021"
 
 [features]
 testexport = []
+debug-trace-txn-tasks = ["tikv/debug-trace-txn-tasks"]
 
 [dependencies]
 anyhow = "1.0"
@@ -22,6 +23,7 @@ crc32c = { workspace = true }
 crc32fast = "1.4.0"
 dashmap = "4.0"
 engine_traits = { path = "../engine_traits", default-features = false }
+fail = "0.5"
 file_system = { path = "../file_system" }
 futures = "0.3"
 glob = "0.3"
@@ -29,12 +31,13 @@ grpcio = { version = "0.10", default-features = false, features = ["openssl-vend
 hex = "0.4"
 hyper = { version = "0.14", features = ["full"] }
 kvengine = { path = "../kvengine", features = ["testexport"] }
-kvproto = { git = "https://github.com/pingcap/kvproto.git" }
+kvproto = { workspace = true }
 lazy_static = "1.3"
 libc = "0.2"
 load_data = { path = "../load_data" }
 log_wrappers = { path = "../log_wrappers" }
 nix = "0.24"
+parking_lot = "0.12"
 pd_client = { path = "../pd_client", default-features = false, features = ["testexport"] }
 protobuf = { version = "2.8", features = ["bytes"] }
 quick-xml = { version = "0.23.1", features = ["serialize"] }
@@ -61,6 +64,7 @@ tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv = { path = "../.." }
 tikv-client = { workspace = true }
+tikv_alloc = { workspace = true }
 tikv_util = { path = "../tikv_util" }
 tipb = { workspace = true }
 tokio = { version = "1", features = ["full"] }

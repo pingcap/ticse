@@ -7,6 +7,7 @@ use std::{
     io::Error as IoError,
     mem,
     num::NonZeroU64,
+    ops::Deref,
     pin::Pin,
     result,
     sync::{
@@ -39,10 +40,10 @@ use raftstore::coprocessor::{
 use rfstore::{
     store,
     store::{
-        rlog, Callback as StoreCallback, CustomBuilder, ReadIndexContext, ReadResponse,
-        RegionSnapshot, WriteResponse,
+        rlog, Callback as StoreCallback, CustomBuilder, LocalReader, ReadIndexContext,
+        ReadResponse, RegionSnapshot, WriteResponse,
     },
-    Error as RaftServerError, LocalReadRouter, RaftStoreRouter, ServerRaftStoreRouter,
+    Error as RaftServerError, RaftStoreRouter,
 };
 use thiserror::Error;
 use tikv::{
@@ -57,12 +58,10 @@ use tikv::{
 };
 use tikv_kv::{OnAppliedCb, WriteEvent};
 use tikv_util::{
-    codec::number::NumberEncoder, future::paired_must_called_future_callback, time::Instant,
+    callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
+    time::Instant,
 };
-use txn_types::{
-    Key, Lock, LockType, ReqType, TimeStamp, TxnExtra, TxnExtraScheduler, WriteBatchFlags,
-    WriteRef, WriteType,
-};
+use txn_types::{Key, Lock, LockType, ReqType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -81,6 +80,9 @@ pub enum Error {
     #[error("{0}")]
     InvalidRequest(String),
 
+    #[error("{0}")]
+    Undetermined(String),
+
     #[error("timeout after {0:?}")]
     Timeout(Duration),
 }
@@ -95,6 +97,7 @@ fn get_status_kind_from_engine_error(e: &kv::Error) -> RequestStatusKind {
         }
         KvError(box KvErrorInner::Timeout(_)) => RequestStatusKind::err_timeout,
         KvError(box KvErrorInner::EmptyRequest) => RequestStatusKind::err_empty_request,
+        KvError(box KvErrorInner::Undetermined(_)) => RequestStatusKind::err_undetermind,
         KvError(box KvErrorInner::Other(_)) => RequestStatusKind::err_other,
     }
 }
@@ -105,6 +108,7 @@ impl From<Error> for kv::Error {
     fn from(e: Error) -> kv::Error {
         match e {
             Error::RequestFailed(e) => KvError::from(KvErrorInner::Request(*e)),
+            Error::Undetermined(e) => KvError::from(KvErrorInner::Undetermined(e)),
             Error::Server(e) => e.into(),
             e => box_err!(e),
         }
@@ -225,9 +229,15 @@ impl WriteResFeed {
 /// `RaftKv` is a storage engine base on `RaftStore`.
 #[derive(Clone)]
 pub struct RaftKv {
-    router: ServerRaftStoreRouter,
-    engine: kvengine::Engine,
-    txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
+    reader: Arc<LocalReader>,
+}
+
+impl Deref for RaftKv {
+    type Target = LocalReader;
+
+    fn deref(&self) -> &Self::Target {
+        &self.reader
+    }
 }
 
 pub enum CmdRes {
@@ -237,9 +247,11 @@ pub enum CmdRes {
 
 fn check_raft_cmd_response(resp: &mut RaftCmdResponse) -> Result<()> {
     if resp.get_header().has_error() {
-        return Err(Error::RequestFailed(Box::new(
-            resp.take_header().take_error(),
-        )));
+        let mut err = resp.take_header().take_error();
+        if err.get_message() == ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG {
+            return Err(Error::Undetermined(err.take_message()));
+        }
+        return Err(Error::RequestFailed(Box::from(err)));
     }
 
     Ok(())
@@ -265,16 +277,10 @@ fn on_read_result(mut read_resp: ReadResponse) -> Result<CmdRes> {
 
 impl RaftKv {
     /// Create a RaftKv using specified configuration.
-    pub fn new(router: ServerRaftStoreRouter, engine: kvengine::Engine) -> RaftKv {
+    pub fn new(reader: LocalReader) -> RaftKv {
         RaftKv {
-            router,
-            engine,
-            txn_extra_scheduler: None,
+            reader: Arc::new(reader),
         }
-    }
-
-    pub fn set_txn_extra_scheduler(&mut self, txn_extra_scheduler: Arc<dyn TxnExtraScheduler>) {
-        self.txn_extra_scheduler = Some(txn_extra_scheduler);
     }
 
     fn new_request_header(&self, ctx: &Context) -> RaftRequestHeader {
@@ -298,6 +304,28 @@ fn invalid_resp_type(exp: CmdType, act: CmdType) -> Error {
     ))
 }
 
+pub const ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG: &str = "async write on_applied callback is dropped";
+
+pub fn async_write_callback_dropped_err() -> errorpb::Error {
+    let mut err = errorpb::Error::default();
+    err.set_message(ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string());
+    err
+}
+
+pub fn drop_on_applied_callback() -> WriteResponse {
+    let bt = backtrace::Backtrace::new();
+    error!("async write on_applied callback is dropped"; "backtrace" => ?bt);
+    let mut write_resp = WriteResponse {
+        response: Default::default(),
+        key_errors: Default::default(),
+    };
+    write_resp
+        .response
+        .mut_header()
+        .set_error(async_write_callback_dropped_err());
+    write_resp
+}
+
 impl Display for RaftKv {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "RaftKv")
@@ -316,7 +344,7 @@ impl Engine for RaftKv {
     type Local = kvengine::Engine;
 
     fn kv_engine(&self) -> Option<kvengine::Engine> {
-        Some(self.engine.clone())
+        Some(self.kv_engine.clone())
     }
 
     fn modify_on_kv_engine(&self, _modifies: HashMap<u64, Vec<Modify>>) -> kv::Result<()> {
@@ -372,38 +400,54 @@ impl Engine for RaftKv {
         self.schedule_txn_extra(txn_extra);
 
         let (tx, rx) = WriteResFeed::pair();
-        let proposed_cb = if !WriteEvent::subscribed_proposed(subscribed) {
-            None
-        } else {
-            let tx = tx.clone();
-            Some(Box::new(move || tx.notify_proposed()) as store::ExtCallback)
-        };
-        let committed_cb = if !WriteEvent::subscribed_committed(subscribed) {
-            None
-        } else {
-            let tx = tx.clone();
-            Some(Box::new(move || tx.notify_committed()) as store::ExtCallback)
-        };
-        let applied_tx = tx;
-        let applied_cb = Box::new(move |resp: WriteResponse| {
-            let mut res = match on_write_result(resp) {
-                Ok(CmdRes::Resp(_)) => {
-                    fail_point!("raftkv_async_write_finish");
-                    Ok(())
-                }
-                Ok(CmdRes::Snap(_)) => Err(box_err!("unexpect snapshot, should mutate instead.")),
-                Err(e) => Err(kv::Error::from(e)),
-            };
-            if let Some(cb) = on_applied {
-                cb(&mut res);
-            }
-            applied_tx.notify(res);
-        });
-
-        let cb = StoreCallback::write_ext(applied_cb, proposed_cb, committed_cb);
         if res.is_ok() {
+            let proposed_cb = if !WriteEvent::subscribed_proposed(subscribed) {
+                None
+            } else {
+                let tx = tx.clone();
+                Some(Box::new(move || tx.notify_proposed()) as store::ExtCallback)
+            };
+            let committed_cb = if !WriteEvent::subscribed_committed(subscribed) {
+                None
+            } else {
+                let tx = tx.clone();
+                Some(Box::new(move || tx.notify_committed()) as store::ExtCallback)
+            };
+            let applied_tx = tx.clone();
+            let applied_cb = must_call(
+                Box::new(move |resp: WriteResponse| {
+                    fail_point!("applied_cb_return_undetermined_err", |_| {
+                        applied_tx.notify(Err(kv::Error::from(Error::Undetermined(
+                            ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string(),
+                        ))));
+                    });
+                    let mut res = match on_write_result(resp) {
+                        Ok(CmdRes::Resp(_)) => {
+                            fail_point!("raftkv_async_write_finish");
+                            Ok(())
+                        }
+                        Ok(CmdRes::Snap(_)) => {
+                            Err(box_err!("unexpect snapshot, should mutate instead."))
+                        }
+                        Err(e) => Err(kv::Error::from(e)),
+                    };
+                    if let Some(cb) = on_applied {
+                        cb(&mut res);
+                    }
+                    applied_tx.notify(res);
+                }),
+                drop_on_applied_callback,
+            );
+
+            let cb = StoreCallback::write_ext(applied_cb, proposed_cb, committed_cb);
+
             // TODO: do we need to support deadline?
             self.router.send_command(cmd, cb);
+        } else {
+            // Note that `on_applied` is not called in this case. We send a message to the
+            // channel here to notify the caller that the writing ended, like
+            // how the `applied_cb` does.
+            tx.notify(res);
         }
         rx.inspect(move |ev| {
             let WriteEvent::Finished(res) = ev else {
@@ -426,7 +470,7 @@ impl Engine for RaftKv {
 
     type SnapshotRes = impl Future<Output = kv::Result<Self::Snap>> + Send;
     fn async_snapshot(&mut self, mut ctx: SnapContext<'_>) -> Self::SnapshotRes {
-        let mut res: kv::Result<()> = (|| {
+        let res: kv::Result<()> = (|| {
             fail_point!("raftkv_async_snapshot_err", |_| {
                 Err(box_err!("injected error for async_snapshot"))
             });
@@ -461,16 +505,13 @@ impl Engine for RaftKv {
         cmd.set_header(header);
         cmd.set_requests(vec![req].into());
         if res.is_ok() {
-            res = self
-                .router
-                .read(
-                    ctx.read_id,
-                    cmd,
-                    StoreCallback::Read(Box::new(move |resp| {
-                        cb(on_read_result(resp).map_err(Error::into));
-                    })),
-                )
-                .map_err(kv::Error::from);
+            self.read(
+                ctx.read_id,
+                cmd,
+                StoreCallback::Read(Box::new(move |resp| {
+                    cb(on_read_result(resp).map_err(Error::into));
+                })),
+            );
         }
         async move {
             let res = match res {
@@ -518,14 +559,6 @@ impl Engine for RaftKv {
     ) -> Option<MvccProperties> {
         // TODO(x)
         None
-    }
-
-    fn schedule_txn_extra(&self, txn_extra: TxnExtra) {
-        if let Some(tx) = self.txn_extra_scheduler.as_ref() {
-            if !txn_extra.is_empty() {
-                tx.schedule(txn_extra);
-            }
-        }
     }
 
     fn get_kvengine(&self) -> Option<kvengine::Engine> {
@@ -656,8 +689,8 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
-    if let Some(txn_file_ref) = data.txn_file.take() {
-        builder.set_txn_file(&txn_file_ref);
+    if let Some(txn_file) = data.txn_file.take() {
+        builder.set_txn_file(&txn_file.txn_file_ref);
         return builder.build();
     }
     if data.extra.one_pc {
@@ -679,7 +712,7 @@ pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomReque
 }
 
 fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
-    builder.set_type(rlog::TYPE_PESSIMISTIC_LOCK);
+    builder.set_type(rlog::CustomRaftLogType::PessimisticLock);
     for m in modifies {
         match m {
             Modify::PessimisticLock(key, lock) => {
@@ -697,7 +730,7 @@ fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
 }
 
 fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
-    builder.set_type(rlog::TYPE_PREWRITE);
+    builder.set_type(rlog::CustomRaftLogType::Prewrite);
 
     let mut default_vals = modifies
         .iter_mut()
@@ -728,7 +761,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 }
 
 fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
-    builder.set_type(rlog::TYPE_COMMIT);
+    builder.set_type(rlog::CustomRaftLogType::Commit);
     for m in modifies {
         match m {
             Modify::Put(CF_WRITE, key, _) => {
@@ -746,7 +779,7 @@ fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
 }
 
 fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
-    builder.set_type(rlog::TYPE_ONE_PC);
+    builder.set_type(rlog::CustomRaftLogType::OnePc);
 
     let deleted_lock = modifies
         .iter_mut()
@@ -794,7 +827,7 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 }
 
 fn build_pessimistic_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
-    builder.set_type(rlog::TYPE_PESSIMISTIC_ROLLBACK);
+    builder.set_type(rlog::CustomRaftLogType::PessimisticRollback);
     for m in modifies {
         match m {
             Modify::Delete(CF_LOCK, key) => {
@@ -807,7 +840,7 @@ fn build_pessimistic_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>
 }
 
 fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
-    builder.set_type(rlog::TYPE_ROLLBACK);
+    builder.set_type(rlog::CustomRaftLogType::Rollback);
 
     let mut deleted_locks = modifies
         .iter_mut()
@@ -854,24 +887,28 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 fn build_check_txn_status(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     let tp = match &modifies[0] {
         Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
-            LockType::Pessimistic => rlog::TYPE_PESSIMISTIC_LOCK,
-            _ => rlog::TYPE_PREWRITE,
+            LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
+            _ => rlog::CustomRaftLogType::Prewrite,
         },
         Modify::Delete(CF_LOCK, _) => {
             if modifies.len() == 1 {
-                rlog::TYPE_PESSIMISTIC_ROLLBACK
+                rlog::CustomRaftLogType::PessimisticRollback
             } else {
-                rlog::TYPE_ROLLBACK
+                rlog::CustomRaftLogType::Rollback
             }
         }
-        Modify::Put(CF_WRITE, ..) | Modify::Delete(CF_WRITE, ..) => rlog::TYPE_ROLLBACK,
+        Modify::Put(CF_WRITE, ..) | Modify::Delete(CF_WRITE, ..) => {
+            rlog::CustomRaftLogType::Rollback
+        }
         _ => unreachable!("unexpected modifies: {:?}", modifies),
     };
     match tp {
-        rlog::TYPE_PESSIMISTIC_LOCK => build_pessimistic_lock(builder, modifies),
-        rlog::TYPE_PREWRITE => build_prewrite(builder, modifies),
-        rlog::TYPE_PESSIMISTIC_ROLLBACK => build_pessimistic_rollback(builder, modifies),
-        rlog::TYPE_ROLLBACK => build_rollback(builder, modifies),
+        rlog::CustomRaftLogType::PessimisticLock => build_pessimistic_lock(builder, modifies),
+        rlog::CustomRaftLogType::Prewrite => build_prewrite(builder, modifies),
+        rlog::CustomRaftLogType::PessimisticRollback => {
+            build_pessimistic_rollback(builder, modifies)
+        }
+        rlog::CustomRaftLogType::Rollback => build_rollback(builder, modifies),
         _ => unreachable!(),
     };
 }
@@ -889,29 +926,29 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
                 let write = WriteRef::parse(v).unwrap();
                 if write.write_type != WriteType::Rollback {
                     assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
-                    builder.append_type(rlog::TYPE_COMMIT);
+                    builder.append_type(rlog::CustomRaftLogType::Commit);
                     build_commit(builder, modifies);
                     continue;
                 }
             }
         }
-        builder.append_type(rlog::TYPE_ROLLBACK);
+        builder.append_type(rlog::CustomRaftLogType::Rollback);
         build_rollback(builder, modifies);
     }
-    builder.set_type(rlog::TYPE_RESOLVE_LOCK);
+    builder.set_type(rlog::CustomRaftLogType::ResolveLock);
 }
 
 fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     let tp = match &modifies[0] {
         Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
-            LockType::Pessimistic => rlog::TYPE_PESSIMISTIC_LOCK,
-            _ => rlog::TYPE_PREWRITE,
+            LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
+            _ => rlog::CustomRaftLogType::Prewrite,
         },
         _ => unreachable!("unexpected modifies: {:?}", modifies),
     };
     match tp {
-        rlog::TYPE_PESSIMISTIC_LOCK => build_pessimistic_lock(builder, modifies),
-        rlog::TYPE_PREWRITE => build_prewrite(builder, modifies),
+        rlog::CustomRaftLogType::PessimisticLock => build_pessimistic_lock(builder, modifies),
+        rlog::CustomRaftLogType::Prewrite => build_prewrite(builder, modifies),
         _ => unreachable!(),
     };
 }
@@ -967,7 +1004,7 @@ mod tests {
         }
 
         fn set_write_data(&self, data: &WriteData) {
-            let clone = WriteData::new(data.modifies.clone(), data.extra.clone());
+            let clone = WriteData::new(data.modifies.clone(), data.extra.clone(), None);
             *self.last_write_data.lock().unwrap() = Some(clone);
         }
     }
@@ -1117,7 +1154,7 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::Prewrite);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PREWRITE);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         custom_log.iterate_lock(|k, v| match k {
             b"k1" => {
                 assert_eq!(k, modifies[0].key().to_raw().unwrap());
@@ -1141,6 +1178,7 @@ mod tests {
                     10.into(),
                     20.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 1),
@@ -1151,7 +1189,7 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::Commit);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_COMMIT);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Commit);
         let mut keys = [b"k1", b"k2"].iter();
         custom_log.iterate_commit(|k, ts| {
             assert_eq!(k, keys.next().unwrap().as_slice());
@@ -1174,7 +1212,7 @@ mod tests {
         assert!(data.extra.one_pc);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_ONE_PC);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::OnePc);
         let mut cnt = 0;
         custom_log.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
             match k {
@@ -1196,7 +1234,10 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::PessimisticLock);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PESSIMISTIC_LOCK);
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::PessimisticLock
+        );
         let mut cnt = 0;
         custom_log.iterate_lock(|k, v| {
             assert_eq!(k, &modifies[0].key().to_raw().unwrap());
@@ -1225,7 +1266,7 @@ mod tests {
         assert!(data.extra.one_pc);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_ONE_PC);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::OnePc);
         let mut cnt = 0;
         custom_log.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
             match k {
@@ -1286,23 +1327,33 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::ResolveLock);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_RESOLVE_LOCK);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
         let mut expected = HashMap::from_iter(vec![
             (
                 b"k1".as_slice(),
-                (rlog::TYPE_COMMIT, b"k1".as_slice(), 51, true),
+                (rlog::CustomRaftLogType::Commit, b"k1".as_slice(), 51, true),
             ),
             (
                 b"k2".as_slice(),
-                (rlog::TYPE_COMMIT, b"k2".as_slice(), 51, true),
+                (rlog::CustomRaftLogType::Commit, b"k2".as_slice(), 51, true),
             ),
             (
                 b"k3".as_slice(),
-                (rlog::TYPE_ROLLBACK, b"k3".as_slice(), 60, true),
+                (
+                    rlog::CustomRaftLogType::Rollback,
+                    b"k3".as_slice(),
+                    60,
+                    true,
+                ),
             ),
             (
                 b"k4".as_slice(),
-                (rlog::TYPE_ROLLBACK, b"k4".as_slice(), 60, true),
+                (
+                    rlog::CustomRaftLogType::Rollback,
+                    b"k4".as_slice(),
+                    60,
+                    true,
+                ),
             ),
         ]);
         custom_log.iterate_resolve_lock(|tp, k, ts, del_lock| {
@@ -1322,7 +1373,7 @@ mod tests {
         let modifies = data.modifies.clone();
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PREWRITE);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         let mut cnt = 0;
         custom_log.iterate_lock(|k, v| {
             assert_eq!(k, modifies[0].key().to_raw().unwrap());
@@ -1347,7 +1398,7 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::Rollback);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_ROLLBACK);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
         custom_log.iterate_rollback(|k, ts, del_lock| {
             match k {
@@ -1368,6 +1419,7 @@ mod tests {
                     vec![Key::from_raw(b"k1")],
                     80.into(),
                     80.into(),
+                    None,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 1),
@@ -1378,7 +1430,10 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::PessimisticRollback);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PESSIMISTIC_ROLLBACK);
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::PessimisticRollback
+        );
         let mut cnt = 0;
         custom_log.iterate_del_lock(|k| {
             assert_eq!(k, b"k1");
@@ -1406,7 +1461,10 @@ mod tests {
         let modifies = data.modifies.clone();
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PESSIMISTIC_LOCK);
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::PessimisticLock
+        );
         let mut cnt = 0;
         custom_log.iterate_lock(|k, v| {
             assert_eq!(k, &modifies[0].key().to_raw().unwrap());
@@ -1442,7 +1500,7 @@ mod tests {
         let modifies = data.modifies.clone();
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PREWRITE);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         let mut cnt = 0;
         custom_log.iterate_lock(|k, v| {
             assert_eq!(k, &modifies[0].key().to_raw().unwrap());
@@ -1465,6 +1523,7 @@ mod tests {
                             true,
                             resolving_pessimistic_lock,
                             false,
+                            true,
                             Context::default(),
                         ),
                         expect_ok_callback(tx.clone(), 1),
@@ -1479,7 +1538,7 @@ mod tests {
         let modifies = data.modifies.clone();
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PREWRITE);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         let mut cnt = 0;
         custom_log.iterate_lock(|k, v| {
             assert_eq!(k, &modifies[0].key().to_raw().unwrap());
@@ -1493,7 +1552,7 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_ROLLBACK);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
         custom_log.iterate_rollback(|k, ts, del_lock| {
             assert_eq!(k, b"k1");
@@ -1517,7 +1576,7 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_ROLLBACK);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
         custom_log.iterate_rollback(|k, ts, del_lock| {
             assert_eq!(k, b"k1");
@@ -1535,7 +1594,10 @@ mod tests {
         let modifies = data.modifies.clone();
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PESSIMISTIC_LOCK);
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::PessimisticLock
+        );
         let mut cnt = 0;
         custom_log.iterate_lock(|k, v| {
             assert_eq!(k, &modifies[0].key().to_raw().unwrap());
@@ -1548,7 +1610,10 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_PESSIMISTIC_ROLLBACK);
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::PessimisticRollback
+        );
         let mut cnt = 0;
         custom_log.iterate_del_lock(|k| {
             assert_eq!(k, b"k1");
@@ -1572,7 +1637,7 @@ mod tests {
         assert_eq!(data.extra.req_type, ReqType::CheckSecondaryLocks);
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        assert_eq!(custom_log.get_type(), rlog::TYPE_ROLLBACK);
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
         custom_log.iterate_rollback(|k, ts, del_lock| {
             assert_eq!(k, b"k1");

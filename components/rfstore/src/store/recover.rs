@@ -6,7 +6,9 @@ use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-use kvengine::{collect_snap_lock_txn_file_refs, Engine, Shard, ShardMeta};
+use kvengine::{
+    collect_snap_lock_txn_file_refs, table::SnapVersion, Engine, FilePrepareType, Shard, ShardMeta,
+};
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
@@ -17,16 +19,15 @@ use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::metrics::BLACKLIST_REGION_GAUGE;
 use rfengine::{
-    load_store_ident, raft_state_key, region_state_key, WriteBatch, KV_ENGINE_META_KEY,
-    TRUNCATE_ALL_INDEX,
+    load_store_ident, raft_state_key, region_state_key, WriteBatch, TRUNCATE_ALL_INDEX,
 };
 use slog_global::info;
 use tikv_util::{debug, warn};
 
 use crate::store::{
-    is_change_set_affect_mem_table, is_property_change_set, load_raft_truncated_state,
-    load_region_state, rlog, Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState,
-    RaftState, RegionIdVer, TERM_KEY,
+    is_change_set_affect_mem_table, is_property_change_set, load_raft_engine_meta,
+    load_raft_truncated_state, load_region_state, rlog, Applier, ApplyContext, CustomRaftLog,
+    PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -176,6 +177,7 @@ impl RecoverHandler {
         let mut state_keys = vec![];
         self.rf_engine.iterate_peer_states(peer_id, false, |k, _| {
             state_keys.push(k.to_vec());
+            true
         });
         state_keys
     }
@@ -262,7 +264,7 @@ impl RecoverHandler {
                     // children to copy.
                     ctx.engine.switch_mem_table(
                         shard,
-                        meta.base_version + ctx.exec_log_index,
+                        SnapVersion::new(meta.base_version, ctx.exec_log_index),
                         true,
                         ctx.exec_log_index,
                     );
@@ -296,6 +298,9 @@ impl RecoverHandler {
             }
             applier.apply_state.applied_index = ctx.exec_log_index;
             applier.apply_state.applied_index_term = ctx.exec_log_term;
+        }
+        if let Some(last_entry) = entries.last() {
+            shard.update_write_sequence_on_recover(last_entry.index);
         }
         Ok(())
     }
@@ -340,7 +345,7 @@ fn recover_change_set(
             let cs1 = ctx.engine.prepare_change_set(
                 std::mem::take(&mut cs),
                 false,
-                meta.use_ia(),
+                FilePrepareType::from_shard_meta(meta),
                 None,
                 None,
                 encryption_key.cloned(),
@@ -384,13 +389,8 @@ impl kvengine::MetaIterator for RecoverHandler {
 
         for (region_id, peer_id) in region_to_peers {
             tikv_util::set_current_region(region_id);
-            if let Some(val) = self.rf_engine.get_state(peer_id, KV_ENGINE_META_KEY) {
-                let mut cs = kvenginepb::ChangeSet::new();
-                if let Err(e) = cs.merge_from_bytes(&val) {
-                    return Err(kvengine::Error::ErrOpen(e.to_string()));
-                }
+            if let Some(cs) = load_raft_engine_meta(&self.rf_engine, peer_id) {
                 assert_eq!(region_id, cs.shard_id);
-
                 let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
                     .unwrap_or_else(|| {
                         panic!(
@@ -498,6 +498,7 @@ impl kvengine::MetaIterator for RecoverHandler {
             self.rf_engine
                 .iterate_peer_states(peer.peer_id, false, |k, _| {
                     wb.set_state(peer.peer_id, peer.region_id, k, &[]);
+                    true
                 });
             peer.region_local_state.state = raft_serverpb::PeerState::Tombstone;
             let region_state_val = peer.region_local_state.write_to_bytes().unwrap();

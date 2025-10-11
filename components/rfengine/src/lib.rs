@@ -3,6 +3,7 @@
 #![cfg_attr(test, feature(test))]
 // Bytes as map key
 #![allow(clippy::mutable_key_type)]
+#![feature(assert_matches)]
 
 #[cfg(test)]
 extern crate test;
@@ -80,6 +81,8 @@ pub enum Error {
     DfsWorkerUnhealthy { store_id: u64, epoch_id: u32 },
     #[error("Backup error: {0}")]
     Backup(String),
+    #[error("Async writer disabled")]
+    AsyncWriterDisabled,
     #[error("Other error: {0}")]
     Other(String),
 }

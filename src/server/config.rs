@@ -116,6 +116,9 @@ pub struct Config {
     pub grpc_concurrency: usize,
     #[online_config(skip)]
     pub grpc_concurrent_stream: i32,
+    /// grpc_concurrency is calculated by (num_cores * grpc_concurrency_factor).
+    #[online_config(skip)]
+    pub grpc_concurrency_factor: f64,
     #[online_config(skip)]
     pub grpc_raft_conn_num: usize,
     pub grpc_memory_pool_quota: ReadableSize,
@@ -125,6 +128,8 @@ pub struct Config {
     pub grpc_keepalive_time: ReadableDuration,
     #[online_config(skip)]
     pub grpc_keepalive_timeout: ReadableDuration,
+    // When the coprocessor response reached this value, we update paging_size to return early.
+    pub cop_max_resp_size: ReadableSize,
     /// How many snapshots can be sent concurrently.
     pub concurrent_send_snap_limit: usize,
     /// How many snapshots can be recv concurrently.
@@ -235,6 +240,7 @@ impl Default for Config {
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
             grpc_concurrency: DEFAULT_GRPC_CONCURRENCY,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,
+            grpc_concurrency_factor: 0.5, // 50% of CPU cores
             grpc_raft_conn_num: DEFAULT_GRPC_RAFT_CONN_NUM,
             grpc_stream_initial_window_size: ReadableSize(DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE),
             grpc_memory_pool_quota: ReadableSize(DEFAULT_GRPC_MEMORY_POOL_QUOTA),
@@ -242,6 +248,7 @@ impl Default for Config {
             // than 10 senconds.
             grpc_keepalive_time: ReadableDuration::secs(10),
             grpc_keepalive_timeout: ReadableDuration::secs(3),
+            cop_max_resp_size: ReadableSize::mb(32),
             concurrent_send_snap_limit: 32,
             concurrent_recv_snap_limit: 32,
             end_point_concurrency: None, // deprecated

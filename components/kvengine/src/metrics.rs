@@ -52,10 +52,10 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref ENGINE_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_throttle_action_total",
-        "Total number of actions for flow control.",
-        &["level", "type"]
+    pub static ref ENGINE_LIMITER_THROTTLE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_limiter_throttle_counter",
+        "Counter when throttle happens.",
+        &["limiter"]
     )
     .unwrap();
     pub static ref ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM: Histogram = register_histogram!(
@@ -68,6 +68,12 @@ lazy_static! {
         "kv_engine_region_huge_l0_table_bytes",
         "Histogram of huge l0 table bytes for regions",
         exponential_buckets(1024.0 * 1024.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_FREE_MEM_BYTES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_free_mem_bytes",
+        "Histogram of free mem bytes",
+        exponential_buckets(1024.0 * 1024.0, 2.0, 20).unwrap() // 1MB ~ 1TB
     )
     .unwrap();
     pub static ref ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE: IntGauge = register_int_gauge!(
@@ -101,6 +107,14 @@ lazy_static! {
         "Counter of sync read IA segments",
     )
     .unwrap();
+    // `type`: reserved for more storage classes in the future.
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_sc_transition_counter",
+        "Counter of storage class transition",
+        &["type"],
+    )
+    .unwrap();
+
     pub static ref ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S: IntCounter = register_int_counter!(
         "kv_engine_columnar_too_many_unconverted_l0s",
         "Counter of columnar has too many unconverted L0s",
@@ -110,6 +124,44 @@ lazy_static! {
     pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_remote_compact_exceed_memory_limit_counter",
         "Total number of remote compaction requests that exceed memory limit",
+    ).unwrap();
+    pub static ref ENGINE_VECTOR_INDEX_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_vector_index_cache_hit",
+        "Total number of vector index cache hit",
+    ).unwrap();
+    pub static ref ENGINE_VECTOR_INDEX_CACHE_MISS: IntCounter = register_int_counter!(
+        "kv_engine_vector_index_cache_miss",
+        "Total number of vector index cache miss",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_FILE_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_columnar_file_cache_hit",
+        "Total number of columnar file cache hit",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_FILE_CACHE_MISS: IntCounter = register_int_counter!(
+        "kv_engine_columnar_file_cache_miss",
+        "Total number of columnar file cache miss",
+    ).unwrap();
+    pub static ref ENGINE_VALUE_CACHE_CACHE_FILL: IntCounter = register_int_counter!(
+        "kv_engine_value_cache_fill",
+        "Total number of value cache fill",
+    ).unwrap();
+    pub static ref ENGINE_VALUE_CACHE_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_value_cache_hit",
+        "Total number of value cache hit",
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_trigger_counter",
+        "Total number of kvengine compaction with a label of compaction type triggered",
+        &["type"]
+    ).unwrap();
+    pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_duplicated_changeset_counter",
+        "Total number of kvengine duplicated change set",
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_result_counter",
+        "Total number of kvengine compaction with a label of compaction result",
+        &["result"]
     ).unwrap();
 }
 

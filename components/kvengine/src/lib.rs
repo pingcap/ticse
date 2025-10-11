@@ -7,6 +7,7 @@
 #![feature(assert_matches)]
 #![feature(cell_update)]
 #![feature(let_chains)]
+#![feature(async_fn_track_caller)]
 #![allow(clippy::diverging_sub_expression)]
 #![allow(internal_features)]
 #![cfg_attr(test, feature(test))]
@@ -40,6 +41,7 @@ pub mod split;
 pub mod stats;
 pub mod table;
 pub mod table_id;
+pub mod table_stats;
 pub mod txn_chunk_manager;
 pub mod util;
 pub mod write;
@@ -57,6 +59,7 @@ mod tests;
 
 #[cfg(feature = "debug-trace-mem-table")]
 pub mod debug;
+mod value_cache;
 
 pub use apply::*;
 pub use compaction::*;
@@ -75,6 +78,8 @@ pub use shard::*;
 pub use split::*;
 pub use stats::*;
 pub use table::table::Iterator;
+pub use table_stats::*;
+pub use value_cache::*;
 pub use write::*;
 
 pub const NUM_CFS: usize = 3;

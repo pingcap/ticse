@@ -55,6 +55,8 @@ pub struct Config {
     #[online_config(skip)]
     pub scheduler_low_priority_worker_pool_size: Option<usize>,
     #[online_config(skip)]
+    pub scheduler_background_worker_pool_size: usize,
+    #[online_config(skip)]
     pub scheduler_pending_write_threshold: ReadableSize,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
@@ -65,6 +67,8 @@ pub struct Config {
     pub low_space_threshold: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
+    #[online_config(skip)]
+    pub check_backup_ts: bool,
     #[online_config(skip)]
     pub api_version: u8,
     #[online_config(skip)]
@@ -91,11 +95,13 @@ impl Default for Config {
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: (cpu_num / 2.).clamp(1., 8.) as usize,
             scheduler_low_priority_worker_pool_size: None,
+            scheduler_background_worker_pool_size: 1,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
             enable_async_apply_prewrite: false,
+            check_backup_ts: false,
             api_version: 1,
             enable_ttl: false,
             ttl_check_poll_interval: ReadableDuration::hours(12),
@@ -145,6 +151,17 @@ impl Config {
         }
         self.flow_control.validate()?;
         self.io_rate_limit.validate()?;
+
+        if self.scheduler_background_worker_pool_size == 0
+            || self.scheduler_background_worker_pool_size > max_pool_size
+        {
+            return Err(
+                format!(
+                    "storage.scheduler_background_worker_pool_size should be greater than 0 and less than or equal to {}",
+                    max_pool_size
+                ).into()
+            );
+        }
 
         Ok(())
     }
@@ -201,6 +218,12 @@ pub struct FlowControlConfig {
     pub soft_region_mem_limit: ReadableSize,
     #[online_config(skip)]
     pub hard_region_mem_limit: ReadableSize,
+    // Region level flow controls for L0 table size, defaults to the same as soft_region_mem_limit.
+    #[online_config(skip)]
+    pub soft_region_l0table_size_limit: Option<ReadableSize>,
+    // Region level flow controls for L0 table size, defaults to the same as hard_region_mem_limit.
+    #[online_config(skip)]
+    pub hard_region_l0table_size_limit: Option<ReadableSize>,
     // Max speed limit of single region when size of memory usage reaches `soft_region_mem_limit`,
     // per second.
     #[online_config(skip)]
@@ -223,6 +246,8 @@ impl Default for FlowControlConfig {
             hard_store_mem_limit: None,
             soft_region_mem_limit: ReadableSize::mb(DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB),
             hard_region_mem_limit: ReadableSize::mb(DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB),
+            soft_region_l0table_size_limit: None,
+            hard_region_l0table_size_limit: None,
             max_region_speed_limit: ReadableSize::mb(DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC),
             min_region_speed_limit: ReadableSize::mb(DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC),
         }

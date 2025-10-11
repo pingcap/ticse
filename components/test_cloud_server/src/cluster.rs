@@ -11,7 +11,8 @@ use std::{
 
 use anyhow::bail;
 use bstr::ByteSlice;
-use cloud_server::TikvServer;
+use bytes::Bytes;
+use cloud_server::{server::GRPC_THREAD_PREFIX, TikvServer};
 use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
@@ -21,7 +22,11 @@ use kvengine::{
     dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
-    table::{columnar::build_schema_file, sstable::BlockCacheType},
+    table::{
+        file::InMemFile,
+        schema_file::{build_schema_file, SchemaFile},
+        sstable::BlockCacheType,
+    },
     txn_chunk_manager::TxnChunkManagerConfig,
     ShardStats,
 };
@@ -48,6 +53,7 @@ use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     sys::SysQuota,
+    thd_name,
     thread_group::GroupProperties,
     time::Instant,
     warn,
@@ -61,7 +67,9 @@ use crate::{
     scheduler::Scheduler,
     tikv_bin::wait_tikv_worker_healthy,
     txn::{lock_resolver::LockResolver, txn_file::TxnFileHelper},
-    util::{broadcast_schema_file_request, get_keyspace_split_keys, get_table_split_keys},
+    util::{
+        broadcast_schema_file_request_and_check, get_keyspace_split_keys, get_table_split_keys,
+    },
 };
 
 const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
@@ -69,7 +77,7 @@ const TIKV_WORKER_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10)
 
 const TXN_CHUNK_MGR_GC_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 const TXN_CHUNK_MGR_GC_TTL: ReadableDuration = ReadableDuration::secs(10);
-const TXN_CHUNK_TARGET_BLOCK_ENTRIES: usize = 64;
+const TXN_CHUNK_TARGET_BLOCK_SIZE: usize = 8092;
 
 const BLOCK_SIZE_DEF: u64 = 4096;
 
@@ -210,13 +218,23 @@ impl ServerCluster {
         // Use new DFS instance for each node to be the same as production env.
         let dfs = Self::prepare_dfs(&config, pd_client.clone());
         let _ = self.dfs.get_or_insert_with(|| dfs.clone());
-        let mut server = TikvServer::setup(
-            config,
-            self.security_mgr.clone(),
-            self.env.clone(),
-            pd_client,
-            dfs,
+
+        let props = tikv_util::thread_group::current_properties();
+        let env = Arc::new(
+            EnvBuilder::new()
+                .cq_count(config.server.grpc_concurrency)
+                .name_prefix(thd_name!(format!("{}-{}", GRPC_THREAD_PREFIX, node_id)))
+                .after_start(move || {
+                    tikv_alloc::add_thread_memory_accessor();
+                    tikv_util::thread_group::set_properties(props.clone());
+                })
+                .before_stop(move || {
+                    tikv_alloc::remove_thread_memory_accessor();
+                })
+                .build(),
         );
+
+        let mut server = TikvServer::setup(config, self.security_mgr.clone(), env, pd_client, dfs);
         server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
@@ -274,6 +292,18 @@ impl ServerCluster {
 
     pub fn get_node_configs(&self) -> &HashMap<u16, TikvConfig> {
         &self.confs
+    }
+
+    pub fn get_any_node_config(&self) -> Option<&TikvConfig> {
+        self.confs.values().next()
+    }
+
+    pub fn get_mem_table_size(&self) -> ReadableSize {
+        self.get_any_node_config()
+            .unwrap()
+            .rocksdb
+            .writecf
+            .write_buffer_size
     }
 
     pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
@@ -346,33 +376,43 @@ impl ServerCluster {
         engine.get_snap_access(region.id).unwrap()
     }
 
-    /// Return `None` when there is no active shard.
-    pub fn get_active_shard(&self, shard_id: u64) -> Option<Arc<kvengine::Shard>> {
-        self.servers.values().find_map(|server| {
-            server
-                .get_kv_engine()
-                .get_shard(shard_id)
-                .and_then(|shard| shard.is_active().then_some(shard))
-        })
+    pub fn get_latest_shard(&self, shard_id: u64) -> Option<Arc<kvengine::Shard>> {
+        let mut shards = self
+            .servers
+            .values()
+            .filter_map(|server| server.get_kv_engine().get_shard(shard_id));
+        let mut target = shards.next()?;
+        for shard in shards {
+            if Self::compare_shard(&shard, &target).is_gt() {
+                target = shard;
+            }
+        }
+        Some(target)
     }
 
-    pub fn get_active_shard_by_key(&self, key: &[u8]) -> Option<Arc<kvengine::Shard>> {
+    fn compare_shard(m: &kvengine::Shard, n: &kvengine::Shard) -> std::cmp::Ordering {
+        assert_eq!(m.id, n.id);
+        m.ver
+            .cmp(&n.ver)
+            .then_with(|| m.get_write_sequence().cmp(&n.get_write_sequence()))
+            .then_with(|| m.get_meta_sequence().cmp(&n.get_meta_sequence()))
+            .then_with(|| m.is_active().cmp(&n.is_active()))
+    }
+
+    pub fn get_latest_shard_by_key(&self, key: &[u8]) -> Option<Arc<kvengine::Shard>> {
         let region = self
             .pd_client
             .get_region_with_retry(&encode_bytes(key), Duration::from_secs(10))
             .unwrap();
-        self.get_active_shard(region.id)
+        self.get_latest_shard(region.id)
     }
 
-    /// Get snap of active shard.
-    ///
-    /// Return `None` when there is no active shard.
-    pub fn get_active_snap(&self, key: &[u8]) -> Option<kvengine::SnapAccess> {
+    pub fn get_latest_snap(&self, key: &[u8]) -> Option<kvengine::SnapAccess> {
         let region = self
             .pd_client
             .get_region_with_retry(&encode_bytes(key), Duration::from_secs(10))
             .unwrap();
-        let snap = self.get_active_shard(region.id)?.new_snap_access();
+        let snap = self.get_latest_shard(region.id)?.new_snap_access();
         Some(snap)
     }
 
@@ -422,6 +462,10 @@ impl ServerCluster {
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
+        self.wait_region_replicated_ext(key, replica_cnt, false);
+    }
+
+    pub fn wait_region_replicated_ext(&self, key: &[u8], replica_cnt: usize, accept_learner: bool) {
         let encoded_key = encode_bytes(key);
         for _ in 0..30 {
             let region_info = match self.pd_client.get_region_info(&encoded_key) {
@@ -436,12 +480,15 @@ impl ServerCluster {
             info!("wait region replicated"; "region" => ?region_info);
             let region_id = region_info.id;
             let region_ver = region_info.get_region_epoch().version;
-            let voter_count = region_info
+            let peer_count = region_info
                 .get_peers()
                 .iter()
-                .filter(|p| p.get_role() == PeerRole::Voter)
+                .filter(|p| {
+                    p.get_role() == PeerRole::Voter
+                        || (accept_learner && p.get_role() == PeerRole::Learner)
+                })
                 .count();
-            if voter_count >= replica_cnt {
+            if peer_count >= replica_cnt {
                 let all_applied_snapshot = region_info.get_peers().iter().all(|peer| {
                     match self.get_server_node_id(peer.store_id) {
                         Some(node_id) => {
@@ -843,6 +890,7 @@ impl ServerCluster {
             panic!("no tikv config found");
         });
         let worker_count = worker_ids.len();
+        let first_worker_idx = worker_ids[0];
         let last_worker_idx = worker_ids[worker_count - 1];
         for idx in worker_ids {
             let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
@@ -862,7 +910,14 @@ impl ServerCluster {
             let mut dfs = tikv_config.dfs.clone();
             dfs.conn_options = DFSConnOptions::default();
 
-            let tikv_worker_conf = cloud_worker::Config {
+            // Periodical backup can be enabled on NO more than one tikv worker.
+            let backup_interval = if idx == first_worker_idx {
+                opts.backup_interval
+            } else {
+                Duration::ZERO
+            };
+
+            let mut tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
@@ -874,13 +929,14 @@ impl ServerCluster {
                     gc_interval: TXN_CHUNK_MGR_GC_INTERVAL,
                     gc_ttl: TXN_CHUNK_MGR_GC_TTL,
                 },
-                txn_chunk_target_block_entries: TXN_CHUNK_TARGET_BLOCK_ENTRIES,
+                txn_chunk_target_block_size: TXN_CHUNK_TARGET_BLOCK_SIZE,
                 cop_block_cache_size: opts.cop_block_cache_size,
-                cop_block_cache_type: opts.cop_block_cache_type,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
+                cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
                 native_br: NativeBrConfig {
-                    backup_interval: ReadableDuration(opts.backup_interval),
+                    backup_interval: ReadableDuration(backup_interval),
+                    backup_delay: ReadableDuration(opts.backup_delay),
                     #[cfg(feature = "testexport")]
                     backup_skip_keyspace_meta: opts.backup_skip_keyspace_meta,
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
@@ -901,6 +957,14 @@ impl ServerCluster {
                 memory_upper_threshold,
                 ..Default::default()
             };
+
+            // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
+            // The value is not used as replication worker is disabled.
+            // TODO: remove after next upgrade.
+            tikv_worker_conf
+                .replication_worker
+                .merged_engine
+                .block_cache_size = (1024 * 1024).into();
 
             self.tikv_worker_configs.insert(idx, tikv_worker_conf);
         }
@@ -979,8 +1043,14 @@ impl ServerCluster {
             None
         } else {
             let endpoints = self.tikv_worker_endpoints();
-            let helper =
-                TxnFileHelper::new(max_chunk_size, endpoints, self.security_mgr.clone()).unwrap();
+            let runtime = self.dfs.as_ref().unwrap().get_runtime().handle().clone();
+            let helper = TxnFileHelper::new(
+                max_chunk_size,
+                endpoints,
+                self.security_mgr.clone(),
+                runtime,
+            )
+            .unwrap();
             Some(Arc::new(helper))
         }
     }
@@ -1113,25 +1183,27 @@ impl ServerCluster {
 
         if !schemas.is_empty() {
             let schema_version = 10;
-            let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
+            let schema_data: Bytes =
+                build_schema_file(keyspace_id, schema_version, schemas, 0).into();
             let schema_file_id = pd_client.alloc_id().unwrap();
 
             let fs = self.get_dfs().unwrap();
             let _enter = fs.get_runtime().enter();
             fs.create(
                 schema_file_id,
-                schema_data.into(),
+                schema_data.clone(),
                 dfs::Options::default().with_type(FileType::Schema),
             )
             .await
             .unwrap();
-
+            let schema_file =
+                SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
             let stores = pd_client.get_all_stores(true).unwrap();
-            broadcast_schema_file_request(
+            broadcast_schema_file_request_and_check(
                 &stores,
                 keyspace_id,
-                schema_file_id,
-                Duration::from_secs(10),
+                &schema_file,
+                Duration::from_secs(30),
             )
             .await;
         }
@@ -1268,11 +1340,14 @@ pub fn new_test_config(
     config.storage.enable_ttl = true;
     config.storage.scheduler_concurrency = 4096;
     config.storage.low_space_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
+    config.storage.check_backup_ts = true;
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
+    config.server.grpc_concurrency = 2;
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
+    config.server.cop_max_resp_size = ReadableSize::kb(256);
     config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
@@ -1283,6 +1358,7 @@ pub fn new_test_config(
     config.raft_store.raft_log_gc_no_kv_count = 1;
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.peer_long_check_interval = ReadableDuration::secs(2);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
     config.raft_store.store_batch_system.pool_size = 2;
     config.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
@@ -1292,7 +1368,13 @@ pub fn new_test_config(
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+    // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",
+    // base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
+    config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
+    config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
+    config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
+    config.kvengine.gc_lock_extra_cf = false; // TODO: enable after next upgrade.
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1373,8 +1455,6 @@ pub struct TikvWorkerOptions {
     pub threads_cnt: usize,
     pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
-    pub cop_block_cache_type: BlockCacheType,
-
     pub register: bool,
 
     pub ia_segment_size: i64,
@@ -1383,6 +1463,7 @@ pub struct TikvWorkerOptions {
     pub ia_disk_cap: u64,
 
     pub backup_interval: Duration,
+    pub backup_delay: Duration,
     pub backup_skip_keyspace_meta: bool,
 
     pub restore_timeout_pd_control: Duration,
@@ -1394,14 +1475,14 @@ impl Default for TikvWorkerOptions {
             threads_cnt: 2,
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
-            cop_block_cache_type: BlockCacheType::Quick,
             register: true,
             ia_segment_size: IA_SEGMENT_SIZE_DEF,
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
             backup_interval: Duration::ZERO,
-            backup_skip_keyspace_meta: false,
+            backup_delay: Duration::ZERO,
+            backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
         }
     }
@@ -1490,6 +1571,7 @@ impl TryWaiter {
         Err(last_err.unwrap())
     }
 
+    #[track_caller]
     pub fn must_wait<F, FnMsg>(&self, f: F, fail_msg: FnMsg)
     where
         F: FnMut() -> bool,
@@ -1499,8 +1581,23 @@ impl TryWaiter {
             panic!("{}", fail_msg());
         }
     }
+
+    pub fn must_wait_result<T, E, F, FnMsg>(&self, f: F, fail_msg: FnMsg) -> T
+    where
+        E: std::fmt::Debug,
+        F: FnMut() -> Result<T, E>,
+        FnMsg: FnOnce() -> String,
+    {
+        match self.try_wait_result(f) {
+            Ok(t) => t,
+            Err(err) => {
+                panic!("{}: {:?}", fail_msg(), err);
+            }
+        }
+    }
 }
 
+#[track_caller]
 pub fn must_wait<F, FnMsg>(f: F, seconds: usize, fail_msg: FnMsg)
 where
     F: FnMut() -> bool,
@@ -1541,6 +1638,7 @@ where
 
 /// Return `None` when then the premise is not satisfied.
 /// `retry_idx` starts from 0.
+#[track_caller]
 #[must_use]
 pub fn must_wait_with_premise<T, P, F, FnMsg>(
     premise: P,
@@ -1599,6 +1697,15 @@ where
     F: FnMut() -> std::result::Result<T, E>,
 {
     TryWaiter::timeout(seconds).try_wait_result(f)
+}
+
+pub fn must_wait_result<F, T, E, FnMsg>(f: F, seconds: usize, fail_msg: FnMsg) -> T
+where
+    E: std::fmt::Debug,
+    F: FnMut() -> Result<T, E>,
+    FnMsg: FnOnce() -> String,
+{
+    TryWaiter::timeout(seconds).must_wait_result(f, fail_msg)
 }
 
 #[derive(Default, Debug)]

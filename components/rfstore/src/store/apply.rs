@@ -18,8 +18,8 @@ use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvengine::{
     encode_extra_txn_status_key, get_shard_property, mvcc, table::InnerKey, util::PropertiesHelper,
-    ChangeSet, Engine, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY, EXTRA_CF, LOCK_CF,
-    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
+    ChangeSet, Engine, FilePrepareType, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY, EXTRA_CF,
+    LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -207,6 +207,18 @@ impl ApplyMsgs {
             ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
             _ => None,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.msgs.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.msgs.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.msgs.clear();
     }
 }
 
@@ -420,6 +432,10 @@ impl Applier {
 
     pub fn region_id(&self) -> u64 {
         self.region.get_id()
+    }
+
+    pub fn region_version(&self) -> u64 {
+        self.region.get_region_epoch().version
     }
 
     pub(crate) fn commit_lock(
@@ -701,39 +717,41 @@ impl Applier {
         }
         let timer = Instant::now();
         match cl.get_type() {
-            TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+            CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
             }),
-            TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+            CustomRaftLogType::PessimisticLock => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
-            TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+            CustomRaftLogType::Commit => cl.iterate_commit(|k, commit_ts| {
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
             }),
-            TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
-                self.record_write_stat(k, v);
-                let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
-                if is_extra {
-                    let op_lock_key = mvcc::encode_extra_txn_status_key(k, start_ts);
-                    wb.put(mvcc::EXTRA_CF, &op_lock_key, &[0], 0, &user_meta, commit_ts);
-                } else {
-                    wb.put(mvcc::WRITE_CF, k, v, 0, &user_meta, commit_ts);
-                }
-                if del_lock {
-                    wb.delete(mvcc::LOCK_CF, k, 0);
-                }
-            }),
-            TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+            CustomRaftLogType::OnePc => {
+                cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                    self.record_write_stat(k, v);
+                    let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
+                    if is_extra {
+                        let op_lock_key = mvcc::encode_extra_txn_status_key(k, start_ts);
+                        wb.put(mvcc::EXTRA_CF, &op_lock_key, &[0], 0, &user_meta, commit_ts);
+                    } else {
+                        wb.put(mvcc::WRITE_CF, k, v, 0, &user_meta, commit_ts);
+                    }
+                    if del_lock {
+                        wb.delete(mvcc::LOCK_CF, k, 0);
+                    }
+                })
+            }
+            CustomRaftLogType::Rollback => cl.iterate_rollback(|k, start_ts, del_lock| {
                 self.rollback(wb, k, start_ts, del_lock);
             }),
-            TYPE_PESSIMISTIC_ROLLBACK => {
+            CustomRaftLogType::PessimisticRollback => {
                 cl.iterate_del_lock(|k| {
                     wb.delete(mvcc::LOCK_CF, k, 0);
                 });
             }
-            TYPE_ENGINE_META => {
+            CustomRaftLogType::EngineMeta => {
                 let cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
                 // Checking kind of change set is duplicated, but it ensures the consistency of
                 // online and recovery process.
@@ -745,45 +763,37 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                         }
-                        if cs.has_major_compaction()
-                            && cs.get_major_compaction().get_update_inner_key_offset()
-                        {
-                            info!("{} exec custom log: update inner key offset", self.tag(); "log_index" => log_index);
-                            wb.set_update_inner_key_offset();
-                            // When inner key offset is updated, the size of mem table will be
-                            // changed. So we need to clear the cached mem table state.
-                            self.clear_mem_table_state();
-                        }
                     } else {
                         warn!("{} exec custom log: shard version not match", self.tag();
                             "cs.ver" => cs.shard_ver, "log_index" => log_index);
                     }
                 }
             }
-            TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
-                TYPE_ROLLBACK => self.rollback(wb, k, ts, del_lock),
-                _ => unreachable!("unexpected custom log type: {:?}", tp),
-            }),
-            TYPE_SWITCH_MEM_TABLE => {
+            CustomRaftLogType::ResolveLock => {
+                cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
+                    CustomRaftLogType::Commit => self.commit_lock(engine, wb, k, ts, log_index),
+                    CustomRaftLogType::Rollback => self.rollback(wb, k, ts, del_lock),
+                    _ => unreachable!("unexpected custom log type: {:?}", tp),
+                })
+            }
+            CustomRaftLogType::SwitchMemTable => {
                 let switch_mem_table_size = cl.get_switch_mem_table();
                 if self.mut_mem_table_state(engine).mem_table_size >= switch_mem_table_size {
                     wb.set_switch_mem_table();
                 }
             }
-            TYPE_TRIGGER_TRIM_OVER_BOUND => {
+            CustomRaftLogType::TriggerTrimOverBound => {
                 let parameter = cl.get_trigger_trim_over_bound();
                 self.trigger_trim_over_bound(parameter, wb, engine, ctx.router.as_ref());
             }
-            TYPE_TXN_FILE_REF => {
+            CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 self.exec_txn_file_ref(engine, wb, txn_file_ref);
             }
-            _ => panic!("unknown custom log type"),
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
-            observer.on_apply(self.region_id(), log_index, wb);
+            observer.on_apply(self.region_id(), self.region_version(), log_index, wb);
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -820,7 +830,7 @@ impl Applier {
         if let Err(err) = check_region_epoch(req, &self.region, true) {
             let mut check_in_region_worker = false;
             if let Some(custom) = rlog::get_custom_log(req) {
-                if custom.get_type() == rlog::TYPE_ENGINE_META {
+                if custom.get_type() == rlog::CustomRaftLogType::EngineMeta {
                     check_in_region_worker = true;
                 }
             }
@@ -923,7 +933,7 @@ impl Applier {
 
     pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
         parse_raft_cmd(
-            &self.tag(),
+            self.tag(),
             entry,
             self.encryption_key.as_ref(),
             &mut self.decryption_buf,
@@ -1065,7 +1075,7 @@ impl Applier {
         // ApplyResult::Yield
         // });
         let index = entry.get_index();
-        let (cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
+        let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
         let (resp, result) = self.apply_raft_log(ctx, &cmd);
         self.handle_apply_result(ctx, resp, &result, true);
         match result {
@@ -1159,7 +1169,11 @@ impl Applier {
         let mut region = self.region.clone();
         let epoch = region.mut_region_epoch();
         epoch.version += 1;
-        epoch.conf_ver += 1;
+        // Change conf version only when there are multiple peers, to meet the
+        // requirement of merged engine which has no conf change.
+        if self.region.get_peers().len() > 1 {
+            epoch.conf_ver += 1;
+        }
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .prepare_merge
             .observe(duration_to_sec(star_time.saturating_elapsed()));
@@ -1542,7 +1556,7 @@ impl Applier {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
+        prepare_type: FilePrepareType,
     ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
@@ -1562,7 +1576,7 @@ impl Applier {
             let res = engine.prepare_change_set(
                 cs,
                 !is_leader,
-                shard_use_ia,
+                prepare_type,
                 reload_snap,
                 None,
                 encryption_key,
@@ -1579,10 +1593,6 @@ impl Applier {
             let (size, unpersisted_props_size) = shard.get_writable_mem_table_state();
             MemTableState::new(size, unpersisted_props_size, max_mem_table_size)
         })
-    }
-
-    fn clear_mem_table_state(&mut self) {
-        self.mem_table_state.take();
     }
 
     fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
@@ -1641,8 +1651,14 @@ impl Applier {
         let encryption_key = self.encryption_key.clone();
         std::thread::spawn(move || {
             tikv_util::set_current_region(source.shard_id);
-            let res =
-                engine.prepare_change_set(source, !is_leader, false, None, None, encryption_key);
+            let res = engine.prepare_change_set(
+                source,
+                !is_leader,
+                FilePrepareType::Local, // reset by snapshot
+                None,
+                None,
+                encryption_key,
+            );
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -1819,9 +1835,9 @@ impl Applier {
                 cs,
                 encryption_key,
                 reload_snap,
-                shard_use_ia,
+                prepare_type,
             } => {
-                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, shard_use_ia);
+                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, prepare_type);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
@@ -1856,6 +1872,9 @@ impl Applier {
             }
             ApplyMsg::ResumeTxnFile(commit_index) => {
                 self.handle_resume_txn_file(ctx, commit_index);
+            }
+            ApplyMsg::TriggerRefreshShardStates => {
+                self.trigger_refresh_shard_states(ctx);
             }
         }
     }
@@ -1901,6 +1920,15 @@ impl Applier {
         }
     }
 
+    fn trigger_refresh_shard_states(&self, ctx: &mut ApplyContext) {
+        info!("{} apply trigger_refresh_shard_states", self.tag());
+        let engine = &ctx.engine;
+        let Some(shard) = engine.get_shard(self.region_id()) else {
+            return;
+        };
+        engine.refresh_shard_states(&shard);
+    }
+
     /// Sequence of applying:
     ///
     /// 1. Preprocess restore shard
@@ -1933,7 +1961,6 @@ pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
 // Used in recover. These change sets have side effect of switch mem-table.
 pub(crate) fn is_change_set_affect_mem_table(cs: &kvenginepb::ChangeSet) -> bool {
     is_property_change_set(cs)
-        || (cs.has_major_compaction() && cs.get_major_compaction().get_update_inner_key_offset())
 }
 
 struct MemTableState {
@@ -2179,7 +2206,7 @@ pub(crate) fn build_split_pb(
 
 pub(crate) fn parse_conf_change_cmd(
     entry: &eraftpb::Entry,
-    tag: &PeerTag,
+    tag: PeerTag,
 ) -> (RaftCmdRequest, ConfChangeV2) {
     let (index, _) = (entry.get_index(), entry.get_term());
     let conf_change: ConfChangeV2 = match entry.get_entry_type() {
@@ -2356,7 +2383,7 @@ pub(crate) struct ApplyRouter {}
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
-    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);
+    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch);
 
     fn on_apply_admin(
         &mut self,

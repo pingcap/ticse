@@ -25,10 +25,13 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     DEADLOCK_ERR_MSG,
     "Information schema is out of date",
     "Lock wait timeout exceeded",
+    "lock wait timeout",
     "Region epoch not match for region",
     "Region epoch not match after retries",
     "tikv aborts txn",
     "Resolve lock timeout",
+    "public column val0 has changed", // Reason: modify column val0/val1 in unique workload.
+    "public column val1 has changed",
 ];
 
 const RETRYABLE_TSO_ERR_MSGS: &[&str] = &[

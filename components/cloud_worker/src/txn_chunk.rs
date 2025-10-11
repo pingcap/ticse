@@ -3,10 +3,10 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::DashMap;
-use http::{header, Request, Response, StatusCode};
+use http::{header, request::Parts, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs},
@@ -18,13 +18,13 @@ use load_data::dispatcher::get_shard_meta;
 use tikv_util::{box_err, warn};
 
 use crate::{
-    common::{get_body, get_param, make_response},
+    common::{get_param, make_response},
     error::{Error, Result},
     server::Context,
 };
 
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const TARGET_BLOCK_ENTRIES_DEF: usize = 4096;
+pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
 /// Txn Chunk API
 ///
@@ -40,9 +40,10 @@ pub(crate) const TARGET_BLOCK_ENTRIES_DEF: usize = 4096;
 
 pub(crate) async fn handle_txn_chunk(
     ctx: Arc<Context>,
-    req: Request<Body>,
+    parts: Parts,
+    body: Bytes,
 ) -> hyper::Result<Response<Body>> {
-    let query = req.uri().query().unwrap_or("");
+    let query = parts.uri.query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
     let keyspace_id = match get_param::<u32>(&query_pairs, "keyspace_id") {
@@ -70,7 +71,7 @@ pub(crate) async fn handle_txn_chunk(
     };
 
     // TODO: remove this API after client-go is updated.
-    if *req.method() == http::Method::GET {
+    if parts.method == http::Method::GET {
         let resp = GetAvailabilityResp { available: true };
         let json = serde_json::to_string(&resp).unwrap();
         return Ok(Response::builder()
@@ -91,9 +92,10 @@ pub(crate) async fn handle_txn_chunk(
     create_txn_chunk(
         chunk_id,
         ctx.s3fs.clone(),
-        req,
+        parts,
+        body,
         &keyspace_info,
-        ctx.txn_chunk_handler.target_block_entries,
+        ctx.txn_chunk_handler.target_block_size,
     )
     .await
 }
@@ -113,14 +115,14 @@ pub struct CreateTxnChunkResp {
 pub(crate) async fn create_txn_chunk(
     chunk_id: u64,
     dfs: Arc<dyn Dfs>,
-    req: Request<Body>,
+    parts: Parts,
+    body: Bytes,
     keyspace_info: &KeyspaceInfo,
-    target_block_entries: usize,
+    target_block_size: usize,
 ) -> hyper::Result<Response<Body>> {
-    if *req.method() != http::Method::POST {
+    if parts.method != http::Method::POST {
         return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
     }
-    let body = get_body(req).await?;
     if body.len() < 4 {
         return Ok(make_response(StatusCode::BAD_REQUEST, "body is invalid"));
     }
@@ -132,7 +134,7 @@ pub(crate) async fn create_txn_chunk(
     }
     let mut txn_chunk_builder = TxnChunkBuilder::new(
         chunk_id,
-        target_block_entries,
+        target_block_size,
         keyspace_info.encryption_key.clone(),
     );
     while !body_buf.is_empty() {
@@ -169,14 +171,14 @@ pub(crate) struct KeyspaceInfo {
 }
 
 pub(crate) struct TxnChunkHandler {
-    target_block_entries: usize,
+    target_block_size: usize,
     keyspaces: DashMap<u32 /* keyspace_id */, KeyspaceInfo>,
 }
 
 impl TxnChunkHandler {
-    pub(crate) fn new(target_block_entries: usize) -> Self {
+    pub(crate) fn new(target_block_size: usize) -> Self {
         Self {
-            target_block_entries,
+            target_block_size,
             keyspaces: DashMap::new(),
         }
     }
@@ -226,7 +228,7 @@ mod tests {
     use std::{ops::Deref, sync::Arc};
 
     use bytes::{Buf, BufMut};
-    use futures::StreamExt;
+    use futures::{executor::block_on, StreamExt};
     use http::Method;
     use kvengine::{
         dfs,
@@ -239,7 +241,7 @@ mod tests {
     };
 
     use crate::txn_chunk::{
-        create_txn_chunk, CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_ENTRIES_DEF,
+        create_txn_chunk, CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_SIZE_DEF,
     };
 
     #[test]
@@ -266,14 +268,17 @@ mod tests {
         let keyspace_info = KeyspaceInfo {
             encryption_key: None,
         };
+        let (parts, body) = req.into_parts();
+        let body = block_on(hyper::body::to_bytes(body)).unwrap();
         let mut res = dfs
             .get_runtime()
             .block_on(create_txn_chunk(
                 chunk_id,
                 dfs.clone(),
-                req,
+                parts,
+                body,
                 &keyspace_info,
-                TARGET_BLOCK_ENTRIES_DEF,
+                TARGET_BLOCK_SIZE_DEF,
             ))
             .unwrap();
         assert!(res.status().is_success());

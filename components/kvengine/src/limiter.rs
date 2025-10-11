@@ -6,11 +6,11 @@ use std::{
     time::Duration,
 };
 
-use prometheus::IntGauge;
+use prometheus::{IntCounter, IntGauge};
 use tikv_util::time::{Instant, Limiter};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{metrics::ENGINE_THROTTLE_ACTION_COUNTER, KvEngineConfig, ShardTag};
+use crate::{metrics::ENGINE_LIMITER_THROTTLE_COUNTER, KvEngineConfig, ShardTag};
 
 /// All members are in bytes.
 #[derive(Clone, Default, Debug)]
@@ -22,61 +22,56 @@ pub struct LimiterOptions {
     pub min_speed_limit: u64,
 }
 
-pub trait LimiterLevel {
+pub trait LimiterTypeTrait {
     const TAG: &'static str;
 }
 
 #[derive(Clone)]
-pub struct StoreLevel {}
+pub struct StoreMemTable {}
 
-impl LimiterLevel for StoreLevel {
-    const TAG: &'static str = "store";
+impl LimiterTypeTrait for StoreMemTable {
+    const TAG: &'static str = "store-memtable";
 }
 
-pub type StoreLimiter = WriteRateLimiter<StoreLevel>;
+pub type StoreLimiter = WriteRateLimiter<StoreMemTable>;
 
 #[derive(Clone)]
-pub struct RegionLevel {}
+pub struct RegionMemTable {}
 
-impl LimiterLevel for RegionLevel {
-    const TAG: &'static str = "region";
+impl LimiterTypeTrait for RegionMemTable {
+    const TAG: &'static str = "region-memtable";
 }
 
-pub type RegionLimiter = WriteRateLimiter<RegionLevel>;
+#[derive(Clone)]
+pub struct RegionL0Table {}
 
-struct LimiterMetrics {
+impl LimiterTypeTrait for RegionL0Table {
+    const TAG: &'static str = "region-l0table";
+}
+
+struct StoreMetrics {
     speed_metric: IntGauge,
     last_record_time: Mutex<Instant>,
 }
 
-// `Lv` makes store & region limiters of different types and avoids misuse.
+// `Ty` makes limiters be different types and avoids misuse.
 #[derive(Clone)]
-pub struct WriteRateLimiter<Lv: LimiterLevel> {
+pub struct WriteRateLimiter<Ty: LimiterTypeTrait> {
     options: LimiterOptions,
     limiter: Arc<Limiter>,
-    metrics: Option<Arc<LimiterMetrics>>,
-    _phantom: PhantomData<Lv>,
+    store_metrics: Option<Arc<StoreMetrics>>,
+    throttle_metric: IntCounter,
+    _phantom: PhantomData<Ty>,
 }
 
-impl WriteRateLimiter<StoreLevel> {
-    pub fn new(options: LimiterOptions, speed_metric: IntGauge) -> Self {
+impl WriteRateLimiter<StoreMemTable> {
+    pub fn new_with_metric(options: LimiterOptions, speed_metric: IntGauge) -> Self {
         Self::new_impl(options, Some(speed_metric))
     }
 }
 
-impl WriteRateLimiter<RegionLevel> {
-    pub fn new(options: LimiterOptions) -> Self {
-        Self::new_impl(options, None)
-    }
-
-    /// New from another one.
-    pub fn new_from(another: &WriteRateLimiter<RegionLevel>) -> Self {
-        Self::new_impl(another.options.clone(), None)
-    }
-}
-
 /// Implement interfaces for `storage::txn::flow_controller::FlowController`.
-impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
+impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
     pub fn should_drop(&self, _region_id: u64) -> bool {
         // TODO: early drop ?
         false
@@ -95,7 +90,11 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     }
 
     pub fn consume(&self, _region_id: u64, bytes: usize) -> Duration {
-        self.limiter.consume_duration(bytes)
+        let dur = self.limiter.consume_duration(bytes);
+        if !dur.is_zero() {
+            self.throttle_metric.inc();
+        }
+        dur
     }
 
     pub fn unconsume(&self, _region_id: u64, bytes: usize) {
@@ -119,23 +118,36 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     }
 }
 
-impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
+impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
+    pub fn new(options: LimiterOptions) -> Self {
+        Self::new_impl(options, None)
+    }
+
+    /// New from another one.
+    pub fn new_from(another: &WriteRateLimiter<Ty>) -> Self {
+        let limiter = Self::new_impl(another.options.clone(), None);
+        limiter.set_speed_limit(0, another.speed_limit());
+        limiter
+    }
+
     fn new_impl(options: LimiterOptions, speed_metric: Option<IntGauge>) -> Self {
         let limiter = Arc::new(
             <Limiter>::builder(f64::INFINITY)
                 .refill(Duration::from_millis(1))
                 .build(),
         );
-        let metrics = speed_metric.map(|speed_metric| {
-            Arc::new(LimiterMetrics {
+        let store_metrics = speed_metric.map(|speed_metric| {
+            Arc::new(StoreMetrics {
                 speed_metric,
                 last_record_time: Mutex::new(Instant::now_coarse()),
             })
         });
+        let throttle_metric = ENGINE_LIMITER_THROTTLE_COUNTER.with_label_values(&[Ty::TAG]);
         Self {
             options,
             limiter,
-            metrics,
+            store_metrics,
+            throttle_metric,
             _phantom: PhantomData,
         }
     }
@@ -148,26 +160,14 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         Self::new_impl(options, None)
     }
 
-    fn update_speed_limit(&self, tag: &ShardTag, throttle: f64) {
-        let pre = self.limiter.speed_limit();
+    fn update_speed_limit(&self, throttle: f64) {
+        self.limiter.speed_limit();
         self.limiter.set_speed_limit(throttle);
-
-        if pre.is_infinite() && throttle.is_finite() {
-            info!("{} WriteRateLimiter::start_throttle", tag; "throttle" => throttle);
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&[Lv::TAG, "start_throttle"])
-                .inc();
-        } else if pre.is_finite() && throttle.is_infinite() {
-            info!("{} WriteRateLimiter::stop_throttle", tag; "pre_throttle" => pre);
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&[Lv::TAG, "stop_throttle"])
-                .inc();
-        }
         self.update_statistics();
     }
 
     fn update_statistics(&self) {
-        if let Some(metrics) = self.metrics.as_ref() {
+        if let Some(metrics) = self.store_metrics.as_ref() {
             let mut last_record_time = metrics.last_record_time.lock().unwrap();
             let dur = last_record_time.saturating_elapsed_secs();
             if dur < f64::EPSILON {
@@ -180,7 +180,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             drop(last_record_time);
 
             let rate = total as f64 / dur;
-            debug!("WriteRateLimiter::update_statistics";
+            debug!("{}: update_statistics", Ty::TAG;
                 "rate" => rate,
                 "total" => total,
                 "dur" => ?dur,
@@ -201,11 +201,13 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             self.options.max_speed_limit,
             self.options.min_speed_limit,
         );
-        debug!("{} ShardLimiter::update_usage", tag;
-            "usage" => usage,
-            "throttle" => throttle,
-        );
-        self.update_speed_limit(tag, throttle);
+        if !throttle.is_infinite() {
+            debug!("{} {}: update_usage", tag, Ty::TAG;
+                "usage" => usage,
+                "throttle" => throttle,
+            );
+        }
+        self.update_speed_limit(throttle);
     }
 
     /// Calculate throttle according to current usage.
@@ -233,6 +235,53 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
                 * (max_speed_limit - min_speed_limit) as f64
                 + min_speed_limit as f64
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct RegionLimiter {
+    memtable: WriteRateLimiter<RegionMemTable>,
+    l0table: WriteRateLimiter<RegionL0Table>,
+}
+
+impl RegionLimiter {
+    pub fn enabled(&self) -> bool {
+        self.memtable.options.enable || self.l0table.options.enable
+    }
+
+    pub fn consume(&self, region_id: u64, bytes: usize) -> Duration {
+        std::cmp::max(
+            self.memtable.consume(region_id, bytes),
+            self.l0table.consume(region_id, bytes),
+        )
+    }
+
+    pub fn unconsume(&self, region_id: u64, bytes: usize) {
+        self.memtable.unconsume(region_id, bytes);
+        self.l0table.unconsume(region_id, bytes);
+    }
+
+    pub fn is_unlimited(&self, region_id: u64) -> bool {
+        self.memtable.is_unlimited(region_id) && self.l0table.is_unlimited(region_id)
+    }
+
+    pub fn new(memtable_options: LimiterOptions, l0table_options: LimiterOptions) -> Self {
+        Self {
+            memtable: WriteRateLimiter::<RegionMemTable>::new(memtable_options),
+            l0table: WriteRateLimiter::<RegionL0Table>::new(l0table_options),
+        }
+    }
+
+    pub fn new_from(another: &RegionLimiter) -> Self {
+        Self {
+            memtable: WriteRateLimiter::new_from(&another.memtable),
+            l0table: WriteRateLimiter::new_from(&another.l0table),
+        }
+    }
+
+    pub fn update_usage(&self, tag: &ShardTag, memtable_usage: u64, l0table_usage: u64) {
+        self.memtable.update_usage(tag, memtable_usage);
+        self.l0table.update_usage(tag, l0table_usage);
     }
 }
 
@@ -284,7 +333,7 @@ mod tests {
         ];
 
         for (usage, throttle_mb) in cases {
-            let result = RegionLimiter::calculate_throttle(
+            let result = StoreLimiter::calculate_throttle(
                 usage << 20,
                 256 << 20,
                 768 << 20,
@@ -316,7 +365,7 @@ mod tests {
             (512, 512, 512, 50, 1, 1.0), // soft_limit == hard_limit
         ];
         for (usage, soft, hard, max, min, expected) in corner_cases {
-            let result = RegionLimiter::calculate_throttle(usage, soft, hard, max, min);
+            let result = StoreLimiter::calculate_throttle(usage, soft, hard, max, min);
             assert_eq!(result, expected);
         }
     }

@@ -1,13 +1,15 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, mem, time::Duration};
+use std::{fmt, mem, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
+use cloud_worker::get_keyspace_stats_from_store;
 use codec::number::NumberEncoder;
 use hyper::{http, Body};
-use kvengine::table::columnar::{
-    new_int_handle_column_info, new_version_column_info, Schema, SchemaBuf,
+use kvengine::table::{
+    columnar::{new_int_handle_column_info, new_version_column_info},
+    schema_file::{Schema, SchemaBuf, SchemaFile},
 };
 use kvproto::{
     kvrpcpb, metapb,
@@ -15,12 +17,15 @@ use kvproto::{
 };
 use log_wrappers::Value;
 use rfstore::store::RegionIdVer;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
+use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::{codec::table::TABLE_PREFIX, Collation, FieldTypeTp};
 use tikv::storage::mvcc::Key;
 use tikv_util::{
     codec::bytes::{decode_bytes, encode_bytes},
+    info,
     time::Instant,
+    warn,
 };
 use tipb::ColumnInfo;
 
@@ -32,6 +37,7 @@ pub struct Mutation {
     pub op: kvrpcpb::Op,
     pub key: Bytes,
     pub value: Bytes,
+    pub assertion: kvrpcpb::Assertion,
 }
 
 impl fmt::Debug for Mutation {
@@ -50,6 +56,7 @@ impl From<&Mutation> for kvrpcpb::Mutation {
             op: m.op,
             key: m.key.to_vec(),
             value: m.value.to_vec(),
+            assertion: m.assertion,
             ..Default::default()
         }
     }
@@ -86,6 +93,14 @@ impl Mutation {
 
     pub fn take_value(&mut self) -> Vec<u8> {
         mem::take(&mut self.value).into()
+    }
+
+    pub fn get_assertion(&self) -> kvrpcpb::Assertion {
+        self.assertion
+    }
+
+    pub fn set_assertion(&mut self, assertion: kvrpcpb::Assertion) {
+        self.assertion = assertion;
     }
 }
 
@@ -194,7 +209,7 @@ impl pd_client::util::RegionLike for RawRegion {
 pub struct TableSchemaOptions {
     pub table_id: i64,
     pub with_columns: bool,
-    pub storage_class: StorageClass,
+    pub storage_class_spec: StorageClassSpec,
 }
 
 pub fn build_schemas(tables: &[TableSchemaOptions]) -> Vec<Schema> {
@@ -220,14 +235,15 @@ pub fn build_schemas(tables: &[TableSchemaOptions]) -> Vec<Schema> {
                 new_version_column_info(),
                 vec![c1, c2],
                 vec![],
+                0,
                 vec![],
-                StorageClass::default(),
+                StorageClassSpec::default(),
                 None,
             )
         }
 
-        if opts.storage_class.is_specified() {
-            schema.set_storage_class(opts.storage_class);
+        if opts.storage_class_spec.is_specified() {
+            schema.set_storage_class_spec(opts.storage_class_spec.clone());
         }
 
         schemas.push(schema.into());
@@ -271,25 +287,95 @@ pub async fn broadcast_schema_file_request(
     schema_file_id: u64,
     timeout: Duration,
 ) {
+    let mut js = tokio::task::JoinSet::new();
     for store in stores {
         let status_addr = store.get_status_address();
-        let http_client = hyper::client::Client::new();
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
-            let request = hyper::http::Request::builder()
-                .method(http::method::Method::POST)
-                .uri(format!(
-                    "http://{}/schema_file?keyspace_id={}&file_id={}",
-                    status_addr, keyspace_id, schema_file_id
-                ))
-                .body(Body::empty())
-                .unwrap();
-            if let Ok(resp) = http_client.request(request).await {
-                if resp.status().is_success() {
-                    break;
+        let uri = format!(
+            "http://{}/schema_file?keyspace_id={}&file_id={}",
+            status_addr, keyspace_id, schema_file_id
+        );
+        let task = async move {
+            let http_client = hyper::client::Client::new();
+            let start_time = Instant::now_coarse();
+            while start_time.saturating_elapsed() < timeout {
+                let request = hyper::http::Request::builder()
+                    .method(http::method::Method::POST)
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap();
+                match http_client.request(request).await {
+                    Ok(resp) => {
+                        if resp.status().is_success() {
+                            info!("broadcast schema file succeed"; "uri" => &uri);
+                            return;
+                        } else {
+                            warn!("broadcast schema file failed"; "uri" => &uri, "resp" => ?resp);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("broadcast schema file failed"; "uri" => &uri, "error" => ?e);
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            panic!("broadcast schema file timeout, uri {}", uri);
+        };
+        js.spawn(task);
+    }
+
+    while let Some(res) = js.join_next().await {
+        res.unwrap();
+    }
+}
+
+pub async fn check_schema_file_applied(
+    stores: &[Store],
+    keyspace_id: u32,
+    schema_file: &SchemaFile,
+    timeout: Duration,
+) -> bool {
+    let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+    let (ks_start, ks_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    for store in stores {
+        let shard_stats = get_keyspace_stats_from_store(store, security_mgr.clone(), timeout)
+            .await
+            .unwrap();
+        let not_applied_shards = shard_stats
+            .iter()
+            .filter(|s| {
+                ks_start <= s.start
+                    && s.end <= ks_end
+                    && schema_file.overlap(&s.start, &s.end, keyspace_id)
+                    && s.schema_version < schema_file.get_version()
+            })
+            .collect::<Vec<_>>();
+        if !not_applied_shards.is_empty() {
+            info!("shards not applied to schema version {}", schema_file.get_version();
+                "store" => store.id, "keyspace" => keyspace_id, "shards" => ?not_applied_shards,
+            );
+            return false;
         }
     }
+    true
+}
+
+pub async fn broadcast_schema_file_request_and_check(
+    stores: &[Store],
+    keyspace_id: u32,
+    schema_file: &SchemaFile,
+    timeout: Duration,
+) {
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < timeout {
+        broadcast_schema_file_request(stores, keyspace_id, schema_file.get_file_id(), timeout)
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        if check_schema_file_applied(stores, keyspace_id, schema_file, timeout).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    panic!("broadcast_schema_file_request_and_check timeout");
 }

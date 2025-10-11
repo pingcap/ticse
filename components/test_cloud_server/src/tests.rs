@@ -97,6 +97,30 @@ fn it_works() {
     cluster.stop();
 }
 
+#[rstest::rstest]
+#[case(false)]
+#[case::async_commit(true)]
+fn test_client_basic(#[case] async_commit: bool) {
+    test_util::init_log_for_test();
+    let node_ids = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
+    let stores = cluster.get_stores();
+    assert_eq!(stores.len(), 3);
+    let mut client = cluster.new_client();
+    if async_commit {
+        client.set_async_commit();
+    }
+    client.put_kv(0..100, i_to_key, i_to_val);
+    client.put_kv(100..200, i_to_key, i_to_val);
+    client.put_kv(200..300, i_to_key, i_to_val);
+    client.verify_data_with_ref_store();
+
+    client.del_kv(100..200, i_to_key);
+    client.verify_data_with_ref_store();
+
+    cluster.stop();
+}
+
 #[test]
 fn test_default_keyspace() {
     test_util::init_log_for_test();
@@ -303,16 +327,16 @@ fn test_txn_client() {
                 .unwrap();
             ref_store.destroy_range(&key100, &key200);
 
-            let snap0 = cluster.get_active_snap(&key0).unwrap();
+            let snap0 = cluster.get_latest_snap(&key0).unwrap();
             assert!(snap0.has_data_in_prefix(prefix0), "snap: {:?}", snap0);
 
-            let snap50 = cluster.get_active_snap(&i_to_key(50)).unwrap();
+            let snap50 = cluster.get_latest_snap(&i_to_key(50)).unwrap();
             assert!(snap50.has_data_in_prefix(prefix0));
             assert!(!snap50.has_data_in_prefix(prefix1));
 
-            let snap150 = cluster.get_active_snap(&i_to_key(150)).unwrap();
+            let snap150 = cluster.get_latest_snap(&i_to_key(150)).unwrap();
             assert!(!snap150.has_data_in_prefix(prefix1));
-            let snap200 = cluster.get_active_snap(&i_to_key(200)).unwrap();
+            let snap200 = cluster.get_latest_snap(&i_to_key(200)).unwrap();
             assert!(snap200.has_data_in_prefix(prefix2));
 
             // Wait for del prefixes finished.

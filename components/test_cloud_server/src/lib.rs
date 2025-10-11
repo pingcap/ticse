@@ -2,6 +2,7 @@
 
 #![feature(slice_pattern)]
 #![feature(extract_if)]
+#![feature(assert_matches)]
 
 pub mod client;
 pub mod cluster;
@@ -17,6 +18,8 @@ pub mod tpc;
 pub mod txn;
 pub mod util;
 pub use cluster::*;
+pub mod sync_diff_inspector;
+pub mod ticdc;
 pub mod tikv_bin;
 
 #[cfg(test)]

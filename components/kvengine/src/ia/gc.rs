@@ -6,6 +6,7 @@ use std::{
     fs::DirEntry,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use tikv_util::{box_err, config::ReadableDuration, time::Instant};
@@ -47,7 +48,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct IaGcConfig {
     pub meta_lifetime: ReadableDuration,
     pub segment_interval: ReadableDuration,
-    pub segment_tmp_lifetime: ReadableDuration,
+    pub tmp_lifetime: ReadableDuration,
 }
 
 impl Default for IaGcConfig {
@@ -55,7 +56,7 @@ impl Default for IaGcConfig {
         Self {
             meta_lifetime: ReadableDuration::days(1),
             segment_interval: ReadableDuration::days(1),
-            segment_tmp_lifetime: ReadableDuration::minutes(1),
+            tmp_lifetime: ReadableDuration::minutes(1),
         }
     }
 }
@@ -66,7 +67,7 @@ impl IaGcConfig {
         Self {
             meta_lifetime: ReadableDuration::secs(30),
             segment_interval: ReadableDuration::secs(0), // Run on every `interval`.
-            segment_tmp_lifetime: ReadableDuration::secs(10),
+            tmp_lifetime: ReadableDuration::secs(10),
         }
     }
 }
@@ -87,20 +88,20 @@ pub struct IaGcRunner {
     config: IaGcConfig,
     ia_mgr: IaManager,
 
-    meta_path: PathBuf,
+    meta_paths: Arc<Vec<PathBuf>>,
 
-    segment_path: Option<PathBuf>,
+    segment_paths: Vec<PathBuf>,
     segment_last_gc_time: Instant,
 }
 
 impl IaGcRunner {
-    pub fn new(config: IaGcConfig, ia_mgr: IaManager, meta_path: PathBuf) -> Self {
-        let segment_path = ia_mgr.main_store_path().map(|x| x.to_path_buf());
+    pub fn new(config: IaGcConfig, ia_mgr: IaManager, meta_paths: Arc<Vec<PathBuf>>) -> Self {
+        let segment_paths = ia_mgr.main_store_paths().to_vec();
         Self {
             config,
             ia_mgr,
-            meta_path,
-            segment_path,
+            meta_paths,
+            segment_paths,
             segment_last_gc_time: Instant::now_coarse(),
         }
     }
@@ -117,11 +118,23 @@ impl IaGcRunner {
     }
 
     pub fn meta_file_gc(&mut self, ignore: impl Fn(u64) -> bool) -> Result<usize> {
-        Self::walk_dir(
-            &self.meta_path,
-            &[TABLE_META_LOCAL_FILE_SUFFIX],
-            |_extension, path, entry| self.handle_meta_file(path, &entry, &ignore),
-        )
+        let mut removed_count = 0;
+        for meta_path in self.meta_paths.iter() {
+            removed_count += Self::walk_dir(
+                meta_path,
+                &[TABLE_META_LOCAL_FILE_SUFFIX, TEMPORARY_FILE_SUFFIX],
+                |extension, path, entry| {
+                    if extension == TABLE_META_LOCAL_FILE_SUFFIX {
+                        self.handle_meta_file(path, &entry, &ignore)
+                    } else if extension == TEMPORARY_FILE_SUFFIX {
+                        self.handle_temp(path, &entry)
+                    } else {
+                        unreachable!()
+                    }
+                },
+            )?;
+        }
+        Ok(removed_count)
     }
 
     fn handle_meta_file(
@@ -160,7 +173,7 @@ impl IaGcRunner {
     }
 
     pub fn segment_gc(&mut self, ignore: impl Fn(u64) -> bool) -> Result<usize> {
-        let Some(segment_path) = self.segment_path.as_ref() else {
+        if self.segment_paths.is_empty() {
             return Ok(0);
         };
         if self.segment_last_gc_time.saturating_elapsed() < self.config.segment_interval.0 {
@@ -168,19 +181,23 @@ impl IaGcRunner {
         }
 
         self.segment_last_gc_time = Instant::now_coarse();
-        Self::walk_dir(
-            segment_path,
-            &[SEGMENT_LOCAL_FILE_SUFFIX, TEMPORARY_FILE_SUFFIX],
-            |extension, path, entry| {
-                if extension == SEGMENT_LOCAL_FILE_SUFFIX {
-                    self.handle_segment(path, &ignore)
-                } else if extension == TEMPORARY_FILE_SUFFIX {
-                    self.handle_segment_temp(path, &entry)
-                } else {
-                    unreachable!()
-                }
-            },
-        )
+        let mut removed_count = 0;
+        for segment_path in self.segment_paths.iter() {
+            removed_count += Self::walk_dir(
+                segment_path,
+                &[SEGMENT_LOCAL_FILE_SUFFIX, TEMPORARY_FILE_SUFFIX],
+                |extension, path, entry| {
+                    if extension == SEGMENT_LOCAL_FILE_SUFFIX {
+                        self.handle_segment(path, &ignore)
+                    } else if extension == TEMPORARY_FILE_SUFFIX {
+                        self.handle_temp(path, &entry)
+                    } else {
+                        unreachable!()
+                    }
+                },
+            )?;
+        }
+        Ok(removed_count)
     }
 
     fn handle_segment(
@@ -199,7 +216,7 @@ impl IaGcRunner {
         if ignore(segment_ident.file_id) {
             return Ok(false);
         }
-        if !self.ia_mgr.contains_segment(&segment_ident) {
+        if !self.ia_mgr.contains_segment(segment_ident) {
             warn!("ia gc: segment file is leaked"; "path" => ?path, "segment" => %segment_ident);
             let is_removed = self
                 .remove_file(path)
@@ -209,14 +226,14 @@ impl IaGcRunner {
         Ok(false)
     }
 
-    fn handle_segment_temp(&self, path: &Path, entry: &DirEntry) -> Result<bool /* is_removed */> {
+    fn handle_temp(&self, path: &Path, entry: &DirEntry) -> Result<bool /* is_removed */> {
         let metadata = try_exists!(entry.metadata()).ctx("gc.metadata")?;
         let modified_dur = metadata
             .modified()
             .ctx("gc.modified")?
             .elapsed()
             .unwrap_or_default();
-        if modified_dur >= self.config.segment_tmp_lifetime.0 {
+        if modified_dur >= self.config.tmp_lifetime.0 {
             let is_removed = self
                 .remove_file(path)
                 .with_ctx(|| format!("remove_seg_tmp.{}", path.display()))?;
@@ -265,7 +282,7 @@ impl IaGcRunner {
 
     // For test purpose.
     #[cfg(any(test, feature = "testexport"))]
-    pub fn set_segment_path(&mut self, path: PathBuf) {
-        self.segment_path = Some(path);
+    pub fn set_segment_path(&mut self, paths: Vec<PathBuf>) {
+        self.segment_paths = paths;
     }
 }

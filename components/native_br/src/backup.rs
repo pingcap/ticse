@@ -13,7 +13,7 @@ use http::Request;
 use hyper::Body;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use kvproto::metapb::Store;
-use pd_client::PdClient;
+use pd_client::{util::get_all_stores_except_tiflash, PdClient};
 use protobuf::Message;
 use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
@@ -27,11 +27,11 @@ use tikv_util::{
 
 use crate::{
     common::{
-        create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
-        get_latest_backup_meta, send_request_to_store, INCREMENTAL_BACKUP_FILE_NAME_FORMAT,
-        INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        create_pd_client, generate_etcd_connect_opt, get_latest_backup_meta, send_request_to_store,
+        INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, SharedError},
+    metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
 };
 
 const MAX_BATCH_GET_CNT: i64 = 1024;
@@ -65,6 +65,9 @@ const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60)
 
 // Backup must not have more than 1 tolerated error of store.
 const BACKUP_MAX_TOLERATED_ERROR: usize = 1;
+
+pub const BACKUP_TS_WAIT_TIMEOUT_DEFAULT: ReadableDuration = ReadableDuration::secs(30);
+pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
@@ -217,7 +220,22 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
         );
         return Err(Error::PdError(e));
     }
+    info!("update backup gc service safe point"; "safepoint" => safepoint);
     Ok(())
+}
+
+pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
+    match block_on(pd_client.get_min_tso()) {
+        Ok(ts) => Ok(ts.into_inner()),
+        Err(e) => {
+            if pd_client::grpc_error_is_unimplemented(&e) {
+                info!("get_min_tso is unimplemented, fall back to get_tso");
+                Ok(block_on(pd_client.get_tso())?.into_inner())
+            } else {
+                Err(e.into())
+            }
+        }
+    }
 }
 
 // return backup file key(full path) and ClusterBackupMeta
@@ -228,19 +246,7 @@ pub fn backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let res = pd_client.get_min_tso();
-    let backup_ts = match res {
-        Ok(ts) => Ok(ts.into_inner()),
-        Err(e) => {
-            if pd_client::grpc_error_is_unimplemented(&e) {
-                info!("get_min_tso is unimplemented, fall back to get_tso");
-                Ok(block_on(pd_client.get_tso())?.into_inner())
-            } else {
-                Err(e)
-            }
-        }
-    }?;
-
+    let backup_ts = get_backup_ts(pd_client)?;
     let ret = backup_cluster_with_ts(
         config,
         backup_type,
@@ -330,6 +336,7 @@ pub fn backup_cluster_with_ts(
         match runtime.block_on(backup_stores(
             &config,
             backup_type,
+            backup_ts,
             pd_client,
             stores.clone(),
             config.timeout.0 / 2,
@@ -368,6 +375,18 @@ pub fn backup_cluster_with_ts(
     runtime
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
+
+    let stores_has_missing_commit_record = cluster_backup_meta
+        .get_stores()
+        .iter()
+        .filter_map(|s| s.has_missing_commit_record.then_some(s.store_id))
+        .collect::<Vec<_>>();
+    if !stores_has_missing_commit_record.is_empty() {
+        NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
+        warn!("backup cluster: has missing commit record";
+            "backup" => &backup_key, "stores" => ?stores_has_missing_commit_record);
+    }
+
     info!(
         "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, tolerance_errors:{}, path:{}",
         cluster_backup_meta.cluster_id,
@@ -384,6 +403,7 @@ pub fn backup_cluster_with_ts(
 async fn backup_stores(
     config: &BackupConfig,
     backup_type: BackupType,
+    backup_ts: u64,
     pd_client: &dyn PdClient,
     stores: Vec<Store>,
     timeout: Duration,
@@ -393,7 +413,14 @@ async fn backup_stores(
     let cluster_id = cluster_backup_meta.cluster_id;
     debug_assert!(cluster_id > 0);
     for store in stores {
-        let rf_config = get_backup_config(cluster_backup_meta, cluster_id, store.id, backup_type);
+        let rf_config = get_rf_backup_config(
+            cluster_backup_meta,
+            cluster_id,
+            store.id,
+            backup_type,
+            backup_ts,
+            config,
+        );
         if let Some(rf_config) = rf_config {
             let security_mgr = pd_client.get_security_mgr();
             let task = async move {
@@ -462,7 +489,7 @@ async fn backup_store(
     let uri = security_mgr
         .build_uri(format!("{}/rfengine/backup", &store.status_address))
         .unwrap();
-    info!("Start backup store with config {}", config);
+    info!("Start backup store with config {:?}", config);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri.clone())
         .body(Body::from(json_string.clone()))
@@ -519,14 +546,17 @@ fn merge_store_backup_meta(
     }
 }
 
-fn get_backup_config(
+fn get_rf_backup_config(
     backup_meta: &ClusterBackupMeta,
     cluster_id: u64,
     store_id: u64,
     backup_type: BackupType,
+    backup_ts: u64,
+    cfg: &BackupConfig,
 ) -> Option<rfengine::BackupConfig> {
     let incremental = backup_type == BackupType::Incremental;
     let lightweight = backup_type == BackupType::Lightweight;
+    let backup_ts_opt = (!cfg.backup_delay.is_zero()).then_some(backup_ts);
     let mut config = rfengine::BackupConfig {
         cluster_id,
         store_id,
@@ -534,6 +564,9 @@ fn get_backup_config(
         wal_epoch: 0,
         start_offset: 0,
         lightweight,
+        backup_ts: backup_ts_opt,
+        backup_ts_wait_secs: Some(cfg.backup_ts_wait_timeout.0.as_secs()),
+        backup_ts_ttl_secs: Some(cfg.backup_ts_ttl.0.as_secs()),
     };
     if incremental {
         // store id existence is checked in check_backup_meta_consistency
@@ -708,6 +741,9 @@ pub struct BackupConfig {
     pub dfs: DFSConfig,
     pub tolerate_err: usize,
     pub timeout: ReadableDuration,
+    pub backup_delay: ReadableDuration,
+    pub backup_ts_wait_timeout: ReadableDuration,
+    pub backup_ts_ttl: ReadableDuration,
     #[cfg(feature = "testexport")]
     pub skip_keyspace_meta: bool,
 }
@@ -720,6 +756,9 @@ impl Default for BackupConfig {
             dfs: DFSConfig::default(),
             tolerate_err: 0,
             timeout: ReadableDuration::secs(30),
+            backup_delay: ReadableDuration::ZERO,
+            backup_ts_wait_timeout: BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
+            backup_ts_ttl: BACKUP_TS_TTL_DEFAULT,
             #[cfg(feature = "testexport")]
             skip_keyspace_meta: false,
         }
@@ -815,10 +854,10 @@ impl IncrementalBackupFile {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, NaiveDateTime, Utc};
-    use kvengine::dfs::{DFSConnOptions, Dfs};
+    use kvengine::dfs::Dfs;
     use kvproto::metapb::Store;
     use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
-    use test_cloud_server::oss::ObjectStorageService;
+    use test_cloud_server::oss::prepare_dfs;
     use test_pd_client::TestPdClient;
 
     use super::*;
@@ -954,23 +993,8 @@ mod tests {
     fn test_get_latest_backup_meta() {
         test_util::init_log_for_test();
 
-        let base_dir = tempfile::Builder::new()
-            .prefix("test_get_latest_backup_meta_")
-            .tempdir()
-            .unwrap();
-
-        let mut oss = ObjectStorageService::new(base_dir.path());
-        oss.start_server();
-
-        let s3fs = S3Fs::new(
-            "pfx".to_string(),
-            format!("http://127.0.0.1:{}", oss.port()),
-            "admin".to_string(),
-            "admin".to_string(),
-            "local".to_string(),
-            "bkt".to_string(),
-            DFSConnOptions::default(),
-        );
+        let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+        let s3fs = S3Fs::new_from_config(dfs_config);
         let pd_client = TestPdClient::new(1, false);
 
         // Use cluster_id to distinguish with different backup meta.

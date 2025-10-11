@@ -6,23 +6,25 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use farmhash;
+use txn_types::Lock;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
 use crate::table::{
-    blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,
+    blobtable::BlobRef, ChecksumType, InnerKey, SnapVersion, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,
     NO_COMPRESSION, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
 };
-pub const PROP_KEY_SMALLEST: &str = "smallest";
-pub const PROP_KEY_BIGGEST: &str = "biggest";
-pub const PROP_KEY_MAX_TS: &str = "max_ts";
-pub const PROP_KEY_ENTRIES: &str = "entries";
-pub const PROP_KEY_OLD_ENTRIES: &str = "old_entries";
-pub const PROP_KEY_TOMBS: &str = "tombs";
-pub const PROP_KEY_KV_SIZE: &str = "kv_size";
-pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &str = "in_use_total_blob_size";
-pub const PROP_KEY_ENCRYPTION_VER: &str = "encryption_ver";
-pub const PROP_KEY_L0_VERSION: &str = "l0_ver";
+pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
+pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
+pub const PROP_KEY_MAX_TS: &[u8] = b"max_ts";
+pub const PROP_KEY_MAX_LOCK_TS: &[u8] = b"max_lock_ts";
+pub const PROP_KEY_ENTRIES: &[u8] = b"entries";
+pub const PROP_KEY_OLD_ENTRIES: &[u8] = b"old_entries";
+pub const PROP_KEY_TOMBS: &[u8] = b"tombs";
+pub const PROP_KEY_KV_SIZE: &[u8] = b"kv_size";
+pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &[u8] = b"in_use_total_blob_size";
+pub const PROP_KEY_ENCRYPTION_VER: &[u8] = b"encryption_ver";
+pub const PROP_KEY_SNAP_VERSION: &[u8] = b"l0_ver"; // keep the l0_ver for compatibility.
 pub const AUX_INDEX_BINARY_FUSE8: u32 = 1;
 pub const INDEX_FORMAT_V1: u32 = 1;
 pub const BLOCK_FORMAT_V1: u32 = 1;
@@ -128,7 +130,9 @@ pub struct Builder {
     /// Total size of the in use values stored in the blob table.
     total_blob_size: u64,
     encryption_key: Option<EncryptionKey>,
-    l0_version: u64,
+    snap_version: SnapVersion,
+    is_lock_cf: bool,
+    max_lock_ts: u64,
 }
 
 impl Builder {
@@ -153,8 +157,12 @@ impl Builder {
         x
     }
 
-    pub fn set_l0_version(&mut self, l0_version: u64) {
-        self.l0_version = l0_version;
+    pub fn set_snap_version(&mut self, snap_version: SnapVersion) {
+        self.snap_version = snap_version;
+    }
+
+    pub fn set_is_lock_cf(&mut self) {
+        self.is_lock_cf = true;
     }
 
     pub fn reset(&mut self, sst_fid: u64) {
@@ -165,6 +173,7 @@ impl Builder {
         self.smallest.truncate(0);
         self.biggest.truncate(0);
         self.max_ts = 0;
+        self.max_lock_ts = 0;
         self.tombs = 0;
         self.total_blob_size = 0;
         self.old_entries = 0;
@@ -217,6 +226,13 @@ impl Builder {
             }
             if self.max_ts < val.version {
                 self.max_ts = val.version;
+            }
+            if self.is_lock_cf {
+                if let Some(ts) = Lock::parse_ts(val.get_value()) {
+                    if self.max_lock_ts < ts {
+                        self.max_lock_ts = ts;
+                    }
+                }
             }
         }
         if val.value_len() == 0 {
@@ -308,7 +324,7 @@ impl Builder {
         footer.compression_type = self.block_builder.compression_tp;
         footer.checksum_type = self.checksum_type.value();
         footer.table_format_version = TABLE_FORMAT_V1;
-        footer.magic = if self.l0_version > 0 {
+        footer.magic = if self.snap_version.is_not_zero() {
             MAGIC_NUMBER_SPLIT_L0
         } else {
             MAGIC_NUMBER
@@ -336,39 +352,34 @@ impl Builder {
     fn build_properties(&self, buf: &mut Vec<u8>) {
         let origin_len = buf.len();
         buf.put_u32_le(0);
-        Builder::add_property(buf, PROP_KEY_SMALLEST.as_bytes(), self.smallest.as_slice());
-        Builder::add_property(buf, PROP_KEY_BIGGEST.as_bytes(), self.biggest.as_slice());
-        Builder::add_property(buf, PROP_KEY_MAX_TS.as_bytes(), &self.max_ts.to_le_bytes());
+        Builder::add_property(buf, PROP_KEY_SMALLEST, self.smallest.as_slice());
+        Builder::add_property(buf, PROP_KEY_BIGGEST, self.biggest.as_slice());
+        Builder::add_property(buf, PROP_KEY_MAX_TS, &self.max_ts.to_le_bytes());
+        if self.max_lock_ts > 0 {
+            Builder::add_property(buf, PROP_KEY_MAX_LOCK_TS, &self.max_lock_ts.to_le_bytes());
+        }
         let entries = self.key_hashes.len() as u32;
-        Builder::add_property(buf, PROP_KEY_ENTRIES.as_bytes(), &entries.to_le_bytes());
+        Builder::add_property(buf, PROP_KEY_ENTRIES, &entries.to_le_bytes());
+        Builder::add_property(buf, PROP_KEY_OLD_ENTRIES, &self.old_entries.to_le_bytes());
+        Builder::add_property(buf, PROP_KEY_TOMBS, &self.tombs.to_le_bytes());
+        Builder::add_property(buf, PROP_KEY_KV_SIZE, &self.kv_size.to_le_bytes());
         Builder::add_property(
             buf,
-            PROP_KEY_OLD_ENTRIES.as_bytes(),
-            &self.old_entries.to_le_bytes(),
-        );
-        Builder::add_property(buf, PROP_KEY_TOMBS.as_bytes(), &self.tombs.to_le_bytes());
-        Builder::add_property(
-            buf,
-            PROP_KEY_KV_SIZE.as_bytes(),
-            &self.kv_size.to_le_bytes(),
-        );
-        Builder::add_property(
-            buf,
-            PROP_KEY_IN_USE_TOTAL_BLOB_SIZE.as_bytes(),
+            PROP_KEY_IN_USE_TOTAL_BLOB_SIZE,
             &self.total_blob_size.to_le_bytes(),
         );
         if let Some(encryption_key) = &self.encryption_key {
             Builder::add_property(
                 buf,
-                PROP_KEY_ENCRYPTION_VER.as_bytes(),
+                PROP_KEY_ENCRYPTION_VER,
                 &encryption_key.current_ver.to_le_bytes(),
             );
         }
-        if self.l0_version > 0 {
+        if self.snap_version.is_not_zero() {
             Builder::add_property(
                 buf,
-                PROP_KEY_L0_VERSION.as_bytes(),
-                &self.l0_version.to_le_bytes(),
+                PROP_KEY_SNAP_VERSION,
+                &self.snap_version.into_inner().to_le_bytes(),
             );
         }
         let checksum = self.checksum_type.checksum(&buf[(origin_len + 4)..]);
@@ -778,5 +789,10 @@ mod tests {
         es.append_value(val, None);
         // dbg!(es.buf);
         // dbg!(es.end_offs);
+    }
+
+    #[test]
+    fn test_property_key() {
+        assert_eq!("max_ts".as_bytes(), b"max_ts");
     }
 }

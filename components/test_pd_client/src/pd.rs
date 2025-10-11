@@ -879,21 +879,28 @@ impl PdCluster {
         {
             hash_map::Entry::Occupied(mut e) => {
                 if e.get().safe_point > svc_safe_point.safe_point {
-                    return Err(box_err!(
-                        "service safe point rollback, current {:?}, new {:?}",
+                    warn!(
+                        "service safe point rollback, current {:?}, requested {:?}",
                         e.get(),
                         svc_safe_point
-                    ));
+                    );
+                    return Err(Error::UnsafeServiceGcSafePoint {
+                        requested: svc_safe_point.safe_point.into(),
+                        current_minimal: e.get().safe_point.into(),
+                    });
                 }
                 e.insert(svc_safe_point);
             }
             hash_map::Entry::Vacant(e) => {
                 if self.gc_safe_point > svc_safe_point.safe_point {
-                    return Err(box_err!(
-                        "service safe point smaller than gc safe point {}, new {:?}",
-                        self.gc_safe_point,
-                        svc_safe_point
-                    ));
+                    warn!(
+                        "service safe point smaller than gc safe point {}, requested {:?}",
+                        self.gc_safe_point, svc_safe_point
+                    );
+                    return Err(Error::UnsafeServiceGcSafePoint {
+                        requested: svc_safe_point.safe_point.into(),
+                        current_minimal: self.gc_safe_point.into(),
+                    });
                 }
                 e.insert(svc_safe_point);
             }
@@ -1551,6 +1558,13 @@ impl PdClient for TestPdClient {
         self.cluster.rl().get_all_stores(exclude_tombstone)
     }
 
+    fn get_all_stores_async(&self, exclude_tombstone: bool) -> PdFuture<Vec<metapb::Store>> {
+        match self.get_all_stores(exclude_tombstone) {
+            Ok(stores) => Box::pin(ok(stores)),
+            Err(e) => Box::pin(err(e)),
+        }
+    }
+
     fn get_store(&self, store_id: u64) -> Result<metapb::Store> {
         self.check_bootstrap()?;
         self.cluster.rl().get_store(store_id)
@@ -2020,8 +2034,8 @@ impl PdClient for TestPdClient {
         }
     }
 
-    fn get_min_tso(&self) -> Result<TimeStamp> {
-        block_on(self.get_tso())
+    fn get_min_tso(&self) -> PdFuture<TimeStamp> {
+        self.get_tso()
     }
 
     fn update_service_safe_point(

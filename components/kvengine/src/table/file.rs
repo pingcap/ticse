@@ -15,11 +15,12 @@ use aligned_vec::{AVec, ConstAlign};
 use bytes::Bytes;
 use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
+use schema::schema::StorageClass;
 
 use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
 
 #[async_trait::async_trait]
-pub trait File: Sync + Send {
+pub trait File: std::any::Any + Sync + Send {
     // id returns the id of the file.
     fn id(&self) -> u64;
 
@@ -42,6 +43,10 @@ pub trait File: Sync + Send {
 
     /// `read_at` reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
+
+    fn read_all(&self) -> table::Result<Bytes> {
+        self.read(0, self.size() as usize)
+    }
 
     /// `read_table_meta` read meta (e.g, index, filter) of tables.
     ///
@@ -89,6 +94,18 @@ pub trait File: Sync + Send {
     /// getting the segment ident of the file. Available for IA files only.
     fn get_segment_ident(&self, _offset: u64) -> table::Result<FileSegmentIdent> {
         unimplemented!()
+    }
+
+    /// Note: the result is NOT strongly consistent.
+    fn storage_class(&self) -> StorageClass;
+
+    /// Cast to `Any`. Used for downcast.
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
+
+    /// `mem_size` returns the size of the file in memory. Used for cache
+    /// weight calculation.
+    fn mem_size(&self) -> u64 {
+        0
     }
 }
 
@@ -204,14 +221,14 @@ impl File for LocalFile {
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
-        fd.read_at(&mut buf, off)
+        fd.read_exact_at(&mut buf, off)
             .table_ctx(self.id(), "local.read")?;
         Ok(Bytes::from(buf))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         let fd = self.get_file()?;
-        fd.read_at(buf, offset)
+        fd.read_exact_at(buf, offset)
             .table_ctx(self.id(), "local.read_at")?;
         Ok(())
     }
@@ -225,6 +242,14 @@ impl File for LocalFile {
         }
         let mmap = guard.as_ref().unwrap().clone();
         Ok(MmapData::Local(mmap))
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Unspecified
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
     }
 }
 
@@ -327,6 +352,14 @@ impl File for InMemFile {
 
     fn mmap(&self) -> table::Result<MmapData> {
         Ok(MmapData::InMem(self.data.clone()))
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Unspecified
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
     }
 }
 

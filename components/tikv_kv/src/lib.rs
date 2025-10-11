@@ -36,6 +36,7 @@ use std::{
 };
 
 use collections::HashMap;
+use concurrency_manager::TrackedBackupTs;
 use engine_traits::{
     CfName, IterOptions, KvEngine as LocalEngine, Mutable, MvccProperties, ReadOptions, WriteBatch,
     CF_DEFAULT, CF_LOCK,
@@ -70,6 +71,7 @@ pub use self::{
 
 pub const SEEK_BOUND: u64 = 8;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+const TXN_FILE_WRITE_BYTES_DISCOUNT: usize = 2; // 1/2 of the write bytes is counted for flow control.
 
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 pub type OnAppliedCb = Box<dyn FnOnce(&mut Result<()>) + Send>;
@@ -217,28 +219,39 @@ impl PessimisticLockPair for Modify {
     }
 }
 
+pub struct TxnFileWriteData {
+    pub txn_file_ref: TxnFileRef,
+    pub write_bytes: usize, // For flow control.
+}
+
 #[derive(Default)]
 pub struct WriteData {
     pub modifies: Vec<Modify>,
     pub extra: TxnExtra,
     pub deadline: Option<Deadline>,
     pub disk_full_opt: DiskFullOpt,
-    pub txn_file: Option<TxnFileRef>,
+    pub txn_file: Option<TxnFileWriteData>,
+    pub backup_ts_checked: Option<TrackedBackupTs>,
 }
 
 impl WriteData {
-    pub fn new(modifies: Vec<Modify>, extra: TxnExtra) -> Self {
+    pub fn new(
+        modifies: Vec<Modify>,
+        extra: TxnExtra,
+        backup_ts_checked: Option<TrackedBackupTs>,
+    ) -> Self {
         Self {
             modifies,
             extra,
             deadline: None,
             disk_full_opt: DiskFullOpt::NotAllowedOnFull,
             txn_file: None,
+            backup_ts_checked,
         }
     }
 
     pub fn from_modifies(modifies: Vec<Modify>) -> Self {
-        Self::new(modifies, TxnExtra::default())
+        Self::new(modifies, TxnExtra::default(), None)
     }
 
     pub fn size(&self) -> usize {
@@ -246,12 +259,11 @@ impl WriteData {
         for m in &self.modifies {
             total += m.size();
         }
-        if let Some(txn_file_ref) = &self.txn_file {
-            // The size is used by flow controller, we don't want txn file to be limited in
-            // the same way as normal writes, so we use a small value for each
-            // chunk.
+        if let Some(txn_file) = &self.txn_file {
+            // The size is used by flow controller. Writing txn file costs less than normal
+            // writes, but we still need the flow control to limit the size of L0 tables.
             // TODO: need to add a limiter in txn chunk manager.
-            total += txn_file_ref.chunk_ids.len() * 4096
+            total += txn_file.write_bytes / TXN_FILE_WRITE_BYTES_DISCOUNT;
         }
         total
     }
@@ -498,6 +510,10 @@ pub trait Snapshot: Sync + Send + Clone {
         None
     }
 
+    fn get_value_cache(&self) -> Option<&kvengine::ValueCache> {
+        None
+    }
+
     /// Specific for KVEngine.
     fn is_sync(&self) -> bool {
         true
@@ -575,6 +591,8 @@ pub enum ErrorInner {
     EmptyRequest,
     #[error("key is locked (backoff or cleanup) {0:?}")]
     KeyIsLocked(kvproto::kvrpcpb::LockInfo),
+    #[error("undetermined write result {0:?}")]
+    Undetermined(String),
     #[error("unknown error {0:?}")]
     Other(#[from] Box<dyn error::Error + Send + Sync>),
 }
@@ -598,6 +616,7 @@ impl ErrorInner {
             ErrorInner::Timeout(d) => Some(ErrorInner::Timeout(d)),
             ErrorInner::EmptyRequest => Some(ErrorInner::EmptyRequest),
             ErrorInner::KeyIsLocked(ref info) => Some(ErrorInner::KeyIsLocked(info.clone())),
+            ErrorInner::Undetermined(ref msg) => Some(ErrorInner::Undetermined(msg.clone())),
             ErrorInner::Other(_) => None,
         }
     }
@@ -633,6 +652,7 @@ impl ErrorCodeExt for Error {
         match self.0.as_ref() {
             ErrorInner::Request(e) => e.error_code(),
             ErrorInner::KeyIsLocked(_) => error_code::storage::KEY_IS_LOCKED,
+            ErrorInner::Undetermined(_) => error_code::storage::UNDETERMINED,
             ErrorInner::Timeout(_) => error_code::storage::TIMEOUT,
             ErrorInner::EmptyRequest => error_code::storage::EMPTY_REQUEST,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,

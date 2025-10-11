@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::hash_map::Entry,
     default::Default,
-    fmt, mem, ops,
+    fmt, fs, mem, ops,
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -13,12 +13,11 @@ use std::{
     time::Duration,
 };
 
-use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashMapExt, HashSet};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{header, Request};
 use hyper::Body;
@@ -28,19 +27,20 @@ use kvengine::{
     ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
-    IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
+    FilePrepareType, IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats,
+    ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
+use pb::VectorIndex;
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{
-    parse_raft_cmd, rlog, state::RaftState, ApplyMsgs, PdIdAllocator, PeerTag, PreprocessContext,
-    RegionIdVer, StoreMsg,
+    load_raft_engine_meta, parse_raft_cmd, rlog, state::RaftState, ApplyMsgs, PdIdAllocator,
+    PeerTag, PreprocessContext, RegionIdVer, StoreMsg,
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
@@ -58,9 +58,9 @@ use crate::{
         ArchiveReader, StoreMeta,
     },
     common::{
-        collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
-        replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        ReplayWalLogsContext, StorePeer, TableFile,
+        collect_snapshot_meta_rlog_files, load_peer_raft_state, now, replay_wal_logs,
+        retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter, ReplayWalLogsContext,
+        StorePeer, TableFile,
     },
     error::{
         Error,
@@ -314,6 +314,7 @@ pub fn restore_keyspace(
     let lock_resolver = LockResolver::new(
         &keyspace_tag,
         cluster.get_kvengine(),
+        truncate_ts,
         RESOLVE_LOCKS_BATCH_SIZE,
         cluster.get_shard_meta_getter(),
     );
@@ -540,6 +541,10 @@ impl BackupShard {
     pub fn table_version(&self) -> u64 {
         self.meta.base_version + self.meta.data_sequence
     }
+
+    pub fn reset_columnar(&mut self) {
+        self.meta.clear_columnar_related_meta();
+    }
 }
 
 impl BoundedDataSet for BackupShard {
@@ -589,6 +594,8 @@ pub struct BackupCluster {
     shards_need_flush: HashSet<u64>,
     // Set<shard_id>.
     shards_need_truncate: HashSet<u64>,
+    // Set<shard_id>.
+    shards_need_reset_columnar: HashSet<u64>,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -637,6 +644,7 @@ impl BackupCluster {
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
+        self.shards_need_reset_columnar.clear();
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
         self.load_shards()?;
@@ -694,6 +702,7 @@ impl BackupCluster {
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
+            shards_need_reset_columnar: Default::default(),
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -754,6 +763,14 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
+            if !store.keyspace_size.is_empty() && store.keyspace_size.get(&keyspace_id).is_none() {
+                info!(
+                    "Keyspace {} skip store {} which has no data",
+                    cluster.tag(),
+                    store_id
+                );
+                continue;
+            }
             let tag = format!("{tag}:{store_id}");
             let store_config = cluster.generate_store_config(store_id);
 
@@ -780,6 +797,7 @@ impl BackupCluster {
                     fetch_wal_timeout,
                     archiving,
                     archive_store_meta,
+                    restore_conf.lower_memory,
                 );
                 if let Err(err) = &res {
                     warn!(
@@ -850,6 +868,7 @@ impl BackupCluster {
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
+        lower_memory: bool,
     ) -> Result<RfEngine> {
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
             ArchiveReader::read_store_rlog_files(&dfs, date, store_meta)?
@@ -875,6 +894,13 @@ impl BackupCluster {
 
         // When archiving, the dfs should have complete wal chunks.
         let complete_wal_chunks = archiving;
+        let cache_dir = if lower_memory {
+            let dir = Path::new(&conf.storage.data_dir).join("cache");
+            box_try!(fs::create_dir_all(&dir));
+            Some(dir)
+        } else {
+            None
+        };
         let ctx = ReplayWalLogsContext {
             pd_client,
             dfs,
@@ -884,6 +910,7 @@ impl BackupCluster {
             complete_wal_chunks,
             full_restore: false,
             fetch_wal_timeout,
+            cache_dir,
         };
         replay_wal_logs(tag, ctx, archive_store_meta, rlog_files.snap_epoch)?;
         Ok(rf_engine)
@@ -917,6 +944,7 @@ impl BackupCluster {
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
+        low_memory: bool,
     ) -> Result<RfEngine> {
         if cluster_backup.is_lightweight {
             Self::setup_raft_engine_for_lightweight(
@@ -930,6 +958,7 @@ impl BackupCluster {
                 fetch_wal_timeout,
                 archiving,
                 archive_store_meta,
+                low_memory,
             )
         } else {
             Self::setup_raft_engine_for_normal(store_id, cluster_backup, conf, dfs)
@@ -966,7 +995,7 @@ impl BackupCluster {
             // TODO: enable flow control to avoid OOM during recovery.
             let store_limiter = Arc::new(StoreLimiter::dummy());
 
-            let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
+            let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::default());
             let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
                 self.pd_client.clone(),
                 conf,
@@ -989,7 +1018,16 @@ impl BackupCluster {
 
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
-            let shards = mem::take(&mut self.shards);
+            let mut shards = mem::take(&mut self.shards);
+            for shard in shards.values_mut() {
+                if self.shards_need_reset_columnar.contains(&shard.region_id) {
+                    info!(
+                        "Keyspace {} shard {} reset columnar",
+                        self.keyspace_id, shard.region_id
+                    );
+                    shard.reset_columnar();
+                }
+            }
             let meta_applier = Arc::new(MetaApplier::new(
                 self.keyspace_id,
                 kv_engine.clone(),
@@ -1015,12 +1053,23 @@ impl BackupCluster {
         if !store_shards.is_empty() {
             let mut meta_iter =
                 MetaIterator::new(kv_engine.get_engine_id(), store_shards, raw_metas);
-            let (metas, _) = kvengine::EngineCore::read_meta(&mut meta_iter)?;
+            let (mut metas, _) = kvengine::EngineCore::read_meta(&mut meta_iter)?;
             info!(
                 "Keyspace {} kv_engine load {} shards in restore keyspace",
                 self.keyspace_id,
                 metas.len()
             );
+
+            // Clear columnar related meta in metas if the shard need reset columnar.
+            for meta in metas.values_mut() {
+                if self.shards_need_reset_columnar.contains(&meta.id) {
+                    info!(
+                        "Keyspace {} shard {} clear columnar related meta",
+                        self.keyspace_id, meta.id
+                    );
+                    meta.clear_columnar_related_meta();
+                }
+            }
 
             let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
                 None
@@ -1093,7 +1142,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
-            let meta = match load_rf_engine_meta(rf, peer_id) {
+            let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
                     debug!(
@@ -1131,7 +1180,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
-            let meta = match load_rf_engine_meta(rf, peer_id) {
+            let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
                     warn!(
@@ -1178,6 +1227,7 @@ impl BackupCluster {
             let mut states = vec![];
             rf.iterate_peer_states(peer_id, false, |k, v| {
                 states.push((k.to_vec(), v.to_vec()));
+                true
             });
             error!(
                 "failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
@@ -1208,11 +1258,11 @@ impl BackupCluster {
         let tag = self.tag();
         // Will need to retry when `get_leader_shards_and_preprocess` produce new shards
         // after preprocess.
-        let mut leader_shards = HashMap::new();
+        let mut leader_shards = HashMap::default();
         let mut retry = 0_usize;
         let is_full_range = self.is_full_range();
         loop {
-            let mut all_shards = HashMap::new();
+            let mut all_shards = HashMap::default();
             for (&store_id, rf_engine) in &self.raft_engines {
                 let store_shards = if is_full_range {
                     Self::collect_full_shards(store_id, rf_engine)?
@@ -1255,7 +1305,7 @@ impl BackupCluster {
 
         if is_full_range {
             // Reserve all the leader shards for archiving.
-            let mut shards: HashMap<u64, BackupShard> = HashMap::new();
+            let mut shards: HashMap<u64, BackupShard> = HashMap::default();
             let sorted_shards = leader_shards
                 .values()
                 .sorted_by(|a, b| a.start().cmp(b.start()))
@@ -1363,6 +1413,7 @@ impl BackupCluster {
             files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
                 id,
                 ftype: fm.file_type,
+                shard_id: shard.region_id,
             }));
             files.extend(
                 shard
@@ -1372,8 +1423,26 @@ impl BackupCluster {
                     .map(|id| TableFile {
                         id,
                         ftype: FileType::TxnChunk,
+                        shard_id: shard.region_id,
                     }),
             );
+            if shard.meta.schema.is_valid() {
+                files.push(TableFile {
+                    id: shard.meta.schema.file_id(),
+                    ftype: FileType::Schema,
+                    shard_id: shard.region_id,
+                });
+            }
+            for vec_idx in &shard.meta.vector_indexes {
+                for idx_file in vec_idx.get_files() {
+                    files.push(TableFile {
+                        id: idx_file.get_id(),
+                        ftype: FileType::VectorIndex,
+                        shard_id: shard.region_id,
+                    });
+                }
+            }
+            // TODO: Add more file types here. e.g. ftspacked/ftsdedicated.
         }
         files.extend(
             self.txn_chunk_ids_in_wal
@@ -1383,18 +1452,38 @@ impl BackupCluster {
                 .map(|&id| TableFile {
                     id,
                     ftype: FileType::TxnChunk,
+                    shard_id: 0,
                 }),
         );
         files
     }
 
+    #[inline]
+    fn is_file_type_need_archive(ftype: FileType) -> bool {
+        // TODO: Add more file types here. e.g. ftspacked/ftsdedicated.
+        ftype != FileType::Columnar && ftype != FileType::VectorIndex
+    }
+
     // Should be called after load_shard and before setup_kv_engine.
-    pub fn check_all_shard_files(&self) -> Result<()> {
+    pub fn check_all_shard_files(&mut self) -> Result<()> {
+        let files = self.get_all_shard_files(None, None);
+        let mut shards_need_reset_columnar = HashSet::default();
         if let Some(archive_reader) = &self.archive_reader {
-            let files = self.get_all_shard_files(None, None);
-            let not_found_files = get_not_found_files(&self.dfs, files)?;
+            let mut not_found_files = get_not_found_files(&self.dfs, files)?;
+            shards_need_reset_columnar = not_found_files
+                .iter()
+                .filter(|f| !Self::is_file_type_need_archive(f.ftype))
+                .map(|f| f.shard_id)
+                .collect::<HashSet<_>>();
+            not_found_files.retain(|f| !shards_need_reset_columnar.contains(&f.shard_id));
             archive_reader.restore_files(not_found_files)?;
         }
+        step!(
+            "Keyspace {} need reset columnar shards: {:?}",
+            self.tag(),
+            shards_need_reset_columnar
+        );
+        self.shards_need_reset_columnar = shards_need_reset_columnar;
         Ok(())
     }
 
@@ -1625,7 +1714,7 @@ impl BackupCluster {
 
         // Get new shard.
         // TODO: In-place update `old_shard`, other than get a new one from rf_engine.
-        let meta = load_rf_engine_meta(rf_engine, peer_id).unwrap();
+        let meta = load_raft_engine_meta(rf_engine, peer_id).unwrap();
         let new_shard = Self::create_backup_shard(
             rf_engine,
             old_shard.store_id,
@@ -1884,12 +1973,25 @@ impl BackupCluster {
             if idx > 0 && key_in_shard(target_region.get_start_key(), get_backup_shard(idx - 1)) {
                 idx -= 1;
             }
+            let target_inner_begin = InnerKey::from_outer_key(target_region.get_start_key());
             let target_inner_end = InnerKey::from_outer_end_key(target_region.get_end_key());
             let mut aligned_shards_id = vec![];
             while idx < sorted_backup_shards_id.len()
                 && get_backup_shard(idx).inner_start() < target_inner_end
             {
-                aligned_shards_id.push(sorted_backup_shards_id[idx]);
+                // When retrying, some of regions may be filtered out.
+                // In this scenario, we need to advance the cursor of `backup` to the first
+                // region actually overlapping with target.
+                //
+                // An example: without this `if`, the shard `a` will be mistakenly added to
+                // `backup_shards_id` when processing the target region `b`.
+                //
+                // Backup Shards  |-------|--a--|----|--...
+                // Target Regions |-----|----|     |----b---|
+                //                            ^^^^^ filtered out by preivous restore.
+                if get_backup_shard(idx).inner_end() > target_inner_begin {
+                    aligned_shards_id.push(sorted_backup_shards_id[idx]);
+                }
                 idx += 1;
             }
 
@@ -2015,7 +2117,8 @@ impl BackupCluster {
             self.tag(),
             self.truncate_ts
         );
-        let new_schema_file = schema_file.set_restore_version(self.truncate_ts);
+        let new_schema_file = schema_file
+            .set_restore_version_and_keyspace_id(self.truncate_ts, self.target_keyspace_id);
         let new_schema_file_id = *self.id_allocator.alloc_id(1)?.first().unwrap();
         let schema_data = new_schema_file.to_bytes();
         let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
@@ -2024,9 +2127,10 @@ impl BackupCluster {
                 .create(new_schema_file_id, Bytes::from(schema_data), opts),
         )?;
         info!(
-            "Keyspace {} update schema file {schema_file_id} restore version to {}, new file id {new_schema_file_id}",
+            "Keyspace {} update schema file {schema_file_id} restore version to {} and keyspace_id to {}, new file id {new_schema_file_id}",
             self.tag(),
-            self.truncate_ts
+            self.truncate_ts,
+            self.target_keyspace_id,
         );
         Ok(new_schema_file_id)
     }
@@ -2073,6 +2177,7 @@ impl BackupCluster {
             let mut properties_helper =
                 kvengine::util::PropertiesHelper::new_from_shard_meta(&meta);
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
+            let mut vector_indexes = HashMap::default();
             for shard in shards {
                 let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
@@ -2084,6 +2189,19 @@ impl BackupCluster {
                         }
                     }
                 }
+                for vec_idx in shard.meta.vector_indexes.iter() {
+                    for file in vec_idx.files.iter() {
+                        vector_indexes
+                            .entry((vec_idx.table_id, vec_idx.col_id, vec_idx.index_id))
+                            .or_insert((HashMap::default(), vec_idx.get_snap_version()))
+                            .0
+                            .insert(file.get_id(), file.clone());
+                    }
+                }
+                meta.columnar_l2_snap_version = cmp::max(
+                    meta.columnar_l2_snap_version,
+                    shard.meta.columnar_l2_snap_version,
+                );
                 // Only add the filtered l0s from ShardMeta.unconverted_l0s
                 // to meta.unconverted_l0s
                 meta.unconverted_l0s.extend(
@@ -2113,8 +2231,22 @@ impl BackupCluster {
                     // Update columnar_snap_version to initial value to guarantee the new flushed
                     // l0s can be added to unconverted_l0s in target shard.
                     meta.columnar_table_ids = shard.meta.columnar_table_ids.clone();
+                } else {
+                    meta.schema.update_by_restore(0, 0, self.truncate_ts);
                 }
             }
+            meta.vector_indexes = vector_indexes
+                .into_iter()
+                .map(|((table_id, col_id, index_id), (files, snap_version))| {
+                    let mut vector_index = VectorIndex::default();
+                    vector_index.set_table_id(table_id);
+                    vector_index.set_col_id(col_id);
+                    vector_index.set_index_id(index_id);
+                    vector_index.set_files(files.into_values().collect());
+                    vector_index.set_snap_version(snap_version);
+                    vector_index
+                })
+                .collect();
 
             properties_helper.build_to_shard_meta(&mut meta);
             target_shards.push(meta);
@@ -2302,7 +2434,7 @@ impl BackupCluster {
                     }
 
                     let req =
-                        parse_raft_cmd(&peer_tag, &e, encryption_key.as_ref(), &mut decryption_buf);
+                        parse_raft_cmd(peer_tag, &e, encryption_key.as_ref(), &mut decryption_buf);
                     if req.get_header().get_region_epoch().version != meta.shard_ver {
                         continue;
                     }
@@ -2429,7 +2561,7 @@ impl MetaApplier {
                         .prepare_change_set(
                             cs,
                             false,
-                            false,
+                            FilePrepareType::Local,
                             None,
                             None,
                             self.encryption_key.clone(),
@@ -2592,7 +2724,9 @@ fn restore_snapshots(
     let is_error_retryable = |err: &Error| {
         matches!(
             err,
-            Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_)
+            Error::RegionVerNotMatch { .. }
+                | Error::RegionNotFoundOrNoLeader(_)
+                | Error::PdError(_)
         )
     };
 
@@ -2796,6 +2930,7 @@ impl PeerPreprocessor {
             pending_truncate: &mut self.pending_truncate,
             raft_hard_state: self.raft_hard_state.clone(),
             raft_state: &mut self.raft_state,
+            is_leader: false,
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
@@ -3054,6 +3189,24 @@ mod tests {
             vec![ b"3",    b"32",            b"34",  b"36", b"37", b"38", b"39", b"4"],
             vec![ b"3",    b"32",   b"33",   b"34",  b"36",                      b"4"],
             vec![vec![0], vec![1], vec![1], vec![2],         vec![3,4,5,6]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![b"2", b"25", b"41",               b"51", b"55"],
+                vec!                    [b"42", b"5"],
+                vec![vec![2]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![b"1", b"11", b"2", b"25",       b"41", b"5"],
+                vec![                          b"4",        b"5"],
+                vec![vec![3, 4]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![b"1", b"11", b"2", b"25", b"4", b"41", b"5"],
+                vec![                          b"4",        b"5"],
+                vec![vec![4, 5]],
             ),
         ];
 

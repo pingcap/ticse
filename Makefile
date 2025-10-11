@@ -346,7 +346,7 @@ check-protobuf:
 
 pre-format: unset-override
 	@rustup component add rustfmt
-	@which cargo-sort &> /dev/null || cargo install -q cargo-sort --locked
+	@which cargo-sort &> /dev/null || cargo install -q cargo-sort@1.0.9 --locked
 
 format: pre-format
 	@cargo fmt
@@ -480,9 +480,11 @@ test-cloud-engine: pre-test
 		-p test_cloud_server -p test_pd_client \
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client -p api_version \
+		-p concurrency_manager \
 		--tests
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
-		--test-threads=4
+		--test-threads=4 \
+		--features jemalloc

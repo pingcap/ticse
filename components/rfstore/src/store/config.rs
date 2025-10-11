@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use online_config::OnlineConfig;
-use raftstore::coprocessor;
+use raftstore::{coprocessor, store::config::SPLIT_REGION_MAX_KEYS_DEF};
 use serde::{Deserialize, Serialize};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 use time::Duration as TimeDuration;
@@ -50,7 +50,8 @@ pub struct Config {
     /// Similar to the max_leader_missing_duration, instead it will log warnings
     /// and try to alert monitoring systems, if there is any.
     pub abnormal_leader_missing_duration: ReadableDuration,
-    pub peer_stale_state_check_interval: ReadableDuration,
+    /// Interval to check peer states with ver low frequency.
+    pub peer_check_long_interval: ReadableDuration,
 
     pub leader_transfer_max_log_lag: u64,
 
@@ -74,6 +75,9 @@ pub struct Config {
 
     // Interval (ms) to check region whether need to be split or not.
     pub split_region_check_tick_interval: ReadableDuration,
+
+    // Maximum number of split_keys in a split region request.
+    pub split_region_max_keys: usize,
 
     // Interval (ms) to check region whether need to switch mem-table or not.
     pub switch_mem_table_check_tick_interval: ReadableDuration,
@@ -104,8 +108,6 @@ pub struct Config {
 
     pub apply_follower_pool_size: usize,
 
-    pub enable_inner_key_offset: bool,
-
     pub aux_worker_count: usize,
 
     pub main_worker_max_util: usize,
@@ -119,6 +121,20 @@ pub struct Config {
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
+
+    // Enable kv engine meta persist by diff. Default is false.
+    // NOTE: Not support change to disable once enabled.
+    pub enable_kv_engine_meta_diff: bool,
+
+    // The percent of kv engine meta diff to rewrite. Default is 50.
+    pub kv_engine_meta_diff_rewrite_percent: usize,
+
+    // The maximum batch size for raft worker.
+    pub raft_worker_max_batch_size: ReadableSize,
+
+    // The minimum duration for IO worker to write data.
+    // This is used to avoid too frequent writes to avoid write amplification.
+    pub io_worker_min_write_duration: ReadableDuration,
 }
 
 impl Default for Config {
@@ -137,7 +153,7 @@ impl Default for Config {
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
-            peer_stale_state_check_interval: ReadableDuration::minutes(5),
+            peer_check_long_interval: ReadableDuration::minutes(5),
             leader_transfer_max_log_lag: 512,
             raft_store_max_leader_lease: ReadableDuration::secs(9),
             renew_leader_lease_advance_duration: ReadableDuration::secs(0),
@@ -146,6 +162,7 @@ impl Default for Config {
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_no_kv_count: 4,
             split_region_check_tick_interval: ReadableDuration::secs(3),
+            split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             switch_mem_table_check_tick_interval: ReadableDuration::minutes(1),
             region_split_size: ReadableSize::mb(256),
             region_split_keys: 2_560_000,
@@ -162,7 +179,6 @@ impl Default for Config {
             channel_capacity: 40960,
             apply_pool_size: 2,
             apply_follower_pool_size: 2,
-            enable_inner_key_offset: false,
             aux_worker_count: 0,
             // The CPU utilization determines how many aux worker we use.
             // When the main raft worker utilization exceeds this value, we use aux worker
@@ -175,6 +191,10 @@ impl Default for Config {
             peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
+            enable_kv_engine_meta_diff: true,
+            kv_engine_meta_diff_rewrite_percent: 20,
+            raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_min_write_duration: ReadableDuration::millis(1),
         }
     }
 }
@@ -204,6 +224,7 @@ impl Config {
             // The default old interval is too large, we only set if it's smaller for test.
             cfg.split_region_check_tick_interval = old.split_region_check_tick_interval;
         }
+        cfg.split_region_max_keys = old.split_region_max_keys;
         cfg.raft_election_timeout_ticks = old.raft_election_timeout_ticks;
         cfg.raft_min_election_timeout_ticks = old.raft_min_election_timeout_ticks;
         cfg.raft_max_election_timeout_ticks = old.raft_max_election_timeout_ticks;
@@ -218,7 +239,7 @@ impl Config {
         cfg.max_peer_down_duration = old.max_peer_down_duration;
         cfg.max_leader_missing_duration = old.max_leader_missing_duration;
         cfg.abnormal_leader_missing_duration = old.abnormal_leader_missing_duration;
-        cfg.peer_stale_state_check_interval = old.peer_stale_state_check_interval;
+        cfg.peer_check_long_interval = old.peer_long_check_interval;
         cfg.leader_transfer_max_log_lag = old.leader_transfer_max_log_lag;
         cfg.raft_log_gc_tick_interval = old.raft_log_gc_tick_interval;
         if old.raft_log_gc_size_limit.is_some() {
@@ -247,11 +268,19 @@ impl Config {
 
         cfg.idle_worker_tick_slow = old.idle_worker_tick_slow;
 
+        cfg.enable_kv_engine_meta_diff = old.enable_kv_engine_meta_diff;
+
+        cfg.kv_engine_meta_diff_rewrite_percent = old.kv_engine_meta_diff_rewrite_percent;
+
+        cfg.raft_worker_max_batch_size = old.raft_worker_max_batch_size;
+
+        cfg.io_worker_min_write_duration = old.io_worker_min_write_duration;
+
         if cfg!(debug_assertions) && cfg.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
             cfg.update_safe_ts_interval.0 = cfg.raft_base_tick_interval.0 * 60;
             cfg.switch_mem_table_check_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60;
-            if cfg.local_file_gc_timeout.0 > cfg.raft_base_tick_interval.0 * 20 * 60 {
+            if cfg.local_file_gc_timeout.0 > cfg.raft_base_tick_interval.0 * 20 * 120 {
                 cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 cfg.local_file_gc_tick_interval.0 = cfg.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
             }

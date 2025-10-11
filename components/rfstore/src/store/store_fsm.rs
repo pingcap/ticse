@@ -166,12 +166,12 @@ impl RaftBatchSystem {
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
         };
         let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
+        let readers = store_meta.readers.pin();
         for peer_fsm in &region_peers {
             let peer = peer_fsm.get_peer();
-            store_meta
-                .readers
-                .insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
+            readers.insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
         }
+        drop(readers);
         let mut region_ids = Vec::with_capacity(region_peers.len());
         let mut store_ctx =
             StoreContext::new(RaftContext::new(ctx.clone(), WorkerType::Main), store_meta);
@@ -202,6 +202,8 @@ impl RaftBatchSystem {
             ctx.engines.raft.clone(),
             self.router.clone(),
             ctx.trans.clone(),
+            ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
+            ctx.cfg.value().io_worker_min_write_duration.0,
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
@@ -282,7 +284,6 @@ impl RaftBatchSystem {
     fn load_peers(&self, ctx: &GlobalContext, store_meta: &mut StoreMeta) -> Result<Vec<PeerFsm>> {
         // Scan region meta to get saved regions.
         let mut local_states = vec![];
-        let mut last_peer_id: u64 = 0;
         let rfengine = &ctx.engines.raft;
         let mut regions_to_peers = rfengine.get_region_peer_map();
         if let Some(black_list) = store_meta.black_list.as_ref() {
@@ -291,13 +292,9 @@ impl RaftBatchSystem {
         let mut tomb_stone_peers = vec![];
         for (_, peer_id) in regions_to_peers {
             rfengine.iterate_peer_states(peer_id, true, |key, val| {
-                if peer_id == last_peer_id {
-                    return;
-                }
                 if key[0] != REGION_META_KEY_BYTE {
-                    return;
+                    return true;
                 }
-                last_peer_id = peer_id;
                 let mut local_state = RegionLocalState::default();
                 local_state.merge_from_bytes(val).unwrap();
                 if local_state.state != PeerState::Tombstone {
@@ -308,6 +305,7 @@ impl RaftBatchSystem {
                         .remove_shard(local_state.get_region().get_id());
                     tomb_stone_peers.push((peer_id, local_state.get_region().get_id()));
                 }
+                false
             });
         }
         // When a source peer is merged, the tombstone state is set, but it's not
@@ -344,6 +342,7 @@ impl RaftBatchSystem {
         for (peer_id, region_id) in tombstone_peers {
             rfengine.iterate_peer_states(peer_id, false, |k, _| {
                 rwb.set_state(peer_id, region_id, k, &[]);
+                true
             });
             rwb.truncate_raft_log(peer_id, region_id, TRUNCATE_ALL_INDEX);
         }
@@ -364,7 +363,7 @@ pub struct StoreMeta {
 
     pub cop_host: Option<CoprocessorHost<kvengine::Engine>>,
     /// region_id -> reader
-    pub readers: Arc<dashmap::DashMap<u64, ReadDelegate>>,
+    pub readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     /// `MsgRequestPreVote`, `MsgRequestVote` or `MsgAppend` messages from newly
     /// split Regions shouldn't be dropped if there is no such Region in
     /// this store now. So the messages are recorded temporarily and will be
@@ -380,7 +379,7 @@ impl StoreMeta {
             store_id: None,
             region_map: Default::default(),
             cop_host: None,
-            readers: Arc::new(dashmap::DashMap::new()),
+            readers: Arc::new(papaya::HashMap::new()),
             pending_msgs: RingQueue::with_capacity(vote_capacity),
             black_list: None,
         }
@@ -396,13 +395,14 @@ impl StoreMeta {
         let region_id = region.get_id();
         self.region_map.put(region.clone());
         peer.set_region(self.cop_host.as_ref().unwrap(), region, reason);
-        self.readers
-            .insert(region_id, ReadDelegate::from_peer(peer));
+        let readers = self.readers.pin();
+        readers.insert(region_id, ReadDelegate::from_peer(peer));
     }
 
     pub(crate) fn destroy_region(&mut self, region: &Region) {
         self.region_map.remove(region.id);
-        self.readers.remove(&region.id);
+        let readers = self.readers.pin();
+        readers.remove(&region.id);
     }
 }
 
@@ -570,7 +570,7 @@ pub(crate) struct GlobalContext {
     pub(crate) cfg: Arc<VersionTrack<Config>>,
     pub(crate) engines: Engines,
     pub(crate) store: metapb::Store,
-    pub(crate) readers: Arc<dashmap::DashMap<u64, ReadDelegate>>,
+    pub(crate) readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     pub(crate) router: RaftRouter,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) trans_idle: Box<dyn Transport>,
@@ -827,6 +827,12 @@ impl<'a> StoreMsgHandler<'a> {
                 callback,
             } => {
                 self.on_get_regions_in_range(start, end, callback);
+            }
+            StoreMsg::GetRegionById {
+                region_id,
+                callback,
+            } => {
+                self.on_get_region_by_id(region_id, callback);
             }
             StoreMsg::SyncRegion {
                 start,
@@ -1463,13 +1469,15 @@ impl<'a> StoreMsgHandler<'a> {
             );
             self.ctx.store_meta.region_map.put(new_region.clone());
             let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
-            self.ctx
-                .store_meta
-                .readers
-                .insert(new_region_id, read_delegate);
+            let readers = self.ctx.store_meta.readers.pin();
+            readers.insert(new_region_id, read_delegate);
+            drop(readers);
 
             new_peers.push(new_peer);
             self.ctx.global.router.send(new_region_id, PeerMsg::Start);
+            if is_leader {
+                self.ctx.global.router.send(new_region_id, PeerMsg::Tick);
+            }
 
             if !is_leader {
                 if let Some(msg) = self
@@ -1673,7 +1681,11 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeEvent::Destroy,
             peer_fsm.peer.get_role(),
         );
-        let task = PdTask::DestroyPeer { region_id };
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
+        let task = PdTask::DestroyPeer {
+            region_id,
+            keyspace_id,
+        };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
                 "failed to notify pd";
@@ -1723,6 +1735,15 @@ impl<'a> StoreMsgHandler<'a> {
             .map(|r| RegionIdVer::from_region(r))
             .collect();
         callback(regions)
+    }
+
+    fn on_get_region_by_id(
+        &self,
+        region_id: u64,
+        callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
+    ) {
+        let region_opt = self.ctx.store_meta.region_map.get(region_id).cloned();
+        callback(region_opt);
     }
 
     fn on_sync_region(

@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
-use kvengine::table::columnar::SchemaFile;
+use kvengine::{table::schema_file::SchemaFile, FilePrepareType};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -96,6 +96,27 @@ impl PeerMsg {
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
         }
     }
+
+    pub(crate) fn type_code(&self) -> u8 {
+        match self {
+            PeerMsg::RaftMessage(_) => 1,
+            PeerMsg::RaftCommand(_) => 2,
+            PeerMsg::Tick => 3,
+            PeerMsg::Start => 4,
+            PeerMsg::ApplyResult(_) => 5,
+            PeerMsg::CasualMessage(_) => 6,
+            PeerMsg::SignificantMsg(_) => 7,
+            PeerMsg::GenerateEngineChangeSet(..) => 8,
+            PeerMsg::ApplySnapshotResult(_) => 9,
+            PeerMsg::PrepareChangeSetResult(..) => 10,
+            PeerMsg::PrepareCommitMergeResult(..) => 11,
+            PeerMsg::PrepareTxnFileResult { .. } => 12,
+            PeerMsg::Persisted(_) => 13,
+            PeerMsg::Idle(_) => 14,
+            PeerMsg::WakeUp(_) => 15,
+            PeerMsg::StoreMsgForWakeUp(_) => 16,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -109,7 +130,7 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
+        prepare_type: FilePrepareType,
     },
     PrepareMerge,
     PrepareCommitMerge {
@@ -133,6 +154,7 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
     },
     ResumeTxnFile(u64 /* commit index */),
+    TriggerRefreshShardStates,
 }
 
 pub enum StoreMsg {
@@ -150,6 +172,10 @@ pub enum StoreMsg {
         start: Vec<u8>,
         end: Vec<u8>,
         callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
+    },
+    GetRegionById {
+        region_id: u64,
+        callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     },
     SyncRegion {
         start: Vec<u8>,
@@ -491,6 +517,7 @@ pub enum CasualMessage {
     TriggerTrimOverBound(TrimOverBoundParameter),
     MajorCompact {
         major_compact: bool,
+        columnar: bool,
         callback: Callback,
     },
     UpdateSchemaFile(SchemaFile),
@@ -498,7 +525,14 @@ pub enum CasualMessage {
         shard_ver: u64,
         callback: Callback,
     },
-    ClearColumnar,
+    ClearColumnar {
+        restore_version: Option<u64>,
+    },
+    TriggerRefreshShardStates,
+    ForceSwitchMemTable {
+        current_size: u64,
+        callback: Callback,
+    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -529,8 +563,16 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::TriggerTrimOverBound(param) => {
                 write!(fmt, "trigger trim over bound {:?}", param)
             }
-            CasualMessage::MajorCompact { major_compact, .. } => {
-                write!(fmt, "major compact {:?}", major_compact)
+            CasualMessage::MajorCompact {
+                major_compact,
+                columnar,
+                ..
+            } => {
+                write!(
+                    fmt,
+                    "major compact {:?}, columnar: {}",
+                    major_compact, columnar
+                )
             }
             CasualMessage::UpdateSchemaFile(schema_file) => {
                 write!(
@@ -543,8 +585,18 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::CheckLeader { shard_ver, .. } => {
                 write!(fmt, "check leader with version {}", shard_ver)
             }
-            CasualMessage::ClearColumnar => {
-                write!(fmt, "clear columnar",)
+            CasualMessage::ClearColumnar { restore_version } => {
+                write!(
+                    fmt,
+                    "clear columnar, restore_version: {:?}",
+                    restore_version
+                )
+            }
+            CasualMessage::TriggerRefreshShardStates => {
+                write!(fmt, "trigger refresh shard states")
+            }
+            CasualMessage::ForceSwitchMemTable { .. } => {
+                write!(fmt, "manual flush")
             }
         }
     }

@@ -80,6 +80,10 @@ pub struct Lock {
     pub min_commit_ts: TimeStamp,
     pub is_txn_file: bool,
     pub use_async_commit: bool,
+    // This field is only valid for in-memory locks and does not need to be persisted because:
+    //   1. the lock should be converted to a write directly when 1pc succeeds.
+    //   2. the field should be reverted to false (default value) when 1pc fails.
+    pub use_one_pc: bool,
     // Only valid when `use_async_commit` is true, and the lock is primary. Do not set
     // `secondaries` for secondaries.
     pub secondaries: Vec<Vec<u8>>,
@@ -158,6 +162,7 @@ impl Lock {
             min_commit_ts,
             use_async_commit: false,
             is_txn_file: false,
+            use_one_pc: false,
             secondaries: Vec::default(),
             rollback_ts: Vec::default(),
             last_change_ts: TimeStamp::zero(),
@@ -285,12 +290,7 @@ impl Lock {
     }
 
     pub fn parse(mut b: &[u8]) -> Result<Lock> {
-        if b.is_empty() {
-            return Err(Error::from(ErrorInner::BadFormatLock));
-        }
-        let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
-        let primary = bytes::decode_compact_bytes(&mut b)?;
-        let ts = number::decode_var_u64(&mut b)?.into();
+        let (lock_type, primary, ts) = Lock::parse_header(&mut b)?;
         let ttl = if b.is_empty() {
             0
         } else {
@@ -391,6 +391,21 @@ impl Lock {
         Ok(lock)
     }
 
+    fn parse_header(b: &mut &[u8]) -> Result<(LockType, Vec<u8>, TimeStamp)> {
+        if b.is_empty() {
+            return Err(Error::from(ErrorInner::BadFormatLock));
+        }
+        let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
+        let primary = bytes::decode_compact_bytes(b)?;
+        let ts = number::decode_var_u64(b)?.into();
+        Ok((lock_type, primary, ts))
+    }
+
+    pub fn parse_ts(mut b: &[u8]) -> Option<u64> {
+        let (_, _, ts) = Lock::parse_header(&mut b).ok()?;
+        Some(ts.into_inner())
+    }
+
     pub fn into_lock_info(self, raw_key: Vec<u8>) -> LockInfo {
         let mut info = LockInfo::default();
         info.set_primary_lock(self.primary);
@@ -442,7 +457,11 @@ impl Lock {
 
         let raw_key = key.to_raw()?;
 
-        if ts == TimeStamp::max() && raw_key == lock.primary && !lock.use_async_commit {
+        if ts == TimeStamp::max()
+            && raw_key == lock.primary
+            && !lock.use_async_commit
+            && !lock.use_one_pc
+        {
             // When `ts == TimeStamp::max()` (which means to get latest committed version
             // for primary key), and current key is the primary key, we ignore
             // this lock.
@@ -1111,6 +1130,7 @@ mod tests {
             min_commit_ts: 20.into(),
             use_async_commit: false,
             is_txn_file: false,
+            use_one_pc: false,
             secondaries: vec![],
             rollback_ts: vec![],
             last_change_ts: 8.into(),

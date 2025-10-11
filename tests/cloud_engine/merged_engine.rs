@@ -3,7 +3,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures::executor::block_on;
 use kvengine::{dfs::S3Fs, table::BIT_DELETE, WRITE_CF};
 use kvproto::metapb;
@@ -11,7 +11,7 @@ use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, backup::BackupType, common::send_request_to_store};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::ApplyContext;
+use rfstore::store::{load_raft_engine_meta, ApplyContext};
 use security::{GetSecurityManager, SecurityManager};
 use test_cloud_server::{
     client::{RefStore, RequestOptions},
@@ -45,7 +45,6 @@ fn test_merged_engine_once() {
         conf.dfs = dfs_conf.clone();
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.target_file_size = ReadableSize::kb(256);
-        conf.enable_inner_key_offset = true;
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -79,23 +78,21 @@ fn test_merged_engine_once() {
         local_dir: base_dir.path().join("merged_engine_restart"),
         master_key: cluster.get_kvengine(node_ids[0]).get_master_key(),
         config: MergedEngineConfig {
-            block_cache_size: ReadableSize::mb(1),
+            block_cache_size: ReadableSize::mb(1).into(),
             timeout_fetch_wal: ReadableDuration::secs(10),
             merged_store_id: 1024,
-            mem_table_size: cluster
-                .get_node_config(node_ids[0])
-                .rocksdb
-                .writecf
-                .write_buffer_size,
+            force_ia: false,
+            mem_table_size: cluster.get_mem_table_size(),
+            raft_write_batch_size: ReadableSize::kb(256),
         },
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
+        force_stop: Default::default(),
     };
-    let mut merged_engine = MergedEngine::new(ctx.clone(), backup_meta.clone()).unwrap();
-    let recover_handle = merged_engine.recover_handler.clone();
+    let mut merged_engine = MergedEngine::new(ctx.clone(), Some(backup_meta.clone())).unwrap();
     let merged_kv = merged_engine.get_kv();
     let mut keyspaces = HashMap::default();
     keyspaces.insert(keyspace_id, Bytes::new());
-    MergedEngine::load_shards(&ctx, &merged_kv, recover_handle, &keyspaces).unwrap();
+    merged_engine.load_shards(&keyspaces).unwrap();
     merged_engine
         .set_keyspace_states(keyspace_id, vec![0].into())
         .unwrap();
@@ -137,11 +134,16 @@ fn test_merged_engine_once() {
     for (region_id, _) in region_peers {
         if let Some(progress) = merged_engine.get_region_progress(region_id) {
             let truncated_index = merged_raft.get_truncated_index(region_id).unwrap();
-            assert_eq!(progress.truncated_index, truncated_index);
+            if progress.truncated_index != truncated_index {
+                if let Some(cs) = load_raft_engine_meta(&merged_raft, region_id) {
+                    // When the shard is not initial flushed, the truncated index is not updated.
+                    assert!(cs.has_parent());
+                }
+            }
         }
     }
     merged_engine.close();
-    let mut merged_engine = MergedEngine::new(ctx.clone(), backup_meta.clone()).unwrap();
+    let mut merged_engine = MergedEngine::new(ctx.clone(), Some(backup_meta.clone())).unwrap();
     let merged_kv = merged_engine.get_kv();
     let ref_store = kv_engine_to_ref_store(&merged_kv);
     client
@@ -228,14 +230,12 @@ fn update_merged_engine_for_store(
                 Duration::from_secs(10),
             ))
             .unwrap();
-        let data_len = data.len();
+        let end_off = start_off + data.len() as u64;
         merged_engine
-            .update_wal(store_id, epoch, start_off, data)
+            .update_wal(store_id, epoch, start_off, end_off, data.reader())
             .unwrap();
         if status == http::StatusCode::PARTIAL_CONTENT {
-            merged_engine
-                .rotate_wal(store_id, epoch, start_off + data_len as u64)
-                .unwrap();
+            merged_engine.rotate_wal(store_id, epoch, end_off).unwrap();
             epoch += 1;
             start_off = 0;
             continue;

@@ -16,9 +16,10 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    table::columnar::SchemaFile, table_id::is_table_boundary_key, CheckMergeResult, IdVer, Shard,
-    DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE, TERM_KEY,
+    ia::ia_auto_file::report_transitions, table::schema_file::SchemaFile,
+    table_id::is_table_boundary_key, CheckMergeResult, IdVer, Shard, DEL_PREFIXES_KEY,
+    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, TERM_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -35,7 +36,6 @@ use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
-use schema::schema::StorageClass;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -46,7 +46,7 @@ use tikv_util::{
 };
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask, WorkerType};
+use super::{RequestInspector, SchemaTask, WorkerType};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -56,11 +56,12 @@ use crate::{
         notify_req_region_removed,
         peer::{Peer, StaleState},
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
-        MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
-        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
-        PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
-        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        util as _util, write_engine_meta, write_engine_meta_diff, ApplyMetrics, ApplyMsg,
+        CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult, PdTask, PeerMsg,
+        PersistReady, RaftApplyState, RaftCommand, RaftContext, SignificantMsg, SnapState,
+        StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_LONG,
+        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
+        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -86,7 +87,7 @@ pub struct PeerFsm {
     // applying_cnt is increased by raft worker and decreased by apply worker.
     // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
     pub(crate) applying_cnt: Arc<AtomicU64>,
-    ticker: Ticker,
+    pub(crate) ticker: Ticker,
 }
 
 impl PeerFsm {
@@ -329,14 +330,22 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::MajorCompact {
                 major_compact,
+                columnar,
                 callback,
-            } => self.on_manual_major_compact(major_compact, callback),
+            } => self.on_manual_major_compact(major_compact, columnar, callback),
             CasualMessage::UpdateSchemaFile(schema_file) => self.on_update_schema_file(schema_file),
             CasualMessage::CheckLeader {
                 shard_ver,
                 callback,
             } => self.on_check_leader(shard_ver, callback),
-            CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::ClearColumnar { restore_version } => {
+                self.on_clear_columnar(restore_version)
+            }
+            CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
+            CasualMessage::ForceSwitchMemTable {
+                current_size,
+                callback,
+            } => self.on_force_switch_mem_table(current_size, callback),
         }
     }
 
@@ -357,19 +366,17 @@ impl<'a> PeerMsgHandler<'a> {
             self.on_pd_heartbeat_tick();
         }
         if self.ticker.is_on_tick(PEER_TICK_SPLIT_CHECK) {
-            let should_split = self.on_split_region_check_tick();
-            if !should_split {
-                self.check_gc_tombstones();
-            }
+            self.on_split_region_check_tick();
         }
         if self.ticker.is_on_tick(PEER_TICK_SWITCH_MEM_TABLE_CHECK) {
             self.on_switch_mem_table_check_tick();
+            self.check_gc_tombstones();
         }
         if self.ticker.is_on_tick(PEER_TICK_RAFT_LOG_GC) {
             self.on_raft_log_gc_tick();
         }
-        if self.ticker.is_on_tick(PEER_TICK_CHECK_STALE_STATE) {
-            self.on_check_peer_stale_state_tick();
+        if self.ticker.is_on_tick(PEER_TICK_CHECK_LONG) {
+            self.on_check_long_tick();
         }
     }
 
@@ -379,7 +386,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
-        self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
+        self.ticker.schedule(PEER_TICK_CHECK_LONG);
     }
 
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
@@ -608,6 +615,16 @@ impl<'a> PeerMsgHandler<'a> {
             self.on_transfer_leader_msg(msg.get_message());
             Ok(())
         } else {
+            // This can be a message that sent when it's still a follower. Nevertheless,
+            // it's meaningless to continue to handle the request as callbacks are cleared.
+            if msg.get_message().get_msg_type() == MessageType::MsgReadIndex
+                && self.fsm.peer.is_leader()
+                && (msg.get_message().get_from() == raft::INVALID_ID
+                    || msg.get_message().get_from() == self.fsm.peer_id())
+            {
+                self.ctx.raft_metrics.message_dropped.stale_msg.inc();
+                return Ok(());
+            }
             self.fsm.peer.step(self.ctx, msg.take_message())
         };
 
@@ -875,7 +892,7 @@ impl<'a> PeerMsgHandler<'a> {
                 source_require_empty,
                 target_require_empty,
                 inconsistent_encryption_key,
-                inconsistent_storage_class,
+                inconsistent_storage_class_spec: inconsistent_storage_class,
             } = check_result;
 
             // If the two regions belongs to different keyspaces,
@@ -1223,27 +1240,27 @@ impl<'a> PeerMsgHandler<'a> {
             let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
+            let estimated_columnar_size = shard.get_estimated_columnar_size();
+            let estimated_columnar_kv_size = shard.get_estimated_columnar_kv_size();
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
+            self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
+            self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
-            let region_split_size = self.ctx.cfg.region_split_size.0;
-            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
-            Self::adjust_peer_stat_for_storage_class(
-                &mut self.peer.peer_stat,
-                shard.as_ref(),
-                region_split_size,
-                ia_kv_size_discount,
-            );
+            self.adjust_peer_stat_for_storage_class(shard.as_ref());
 
-            if !self.fsm.peer.is_leader() {
-                return false;
-            }
             if !shard.get_initial_flushed() {
                 return false;
             }
-            self.check_schema(&shard);
+
+            let is_leader = self.fsm.peer.is_leader();
+            self.check_schema(&shard, is_leader);
+
+            if !is_leader {
+                return false;
+            }
             // When Lightning or BR is importing data to TiKV, their ingest-request may fail
             // because of region-epoch not matched. So we hope TiKV do not check
             // region size and split region during importing.
@@ -1280,7 +1297,7 @@ impl<'a> PeerMsgHandler<'a> {
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
             if estimated_size >= region_max_size || estimated_entries >= region_max_entries {
-                if let Some(k) = shard.get_suggest_split_key() {
+                if let Some(k) = shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0) {
                     info!(
                         "region {} split, estimated size {}, estimated entries {}, max_size {}",
                         self.peer.tag(),
@@ -1296,13 +1313,12 @@ impl<'a> PeerMsgHandler<'a> {
         false
     }
 
-    fn adjust_peer_stat_for_storage_class(
-        peer_stat: &mut PeerStat,
-        shard: &Shard,
-        region_split_size: u64,
-        ia_kv_size_discount: f64,
-    ) {
-        if shard.get_storage_class() == StorageClass::Ia {
+    fn adjust_peer_stat_for_storage_class(&mut self, shard: &Shard) {
+        if shard.get_storage_class_spec().can_be_ia() {
+            let region_split_size = self.ctx.cfg.region_split_size.0;
+            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
+            let peer_stat = &mut self.peer.peer_stat;
+
             // Adjust region size to prevent merge when the region is on the boundary of
             // table.
             if is_table_boundary_key(shard.inner_start())
@@ -1312,9 +1328,21 @@ impl<'a> PeerMsgHandler<'a> {
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
 
-            peer_stat.approximate_kv_size =
-                (peer_stat.approximate_kv_size as f64 * ia_kv_size_discount) as u64;
+            peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
+                peer_stat.approximate_kv_size,
+                shard.get_estimated_ia_kv_size(),
+                ia_kv_size_discount,
+            );
         }
+    }
+
+    fn calc_kv_size_for_storage_class(
+        estimated_kv_size: u64,
+        estimated_ia_kv_size: u64,
+        ia_kv_size_discount: f64,
+    ) -> u64 {
+        estimated_kv_size.saturating_sub(estimated_ia_kv_size)
+            + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
     fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
@@ -1409,44 +1437,46 @@ impl<'a> PeerMsgHandler<'a> {
         epoch: &metapb::RegionEpoch,
         split_keys: &[Vec<u8>],
     ) -> Result<()> {
+        let tag = self.peer.tag();
         if split_keys.is_empty() {
             error!(
                 "no split key is specified.";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
             );
-            return Err(box_err!(
-                "{} no split key is specified.",
-                self.fsm.peer.tag()
-            ));
+            return Err(box_err!("{} no split key is specified.", tag));
+        }
+        if split_keys.len() > self.ctx.cfg.split_region_max_keys {
+            error!(
+                "number of split keys exceeds limit";
+                "tag" => tag,
+            );
+            return Err(box_err!("{} number of split keys exceeds limit", tag));
         }
         for key in split_keys {
             if key.is_empty() {
                 error!(
                     "split key should not be empty!!!";
-                    "tag" => self.peer.tag(),
+                    "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                 );
-                return Err(box_err!(
-                    "{} split key should not be empty",
-                    self.fsm.peer.tag()
-                ));
+                return Err(box_err!("{} split key should not be empty", tag));
             }
             if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
                 error!(
                     "split key decode error";
-                    "tag" => self.peer.tag(),
+                    "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                     "err" => ?err,
                 );
-                return Err(box_err!("{} split key decode failed", self.fsm.peer.tag()));
+                return Err(box_err!("{} split key decode failed", tag));
             }
         }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
             info!(
                 "not leader, skip.";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
             );
             return Err(Error::NotLeader(
@@ -1464,7 +1494,7 @@ impl<'a> PeerMsgHandler<'a> {
         if latest_epoch.get_version() != epoch.get_version() {
             info!(
                 "epoch changed, retry later";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
                 "prev_epoch" => ?region.get_region_epoch(),
                 "epoch" => ?epoch,
@@ -1472,9 +1502,7 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(Error::EpochNotMatch(
                 format!(
                     "{} epoch changed {:?} != {:?}, retry later",
-                    self.fsm.peer.tag(),
-                    latest_epoch,
-                    epoch
+                    tag, latest_epoch, epoch
                 ),
                 vec![region.to_owned()],
             ));
@@ -1485,7 +1513,6 @@ impl<'a> PeerMsgHandler<'a> {
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
-                let tag = self.peer.tag();
                 info!("{} prepare split: txn file locks exist, retry later", tag;
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
@@ -1535,7 +1562,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
-    fn on_manual_major_compact(&mut self, major_compact: bool, callback: Callback) {
+    fn on_manual_major_compact(&mut self, major_compact: bool, columnar: bool, callback: Callback) {
         if !self.peer.is_leader() {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
@@ -1545,7 +1572,11 @@ impl<'a> PeerMsgHandler<'a> {
         let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
         cs.set_property_key(MANUAL_MAJOR_COMPACTION.to_string());
         if major_compact {
-            cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+            if columnar {
+                cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR.to_vec());
+            } else {
+                cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+            }
         } else {
             cs.set_property_value(MANUAL_MAJOR_COMPACTION_DISABLE.to_vec());
         }
@@ -1553,6 +1584,19 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, callback, None);
+    }
+
+    fn on_force_switch_mem_table(&mut self, current_size: u64, callback: Callback) {
+        if !self.peer.is_leader() {
+            callback.invoke_with_response(RaftCmdResponse::default());
+            return;
+        }
+        // Propose a command with TYPE_SWITCH_MEM_TABLE
+        let mut req = self.new_raft_cmd_request();
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(current_size);
+        req.set_custom_request(builder.build());
+        self.propose_raft_command(req, callback, None);
     }
 
     fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
@@ -1580,8 +1624,29 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        if shard_meta.schema.file_ver() >= schema_file.get_version() {
-            info!("{} skip stale schema file", tag);
+        update_schema_meta.set_restore_version(schema_file.get_restore_version());
+        info!(
+            "{} on_update_schema_file {:?}, file_ver: {}",
+            tag,
+            shard_meta.schema,
+            schema_file.get_version()
+        );
+        let cur_ver = shard_meta.schema.file_ver();
+        let new_ver = schema_file.get_version();
+        let valid = shard_meta.schema.is_valid();
+        // If the schema file is valid, we should skip if the new_ver is not newer.
+        // In `clear_columnar` case, the schema file is invalid and we need to update
+        // the schema file with the same version.
+        let should_skip = if valid {
+            cur_ver >= new_ver
+        } else {
+            cur_ver > new_ver
+        };
+        if should_skip {
+            info!(
+                "{} skip stale schema file (cur_ver={}, new_ver={}, valid={})",
+                tag, cur_ver, new_ver, valid
+            );
             return;
         }
         if !overlap {
@@ -1606,15 +1671,13 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
         info!(
-            "{} propose update schema file {}",
-            tag,
-            update_schema_meta.get_file_id();
-            "schema_version" => update_schema_meta.get_version(),
+            "{} propose update schema file {:?}",
+            tag, update_schema_meta
         );
         self.propose_change_set(change_set, Callback::None);
     }
 
-    fn check_schema(&mut self, shard: &Arc<Shard>) {
+    fn check_schema(&mut self, shard: &Arc<Shard>, is_leader: bool) {
         let tag = self.peer.tag();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let schema_meta = &shard_meta.schema;
@@ -1622,8 +1685,8 @@ impl<'a> PeerMsgHandler<'a> {
         let schema_file_id = schema_file.as_ref().map(|x| x.get_file_id());
         debug!("{} check schema", tag;
             "schema_file_meta" => ?schema_meta,
-            "meta.storage_class" => ?shard_meta.get_storage_class(),
-            "shard.storage_class" => ?shard.get_storage_class(),
+            "meta.spec" => ?shard_meta.get_storage_class_spec(),
+            "shard.spec" => ?shard.get_storage_class_spec(),
             "checked_schema_ver" => shard.get_checked_schema_ver(),
             "schema_file" => ?schema_file_id,
         );
@@ -1634,18 +1697,28 @@ impl<'a> PeerMsgHandler<'a> {
                 "schema_meta" => ?schema_meta, "schema_file" => ?schema_file_id);
             return;
         }
-        if shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
-            debug!("{} check schema: skip, shard is up-to-date", tag);
-            return;
-        }
 
-        let task = SchemaTask::StorageClass {
-            region: self.region().clone(),
-            schema_meta: schema_meta.clone(),
+        if is_leader && !shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
+            let task = SchemaTask::StorageClass {
+                region: self.region().clone(),
+                schema_meta: schema_meta.clone(),
+            };
+            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                info!("{} check schema: schedule update sc task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
+            }
+        } else if shard.should_try_storage_class_transition() {
+            let tables_transited_to_ia = shard.try_transit_storage_class();
+            shard.set_last_transit_storage_class_instant_to_now();
+
+            if tables_transited_to_ia > 0 {
+                shard.refresh_estimated_size_and_entries();
+                report_transitions(tables_transited_to_ia);
+                info!("{} check schema: transit storage class", tag;
+                    "tables_transited_to_ia" => tables_transited_to_ia);
+            }
+        } else {
+            debug!("{} check schema: skip, shard is up-to-date", tag);
         };
-        if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-            info!("{} check schema: schedule task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
-        }
     }
 
     fn on_check_leader(&mut self, shard_ver: u64, callback: Callback) {
@@ -1674,16 +1747,21 @@ impl<'a> PeerMsgHandler<'a> {
         callback.invoke_with_response(resp);
     }
 
-    fn on_clear_columnar(&mut self) {
+    fn on_clear_columnar(&mut self, restore_version: Option<u64>) {
         if !self.peer.is_leader() {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.is_valid() {
+        if !shard_meta.schema.has_value() {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
-        change_set.set_clear_columnar(true);
+        let clear_columnar = change_set.mut_clear_columnar_with_restore_version();
+        if let Some(restore_version) = restore_version {
+            clear_columnar.set_restore_version(restore_version);
+        } else {
+            clear_columnar.set_restore_version(shard_meta.schema.restore_ver());
+        }
         info!("{} propose clear_columnar", self.peer.tag());
         self.propose_change_set(change_set, Callback::None);
     }
@@ -1759,6 +1837,16 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }));
         self.propose_raft_command(cmd, cb, None);
+    }
+
+    fn on_trigger_refresh_shard_states(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::TriggerRefreshShardStates);
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
@@ -2041,7 +2129,18 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut shard_meta = store.shard_meta.take().unwrap();
                     shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
-                    write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
+                    if self.ctx.cfg.enable_kv_engine_meta_diff {
+                        write_engine_meta_diff(
+                            &self.ctx.global.engines.raft,
+                            &mut self.ctx.raft_wb,
+                            peer_id,
+                            &shard_meta,
+                            None,
+                            self.ctx.cfg.kv_engine_meta_diff_rewrite_percent,
+                        );
+                    } else {
+                        write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
+                    }
                     self.peer.mut_store().shard_meta = Some(shard_meta);
                     persisted_log_idx = to_truncate_idx;
                     info!(
@@ -2082,13 +2181,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_check_peer_stale_state_tick(&mut self) {
-        if self.fsm.peer.pending_remove {
-            return;
-        }
-
-        self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
-
+    fn on_check_peer_stale_state(&mut self) {
         if self.fsm.peer.is_applying_snapshot() || self.fsm.peer.has_pending_snapshot() {
             return;
         }
@@ -2152,6 +2245,29 @@ impl<'a> PeerMsgHandler<'a> {
                     )
                 }
             }
+        }
+    }
+
+    fn on_check_long_tick(&mut self) {
+        if self.fsm.peer.pending_remove {
+            return;
+        }
+        self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        self.on_check_peer_stale_state();
+        self.on_check_failed_compaction()
+    }
+
+    fn on_check_failed_compaction(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        let kv = &self.ctx.global.engines.kv;
+        let Some(shard) = kv.get_shard(self.region_id()) else {
+            return;
+        };
+        if shard.has_failed_compaction() {
+            info!("{} re-trigger failed compaction", self.peer.tag());
+            kv.trigger_compact(shard.id_ver());
         }
     }
 
@@ -2555,7 +2671,7 @@ impl<'a> PeerMsgHandler<'a> {
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let safe_ts = kv.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
-            if shard.check_need_gc_tombstones(safe_ts) {
+            if shard.check_need_gc_tombstones(safe_ts, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
         }
@@ -2666,5 +2782,33 @@ impl std::fmt::Display for MsgDebug<'_> {
             msg.reject,
             msg.get_entries().len(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerMsgHandler;
+
+    #[test]
+    fn test_calc_kv_size_for_storage_class() {
+        let ia_kv_size_discount = 0.5;
+
+        let cases = vec![
+            (0, 0, 0),
+            (100, 0, 100),
+            (100, 50, 75),
+            (100, 100, 50),
+            (100, 200, 100),
+        ];
+        for (estimated_kv_size, estimated_ia_kv_size, expect) in cases {
+            assert_eq!(
+                PeerMsgHandler::calc_kv_size_for_storage_class(
+                    estimated_kv_size,
+                    estimated_ia_kv_size,
+                    ia_kv_size_discount
+                ),
+                expect,
+            );
+        }
     }
 }

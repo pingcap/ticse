@@ -19,7 +19,8 @@ use std::{
 use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
-use dashmap::{mapref::entry::Entry, DashMap};
+use crossbeam::channel::RecvTimeoutError;
+use dashmap::{DashMap, DashSet};
 use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
@@ -34,15 +35,17 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
+    metrics::ENGINE_FREE_MEM_BYTES_HISTOGRAM,
     table::{
-        columnar::SchemaFile,
         file::FdCache,
-        memtable::CfTable,
+        memtable::{CfTable, CfTableCore},
+        schema_file::SchemaFile,
         sstable::{BlockCache, MAGIC_NUMBER},
-        BoundedDataSet, DataBound, InnerKey, ZSTD_COMPRESSION,
+        BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
     util::{new_blob_create_pb, new_l0_create_pb, new_table_create_pb},
+    value_cache::ValueCache,
     *,
 };
 
@@ -92,15 +95,10 @@ impl Engine {
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Engine> {
         info!("open KVEngine");
-        if !opts.local_dir.exists() {
-            std::fs::create_dir_all(&opts.local_dir).unwrap();
-        }
-        if !opts.local_dir.is_dir() {
-            panic!("path {:?} is not dir", &opts.local_dir);
-        }
-        let lock_path = opts.local_dir.join("LOCK");
+        let lock_path = opts.local_dirs[0].join("LOCK");
         let mut x = fslock::LockFile::open(&lock_path).ctx("engine.open.open_lockfile")?;
         x.lock().ctx("engine.open.lock")?;
+
         let mut max_capacity = opts.max_block_cache_size as usize;
         if max_capacity < 512 * opts.table_builder_options.block_size {
             max_capacity = 512 * opts.table_builder_options.block_size;
@@ -112,6 +110,13 @@ impl Engine {
         );
         let fd_cache = FdCache::new(config.fd_cache_capacity);
         let meta_fd_cache = FdCache::new(config.fd_cache_capacity);
+        let value_cache = if !config.value_cache_capacity.is_zero() {
+            Some(ValueCache::new(
+                config.value_cache_capacity.as_memory_size(),
+            ))
+        } else {
+            None
+        };
         let (flush_tx, flush_rx) = mpsc::unbounded();
         let (compact_tx, compact_rx) = mpsc::unbounded();
         let (free_tx, free_rx) = mpsc::unbounded();
@@ -121,7 +126,7 @@ impl Engine {
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
         let txn_chunk_mgr = TxnChunkManager::new(
-            Some(opts.local_dir.join("txn")),
+            opts.local_dirs.iter().map(|dir| dir.join("txn")).collect(),
             fs.clone(),
             cache.clone(),
             Some(fd_cache.clone()),
@@ -134,7 +139,7 @@ impl Engine {
         let dfs_load_limiter = DfsLoadLimiter::new(&config);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
-            shards: DashMap::new(),
+            shards: papaya::HashMap::new(),
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
@@ -143,6 +148,7 @@ impl Engine {
             fs: fs.clone(),
             cache,
             fd_cache,
+            value_cache,
             comp_client: CompactionClient::new(
                 fs.clone(),
                 opts.remote_compactor_addr.clone(),
@@ -152,7 +158,7 @@ impl Engine {
                 id_allocator.clone(),
                 master_key.clone(),
                 security_mgr,
-                opts.local_dir.clone(),
+                opts.local_dirs.clone(),
                 opts.for_restore,
             ),
             id_allocator,
@@ -286,6 +292,54 @@ impl Engine {
         Ok(())
     }
 
+    // This method is used for merged_engine to prepare remote files for recovery.
+    pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
+        let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
+            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
+        info!("prepare concurrency {}", concurrency);
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
+        let runtime = self.fs.get_runtime();
+        let mut msg_count = 0;
+
+        let mut prepare_meta = |meta: &ShardMeta| -> Result<()> {
+            let engine = self.clone();
+            let result_tx = result_tx.clone();
+            let cs = meta.to_change_set();
+            let prepare_type = FilePrepareType::from_shard_meta(meta);
+            let task = move || -> Result<()> {
+                tikv_util::set_current_region(cs.shard_id);
+                engine.prepare_change_set(cs, false, prepare_type, None, None, None)?;
+                Ok(())
+            };
+            runtime.spawn_blocking(move || {
+                let _ = result_tx.send(tikv_util::init_task_local_sync(task));
+            });
+            if msg_count < concurrency {
+                msg_count += 1;
+            } else {
+                result_rx.recv().unwrap()?;
+            }
+            Ok(())
+        };
+
+        let mut parents = collections::HashSet::default();
+        for meta in metas.values() {
+            if let Some(parent) = &meta.parent {
+                let id_ver = IdVer::new(parent.id, parent.ver);
+                if !parents.contains(&id_ver) {
+                    prepare_meta(parent.as_ref())?;
+                    parents.insert(id_ver);
+                }
+            }
+
+            prepare_meta(meta)?;
+        }
+        for _ in 0..msg_count {
+            result_rx.recv().unwrap()?;
+        }
+        Ok(())
+    }
+
     /// Should close engine explicitly if engine is not useful anymore but
     /// process is still running.
     pub fn close(&self) {
@@ -312,8 +366,9 @@ impl Engine {
 
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
-    pub(crate) shards: DashMap<u64, Arc<Shard>>,
-    pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, HashSet<u64 /* shard id */>>,
+    pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
+    pub(crate) keyspace_shards:
+        DashMap<u32 /* keyspace id */, Arc<DashSet<u64 /* shard_id */>>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
@@ -321,6 +376,7 @@ pub struct EngineCore {
     pub(crate) fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
+    pub(crate) value_cache: Option<ValueCache>,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) managed_safe_ts: AtomicU64,
@@ -393,7 +449,7 @@ impl EngineCore {
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
             false,
-            meta.use_ia(),
+            FilePrepareType::from_shard_meta(meta),
             None,
             table_filter,
             None,
@@ -415,7 +471,7 @@ impl EngineCore {
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
             false,
-            meta.use_ia(),
+            FilePrepareType::from_shard_meta(meta),
             None,
             table_filter,
             None,
@@ -430,9 +486,9 @@ impl EngineCore {
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
         let data = shard.get_data();
         info!(
-            "ingest shard {} mem_table_version {}, inner_key_off {}, change {:?}",
+            "ingest shard {} mem_table_snap_version {}, inner_key_off {}, change {:?}",
             shard.tag(),
-            shard.load_mem_table_version(),
+            shard.load_mem_table_snap_version(),
             data.inner_key_off,
             &cs,
         );
@@ -459,32 +515,34 @@ impl EngineCore {
                     .block_on(self.load_schema_file(schema_file_id))
                     .unwrap()
             });
-        builder.set_schema(cs.get_schema_version(), schema_file);
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            schema_file,
+        );
         builder.set_unloaded_tbls(cs.unloaded_tables);
         shard.set_data(builder.build());
         shard
     }
 
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
-        let shard = self.new_shard_from_change_set(cs);
+        let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
-        self.refresh_shard_states(&shard);
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
-        match self.shards.entry(shard.id) {
-            Entry::Occupied(entry) => {
-                let old = entry.get();
-                let mut old_mem_tbls = old.get_data().mem_tbls.clone();
-                let old_total_seq = old.get_write_sequence() + old.get_meta_sequence();
-                let new_total_seq = shard.get_write_sequence() + shard.get_meta_sequence();
-                // It's possible that the new version shard has the same write_sequence and meta
-                // sequence, so we need to compare shard version first.
-                if shard.ver > old.ver || new_total_seq > old_total_seq {
-                    entry.replace_entry(Arc::new(shard));
-                    for mem_tbl in old_mem_tbls.drain(..) {
-                        self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
-                    }
-                } else {
-                    info!(
+        let shards = self.shards.pin();
+        shards.update_or_insert(shard.id, |old| {
+            let mut old_mem_tbls = old.get_data().mem_tbls.clone();
+            let old_total_seq = old.get_write_sequence() + old.get_meta_sequence();
+            let new_total_seq = shard.get_write_sequence() + shard.get_meta_sequence();
+            // It's possible that the new version shard has the same write_sequence and meta
+            // sequence, so we need to compare shard version first.
+            if shard.ver > old.ver || new_total_seq > old_total_seq {
+                for mem_tbl in old_mem_tbls.drain(..) {
+                    self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
+                }
+                shard.clone()
+            } else {
+                info!(
                         "ingest shard {} found old shard {} already exists with higher or equal sequence, skip insert",
                         shard.tag(), old.tag();
                         "new_write_seq" => shard.get_write_sequence(),
@@ -492,28 +550,20 @@ impl EngineCore {
                         "old_write_seq" => old.get_write_sequence(),
                         "old_meta_seq" => old.get_meta_sequence(),
                     );
-                    return Ok(());
-                }
+                old.clone()
             }
-            Entry::Vacant(entry) => {
-                entry.insert(Arc::new(shard));
-            }
-        }
+        }, shard.clone());
+        self.refresh_shard_states(&shard);
         Ok(())
     }
 
     pub fn get_snap_access(&self, id: u64) -> Option<SnapAccess> {
-        if let Some(ptr) = self.shards.get(&id) {
-            return Some(ptr.new_snap_access());
-        }
-        None
+        self.get_shard(id).map(|shard| shard.new_snap_access())
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
-        if let Some(ptr) = self.shards.get(&id) {
-            return Some(ptr.value().clone());
-        }
-        None
+        let shards = self.shards.pin();
+        shards.get(&id).cloned()
     }
 
     /// Iterate over shards.
@@ -536,16 +586,17 @@ impl EngineCore {
     }
 
     pub fn remove_shard(&self, shard_id: u64) -> bool {
-        let x = self.shards.remove(&shard_id);
-        if let Some((_, shard)) = x {
+        let shards = self.shards.pin();
+        let x = shards.remove(&shard_id).cloned();
+        drop(shards);
+        if let Some(shard) = x {
             let keyspace_id = shard.keyspace_id;
-            let shards_entry = self.keyspace_shards.entry(keyspace_id);
-            if let Entry::Occupied(mut entry) = shards_entry {
-                let keyspace_shards = entry.get_mut();
-                keyspace_shards.remove(&shard_id);
-                if keyspace_shards.is_empty() {
-                    entry.remove();
-                }
+            let shards_entry = self
+                .keyspace_shards
+                .get(&keyspace_id)
+                .map(|r| r.value().clone());
+            if let Some(shards) = shards_entry {
+                shards.remove(&shard_id);
             }
             return true;
         }
@@ -556,22 +607,35 @@ impl EngineCore {
         let shard_id = shard.id;
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
-        self.shards.insert(shard_id, shard)
+        let shards = self.shards.pin();
+        shards.insert(shard_id, shard).cloned()
+    }
+
+    pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
+        self.insert_shard(shard.clone());
+        // Refresh after insert. Otherwise, compaction may fail to get the new shard.
+        self.refresh_shard_states(&shard);
     }
 
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
     // shard in `split` and `ingest`.
     pub fn insert_keyspace_shard(&self, keyspace_id: u32, shard_id: u64) {
-        self.keyspace_shards
+        if let Some(shards) = self.get_keyspace_shards(keyspace_id) {
+            shards.insert(shard_id);
+            return;
+        }
+        let shards_entry = self
+            .keyspace_shards
             .entry(keyspace_id)
-            .or_insert_with(HashSet::default)
-            .insert(shard_id);
+            .or_insert_with(|| Arc::new(DashSet::default()))
+            .clone();
+        shards_entry.insert(shard_id);
     }
 
-    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
+    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Arc<DashSet<u64>>> {
         self.keyspace_shards
             .get(&keyspace_id)
-            .map(|x| x.iter().cloned().collect())
+            .map(|r| r.value().clone())
     }
 
     pub fn get_files_in_blacklist(&self) -> Arc<HashSet<u64>> {
@@ -579,9 +643,10 @@ impl EngineCore {
     }
 
     pub fn size(&self) -> u64 {
-        self.shards
+        let shards = self.shards.pin();
+        shards
             .iter()
-            .map(|x| x.value().estimated_size.load(Ordering::Relaxed) + 1)
+            .map(|(_, v)| v.estimated_size.load(Ordering::Relaxed) + 1)
             .reduce(|x, y| x + y)
             .unwrap_or(0)
     }
@@ -598,7 +663,7 @@ impl EngineCore {
         let mut tasks = Vec::with_capacity(mem_tbls.len() - 1);
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
-            if mem_tbl.get_version() != 0 {
+            if mem_tbl.get_snap_version().is_not_zero() {
                 tasks.push(FlushTask::new_normal(shard, mem_tbl));
             }
         }
@@ -624,15 +689,16 @@ impl EngineCore {
         // A newly split shard's meta_sequence is an in-mem state until initial flush.
         let data_sequence = shard.get_meta_sequence();
         let base_version = shard.get_base_version();
+        let snap_version = SnapVersion::new(base_version, data_sequence);
         let mut max_ts = shard.get_sst_max_ts();
         let mut properties: Option<kvenginepb::Properties> = None;
         for mem_tbl in &data.mem_tbls.as_slice()[1..] {
             debug!(
-                "trigger initial flush check mem table version {}, size {}",
-                mem_tbl.get_version(),
+                "trigger initial flush check mem table snap version {}, size {}",
+                mem_tbl.get_snap_version(),
                 mem_tbl.size(),
             );
-            if mem_tbl.get_version() <= base_version + data_sequence {
+            if mem_tbl.get_snap_version() <= snap_version {
                 if properties.is_none() {
                     // To persist properties of first mem-table.
                     properties = Some(mem_tbl.get_properties().unwrap_or_default());
@@ -672,7 +738,7 @@ impl EngineCore {
         meta: ShardMeta,
     ) -> Result<kvenginepb::ChangeSet> {
         let shard = self.get_shard_with_ver(shard_id, shard_ver)?;
-        let l0_version = shard.load_mem_table_version();
+        let snap_version = shard.load_mem_table_snap_version();
         let mut cs = new_change_set(shard_id, shard_ver);
         let ingest_files = cs.mut_ingest_files();
         ingest_files
@@ -697,8 +763,9 @@ impl EngineCore {
         );
         let mut fids = vec![];
 
-        for (id, smallest, biggest) in meta.get_blob_files() {
-            let blob_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec());
+        for (id, smallest, biggest, table_meta_off) in meta.get_blob_files() {
+            let blob_create =
+                new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), table_meta_off);
             warn!("ingest blob file: {}, {:?}, {:?}", id, smallest, biggest);
             ingest_files.mut_blob_creates().push(blob_create);
         }
@@ -728,7 +795,7 @@ impl EngineCore {
                         for offset in offsets {
                             buf.put_u32_le(offset);
                         }
-                        buf.put_u64_le(l0_version);
+                        buf.put_u64_le(snap_version.into_inner());
                         buf.put_u32_le(NUM_CFS as u32);
                         buf.put_u32_le(MAGIC_NUMBER);
                         let l0_create =
@@ -790,9 +857,10 @@ impl EngineCore {
 
     // Use `get_all_shard_id_vers` first.
     pub fn collect_shard_id_vers(&self) -> Vec<IdVer> {
-        self.shards
+        let shards = self.shards.pin();
+        shards
             .iter()
-            .map(|x| IdVer::new(x.id, x.ver))
+            .map(|(_, x)| IdVer::new(x.id, x.ver))
             .collect()
     }
 
@@ -828,9 +896,9 @@ impl EngineCore {
                     warn!("{} trigger_flush error: {:?}", shard.tag(), err);
                 }
             } else {
-                let table_version = change_set_table_version(cs);
+                let snap_version = change_set_snap_version(cs);
                 let id_ver = IdVer::new(cs.shard_id, cs.shard_ver);
-                self.send_flush_msg(FlushMsg::Committed((id_ver, table_version)));
+                self.send_flush_msg(FlushMsg::Committed((id_ver, snap_version)));
             }
         }
         if rejected
@@ -872,7 +940,7 @@ impl EngineCore {
         }
     }
 
-    pub(crate) fn refresh_shard_states(&self, shard: &Shard) {
+    pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
 
         fail::fail_point!("before_engine_trigger_compact", |_| ());
@@ -975,6 +1043,10 @@ impl EngineCore {
         self.fd_cache.remove(file_id);
     }
 
+    pub fn get_value_cache(&self) -> Option<&ValueCache> {
+        self.value_cache.as_ref()
+    }
+
     fn add_worker_handle(&self, handle: thread::JoinHandle<()>) {
         self.worker_handles.lock().unwrap().push(handle);
     }
@@ -1010,6 +1082,26 @@ impl ShardTag {
             engine_id: req.engine_id,
             id_ver: IdVer::new(req.shard_id, req.shard_ver),
         }
+    }
+
+    // Get `engine_id` from first peer when it is None.
+    pub fn from_region(engine_id: Option<u64>, region: &kvproto::metapb::Region) -> Self {
+        let engine_id = engine_id.unwrap_or_else(|| {
+            region
+                .get_peers()
+                .first()
+                .map(|p| p.store_id)
+                .unwrap_or_default()
+        });
+        Self::new(
+            engine_id,
+            IdVer::new(region.id, region.get_region_epoch().version),
+        )
+    }
+
+    pub fn with_region_version(mut self, region_ver: u64) -> Self {
+        self.id_ver.ver = region_ver;
+        self
     }
 }
 
@@ -1061,7 +1153,7 @@ pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
 }
 
 pub fn new_blob_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.sst", file_id))
+    PathBuf::from(format!("{:016x}.blob", file_id))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {
@@ -1076,47 +1168,100 @@ pub fn new_vector_index_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.vec", file_id))
 }
 
-pub(crate) enum FreeMemMsg {
+const FREE_MEM_RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+// pub for testing.
+pub enum FreeMemMsg {
     /// Free CfTable
     FreeMem(CfTable),
     /// Stop the free mem background worker
     Stop,
 }
 
-fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
+// pub for testing.
+pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
+    let mut tables: collections::HashMap<*const CfTableCore, CfTable> = HashMap::default();
+
+    fn free_table(tbl: &CfTable) {
+        for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
+            txn_file.expire_ttl_cache();
+        }
+
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM.observe(tbl.skip_list_size() as f64);
+    }
+    fn check_and_free_mem(tables: &mut collections::HashMap<*const CfTableCore, CfTable>) {
+        tables.retain(|_, tbl| {
+            if Arc::strong_count(&tbl.core) == 1 {
+                free_table(tbl);
+                return false;
+            }
+            true
+        });
+    }
+
     loop {
-        let cnt = free_rx.len();
-        let mut tables = Vec::with_capacity(cnt);
-        let mut txn_files = vec![];
-        for _ in 0..cnt {
-            match free_rx.recv().unwrap() {
-                FreeMemMsg::FreeMem(tbl) => {
-                    for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
-                        txn_files.push(txn_file);
-                    }
-                    tables.push(tbl);
-                }
-                FreeMemMsg::Stop => {
-                    drop(tables);
-                    info!("Engine free mem worker receive stop msg and stop now");
+        let msg = if tables.is_empty() {
+            // No tables to free, block until a message is received.
+            match free_rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => {
+                    info!("Engine free mem worker channel disconnected, stopping");
                     return;
                 }
             }
-        }
-        drop(tables);
-        thread::sleep(Duration::from_secs(5));
-        for txn_file in txn_files {
-            txn_file.expire_ttl_cache();
+        } else {
+            // There are tables to check, use timeout.
+            match free_rx.recv_timeout(FREE_MEM_RECV_TIMEOUT) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => {
+                    check_and_free_mem(&mut tables);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    info!("Engine free mem worker channel disconnected, stopping");
+                    return;
+                }
+            }
+        };
+
+        match msg {
+            FreeMemMsg::FreeMem(tbl) => {
+                if Arc::strong_count(&tbl.core) == 1 {
+                    free_table(&tbl);
+                } else {
+                    check_and_free_mem(&mut tables);
+                    let ptr = Arc::as_ptr(&tbl.core);
+                    tables.insert(ptr, tbl);
+                }
+            }
+            FreeMemMsg::Stop => {
+                drop(tables);
+                info!("Engine free mem worker receive stop msg and stop now");
+                return;
+            }
         }
     }
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
     if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
-        let ia_path = opts.local_dir.join("ia");
-        let segment_path = ia_path.join("segment");
-        std::fs::create_dir_all(&segment_path).unwrap();
-        let opts = opts.ia.to_manager_options(segment_path).unwrap();
+        let segment_paths = opts
+            .local_dirs
+            .iter()
+            .map(|p| p.join("ia/segment"))
+            .collect();
+        for segment_path in &segment_paths {
+            std::fs::create_dir_all(segment_path).unwrap();
+        }
+        let meta_paths = opts
+            .local_dirs
+            .iter()
+            .map(|p| p.join("ia/meta"))
+            .collect::<Vec<_>>();
+        for meta_path in &meta_paths {
+            std::fs::create_dir_all(meta_path).unwrap();
+        }
+        let opts = opts.ia.to_manager_options(segment_paths).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1124,10 +1269,57 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
             .build()
             .unwrap();
         let ia_mgr = IaManager::new(opts, fs, Some(meta_fd_cache), runtime.into()).unwrap();
-        let meta_path = ia_path.join("meta");
-        std::fs::create_dir_all(&meta_path).unwrap();
-        IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
+        IaCtx::Enabled(ia_mgr, Arc::new(meta_paths))
     } else {
         IaCtx::Disabled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tikv_util::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn test_free_mem() {
+        let (free_tx, free_rx) = mpsc::unbounded();
+        let handle = std::thread::spawn(move || {
+            free_mem(free_rx);
+        });
+
+        let tbl1 = CfTable::new();
+        free_tx.send(FreeMemMsg::FreeMem(tbl1)).unwrap();
+
+        // Delay drop.
+        let tbl2 = CfTable::new();
+        free_tx.send(FreeMemMsg::FreeMem(tbl2.clone())).unwrap();
+
+        // A table with 2 Arc in free mem thread can not be released, until one of them
+        // exceeds lifetime.
+        let tbl3 = CfTable::new();
+        let tbl3_clone = tbl3.clone();
+        assert_eq!(Arc::as_ptr(&tbl3.core), Arc::as_ptr(&tbl3_clone.core));
+        free_tx.send(FreeMemMsg::FreeMem(tbl3_clone)).unwrap();
+        free_tx.send(FreeMemMsg::FreeMem(tbl3)).unwrap();
+
+        std::thread::sleep(Duration::from_secs(1));
+        drop(tbl2);
+
+        let start_time = Instant::now_coarse();
+        loop {
+            let free_cnt = ENGINE_FREE_MEM_BYTES_HISTOGRAM.get_sample_count();
+            if free_cnt == 3 {
+                break;
+            }
+
+            if start_time.saturating_elapsed() > Duration::from_secs(10) {
+                panic!("timeout: free counter: {}", free_cnt);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        free_tx.send(FreeMemMsg::Stop).unwrap();
+        handle.join().unwrap();
     }
 }
