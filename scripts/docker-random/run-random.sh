@@ -47,7 +47,7 @@ ENABLE_VALUE_CACHE=1
 ENABLE_TIFLASH_WRITE_NODE=0
 
 TIDB_NEXT_GEN=0
-REP_CDC_LOG_LEVEL="info"
+REP_LOG_LEVEL="info"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -131,8 +131,8 @@ while [ $# -gt 0 ]; do
     --tidb-next-gen)
         TIDB_NEXT_GEN=1
         ;;
-    --rep-cdc-debug-log)
-        REP_CDC_LOG_LEVEL="debug"
+    --rep-debug-log)
+        REP_LOG_LEVEL="debug"
         ;;
     *)
         echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
@@ -178,7 +178,7 @@ export ENABLE_WAL_DOUBLE_WRITE
 export ENABLE_TIFLASH_WRITE_NODE
 
 export TIDB_NEXT_GEN
-export REP_CDC_LOG_LEVEL
+export REP_LOG_LEVEL
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do

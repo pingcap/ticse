@@ -101,6 +101,9 @@ pub mod local_provider {
         cdc_bin_path: String,
         tidb_bin_path: String,
         base_port: u16,
+        // E.g., "info", "debug". Currently, for "rep-cdc" only.
+        log_level: String,
+
         pub pd_child: Option<Child>,
         pub cdc_child: Option<Child>,
         pub tidb_child: Option<Child>,
@@ -109,7 +112,7 @@ pub mod local_provider {
     }
 
     impl LocalProvider {
-        pub fn new(keyspace_id: u32, data_dir: PathBuf, base_port: u16) -> Self {
+        pub fn new(keyspace_id: u32, data_dir: PathBuf, base_port: u16, log_level: String) -> Self {
             let security_mgr = SecurityManager::new(&SecurityConfig::default()).unwrap();
             Self {
                 keyspace_id,
@@ -118,6 +121,7 @@ pub mod local_provider {
                 cdc_bin_path: std::env::var("CDC_BIN").unwrap(),
                 tidb_bin_path: std::env::var("TIDB_BIN").unwrap_or_default(),
                 base_port,
+                log_level,
                 pd_child: None,
                 cdc_child: None,
                 tidb_child: None,
@@ -125,13 +129,9 @@ pub mod local_provider {
             }
         }
 
-        pub fn start(&mut self, timeout: Duration, cdc_log_level: &str) {
+        pub fn start(&mut self, timeout: Duration) {
             self.start_local_pd();
-            self.start_local_cdc(
-                &self.cdc_server_addr(),
-                &self.pd_client_url(),
-                cdc_log_level,
-            );
+            self.start_local_cdc(&self.cdc_server_addr(), &self.pd_client_url());
             self.tidb_child = Some(self.start_local_tidb());
 
             let wait_healthy = async {
@@ -166,7 +166,7 @@ pub mod local_provider {
             self.pd_child = Some(cmd.spawn().unwrap())
         }
 
-        pub fn start_local_cdc(&mut self, cdc_addr: &str, pd_url: &str, log_level: &str) {
+        pub fn start_local_cdc(&mut self, cdc_addr: &str, pd_url: &str) {
             let keyspace_id = self.keyspace_id;
             let data_dir = self.data_dir.join(format!("cdc-{keyspace_id}"));
             let log_file = self.data_dir.join(format!("cdc-{keyspace_id}.log"));
@@ -174,7 +174,7 @@ pub mod local_provider {
             cmd.arg("server")
                 .arg(format!("--addr={}", cdc_addr))
                 .arg(format!("--log-file={}", log_file.display()))
-                .arg(format!("--log-level={}", log_level))
+                .arg(format!("--log-level={}", &self.log_level))
                 .arg(format!("--data-dir={}", data_dir.display()))
                 .arg(format!("--pd={}", pd_url));
             info!("start cdc-server"; "cmd" => ?cmd);
