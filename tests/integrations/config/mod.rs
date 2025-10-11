@@ -62,6 +62,7 @@ fn read_file_in_project_dir(path: &str) -> String {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_serde_custom_tikv_config() {
     let mut value = TikvConfig::default();
     value.log_rotation_timespan = ReadableDuration::days(1);
@@ -105,6 +106,7 @@ fn test_serde_custom_tikv_config() {
         grpc_stream_initial_window_size: ReadableSize(12_345),
         grpc_keepalive_time: ReadableDuration::secs(3),
         grpc_keepalive_timeout: ReadableDuration::secs(60),
+        cop_max_resp_size: ReadableSize::mb(32),
         end_point_concurrency: None,
         end_point_max_tasks: None,
         end_point_stack_size: None,
@@ -263,6 +265,8 @@ fn test_serde_custom_tikv_config() {
         max_snapshot_file_raw_size: ReadableSize::gb(10),
         unreachable_backoff: ReadableDuration::secs(111),
         check_peers_availability_interval: ReadableDuration::secs(30),
+        raft_worker_max_batch_size: ReadableSize::mb(1),
+        io_worker_min_write_duration: ReadableDuration::millis(1),
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {
@@ -811,11 +815,12 @@ fn test_serde_custom_tikv_config() {
     };
     value.cdc = CdcConfig {
         min_ts_interval: ReadableDuration::secs(4),
-        old_value_cache_size: 0,
         hibernate_regions_compatible: false,
         incremental_scan_threads: 3,
         incremental_scan_concurrency: 4,
+        incremental_scan_concurrency_limit: 8,
         incremental_scan_speed_limit: ReadableSize(7),
+        incremental_fetch_speed_limit: ReadableSize(8),
         incremental_scan_ts_filter_ratio: 0.7,
         tso_worker_threads: 2,
         old_value_cache_memory_quota: ReadableSize::mb(14),
@@ -825,6 +830,7 @@ fn test_serde_custom_tikv_config() {
         enable: true,
         advance_ts_interval: ReadableDuration::secs(5),
         scan_lock_pool_size: 1,
+        ..Default::default()
     };
     value.causal_ts = CausalTsConfig {
         renew_interval: ReadableDuration::millis(100),

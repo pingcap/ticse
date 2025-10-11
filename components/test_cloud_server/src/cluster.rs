@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::bail;
 use bstr::ByteSlice;
+use causal_ts::CausalTsProviderImpl;
 use cloud_server::TikvServer;
 use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
@@ -105,6 +106,7 @@ pub struct ServerCluster {
     /// The ratio of memory capacity to use from the total memory.
     /// Used for reserve memory for other components (PD, TiDB, and TiFlash).
     memory_capacity_ratio: f64,
+    before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
 impl ServerCluster {
@@ -123,6 +125,7 @@ impl ServerCluster {
         pd_wrapper: PdWrapper,
         memory_capacity_ratio: f64,
         skip_wait_pd: bool,
+        before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
     ) -> ServerCluster
     where
         F: Fn(u16, &mut TikvConfig),
@@ -156,6 +159,7 @@ impl ServerCluster {
             schema_manager: None,
             stopped: false,
             memory_capacity_ratio,
+            before_run_server,
         };
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
@@ -227,6 +231,9 @@ impl ServerCluster {
             pd_client,
             dfs.clone(),
         );
+        if let Some(ref mut hook) = self.before_run_server {
+            hook(node_id, &mut server)
+        }
         server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
@@ -876,6 +883,7 @@ impl ServerCluster {
                 cop_block_cache_size: opts.cop_block_cache_size,
                 cop_block_cache_type: opts.cop_block_cache_type,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
+                cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
                 native_br: NativeBrConfig {
                     backup_interval: ReadableDuration(backup_interval),
@@ -1144,6 +1152,13 @@ impl ServerCluster {
 
         keyspace_id
     }
+
+    pub fn get_causal_ts_provider(&self, store_id: u64) -> Option<&Arc<CausalTsProviderImpl>> {
+        self.servers
+            .values()
+            .find(|s| s.get_store_id() == store_id)
+            .and_then(|s| s.get_causal_ts_provider())
+    }
 }
 
 impl Drop for ServerCluster {
@@ -1193,6 +1208,7 @@ pub struct ServerClusterBuilder<F> {
     pd_server_cnt: usize,
     tikv_worker_cnt: usize,
     skip_wait_pd: bool,
+    before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
 impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
@@ -1205,6 +1221,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             pd_server_cnt: 0,
             tikv_worker_cnt: 0,
             skip_wait_pd: false,
+            before_run_server: None,
         }
     }
 
@@ -1234,6 +1251,11 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
         self
     }
 
+    pub fn before_run_server(mut self, hook: impl FnMut(u16, &mut TikvServer) + 'static) -> Self {
+        self.before_run_server = Some(Box::new(hook));
+        self
+    }
+
     pub fn build(mut self) -> ServerCluster {
         let pd = self.build_pd();
         ServerCluster::new_opt(
@@ -1242,6 +1264,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             pd,
             self.memory_capacity_ratio,
             self.skip_wait_pd,
+            self.before_run_server,
         )
     }
 
@@ -1258,6 +1281,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             pd,
             self.memory_capacity_ratio,
             self.skip_wait_pd,
+            self.before_run_server.take(),
         );
         if self.tikv_worker_cnt > 0 {
             cluster.start_tikv_workers(
@@ -1297,6 +1321,8 @@ pub fn new_test_config(
     config.server.status_addr = node_status_addr(node_id);
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
+    config.server.cop_max_resp_size = ReadableSize::kb(256);
+    config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
     config.raft_store.raft_election_timeout_ticks = 10;

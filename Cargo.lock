@@ -101,6 +101,7 @@ dependencies = [
  "serde_derive",
  "serde_ignored",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1616,6 +1617,7 @@ dependencies = [
  "api_version",
  "bitflags 1.3.2",
  "causal_ts",
+ "cloud_server",
  "collections",
  "concurrency_manager",
  "criterion 0.3.6",
@@ -1624,10 +1626,10 @@ dependencies = [
  "engine_traits",
  "fail 0.5.0",
  "futures 0.3.28",
- "futures-timer",
  "getset",
  "grpcio",
  "keys",
+ "kvengine",
  "kvproto",
  "lazy_static",
  "log_wrappers",
@@ -1639,13 +1641,15 @@ dependencies = [
  "raft",
  "raftstore",
  "resolved_ts",
+ "rfstore",
  "security",
  "semver 1.0.4",
  "slog",
  "slog-global",
- "tempfile",
+ "test_cloud_server",
  "test_pd_client",
  "test_raftstore",
+ "test_rfstore",
  "test_util",
  "thiserror",
  "tikv",
@@ -1778,7 +1782,7 @@ version = "3.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea0c8bce528c4be4da13ea6fead8965e95b6073585a2f05204bd8f4119f82a65"
 dependencies = [
- "heck 0.4.0",
+ "heck 0.4.1",
  "proc-macro-error",
  "proc-macro2",
  "quote",
@@ -1817,15 +1821,30 @@ dependencies = [
 name = "cloud_encryption"
 version = "0.1.0"
 dependencies = [
+ "aliyun",
+ "aws",
+ "base64 0.13.0",
  "bytes",
+ "cloud",
+ "dashmap 5.1.0",
  "derive_more",
+ "fxhash",
  "hmac 0.10.1",
+ "kvenginepb",
+ "kvproto",
  "openssl",
+ "protobuf",
  "rand 0.8.5",
  "serde",
  "serde_derive",
  "serde_json",
  "sha2 0.9.1",
+ "slog",
+ "slog-global",
+ "strum 0.25.0",
+ "thiserror",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -1838,6 +1857,7 @@ dependencies = [
  "backup",
  "builtin_dfs",
  "bytes",
+ "causal_ts",
  "cdc",
  "chrono",
  "clap 2.34.0",
@@ -2970,11 +2990,13 @@ dependencies = [
 name = "engine_traits"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "bytes",
  "case_macros",
  "error_code",
  "fail 0.5.0",
  "file_system",
+ "futures 0.3.28",
  "kvproto",
  "log_wrappers",
  "protobuf",
@@ -3906,9 +3928,9 @@ dependencies = [
 
 [[package]]
 name = "heck"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2540771e65fc8cb83cd6e8a237f70c319bd5c29f78ed1084ba5d50eeac86f7f9"
+checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -4520,6 +4542,12 @@ dependencies = [
  "async-recursion 1.1.1",
  "async-trait",
  "aws",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-s3",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "backtrace",
  "base64 0.13.0",
  "bincode",
@@ -4546,6 +4574,7 @@ dependencies = [
  "futures 0.3.28",
  "hex 0.4.3",
  "http 0.2.9",
+ "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-tls",
@@ -4595,6 +4624,7 @@ dependencies = [
  "time 0.1.43",
  "tipb",
  "tokio",
+ "tower",
  "tracker",
  "txn_types",
  "url",
@@ -4615,7 +4645,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=f08901d17bf4e86d7a1fd0159f5fb72285f21f60#f08901d17bf4e86d7a1fd0159f5fb72285f21f60"
+source = "git+https://github.com/pingcap/kvproto.git#efd5134a6d6c7db94e5d8c4327da1b1b4c83e830"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -5091,6 +5121,7 @@ dependencies = [
  "thiserror",
  "tikv",
  "tikv_util",
+ "tokio",
 ]
 
 [[package]]
@@ -5962,6 +5993,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "prometheus",
+ "prometheus-static-metric",
  "rand 0.8.5",
  "security",
  "semver 0.10.0",
@@ -6465,7 +6497,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "119533552c9a7ffacc21e099c24a0ac8bb19c2a2a3f363de84cd9b844feab270"
 dependencies = [
  "bytes",
- "heck 0.4.0",
+ "heck 0.4.1",
  "itertools",
  "lazy_static",
  "log",
@@ -7127,6 +7159,7 @@ dependencies = [
  "bytes",
  "cdc",
  "chrono",
+ "cloud_encryption",
  "dashmap 5.1.0",
  "futures 0.3.28",
  "grpcio",
@@ -7204,23 +7237,21 @@ version = "0.0.1"
 dependencies = [
  "collections",
  "concurrency_manager",
- "crossbeam",
  "engine_rocks",
  "engine_traits",
  "fail 0.5.0",
  "futures 0.3.28",
  "grpcio",
- "hex 0.4.3",
  "kvproto",
  "lazy_static",
  "log_wrappers",
  "online_config",
- "panic_hook",
  "pd_client",
  "prometheus",
  "protobuf",
  "raft",
  "raftstore",
+ "rfstore",
  "security",
  "slog",
  "slog-global",
@@ -7331,6 +7362,7 @@ dependencies = [
  "bitflags 1.3.2",
  "byteorder",
  "bytes",
+ "cloud",
  "cloud_encryption",
  "collections",
  "concurrency_manager",
@@ -7344,6 +7376,7 @@ dependencies = [
  "engine_traits",
  "error_code",
  "fail 0.5.0",
+ "farmhash",
  "file_system",
  "fs2",
  "futures 0.3.28",
@@ -7376,7 +7409,10 @@ dependencies = [
  "slog-global",
  "slog-term",
  "sst_importer",
+ "strum 0.20.0",
+ "strum_macros 0.24.3",
  "tempfile",
+ "test_cloud_server",
  "test_pd_client",
  "test_util",
  "thiserror",
@@ -7798,6 +7834,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "scc"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46e6f046b7fef48e2660c57ed794263155d713de679057f2d0c169bfc6e756cc"
+dependencies = [
+ "sdd",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7894,6 +7939,12 @@ dependencies = [
  "ring 0.16.20",
  "untrusted 0.7.1",
 ]
+
+[[package]]
+name = "sdd"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "490dcfcbfef26be6800d11870ff2df8774fa6e86d047e3e8c8a76b25655e41ca"
 
 [[package]]
 name = "seahash"
@@ -8170,6 +8221,31 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "serial_test"
+version = "3.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b258109f244e1d6891bf1053a55d63a5cd4f8f4c30cf9a1280989f80e7a1fa9"
+dependencies = [
+ "futures 0.3.28",
+ "log",
+ "once_cell",
+ "parking_lot 0.12.0",
+ "scc",
+ "serial_test_derive",
+]
+
+[[package]]
+name = "serial_test_derive"
+version = "3.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d69265a08751de7844521fd15003ae0a888e035773ba05695c5c759a6f89eef"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.101",
 ]
 
 [[package]]
@@ -8641,7 +8717,7 @@ checksum = "bc0fba2b0cae21fc00fe6046f8baa4c7fcb49e379f0f592b04696607f69ed2e1"
 dependencies = [
  "dotenv",
  "either",
- "heck 0.4.0",
+ "heck 0.4.1",
  "once_cell",
  "proc-macro2",
  "quote",
@@ -8797,6 +8873,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "strum"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "290d54ea6f91c969195bdbcd7442c8c2a2ba87da8bf60a7ee86a235d4bc1e125"
+dependencies = [
+ "strum_macros 0.25.3",
+]
+
+[[package]]
 name = "strum_macros"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8814,11 +8899,24 @@ version = "0.24.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e385be0d24f186b4ce2f9982191e7101bb737312ad61c1f2f984f34bcf85d59"
 dependencies = [
- "heck 0.4.0",
+ "heck 0.4.1",
  "proc-macro2",
  "quote",
  "rustversion",
  "syn 1.0.107",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23dc1fa9ac9c169a78ba62f0b841814b7abae11bdd047b9c58f893439e309ea0"
+dependencies = [
+ "heck 0.4.1",
+ "proc-macro2",
+ "quote",
+ "rustversion",
+ "syn 2.0.101",
 ]
 
 [[package]]
@@ -9059,6 +9157,7 @@ dependencies = [
  "bstr",
  "builtin_dfs",
  "bytes",
+ "causal_ts",
  "chrono",
  "cloud_server",
  "cloud_worker",
@@ -9433,6 +9532,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "serial_test",
  "slog",
  "slog-global",
  "sqlx",
@@ -9995,6 +10095,7 @@ dependencies = [
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "log_wrappers",
  "panic_hook",
  "pd_client",
@@ -10035,6 +10136,7 @@ dependencies = [
  "gag",
  "grpcio",
  "http 0.2.9",
+ "hyper",
  "kvproto",
  "lazy_static",
  "libc 0.2.172",

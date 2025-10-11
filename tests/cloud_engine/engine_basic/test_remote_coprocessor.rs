@@ -2415,6 +2415,7 @@ impl<'a> DagTest<'a> {
             ia_ctx: IaCtx::Disabled,
             prepare_type: PrepareType::All,
             read_columnar: true,
+            encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
         };
 
         Self {
@@ -2629,12 +2630,13 @@ impl<'a> DagTest<'a> {
                 .unwrap();
             }
 
-            let snap = RegionSnapshot::from_snapshot(snap_access);
+            let snap = RegionSnapshot::from_snapshot(snap_access, None);
 
             tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
                 req,
                 None,
                 std::time::Duration::new(1, 0),
+                u64::MAX,
                 quota_limiter,
                 snap,
             )

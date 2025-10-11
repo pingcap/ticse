@@ -20,7 +20,7 @@ use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
-use file_system::open_direct_file;
+use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
 use kvengine::dfs::DFSConfig;
 use kvproto::raft_serverpb::{self, StoreIdent};
 use protobuf::Message;
@@ -47,6 +47,7 @@ use crate::{
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 const RAFT_INIT_LOG_INDEX: u64 = 5;
+const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -174,6 +175,9 @@ pub struct RfEngineCore {
     /// Calculated from the rlog memory limit and the WAL file size.
     pub(crate) in_mem_rlog_epoch_count: u32,
 
+    /// DFS statistics collected by DFS worker.
+    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 }
 
@@ -190,6 +194,14 @@ impl RfEngineCore {
                 "invalid config: wal_size must be non-zero".to_owned(),
             ));
         }
+
+        if cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64 {
+            return Err(Error::Other(
+                "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
+            ));
+        }
+        let rlog_file_size = cfg.rlog_file_size.0 as u32;
+
         let in_mem_rlog_epoch_count = cfg.rlog_soft_memory_limit.0.div_ceil(wal_size);
         info!(
             "rfengine in_mem_rlog_epoch_count: {}",
@@ -241,6 +253,7 @@ impl RfEngineCore {
             peer_rlog_files: peer_rlog_files.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             _lock: lock,
+            dfs_statistics: Arc::default(),
         };
         let async_offset = en.load(&manifest)?;
         {
@@ -285,6 +298,9 @@ impl RfEngineCore {
             } else {
                 None
             };
+            let compact_rate_limiter =
+                Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, false));
+            compact_rate_limiter.set_io_rate_limit(cfg.compact_bytes_per_sec.0 as usize);
             let epoch_id = en.current_epoch_id.load(Ordering::SeqCst);
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
@@ -295,9 +311,14 @@ impl RfEngineCore {
                 compacted_epoch.clone(),
                 lightweight_backup_config,
                 dfs_worker_healthy,
+                compact_rate_limiter,
                 cfg.compact_wal_sync_concurrency,
+                rlog_file_size,
                 peer_rlog_files,
             );
+            if let Some(dfs_statistic) = service_worker.dfs_statistic() {
+                en.dfs_statistics = dfs_statistic
+            }
             let join_handle = spawn_anonymous_thread_with!(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
             *guard = Some(join_handle);
@@ -365,24 +386,31 @@ impl RfEngineCore {
     /// Persists the write batch to WAL. It can be used in another thread to
     /// implement async I/O, i.e., call `apply` in the main thread and call
     /// `persist` in the I/O thread.
+    /// When the epoch is rotated, the return size would be 4096 which is not
+    /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
-        let timer = Instant::now_coarse();
+        let timer = Instant::now();
         let mut writer = self.writer.lock().unwrap();
+        let old_file_off = writer.file_off;
         let epoch_id = writer.epoch_id;
-        let (size, rotated) = writer.write_batch(&wb)?;
+        let (_, file_off, rotated) = writer.write_batch(&wb)?;
         if rotated {
             self.current_epoch_id
                 .store(writer.epoch_id, Ordering::SeqCst);
             self.task_sender
                 .send(ServiceTask::Rotate {
-                    epoch_id,
+                    epoch_id, // the epoch of the old raft log
                     cache_wb_for_compact: true,
                 })
                 .unwrap();
         }
         self.task_sender.send(ServiceTask::Write { wb }).unwrap();
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        Ok(size)
+        Ok(if rotated {
+            4096
+        } else {
+            file_off.saturating_sub(old_file_off) as usize
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -670,6 +698,16 @@ impl RfEngineCore {
         }
     }
 
+    pub fn take_dfs_stats(&self) -> EngineDfsStats {
+        let dfs = self.dfs_statistics.record_and_reset();
+        RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
+        RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
+        EngineDfsStats {
+            requests: dfs.request_count,
+            uploaded_bytes: dfs.uploaded_bytes,
+        }
+    }
+
     /// Dumps the state of the region.
     pub fn get_peer_stats(&self, peer_id: u64) -> PeerStats {
         self.peers
@@ -719,8 +757,6 @@ impl RfEngineCore {
         region_to_peer
     }
 
-    // This is used in test only.
-    #[cfg(test)]
     pub fn get_raft_entry(&self, peer_id: u64, index: u64) -> Option<Entry> {
         let peer_data_ref = self.peers.get(&peer_id)?;
         let data = peer_data_ref.read().unwrap();
@@ -745,11 +781,12 @@ impl RfEngineCore {
     pub fn fetch_raft_entries_to(
         &self,
         peer_id: u64,
-        low: u64,                // inclusive
-        high: u64,               // exclusive
-        max_size: Option<usize>, // size limit of fetched entries
+        low: u64,
+        high: u64,
+        max_size: Option<usize>,
         buf: &mut Vec<Entry>,
-    ) -> engine_traits::Result<usize> /* entry count */ {
+        context: Option<raft::GetEntriesContext>,
+    ) -> crate::Result<usize> {
         if high <= low {
             return Ok(0);
         }
@@ -757,10 +794,10 @@ impl RfEngineCore {
         let peer_data = self
             .peers
             .get(&peer_id)
-            .ok_or(engine_traits::Error::EntriesCompacted)?;
+            .ok_or(crate::Error::EntriesCompacted)?;
         let peer_data = peer_data.read().unwrap();
         if low <= peer_data.meta.truncated_idx {
-            return Err(engine_traits::Error::EntriesCompacted);
+            return Err(crate::Error::EntriesCompacted);
         }
 
         let timer = Instant::now_coarse();
@@ -777,24 +814,53 @@ impl RfEngineCore {
         // is a special case where all raft entries have been offloaded.
         let first_idx_in_mem = peer_data.raft_logs.first_index();
         let need_read_from_disk = first_idx_in_mem == 0 || low < first_idx_in_mem;
+
         if need_read_from_disk {
             info!(
                 "peer {}: fetch_raft_entries_to entries [{},{}), first_idx_in_mem: {}",
                 peer_id, low, high, first_idx_in_mem
             );
+
+            // Calculate the range that needs to be read from disk
             let (disk_fetch_low, disk_fetch_high) = if first_idx_in_mem == 0 {
                 (low, high)
             } else {
                 (low, first_idx_in_mem.min(high))
             };
+
+            // Generate read plan for the disk fetch
             let read_plan = generate_rlog_read_plan(
                 self.peer_rlog_files
                     .load()
                     .get(&peer_id)
-                    .ok_or(engine_traits::Error::EntriesUnavailable)?,
+                    .ok_or(crate::Error::EntriesUnavailable)?,
                 disk_fetch_low,
                 disk_fetch_high,
             )?;
+
+            // Check if we should handle this asynchronously
+            if let Some(ctx) = &context {
+                if ctx.can_async() {
+                    // For async requests, return detailed fetch info so the upper layer (rfstore)
+                    // can handle the async scheduling with full context information.
+                    let async_fetch_info = crate::AsyncFetchInfo {
+                        peer_id,
+                        low,
+                        high,
+                        max_size,
+                        region_id: peer_data.region_id,
+                    };
+
+                    info!(
+                        "peer {}: async read requested - {}",
+                        peer_id, async_fetch_info
+                    );
+
+                    return Err(crate::Error::AsyncFetch(async_fetch_info));
+                }
+            }
+
+            // Synchronous disk read path
             let mut expected_idx = disk_fetch_low;
             for (range, peer_file) in read_plan {
                 info!(
@@ -809,7 +875,7 @@ impl RfEngineCore {
                     range.start,
                     range.end,
                 )
-                .map_err(|_| engine_traits::Error::EntriesUnavailable)?;
+                .map_err(|_| crate::Error::EntriesUnavailable)?;
                 for entry in entries {
                     let entry = entry.to_entry();
                     debug_assert!(
@@ -846,9 +912,7 @@ impl RfEngineCore {
         if need_read_from_mem {
             let start = low.max(first_idx_in_mem);
             for i in start..high {
-                let entry = peer_data
-                    .get(i)
-                    .ok_or(engine_traits::Error::EntriesUnavailable)?;
+                let entry = peer_data.get(i).ok_or(crate::Error::EntriesUnavailable)?;
                 total_size += entry.compute_size() as usize;
                 buf.push(entry);
                 if max_size.map_or(false, |s| total_size >= s) {
@@ -1348,7 +1412,10 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
+    pub(crate) states_encoded_len: usize,
 }
+
+const ENTRY_BASE_LEN: usize = 2 /* key len */ + 4 /* value len */;
 
 impl PeerMeta {
     pub(crate) fn new(region_id: u64) -> Self {
@@ -1358,16 +1425,48 @@ impl PeerMeta {
         }
     }
 
+    pub fn set_state(&mut self, key: &[u8], val: &[u8]) {
+        self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+        let old = self
+            .states
+            .insert(Bytes::copy_from_slice(key), Bytes::copy_from_slice(val));
+        if let Some(old) = old {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn remove_state(&mut self, key: &[u8]) {
+        if let Some(old) = self.states.remove(key) {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn get_state(&self, key: &[u8]) -> Option<&[u8]> {
+        self.states.get(key).map(|v| v.chunk())
+    }
+
+    pub fn get_latest_state(&self, key_prefix: &[u8]) -> Option<&[u8]> {
+        self.states
+            .iter()
+            .rev()
+            .find(|(k, _)| k.starts_with(key_prefix))
+            .map(|(_, v)| v.chunk())
+    }
+
     pub(crate) fn merge(&mut self, other: &PeerMeta, keep_empty: bool) {
         assert_eq!(self.region_id, other.region_id);
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
         for (key, val) in &other.states {
-            if keep_empty || !val.is_empty() {
-                self.states.insert(key.clone(), val.clone());
+            let old = if keep_empty || !val.is_empty() {
+                self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+                self.states.insert(key.clone(), val.clone())
             } else {
-                self.states.remove(key);
+                self.states.remove(key)
+            };
+            if let Some(old) = old {
+                self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
             }
         }
     }
@@ -1440,13 +1539,7 @@ impl PeerData {
             );
             self.truncated_idx = truncated_index;
         }
-        for (key, val) in &batch.states {
-            if val.is_empty() {
-                self.states.remove(key.chunk());
-            } else {
-                self.states.insert(key.clone(), val.clone());
-            }
-        }
+        self.meta.merge(&batch.meta, false);
         truncated_blocks
     }
 
@@ -1534,6 +1627,14 @@ pub struct EngineStats {
     pub top_10_size_peers: Vec<PeerStats>,
 }
 
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct EngineDfsStats {
+    pub uploaded_bytes: u64,
+    pub requests: u64,
+}
+
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1577,7 +1678,6 @@ mod tests {
     };
 
     use ::test_util::eventually;
-    use engine_traits::Error as TraitError;
     use eraftpb::EntryType;
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
@@ -1850,7 +1950,7 @@ mod tests {
                 for high in low + 1..=11 {
                     assert_eq!(
                         engine
-                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf)
+                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf, None)
                             .unwrap(),
                         (high - low) as usize
                     );
@@ -1867,15 +1967,15 @@ mod tests {
         for i in 1..=10 {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf, None)
                     .unwrap(),
                 1
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
         assert!(matches!(
-            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         ));
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;
@@ -1884,7 +1984,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf, None)
                     .unwrap(),
                 i + 1
             );
@@ -1895,7 +1995,7 @@ mod tests {
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf, None)
                 .unwrap(),
             0
         );
@@ -2467,7 +2567,7 @@ mod tests {
         for (low, high) in [(100, 200), (900, 1100), (1200, 1300), (1, 2001)] {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, low, high, None, &mut buf)
+                    .fetch_raft_entries_to(1, low, high, None, &mut buf, None)
                     .unwrap(),
                 (high - low) as usize
             );
@@ -2480,15 +2580,15 @@ mod tests {
 
         // Test fetch unavailable entries.
         assert!(matches!(
-            engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         ));
 
         // Test fetch empty logs.
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf, None)
                 .unwrap(),
             0
         );
@@ -2499,7 +2599,7 @@ mod tests {
         for i in 1..=10 {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf, None)
                     .unwrap(),
                 1
             );
@@ -2516,7 +2616,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf, None)
                     .unwrap(),
                 i + 1
             );
@@ -2530,14 +2630,14 @@ mod tests {
         assert_eq!(engine.get_term(2, 500), Some(10));
         assert_eq!(engine.get_term(2, 501), None);
         assert!(matches!(
-            engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         ));
 
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(2, 1, 501, None, &mut buf)
+                .fetch_raft_entries_to(2, 1, 501, None, &mut buf, None)
                 .unwrap(),
             500
         );

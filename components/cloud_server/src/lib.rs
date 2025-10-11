@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(box_patterns)]
+#![feature(let_chains)]
 #![recursion_limit = "400"]
 #![feature(type_alias_impl_trait)]
 #![feature(impl_trait_in_assoc_type)]
@@ -25,6 +26,8 @@ pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
 mod memory;
+#[cfg(feature = "testexport")]
+pub mod mock_kv_engine;
 mod raft_client;
 mod resolve;
 pub mod status_server;

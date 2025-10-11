@@ -14,7 +14,9 @@ use std::{
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{
+    current_data_key_from_encryption_meta_bytes, EncryptionKey, EncryptionKeyManager, MasterKey,
+};
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
@@ -125,6 +127,7 @@ pub struct CompactionClient {
     pub(crate) checksum_type: ChecksumType,
     allow_fallback_local: bool,
     master_key: MasterKey,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     local_dir: PathBuf,
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
@@ -139,6 +142,7 @@ impl CompactionClient {
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
         master_key: MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
         security_mgr: Arc<SecurityManager>,
         local_dir: PathBuf,
         for_restore: bool,
@@ -156,6 +160,7 @@ impl CompactionClient {
             allow_fallback_local,
             id_allocator,
             master_key,
+            encryption_key_manager,
             local_dir,
             for_restore,
         }
@@ -233,14 +238,22 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
-        let encryption_key = if req.exported_encryption_key.is_empty() {
-            None
-        } else {
+        let encryption_key = if !req.exported_encryption_meta.is_empty() {
+            Some(
+                current_data_key_from_encryption_meta_bytes(
+                    self.encryption_key_manager.clone(),
+                    &req.exported_encryption_meta,
+                )
+                .unwrap(),
+            )
+        } else if !req.exported_encryption_key.is_empty() {
             Some(
                 self.master_key
                     .decrypt_encryption_key(&req.exported_encryption_key)
                     .unwrap(),
             )
+        } else {
+            None
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),
@@ -379,6 +392,7 @@ pub struct CompactionRequest {
     #[serde(rename = "safe-ts")]
     pub gc_safe_point: u64,
     pub exported_encryption_key: Vec<u8>,
+    pub exported_encryption_meta: Vec<u8>,
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
@@ -527,6 +541,25 @@ pub enum CompactionType {
     VectorIndex(VectorIndexUpdate),
 }
 
+/// A safe wrapper to allocate file ids and assign the allocated ids
+/// to the given request.
+macro_rules! try_set_alloc_ids_for_request {
+    ($req:expr, $allocator:expr, $cur_num_files:expr, $num_files_at_most:expr) => {
+        match $allocator
+            .alloc_id_async($num_files_at_most * 2 + 16 + $cur_num_files)
+            .await
+        {
+            Err(e) => {
+                // Failed to allocate ids for new files, return errors directly.
+                return Some(Err(e));
+            }
+            Ok(ids) => {
+                $req.file_ids = ids;
+            }
+        }
+    };
+}
+
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
@@ -652,24 +685,15 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn set_alloc_ids_for_request(
-        &self,
-        req: &mut CompactionRequest,
-        cur_num_files: usize,
-        num_files_at_most: usize,
-    ) {
-        let ids = self
-            .id_allocator
-            .alloc_id_async(num_files_at_most * 2 + 16 + cur_num_files)
-            .await
-            .unwrap();
-        req.file_ids = ids;
-    }
-
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
         let exported_encryption_key = shard
             .properties
             .get(ENCRYPTION_KEY)
+            .unwrap_or_default()
+            .to_vec();
+        let exported_encryption_meta = shard
+            .properties
+            .get(ENCRYPTION_META_KEY)
             .unwrap_or_default()
             .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
@@ -680,6 +704,7 @@ impl Engine {
             shard.range.clone(),
             inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -689,6 +714,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = meta
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         self.new_compact_request(
             meta.engine_id,
             meta.id,
@@ -696,6 +726,7 @@ impl Engine {
             meta.range.clone(),
             meta.inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -707,6 +738,7 @@ impl Engine {
         range: ShardRange,
         inner_key_off: usize,
         exported_encryption_key: Vec<u8>,
+        exported_encryption_meta: Vec<u8>,
     ) -> CompactionRequest {
         CompactionRequest {
             engine_id,
@@ -720,6 +752,7 @@ impl Engine {
             compactor_version: self.opts.compaction_request_version,
             gc_safe_point: self.get_gc_safe_point(range.keyspace_id).into_inner(),
             exported_encryption_key,
+            exported_encryption_meta,
             input_size: 0,
         }
     }
@@ -827,8 +860,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len())
-                .await
-                .unwrap();
+                .await?;
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
             let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -916,8 +948,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len())
-                .await
-                .unwrap();
+                .await?;
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -1023,8 +1054,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len())
-                .await
-                .unwrap();
+                .await?;
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
@@ -1111,11 +1141,7 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_meta(meta);
-            req.file_ids = self
-                .id_allocator
-                .alloc_id_async(over_bounds.len())
-                .await
-                .unwrap();
+            req.file_ids = self.id_allocator.alloc_id_async(over_bounds.len()).await?;
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: over_bounds,
                 col_file_ids: col_over_bounds,
@@ -1259,12 +1285,12 @@ impl Engine {
             / bt_config.map_or(sst_config.max_table_size, |c| {
                 std::cmp::min(c.max_blob_table_size, sst_config.max_table_size)
             });
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l0_tbls.len() + multi_cfs_l1_tbls.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let l0_compaction = L0Compaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls,
@@ -1482,12 +1508,12 @@ impl Engine {
         let mut req = self.new_compact_request_with_shard(shard);
         let sst_config = self.opts.table_builder_options;
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_table_size;
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             upper_level_table_ids.len() + lower_level_table_ids.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
             level,
@@ -1586,12 +1612,12 @@ impl Engine {
                 bt_config.map_or(usize::MAX, |bt_config| bt_config.max_blob_table_size),
                 sst_config.max_table_size,
             );
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let major_compaction = MajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
@@ -1680,8 +1706,7 @@ impl Engine {
         shard.record_max_used_gc_safe_point(columnar_compaction.gc_safe_point.into());
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
-        self.set_alloc_ids_for_request(&mut req, num_l0s, num_l0s)
-            .await;
+        try_set_alloc_ids_for_request!(&mut req, self.id_allocator, num_l0s, num_l0s);
         info!(
             "{} start covert L0 to columnar, num_l0s {}, total size {}",
             tag, num_l0s, total_size
@@ -1803,12 +1828,12 @@ impl Engine {
         total_size += blob_tbls.iter().map(|t| t.size()).sum::<u64>();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let major_compaction = ColumnarMajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -1877,8 +1902,12 @@ impl Engine {
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files)
-            .await;
+        try_set_alloc_ids_for_request!(
+            &mut req,
+            self.id_allocator,
+            l0_tbl_ids.len(),
+            estimated_num_files
+        );
         let col_compaction = ColumnarCompaction {
             level: 0,
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
@@ -1961,12 +1990,12 @@ impl Engine {
 
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l1_tbl_ids.len() + l2_tbl_ids.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         let columnar_compaction = ColumnarCompaction {
             level,
@@ -2248,6 +2277,7 @@ fn load_table_files_from_local(
             FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
             FileType::VectorIndex => new_vector_index_filename(id),
             FileType::Blob => new_blob_filename(id),
+            FileType::EncryptionDict => new_encryption_dict_filename(id),
         };
         let file_path = local_dir.join(file_name);
         match LocalFile::open(id, file_path.as_path(), false) {
@@ -2368,6 +2398,7 @@ pub async fn handle_remote_compaction(
     id_allocator: Arc<dyn IdAllocator>,
     master_key: MasterKey,
     memory_limiter: MemoryLimiter,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
         warn!(
@@ -2402,14 +2433,22 @@ pub async fn handle_remote_compaction(
         }
     };
 
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
-    } else {
+    let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        Some(
+            current_data_key_from_encryption_meta_bytes(
+                encryption_key_manager,
+                &comp_req.exported_encryption_meta,
+            )
+            .unwrap(),
+        )
+    } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)
                 .unwrap(),
         )
+    } else {
+        None
     };
     let ctx = CompactionCtx {
         req: Arc::new(comp_req),
@@ -3724,7 +3763,7 @@ async fn compact_for_cf(
                     // If the encryption ver is changed, we should decrypt the blob value and
                     // encrypt with the new encryption ver.
                     let need_re_encrypt = if let Some(encryption_key) = &ctx.encryption_key {
-                        blob_table.encryption_ver != encryption_key.current_ver
+                        blob_table.encryption_ver != encryption_key.encryption_header()
                     } else {
                         false
                     };

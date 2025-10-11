@@ -232,6 +232,10 @@ impl ShardMeta {
         self.properties.get(key)
     }
 
+    pub fn get_properties_pb(&self) -> kvenginepb::Properties {
+        self.properties.clone().to_pb(self.id)
+    }
+
     pub fn set_property(&mut self, key: &str, value: &[u8]) {
         self.properties.set(key, value);
     }
@@ -915,6 +919,10 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
+            if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
+                new_shards.push(meta);
+                continue;
+            }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(meta.data_bound());
             let columnar_table_ids: Vec<_> = old
                 .columnar_table_ids
@@ -933,6 +941,9 @@ impl ShardMeta {
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
+            if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
+                continue;
+            }
             let new_shard_bound = new_shard.range.data_bound();
             for (fid, fm) in &old.files {
                 if new_shard_bound.overlap_bound(fm.data_bound()) {
@@ -1071,6 +1082,7 @@ impl ShardMeta {
                     snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
+                FileType::EncryptionDict => {}
             }
         }
         cs.set_snapshot(snap);
@@ -1166,6 +1178,7 @@ impl ShardMeta {
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
+            self.del_property(ENCRYPTION_META_KEY);
         }
 
         let (clear_source, clear_target) =

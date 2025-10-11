@@ -68,6 +68,7 @@ pub struct MergedEngineContext {
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
     pub security_config: Arc<SecurityConfig>,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -213,7 +214,13 @@ impl MergedEngine {
             if region_id == 0 {
                 continue;
             }
-            let processor = Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key);
+            let processor = Preprocessor::new(
+                &raft,
+                merged_store_id,
+                region_id,
+                &ctx.master_key,
+                ctx.encryption_key_manager.clone(),
+            );
             preprocessors.insert(region_id, processor);
         }
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -358,6 +365,7 @@ impl MergedEngine {
                         high_idx,
                         None,
                         &mut entry_buf,
+                        None,
                     ) {
                         panic!(
                             "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
@@ -402,9 +410,14 @@ impl MergedEngine {
                 let mut entry_buf = Vec::new();
                 let low_idx = merged_commit_index.max(truncated_index) + 1;
                 let high_idx = commit + 1;
-                if let Err(err) =
-                    origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entry_buf)
-                {
+                if let Err(err) = origin.fetch_raft_entries_to(
+                    peer_id,
+                    low_idx,
+                    high_idx,
+                    None,
+                    &mut entry_buf,
+                    None,
+                ) {
                     panic!(
                         "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
                         region_id, low_idx, high_idx, err
@@ -495,6 +508,7 @@ impl MergedEngine {
             complete_wal_chunks: false,
             full_restore: false,
             fetch_wal_timeout: ctx.config.timeout_fetch_wal.0,
+            tmp_path: None,
         };
         let tag = &format!("merged_{}", store_id);
         replay_wal_logs_from_backup(tag, &ctx, rlog_files.snap_epoch)?;
@@ -608,7 +622,8 @@ impl MergedEngine {
             return Err(Error::StoreProgressNotFound(store_id));
         };
         let new_offset = cur_offset + data.len() as u64;
-        let mut wal_iterator = WalIterator::new_from_chunks(data, epoch_id, offset);
+        let chunks_reader = Some(Box::new(data.reader()) as Box<dyn std::io::Read>);
+        let mut wal_iterator = WalIterator::new_from_chunks(chunks_reader, epoch_id, offset);
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
@@ -766,6 +781,7 @@ impl MergedEngine {
                     ctx.store_id,
                     updated_region,
                     &self.ctx.master_key,
+                    self.ctx.encryption_key_manager.clone(),
                 )
             });
             let mut preprocessor_ref = preprocessor.as_ref();

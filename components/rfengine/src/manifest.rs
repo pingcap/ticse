@@ -198,12 +198,9 @@ impl Manifest {
             }
             for state_pb in peer_meta_pb.get_states() {
                 if state_pb.value.is_empty() {
-                    peer_meta.states.remove(state_pb.get_key());
+                    peer_meta.remove_state(state_pb.get_key());
                 } else {
-                    peer_meta.states.insert(
-                        state_pb.get_key().to_vec().into(),
-                        state_pb.get_value().to_vec().into(),
-                    );
+                    peer_meta.set_state(state_pb.get_key(), state_pb.get_value());
                 }
             }
             for file in peer_meta_pb.get_files() {
@@ -354,7 +351,7 @@ pub(crate) fn generate_rlog_read_plan(
     rlog_files: &VecDeque<PeerFile>,
     low: u64,  // inclusive
     high: u64, // exclusive
-) -> engine_traits::Result<Vec<(EntryRange, PeerFile)>> {
+) -> crate::Result<Vec<(EntryRange, PeerFile)>> {
     let ranges = range_to_rlog_mapping(rlog_files);
     let mut plan = vec![];
     let mut current = low;
@@ -364,7 +361,7 @@ pub(crate) fn generate_rlog_read_plan(
         }
 
         if range.start > current {
-            return Err(engine_traits::Error::EntriesUnavailable); // unexpected gap
+            return Err(crate::Error::EntriesUnavailable); // unexpected gap
         }
 
         // At this point, we know: range.start <= current <= range.end
@@ -375,7 +372,7 @@ pub(crate) fn generate_rlog_read_plan(
             return Ok(plan);
         }
     }
-    Err(engine_traits::Error::EntriesUnavailable)
+    Err(crate::Error::EntriesUnavailable)
 }
 
 /// Builds a mapping of non-overlapping, continuous entry ranges to their
