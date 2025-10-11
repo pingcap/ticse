@@ -48,7 +48,7 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 //    "/pd/$cluster_id/tso/keyspace_groups/membership/"
 // 6. resource group information: "resource_group/" (Note: no leading slash)
 // 7. tidb worker keys: "/tidb/remote/worker/"
-const PD_KEY_SPACE_META_PATH: [(&str, bool); 6] = [
+const PD_KEY_SPACE_META_PATH: [(&str, bool); 7] = [
     ("keyspaces/", true),
     ("region_label/keyspaces/", true),
     ("rules/", true),
