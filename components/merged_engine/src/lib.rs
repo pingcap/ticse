@@ -1265,7 +1265,6 @@ impl MergedEngine {
     fn remove_dependents(&mut self, ctx: &mut SyncRegionsContext<'_>) {
         for (parent_id, dependent_id) in ctx.remove_dependents.drain(..) {
             self.raft.remove_dependent(parent_id, dependent_id);
-            // Send and handle StoreMsg::DependentsEmpty ?
         }
     }
 
@@ -1286,10 +1285,6 @@ impl MergedEngine {
             {
                 if let Some(preprocessor) = self.preprocessors.get_mut(&region_id) {
                     if let Some(shard_meta) = preprocessor.as_ref().shard_meta {
-                        if shard_meta.parent.is_some() {
-                            // Merge does not add dependents.
-                            continue;
-                        }
                         if shard_meta.data_sequence < progress.truncated_index {
                             shard_meta.data_sequence = progress.truncated_index;
                             write_engine_meta(raft_wb, region_id, shard_meta);
