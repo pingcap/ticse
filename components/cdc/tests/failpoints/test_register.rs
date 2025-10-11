@@ -8,7 +8,6 @@ use kvproto::{cdcpb::*, kvrpcpb::*, metapb::RegionEpoch};
 use pd_client::PdClient;
 use raft::StateRole;
 use raftstore::coprocessor::{ObserverContext, RoleChange, RoleObserver};
-
 use test_raftstore::sleep_ms;
 
 use crate::{new_event_feed, TestSuite};
