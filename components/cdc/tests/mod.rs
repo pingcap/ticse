@@ -553,13 +553,15 @@ impl TestCluster {
             TestCluster::CloudEngine { server: c, .. } => {
                 let pd = c.get_pd_client();
                 pd.merge_region(source, target);
-                loop {
+                for _ in 0..30 {
                     let region = block_on(pd.get_region_by_id(source)).unwrap();
                     if region.is_none() {
-                        break;
+                        return;
                     }
                     sleep_ms(100);
                 }
+                let region = block_on(pd.get_region_by_id(source)).unwrap();
+                panic!("taking too long to merge {source} to {target}; source = {region:?}")
             }
         }
     }
