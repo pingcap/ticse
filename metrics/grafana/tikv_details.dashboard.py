@@ -5044,6 +5044,14 @@ def KvEngine() -> RowPanel:
                     ),
                     target(
                         expr=expr_max(
+                            "kv_engine_dfs_load_memory_usage_bytes",
+                            by_labels=[],  # instance-level
+                        ),
+                        legend_format="dfs_load",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
                             "kv_engine_ia_manager_segments_memory_size",
                             by_labels=[],  # override default by instance.
                         ),

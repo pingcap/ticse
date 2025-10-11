@@ -7,10 +7,13 @@ use std::{
 };
 
 use prometheus::IntGauge;
-use tikv_util::time::{Instant, Limiter};
+use tikv_util::{
+    memory::MemoryLimiter,
+    time::{Instant, Limiter},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{metrics::ENGINE_THROTTLE_ACTION_COUNTER, KvEngineConfig, ShardTag};
+use crate::{metrics::ENGINE_THROTTLE_ACTION_COUNTER, KvEngineConfig, Options, ShardTag};
 
 /// All members are in bytes.
 #[derive(Clone, Default, Debug)]
@@ -240,20 +243,51 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
 #[derive(Clone)]
 pub(crate) struct DfsLoadLimiter {
     semaphore: Arc<Semaphore>,
+    memory_limiter: MemoryLimiter,
 }
 
 impl DfsLoadLimiter {
-    pub(crate) fn new(cfg: &KvEngineConfig) -> DfsLoadLimiter {
+    pub(crate) fn new(cfg: &KvEngineConfig, opts: &Options) -> DfsLoadLimiter {
         let num_cores = tikv_util::sys::SysQuota::cpu_cores_quota();
         let global_concurrency = (num_cores.max(1.0) as usize) * cfg.dfs_load_concurrency_per_core;
         let semaphore = Arc::new(Semaphore::new(global_concurrency));
-        Self { semaphore }
+        let memory_limiter = MemoryLimiter::new(
+            opts.dfs_load_memory_limit,
+            Some(crate::metrics::ENGINE_DFS_LOAD_MEMORY_USAGE.clone()),
+        );
+        Self {
+            semaphore,
+            memory_limiter,
+        }
     }
 
     pub(crate) async fn acquire_permit(&self) -> OwnedSemaphorePermit {
         let global_semaphore = self.semaphore.clone();
         // We never close the semaphore, so it is safe to unwrap.
         global_semaphore.acquire_owned().await.unwrap()
+    }
+
+    /// Acquire memory for loading a file of specified size, waiting until
+    /// memory is available. This will block indefinitely until enough
+    /// memory is released by other operations. For critical operations like
+    /// file loading, we must wait until memory is available.
+    pub(crate) async fn acquire_memory_blocking(
+        &self,
+        file_size: u64,
+    ) -> tikv_util::memory::MemoryLimiterGuard {
+        loop {
+            match self.memory_limiter.acquire(file_size) {
+                Ok(guard) => return guard,
+                Err(exceeded) => {
+                    info!("waiting for memory to be available"; 
+                        "file_size" => file_size, 
+                        "exceeded" => exceeded);
+
+                    // Wait a bit before retrying - file loading is critical, so we must wait
+                    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
     }
 }
 
