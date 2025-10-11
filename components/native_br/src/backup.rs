@@ -49,7 +49,7 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 // 6. resource group information: "resource_group/" (Note: no leading slash)
 // 7. tidb worker keys: "/tidb/remote/worker/"
 const PD_KEY_SPACE_META_PATH: [(&str, bool); 6] = [
-    ("keyspaces/",true),
+    ("keyspaces/", true),
     ("region_label/keyspaces/", true),
     ("rules/", true),
     ("rule_group/", true),
