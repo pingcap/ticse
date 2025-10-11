@@ -48,6 +48,16 @@ const AWS_DOMAIN_STRING: &str = "amazonaws";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
 
+macro_rules! try_join {
+    ($expr:expr) => {{
+        match $expr {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => panic!("task panic: {}", e),
+            Err(e) => return Err(e.to_string()),
+        }
+    }};
+}
+
 #[derive(Clone)]
 pub struct S3Fs {
     core: Arc<S3FsCore>,
@@ -1026,7 +1036,7 @@ impl ObjectStorage for S3Fs {
         runtime.block_on(async move {
             let mut objects: Vec<(String, Bytes)> = vec![];
             while let Some(res) = join_set.join_next().await {
-                objects.push(res.expect("task panic")?);
+                objects.push(try_join!(res)?);
             }
             Ok(objects)
         })

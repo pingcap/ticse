@@ -26,6 +26,17 @@ macro_rules! box_try {
     }};
 }
 
+#[macro_export]
+macro_rules! box_try_join {
+    ($expr:expr) => {{
+        match $expr {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => panic!("task panic: {}", e),
+            Err(e) => return Err($crate::box_err!(e)),
+        }
+    }};
+}
+
 /// Logs slow operations by `warn!`.
 /// The final log level depends on the given `cost` and `slow_log_threshold`
 #[macro_export]
