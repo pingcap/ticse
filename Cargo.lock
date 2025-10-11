@@ -9410,6 +9410,7 @@ dependencies = [
  "async-trait",
  "batch-system",
  "bincode",
+ "builtin_dfs",
  "byteorder",
  "bytes",
  "causal_ts",

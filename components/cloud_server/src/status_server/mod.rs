@@ -39,6 +39,7 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
+    table::file::File,
     util::new_table_create_pb,
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
@@ -1388,6 +1389,39 @@ impl StatusServer {
         u64::from_str(last).ok()
     }
 
+    // Helper function to handle lightweight file metadata queries
+    // (check_exists_only, size_only)
+    async fn handle_lightweight_file_query<T, F>(
+        id: u64,
+        file_type: FileType,
+        ctx: &StatusContext,
+        operation: F,
+        success_response: impl FnOnce(T) -> Response<Body>,
+        error_msg: &'static str,
+    ) -> hyper::Result<Response<Body>>
+    where
+        T: Send + 'static,
+        F: FnOnce(kvengine::Engine, u64, FileType) -> kvengine::Result<T> + Send + 'static,
+    {
+        let (callback, future) = paired_future_callback();
+        let kvengine = ctx.kvengine.clone();
+        spawn_anonymous_thread_with!(move || {
+            let res = operation(kvengine, id, file_type);
+            callback(res)
+        });
+        let res = future.await.unwrap();
+        Ok(match res {
+            Ok(result) => success_response(result),
+            Err(kvengine::Error::Io { err, .. }) if err.kind() == std::io::ErrorKind::NotFound => {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            Err(e) => {
+                error!("{}: {:?}", error_msg, e);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, error_msg)
+            }
+        })
+    }
+
     fn get_dfs_read_args(
         req: &Request<Body>,
     ) -> (
@@ -1395,11 +1429,13 @@ impl StatusServer {
         u64,         // start_off
         Option<u64>, // end_off
         bool,        // check_exists_only
+        bool,        // size_only
     ) {
         let mut file_type: Option<FileType> = None;
         let mut start_off: Option<u64> = None;
         let mut end_off: Option<u64> = None;
         let mut check_exists_only: Option<bool> = None;
+        let mut size_only: Option<bool> = None;
         if let Some(query) = req.uri().query() {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1415,12 +1451,16 @@ impl StatusServer {
             check_exists_only = query_pairs
                 .get("check_exists_only")
                 .and_then(|s| s.parse::<bool>().ok());
+            size_only = query_pairs
+                .get("size_only")
+                .and_then(|s| s.parse::<bool>().ok());
         }
         (
             file_type.unwrap_or(FileType::Sst),
             start_off.unwrap_or_default(),
             end_off,
             check_exists_only.unwrap_or(false),
+            size_only.unwrap_or(false),
         )
     }
 
@@ -1435,34 +1475,51 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
         }
         let id = id_opt.unwrap();
-        let (file_type, start_off, end_off, check_exists_only) = Self::get_dfs_read_args(&req);
+        let (file_type, start_off, end_off, check_exists_only, size_only) =
+            Self::get_dfs_read_args(&req);
 
         if check_exists_only {
-            let (callback, future) = paired_future_callback();
-            let kvengine = ctx.kvengine.clone();
-            spawn_anonymous_thread_with!(move || {
-                let res = match file_type {
+            return Self::handle_lightweight_file_query(
+                id,
+                file_type,
+                ctx,
+                |kvengine, id, file_type| match file_type {
                     FileType::TxnChunk => kvengine
                         .get_txn_chunk_manager()
                         .read_local_chunk(id)
                         .map(|_| ()),
                     _ => kvengine.open_local_file(id, file_type).map(|_| ()),
-                };
-                callback(res)
-            });
-            let res = future.await.unwrap();
-            return Ok(match res {
-                Ok(_) => make_response(StatusCode::OK, ""),
-                Err(kvengine::Error::Io { err, .. })
-                    if err.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    make_response(StatusCode::NOT_FOUND, "")
-                }
-                Err(_) => make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Error checking file existence",
-                ),
-            });
+                },
+                |_| make_response(StatusCode::OK, ""),
+                "Error checking file existence",
+            )
+            .await;
+        }
+        if size_only {
+            return Self::handle_lightweight_file_query(
+                id,
+                file_type,
+                ctx,
+                |kvengine, id, file_type| match file_type {
+                    FileType::TxnChunk => kvengine
+                        .get_txn_chunk_manager()
+                        .read_local_chunk(id)
+                        .map(|chunk| chunk.len() as u64),
+                    _ => kvengine
+                        .open_local_file(id, file_type)
+                        .map(|file| file.size()),
+                },
+                |size| {
+                    // Return file size as plain text in response body
+                    let size_str = size.to_string();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(size_str))
+                        .unwrap()
+                },
+                "Error getting file size",
+            )
+            .await;
         }
         let handle_res = tokio::runtime::Handle::try_current();
         if let Err(handle_err) = handle_res {
