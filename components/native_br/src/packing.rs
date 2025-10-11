@@ -455,7 +455,7 @@ impl MigratePackEnv {
 pub struct RestorePackEnv<'a> {
     pub dfs: Arc<S3Fs>,
     pub pd_client: Arc<dyn PdClient>,
-    pub pd_control: PdControl,
+    pub pd_control: Option<PdControl>,
     pub target_keyspace: u32,
     pub reporter: &'a dyn ReportRestoreStepTrait,
     pub restore_config: RestoreConfig,

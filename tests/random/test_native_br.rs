@@ -37,7 +37,7 @@ const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
-    pd_control: PdControl,
+    pd_control: Option<PdControl>,
     runtime: &Runtime,
     config: RestoreConfig,
     keyspace: u32,
@@ -180,7 +180,7 @@ pub(crate) fn check_br() {
 
 pub(crate) fn spawn_restore_keyspace(
     pd_client: Arc<TestPdClient>,
-    pd_control: PdControl,
+    pd_control: Option<PdControl>,
     mut client: ClusterKeyspaceClient,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
