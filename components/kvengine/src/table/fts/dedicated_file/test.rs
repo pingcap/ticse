@@ -18,7 +18,7 @@ use crate::{
 };
 
 #[cfg(test)]
-impl EDedicatedFile<()> {
+impl DedicatedFile<(), ()> {
     #[cfg(test)]
     pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, EDedicatedFile<()>)> {
         let tester = IaFileTester::default();
@@ -54,7 +54,7 @@ impl EDedicatedFile<()> {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 // Insert multiple handles so that DedicatedFile has multiple handle blocks,
 // verify the count of handle_index_block_offset.
 async fn test_finish_handle_block() -> Result<()> {
@@ -75,7 +75,7 @@ async fn test_finish_handle_block() -> Result<()> {
     let tantivy_files = BTreeMap::new();
     builder.finish(tantivy_files)?;
 
-    let (_g, dedicated_file) = EDedicatedFile::from_buffer(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
     // Extract IntPk variant
     let dedicated_file = match dedicated_file {
@@ -155,7 +155,7 @@ async fn test_finish_handle_block() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_int_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
@@ -170,7 +170,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
     let tantivy_files = BTreeMap::new();
     builder.finish(tantivy_files)?;
 
-    let (_g, dedicated_file) = EDedicatedFile::from_buffer(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
     // Extract IntPk variant
     let dedicated_file = match dedicated_file {
@@ -186,7 +186,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_common_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
@@ -202,7 +202,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
     let tantivy_files = BTreeMap::new();
     builder.finish(tantivy_files)?;
 
-    let (_g, dedicated_file) = EDedicatedFile::from_buffer(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
     // Extract CommonPk variant
     let dedicated_file = match dedicated_file {
@@ -218,7 +218,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<()> {
     let mut buffer = Vec::new();
     let options = builder::DedicatedFileBuilderOptions::default();
@@ -235,7 +235,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
     let tantivy_files = BTreeMap::new();
     builder.finish(tantivy_files)?;
 
-    let (_g, dedicated_file) = EDedicatedFile::from_buffer(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
     // Extract IntPk variant
     let dedicated_file = match dedicated_file {
@@ -282,7 +282,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_handle_block_checksum_corruption() -> Result<()> {
     // This test verifies checksum mechanism and data integrity checks
     // Build a valid DedicatedFile with checksum enabled
@@ -307,7 +307,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         corrupted_buffer[20] ^= 0xFF;
 
         // DedicatedFile::new() should succeed because metadata and footer are intact
-        let (_g, dedicated_file) = EDedicatedFile::from_buffer(&corrupted_buffer).await?;
+        let (_g, dedicated_file) = DedicatedFile::from_buffer(&corrupted_buffer).await?;
 
         // Extract IntPk variant
         let dedicated_file = match dedicated_file {
@@ -327,7 +327,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_footer_marshal_unmarshal_with_checksum() {
     let mut f = DedicatedFileFooter::new();
     f.checksum_type = ChecksumType::Crc32c;
@@ -366,7 +366,7 @@ async fn test_footer_marshal_unmarshal_with_checksum() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_last_int_handle_block_access() -> Result<()> {
     // This test specifically targets the bug where accessing the last handle block
     // would cause an out-of-bounds error due to incorrect N vs N+1 offset array
@@ -388,7 +388,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     builder.finish(tantivy_files)?;
 
     // Create IaFile from buffer using the same pattern as other tests
-    let (_g, dedicated_file) = EDedicatedFile::from_buffer_with_cache(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
     // Extract IntPk variant
     let dedicated_file = match dedicated_file {
@@ -436,7 +436,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_last_common_handle_block_access() -> Result<()> {
     // This test specifically targets the bug where accessing the last handle block
     // would cause an out-of-bounds error due to incorrect N vs N+1 offset array
@@ -465,7 +465,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     builder.finish(tantivy_files)?;
 
     // Create IaFile from buffer using the same pattern as other tests
-    let (_g, dedicated_file) = EDedicatedFile::from_buffer_with_cache(&buffer).await?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
     // Extract CommonPk variant
     let dedicated_file = match dedicated_file {
@@ -509,7 +509,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     // dedicated_file_1
     let mut buffer = Vec::new();

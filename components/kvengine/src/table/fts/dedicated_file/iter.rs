@@ -176,7 +176,7 @@ mod tests {
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
 
-        let (_g, dedicated_file) = EDedicatedFile::from_buffer(&buffer).await?;
+        let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
         // Test the iterator - extract IntPk variant
         let dedicated_file = match dedicated_file {
@@ -245,7 +245,7 @@ mod tests {
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
 
-        let (_g, dedicated_file) = EDedicatedFile::from_buffer(&buffer).await?;
+        let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
         // Test the iterator - extract CommonPk variant
         let dedicated_file = match dedicated_file {
@@ -303,7 +303,7 @@ mod tests {
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
 
-        let (_g, dedicated_file) = EDedicatedFile::from_buffer(&buffer).await?;
+        let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
         // Test the iterator - extract IntPk variant
         let dedicated_file = match dedicated_file {
