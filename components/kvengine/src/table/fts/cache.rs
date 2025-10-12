@@ -1,31 +1,34 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{any::Any, mem::size_of, sync::Arc};
 
 use anyhow::Result;
 use futures::Future;
 use tikv_util::sys::SysQuota;
 
-use crate::table::fts::HandleBlockAccessor;
+use crate::table::fts::{HBlockAccessor, IntPk};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
-pub struct HandleBlockCacheKey {
+pub struct HBlockCacheKey {
     file_id: u64,
     block_idx: usize,
 }
 
-impl HandleBlockCacheKey {
+impl HBlockCacheKey {
     pub fn new(file_id: u64, block_idx: usize) -> Self {
         Self { file_id, block_idx }
     }
 }
 
-#[derive(Clone)]
-pub struct HandleBlockWeighter;
+const CACHE_ENTRY_SIZE: usize = size_of::<HBlockCacheKey>() + size_of::<HBlockAccessor<IntPk>>();
 
-impl quick_cache::Weighter<HandleBlockCacheKey, Arc<HandleBlockAccessor>> for HandleBlockWeighter {
-    fn weight(&self, _key: &HandleBlockCacheKey, _val: &Arc<HandleBlockAccessor>) -> u64 {
-        std::mem::size_of::<HandleBlockCacheKey>() as u64
+#[derive(Clone)]
+pub struct HBlockWeighter;
+
+impl quick_cache::Weighter<HBlockCacheKey, Arc<dyn Any + Send + Sync>> for HBlockWeighter {
+    #[inline]
+    fn weight(&self, _key: &HBlockCacheKey, _val: &Arc<dyn Any + Send + Sync>) -> u64 {
+        CACHE_ENTRY_SIZE as u64
     }
 }
 
@@ -38,20 +41,14 @@ pub enum CacheType {
 }
 
 #[derive(Clone)]
-pub enum HandleBlockCache {
+pub enum HBlockCache {
     Quick(
-        Arc<
-            quick_cache::sync::Cache<
-                HandleBlockCacheKey,
-                Arc<HandleBlockAccessor>,
-                HandleBlockWeighter,
-            >,
-        >,
+        Arc<quick_cache::sync::Cache<HBlockCacheKey, Arc<dyn Any + Send + Sync>, HBlockWeighter>>,
     ),
     None,
 }
 
-impl HandleBlockCache {
+impl HBlockCache {
     /// Creates a new HandleBlockCache with the specified type and capacity.
     ///
     /// # Arguments
@@ -64,7 +61,7 @@ impl HandleBlockCache {
     /// parameters.
     pub fn new(tp: CacheType, max_capacity_bytes: u64) -> Self {
         if max_capacity_bytes == 0 {
-            return HandleBlockCache::None;
+            return HBlockCache::None;
         }
         // HANDLE_BLOCK_CACHE_SHARDS_PER_CORE determines the number of shards in the
         // cache. The total number of shards is `num_cpu_cores *
@@ -72,9 +69,9 @@ impl HandleBlockCache {
         // contention in highly concurrent scenarios, prioritizing throughput
         // and scalability. 64 is a heuristic power-of-two value large enough to
         // effectively minimize contention.
-        const HANDLE_BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
+        const HBLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
         let cache_shards =
-            (SysQuota::cpu_cores_quota() as usize).max(1) * HANDLE_BLOCK_CACHE_SHARDS_PER_CORE;
+            (SysQuota::cpu_cores_quota() as usize).max(1) * HBLOCK_CACHE_SHARDS_PER_CORE;
 
         match tp {
             CacheType::Quick => {
@@ -86,8 +83,7 @@ impl HandleBlockCache {
                 // `HandleBlockWeighter`. The weighter only considers the size of the key,
                 // because the value (`HandleBlockAccessor`) refers to mmapped data, whose
                 // memory is not managed by the cache.
-                let estimated_items_capacity =
-                    max_capacity_bytes as usize / std::mem::size_of::<HandleBlockCacheKey>();
+                let estimated_items_capacity = max_capacity_bytes as usize / CACHE_ENTRY_SIZE;
 
                 let opts = quick_cache::OptionsBuilder::new()
                     .shards(cache_shards)
@@ -97,7 +93,7 @@ impl HandleBlockCache {
                     .unwrap();
                 let cache = quick_cache::sync::Cache::with_options(
                     opts,
-                    HandleBlockWeighter,
+                    HBlockWeighter,
                     quick_cache::DefaultHashBuilder::default(),
                     quick_cache::sync::DefaultLifecycle::default(),
                 );
@@ -107,7 +103,7 @@ impl HandleBlockCache {
         }
     }
 
-    pub fn get(&self, key: &HandleBlockCacheKey) -> Option<Arc<HandleBlockAccessor>> {
+    pub fn get(&self, key: &HBlockCacheKey) -> Option<Arc<dyn Any + Send + Sync>> {
         match self {
             Self::Quick(cache) => cache.get(key),
             Self::None => None,
@@ -116,9 +112,9 @@ impl HandleBlockCache {
 
     pub async fn try_get_with_async(
         &self,
-        key: HandleBlockCacheKey,
-        init: impl Future<Output = Result<Arc<HandleBlockAccessor>>>,
-    ) -> Result<Arc<HandleBlockAccessor>> {
+        key: HBlockCacheKey,
+        init: impl Future<Output = Result<Arc<dyn Any + Send + Sync>>>,
+    ) -> Result<Arc<dyn Any + Send + Sync>> {
         match self {
             Self::None => init.await,
             Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,

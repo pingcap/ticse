@@ -3,7 +3,10 @@
 use std::io::Cursor;
 
 use super::*;
-use crate::ia::manager::tests::IaFileTester;
+use crate::{
+    ia::manager::tests::IaFileTester,
+    table::fts::iter::{IntPk, PkReader},
+};
 
 #[cfg(test)]
 impl PackedFile<()> {
@@ -80,61 +83,6 @@ fn footer_unmarshal_invalid_magic() {
     PackedFileFooter::unmarshal(&buf).unwrap_err();
 }
 
-#[test]
-fn test_has_newer_version() {
-    // Test data: PK: [1, 1, 3, 7], Version: [3, 1, 100, 2]
-    // This represents: (1,3), (1,1), (3,100), (7,2)
-    let pk_data = [1u64, 1, 3, 7];
-    let versions = [3u64, 1, 100, 2];
-
-    let version_at = |i: usize| -> Result<u64> { Ok(versions[i]) };
-    let pk_at = |i: usize| -> Result<u64> { Ok(pk_data[i]) };
-
-    // PK=1, version=0, max_version=5 -> should find (1,v3) and (1,v1)
-    assert!(has_newer_version(1u64, 0, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=1, max_version=5 -> should find (1,v3)
-    assert!(has_newer_version(1u64, 1, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=2, max_version=5 -> should find (1,v3)
-    assert!(has_newer_version(1u64, 2, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=3, max_version=5 -> no version > 3
-    assert!(!has_newer_version(1u64, 3, 5, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=10, max_version=150 -> no version > 10
-    assert!(!has_newer_version(1u64, 10, 150, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=1, version=0, max_version=2 -> should find (1,v3)
-    assert!(has_newer_version(1u64, 0, 2, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=2, not exists
-    assert!(!has_newer_version(2u64, 0, 1000, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=3, version=50, max_version=150 -> should find (3,100)
-    assert!(has_newer_version(3u64, 50, 150, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=3, version=50, max_version=100 -> should find (3,100)
-    assert!(has_newer_version(3u64, 50, 100, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=3, version=1, max_version=50 -> (3,100) is newer than
-    // 1 but exceeds max_version
-    assert!(!has_newer_version(3u64, 1, 50, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=7, version=1, max_version=3 -> should find (7,2)
-    assert!(has_newer_version(7u64, 1, 3, pk_data.len(), version_at, pk_at).unwrap());
-
-    // PK=999, not exists
-    assert!(!has_newer_version(999u64, 0, 1000, pk_data.len(), version_at, pk_at).unwrap());
-
-    // Edge case: empty data
-    assert!(!has_newer_version(1u64, 0, 1000, 0, version_at, pk_at).unwrap());
-
-    // Edge case: exact version match with max_version
-    assert!(!has_newer_version(1u64, 3, 3, pk_data.len(), version_at, pk_at).unwrap());
-    assert!(has_newer_version(1u64, 2, 3, pk_data.len(), version_at, pk_at).unwrap());
-}
-
 #[tokio::test]
 async fn test_int_pk() -> Result<()> {
     let mut buffer = Vec::new();
@@ -167,22 +115,28 @@ async fn test_int_pk() -> Result<()> {
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
     let lp1 = packed_file.get_logical_partition(b"lp1").await?.unwrap();
+    let lp1 = match lp1 {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     assert_eq!(lp1.lp_key(), b"lp1");
     assert_eq!(lp1.n_keys(), 3);
-    assert!(lp1.has_newer_version_int(1, 50, 150)?);
-    assert!(!lp1.has_newer_version_int(1, 100, 150)?);
-    assert!(lp1.has_newer_version_int(3, 10, 150)?);
-    assert!(!lp1.has_newer_version_int(3, 98, 150)?);
-    lp1.has_newer_version_common(&[], 0, 0).unwrap_err();
+    assert!(lp1.has_newer_version(&IntPk::encode(1), 50, 150).await?);
+    assert!(!lp1.has_newer_version(&IntPk::encode(1), 100, 150).await?);
+    assert!(lp1.has_newer_version(&IntPk::encode(3), 10, 150).await?);
+    assert!(!lp1.has_newer_version(&IntPk::encode(3), 98, 150).await?);
 
     let lp2 = packed_file.get_logical_partition(b"lp2").await?.unwrap();
+    let lp2 = match lp2 {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     assert_eq!(lp2.lp_key(), b"lp2");
     assert_eq!(lp2.n_keys(), 3);
-    assert!(lp2.has_newer_version_int(1, 50, 150)?);
-    assert!(!lp2.has_newer_version_int(1, 60, 150)?);
-    assert!(lp2.has_newer_version_int(10, 10, 150)?);
-    assert!(!lp2.has_newer_version_int(10, 50, 150)?);
-    lp2.has_newer_version_common(&[], 0, 0).unwrap_err();
+    assert!(lp2.has_newer_version(&IntPk::encode(1), 50, 150).await?);
+    assert!(!lp2.has_newer_version(&IntPk::encode(1), 60, 150).await?);
+    assert!(lp2.has_newer_version(&IntPk::encode(10), 10, 150).await?);
+    assert!(!lp2.has_newer_version(&IntPk::encode(10), 50, 150).await?);
 
     let missing = packed_file.get_logical_partition(b"lp_missing").await?;
     assert!(missing.is_none());
@@ -214,13 +168,16 @@ async fn test_common_pk() -> Result<()> {
         .get_logical_partition(b"lp_common1")
         .await?
         .unwrap();
+    let lp = match lp {
+        EPackedFileLp::Common(lp) => lp,
+        _ => panic!("Expected CommonPk variant"),
+    };
     assert_eq!(lp.n_keys(), 3);
-    assert!(lp.has_newer_version_common(b"pk_a", 150, 250)?);
-    assert!(!lp.has_newer_version_common(b"pk_a", 200, 250)?);
-    assert!(lp.has_newer_version_common(b"pk_b", 150, 250)?);
-    assert!(lp.has_newer_version_common(b"pk_c", 150, 300)?);
-    assert!(!lp.has_newer_version_common(b"pk_c", 198, 300)?);
-    lp.has_newer_version_int(1, 0, 0).unwrap_err();
+    assert!(lp.has_newer_version(b"pk_a", 150, 250).await?);
+    assert!(!lp.has_newer_version(b"pk_a", 200, 250).await?);
+    assert!(lp.has_newer_version(b"pk_b", 150, 250).await?);
+    assert!(lp.has_newer_version(b"pk_c", 150, 300).await?);
+    assert!(!lp.has_newer_version(b"pk_c", 198, 300).await?);
     assert_eq!(packed_file.n_data_blocks()?, 1);
     Ok(())
 }
@@ -260,10 +217,18 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
     let lp_int = packed_file.get_logical_partition(b"lp_int").await?.unwrap();
+    let lp_int = match lp_int {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     let lp_comm = packed_file
         .get_logical_partition(b"lp_comm")
         .await?
         .unwrap();
+    let lp_comm = match lp_comm {
+        EPackedFileLp::Common(lp) => lp,
+        _ => panic!("Expected CommonPk variant"),
+    };
     assert_eq!(lp_int.lp_key(), b"lp_int");
     assert_eq!(lp_comm.lp_key(), b"lp_comm");
     assert_eq!(lp_int.n_keys(), 3); // 10x2 + 11
@@ -271,23 +236,51 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
 
     // Int PK checks
     // pk10 has versions 300 & 250
-    assert!(lp_int.has_newer_version_int(10, 200, 400)?); // 300,250 >200
-    assert!(lp_int.has_newer_version_int(10, 250, 400)?); // 300 >250
-    assert!(!lp_int.has_newer_version_int(10, 300, 400)?); // none >300
-    assert!(lp_int.has_newer_version_int(10, 200, 299)?); // 250 fits <=299 >200
-    assert!(!lp_int.has_newer_version_int(10, 200, 249)?); // neither 300 nor 250 <=249
+    assert!(
+        lp_int
+            .has_newer_version(&IntPk::encode(10), 200, 400)
+            .await?
+    ); // 300,250 >200
+    assert!(
+        lp_int
+            .has_newer_version(&IntPk::encode(10), 250, 400)
+            .await?
+    ); // 300 >250
+    assert!(
+        !lp_int
+            .has_newer_version(&IntPk::encode(10), 300, 400)
+            .await?
+    ); // none >300
+    assert!(
+        lp_int
+            .has_newer_version(&IntPk::encode(10), 200, 299)
+            .await?
+    ); // 250 fits <=299 >200
+    assert!(
+        !lp_int
+            .has_newer_version(&IntPk::encode(10), 200, 249)
+            .await?
+    ); // neither 300 nor 250 <=249
     // pk11 only one version 200
-    assert!(lp_int.has_newer_version_int(11, 150, 400)?);
-    assert!(!lp_int.has_newer_version_int(11, 200, 400)?);
+    assert!(
+        lp_int
+            .has_newer_version(&IntPk::encode(11), 150, 400)
+            .await?
+    );
+    assert!(
+        !lp_int
+            .has_newer_version(&IntPk::encode(11), 200, 400)
+            .await?
+    );
 
     // Common PK checks
-    assert!(lp_comm.has_newer_version_common(b"a_key", 100, 600)?); // 500,450
-    assert!(lp_comm.has_newer_version_common(b"a_key", 450, 600)?); // 500
-    assert!(!lp_comm.has_newer_version_common(b"a_key", 500, 600)?);
-    assert!(lp_comm.has_newer_version_common(b"b_key", 300, 600)?); // 400
-    assert!(!lp_comm.has_newer_version_common(b"b_key", 400, 600)?);
-    assert!(lp_comm.has_newer_version_common(b"c_key", 300, 600)?); // 350
-    assert!(!lp_comm.has_newer_version_common(b"c_key", 350, 600)?);
+    assert!(lp_comm.has_newer_version(b"a_key", 100, 600).await?); // 500,450
+    assert!(lp_comm.has_newer_version(b"a_key", 450, 600).await?); // 500
+    assert!(!lp_comm.has_newer_version(b"a_key", 500, 600).await?);
+    assert!(lp_comm.has_newer_version(b"b_key", 300, 600).await?); // 400
+    assert!(!lp_comm.has_newer_version(b"b_key", 400, 600).await?);
+    assert!(lp_comm.has_newer_version(b"c_key", 300, 600).await?); // 350
+    assert!(!lp_comm.has_newer_version(b"c_key", 350, 600).await?);
 
     // Cross-LP negative: keys should not appear in other LP
     let none = packed_file.get_logical_partition(b"nonexistent_lp").await?;
@@ -338,28 +331,57 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
 
     // lp_a validations
     let lp_a = packed_file.get_logical_partition(b"lp_a").await?.unwrap();
+    let lp_a = match lp_a {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     assert_eq!(lp_a.n_keys(), 2);
-    assert!(lp_a.has_newer_version_int(1, 100, 400)?);
-    assert!(!lp_a.has_newer_version_int(1, 300, 400)?);
-    assert!(lp_a.has_newer_version_int(2, 0, 400)?); // delete-mark version still counts
-    assert!(!lp_a.has_newer_version_int(2, 250, 400)?);
+    assert!(lp_a.has_newer_version(&IntPk::encode(1), 100, 400).await?);
+    assert!(!lp_a.has_newer_version(&IntPk::encode(1), 300, 400).await?);
+    assert!(lp_a.has_newer_version(&IntPk::encode(2), 0, 400).await?); // delete-mark version still counts
+    assert!(!lp_a.has_newer_version(&IntPk::encode(2), 250, 400).await?);
 
     // lp_b validations
     let lp_b = packed_file.get_logical_partition(b"lp_b").await?.unwrap();
+    let lp_b = match lp_b {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     assert_eq!(lp_b.n_keys(), 3);
-    assert!(lp_b.has_newer_version_int(10, 150, 400)?);
-    assert!(!lp_b.has_newer_version_int(10, 200, 400)?);
-    assert!(lp_b.has_newer_version_int(30, 100, 400)?);
-    assert!(!lp_b.has_newer_version_int(30, 180, 400)?);
+    assert!(lp_b.has_newer_version(&IntPk::encode(10), 150, 400).await?);
+    assert!(!lp_b.has_newer_version(&IntPk::encode(10), 200, 400).await?);
+    assert!(lp_b.has_newer_version(&IntPk::encode(30), 100, 400).await?);
+    assert!(!lp_b.has_newer_version(&IntPk::encode(30), 180, 400).await?);
 
     // lp_c validations
     let lp_c = packed_file.get_logical_partition(b"lp_c").await?.unwrap();
+    let lp_c = match lp_c {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     assert_eq!(lp_c.n_keys(), 3);
-    assert!(lp_c.has_newer_version_int(100, 120, 400)?); // 160,150 >120
-    assert!(lp_c.has_newer_version_int(100, 150, 400)?); // 160 >150
-    assert!(!lp_c.has_newer_version_int(100, 160, 400)?); // none >160
-    assert!(lp_c.has_newer_version_int(110, 100, 400)?); // 140
-    assert!(!lp_c.has_newer_version_int(110, 140, 400)?);
+    assert!(
+        lp_c.has_newer_version(&IntPk::encode(100), 120, 400)
+            .await?
+    ); // 160,150 >120
+    assert!(
+        lp_c.has_newer_version(&IntPk::encode(100), 150, 400)
+            .await?
+    ); // 160 >150
+    assert!(
+        !lp_c
+            .has_newer_version(&IntPk::encode(100), 160, 400)
+            .await?
+    ); // none >160
+    assert!(
+        lp_c.has_newer_version(&IntPk::encode(110), 100, 400)
+            .await?
+    ); // 140
+    assert!(
+        !lp_c
+            .has_newer_version(&IntPk::encode(110), 140, 400)
+            .await?
+    );
 
     // Negative cases
     let none = packed_file.get_logical_partition(b"lp_d").await?;
@@ -422,20 +444,32 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
     let lp1 = packed_file.get_logical_partition(b"lp1").await?.unwrap();
+    let lp1 = match lp1 {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     assert_eq!(lp1.lp_key(), b"lp1");
     assert_eq!(lp1.n_keys(), 2);
     let lp2 = packed_file.get_logical_partition(b"lp2").await?.unwrap();
+    let lp2 = match lp2 {
+        EPackedFileLp::Common(lp) => lp,
+        _ => panic!("Expected CommonPk variant"),
+    };
     assert_eq!(lp2.lp_key(), b"lp2");
     assert_eq!(lp2.n_keys(), 2);
     let lp3 = packed_file.get_logical_partition(b"lp3").await?.unwrap();
+    let lp3 = match lp3 {
+        EPackedFileLp::Int(lp) => lp,
+        _ => panic!("Expected IntPk variant"),
+    };
     assert_eq!(lp3.lp_key(), b"lp3");
     assert_eq!(lp3.n_keys(), 3);
-    assert!(lp1.has_newer_version_int(1, 50, 150)?);
-    assert!(!lp1.has_newer_version_int(1, 100, 150)?);
-    assert!(lp2.has_newer_version_common(b"key_a", 150, 250)?);
-    assert!(!lp2.has_newer_version_common(b"key_a", 200, 250)?);
-    assert!(lp3.has_newer_version_int(30, 250, 350)?);
-    assert!(!lp3.has_newer_version_int(30, 298, 350)?);
+    assert!(lp1.has_newer_version(&IntPk::encode(1), 50, 150).await?);
+    assert!(!lp1.has_newer_version(&IntPk::encode(1), 100, 150).await?);
+    assert!(lp2.has_newer_version(b"key_a", 150, 250).await?);
+    assert!(!lp2.has_newer_version(b"key_a", 200, 250).await?);
+    assert!(lp3.has_newer_version(&IntPk::encode(30), 250, 350).await?);
+    assert!(!lp3.has_newer_version(&IntPk::encode(30), 298, 350).await?);
     let lp_none = packed_file.get_logical_partition(b"lp_nonexistent").await?;
     let n_blocks = packed_file.n_data_blocks()?;
     assert!(n_blocks >= 1);
