@@ -12,6 +12,7 @@ use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use xorf::{BinaryFuse8, Filter};
 
+use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::{next_aligned_offset, BytesExt},
     ia::ia_file::{IaFile, IaMmapSource},
@@ -22,11 +23,13 @@ use crate::{
 };
 
 mod builder;
+mod iter;
 
 #[cfg(test)]
 mod test;
 
 pub use builder::*;
+pub use iter::*;
 
 /// Magic number for FTS PackedFile format
 pub const FTS_PACKED_FILE_MAGIC: u32 = 0xFE75F11E;
@@ -200,7 +203,7 @@ struct PackedFileCore<Info> {
 
     index_block: TtlCache<ftspb::PackedFileIndexBlock>,
     lp_filter: TtlCache<BinaryFuse8>,
-    props: ftspb::PackedFilePropertyBlock,
+    props: ftspb::PackedFilePropBlock,
     footer: PackedFileFooter,
     data_block_checked: RwLock<Vec<bool>>,
 
@@ -247,10 +250,7 @@ impl PackedFile<()> {
     }
 
     /// Load the properties block from the packed file.
-    fn load_props(
-        file: &IaFile,
-        footer: &PackedFileFooter,
-    ) -> Result<ftspb::PackedFilePropertyBlock> {
+    fn load_props(file: &IaFile, footer: &PackedFileFooter) -> Result<ftspb::PackedFilePropBlock> {
         let prop_offset = footer.prop_offset as u64;
         let prop_len = file
             .size()
@@ -262,7 +262,7 @@ impl PackedFile<()> {
                     file.size()
                 )
             })? as usize;
-        let mut prop = ftspb::PackedFilePropertyBlock::new();
+        let mut prop = ftspb::PackedFilePropBlock::new();
         if prop_len > 0 {
             let data = file.read_table_meta(prop_offset, prop_len)?;
             prop.merge_from_bytes(&data)?;
@@ -382,7 +382,7 @@ impl<Info> PackedFile<Info> {
     }
 
     /// Returns the property block.
-    pub fn props(&self) -> &ftspb::PackedFilePropertyBlock {
+    pub fn props(&self) -> &ftspb::PackedFilePropBlock {
         &self.0.props
     }
 
@@ -393,7 +393,7 @@ impl<Info> PackedFile<Info> {
 
     /// Get a logical partition for future access.
     /// Note: This function will download the data block if it is not in IA.
-    pub async fn get_logical_partition(&self, lp_key: &[u8]) -> Result<Option<PackedFileLp>> {
+    pub async fn get_logical_partition(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
         let lp_filter = self.get_lp_filter()?;
         let key_hash = farmhash::fingerprint64(lp_key);
         if !lp_filter.contains(&key_hash) {
@@ -544,7 +544,7 @@ impl PackedFileDataBlockAccessor {
         entry_data.try_get_first(key_len as usize)
     }
 
-    fn find_lp(&self, lp_key: &[u8]) -> Result<Option<PackedFileLp>> {
+    fn find_lp(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
         let n_entries = self.n_entries as usize;
         let pos = crate::table::try_search(n_entries, |i| {
             let entry_data = self.entry_data_at(i)?;
@@ -558,7 +558,7 @@ impl PackedFileDataBlockAccessor {
         if lp_key_at_pos.as_ref() != lp_key {
             return Ok(None);
         }
-        Ok(Some(PackedFileLp::new(
+        Ok(Some(EPackedFileLp::new(
             entry_data,
             self.source_guard.clone(),
         )?))
@@ -597,10 +597,20 @@ impl PackedFileDataBlockAccessor {
 /// They will be stored in PackedFileLp in this way:
 /// PK:      [1, 1, 3,   7] (ascending order)
 /// Version: [3, 1, 100, 2] (newer version comes first for the same PK)
-#[derive(Clone)]
-pub struct PackedFileLp(Arc<PackedFileLpCore>);
+pub enum EPackedFileLp {
+    Int(PackedFileLp<IntPk>),
+    Common(PackedFileLp<CommonPk>),
+}
 
-struct PackedFileLpCore {
+pub struct PackedFileLp<Pk: PkType>(Arc<PackedFileLpCore<Pk>>);
+
+impl<Pk: PkType> Clone for PackedFileLp<Pk> {
+    fn clone(&self) -> Self {
+        PackedFileLp(self.0.clone())
+    }
+}
+
+struct PackedFileLpCore<Pk: PkType> {
     _entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
                          * fields' lifetime is valid */
 
@@ -630,20 +640,17 @@ struct PackedFileLpCore {
     /// for Common PK, size varies.
     pk_data: Bytes,
 
-    /// Only exists when pk is int PK (is_pk_int == true).
-    /// 'static because comes from `entry_data`.
-    /// MUST NOT expose to outside.
-    pk_data_int: &'static [i64],
-
     pk_filter: BinaryFuse8, // The underlying storage is still entry_data, sharing same lifecycle.
 
     tantivy_index_data: Bytes,
+
+    _mark: std::marker::PhantomData<Pk>,
 }
 
-impl PackedFileLp {
+impl EPackedFileLp {
     /// Creates a new PackedFileEntryDataAccessor from the given entry data.
     /// PackedFileEntryDataAccessor is too large so it is wrapped in a Box.
-    fn new(mut entry_data: Bytes, source_guard: IaMmapSource) -> Result<PackedFileLp> {
+    fn new(mut entry_data: Bytes, source_guard: IaMmapSource) -> Result<EPackedFileLp> {
         entry_data.check_aligned::<u64>()?;
 
         let mut current_offset = 0usize;
@@ -693,7 +700,11 @@ impl PackedFileLp {
             Bytes::new() // No offsets for Int handle
         };
         current_offset += offsets_data.len();
-        let pk_common_offsets = offsets_data.try_as_slice::<u32>()?;
+        let pk_common_offsets = if !is_pk_int {
+            offsets_data.try_as_slice::<u32>()?
+        } else {
+            &[] // Empty slice for Int handle
+        };
 
         // Align to 8 bytes for Primary Key Data
         let next_offset = next_aligned_offset(current_offset, 8);
@@ -712,17 +723,7 @@ impl PackedFileLp {
         };
 
         let pk_data = entry_data.try_get_first(pk_data_size)?;
-        pk_data.check_aligned::<i64>()?;
         current_offset += pk_data_size;
-
-        let pk_data_clone = pk_data.clone();
-        let pk_data_int = if is_pk_int {
-            // For Int handle, we can read it as i64
-            pk_data_clone.try_as_slice::<i64>()?
-        } else {
-            // For Common handle, we do not use this field
-            &[]
-        };
 
         // Read Primary Key Filter Length and Filter Bytes
         let pk_filter_len = entry_data.try_get_u32_le()? as usize;
@@ -740,22 +741,47 @@ impl PackedFileLp {
         // Make lint happy
         _ = current_offset;
 
-        Ok(PackedFileLp(Arc::new(PackedFileLpCore {
-            _entry_data: entry_data,
-            source_guard,
-            lp_key,
-            n_pk,
-            is_pk_int,
-            versions: unsafe { extend_lifetime(versions) },
-            delete_marks: unsafe { extend_lifetime(delete_marks) },
-            pk_common_offsets: unsafe { extend_lifetime(pk_common_offsets) },
-            pk_data,
-            pk_data_int: unsafe { extend_lifetime(pk_data_int) },
-            pk_filter,
-            tantivy_index_data,
-        })))
-    }
+        if is_pk_int {
+            Ok(EPackedFileLp::Int(PackedFileLp::<IntPk>(Arc::new(
+                PackedFileLpCore {
+                    _entry_data: entry_data,
+                    source_guard,
+                    lp_key,
+                    n_pk,
+                    is_pk_int,
+                    versions: unsafe { extend_lifetime(versions) },
+                    delete_marks: unsafe { extend_lifetime(delete_marks) },
+                    pk_common_offsets: unsafe { extend_lifetime(pk_common_offsets) },
+                    pk_data,
+                    pk_filter,
+                    tantivy_index_data,
 
+                    _mark: Default::default(),
+                },
+            ))))
+        } else {
+            Ok(EPackedFileLp::Common(PackedFileLp::<CommonPk>(Arc::new(
+                PackedFileLpCore {
+                    _entry_data: entry_data,
+                    source_guard,
+                    lp_key,
+                    n_pk,
+                    is_pk_int,
+                    versions: unsafe { extend_lifetime(versions) },
+                    delete_marks: unsafe { extend_lifetime(delete_marks) },
+                    pk_common_offsets: unsafe { extend_lifetime(pk_common_offsets) },
+                    pk_data,
+                    pk_filter,
+                    tantivy_index_data,
+
+                    _mark: Default::default(),
+                },
+            ))))
+        }
+    }
+}
+
+impl<Pk: PkType> PackedFileLp<Pk> {
     /// Returns the Logical Partition Key of this LogicalPartition.
     pub fn lp_key(&self) -> &[u8] {
         &self.0.lp_key
@@ -780,117 +806,8 @@ impl PackedFileLp {
     /// Usually the approximate size is used for cache weight.
     pub fn memory_size(&self) -> usize {
         // Most data is mmapped so that they do not count towards the weight.
-        std::mem::size_of::<PackedFileLpCore>()
+        std::mem::size_of::<PackedFileLpCore<Pk>>()
     }
-
-    /// Check if this file stores the specified PK with its version > given
-    /// version and its version <= max_version. This is used for MVCC check.
-    pub fn has_newer_version_int(&self, pk: i64, version: u64, max_version: u64) -> Result<bool> {
-        if !self.is_pk_int() {
-            bail!("Logical partition is common PK");
-        }
-        if !self.0.pk_filter.contains(&(pk as u64)) {
-            return Ok(false);
-        }
-        has_newer_version(
-            pk,
-            version,
-            max_version,
-            self.0.n_pk as usize,
-            |i| Ok(self.0.versions[i]),
-            |i| Ok(self.0.pk_data_int[i]),
-        )
-    }
-
-    /// Check if this file stores the specified PK with its version > given
-    /// version and its version <= max_version. This is used for MVCC check.
-    pub fn has_newer_version_common(
-        &self,
-        pk: &[u8],
-        version: u64,
-        max_version: u64,
-    ) -> Result<bool> {
-        if self.is_pk_int() {
-            bail!("Logical partition is int PK");
-        }
-        let key_hash = farmhash::fingerprint64(pk);
-        if !self.0.pk_filter.contains(&key_hash) {
-            return Ok(false);
-        }
-        has_newer_version(
-            pk,
-            version,
-            max_version,
-            self.0.n_pk as usize,
-            |i| Ok(self.0.versions[i]),
-            |i| {
-                let start_offset = self.0.pk_common_offsets[i] as usize;
-                let end_offset = self.0.pk_common_offsets[i + 1] as usize;
-                self.0
-                    .pk_data
-                    .as_ref()
-                    .get(start_offset..end_offset)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "PK data out of bounds: start={}, end={}, pk_data_len={}",
-                            start_offset,
-                            end_offset,
-                            self.0.pk_data.len()
-                        )
-                    })
-            },
-        )
-    }
-}
-
-/// Find whether there is a newer version of a specified PK.
-///
-/// We suppose PKs and versions are ordered in the following way and accessed
-/// through a xxx_at() fn:
-///
-/// N:       4
-/// PK:      [1, 1, 3,   7] (ascending order)
-/// Version: [3, 1, 100, 2] (newer version comes first for the same PK)
-///
-/// Internally, we treat it as a globally sorted sequence of (PK, !version)
-/// tuples: (1, !3), (1, !1), (3, !100), (7, !2)
-/// and then we perform a binary search to find the first position
-/// where (PK, !version) >= (target_pk, !target_max_version).
-///
-/// Returns true, if the `target_pk` is found and it has a version that is newer
-/// than `target_version` and not newer than `target_max_version`.
-fn has_newer_version<PK: Ord>(
-    target_pk: PK,
-    target_version: u64,
-    target_max_version: u64,
-
-    n: usize,
-    version_at: impl Fn(usize) -> Result<u64>,
-    pk_at: impl Fn(usize) -> Result<PK>,
-) -> Result<bool> {
-    use std::cmp::Ordering;
-    // Find the first position `pos` such that:
-    // `pk_at(pos) >= target_pk` AND `version_at(pos) <= target_max_version`.
-    let pos = crate::table::try_search::<anyhow::Error>(n, |i| match pk_at(i)?.cmp(&target_pk) {
-        Ordering::Less => Ok(false),
-        Ordering::Greater => Ok(true),
-        Ordering::Equal => Ok(version_at(i)? <= target_max_version),
-    })?;
-    if pos >= n {
-        return Ok(false);
-    }
-
-    let pk = pk_at(pos)?;
-    if pk == target_pk {
-        let version = version_at(pos)?;
-        // We already know version <= target_max_version from the search.
-        // We just need to check if version > target_version.
-        if version > target_version {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
 }
 
 unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {

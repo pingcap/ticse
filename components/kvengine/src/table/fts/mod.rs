@@ -3,6 +3,7 @@
 mod cache;
 mod compact;
 mod dedicated_file;
+mod iter;
 mod layer;
 mod packed_file;
 
@@ -12,5 +13,6 @@ mod test_util;
 pub use cache::*;
 pub use compact::*;
 pub use dedicated_file::*;
+pub use iter::*;
 pub use layer::*;
 pub use packed_file::*;

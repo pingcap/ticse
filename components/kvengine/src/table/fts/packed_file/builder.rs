@@ -50,9 +50,8 @@ struct CurrentLp {
     // XORF does not support duplicate hashes, so we need to ensure uniqueness.
     unique_pk_hashes: HashSet<u64>,
 
-    // PK data stored in efficient flat buffers
-    pks_int: Vec<i64>,
-    pk_common_data: Vec<u8>,
+    // PK data stored in efficient flat buffers. i64 PKs in memory-comparable form.
+    pk_data: Vec<u8>,
     // n_pk + 1 elements. For a blank LP it always has one element, which is always 0.
     // For each new PK, the end offset is added.
     pk_common_offsets: Vec<u32>,
@@ -62,9 +61,8 @@ struct CurrentLp {
     delete_marks: Vec<u8>,
     pk_count: u32,
 
-    // State for order checking
-    last_pk_int: i64,
-    last_pk_common: Vec<u8>,
+    // State for order checking (encoded form for both IntPk and CommonPk)
+    last_pk_encoded: Vec<u8>,
     last_version: u64,
 
     // Serialized data for the current LP.
@@ -82,14 +80,12 @@ impl CurrentLp {
         self.lp_key.clear();
         self.tantivy_index_data.clear();
         self.unique_pk_hashes.clear();
-        self.pks_int.clear();
-        self.pk_common_data.clear();
+        self.pk_data.clear();
         self.pk_common_offsets.clear();
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
-        self.last_pk_int = 0;
-        self.last_pk_common.clear();
+        self.last_pk_encoded.clear();
         self.last_version = 0;
         self.serialized_buf.clear();
     }
@@ -148,7 +144,7 @@ pub struct PackedFileBuilder<W: Write> {
     footer: PackedFileFooter,
     index_block: ftspb::PackedFileIndexBlock,
     lp_key_hashes: Vec<u64>, // For building the final LP filter
-    props: ftspb::PackedFilePropertyBlock,
+    props: ftspb::PackedFilePropBlock,
 
     // For tracking smallest and biggest row keys across all tables/LPs
     smallest_key: Vec<u8>,
@@ -177,7 +173,7 @@ impl<W: Write> PackedFileBuilder<W> {
             footer,
             index_block: ftspb::PackedFileIndexBlock::new(),
             lp_key_hashes: Vec::new(),
-            props: ftspb::PackedFilePropertyBlock::new(),
+            props: ftspb::PackedFilePropBlock::new(),
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
             last_lp_key: Vec::new(),
@@ -212,6 +208,69 @@ impl<W: Write> PackedFileBuilder<W> {
         Ok(())
     }
 
+    /// Internal helper to add an encoded PK with common logic.
+    /// This is called by both add_pk_int and add_pk_common after their
+    /// type-specific checks.
+    fn add_pk_encoded(
+        &mut self,
+        pk_encoded: &[u8],
+        row_key: Vec<u8>,
+        version: u64,
+        is_delete: bool,
+    ) -> Result<()> {
+        // Check ordering constraints using encoded form (BEFORE any state
+        // modifications)
+        if self.this_lp.pk_count > 0 {
+            let last_pk_encoded = self.this_lp.last_pk_encoded.as_slice();
+            if pk_encoded < last_pk_encoded {
+                bail!("PKs must be in ascending order.");
+            }
+            if pk_encoded == last_pk_encoded && version >= self.this_lp.last_version {
+                bail!("Versions for the same PK must be in descending order.");
+            }
+        }
+
+        // Update props
+        self.props.total_keys += 1;
+        self.props.total_keys_bytes += pk_encoded.len() as u32;
+
+        // Track smallest/biggest row keys
+        if self.smallest_key.is_empty() || row_key < self.smallest_key {
+            self.smallest_key = row_key.clone();
+        }
+        if self.biggest_key.is_empty() || row_key > self.biggest_key {
+            self.biggest_key = row_key;
+        }
+
+        // Append PK data to the appropriate buffer
+        self.this_lp.pk_data.extend_from_slice(pk_encoded);
+        if !self.this_lp.is_int_pk {
+            self.this_lp
+                .pk_common_offsets
+                .push(u32::try_from(self.this_lp.pk_data.len())?);
+        }
+
+        // Common metadata
+        self.this_lp.versions.push(version);
+        self.this_lp.delete_marks.push(is_delete as u8);
+        self.this_lp
+            .unique_pk_hashes
+            .insert(farmhash::fingerprint64(pk_encoded));
+
+        self.this_lp.pk_count = self
+            .this_lp
+            .pk_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Too many PKs in a single LP"))?;
+
+        // Update last PK tracking (encoded form)
+        self.this_lp.last_pk_encoded.clear();
+        self.this_lp.last_pk_encoded.extend_from_slice(pk_encoded);
+        self.this_lp.last_version = version;
+
+        Ok(())
+    }
+
     /// Adds a primary key to the current logical partition (for int PK).
     pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
         if !self.this_lp.is_touched {
@@ -220,43 +279,9 @@ impl<W: Write> PackedFileBuilder<W> {
         if !self.this_lp.is_int_pk {
             bail!("Expected int PK, but current LP is set for common PKs.");
         }
-        if self.this_lp.pk_count > 0 {
-            if pk < self.this_lp.last_pk_int {
-                bail!("PKs must be in ascending order.");
-            }
-            if pk == self.this_lp.last_pk_int && version >= self.this_lp.last_version {
-                bail!("Versions for the same PK must be in descending order.");
-            }
-        }
-
-        {
-            // Props
-            self.props.total_keys += 1;
-            self.props.total_keys_bytes += 8;
-        }
-
-        // Track smallest/biggest row keys (following vector index pattern)
+        let pk_encoded = crate::table::fts::iter::IntPk::encode(pk);
         let row_key = encode_row_key(self.this_lp.table_id, pk);
-        if self.smallest_key.is_empty() || row_key < self.smallest_key {
-            self.smallest_key = row_key.clone();
-        }
-        if self.biggest_key.is_empty() || row_key > self.biggest_key {
-            self.biggest_key = row_key;
-        }
-
-        self.this_lp.pks_int.push(pk);
-        self.this_lp.versions.push(version);
-        self.this_lp.delete_marks.push(is_delete as u8);
-        self.this_lp.unique_pk_hashes.insert(pk as u64);
-        self.this_lp.pk_count = self
-            .this_lp
-            .pk_count
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("Too many PKs in a single LP"))?;
-        self.this_lp.last_pk_int = pk;
-        self.this_lp.last_version = version;
-
-        Ok(())
+        self.add_pk_encoded(&pk_encoded, row_key, version, is_delete)
     }
 
     /// Adds a primary key to the current logical partition (for common PK).
@@ -270,50 +295,8 @@ impl<W: Write> PackedFileBuilder<W> {
         if pk.is_empty() {
             bail!("Common PK cannot be empty.");
         }
-        if self.this_lp.pk_count > 0 {
-            if pk < self.this_lp.last_pk_common.as_slice() {
-                bail!("PKs must be in ascending order.");
-            }
-            if pk == self.this_lp.last_pk_common.as_slice() && version >= self.this_lp.last_version
-            {
-                bail!("Versions for the same PK must be in descending order.");
-            }
-        }
-
-        {
-            // Props
-            self.props.total_keys += 1;
-            self.props.total_keys_bytes += pk.len() as u32;
-        }
-
-        // Track smallest/biggest row keys (following vector index pattern)
         let row_key = encode_common_handle_row_key(self.this_lp.table_id, pk);
-        if self.smallest_key.is_empty() || row_key < self.smallest_key {
-            self.smallest_key = row_key.clone();
-        }
-        if self.biggest_key.is_empty() || row_key > self.biggest_key {
-            self.biggest_key = row_key;
-        }
-
-        self.this_lp.pk_common_data.extend_from_slice(pk);
-        self.this_lp
-            .pk_common_offsets
-            .push(u32::try_from(self.this_lp.pk_common_data.len())?);
-        self.this_lp.versions.push(version);
-        self.this_lp.delete_marks.push(is_delete as u8);
-        self.this_lp
-            .unique_pk_hashes
-            .insert(farmhash::fingerprint64(pk));
-        self.this_lp.pk_count = self
-            .this_lp
-            .pk_count
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("Too many PKs in a single LP"))?;
-        self.this_lp.last_pk_common.clear();
-        self.this_lp.last_pk_common.extend_from_slice(pk);
-        self.this_lp.last_version = version;
-
-        Ok(())
+        self.add_pk_encoded(pk, row_key, version, is_delete)
     }
 
     /// Sets the Tantivy index data for the current logical partition.
@@ -366,11 +349,7 @@ impl<W: Write> PackedFileBuilder<W> {
         Self::write_align_padding(buf, 8);
 
         // --- PK Data ---
-        if lp.is_int_pk {
-            buf.put_slice(bytemuck::cast_slice(&lp.pks_int));
-        } else {
-            buf.put_slice(&lp.pk_common_data);
-        }
+        buf.put_slice(&lp.pk_data);
 
         // --- PK Filter ---
         // XORF requires a list of hash in the form of [hash1, hash2, ...] instead
