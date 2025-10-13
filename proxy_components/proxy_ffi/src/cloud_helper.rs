@@ -30,6 +30,7 @@ use kvengine::{
         sstable::BlockCache,
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
+    table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
     IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY,
 };
@@ -49,7 +50,7 @@ use thiserror::Error;
 use tidb_query_datatype::{
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle, PREFIX_LEN},
+        table::{decode_common_handle, decode_int_handle},
     },
     FieldTypeFlag,
 };
@@ -415,15 +416,14 @@ impl CloudHelper {
         &self,
         shard_id: u64,
         shard_ver: u64,
-        table_id: i64,
         start_ts: u64,
-        mut ranges: Vec<tipb::KeyRange>,
+        tables: Vec<TableCtx>,
         columns: &[ColumnInfo],
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
         ann_query_info: tipb::AnnQueryInfo,
         master_key: Option<MasterKey>,
-    ) -> Result<CloudColumnarReader, Error> {
+    ) -> Result<CloudColumnarReaders, Error> {
         let dfs = self.dfs.clone();
         let pd_client = self.pd_client.as_ref().unwrap().clone();
         let schema_files = self.schema_files.clone();
@@ -431,13 +431,11 @@ impl CloudHelper {
         let master_key_clone = master_key.clone();
         let ia_ctx = self.ia_ctx.clone();
         let http_client = self.http_client.clone();
-        // Make sure the ranges are monotonically increasing to support merge reader
-        // seek multiple times.
-        ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
-
         info!(
-            "make_columnar_reader, start_ts: {:?}, filter_conditions: {:?}, ranges: {:?}",
-            start_ts, filter_conditions, ranges
+            "make_columnar_reader, start_ts: {:?}, filter_conditions: {:?}, num_tables: {:?}",
+            start_ts,
+            filter_conditions,
+            tables.len()
         );
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -446,7 +444,7 @@ impl CloudHelper {
         let snap_cache = self.snapshot_cache.clone();
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
-        let ranges_clone = ranges.clone();
+        let tables_clone = tables.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
@@ -461,8 +459,7 @@ impl CloudHelper {
                 txn_mgr,
                 shard_id,
                 shard_ver,
-                table_id,
-                &ranges_clone,
+                &tables_clone,
                 &master_key_clone.unwrap(),
             )
             .await;
@@ -474,27 +471,19 @@ impl CloudHelper {
                     "begin to make columnar reader, elapsed: {:?}",
                     start.saturating_elapsed_secs()
                 );
-                match CloudColumnarReader::new(
+                let reader = CloudColumnarReaders::new(
                     snap,
-                    self.ia_ctx.clone(),
-                    table_id,
-                    ranges,
-                    columns,
-                    &scan_ctx,
+                    tables,
+                    columns.to_vec(),
+                    scan_ctx,
                     ann_query_info,
+                    self.ia_ctx.clone(),
                     start_ts,
-                ) {
-                    Ok(reader) => {
-                        let elapsed = start.saturating_elapsed_secs();
-                        info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => elapsed);
-                        COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM.observe(elapsed);
-                        Ok(reader)
-                    }
-                    Err(err) => {
-                        error!("failed to make columnar reader"; "err" => ?err);
-                        Err(err)
-                    }
-                }
+                );
+                let elapsed = start.saturating_elapsed_secs();
+                info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);
+                COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM.observe(elapsed);
+                Ok(reader)
             }
             Ok(Err(e)) => {
                 error!("failed to get snapshot"; "err" => ?e);
@@ -540,8 +529,7 @@ async fn request_snapshot_from_leader(
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
     shard_ver: u64,
-    table_id: i64,
-    key_ranges: &[tipb::KeyRange],
+    tables: &[TableCtx],
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
@@ -554,11 +542,21 @@ async fn request_snapshot_from_leader(
         BACKOFF_RETRY_COUNT,
     );
     let start = Instant::now_coarse();
-    // To make the cache friendly, we request the snapshot of the whole table.
-    debug_assert!(key_ranges[0].get_low().len() > KEYSPACE_PREFIX_LEN + PREFIX_LEN);
-    let table_prefix = &key_ranges[0].get_low()[..KEYSPACE_PREFIX_LEN + PREFIX_LEN];
-    let start_key = hex::encode_upper(table_prefix);
-    let end_key = hex::encode_upper(next_key(table_prefix));
+    let start_table_id = tables[0].table_id;
+    let end_table_id = tables[tables.len() - 1].table_id;
+    let keyspace_prefix = tables[0].ranges[0].get_low()[..KEYSPACE_PREFIX_LEN].to_vec();
+    let start_table_id_prefix = vec![
+        keyspace_prefix.clone(),
+        encode_table_prefix_key(start_table_id).to_vec(),
+    ]
+    .concat();
+    let end_table_id_prefix = vec![
+        keyspace_prefix,
+        encode_table_prefix_key(end_table_id).to_vec(),
+    ]
+    .concat();
+    let start_key = hex::encode_upper(start_table_id_prefix.to_vec());
+    let end_key = hex::encode_upper(next_key(&end_table_id_prefix.to_vec()));
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -584,7 +582,7 @@ async fn request_snapshot_from_leader(
         }
 
         // Try to get snapshot from local cache first.
-        let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, table_id);
+        let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id);
         let snap_entry = snap_cache.get(&snap_cache_key);
         let mut uri_str = format!(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
@@ -678,7 +676,7 @@ async fn request_snapshot_from_leader(
                 // Fill cache if not hit.
                 if !cache_valid {
                     snap_cache.insert(
-                        SnapCacheKey::new(shard_id, shard_ver, table_id),
+                        SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
                         SnapCacheEntry {
                             snap: snap_data,
                             meta_seq: cs.get_sequence(),
@@ -887,6 +885,112 @@ impl Drop for CloudSstReader {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TableCtx {
+    pub table_id: i64,
+    pub ranges: Vec<tipb::KeyRange>,
+}
+
+/// CloudColumnarReaders is used to read columnar data from multiple tables
+/// sequentially in one shard.
+pub struct CloudColumnarReaders {
+    snap_access: SnapAccess,
+    reader: Option<CloudColumnarReader>,
+    tables: Vec<TableCtx>,
+    columns: Vec<ColumnInfo>,
+    scan_ctx: TableScanCtx,
+    ann_query_info: Arc<tipb::AnnQueryInfo>,
+    ia_ctx: IaCtx,
+    start_ts: u64,
+}
+
+impl CloudColumnarReaders {
+    pub fn new(
+        snap_access: SnapAccess,
+        tables: Vec<TableCtx>,
+        columns: Vec<ColumnInfo>,
+        scan_ctx: TableScanCtx,
+        ann_query_info: tipb::AnnQueryInfo,
+        ia_ctx: IaCtx,
+        start_ts: u64,
+    ) -> Self {
+        Self {
+            snap_access,
+            reader: None,
+            tables,
+            columns,
+            scan_ctx,
+            ann_query_info: Arc::new(ann_query_info),
+            ia_ctx,
+            start_ts,
+        }
+    }
+
+    pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
+        if self.reader.is_none() {
+            let table_ctx = self.tables.remove(0);
+            self.reader = Some(
+                CloudColumnarReader::new(
+                    self.snap_access.clone(),
+                    self.ia_ctx.clone(),
+                    table_ctx.table_id,
+                    table_ctx.ranges.clone(),
+                    &self.columns,
+                    &self.scan_ctx,
+                    Arc::clone(&self.ann_query_info),
+                    self.start_ts,
+                )
+                .map_err(|e| kvengine::table::Error::Other(e.to_string()))?,
+            );
+        }
+        loop {
+            let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
+            if read_count == 0 {
+                if self.tables.is_empty() {
+                    return Ok(0);
+                }
+                let table_ctx = self.tables.remove(0);
+                self.reader = Some(
+                    CloudColumnarReader::new(
+                        self.snap_access.clone(),
+                        self.ia_ctx.clone(),
+                        table_ctx.table_id,
+                        table_ctx.ranges.clone(),
+                        &self.columns,
+                        &self.scan_ctx,
+                        self.ann_query_info.clone(),
+                        self.start_ts,
+                    )
+                    .map_err(|e| kvengine::table::Error::Other(e.to_string()))?,
+                );
+                continue;
+            }
+            return Ok(read_count);
+        }
+    }
+
+    pub fn ffi_read_handle(&mut self) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_handle();
+        }
+        vec![]
+    }
+
+    pub fn ffi_read_version(&mut self) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_version();
+        }
+        vec![]
+    }
+
+    pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_column(col_id);
+        }
+        vec![]
+    }
+}
+
 pub struct CloudColumnarReader {
     tag: String,
     reader: Box<ColumnarMvccReader>,
@@ -909,10 +1013,9 @@ impl CloudColumnarReader {
         ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
-        ann_query_info: tipb::AnnQueryInfo,
+        ann_query: Arc<tipb::AnnQueryInfo>,
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
-        let ann_query = Arc::new(ann_query_info);
         let mvcc_reader = if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType {
             let index_id = ann_query.get_index_id();
             let target = ann_query
@@ -1226,15 +1329,17 @@ impl SnapCacheCore {
 pub struct SnapCacheKey {
     pub shard_id: u64,
     pub shard_ver: u64,
-    pub table_id: i64,
+    pub start_table_id: i64,
+    pub end_table_id: i64,
 }
 
 impl SnapCacheKey {
-    pub fn new(shard_id: u64, shard_ver: u64, table_id: i64) -> Self {
+    pub fn new(shard_id: u64, shard_ver: u64, start_table_id: i64, end_table_id: i64) -> Self {
         Self {
             shard_id,
             shard_ver,
-            table_id,
+            start_table_id,
+            end_table_id,
         }
     }
 }
