@@ -2309,8 +2309,8 @@ pub mod tests {
     #[test]
     fn test_columnar_builder() {
         init_log_for_test();
-        let columnar_meta_cache = ColumnarMetaCache::default();
         for common_handle in [true, false] {
+            let columnar_meta_cache = ColumnarMetaCache::default();
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
             let columnar_file =
