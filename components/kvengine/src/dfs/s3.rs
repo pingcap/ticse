@@ -32,9 +32,9 @@ use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self, config::Config, Dfs, Error, FileType, MetricsFileType, ReservableWriter, Options, KVENGINE_DFS_LATENCY,
-    KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER,
-    KVENGINE_DFS_THROUGHPUT,
+    self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, ReservableWriter,
+    KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER,
+    KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
 };
 
 const MAX_RETRY_COUNT: u32 = 9;
@@ -1509,9 +1509,7 @@ pub mod test_util {
     use std::sync::{Arc, Mutex};
 
     use rusoto_core::signature::SignedRequest;
-    use rusoto_mock::{
-        MockCredentialsProvider, MockRequestDispatcher,
-    };
+    use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
     use crate::dfs::S3Fs;
 

@@ -4,7 +4,7 @@ use std::{
     cmp,
     collections::HashMap,
     convert::Infallible,
-    io::{Read, Seek, SeekFrom, Write},
+    io::SeekFrom,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -730,7 +730,10 @@ pub fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::FileExt;
+    use std::{
+        io::{Read, Seek},
+        os::unix::fs::FileExt,
+    };
 
     use bytes::Bytes;
     use kvengine::{
@@ -1150,36 +1153,33 @@ mod tests {
             ];
 
             for (start_off, end_off, expected) in cases {
-                let s3fs = s3fs.clone();
-                runtime.block_on(async move {
-                    let key = s3fs.file_key(1, FileType::Sst);
-                    let file_name = "1".to_string();
-                    let opts = engine_traits::GetObjectOptions { start_off, end_off };
-                    let read_data = s3fs
-                        .get_object(key.clone(), file_name.clone(), opts)
-                        .await
-                        .unwrap();
-                    assert_eq!(read_data, expected);
+                let key = s3fs.file_key(1, FileType::Sst);
+                let file_name = "1".to_string();
+                let opts = engine_traits::GetObjectOptions { start_off, end_off };
+                let read_data = s3fs
+                    .get_object(key.clone(), file_name.clone(), opts)
+                    .await
+                    .unwrap();
+                assert_eq!(read_data, expected);
 
-                    let mut f = tempfile().unwrap();
-                    let len = s3fs
-                        .get_object_to_writer(key, file_name, opts, &mut f)
-                        .await
-                        .unwrap();
-                    assert_eq!(len as usize, expected.len());
-                    {
-                        let mut read_data = Vec::with_capacity(len as usize);
-                        f.rewind().unwrap();
-                        f.read_to_end(&mut read_data).unwrap();
-                        assert_eq!(&read_data, expected.as_ref());
-                    }
-                    {
-                        // Test for `read_exact_at`:
-                        let mut read_data = vec![0; len as usize];
-                        f.read_exact_at(&mut read_data, 0).unwrap();
-                        assert_eq!(&read_data, expected.as_ref());
-                    }
-                });
+                let mut f = tempfile().unwrap();
+                let len = s3fs
+                    .get_object_to_writer(key, file_name, opts, &mut f)
+                    .await
+                    .unwrap();
+                assert_eq!(len as usize, expected.len());
+                {
+                    let mut read_data = Vec::with_capacity(len as usize);
+                    f.rewind().unwrap();
+                    f.read_to_end(&mut read_data).unwrap();
+                    assert_eq!(&read_data, expected.as_ref());
+                }
+                {
+                    // Test for `read_exact_at`:
+                    let mut read_data = vec![0; len as usize];
+                    f.read_exact_at(&mut read_data, 0).unwrap();
+                    assert_eq!(&read_data, expected.as_ref());
+                }
             }
         });
 
