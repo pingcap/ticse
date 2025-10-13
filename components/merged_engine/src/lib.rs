@@ -1303,12 +1303,12 @@ impl MergedEngine {
             tikv_util::set_current_region(region_id);
 
             if self.raft.has_dependents(region_id) {
-                debug!("{} delay destroy", self.get_region_tag(region_id, 0));
+                info!("{} delay destroy", self.get_region_tag(region_id, 0));
                 self.delay_destroy_regions.insert(region_id);
                 continue;
             }
 
-            debug!("{} destroy", self.get_region_tag(region_id, 0));
+            info!("{} destroy", self.get_region_tag(region_id, 0));
             self.raft.iterate_peer_states(region_id, false, |k, _| {
                 ctx.pre_ctx
                     .raft_wb
