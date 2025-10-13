@@ -87,6 +87,7 @@ use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
+    init_task_local_sync,
     logger::set_log_level,
     metrics::{dump, dump_to},
     store::find_peer,
@@ -659,9 +660,11 @@ impl StatusServer {
         // thread pool
         let engine = ctx.kvengine.clone();
         let join_handle = ctx.thread_pool.spawn_blocking(move || {
-            engine
-                .collect_columnar_index_stats(keyspace_id)
-                .map(|stats| serde_json::to_string_pretty(&stats).unwrap())
+            init_task_local_sync(|| {
+                engine
+                    .collect_columnar_index_stats(keyspace_id)
+                    .map(|stats| serde_json::to_string_pretty(&stats).unwrap())
+            })
         });
         let stats_json = match join_handle.await {
             Ok(Ok(json)) => json,

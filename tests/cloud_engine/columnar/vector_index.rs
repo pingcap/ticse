@@ -49,9 +49,13 @@ use txn_types::Key;
 
 use crate::{
     alloc_node_id,
-    columnar::{create_keyspace_and_split_tables, send_schema_file_request, DelegateResponse},
+    columnar::{
+        create_keyspace_and_split_tables, send_collect_columnar_index_stats_request,
+        send_schema_file_request, DelegateResponse,
+    },
     info, request_dump_snapshot_on_store,
 };
+
 #[test]
 fn test_build_vector_index() {
     test_util::init_log_for_test();
@@ -319,6 +323,13 @@ fn test_build_vector_index() {
     }
     let stats = vector_index_cache.stats();
     assert!(stats.cache_hit.load(Ordering::Relaxed) > 0);
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
     cluster.stop();
     oss.shutdown();
 }
@@ -491,7 +502,12 @@ fn test_build_vector_index_with_all_rows_deleted() {
         10,
         || "failed to wait vector index snap version".to_string(),
     );
-
+    let columnar_index_stats = block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
     cluster.stop();
     oss.shutdown();
 }
@@ -841,6 +857,14 @@ fn test_read_distance_from_vector_index_and_table() {
             _ => {}
         }
     }
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
+    cluster.stop();
 }
 
 #[test]
@@ -1056,6 +1080,14 @@ fn test_read_distance_from_vector_index() {
         );
         assert_eq!(topn[i].distance, *distance);
     }
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
+    cluster.stop();
 }
 
 #[test]
@@ -1180,6 +1212,12 @@ fn test_drop_vector_index() {
         10,
         || "failed to drop vector index file".to_string(),
     );
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert!(columnar_index_stats.is_empty());
     cluster.stop();
     oss.shutdown();
 }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::table::{columnar::VectorIndexDef, SnapVersion};
 
 /// Statistics about the columnar index coverage for a specific table and index
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColumnarIndexStats {
     pub table_id: i64,
