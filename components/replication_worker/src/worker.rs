@@ -881,7 +881,8 @@ impl ReplicationWorker {
             return Ok(());
         }
 
-        info!("send_resolved_ts"; "last_update_time" => self.last_update_ts);
+        let merged_store_id = self.merged_store_id();
+        info!("{} send_resolved_ts", merged_store_id; "last_update_time" => self.last_update_ts);
         self.resolved_regions.clear();
         for (&region_id, delegate) in &mut self.region_delegates {
             try_force_stop_err!(self);
@@ -892,7 +893,7 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            debug!("{} send_resolved_ts: ts: {}", region_id, ts);
+            debug!("{}:{} send_resolved_ts: {}", merged_store_id, region_id, ts);
             for (req_key, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.state.is_initialized() {
                     debug_assert!(req_info.resolved_ts < ts);
@@ -1505,7 +1506,7 @@ impl ReplicationWorker {
         let mut sink_err_requests: Vec<(RequestKey, cdc::Error)> = vec![];
 
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            debug!("{} handle_applied: region delegate not found, skip", tag);
+            debug!("{} handle_applied: region delegate not found, skip", tag; "events" => ?region_events);
             return sink_err_requests;
         };
 
@@ -1539,7 +1540,7 @@ impl ReplicationWorker {
                         if req_info.in_range(entry.get_key()) {
                             entries_to_send.push(entry.clone());
 
-                            debug!("send event";
+                            trace!("send event";
                                 "key" => LogValue::key(entry.get_key()),
                                 "commit_ts" => entry.get_commit_ts(),
                                 "region" => region_id,
