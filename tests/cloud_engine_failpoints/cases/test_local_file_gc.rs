@@ -109,136 +109,6 @@ fn test_no_mistakenly_delete_files_when_region_split() {
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
 }
 
-// This test verifies that files are protected during node restart when shard
-// meta is successfully persisted. The test simulates a scenario where:
-// 1. Files are preprocessed and shard meta is successfully persisted to disk
-// 2. During TiKVServer::setup, the persisted changeset is applied to kvengine
-// 3. When GC worker starts later in TiKVServer::run, these files are already
-//    tracked in kvengine's metadata
-// 4. GC correctly protects these files from deletion since they are properly
-//    tracked
-// This ensures that files are safe from GC when they are properly recorded in
-// kvengine's metadata through successful shard meta persistence and apply.
-#[test]
-fn test_no_mistakenly_delete_files_when_node_restart() {
-    init_log_for_test();
-
-    let node_id = alloc_node_id();
-    let mut cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
-        // Set a short GC timeout and tick interval to trigger the GC procedure faster
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(300);
-        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(300);
-        // Set a small write buffer size to trigger flush faster
-        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
-        // Set a short file TTL to ensure file reads happen.
-        cfg.kvengine.file_ttl = 1;
-    });
-
-    // Enable failpoint to pause after load local files before apply.
-    fail::cfg("after_load_local_files", "pause").unwrap();
-
-    // Write some data to trigger flush
-    let mut client = cluster.new_client();
-    client.put_kv(0..100, i_to_key, i_to_val);
-    // Wait for ShardMeta is persisted to the disk, so that recover_change_set()
-    // will apply the change set to kvengine during TikvServer::setup().
-    thread::sleep(Duration::from_secs(1));
-
-    // Stop the node.
-    cluster.stop_node(node_id);
-    // Enable skip tracking files in preprocess change set.
-    fail::cfg("before_track_files_in_preprocess_change_set", "return").unwrap();
-
-    cluster.start_node(node_id, |_, cfg| {
-        // Set a short GC timeout and tick interval to trigger the GC procedure faster
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(300);
-        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(300);
-        // Set a small write buffer size to trigger flush faster
-        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
-        // Set a short file TTL to ensure file reads happen.
-        cfg.kvengine.file_ttl = 1;
-    });
-
-    // Wait for GC to run
-    thread::sleep(Duration::from_secs(1));
-
-    let config = cluster.get_node_config(node_id);
-    let db_dir = std::path::Path::new(&config.storage.data_dir).join("db");
-    let sst_count: usize = std::fs::read_dir(&db_dir)
-        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
-        .count();
-    assert_ne!(sst_count, 0, "the number of SST files should not be 0");
-}
-
-// This test verifies the handling of files during node restart when shard meta
-// persistence is unpersisted. The test simulates a scenario where:
-// 1. Files are preprocessed but shard meta (preprocess index) is not persisted
-//    to disk yet.
-// 2. Node restarts in this intermediate state
-// 3. GC runs and might mistakenly delete these files
-// 4. Preprocess is re-executed and files are re-downloaded
-// This ensures that even if GC deletes files that weren't properly tracked due
-// to incomplete shard meta persistence, the system can recover by
-// re-downloading the files during preprocess.
-#[test]
-fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard_meta() {
-    init_log_for_test();
-
-    let node_id = alloc_node_id();
-    let mut cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
-        // Set a short GC timeout and tick interval to trigger the GC procedure faster
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(300);
-        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(300);
-        // Set a small write buffer size to trigger flush faster
-        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
-        // Set a short file TTL to ensure file reads happen.
-        cfg.kvengine.file_ttl = 1;
-    });
-
-    // Enable failpoint to pause after load local files before apply.
-    fail::cfg("after_load_local_files", "pause").unwrap();
-    fail::cfg("skip_apply_flush_shard_meta", "return").unwrap();
-
-    // Write some data to trigger flush
-    let mut client = cluster.new_client();
-    client.put_kv(0..100, i_to_key, i_to_val);
-    // Wait for ShardMeta is persisted to the disk, so that recover_change_set()
-    // will apply the change set to kvengine during TikvServer::setup().
-    thread::sleep(Duration::from_secs(1));
-
-    // Stop the node.
-    cluster.stop_node(node_id);
-    // Enable skip tracking files in preprocess change set.
-    fail::cfg("before_track_files_in_preprocess_change_set", "pause").unwrap();
-
-    cluster.start_node(node_id, |_, cfg| {
-        // Set a short GC timeout and tick interval to trigger the GC procedure faster
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(300);
-        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(300);
-        // Set a small write buffer size to trigger flush faster
-        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
-        // Set a short file TTL to ensure file reads happen.
-        cfg.kvengine.file_ttl = 1;
-    });
-
-    // Wait for GC to run
-    thread::sleep(Duration::from_secs(1));
-    fail::remove("before_track_files_in_preprocess_change_set");
-    // Wait for preprocess load files
-    thread::sleep(Duration::from_secs(1));
-
-    let config = cluster.get_node_config(node_id);
-    let db_dir = std::path::Path::new(&config.storage.data_dir).join("db");
-    let sst_count: usize = std::fs::read_dir(&db_dir)
-        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
-        .count();
-    assert_ne!(sst_count, 0, "the number of SST files should not be 0");
-}
-
 // This test verifies that txn files are properly protected from GC during their
 // lifecycle. The test:
 // 1. Pauses txn file apply using failpoint after files are downloaded but
@@ -433,6 +303,206 @@ fn test_no_mistakenly_delete_txn_files_when_region_split() {
         "test failed: all txn files were deleted by GC!"
     );
     write_handle.join().unwrap();
+    oss.shutdown();
+}
+
+// This test verifies that files are protected during node restart when shard
+// meta is successfully persisted. The test simulates a scenario where:
+// 1. Files are preprocessed and shard meta is successfully persisted to disk
+// 2. During TiKVServer::setup, the persisted changeset is applied to kvengine
+// 3. When GC worker starts later in TiKVServer::run, these files are already
+//    tracked in kvengine's metadata
+// 4. GC correctly protects these files from deletion since they are properly
+//    tracked
+// This ensures that files are safe from GC when they are properly recorded in
+// kvengine's metadata through successful shard meta persistence and apply.
+#[test]
+fn test_no_mistakenly_delete_files_when_node_restart() {
+    init_log_for_test();
+
+    let node_id = alloc_node_id();
+    let mut cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        // Set a short GC timeout and tick interval to trigger the GC procedure faster
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(300);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(300);
+        // Set a small write buffer size to trigger flush faster
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        // Set a short file TTL to ensure file reads happen.
+        cfg.kvengine.file_ttl = 1;
+    });
+
+    // Enable failpoint to pause after load local files before apply.
+    fail::cfg("after_load_local_files", "pause").unwrap();
+
+    // Write some data to trigger flush
+    let mut client = cluster.new_client();
+    client.put_kv(0..100, i_to_key, i_to_val);
+    // Wait for ShardMeta is persisted to the disk, so that recover_change_set()
+    // will apply the change set to kvengine during TikvServer::setup().
+    thread::sleep(Duration::from_secs(1));
+
+    // Stop the node.
+    cluster.stop_node(node_id);
+    // Enable skip tracking files in preprocess change set.
+    fail::cfg("before_track_pending_files", "return").unwrap();
+
+    cluster.start_node(node_id, |_, cfg| {
+        // Set a short GC timeout and tick interval to trigger the GC procedure faster
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(300);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(300);
+        // Set a small write buffer size to trigger flush faster
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        // Set a short file TTL to ensure file reads happen.
+        cfg.kvengine.file_ttl = 1;
+    });
+
+    // Wait for GC to run
+    thread::sleep(Duration::from_secs(1));
+
+    let config = cluster.get_node_config(node_id);
+    let db_dir = std::path::Path::new(&config.storage.data_dir).join("db");
+    let sst_count: usize = std::fs::read_dir(&db_dir)
+        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
+        .count();
+    assert_ne!(sst_count, 0, "the number of SST files should not be 0");
+}
+
+// This test verifies the handling of files during node restart when shard meta
+// persistence is unpersisted. The test simulates a scenario where:
+// 1. Files are preprocessed but shard meta (preprocess index) is not persisted
+//    to disk yet.
+// 2. Node restarts in this intermediate state
+// 3. GC runs and might mistakenly delete these files
+// 4. Preprocess is re-executed and files are re-downloaded
+// This ensures that even if GC deletes files that weren't properly tracked due
+// to incomplete shard meta persistence, the system can recover by
+// re-downloading the files during preprocess.
+#[test]
+fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard_meta() {
+    init_log_for_test();
+
+    const KEYSPACE_ID: u32 = 10;
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+
+    let node_id = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, cfg| {
+        cfg.dfs = dfs_config.clone();
+        cfg.enable_inner_key_offset = true;
+        // Set a small write buffer size to trigger flush faster
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(vec![alloc_node_id()], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 1);
+
+    // Enable failpoint to pause after load local files before apply.
+    fail::cfg("after_load_local_files", "pause").unwrap();
+    fail::cfg("skip_apply_flush_shard_meta", "return").unwrap();
+
+    // Write some data to trigger flush (creates SST files)
+    let mut client = cluster.new_client();
+    client.put_kv(0..100, i_to_key, i_to_val);
+
+    // Create client with txn file support and write data using txn file method
+    // (creates Txn files)
+    let mut txn_client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    txn_client.split_keyspace(KEYSPACE_ID);
+
+    // Write data using txn file method to generate txn files
+    let write_handle = thread::spawn(move || {
+        let gen_key = i_to_keyspace_key(KEYSPACE_ID);
+        txn_client
+            .try_put_kv(
+                0..50,
+                &gen_key,
+                |i: usize| format!("txn_value_{:03}", i).into_bytes().repeat(3),
+                MutateOptions {
+                    commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
+                    write_method: TxnWriteMethod::FileBased,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    });
+
+    // Wait for ShardMeta is persisted to the disk, so that recover_change_set()
+    // will apply the change set to kvengine during TikvServer::setup().
+    thread::sleep(Duration::from_secs(1));
+
+    // Wait for txn file write to complete
+    write_handle.join().unwrap();
+
+    // Stop the node.
+    cluster.stop_node(node_id);
+
+    let config = cluster.get_node_config(node_id);
+    let data_dir = std::path::Path::new(&config.storage.data_dir);
+    let db_dir = data_dir.join("db");
+    let txn_dir = db_dir.join("txn");
+
+    // Manually delete all SST files from data_dir to simulate GC deletion
+    // Note: Simulating GC deletion during preprocessing is not simple to implement,
+    // so we use manual file deletion to achieve similar effects.
+    let sst_files: Vec<_> = std::fs::read_dir(&db_dir)
+        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
+        .map(|e| e.path())
+        .collect();
+    for sst_file in sst_files {
+        if let Err(e) = std::fs::remove_file(&sst_file) {
+            panic!("failed to delete SST file {:?}: {}", sst_file, e);
+        }
+    }
+
+    // Manually delete all Txn files from txn directory to simulate GC deletion
+    let txn_files: Vec<_> = std::fs::read_dir(&txn_dir)
+        .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map_or(false, |ext| ext == "txn"))
+        .map(|e| e.path())
+        .collect();
+    for txn_file in txn_files {
+        if let Err(e) = std::fs::remove_file(&txn_file) {
+            panic!("failed to delete Txn file {:?}: {}", txn_file, e);
+        }
+    }
+
+    cluster.start_node(node_id, |_, cfg| {
+        // Set a short GC timeout and tick interval to trigger the GC procedure faster
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(300);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(300);
+        // Set a small write buffer size to trigger flush faster
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        // Set a short file TTL to ensure file reads happen.
+        cfg.kvengine.file_ttl = 1;
+    });
+    // Wait for preprocess load files
+    thread::sleep(Duration::from_secs(1));
+
+    // Verify SST files are re-downloaded
+    let sst_count: usize = std::fs::read_dir(&db_dir)
+        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
+        .count();
+    assert_ne!(sst_count, 0, "the number of SST files should not be 0");
+
+    // Verify Txn files are re-downloaded
+    let txn_count: usize = std::fs::read_dir(&txn_dir)
+        .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map_or(false, |ext| ext == "txn"))
+        .count();
+    assert_ne!(txn_count, 0, "the number of Txn files should not be 0");
+
     oss.shutdown();
 }
 

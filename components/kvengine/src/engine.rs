@@ -849,6 +849,30 @@ impl EngineCore {
         shard_id: u64,
         seq: u64,
         file_type: PendingFileType,
+        file_ids: &HashMap<u64, FileMeta>,
+    ) -> Option<()> {
+        if file_ids.is_empty() {
+            return Some(());
+        }
+
+        let shard = self.get_shard(shard_id)?;
+        let mut pending_files = shard.unapplied_pending_files.write().unwrap();
+        pending_files.insert(
+            seq,
+            PendingFileInfo {
+                file_type,
+                file_ids: file_ids.keys().cloned().collect(),
+            },
+        );
+        Some(())
+    }
+
+    // Similar to track_unapplied_pending_files, but used to track txn files.
+    pub fn track_unapplied_pending_files_txn_file(
+        &self,
+        shard_id: u64,
+        seq: u64,
+        file_type: PendingFileType,
         file_ids: Vec<u64>,
     ) -> Option<()> {
         if file_ids.is_empty() {
