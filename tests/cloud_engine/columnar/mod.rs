@@ -27,7 +27,7 @@ use kvengine::{
         columnar,
         columnar::{
             filter::TableScanCtx, new_int_handle_column_info, new_version_column_info,
-            ColumnarFilterReader,
+            ColumnarFilterReader, ColumnarMetaCache,
         },
         schema_file::{build_schema_file, Schema, SchemaBuf},
         sstable::{BlockCache, BlockCacheType},
@@ -643,6 +643,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         prepare_type: PrepareType::All,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
+        columnar_meta_cache: ColumnarMetaCache::default(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -965,6 +966,7 @@ fn test_columnar_ia_file() {
         prepare_type: PrepareType::All,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
+        columnar_meta_cache: ColumnarMetaCache::default(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime

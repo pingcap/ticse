@@ -19,7 +19,7 @@ use kvengine::{
     table::{
         columnar::{
             new_int_handle_column_info, new_version_column_info, Block, ColumnarFilterReader,
-            VectorIndexDef,
+            ColumnarMetaCache, VectorIndexDef,
         },
         schema_file::{build_schema_file, Schema, SchemaBuf},
         sstable::BlockCache,
@@ -246,6 +246,7 @@ fn test_build_vector_index() {
         prepare_type: PrepareType::All,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
+        columnar_meta_cache: ColumnarMetaCache::default(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let remote_snap = dfs
