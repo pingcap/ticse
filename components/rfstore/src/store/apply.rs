@@ -961,7 +961,7 @@ impl Applier {
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
             let (resp, result) = self.apply_raft_log(ctx, &cmd);
-            debug!("{} handle_raft_entry_normal", self.tag();
+            tikv_util::trace!("{} handle_raft_entry_normal", self.tag();
                 "cmd" => ?cmd, "resp" => ?resp, "result" => ?result, "index" => index, "term" => term);
             if resp.has_header() && resp.get_header().has_error() {
                 warn!("{} handle_raft_entry_normal error: {:?}", self.tag(), resp.get_header().get_error();

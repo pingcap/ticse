@@ -4220,7 +4220,7 @@ impl<'a> PreprocessContext<'a> {
         apply_ctx: &mut ApplyContext,
     ) {
         for msg in self.apply_msgs.msgs.drain(..) {
-            debug!("{} handle apply msg: {:?}", applier.tag(), msg);
+            tikv_util::trace!("{} handle apply msg: {:?}", applier.tag(), msg);
             applier.handle_msg(apply_ctx, msg);
         }
     }
