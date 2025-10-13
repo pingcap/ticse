@@ -100,6 +100,7 @@ pub struct ReplicationWorker {
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
     grpc_server: Option<grpcio::Server>,
+    health_service: Option<HealthService>,
     kube_api: Option<Arc<KubeApi>>,
     runtime: tokio::runtime::Runtime,
 
@@ -126,6 +127,13 @@ pub struct ReplicationWorker {
     working_dir: PathBuf,
     stop: bool,
     force_stop: ForceStop,
+}
+
+impl Drop for ReplicationWorker {
+    fn drop(&mut self) {
+        // Call shutdown again for safety (and handle the case of force stop).
+        self.shutdown();
+    }
 }
 
 impl ReplicationWorker {
@@ -225,6 +233,7 @@ impl ReplicationWorker {
             merged_engine,
             runtime,
             grpc_server: None,
+            health_service: None,
             kube_api,
             keyspaces: keyspace_services,
             cdc_addrs,
@@ -262,17 +271,26 @@ impl ReplicationWorker {
         let security_mgr = worker.ctx.pd.get_security_mgr();
         let service = ReplicationService::new(worker.merged_engine.get_kv(), tx.clone());
         let health_service = HealthService::default();
-        health_service.set_serving_status("", ServingStatus::Serving);
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
             .register_service(create_change_data(service.clone()))
             .register_service(create_tikv(service))
-            .register_service(create_health(health_service));
+            .register_service(create_health(health_service.clone()));
         let sb = security_mgr.bind(sb, &addr.ip().to_string(), addr.port());
         let mut grpc_server = sb.build().unwrap();
         grpc_server.start();
+        health_service.set_serving_status("", ServingStatus::Serving);
         worker.grpc_server = Some(grpc_server);
+        worker.health_service = Some(health_service);
         Ok(worker)
+    }
+
+    fn shutdown(&mut self) {
+        // grpc_server should be dropped before merged_engine.
+        let _ = self.grpc_server.take();
+        if let Some(health_service) = self.health_service.take() {
+            health_service.shutdown();
+        }
     }
 
     #[inline]
@@ -458,9 +476,7 @@ impl ReplicationWorker {
             }
             CdcMsg::Stop => {
                 self.stop = true;
-                if let Some(mut grpc_server) = self.grpc_server.take() {
-                    grpc_server.shutdown();
-                }
+                self.shutdown();
             }
         }
     }
@@ -529,6 +545,7 @@ impl ReplicationWorker {
     fn handle_open_conn(&mut self, conn: Conn) {
         let conn_id = conn.get_id();
         self.conns.insert(conn_id, conn);
+        self.conn_regions.insert(conn_id, HashSet::default());
     }
 
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
@@ -599,6 +616,14 @@ impl ReplicationWorker {
         let tag = snap_access.get_tag();
         let merged_store_id = self.merged_store_id();
         let region_id = request.region_id;
+
+        let Some(conn_regions) = self.conn_regions.get_mut(&conn_id) else {
+            info!("{} cdc register: conn is closed, skip", tag;
+                "conn" => ?conn_id, "request" => %request.request_id);
+            return Ok(());
+        };
+        conn_regions.insert(region_id);
+
         let delegate = self
             .region_delegates
             .entry(region_id)
@@ -612,10 +637,6 @@ impl ReplicationWorker {
                 return Ok(());
             }
         };
-        self.conn_regions
-            .entry(conn_id)
-            .or_default()
-            .insert(region_id);
         let mut register_handler =
             RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
         debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
@@ -1665,6 +1686,9 @@ impl ReplicationWorker {
     fn remove_region(&mut self, region_id: u64) {
         self.region_to_keyspace.remove(&region_id);
         self.region_delegates.remove(&region_id);
+        for conn_regions in self.conn_regions.values_mut() {
+            conn_regions.remove(&region_id);
+        }
     }
 
     fn store_working_dir(&self, store_id: u64) -> PathBuf {

@@ -327,7 +327,13 @@ fn test_random_replication() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let row_key_5 = encode_pd_table_key(table_id, 5);
     block_on(pd_client.split_regions_with_retry(vec![row_key_5.clone()], Duration::from_secs(30)))
-        .unwrap();
+        .unwrap_or_else(|e| {
+            panic!(
+                "split region failed: {:?}, key: {}",
+                e,
+                LogValue::key(&row_key_5)
+            )
+        });
     let row_key_1 = encode_pd_table_key(table_id, 1);
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
