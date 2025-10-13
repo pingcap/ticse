@@ -46,7 +46,7 @@ use rfengine::{iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, TRUNCATE_
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
     store::{
-        get_preprocess_cmd, load_last_raft_state_from_wb,
+        get_preprocess_cmd, is_region_initialized, load_last_raft_state_from_wb,
         state::{RaftApplyState, RaftState},
         write_engine_meta, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
         PeerMsg, PeerTag, PreprocessContext, PreprocessRef, RecoverHandler, RegionIdVer, StoreMsg,
@@ -1618,14 +1618,8 @@ fn fetch_raft_entries_to_region_progress(
 }
 
 fn peer_is_skippable(region_local_state: &RegionLocalState) -> bool {
-    if region_local_state.state == PeerState::Tombstone {
-        return true;
-    }
-
-    let region = region_local_state.get_region();
-    // The "replicated" peers have no region info. See `PeerFsm::replicate`.
-    // Skip these peers until they get region info after restore snapshot.
-    // Besides, the initial region has empty start_key and end_key as well, and it's
-    // OK the skip this region for replication worker.
-    region.start_key.is_empty() && region.end_key.is_empty()
+    // `start_key` is empty if region is not initialized, and we will get incorrect
+    // keyspace.
+    region_local_state.state == PeerState::Tombstone
+        || !is_region_initialized(region_local_state.get_region())
 }
