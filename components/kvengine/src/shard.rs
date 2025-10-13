@@ -8,7 +8,7 @@ use std::{
     ops::Deref,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -151,7 +151,7 @@ pub struct Shard {
     /// 1. Protecting files from GC during the download -> apply lifecycle
     /// 2. Performance impact is minimal as the map is usually empty in normal
     ///    cases
-    pub(crate) unapplied_pending_files: RwLock<BTreeMap<u64, PendingFileInfo>>,
+    pub(crate) unapplied_pending_files: Mutex<BTreeMap<u64, PendingFileInfo>>,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -281,7 +281,7 @@ impl Shard {
             checked_schema_ver: Default::default(),
             #[cfg(any(test, feature = "testexport"))]
             max_used_gc_safe_point: RwLock::new(0.into()),
-            unapplied_pending_files: RwLock::new(BTreeMap::new()),
+            unapplied_pending_files: Mutex::new(BTreeMap::new()),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -845,7 +845,7 @@ impl Shard {
     }
 
     pub fn get_unapplied_pending_files(&self) -> HashSet<u64> {
-        let pending_files = self.unapplied_pending_files.read().unwrap();
+        let pending_files = self.unapplied_pending_files.lock().unwrap();
         let mut all_files = HashSet::new();
 
         for info in pending_files.values() {

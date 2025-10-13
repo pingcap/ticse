@@ -850,13 +850,19 @@ impl EngineCore {
         seq: u64,
         file_type: PendingFileType,
         file_ids: &HashMap<u64, FileMeta>,
-    ) -> Option<()> {
+    ) {
         if file_ids.is_empty() {
-            return Some(());
+            return;
         }
 
-        let shard = self.get_shard(shard_id)?;
-        let mut pending_files = shard.unapplied_pending_files.write().unwrap();
+        let Some(shard) = self.get_shard(shard_id) else {
+            // Shard may not exist due to concurrent operations (e.g., region split/merge/
+            // destroy happened after prepare_change_set started but before we reach here).
+            // This is safe to ignore - the subsequent apply_change_set will fail with
+            // ShardNotFound, which is the expected behavior for destroyed regions.
+            return;
+        };
+        let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
         pending_files.insert(
             seq,
             PendingFileInfo {
@@ -864,7 +870,6 @@ impl EngineCore {
                 file_ids: file_ids.keys().cloned().collect(),
             },
         );
-        Some(())
     }
 
     // Similar to track_unapplied_pending_files, but used to track txn files.
@@ -874,13 +879,17 @@ impl EngineCore {
         seq: u64,
         file_type: PendingFileType,
         file_ids: Vec<u64>,
-    ) -> Option<()> {
+    ) {
         if file_ids.is_empty() {
-            return Some(());
+            return;
         }
 
-        let shard = self.get_shard(shard_id)?;
-        let mut pending_files = shard.unapplied_pending_files.write().unwrap();
+        let Some(shard) = self.get_shard(shard_id) else {
+            // Safe to ignore if shard doesn't exist. See track_unapplied_pending_files
+            // for detailed explanation.
+            return;
+        };
+        let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
         pending_files.insert(
             seq,
             PendingFileInfo {
@@ -888,7 +897,6 @@ impl EngineCore {
                 file_ids,
             },
         );
-        Some(())
     }
 
     // Cleanup unapplied pending files
@@ -898,35 +906,22 @@ impl EngineCore {
         seq: u64,
         file_type: PendingFileType,
     ) {
-        let mut pending_files = shard.unapplied_pending_files.write().unwrap();
+        let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
         if pending_files.is_empty() {
             return;
         }
         fail_point!("before_cleanup_unapplied_pending_files", |_| {});
 
-        // Collect entries to remove (all entries with seq <= current_seq and same type)
-        let to_remove: Vec<u64> = pending_files
-            .range(..=seq)
-            .filter(|(_, info)| info.file_type == file_type)
-            .map(|(seq, _)| *seq)
-            .collect();
-
-        debug!(
-            "cleanup unapplied pending files: seq -> files: {:?}",
-            to_remove
-                .iter()
-                .map(|seq| format!(
-                    "{} -> {:?}",
-                    seq,
-                    pending_files.get(seq).map(|info| &info.file_ids)
-                ))
-                .collect::<Vec<_>>()
-        );
-
-        // Remove collected entries
-        for seq in to_remove {
-            pending_files.remove(&seq);
-        }
+        pending_files.retain(|s, info| {
+            let keep = *s > seq || info.file_type != file_type;
+            if !keep {
+                debug!(
+                    "cleanup unapplied pending files: seq {} -> files: {:?}",
+                    s, info.file_ids
+                );
+            }
+            keep
+        });
     }
 
     // meta_committed should be called when a change set is committed in the raft
