@@ -1564,6 +1564,10 @@ pub mod test_util {
                         };
                         if created {
                             MockRequestDispatcher::with_status(200)
+                                .with_header(
+                                    http::header::CONTENT_LENGTH.as_str(),
+                                    &file_data.len().to_string(),
+                                )
                                 .with_body(std::str::from_utf8(&file_data).unwrap())
                                 .dispatch(request, _timeout)
                                 .await
