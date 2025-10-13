@@ -286,39 +286,6 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                 .into());
             }
         }
-        /*
-        // Handle rollback.
-        // The rollback information may come from either a Rollback record or a record
-        // with `has_overlapped_rollback` flag.
-        if commit_ts == reader.start_ts
-            && (write.write_type == WriteType::Rollback || write.has_overlapped_rollback)
-        {
-            assert!(write.has_overlapped_rollback || write.start_ts == commit_ts);
-            return Err(ErrorInner::PessimisticLockRolledBack {
-                start_ts: reader.start_ts,
-                key: key.into_raw()?,
-            }
-            .into());
-        }
-        // If `commit_ts` we seek is already before `start_ts`, the rollback must not
-        // exist.
-        if commit_ts > reader.start_ts {
-            if let Some((older_commit_ts, older_write)) =
-                reader.seek_write(&key, reader.start_ts)?
-            {
-                if older_commit_ts == reader.start_ts
-                    && (older_write.write_type == WriteType::Rollback
-                        || older_write.has_overlapped_rollback)
-                {
-                    return Err(ErrorInner::PessimisticLockRolledBack {
-                        start_ts: reader.start_ts,
-                        key: key.into_raw()?,
-                    }
-                    .into());
-                }
-            }
-        }
-        */
 
         // Check data constraint when acquiring pessimistic lock. But in case we are
         // going to lock it with write conflict, we do not check it since the
