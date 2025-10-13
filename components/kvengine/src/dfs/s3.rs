@@ -1589,7 +1589,7 @@ pub mod test_util {
             file_data: file_data.to_vec(),
         }));
         let dispatcher = S3TestDispatcher { state };
-        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher.clone());
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("test-s3-client")
