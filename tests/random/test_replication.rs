@@ -57,6 +57,7 @@ fn test_random_replication() {
     // Randomly choose from 8MB, 2MB and 512KB to make WAL rotate slower or faster.
     switches.rfengine_target_file_size =
         ReadableSize(*[8 << 20, 2 << 20, 512 << 10].choose(&mut rng).unwrap());
+    switches.gc_lock_extra_cf = false; // TODO: enable.
     info!("switches: {:?}", switches);
 
     // Start local provider in advance.

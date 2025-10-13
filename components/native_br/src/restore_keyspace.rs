@@ -1505,12 +1505,12 @@ impl BackupCluster {
             // retry.
             peers.sort_by(|a, b| {
                 let term_last_a = (
-                    a.raft_state.get_hard_state().get_term(),
+                    a.raft_state.get_term(),
                     a.raft_state.get_last_index(),
                     !a.store_id,
                 );
                 let term_last_b = (
-                    b.raft_state.get_hard_state().get_term(),
+                    b.raft_state.get_term(),
                     b.raft_state.get_last_index(),
                     !b.store_id,
                 );

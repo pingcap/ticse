@@ -46,7 +46,7 @@ use rfengine::{iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, TRUNCATE_
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
     store::{
-        get_preprocess_cmd, load_last_raft_state_from_wb,
+        get_preprocess_cmd, is_region_initialized, load_last_raft_state_from_wb,
         state::{RaftApplyState, RaftState},
         write_engine_meta, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
         PeerMsg, PeerTag, PreprocessContext, PreprocessRef, RecoverHandler, RegionIdVer, StoreMsg,
@@ -631,8 +631,8 @@ impl MergedEngine {
                         region_id, low_idx, high_idx, err
                     );
                 }
-                for entry in entry_buf.iter() {
-                    batch.append_raft_log(region_id, region_id, entry);
+                for entry in entry_buf {
+                    batch.append_raft_log(region_id, region_id, &entry);
                 }
                 batch.truncate_raft_log(region_id, region_id, region_progress.truncated_index);
                 box_try!(merged_raft.write(batch));
@@ -1310,7 +1310,9 @@ impl MergedEngine {
 
             debug!("{} destroy", self.tag_from_region_id(region_id));
             self.raft.iterate_peer_states(region_id, false, |k, _| {
-                ctx.pre_ctx.raft_wb.set_state(region_id, region_id, k, &[]);
+                ctx.pre_ctx
+                    .raft_wb
+                    .set_state_bytes(region_id, region_id, k.clone(), Bytes::new());
                 true
             });
             ctx.pre_ctx
@@ -1426,11 +1428,11 @@ fn update_peer_state(
         let region_version = origin_state.get_region().get_region_epoch().get_version();
         let merged_region_state = merge_region_local_state(&origin_state, store_id);
         let data = merged_region_state.write_to_bytes().unwrap();
-        wb.set_state(
+        wb.set_state_bytes(
             region_id,
             region_id,
-            &rfengine::region_state_key(region_version),
-            &data,
+            rfengine::region_state_key(region_version),
+            data.into(),
         );
     } else {
         wb.set_state_bytes(region_id, region_id, k.clone(), v.clone());
@@ -1641,14 +1643,8 @@ fn fetch_raft_entries_to_region_progress(
 }
 
 fn peer_is_skippable(region_local_state: &RegionLocalState) -> bool {
-    if region_local_state.state == PeerState::Tombstone {
-        return true;
-    }
-
-    let region = region_local_state.get_region();
-    // The "replicated" peers have no region info. See `PeerFsm::replicate`.
-    // Skip these peers until they get region info after restore snapshot.
-    // Besides, the initial region has empty start_key and end_key as well, and it's
-    // OK the skip this region for replication worker.
-    region.start_key.is_empty() && region.end_key.is_empty()
+    // `start_key` is empty if region is not initialized, and we will get incorrect
+    // keyspace.
+    region_local_state.state == PeerState::Tombstone
+        || !is_region_initialized(region_local_state.get_region())
 }
