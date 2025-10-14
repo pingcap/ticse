@@ -502,7 +502,8 @@ fn test_build_vector_index_with_all_rows_deleted() {
         10,
         || "failed to wait vector index snap version".to_string(),
     );
-    let columnar_index_stats = block_on(send_collect_columnar_index_stats_request(
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
         &status_addr,
         keyspace_id,
     ));
