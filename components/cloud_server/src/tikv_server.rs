@@ -1185,6 +1185,7 @@ impl TikvServer {
             .low_space_threshold
             .as_disks_size(&kv_opts.local_dirs)
             .ctx("get_disks_stats")?;
+        kv_opts.file_ttl = conf.kvengine.file_ttl;
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
