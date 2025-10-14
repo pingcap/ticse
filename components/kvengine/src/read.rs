@@ -2121,7 +2121,7 @@ impl CloudColumnarReaders {
                     Arc::clone(&self.ann_query_info),
                     self.start_ts,
                 )
-                .map_err(|e| crate::table::Error::Other(e.to_string().into()))?,
+                .map_err(|e| crate::table::Error::Other(e.to_string()))?,
             );
         }
         loop {
@@ -2142,7 +2142,7 @@ impl CloudColumnarReaders {
                         self.ann_query_info.clone(),
                         self.start_ts,
                     )
-                    .map_err(|e| crate::table::Error::Other(e.to_string().into()))?,
+                    .map_err(|e| crate::table::Error::Other(e.to_string()))?,
                 );
                 continue;
             }
@@ -2290,7 +2290,7 @@ impl CloudColumnarReader {
             let start = Instant::now_coarse();
             let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
                 &self.tag,
-                &ia_mgr,
+                ia_mgr,
                 self.keyspace_id,
                 Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
             ))
@@ -2375,8 +2375,8 @@ impl CloudColumnarReader {
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
         self.block.get_handle_buf().serialize_for_tiflash(
             &mut data,
-            col_info.get_tp() as i32,
-            Self::is_unsigned(&col_info),
+            col_info.get_tp(),
+            Self::is_unsigned(col_info),
             col_info.get_column_len() as usize,
         );
         self.serialize_cost += start.saturating_elapsed_secs();
@@ -2390,8 +2390,8 @@ impl CloudColumnarReader {
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
         self.block.get_version_buf().serialize_for_tiflash(
             &mut data,
-            col_info.get_tp() as i32,
-            Self::is_unsigned(&col_info),
+            col_info.get_tp(),
+            Self::is_unsigned(col_info),
             col_info.get_column_len() as usize,
         );
         self.serialize_cost += start.saturating_elapsed_secs();
@@ -2412,15 +2412,15 @@ impl CloudColumnarReader {
         if col_info.get_pk_handle() {
             self.block.get_handle_buf().serialize_for_tiflash(
                 &mut data,
-                col_info.get_tp() as i32,
-                Self::is_unsigned(&col_info),
+                col_info.get_tp(),
+                Self::is_unsigned(col_info),
                 col_info.get_column_len() as usize,
             );
         } else {
             self.block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
-                col_info.get_tp() as i32,
-                Self::is_unsigned(&col_info),
+                col_info.get_tp(),
+                Self::is_unsigned(col_info),
                 col_info.get_column_len() as usize,
             );
         }
