@@ -215,6 +215,10 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
+
+    // Status server request path whitelist. Can use regular expression.
+    #[online_config(skip)]
+    pub status_server_path_whitelist: Vec<String>,
 }
 
 impl Default for Config {
@@ -280,6 +284,7 @@ impl Default for Config {
             simplify_metrics: false,
             push_metrics_addr: "".to_owned(),
             push_metrics_interval: ReadableDuration::secs(30),
+            status_server_path_whitelist: vec![],
         }
     }
 }

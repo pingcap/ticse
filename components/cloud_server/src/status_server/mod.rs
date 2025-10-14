@@ -62,6 +62,7 @@ use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use raftstore::{coprocessor::RegionInfoProvider, RegionInfo, RegionInfoAccessor};
+use regex::Regex;
 use rfengine::{
     load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, RAFT_TRUNCATED_STATE_KEY,
 };
@@ -78,7 +79,7 @@ use security::{self, SecurityConfig};
 use serde_json::Value;
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
-    config::{ConfigController, LogLevel},
+    config::{ConfigController, LogLevel, TikvConfig},
     server::status_server::profile::start_one_cpu_profile,
     storage::CloudStore,
 };
@@ -2535,6 +2536,7 @@ impl StatusServer {
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
+            path_whitelist: PathWhitelist::from_config(&self.cfg_controller.get_current()),
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -2555,6 +2557,10 @@ impl StatusServer {
                             if path.starts_with(FAIL_POINTS_REQUEST_PATH) {
                                 return handle_fail_points_request(req).await;
                             }
+                        }
+
+                        if !ctx.path_whitelist.is_match(&path) {
+                            return Ok(make_response(StatusCode::FORBIDDEN, "path not in whitelist"));
                         }
 
                         // 1. POST "/config" will modify the configuration of TiKV.
@@ -2814,6 +2820,7 @@ struct StatusContext {
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
+    path_whitelist: PathWhitelist,
 }
 
 // To unify TLS/Plain connection usage in start_serve function
@@ -3320,4 +3327,50 @@ fn make_errpb_disk_full(stores_id: Vec<u64>, reason: String) -> errorpb::Error {
     let mut errpb = errorpb::Error::default();
     errpb.set_disk_full(disk_full);
     errpb
+}
+
+const DEFAULT_PATH_WHITELIST: &[&str] = &["/status", "/debug"];
+
+#[derive(Clone)]
+struct PathWhitelist {
+    enabled: bool,
+    inner: Arc<Vec<Regex>>,
+}
+
+impl PathWhitelist {
+    fn from_config(config: &TikvConfig) -> Self {
+        let whitelist_conf = &config.server.status_server_path_whitelist;
+        if whitelist_conf.is_empty() {
+            return Self {
+                enabled: false,
+                inner: Arc::new(vec![]),
+            };
+        }
+
+        let mut whitelist = vec![];
+        for pattern in whitelist_conf {
+            if let Ok(re) = Regex::new(pattern) {
+                whitelist.push(re);
+            } else {
+                warn!("whitelist: invalid regex pattern: {}", pattern);
+            }
+        }
+        Self {
+            enabled: true,
+            inner: Arc::new(whitelist),
+        }
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if DEFAULT_PATH_WHITELIST.iter().any(|p| path.starts_with(p)) {
+            return true;
+        }
+        if self.inner.iter().any(|re| re.is_match(path)) {
+            return true;
+        }
+        false
+    }
 }

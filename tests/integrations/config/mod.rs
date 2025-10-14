@@ -127,6 +127,7 @@ fn test_serde_custom_tikv_config() {
         simplify_metrics: false,
         push_metrics_addr: String::default(),
         push_metrics_interval: ReadableDuration::secs(10),
+        status_server_path_whitelist: vec![],
     };
     value.readpool = ReadPoolConfig {
         unified: UnifiedReadPoolConfig {
