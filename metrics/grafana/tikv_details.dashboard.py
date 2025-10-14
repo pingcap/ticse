@@ -3774,8 +3774,8 @@ def GC() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="TiKV Auto GC Safe Points",
-                description="The GC safe points used for TiKV's Auto GC",
+                title="TiKV Side GC Safe Points",
+                description="The GC safe points that has been fetched by TiKV",
                 yaxes=yaxes(left_format=UNITS.DATE_TIME_ISO),
                 null_point_mode=NULL_AS_NULL,
                 targets=[

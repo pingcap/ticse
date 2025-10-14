@@ -50192,7 +50192,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The GC safe points used for TiKV's Auto GC",
+          "description": "The GC safe points that has been fetched by TiKV",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -50294,7 +50294,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "TiKV Auto GC Safe Points",
+          "title": "TiKV Side GC Safe Points",
           "tooltip": {
             "msResolution": true,
             "shared": true,
