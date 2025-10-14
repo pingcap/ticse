@@ -582,6 +582,7 @@ impl S3FsCore {
     where
         W: ReservableWriter + Send + 'static,
     {
+        info!("headers: {:?}", resp.headers);
         let cap = resp
             .headers
             .remove("Content-Length")
