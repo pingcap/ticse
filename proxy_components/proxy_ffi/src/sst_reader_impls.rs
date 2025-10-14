@@ -4,9 +4,8 @@ use std::{cell::RefCell, convert::TryInto, sync::Arc};
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
-use kvengine::{LOCK_CF, WRITE_CF};
+use kvengine::{CloudColumnarReaders, TableCtx, LOCK_CF, WRITE_CF};
 use protobuf::{parse_from_bytes, Message};
-use tikv_util::info;
 
 use super::{
     interfaces_ffi::{
@@ -20,7 +19,7 @@ use crate::{
     interfaces_ffi::{
         ColumnarReaderPtr, EngineIteratorSeekType, RawRustPtr, RustStrWithView, SSTFormatKind,
     },
-    CloudColumnarReaders, RawRustPtrType, TableCtx,
+    RawRustPtrType,
 };
 
 #[allow(clippy::clone_on_copy)]

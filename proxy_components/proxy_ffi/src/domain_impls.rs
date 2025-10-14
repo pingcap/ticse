@@ -3,6 +3,7 @@
 use std::pin::Pin;
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use kvengine::CloudColumnarReaders;
 
 use super::{
     interfaces_ffi,
@@ -12,7 +13,6 @@ use super::{
     },
     read_index_helper, utils,
 };
-use crate::{CloudColumnarReader, CloudColumnarReaders};
 
 pub fn into_sst_views(snaps: Vec<(&[u8], ColumnFamilyType)>) -> Vec<SSTView> {
     let mut snaps_view = vec![];
