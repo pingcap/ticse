@@ -1,4 +1,4 @@
-name: Bump CSE Version to aws-shared-cd
+name: Bump CSE Version
 
 # This workflow will create a new pull request to bump the TiDB version to aws-shared-provider.
 on:
