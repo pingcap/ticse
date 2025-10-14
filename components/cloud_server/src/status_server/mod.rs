@@ -17,6 +17,7 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
+use builtin_dfs::BuiltinDfsObjectInfo;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
@@ -1389,10 +1390,7 @@ impl StatusServer {
         u64::from_str(last).ok()
     }
 
-    /// Handle head_object request: return file metadata in HTTP headers.
-    ///
-    /// This implements S3-like HEAD Object API, returning file size in
-    /// Content-Length header with an empty body.
+    /// Handle head_object request: return file metadata in JSON format.
     async fn handle_head_object(
         id: u64,
         file_type: FileType,
@@ -2679,23 +2677,6 @@ fn check_available_space(
 #[derive(Debug)]
 struct RestoreShardRequest {
     pub cs: kvenginepb::ChangeSet,
-}
-
-/// BuiltinDfs object information returned by head_object API.
-///
-/// This structure contains file metadata, similar to S3 HEAD Object response.
-///
-/// Unlike S3 which returns file size in the Content-Length header with empty
-/// body, we return metadata as JSON in the response body. This is because the
-/// hyper HTTP framework automatically sets Content-Length based on actual body
-/// size, making it impossible to set Content-Length to the file size while
-/// keeping the body empty. Using JSON body provides better extensibility for
-/// future metadata fields.
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(rename_all = "kebab-case")]
-pub struct BuiltinDfsObjectInfo {
-    /// File size in bytes
-    pub size: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
