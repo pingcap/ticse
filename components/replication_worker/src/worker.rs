@@ -285,6 +285,7 @@ impl ReplicationWorker {
         Ok(worker)
     }
 
+    // Note: `shutdown` will be called more than once.
     fn shutdown(&mut self) {
         // grpc_server should be dropped before merged_engine.
         let _ = self.grpc_server.take();
