@@ -26,8 +26,6 @@ use tokio::runtime::Runtime;
 
 /// BuiltinDfs object information returned by head_object API.
 ///
-/// This matches BuiltinDfsObjectInfo from status_server.
-///
 /// Unlike S3 which returns file size in the Content-Length header with empty
 /// body, we return metadata as JSON in the response body. This is because the
 /// hyper HTTP framework automatically sets Content-Length based on actual body
@@ -274,8 +272,7 @@ impl BuiltinDfs {
     /// Helper function for head_object metadata queries.
     ///
     /// This function queries multiple stores using head_object=true and returns
-    /// file metadata from JSON response body. It handles store shuffling, HTTP
-    /// requests, error collection, and JSON parsing.
+    /// file metadata from JSON response body.
     ///
     /// # Arguments
     /// * `file_id` - The file ID to query
