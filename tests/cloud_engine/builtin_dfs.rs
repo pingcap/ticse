@@ -1,12 +1,13 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use builtin_dfs::BuiltinDfs;
+use builtin_dfs::{BuiltinDfs, BuiltinDfsObjectInfo};
 use bytes::Bytes;
 use http::{Request, StatusCode};
 use hyper::{client::HttpConnector, Body, Client};
 use kvengine::dfs::{Dfs, FileType, Options};
 use pd_client::PdClient;
 use test_cloud_server::{alloc_node_id_vec, ServerCluster, ServerClusterBuilder};
+use test_util::init_log_for_test;
 use tikv::config::TikvConfig;
 use tikv_util::info;
 use tokio::runtime::Runtime;
@@ -89,134 +90,86 @@ impl BuiltinDfsTestContext {
     }
 }
 
-/// Test status_server size_only API via BuiltinDfs and HTTP.
+/// Test status_server head_object API via BuiltinDfs and HTTP.
 ///
-/// This test validates that:
-/// 1. BuiltinDfs can create files which status_server can query
-/// 2. status_server returns correct file size via size_only parameter
-/// 3. Size query returns 500 for non-existent files
+/// This test validates the complete head_object API functionality:
+/// 1. HTTP API returns 404 for non-existent files
+/// 2. HTTP API returns 200 with JSON metadata for existing files
+/// 3. BuiltinDfs::size() correctly parses file size from response
+/// 4. BuiltinDfs::exists() correctly determines file existence
 #[test]
-fn test_builtin_dfs_size() {
-    let ctx = BuiltinDfsTestContext::new();
-
-    // Test parameters
-    let file_id = 54321u64;
-    let file_type = FileType::Sst;
-    let file_data = b"Hello, status_server size API test!";
-    let expected_size = file_data.len() as u64;
-
-    // HTTP endpoint for size query
-    let size_url = format!(
-        "http://{}/dfs/{}?file_type={}&size_only=true",
-        ctx.status_addr,
-        file_id,
-        file_type.suffix()
-    );
-
-    info!("Testing size_only before file creation - should return 500");
-    // Test 1: size query before file creation should return 500
-    let resp = ctx.http_get(&size_url);
-    assert_eq!(
-        resp.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Should return 500 for non-existent file"
-    );
-
-    // Create the file
-    ctx.create_file(file_id, file_data);
-
-    info!("Testing size_only after file creation via HTTP");
-    // Test 2: size query after file creation should return correct size
-    let resp = ctx.http_get(&size_url);
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "Should return 200 for existing file"
-    );
-
-    // Parse size from response body
-    let body_bytes = ctx
-        .runtime
-        .block_on(hyper::body::to_bytes(resp.into_body()))
-        .unwrap();
-    let size_str = String::from_utf8_lossy(&body_bytes);
-    let size: u64 = size_str
-        .trim()
-        .parse()
-        .expect("Failed to parse size from response");
-    assert_eq!(
-        size, expected_size,
-        "File size should match: expected {}, got {}",
-        expected_size, size
-    );
-
-    info!("Test completed successfully!");
-    ctx.stop();
-}
-
-/// Test status_server check_exists_only API via BuiltinDfs and HTTP.
-///
-/// This test validates that:
-/// 1. BuiltinDfs can create files which status_server can query
-/// 2. status_server returns correct status via check_exists_only parameter
-/// 3. Exists query returns 500 for non-existent files
-/// 4. Exists query returns 200 for existing files
-#[test]
-fn test_builtin_dfs_exists() {
+fn test_builtin_dfs_head_object() {
+    init_log_for_test();
     let ctx = BuiltinDfsTestContext::new();
 
     // Test parameters
     let file_id = 12345u64;
     let file_type = FileType::Sst;
-    let file_data = b"Hello, status_server exists API test!";
+    let file_data = b"Hello, status_server head_object API test!";
+    let expected_size = file_data.len() as u64;
 
-    // HTTP endpoint for exists query
-    let exists_url = format!(
-        "http://{}/dfs/{}?file_type={}&check_exists_only=true",
+    // HTTP endpoint for head_object query
+    let head_url = format!(
+        "http://{}/dfs/{}?file_type={}&head_object=true",
         ctx.status_addr,
         file_id,
         file_type.suffix()
     );
 
-    info!("Testing check_exists_only before file creation - should return 500");
-    // Test 1: exists query before file creation should return 500
-    let resp = ctx.http_get(&exists_url);
+    info!("Test 1: head_object before file creation - should return 404");
+    let resp = ctx.http_get(&head_url);
     assert_eq!(
         resp.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Should return 500 for non-existent file"
+        StatusCode::NOT_FOUND,
+        "Should return 404 for non-existent file"
     );
+
+    info!("Test 2: BuiltinDfs::exists before file creation - should return false");
+    let exists = ctx
+        .runtime
+        .block_on(ctx.builtin_dfs.exists(file_id, ctx.opts))
+        .expect("BuiltinDfs::exists should succeed");
+    assert!(!exists, "File should not exist");
 
     // Create the file
     ctx.create_file(file_id, file_data);
 
-    info!("Testing check_exists_only after file creation via HTTP");
-    // Test 2: exists query after file creation should return 200
-    let resp = ctx.http_get(&exists_url);
+    info!("Test 3: head_object after file creation - should return 200 with metadata");
+    let resp = ctx.http_get(&head_url);
     assert_eq!(
         resp.status(),
         StatusCode::OK,
         "Should return 200 for existing file"
     );
 
-    // Response body should be empty for exists check
+    // Parse JSON response body
     let body_bytes = ctx
         .runtime
         .block_on(hyper::body::to_bytes(resp.into_body()))
         .unwrap();
-    assert!(
-        body_bytes.is_empty(),
-        "Response body should be empty for exists check"
+
+    let info: BuiltinDfsObjectInfo =
+        serde_json::from_slice(&body_bytes).expect("Failed to parse head_object JSON response");
+    assert_eq!(
+        info.size, expected_size,
+        "File size should match: expected {}, got {}",
+        expected_size, info.size
     );
 
-    info!("Testing BuiltinDfs::exists method directly");
-    // Test 3: Test BuiltinDfs::exists method directly
+    info!("Test 4: BuiltinDfs::size - should return correct file size");
+    let size = ctx
+        .runtime
+        .block_on(ctx.builtin_dfs.size(file_id, ctx.opts))
+        .expect("BuiltinDfs::size should succeed");
+    assert_eq!(size, expected_size, "File size should match");
+
+    info!("Test 5: BuiltinDfs::exists after file creation - should return true");
     let exists = ctx
         .runtime
         .block_on(ctx.builtin_dfs.exists(file_id, ctx.opts))
         .expect("BuiltinDfs::exists should succeed");
     assert!(exists, "File should exist");
 
-    info!("Test completed successfully!");
+    info!("All tests completed successfully!");
     ctx.stop();
 }

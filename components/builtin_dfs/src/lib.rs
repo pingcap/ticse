@@ -20,8 +20,24 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
 use tikv_util::{error, sys::thread::ThreadBuildWrapper, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
+
+/// BuiltinDfs object information returned by head_object API.
+///
+/// This matches BuiltinDfsObjectInfo from status_server.
+///
+/// Unlike S3 which returns file size in the Content-Length header with empty
+/// body, we return metadata as JSON in the response body. This is because the
+/// hyper HTTP framework automatically sets Content-Length based on actual body
+/// size, making it impossible to set Content-Length to the file size while
+/// keeping the body empty. Using JSON body provides better extensibility for
+/// future metadata fields.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct BuiltinDfsObjectInfo {
+    pub size: u64,
+}
 
 const PD_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -254,19 +270,29 @@ impl BuiltinDfs {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl dfs::Dfs for BuiltinDfs {
-    async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
-        // Query a few candidate stores and return the first successful file size.
-        let mut stores = self.get_stores(&opts).await?;
+    /// Helper function for head_object metadata queries.
+    ///
+    /// This function queries multiple stores using head_object=true and returns
+    /// file metadata from JSON response body. It handles store shuffling, HTTP
+    /// requests, error collection, and JSON parsing.
+    ///
+    /// # Arguments
+    /// * `file_id` - The file ID to query
+    /// * `opts` - Query options including file type and shard information
+    async fn query_head_object(
+        &self,
+        file_id: u64,
+        opts: &Options,
+    ) -> dfs::Result<BuiltinDfsObjectInfo> {
+        let mut stores = self.get_stores(opts).await?;
         stores.shuffle(&mut rand::thread_rng());
         let mut errors = Vec::new();
+
         for store_id in stores {
             let store_addr = self.get_store_addr(store_id).await?;
             let uri = Uri::try_from(format!(
-                "http://{}/dfs/{}?file_type={}&size_only=true",
+                "http://{}/dfs/{}?file_type={}&head_object=true",
                 store_addr, file_id, opts.file_type
             ))
             .unwrap();
@@ -275,85 +301,75 @@ impl dfs::Dfs for BuiltinDfs {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
-                        // Parse file size from response body (plain text)
-                        let body = hyper::body::to_bytes(resp.into_body()).await?;
-                        let size_str = String::from_utf8_lossy(&body);
-                        match size_str.trim().parse::<u64>() {
-                            Ok(size) => return Ok(size),
+                        // Parse JSON response body
+                        match hyper::body::to_bytes(resp.into_body()).await {
+                            Ok(body) => match serde_json::from_slice::<BuiltinDfsObjectInfo>(&body)
+                            {
+                                Ok(object_info) => return Ok(object_info),
+                                Err(e) => {
+                                    errors.push(dfs::Error::Other(format!(
+                                        "failed to parse head_object response: {}",
+                                        e
+                                    )));
+                                }
+                            },
                             Err(e) => {
                                 errors.push(dfs::Error::Other(format!(
-                                    "failed to parse file size: {}",
+                                    "failed to read response body: {}",
                                     e
                                 )));
                             }
                         }
                     } else if status != StatusCode::NOT_FOUND {
+                        // Collect non-404 errors
                         let err_msg = hyper::body::to_bytes(resp.into_body())
                             .await
-                            .map(|b| String::from_utf8_lossy(&b).to_string())?;
+                            .map(|b| String::from_utf8_lossy(&b).to_string())
+                            .unwrap_or_else(|_| "failed to read error message".to_string());
                         errors.push(dfs::Error::Other(format!(
-                            "get file size failed: {}:{}",
-                            status, err_msg,
+                            "head_object failed: {}:{}",
+                            status, err_msg
                         )));
                     }
-                }
-                Err(e) => {
-                    errors.push(dfs::Error::Other(format!("size query failed: {}", e)));
-                }
-            }
-        }
-
-        if errors.is_empty() {
-            Err(dfs::Error::Other(format!(
-                "size query for file {} failed",
-                file_id
-            )))
-        } else {
-            Err(errors.pop().unwrap())
-        }
-    }
-    async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
-        let mut stores = self.get_stores(&opts).await?;
-        stores.shuffle(&mut rand::thread_rng());
-        let mut errors = Vec::new();
-
-        for store_id in stores {
-            let store_addr = self.get_store_addr(store_id).await?;
-            let uri = Uri::try_from(format!(
-                "http://{}/dfs/{}?file_type={}&check_exists_only=true",
-                store_addr, file_id, opts.file_type
-            ))
-            .unwrap();
-
-            match self.http_client.get(uri).await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        // File exists on this store.
-                        return Ok(true);
-                    } else if status != StatusCode::NOT_FOUND {
-                        let err_msg = hyper::body::to_bytes(resp.into_body())
-                            .await
-                            .map(|b| String::from_utf8_lossy(&b).to_string())?;
-                        errors.push(dfs::Error::Other(format!(
-                            "check file existence failed: {}:{}",
-                            status, err_msg,
-                        )));
-                    }
+                    // Silently skip 404 errors - file might exist on other
+                    // stores
                 }
                 Err(e) => {
                     errors.push(dfs::Error::Other(format!(
-                        "check file existence failed: {}",
+                        "head_object request failed: {}",
                         e
                     )));
                 }
             }
         }
 
+        // Return the last error if any, otherwise a generic error
         if errors.is_empty() {
-            Ok(false)
+            Err(dfs::Error::Other(format!(
+                "head_object for file {} failed: file not found on any store",
+                file_id
+            )))
         } else {
-            return Err(errors.pop().unwrap());
+            Err(errors.pop().unwrap())
+        }
+    }
+}
+
+#[async_trait]
+impl dfs::Dfs for BuiltinDfs {
+    async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
+        let object_info = self.query_head_object(file_id, &opts).await?;
+        Ok(object_info.size)
+    }
+
+    async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
+        match self.query_head_object(file_id, &opts).await {
+            Ok(_object_info) => Ok(true), // Got metadata, file exists
+            Err(dfs::Error::Other(ref msg)) if msg.contains("file not found on any store") => {
+                // All stores returned 404, file doesn't exist
+                Ok(false)
+            }
+            Err(e) => Err(e), // Other errors should propagate
         }
     }
 

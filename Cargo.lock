@@ -1402,6 +1402,8 @@ dependencies = [
  "kvproto",
  "pd_client",
  "rand 0.8.5",
+ "serde",
+ "serde_json",
  "slog",
  "slog-global",
  "tikv-client",

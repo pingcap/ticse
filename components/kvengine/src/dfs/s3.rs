@@ -1309,13 +1309,25 @@ impl Dfs for S3Fs {
             let req = self.new_request("HEAD", &key);
             let result = self.dispatch(req, HeadObjectError::from_response).await;
             match result {
-                Ok(mut resp) => {
+                Ok(resp) => {
                     // Try to parse Content-Length
-                    let len = resp
+                    let len = match resp
                         .headers
-                        .remove("Content-Length")
+                        .get("Content-Length")
                         .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0);
+                    {
+                        Some(len) => len,
+                        None => {
+                            error!(
+                                "missing or invalid Content-Length header for file {}",
+                                &name
+                            );
+                            return Err(dfs::Error::Other(format!(
+                                "missing or invalid Content-Length header for file {}",
+                                &name
+                            )));
+                        }
+                    };
                     let duration = start_time.saturating_elapsed();
                     KVENGINE_DFS_LATENCY
                         .head
