@@ -95,6 +95,7 @@ pub struct Config {
     pub compact_bytes_per_sec: ReadableSize,
 }
 
+#[allow(deprecated)]
 impl Default for Config {
     fn default() -> Self {
         Self {

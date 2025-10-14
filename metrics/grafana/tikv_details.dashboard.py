@@ -5684,7 +5684,17 @@ def RaftEngine() -> RowPanel:
                             "raft_engine_wal_write_duration_seconds",
                             is_optional_quantile=True,
                         ),
-                        legend_format="wal-" + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="wal - " + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.999,
+                            "raft_engine_wal_write_throttle_duration_seconds",
+                            by_labels=["type"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="throttling - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
@@ -5693,16 +5703,7 @@ def RaftEngine() -> RowPanel:
                             "raft_engine_apply_duration_seconds",
                             is_optional_quantile=True,
                         ),
-                        legend_format="apply-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "raft_engine_take_snapshot_duration_seconds",
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="snapshot-" + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="apply - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                 ],
@@ -5745,16 +5746,6 @@ def RaftEngine() -> RowPanel:
                         legend_format="compact_wal - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.999,
-                            "raft_engine_wal_write_throttle_duration_seconds",
-                            by_labels=["type"],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="throttling - " + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
                 ],
             ),
         ]
@@ -5791,6 +5782,15 @@ def RaftEngine() -> RowPanel:
                 + " duration of operations of raft engine",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "raft_engine_take_snapshot_duration_seconds",
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="snapshot - " + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
