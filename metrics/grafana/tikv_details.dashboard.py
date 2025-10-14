@@ -3695,10 +3695,9 @@ def GC() -> RowPanel:
                                 "instance",
                                 "stage",
                                 "keyspace_name",
-                                "keyspace_id",
                             ],
                         ).skip_default_instance_selector(),
-                        legend_format=r"{{instance}}-{{keyspace_name}}(id={{keyspace_id}})-{{stage}}",
+                        legend_format="{{instance}}-{{keyspace_name}}-{{stage}}",
                     ),
                 ],
             ),
@@ -3709,10 +3708,10 @@ def GC() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tidb_tikvclient_gc_worker_actions_total",
-                            by_labels=["type", "keyspace_name", "keyspace_id"],
+                            by_labels=["type", "keyspace_name"],
                         ).skip_default_instance_selector(),
                         additional_groupby=True,
-                        legend_format=r"{{type}}-{{keyspace_name}}(id={{keyspace_id}}) {{$additional_groupby}}",
+                        legend_format="{{keyspace_name}}-{{type}}",
                     ),
                 ],
             ),
@@ -3731,7 +3730,7 @@ def GC() -> RowPanel:
                             by_labels=["result", "type", "keyspace_name"],
                         ).skip_default_instance_selector(),
                         additional_groupby=True,
-                        legend_format=r"{{type}} {{keyspace_name}} {{result}} {{$additional_groupby}}",
+                        legend_format="{{keyspace_name}} {{type}} {{result}}",
                     ),
                 ],
             ),
@@ -3792,11 +3791,11 @@ def GC() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_raftstore_keyspace_gc_safe_points",
-                            by_labels=["instance", "keyspace_id"],
+                            by_labels=["instance", "keyspace_name"],
                         )
                         .extra("/ (2^18) != 0")
                         .skip_default_instance_selector(),
-                        legend_format="{{instance}}-keyspace_id={{keyspace_id}}",
+                        legend_format="{{instance}}-{{keyspace_name}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -3814,9 +3813,9 @@ def GC() -> RowPanel:
                         expr=expr_max(
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_life_time"'],
-                            by_labels=["keyspace_name", "keyspace_id"],
+                            by_labels=["keyspace_name"],
                         ).skip_default_instance_selector(),
-                        legend_format=r"{{keyspace_name}}(id={{keyspace_id}})",
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
                 legend=graph_legend(
@@ -3832,9 +3831,9 @@ def GC() -> RowPanel:
                         expr=expr_max(
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_run_interval"'],
-                            by_labels=["keyspace_name", "keyspace_id"],
+                            by_labels=["keyspace_name"],
                         ).skip_default_instance_selector(),
-                        legend_format=r"{{keyspace_name}}(id={{keyspace_id}})",
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
                 legend=graph_legend(
