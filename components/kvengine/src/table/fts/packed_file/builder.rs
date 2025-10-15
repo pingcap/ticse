@@ -146,6 +146,9 @@ pub struct PackedFileBuilder<W: Write> {
     lp_key_hashes: Vec<u64>, // For building the final LP filter
     props: ftspb::PackedFilePropBlock,
 
+    // For tracking all table IDs in this file (deduplicated)
+    table_ids: HashSet<i64>,
+
     // For tracking smallest and biggest row keys across all tables/LPs
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
@@ -174,6 +177,7 @@ impl<W: Write> PackedFileBuilder<W> {
             index_block: ftspb::PackedFileIndexBlock::new(),
             lp_key_hashes: Vec::new(),
             props: ftspb::PackedFilePropBlock::new(),
+            table_ids: HashSet::default(),
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
             last_lp_key: Vec::new(),
@@ -204,6 +208,9 @@ impl<W: Write> PackedFileBuilder<W> {
         self.this_lp.lp_key.extend_from_slice(lp_key);
         self.this_lp.table_id = table_id;
         self.this_lp.pk_common_offsets.push(0); // The first offset is always 0.
+
+        // Track this table_id for efficient has_table() lookups
+        self.table_ids.insert(table_id);
 
         Ok(())
     }
@@ -544,8 +551,8 @@ impl<W: Write> PackedFileBuilder<W> {
 
     /// Finalizes the build process, writing all remaining buffered data,
     /// metadata blocks, and the footer to the writer. Returns the total
-    /// size of the file.
-    pub fn finish(mut self) -> Result<u64> {
+    /// size of the file and the final property.
+    pub fn finish(mut self) -> Result<(u64, ftspb::PackedFilePropBlock)> {
         if self.this_lp.is_touched {
             bail!("Must call finish_lp() before finishing the file.");
         }
@@ -597,6 +604,13 @@ impl<W: Write> PackedFileBuilder<W> {
                 .set_largest_key(std::mem::take(&mut self.biggest_key));
         }
 
+        // Set table_ids for efficient has_table() lookups (sorted, deduplicated)
+        if !self.table_ids.is_empty() {
+            let mut table_ids: Vec<i64> = self.table_ids.into_iter().collect();
+            table_ids.sort_unstable();
+            self.props.set_table_ids(table_ids);
+        }
+
         self.footer.prop_offset = u32::try_from(self.offset)?;
         let props_data = self.props.write_to_bytes()?;
         if !props_data.is_empty() {
@@ -613,7 +627,7 @@ impl<W: Write> PackedFileBuilder<W> {
         let n = self.footer.marshal(&mut self.writer)?;
         self.offset += n as u64;
 
-        Ok(self.offset)
+        Ok((self.offset, std::mem::take(&mut self.props)))
     }
 
     /// Appends zero-padding to a buffer to meet an alignment requirement.
