@@ -582,13 +582,13 @@ impl S3FsCore {
     where
         W: ReservableWriter + Send + 'static,
     {
-        // Some interfaces do not return Content-Length header, e.g. ListObjects.
+        // Some interfaces may not return Content-Length header, e.g. ListObjects.
         let cap = resp
             .headers
             .get("Content-Length")
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
-        info!("headers: {:?}, cap: {}", resp.headers, cap);
+        debug!("headers: {:?}, cap: {}", resp.headers, cap);
         if cap > 0 {
             writer.reserve_capacity(cap);
         }
