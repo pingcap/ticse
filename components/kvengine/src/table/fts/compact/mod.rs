@@ -1,5 +1,12 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod l0;
+
+pub use l0::*;
+
+#[cfg(test)]
+mod l0_test;
+
 /// Generate a logical partition key for FTS indexes
 ///
 /// Format:

@@ -25,7 +25,8 @@ use crate::{
 mod builder;
 mod iter;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
 mod test;
 
 pub use builder::*;
@@ -238,6 +239,15 @@ impl PackedFile<()> {
             }
         }
 
+        // Make sure the last segment boundary is the last data block offset to seal
+        // a complete segment
+        if let Some(&last_block_offset) = index_block.data_block_offsets.last() {
+            let last_block_offset = last_block_offset as u64;
+            if segment_offsets.last().copied().unwrap_or(0) < last_block_offset {
+                segment_offsets.push(last_block_offset);
+            }
+        }
+
         Ok(segment_offsets)
     }
 
@@ -363,6 +373,16 @@ impl<Info> PackedFile<Info> {
         })))
     }
 
+    /// Get the additional info stored with this PackedFile
+    pub fn info(&self) -> &Info {
+        &self.0.additional_info
+    }
+
+    /// Get the file ID of the underlying file
+    pub fn id(&self) -> u64 {
+        self.0.file.id()
+    }
+
     /// Get or load the index block.
     /// Index block can be used to quickly find which data block contains the
     /// given logical partition key.
@@ -389,6 +409,13 @@ impl<Info> PackedFile<Info> {
     /// Return the number of data blocks.
     pub fn n_data_blocks(&self) -> Result<usize> {
         Ok(self.get_index_block()?.data_block_start_keys.len())
+    }
+
+    /// Check if this file contains data for the specified table.
+    /// Uses the precomputed table_ids from property block for O(log n) lookup.
+    pub fn has_table(&self, table_id: i64) -> bool {
+        // Use binary search on sorted table_ids for efficient lookup
+        self.props().table_ids.binary_search(&table_id).is_ok()
     }
 
     /// Get a logical partition for future access.
@@ -703,7 +730,9 @@ impl EPackedFileLp {
         let pk_common_offsets = if !is_pk_int {
             offsets_data.try_as_slice::<u32>()?
         } else {
-            &[] // Empty slice for Int handle
+            // Empty Bytes will not have a proper alignment. So for empty Bytes (pk_int) we
+            // create an empty slice directly.
+            &[]
         };
 
         // Align to 8 bytes for Primary Key Data
