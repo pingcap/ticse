@@ -408,7 +408,7 @@ impl ReplicationWorker {
                 let res = self.handle_register(request, conn_id);
                 self.handle_result(res, "register");
             }
-            CdcMsg::RegisterSpawnHandler {
+            CdcMsg::SpawnRegisterHandler {
                 request,
                 conn_id,
                 snap_access,
@@ -431,6 +431,12 @@ impl ReplicationWorker {
                     self.deregister_region_on_error(conn_id, request_id, region_id, err);
                 }
                 self.handle_result(res.map_err(Into::into), "register_result");
+            }
+            CdcMsg::SpawnScanLocks { snap_access } => {
+                let mut locks_handler = ScanLocksHandler::new(snap_access, self.tx.clone());
+                self.runtime.spawn_blocking(move || {
+                    locks_handler.scan_locks();
+                });
             }
             CdcMsg::ScanLocksResult {
                 region_id,
@@ -568,32 +574,46 @@ impl ReplicationWorker {
             .or_insert_with(|| RegionDelegate::new(merged_store_id, region_id));
 
         let snap_access = shard.new_snap_access();
-        if delegate.resolver.is_none() {
-            delegate.resolver = Some(RegionResolver::new_pending(
-                snap_access.get_mem_table_snap_version(),
-            ));
-            let snap_access = snap_access.clone();
-            let mut locks_handler = ScanLocksHandler::new(snap_access, self.tx.clone());
-            self.runtime.spawn_blocking(move || {
-                locks_handler.scan_locks();
-            });
+
+        let need_scan_locks = delegate.resolver.is_none();
+        let check_duplicated = delegate.requests.check_duplicated(&request, conn_id);
+
+        if need_scan_locks || check_duplicated.is_ok() {
+            // Flush observer for region.
+            // Otherwise, the scan locks/incremental scan may get data duplicated with
+            // pending locks/events.
+            self.apply_ctx.flush_observer_region(region_id);
         }
 
-        if let Err(err) = delegate.requests.check_duplicated(&request, conn_id) {
+        if need_scan_locks {
+            debug_assert!(delegate.resolver.is_none());
+            match self.tx.send(CdcMsg::SpawnScanLocks {
+                snap_access: snap_access.clone(),
+            }) {
+                Ok(()) => {
+                    delegate.resolver = Some(RegionResolver::new_pending(
+                        snap_access.get_mem_table_snap_version(),
+                    ));
+                }
+                Err(_) => {
+                    self.send_server_is_busy(
+                        conn_id,
+                        &request,
+                        "handle_register: spawn scan locks failed".to_string(),
+                    );
+                    return Err(box_err!("{} spawn scan locks failed", tag));
+                }
+            }
+        }
+
+        if let Err(err) = check_duplicated {
             info!("{} cdc register: ignore duplicated request", tag; "err" => ?err);
-            return Ok(());
-        }
-
-        // Flush observer for region.
-        // Otherwise, the incremental scan may get data duplicated with pending events.
-        self.apply_ctx.flush_observer_region(region_id);
-
-        if let Err(SendError(msg)) = self.tx.send(CdcMsg::RegisterSpawnHandler {
+        } else if let Err(SendError(msg)) = self.tx.send(CdcMsg::SpawnRegisterHandler {
             request,
             conn_id,
             snap_access,
         }) {
-            let CdcMsg::RegisterSpawnHandler {
+            let CdcMsg::SpawnRegisterHandler {
                 request, conn_id, ..
             } = msg
             else {
@@ -602,9 +622,11 @@ impl ReplicationWorker {
             self.send_server_is_busy(
                 conn_id,
                 &request,
-                "handle_register: send msg failed".to_string(),
+                "handle_register: spawn handler failed".to_string(),
             );
+            return Err(box_err!("{} spawn register handler failed", tag));
         }
+
         Ok(())
     }
 
