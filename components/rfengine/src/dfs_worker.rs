@@ -12,9 +12,11 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
+use futures::{Future, TryFutureExt};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use slog_global::*;
 use tikv_util::{
+    box_err,
     errors::IoError,
     mpsc::{Receiver, Sender},
 };
@@ -263,7 +265,13 @@ impl ObjectStorageWorker {
                 ObjectStorageTask::Flush => {
                     // Send flush task before close in normal case. If close without flush, we can
                     // construct the case for wal chunk recovery in random test.
-                    if !self.buf.is_empty() && self.next_chunk(false).is_err() {
+                    if !self.buf.is_empty()
+                        && self
+                            .next_chunk(false)
+                            // Wait the flush task to finish.
+                            .and_then(|jh| self.s3fs.get_runtime().block_on(jh))
+                            .is_err()
+                    {
                         self.healthy.set_unhealthy(self.epoch_id, "handle flush");
                     }
                 }
@@ -426,7 +434,10 @@ impl ObjectStorageWorker {
         Ok(chunk)
     }
 
-    fn next_chunk(&mut self, rotate: bool) -> Result<()> {
+    /// # Returns
+    ///
+    /// A future that resolves when the background upload finished.
+    fn next_chunk(&mut self, rotate: bool) -> Result<impl Future<Output = Result<()>>> {
         let store_id = self.get_engine_id();
         let file_key = if rotate {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
@@ -447,7 +458,7 @@ impl ObjectStorageWorker {
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
         let stat = Arc::clone(&self.statistic);
-        self.s3fs.get_runtime().spawn_blocking(move || {
+        let handle = self.s3fs.get_runtime().spawn_blocking(move || {
             let length = chunk.len();
             if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
                 error!("{} put wal chunk failed", store_id, ; "err" => ?err);
@@ -462,8 +473,9 @@ impl ObjectStorageWorker {
         self.start_off = self.sync_off;
         self.chunk_id += 1;
         self.buf.clear();
-
-        Ok(())
+        let ret =
+            handle.map_err(|err| Error::Other(box_err!("failed to join background task: {}", err)));
+        Ok(ret)
     }
 
     fn need_compression(&self) -> bool {
