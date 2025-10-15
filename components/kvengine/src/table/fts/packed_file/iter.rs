@@ -1,46 +1,99 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use anyhow::{anyhow, bail, Result};
+use xorf::Filter;
+
 use super::PackedFileLp;
-use crate::table::fts::SortedPkIterator;
+use crate::table::fts::iter::*;
 
-/// Iterator implementation for PackedFileLp that returns sorted primary keys
-pub struct PackedFileLpPkIterator<'a> {
-    lp: &'a PackedFileLp,
-    current_index: usize,
-}
-
-impl<'a> PackedFileLpPkIterator<'a> {
-    pub fn new(lp: &'a PackedFileLp) -> Self {
-        Self {
-            lp,
-            current_index: 0,
+impl EncodedPkAt<IntPk> for PackedFileLp<IntPk> {
+    fn encoded_pk_at(&self, i: usize) -> Result<&[u8]> {
+        if i >= self.0.n_pk as usize {
+            bail!("PK index {} out of bounds, n_pk={}", i, self.0.n_pk);
         }
+        let start_offset = i * 8; // Each encoded i64 is exactly 8 bytes
+        let end_offset = start_offset + 8;
+        Ok(&self.0.pk_data[start_offset..end_offset])
     }
 }
 
-impl<'a> SortedPkIterator for PackedFileLpPkIterator<'a> {
-    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
-        if self.current_index >= self.lp.n_keys() {
-            return None;
+impl EncodedPkAt<CommonPk> for PackedFileLp<CommonPk> {
+    fn encoded_pk_at(&self, i: usize) -> Result<&[u8]> {
+        if i >= self.0.n_pk as usize {
+            bail!("PK index {} out of bounds, n_pk={}", i, self.0.n_pk);
         }
+        // Common PK: use offsets to get the slice
+        let start_offset = self.0.pk_common_offsets[i] as usize;
+        let end_offset = self.0.pk_common_offsets[i + 1] as usize;
+        self.0
+            .pk_data
+            .as_ref()
+            .get(start_offset..end_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "PK data out of bounds: start={}, end={}, pk_data_len={}",
+                    start_offset,
+                    end_offset,
+                    self.0.pk_data.len()
+                )
+            })
+    }
+}
 
+impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk>
+where
+    PackedFileLp<Pk>: EncodedPkAt<Pk>,
+{
+    type Iterator = PackedFileLpPkIterator<Pk>;
+
+    async fn has_newer_version(
+        &self,
+        pk_encoded: &[u8],
+        version: u64,
+        max_version: u64,
+    ) -> Result<bool> {
+        let key_hash = farmhash::fingerprint64(pk_encoded);
+        if !self.0.pk_filter.contains(&key_hash) {
+            return Ok(false);
+        }
+        has_newer_version(
+            pk_encoded,
+            version,
+            max_version,
+            self.0.n_pk as usize,
+            |i| Ok(self.0.versions[i]),
+            |i| self.encoded_pk_at(i),
+        )
+    }
+
+    fn pk_iter(&self) -> Result<Self::Iterator> {
+        Ok(PackedFileLpPkIterator::<Pk> {
+            lp: self.clone(),
+            current_index: 0,
+        })
+    }
+}
+
+/// Iterator implementation for PackedFileLp that returns sorted primary keys,
+/// using a function parameter for maximum efficiency
+pub struct PackedFileLpPkIterator<Pk: PkType> {
+    lp: PackedFileLp<Pk>,
+    current_index: usize,
+}
+
+impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk>
+where
+    PackedFileLp<Pk>: EncodedPkAt<Pk>,
+{
+    async fn next(&mut self) -> Result<Option<(&[u8], u64, u8)>> {
+        if self.current_index >= self.lp.n_keys() {
+            return Ok(None);
+        }
         let version = self.lp.0.versions[self.current_index];
         let is_deleted = self.lp.0.delete_marks[self.current_index];
-
-        let pk_bytes = if self.lp.is_pk_int() {
-            // For int PK, return direct slice to encoded data
-            let start_offset = self.current_index * 8;
-            let end_offset = start_offset + 8;
-            &self.lp.0.pk_data.as_ref()[start_offset..end_offset]
-        } else {
-            // For common PK, use offsets to get the slice
-            let start_offset = self.lp.0.pk_common_offsets[self.current_index] as usize;
-            let end_offset = self.lp.0.pk_common_offsets[self.current_index + 1] as usize;
-            &self.lp.0.pk_data.as_ref()[start_offset..end_offset]
-        };
-
+        let pk_bytes = self.lp.encoded_pk_at(self.current_index)?;
         self.current_index += 1;
-        Some((pk_bytes, version, is_deleted))
+        Ok(Some((pk_bytes, version, is_deleted)))
     }
 }
 
@@ -52,7 +105,7 @@ mod tests {
     use codec::number::NumberCodec;
 
     use super::*;
-    use crate::table::fts::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions};
+    use crate::table::fts::packed_file::*;
 
     #[tokio::test]
     async fn test_int_pk_iterator() -> Result<()> {
@@ -79,11 +132,15 @@ mod tests {
             .await?
             .unwrap();
 
-        // Test the iterator
-        let mut iter = lp.pk_iter();
+        // Test the iterator - extract IntPk variant
+        let lp = match lp {
+            EPackedFileLp::Int(lp) => lp,
+            _ => panic!("Expected IntPk variant"),
+        };
+        let mut iter = lp.pk_iter()?;
 
         // First entry: pk=1, version=100, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes.len(), 8); // Encoded i64 is 8 bytes
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0);
@@ -93,7 +150,7 @@ mod tests {
         assert_eq!(decoded_pk, 1);
 
         // Second entry: pk=1, version=50, deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 50);
         assert_eq!(is_deleted, 1);
@@ -101,7 +158,7 @@ mod tests {
         assert_eq!(decoded_pk, 1);
 
         // Third entry: pk=3, version=200, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 200);
         assert_eq!(is_deleted, 0);
@@ -109,7 +166,7 @@ mod tests {
         assert_eq!(decoded_pk, 3);
 
         // Fourth entry: pk=5, version=300, deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 300);
         assert_eq!(is_deleted, 1);
@@ -117,7 +174,7 @@ mod tests {
         assert_eq!(decoded_pk, 5);
 
         // Iterator should be exhausted
-        assert!(iter.next().is_none());
+        assert!(iter.next().await.unwrap().is_none());
 
         Ok(())
     }
@@ -147,35 +204,39 @@ mod tests {
             .await?
             .unwrap();
 
-        // Test the iterator
-        let mut iter = lp.pk_iter();
+        // Test the iterator - extract CommonPk variant
+        let lp = match lp {
+            EPackedFileLp::Common(lp) => lp,
+            _ => panic!("Expected CommonPk variant"),
+        };
+        let mut iter = lp.pk_iter()?;
 
         // First entry: pk="key_a", version=100, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes, b"key_a");
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0);
 
         // Second entry: pk="key_a", version=50, deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes, b"key_a");
         assert_eq!(version, 50);
         assert_eq!(is_deleted, 1);
 
         // Third entry: pk="key_b", version=200, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes, b"key_b");
         assert_eq!(version, 200);
         assert_eq!(is_deleted, 0);
 
         // Fourth entry: pk="key_c", version=300, deleted
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes, b"key_c");
         assert_eq!(version, 300);
         assert_eq!(is_deleted, 1);
 
         // Iterator should be exhausted
-        assert!(iter.next().is_none());
+        assert!(iter.next().await.unwrap().is_none());
 
         Ok(())
     }
@@ -203,15 +264,19 @@ mod tests {
             .unwrap();
 
         // Test the iterator - should have one entry
-        let mut iter = lp.pk_iter();
+        let lp = match lp {
+            EPackedFileLp::Int(lp) => lp,
+            _ => panic!("Expected IntPk variant"),
+        };
+        let mut iter = lp.pk_iter()?;
 
-        let (pk_bytes, version, is_deleted) = iter.next().unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await.unwrap().unwrap();
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0);
 
         // Iterator should be exhausted
-        assert!(iter.next().is_none());
+        assert!(iter.next().await.unwrap().is_none());
 
         Ok(())
     }

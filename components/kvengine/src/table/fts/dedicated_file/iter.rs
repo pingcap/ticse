@@ -2,177 +2,148 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
-use kvenginepb::fts as ftspb;
+use anyhow::{bail, Result};
+use xorf::Filter;
 
-use super::{DedicatedFile, HandleBlockAccessor};
-use crate::table::fts::SortedPkIterator;
+use super::{DedicatedFile, HBlockAccessor};
+use crate::table::fts::iter::*;
 
-/// Main PK iterator for DedicatedFile that iterates across all handle blocks
-pub struct DedicatedFilePkIterator<Info: Clone> {
-    current_handle_block: Option<Arc<HandleBlockAccessor>>,
-    current_handle_block_it: HandleBlockIterator<Info>,
-    current_handle_block_pk_iter: Option<HandleBlockAccessorPkIterator>,
-    is_finished: bool,
-    is_int_handle: bool,
-
-    pk_buffer: Vec<u8>,
-}
-
-impl<Info: Clone> DedicatedFilePkIterator<Info> {
-    pub async fn new(dedicated_file: DedicatedFile<Info>) -> Result<Self> {
-        let is_int_handle = dedicated_file.props().get_is_int_handle();
-        let current_handle_block_it = dedicated_file.handle_block_iter()?;
-
-        // Pre-allocate buffer with optimized capacity.
-        let initial_capacity = if is_int_handle { 8 } else { 32 };
-        let pk_buffer = Vec::with_capacity(initial_capacity);
-
-        Ok(Self {
-            current_handle_block: None,
-            current_handle_block_it,
-            current_handle_block_pk_iter: None,
-            is_finished: false,
-            is_int_handle,
-            pk_buffer,
-        })
-    }
-
-    /// Get the next (pk_bytes, version, is_deleted) tuple
-    pub async fn next_item(&mut self) -> Result<Option<(&[u8], u64, u8)>> {
-        loop {
-            if self.is_finished {
-                return Ok(None);
-            }
-
-            // Try to get next item from current iterator
-            if let Some(ref mut pk_iter) = self.current_handle_block_pk_iter {
-                if let Some((pk_bytes, version, is_deleted)) = pk_iter.next() {
-                    // Use async-safe buffer approach: copy to internal buffer, return slice
-                    // reference
-                    self.pk_buffer.clear();
-                    self.pk_buffer.extend_from_slice(pk_bytes);
-                    return Ok(Some((&self.pk_buffer, version, is_deleted)));
-                }
-                // Current iterator exhausted, clear it
-                self.current_handle_block_pk_iter = None;
-            }
-
-            // Load next handle block and create new iterator
-            match self.current_handle_block_it.next().await? {
-                Some(next_handle_block) => {
-                    self.current_handle_block = Some(next_handle_block.clone());
-
-                    // Create new PK iterator for this handle block
-                    let pk_iter =
-                        HandleBlockAccessor::pk_iter(next_handle_block, self.is_int_handle);
-
-                    self.current_handle_block_pk_iter = Some(pk_iter);
-                    // Continue loop to get first item from new iterator
-                }
-                None => {
-                    self.is_finished = true;
-                    return Ok(None);
-                }
-            }
-        }
-    }
-}
-
-// Implementation of AsyncSortedPkIterator for DedicatedFilePkIterator
-impl<Info: Send + Sync + Clone> crate::table::fts::AsyncSortedPkIterator
-    for DedicatedFilePkIterator<Info>
+impl<Info, Pk: PkType> PkReader<Pk> for DedicatedFile<Info, Pk>
+where
+    HBlockAccessor<Pk>: EncodedPkAt<Pk>,
 {
-    fn next(
-        &mut self,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<(&[u8], u64, u8)>>> + Send {
-        self.next_item()
-    }
-}
+    type Iterator = DedicatedFilePkIterator<Info, Pk>;
 
-/// Iterator for handle blocks in a DedicatedFile
-pub struct HandleBlockIterator<Info: Clone> {
-    dedicated_file: DedicatedFile<Info>, /* DedicatedFile is just Arc<DedicatedFileCore>, so
-                                          * clone is cheap */
-    handle_index_block: Arc<ftspb::DedicatedFileHandleIndexBlock>,
-    current_block_index: usize,
-    is_int_handle: bool,
-}
-
-impl<Info: Clone> HandleBlockIterator<Info> {
-    pub fn new(dedicated_file: DedicatedFile<Info>) -> Result<Self> {
-        let handle_index_block = dedicated_file.get_handle_index_block()?;
-        let is_int_handle = dedicated_file.props().get_is_int_handle();
-
-        Ok(Self {
-            dedicated_file,
-            handle_index_block,
-            current_block_index: 0,
-            is_int_handle,
-        })
+    fn pk_iter(&self) -> Result<Self::Iterator> {
+        DedicatedFilePkIterator::<Info, Pk>::new(self.clone())
     }
 
-    /// Get the next handle block accessor
-    pub async fn next(&mut self) -> Result<Option<Arc<HandleBlockAccessor>>> {
-        if self.current_block_index >= self.handle_index_block.handle_block_start_key.len() {
-            return Ok(None);
+    async fn has_newer_version(
+        &self,
+        pk_encoded: &[u8],
+        version: u64,
+        max_version: u64,
+    ) -> Result<bool> {
+        // 1. First check file-level PK filter
+        let pk_filter = self.get_pk_filter()?;
+        let key_hash = farmhash::fingerprint64(pk_encoded);
+        if !pk_filter.contains(&key_hash) {
+            return Ok(false);
         }
 
-        let block_accessor = self
-            .dedicated_file
-            .get_handle_block_accessor(
-                self.current_block_index,
-                &self.handle_index_block,
-                self.is_int_handle,
-            )
-            .await?;
-
-        self.current_block_index += 1;
-        Ok(Some(block_accessor))
-    }
-}
-
-/// Iterator implementation for HandleBlockAccessor that returns sorted primary
-/// keys
-pub struct HandleBlockAccessorPkIterator {
-    accessor: Arc<HandleBlockAccessor>,
-    current_index: usize,
-    is_int_handle: bool,
-}
-
-impl HandleBlockAccessorPkIterator {
-    pub fn new(accessor: Arc<HandleBlockAccessor>, is_int_handle: bool) -> Self {
-        Self {
-            accessor,
-            current_index: 0,
-            is_int_handle,
-        }
-    }
-}
-
-impl SortedPkIterator for HandleBlockAccessorPkIterator {
-    fn next(&mut self) -> Option<(&[u8], u64, u8)> {
-        if self.current_index >= self.accessor.n_pk as usize {
-            return None;
-        }
-
-        let version = self.accessor.versions[self.current_index];
-        let is_deleted = self.accessor.delete_marks[self.current_index];
-
-        let pk_bytes = if self.is_int_handle {
-            // For int PK, extract 8 bytes from encoded data - return direct slice
-            let start_offset = self.current_index * 8;
-            let end_offset = start_offset + 8;
-            &self.accessor.pk_data.as_ref()[start_offset..end_offset]
-        } else {
-            // For common PK, use offsets to get the slice
-            let start_offset = self.accessor.pk_common_offsets[self.current_index] as usize;
-            let end_offset = self.accessor.pk_common_offsets[self.current_index + 1] as usize;
-            &self.accessor.pk_data.as_ref()[start_offset..end_offset]
+        // 2. Find Handle Block that might contain this PK in Handle index block
+        let block_idx = match self.find_hblock_offset(pk_encoded)? {
+            Some(idx) => idx,
+            None => return Ok(false),
         };
 
-        self.current_index += 1;
-        Some((pk_bytes, version, is_deleted))
+        // 3. Get Handle Block data and verify
+        let accessor = self.access_hblock(block_idx).await?;
+        has_newer_version(
+            pk_encoded,
+            version,
+            max_version,
+            accessor.n_pk as usize,
+            |i| Ok(accessor.versions[i]),
+            |i| accessor.encoded_pk_at(i),
+        )
+    }
+}
+
+impl EncodedPkAt<IntPk> for HBlockAccessor<IntPk> {
+    fn encoded_pk_at(&self, i: usize) -> Result<&[u8]> {
+        if i >= self.n_pk as usize {
+            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
+        }
+        let start_offset = i * 8; // Each encoded i64 is exactly 8 bytes
+        let end_offset = start_offset + 8;
+        Ok(&self.pk_data[start_offset..end_offset])
+    }
+}
+
+impl EncodedPkAt<CommonPk> for HBlockAccessor<CommonPk> {
+    fn encoded_pk_at(&self, i: usize) -> Result<&[u8]> {
+        if i >= self.n_pk as usize {
+            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
+        }
+        // Common PK: use offset array to extract data
+        let start_offset = self.pk_common_offsets[i] as usize;
+        let end_offset = self.pk_common_offsets[i + 1] as usize;
+
+        if start_offset > end_offset || end_offset > self.pk_data.len() {
+            bail!(
+                "Invalid PK offsets: start={}, end={}, pk_data_len={}",
+                start_offset,
+                end_offset,
+                self.pk_data.len()
+            );
+        }
+
+        Ok(&self.pk_data[start_offset..end_offset])
+    }
+}
+
+pub struct DedicatedFilePkIterator<Info, Pk: PkType> {
+    file: DedicatedFile<Info, Pk>,
+    current_hblock: Option<Arc<HBlockAccessor<Pk>>>,
+    next_hblock: usize, // Index of current handle block
+    next_pk: usize,     // Index within current block
+    total_hblocks: usize,
+    _marker: std::marker::PhantomData<Pk>,
+}
+
+impl<Info, Pk: PkType> DedicatedFilePkIterator<Info, Pk> {
+    pub fn new(ded_file: DedicatedFile<Info, Pk>) -> Result<Self> {
+        let hblock_index = ded_file.get_iblock()?;
+        let total_hblocks = hblock_index.hblock_start_key.len();
+
+        Ok(Self {
+            file: ded_file,
+            current_hblock: None,
+            next_hblock: 0,
+            next_pk: 0,
+            total_hblocks,
+            _marker: std::marker::PhantomData,
+        })
+    }
+}
+
+impl<Info, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk>
+where
+    HBlockAccessor<Pk>: EncodedPkAt<Pk>,
+{
+    async fn next(&mut self) -> Result<Option<(&[u8], u64, u8)>> {
+        loop {
+            // Check if we need to load a new block
+            let need_new_hblock = match &self.current_hblock {
+                None => true,
+                Some(hblock) => self.next_pk >= hblock.n_pk as usize,
+            };
+
+            if need_new_hblock {
+                // Check if we have more blocks to load
+                if self.next_hblock >= self.total_hblocks {
+                    return Ok(None);
+                }
+
+                // Load next handle block
+                let block_accessor = self.file.access_hblock(self.next_hblock).await?;
+
+                self.current_hblock = Some(block_accessor);
+                self.next_hblock += 1;
+                self.next_pk = 0;
+                // Continue to try getting item from new block
+            } else {
+                // Get next item from current block
+                let handle_block = self.current_hblock.as_ref().unwrap();
+                let version = handle_block.versions[self.next_pk];
+                let is_deleted = handle_block.delete_marks[self.next_pk];
+                let pk_bytes = handle_block.encoded_pk_at(self.next_pk)?;
+
+                self.next_pk += 1;
+                return Ok(Some((pk_bytes, version, is_deleted)));
+            }
+        }
     }
 }
 
@@ -183,36 +154,39 @@ mod tests {
     use codec::number::NumberCodec;
 
     use super::*;
-    use crate::table::fts::{DedicatedFileBuilder, DedicatedFileBuilderOptions};
+    use crate::table::fts::{DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile};
 
     #[tokio::test]
     async fn test_int_pk_iterator() -> Result<()> {
         // Create test data with int PKs in sorted order
         let mut buffer = Vec::new();
-        let mut builder = DedicatedFileBuilder::new(
+        let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
             1,
-            true, // int handle
             b"lp_test",
         )?;
 
         // Add int PKs with multiple versions
-        builder.add_pk_int(1, 100, false)?; // pk=1, version=100, not deleted
-        builder.add_pk_int(1, 50, true)?; // pk=1, version=50, deleted (older version)
-        builder.add_pk_int(3, 200, false)?; // pk=3, version=200, not deleted
-        builder.add_pk_int(5, 300, true)?; // pk=5, version=300, deleted
+        builder.add_pk(1, 100, false)?; // pk=1, version=100, not deleted
+        builder.add_pk(1, 50, true)?; // pk=1, version=50, deleted (older version)
+        builder.add_pk(3, 200, false)?; // pk=3, version=200, not deleted
+        builder.add_pk(5, 300, true)?; // pk=5, version=300, deleted
 
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
 
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-        // Test the iterator
-        let mut iter = dedicated_file.pk_iter().await?;
+        // Test the iterator - extract IntPk variant
+        let dedicated_file = match dedicated_file {
+            EDedicatedFile::Int(f) => f,
+            _ => panic!("Expected IntPk variant"),
+        };
+        let mut iter = dedicated_file.pk_iter()?;
 
         // First entry: pk=1, version=100, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes.len(), 8); // Encoded i64 is 8 bytes
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0);
@@ -222,7 +196,7 @@ mod tests {
         assert_eq!(decoded_pk, 1);
 
         // Second entry: pk=1, version=50, deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 50);
         assert_eq!(is_deleted, 1);
@@ -230,7 +204,7 @@ mod tests {
         assert_eq!(decoded_pk, 1);
 
         // Third entry: pk=3, version=200, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 200);
         assert_eq!(is_deleted, 0);
@@ -238,7 +212,7 @@ mod tests {
         assert_eq!(decoded_pk, 3);
 
         // Fourth entry: pk=5, version=300, deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 300);
         assert_eq!(is_deleted, 1);
@@ -246,7 +220,7 @@ mod tests {
         assert_eq!(decoded_pk, 5);
 
         // Iterator should be exhausted
-        assert!(iter.next_item().await?.is_none());
+        assert!(iter.next().await?.is_none());
 
         Ok(())
     }
@@ -255,54 +229,57 @@ mod tests {
     async fn test_common_pk_iterator() -> Result<()> {
         // Create test data with common PKs in sorted order
         let mut buffer = Vec::new();
-        let mut builder = DedicatedFileBuilder::new(
+        let mut builder: DedicatedFileBuilder<_, CommonPk> = DedicatedFileBuilder::new(
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
             1,
-            false, // common handle
             b"lp_common",
         )?;
 
         // Add common PKs with multiple versions
-        builder.add_pk_common(b"key_a", 100, false)?; // pk="key_a", version=100, not deleted
-        builder.add_pk_common(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
-        builder.add_pk_common(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
-        builder.add_pk_common(b"key_c", 300, true)?; // pk="key_c", version=300, deleted
+        builder.add_pk(b"key_a", 100, false)?; // pk="key_a", version=100, not deleted
+        builder.add_pk(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
+        builder.add_pk(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
+        builder.add_pk(b"key_c", 300, true)?; // pk="key_c", version=300, deleted
 
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
 
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-        // Test the iterator
-        let mut iter = dedicated_file.pk_iter().await?;
+        // Test the iterator - extract CommonPk variant
+        let dedicated_file = match dedicated_file {
+            EDedicatedFile::Common(f) => f,
+            _ => panic!("Expected CommonPk variant"),
+        };
+        let mut iter = dedicated_file.pk_iter()?;
 
         // First entry: pk="key_a", version=100, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes, b"key_a");
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0);
 
         // Second entry: pk="key_a", version=50, deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes, b"key_a");
         assert_eq!(version, 50);
         assert_eq!(is_deleted, 1);
 
         // Third entry: pk="key_b", version=200, not deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes, b"key_b");
         assert_eq!(version, 200);
         assert_eq!(is_deleted, 0);
 
         // Fourth entry: pk="key_c", version=300, deleted
-        let (pk_bytes, version, is_deleted) = iter.next_item().await?.unwrap();
+        let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
         assert_eq!(pk_bytes, b"key_c");
         assert_eq!(version, 300);
         assert_eq!(is_deleted, 1);
 
         // Iterator should be exhausted
-        assert!(iter.next_item().await?.is_none());
+        assert!(iter.next().await?.is_none());
 
         Ok(())
     }
@@ -312,20 +289,15 @@ mod tests {
         // Create test data that will span multiple handle blocks
         let mut buffer = Vec::new();
         let mut options = DedicatedFileBuilderOptions::default();
-        options.handle_block_size = 100; // Very small block size to force multiple blocks
+        options.handle_block_size = 1; // Very small block size to force multiple blocks
 
-        let mut builder = DedicatedFileBuilder::new(
-            &mut buffer,
-            options,
-            1,
-            true, // int handle
-            b"lp_multi_block",
-        )?;
+        let mut builder: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(&mut buffer, options, 1, b"lp_multi_block")?;
 
         // Add multiple PKs that will be split across blocks
         for i in 1..10 {
-            builder.add_pk_int(i * 10, (i * 100) as u64, false)?; // pk=10,20,30..., version=100,200,300...
-            builder.add_pk_int(i * 10, (i * 50) as u64, true)?; // pk=10,20,30..., version=50,100,150... (older versions)
+            builder.add_pk(i * 10, (i * 100) as u64, false)?; // pk=10,20,30..., version=100,200,300...
+            builder.add_pk(i * 10, (i * 50) as u64, true)?; // pk=10,20,30..., version=50,100,150... (older versions)
         }
 
         let tantivy_files = BTreeMap::new();
@@ -333,12 +305,16 @@ mod tests {
 
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-        // Test the iterator
-        let mut iter = dedicated_file.pk_iter().await?;
+        // Test the iterator - extract IntPk variant
+        let dedicated_file = match dedicated_file {
+            EDedicatedFile::Int(f) => f,
+            _ => panic!("Expected IntPk variant"),
+        };
+        let mut iter = dedicated_file.pk_iter()?;
         let mut pk_count = 0;
         let mut last_decoded_pk = 0i64;
 
-        while let Some((pk_bytes, version, _is_deleted)) = iter.next_item().await? {
+        while let Some((pk_bytes, version, _is_deleted)) = iter.next().await? {
             // Decode the PK bytes
             let decoded_pk = NumberCodec::decode_i64(pk_bytes);
 
