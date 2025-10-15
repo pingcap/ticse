@@ -521,6 +521,7 @@ pub struct PackedFilePropBlock {
     pub total_keys_bytes: u32,
     pub smallest_key: ::std::vec::Vec<u8>,
     pub largest_key: ::std::vec::Vec<u8>,
+    pub table_ids: ::std::vec::Vec<i64>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -700,6 +701,31 @@ impl PackedFilePropBlock {
     pub fn take_largest_key(&mut self) -> ::std::vec::Vec<u8> {
         ::std::mem::replace(&mut self.largest_key, ::std::vec::Vec::new())
     }
+
+    // repeated int64 table_ids = 9;
+
+
+    pub fn get_table_ids(&self) -> &[i64] {
+        &self.table_ids
+    }
+    pub fn clear_table_ids(&mut self) {
+        self.table_ids.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_table_ids(&mut self, v: ::std::vec::Vec<i64>) {
+        self.table_ids = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_table_ids(&mut self) -> &mut ::std::vec::Vec<i64> {
+        &mut self.table_ids
+    }
+
+    // Take field
+    pub fn take_table_ids(&mut self) -> ::std::vec::Vec<i64> {
+        ::std::mem::replace(&mut self.table_ids, ::std::vec::Vec::new())
+    }
 }
 
 impl ::protobuf::Message for PackedFilePropBlock {
@@ -751,6 +777,9 @@ impl ::protobuf::Message for PackedFilePropBlock {
                 8 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.largest_key)?;
                 },
+                9 => {
+                    ::protobuf::rt::read_repeated_int64_into(wire_type, is, &mut self.table_ids)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -787,6 +816,9 @@ impl ::protobuf::Message for PackedFilePropBlock {
         if !self.largest_key.is_empty() {
             my_size += ::protobuf::rt::bytes_size(8, &self.largest_key);
         }
+        for value in &self.table_ids {
+            my_size += ::protobuf::rt::value_size(9, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -817,6 +849,9 @@ impl ::protobuf::Message for PackedFilePropBlock {
         if !self.largest_key.is_empty() {
             os.write_bytes(8, &self.largest_key)?;
         }
+        for v in &self.table_ids {
+            os.write_int64(9, *v)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -899,6 +934,11 @@ impl ::protobuf::Message for PackedFilePropBlock {
                     |m: &PackedFilePropBlock| { &m.largest_key },
                     |m: &mut PackedFilePropBlock| { &mut m.largest_key },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "table_ids",
+                    |m: &PackedFilePropBlock| { &m.table_ids },
+                    |m: &mut PackedFilePropBlock| { &mut m.table_ids },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedFilePropBlock>(
                     "PackedFilePropBlock",
                     fields,
@@ -929,6 +969,7 @@ impl ::protobuf::Clear for PackedFilePropBlock {
         self.total_keys_bytes = 0;
         self.smallest_key.clear();
         self.largest_key.clear();
+        self.table_ids.clear();
         self.unknown_fields.clear();
     }
 }
@@ -946,6 +987,7 @@ impl ::protobuf::PbPrint for PackedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.total_keys_bytes, "total_keys_bytes", buf);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", buf);
         ::protobuf::PbPrint::fmt(&self.largest_key, "largest_key", buf);
+        ::protobuf::PbPrint::fmt(&self.table_ids, "table_ids", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -964,6 +1006,7 @@ impl ::std::fmt::Debug for PackedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.total_keys_bytes, "total_keys_bytes", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.largest_key, "largest_key", &mut s);
+        ::protobuf::PbPrint::fmt(&self.table_ids, "table_ids", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -2399,30 +2442,30 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     x_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\
     \x12\x15\n\x0bparser_type\x18\n\x20\x01(\tB\0:\0\"W\n\x14PackedFileIndex\
     Block\x12\x1f\n\x15data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\
-    \n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\xdf\x01\n\x13PackedF\
+    \n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\xf4\x01\n\x13PackedF\
     ilePropBlock\x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\
     \x18\n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\
     \x18\x03\x20\x01(\rB\0\x12\x14\n\ntotal_keys\x18\x04\x20\x01(\rB\0\x12\
     \x1b\n\x11total_index_bytes\x18\x05\x20\x01(\rB\0\x12\x1a\n\x10total_key\
     s_bytes\x18\x06\x20\x01(\rB\0\x12\x16\n\x0csmallest_key\x18\x07\x20\x01(\
-    \x0cB\0\x12\x15\n\x0blargest_key\x18\x08\x20\x01(\x0cB\0:\0\"7\n\x11DedF\
-    ileTFileRange\x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04s\
-    ize\x18\x02\x20\x01(\x04B\0:\0\"\x80\x03\n\rDedFileTFiles\x12+\n\x04meta\
-    \x18\x01\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12.\n\x07manag\
-    ed\x18\x02\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12+\n\x04ter\
-    m\x18\x03\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12*\n\x03idx\
-    \x18\x04\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12*\n\x03pos\
-    \x18\x05\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12,\n\x05store\
-    \x18\x06\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12+\n\x04fast\
-    \x18\x07\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x120\n\tfieldno\
-    rm\x18\x08\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0:\0\"G\n\rDedF\
-    ileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\
-    \n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0:\0\"\xa0\x01\n\x10DedFilePr\
-    opBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_ha\
-    ndle\x18\x02\x20\x01(\x08B\0\x120\n\rtantivy_files\x18\n\x20\x01(\x0b2\
-    \x17.enginepb.DedFileTFilesB\0\x12\x16\n\x0csmallest_key\x18\x03\x20\x01\
-    (\x0cB\0\x12\x15\n\x0blargest_key\x18\x04\x20\x01(\x0cB\0:\0B\0b\x06prot\
-    o3\
+    \x0cB\0\x12\x15\n\x0blargest_key\x18\x08\x20\x01(\x0cB\0\x12\x13\n\ttabl\
+    e_ids\x18\t\x20\x03(\x03B\0:\0\"7\n\x11DedFileTFileRange\x12\x10\n\x06of\
+    fset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\
+    \0\"\x80\x03\n\rDedFileTFiles\x12+\n\x04meta\x18\x01\x20\x01(\x0b2\x1b.e\
+    nginepb.DedFileTFileRangeB\0\x12.\n\x07managed\x18\x02\x20\x01(\x0b2\x1b\
+    .enginepb.DedFileTFileRangeB\0\x12+\n\x04term\x18\x03\x20\x01(\x0b2\x1b.\
+    enginepb.DedFileTFileRangeB\0\x12*\n\x03idx\x18\x04\x20\x01(\x0b2\x1b.en\
+    ginepb.DedFileTFileRangeB\0\x12*\n\x03pos\x18\x05\x20\x01(\x0b2\x1b.engi\
+    nepb.DedFileTFileRangeB\0\x12,\n\x05store\x18\x06\x20\x01(\x0b2\x1b.engi\
+    nepb.DedFileTFileRangeB\0\x12+\n\x04fast\x18\x07\x20\x01(\x0b2\x1b.engin\
+    epb.DedFileTFileRangeB\0\x120\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x1b.eng\
+    inepb.DedFileTFileRangeB\0:\0\"G\n\rDedFileIBlock\x12\x1a\n\x10hblock_st\
+    art_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\
+    \x03(\x04B\0:\0\"\xa0\x01\n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\
+    \x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\
+    \x120\n\rtantivy_files\x18\n\x20\x01(\x0b2\x17.enginepb.DedFileTFilesB\0\
+    \x12\x16\n\x0csmallest_key\x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0blargest_\
+    key\x18\x04\x20\x01(\x0cB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

@@ -16,11 +16,13 @@ use schema::schema::StorageClassSpec;
 use crate::{
     context::PrepareType,
     dfs::FileType,
+    ia::ia_file::IaFile,
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarLevels},
         file::File,
+        fts::{FtsLevels, L0Segment, PackedFile},
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
@@ -28,6 +30,20 @@ use crate::{
     },
     *,
 };
+
+pub enum ChangeSetFtsPackedFileInfo {
+    L0File(usize), // usize is the info's element offset in change_set protobuf
+    L1File,
+}
+
+impl std::fmt::Debug for ChangeSetFtsPackedFileInfo {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChangeSetFtsPackedFileInfo::L0File(_) => f.debug_tuple("L0File").finish(),
+            ChangeSetFtsPackedFileInfo::L1File => f.debug_tuple("L1File").finish(),
+        }
+    }
+}
 
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
@@ -40,6 +56,12 @@ pub struct ChangeSet {
     pub schema_file: Option<SchemaFile>,
     pub col_files: HashMap<u64, ColumnarFile>,
     pub vec_index_files: HashMap<u64, VectorIndexFile>,
+
+    /// This field is set before loading files, so that when we meet a
+    /// PackedFile after loading the file we can know which level to put into.
+    pub fts_packed_file_info: HashMap<u64, ChangeSetFtsPackedFileInfo>,
+    /// This field is set after loading files.
+    pub fts_l0_files: HashMap<u64, L0Segment>,
 }
 
 impl Deref for ChangeSet {
@@ -81,12 +103,27 @@ impl Debug for ChangeSet {
         if !self.vec_index_files.is_empty() {
             de.field("vec_index_files", &self.vec_index_files.keys());
         }
+        if !self.fts_l0_files.is_empty() {
+            de.field("fts_l0_files", &self.fts_l0_files.keys());
+        }
         de.finish()
     }
 }
 
 impl ChangeSet {
     pub fn new(change_set: kvenginepb::ChangeSet) -> Self {
+        // FTSPackedFile will be load into FTS L0 or FTS L1. Here we precompute a state
+        // for the file preparation.
+        let mut packed_file_info = HashMap::new();
+        for (idx, file_info) in change_set
+            .get_fts_l0_update()
+            .get_add_files()
+            .iter()
+            .enumerate()
+        {
+            packed_file_info.insert(file_info.id, ChangeSetFtsPackedFileInfo::L0File(idx));
+        }
+
         Self {
             change_set,
             l0_tables: HashMap::new(),
@@ -97,6 +134,9 @@ impl ChangeSet {
             schema_file: None,
             col_files: HashMap::new(),
             vec_index_files: HashMap::new(),
+
+            fts_packed_file_info: packed_file_info,
+            fts_l0_files: HashMap::new(),
         }
     }
 
@@ -132,6 +172,35 @@ impl ChangeSet {
             FileType::VectorIndex => {
                 let file = VectorIndexFile::new(file, meta.table_meta_off, vector_index_cache)?;
                 self.vec_index_files.insert(id, file);
+            }
+            FileType::FtsPackedFile => match self.fts_packed_file_info.get(&id) {
+                Some(ChangeSetFtsPackedFileInfo::L0File(idx)) => {
+                    let ia_file = file.as_any().downcast::<IaFile>().map_err(|_| {
+                        Error::ErrOpen("FTS files require IA to be configured".to_string())
+                    })?;
+                    let info = &self.change_set.get_fts_l0_update().get_add_files()[*idx];
+                    self.fts_l0_files.insert(
+                        id,
+                        L0Segment::new(PackedFile::new_with_info(ia_file, info.clone()).map_err(
+                            |e| Error::ErrOpen(format!("Failed to open FTS L0 file {}: {}", id, e)),
+                        )?),
+                    );
+                }
+                Some(info) => {
+                    return Err(Error::ErrOpen(format!(
+                        "Unsupported FTSPackedFile level {:?} for id {}",
+                        info, id
+                    )));
+                }
+                None => {
+                    return Err(Error::ErrOpen(format!(
+                        "Unknown FTSPackedFile level for id {}",
+                        id
+                    )));
+                }
+            },
+            FileType::FtsDedicatedFile => {
+                return Err(Error::ErrOpen("not implemented".to_string()));
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }
@@ -265,6 +334,8 @@ pub(crate) fn create_snapshot_tables(
     }
     let mut col_levels = ColumnarLevels::new();
     let mut vector_indexes = VectorIndexes::default();
+    let mut fts_levels = FtsLevels::default();
+
     if prepare_columnar {
         for col_create in snap.get_columnar_creates() {
             if let Some(col_file) = tables.col_files.get(&col_create.id) {
@@ -307,6 +378,22 @@ pub(crate) fn create_snapshot_tables(
             );
         }
         vector_indexes.sort();
+
+        // Restore FTS levels
+        fts_levels.mut_l0(|l0_files| {
+            for l0_meta in snap.get_fts_l0_files() {
+                if let Some(l0_segment) = tables.fts_l0_files.get(&l0_meta.get_id()).cloned() {
+                    l0_files.push(l0_segment);
+                } else {
+                    assert!(
+                        not_all_tables_loaded,
+                        "fts_l0_files: {:?}, tables: {:?}",
+                        l0_meta, tables,
+                    );
+                }
+            }
+        });
+
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
     }
     builder.set_l0_tbls(l0_tbls);
@@ -315,6 +402,7 @@ pub(crate) fn create_snapshot_tables(
     builder.set_lock_txn_files(tables.lock_txn_files.clone());
     builder.set_columnar_levels(col_levels);
     builder.set_vector_indexes(vector_indexes);
+    builder.set_fts_levels(fts_levels);
 }
 
 // Note: keep consistency with `create_snapshot_tables`.
@@ -352,6 +440,11 @@ pub(crate) fn estimate_tables_size_from_snapshot(
             .get_vector_indexes()
             .iter()
             .flat_map(|vec_idx| vec_idx.get_files().iter().map(|f| f.meta_offset as usize))
+            .sum::<usize>();
+        tables_size += snap
+            .get_fts_l0_files()
+            .iter()
+            .map(|fts_l0| fts_l0.meta_offset as usize)
             .sum::<usize>();
     }
     tables_size
@@ -398,6 +491,7 @@ impl EngineCore {
             || cs.has_major_compaction()
             || cs.has_columnar_compaction()
             || cs.has_update_vector_index()
+            || cs.has_fts_l0_update()
         {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, cs);
@@ -413,6 +507,8 @@ impl EngineCore {
                 self.apply_columnar_compaction(&shard, cs);
             } else if cs.has_update_vector_index() {
                 self.apply_update_vector_index(&shard, cs);
+            } else if cs.has_fts_l0_update() {
+                self.apply_fts_l0_update(&shard, cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
@@ -1135,6 +1231,7 @@ impl EngineCore {
         builder.clear_schema();
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
+        builder.set_fts_levels(FtsLevels::default());
         builder.set_columnar_table_ids(vec![]);
         shard.set_data(builder.build());
     }
@@ -1201,6 +1298,10 @@ impl EngineCore {
         }
         let mut vector_indexes = old_data.vector_indexes.clone();
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
+
+        let mut fts_levels = old_data.fts_levels.clone();
+        fts_levels.retain_for_tables(&columnar_table_ids);
+
         let mut builder = ShardDataBuilder::new(old_data);
         if clear_schema {
             builder.clear_schema();
@@ -1208,6 +1309,7 @@ impl EngineCore {
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);
         builder.set_vector_indexes(vector_indexes);
+        builder.set_fts_levels(fts_levels);
         shard.set_data(builder.build());
     }
 
@@ -1236,6 +1338,44 @@ impl EngineCore {
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
+    }
+
+    fn apply_fts_l0_update(&self, shard: &Shard, cs: &ChangeSet) {
+        let data = shard.get_data();
+        let update = cs.get_fts_l0_update();
+
+        let mut new_levels = data.fts_levels.clone();
+
+        // Add new indexes
+        for table_index_id in update.get_add_indexes() {
+            new_levels.add_tracked_index(table_index_id.table_id, table_index_id.index_id);
+        }
+
+        // Add new FTS L0 files
+        new_levels.mut_l0(|l0_files| {
+            for fts_l0_file_ref in update.get_add_files() {
+                let fts_l0_file = cs
+                    .fts_l0_files
+                    .get(&fts_l0_file_ref.get_id())
+                    .unwrap()
+                    .clone();
+                l0_files.push(fts_l0_file);
+            }
+        });
+
+        let new_l0_snap_version = new_levels.l0_snap_version;
+
+        let mut builder = ShardDataBuilder::new(data);
+        builder.set_fts_levels(new_levels);
+        shard.set_data(builder.build());
+
+        info!(
+            "{} applied FTS L0 update: newly tracked {} indexes, added {} FTS L0s, new_l0_snap_version: {}",
+            shard.tag(),
+            update.get_add_indexes().len(),
+            update.get_add_files().len(),
+            new_l0_snap_version,
+        );
     }
 }
 

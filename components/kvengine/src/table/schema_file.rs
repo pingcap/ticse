@@ -505,6 +505,9 @@ pub fn build_schema_file(
             for vec_idx in &schema.vector_indexes {
                 schema_pb.mut_vector_indexes().push(vec_idx.to_pb());
             }
+            for fts_idx in &schema.fulltext_indexes {
+                schema_pb.mut_fulltext_indexes().push(fts_idx.clone());
+            }
         }
         if let Some(partitions) = &schema.partitions {
             for (id, sc_spec) in partitions {

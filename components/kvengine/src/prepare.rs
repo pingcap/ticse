@@ -34,6 +34,7 @@ use crate::{
         ia_file::{table_meta_file_local_path, IaFile},
     },
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
+    meta::FileMeta,
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         file::{FdCache, File, InMemFile, LocalFile},
@@ -169,6 +170,10 @@ impl EngineCore {
                 );
             }
         }
+        for file in cs.get_fts_l0_update().get_add_files() {
+            ids.insert(file.get_id(), FileMeta::from_fts_l0_file(file));
+        }
+
         let mut encryption_key = encryption_key;
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
@@ -210,7 +215,10 @@ impl EngineCore {
 
         if self.opts.ignore_columnar_table_load {
             ids.retain(|_, meta| {
-                meta.file_type != FileType::Columnar && meta.file_type != FileType::VectorIndex
+                meta.file_type != FileType::Columnar
+                    && meta.file_type != FileType::VectorIndex
+                    && meta.file_type != FileType::FtsPackedFile
+                    && meta.file_type != FileType::FtsDedicatedFile
             });
         }
 
@@ -268,6 +276,9 @@ impl EngineCore {
                     FileMeta::from_vector_index_file(vec_idx_file),
                 );
             }
+        }
+        for file in snap.get_fts_l0_files() {
+            ids.insert(file.id, FileMeta::from_fts_l0_file(file));
         }
     }
 
@@ -505,6 +516,10 @@ impl EngineCore {
         }
         // vector index
         let mut new_vec_indexes = data.vector_indexes.clone();
+        // fts
+        let mut new_fts_levels = data.fts_levels.clone();
+        let mut new_fts_files = vec![];
+
         for (id, tbl) in load_tables.into_iter() {
             match tbl.file_type {
                 FileType::Sst => {
@@ -531,13 +546,18 @@ impl EngineCore {
                     new_vec_indexes.add_index_file(vec_idx_file);
                 }
                 FileType::FtsPackedFile => {
-                    unimplemented!("FTS packed files are not handled in prepare yet");
+                    new_fts_files.push(cs.fts_l0_files.get(&id).unwrap().clone());
                 }
                 FileType::FtsDedicatedFile => {
                     unimplemented!("FTS dedicated files are not handled in prepare yet");
                 }
             }
         }
+
+        if !new_fts_files.is_empty() {
+            new_fts_levels.mut_l0(move |l0| l0.extend(new_fts_files));
+        }
+
         new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
         for cf in 0..NUM_CFS {
@@ -553,6 +573,7 @@ impl EngineCore {
         builder.set_unloaded_tbls(HashMap::new());
         builder.set_columnar_levels(new_columnar_levels);
         builder.set_vector_indexes(new_vec_indexes);
+        builder.set_fts_levels(new_fts_levels);
         shard.set_data(builder.build());
         Ok(())
     }
@@ -1093,6 +1114,8 @@ impl FilePrepareType {
             }
             FileType::Columnar => Self::Ia,
             FileType::VectorIndex => Self::Ia,
+            FileType::FtsPackedFile => Self::Ia,
+            FileType::FtsDedicatedFile => Self::Ia,
             _ => Self::Local,
         }
     }

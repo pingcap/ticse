@@ -59,6 +59,13 @@ pub struct ShardMeta {
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: u64,
 
+    // The followings are FTS related fields ============
+    /// Currently tracked FTS indexes. We use this list to determine whether
+    /// it is incremental update or index add.
+    pub fts_indexes: HashSet<(i64 /* table_id */, i64 /* index_id */)>,
+    /// FTS Level 0 files (order is not guaranteed).
+    pub fts_l0_files: Vec<kvenginepb::FtsL0File>,
+
     /// The following are memory-based field(s).
     ///
     /// Recover process:
@@ -133,6 +140,13 @@ impl ShardMeta {
                     FileMeta::from_vector_index_file(vec_idx_file),
                 );
             }
+        }
+        for tbl_idx_id in snap.get_fts_indexes() {
+            meta.fts_indexes
+                .insert((tbl_idx_id.table_id, tbl_idx_id.index_id));
+        }
+        for fts_l0_file in snap.get_fts_l0_files() {
+            meta.fts_l0_files.push(fts_l0_file.clone());
         }
         meta
     }
@@ -352,6 +366,10 @@ impl ShardMeta {
         }
         if cs.has_update_vector_index() {
             self.apply_update_vector_index(cs.get_update_vector_index());
+            return;
+        }
+        if cs.has_fts_l0_update() {
+            self.apply_fts_l0_update(cs.get_fts_l0_update());
             return;
         }
         if cs.get_clear_columnar() {
@@ -1053,6 +1071,17 @@ impl ShardMeta {
         self.vector_indexes.push(vec_idx)
     }
 
+    /// Applies a `fts_l0_update` change to the current ShardMeta.
+    pub fn apply_fts_l0_update(&mut self, fts_update: &pb::FtsL0Update) {
+        for tbl_idx_id in fts_update.get_add_indexes() {
+            self.fts_indexes
+                .insert((tbl_idx_id.table_id, tbl_idx_id.index_id));
+        }
+        for fts_l0_file in fts_update.get_add_files() {
+            self.fts_l0_files.push(fts_l0_file.clone());
+        }
+    }
+
     pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
         self.ver = cs.get_shard_ver();
         let snap = cs.get_snapshot_diff();
@@ -1078,10 +1107,14 @@ impl ShardMeta {
         self.columnar_l2_snap_version = 0;
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
+        self.fts_indexes.clear();
+        self.fts_l0_files.clear();
         self.files.retain(|_, fm| {
             fm.file_type != FileType::Columnar
                 && fm.file_type != FileType::Schema
                 && fm.file_type != FileType::VectorIndex
+                && fm.file_type != FileType::FtsPackedFile
+                && fm.file_type != FileType::FtsDedicatedFile
         });
     }
 
@@ -1120,6 +1153,18 @@ impl ShardMeta {
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
+        snap.set_fts_indexes(
+            self.fts_indexes
+                .iter()
+                .map(|&(t, i)| {
+                    let mut tbl_idx_id = pb::TableIndexId::new();
+                    tbl_idx_id.set_table_id(t);
+                    tbl_idx_id.set_index_id(i);
+                    tbl_idx_id
+                })
+                .collect(),
+        );
+        snap.set_fts_l0_files(self.fts_l0_files.clone().into());
         snap
     }
 
@@ -1144,12 +1189,8 @@ impl ShardMeta {
                     snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
-                FileType::FtsPackedFile => {
-                    unimplemented!("FTS packed files are not handled in snapshots yet.");
-                }
-                FileType::FtsDedicatedFile => {
-                    unimplemented!("FTS dedicated files are not handled in snapshots yet.");
-                }
+                FileType::FtsPackedFile => {} // handled separately.
+                FileType::FtsDedicatedFile => {} // handled separately.
             }
         }
         cs.set_snapshot(snap);
@@ -1344,7 +1385,7 @@ impl ShardMeta {
     fn retain_columnar_and_vector(&mut self) {
         let columnar_table_ids = self.columnar_table_ids.clone();
         self.files.retain(|_, file| {
-            if !file.is_columnar_file() && !file.is_vector_index_file() {
+            if !file.is_columnar_file() && !file.is_vector_index_file() && !file.is_fts_file() {
                 return true;
             }
             let data_bound = file.data_bound();
@@ -1355,6 +1396,20 @@ impl ShardMeta {
         });
         self.vector_indexes
             .retain(|vec| columnar_table_ids.contains(&vec.table_id));
+        // Retain FTS indexes for tables that are still in columnar_table_ids
+        self.fts_indexes
+            .retain(|(table_id, _)| columnar_table_ids.contains(table_id));
+        self.fts_l0_files.retain(|fts_l0_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l0_file.smallest),
+                InnerKey::from_inner_buf(&fts_l0_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
@@ -1527,11 +1582,17 @@ impl FileMeta {
         self.file_type == FileType::VectorIndex
     }
 
+    pub fn is_fts_file(&self) -> bool {
+        self.file_type == FileType::FtsPackedFile || self.file_type == FileType::FtsDedicatedFile
+    }
+
     pub fn can_use_ia(&self) -> bool {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
             FileType::Columnar => true,
             FileType::VectorIndex => true,
+            FileType::FtsPackedFile => true,
+            FileType::FtsDedicatedFile => true,
             _ => false,
         }
     }
@@ -1597,6 +1658,18 @@ impl FileMeta {
             vec_idx_file.get_biggest(),
             0,
             vec_idx_file.get_meta_offset(),
+        )
+    }
+
+    pub fn from_fts_l0_file(fts_file: &kvenginepb::FtsL0File) -> Self {
+        Self::new(
+            0,
+            0,
+            FileType::FtsPackedFile,
+            fts_file.get_smallest(),
+            fts_file.get_biggest(),
+            0,
+            fts_file.get_meta_offset(),
         )
     }
 

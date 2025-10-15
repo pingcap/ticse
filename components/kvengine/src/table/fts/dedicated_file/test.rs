@@ -17,9 +17,9 @@ use crate::{
     },
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
 impl DedicatedFile<(), ()> {
-    #[cfg(test)]
     pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, EDedicatedFile<()>)> {
         let tester = IaFileTester::default();
         let ia_file = tester
@@ -36,7 +36,6 @@ impl DedicatedFile<(), ()> {
         // packed_file
     }
 
-    #[cfg(test)]
     pub async fn from_buffer_with_cache(buf: &[u8]) -> Result<(IaFileTester, EDedicatedFile<()>)> {
         let tester = IaFileTester::default();
         let ia_file = tester
