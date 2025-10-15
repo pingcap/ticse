@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use api_version::ApiV2;
 use bytes::{Buf, BufMut};
 use kvproto::{
     metapb,
@@ -13,17 +14,16 @@ use tikv_util::{box_err, store::new_peer};
 
 use super::peer_storage::{write_initial_raft_state, INIT_EPOCH_CONF_VER, INIT_EPOCH_VER};
 use crate::{
-    store::{
-        write_peer_state, Engines, EMPTY_KEY, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
-    },
+    store::{write_peer_state, Engines, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY},
     Result,
 };
 
 pub fn initial_region(store_id: u64, region_id: u64, peer_id: u64) -> metapb::Region {
+    let (start_key, end_key) = ApiV2::get_null_keyspace_range();
     let mut region = metapb::Region::default();
     region.set_id(region_id);
-    region.set_start_key(EMPTY_KEY.to_vec());
-    region.set_end_key(EMPTY_KEY.to_vec());
+    region.set_start_key(start_key);
+    region.set_end_key(end_key);
     region.mut_region_epoch().set_version(INIT_EPOCH_VER);
     region.mut_region_epoch().set_conf_ver(INIT_EPOCH_CONF_VER);
     region.mut_peers().push(new_peer(store_id, peer_id));
@@ -81,7 +81,7 @@ pub fn prepare_bootstrap_cluster(
     write_peer_state(&mut raft_wb, peer_id, region, PeerState::Normal, None);
     let region_version = region.get_region_epoch().get_version();
     write_initial_raft_state(&mut raft_wb, peer_id, region.get_id(), region_version);
-    let change_set = initial_change_set(region.get_id(), region_version);
+    let change_set = initial_change_set(region, region_version);
     let cs_bin = change_set.write_to_bytes().unwrap();
     raft_wb.set_state(peer_id, region.get_id(), KV_ENGINE_META_KEY, &cs_bin);
     engines.raft.write(raft_wb)?;
@@ -89,15 +89,16 @@ pub fn prepare_bootstrap_cluster(
     Ok(())
 }
 
-pub fn initial_change_set(region_id: u64, shard_ver: u64) -> kvengine::ChangeSet {
+pub fn initial_change_set(region: &metapb::Region, shard_ver: u64) -> kvengine::ChangeSet {
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.set_shard_id(region_id);
+    change_set.set_shard_id(region.get_id());
     change_set.set_shard_ver(shard_ver);
     change_set.set_sequence(RAFT_INIT_LOG_INDEX);
     let mut snap = kvenginepb::Snapshot::default();
+    snap.set_outer_start(region.get_start_key().to_vec());
     snap.set_outer_end(kvengine::GLOBAL_SHARD_END_KEY.to_vec());
     snap.set_data_sequence(RAFT_INIT_LOG_INDEX);
-    let props = new_initial_properties(region_id);
+    let props = new_initial_properties(region.get_id());
     snap.set_properties(props);
     change_set.set_snapshot(snap);
     kvengine::ChangeSet::new(change_set)

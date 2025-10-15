@@ -1183,6 +1183,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
 
     let mut detail_v2 = ScanDetailV2::default();
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
+    // detail_v2.set_total_versions(storage_stats.to)
     let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
     detail_v2.set_processed_versions_size(discounted_size as u64);
 

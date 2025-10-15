@@ -10753,6 +10753,7 @@ dependencies = [
  "error_code",
  "farmhash",
  "kvproto",
+ "lazy_static",
  "log_wrappers",
  "panic_hook",
  "rand 0.8.5",
