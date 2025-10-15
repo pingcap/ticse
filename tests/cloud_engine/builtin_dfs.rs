@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use builtin_dfs::{BuiltinDfs, BuiltinDfsObjectInfo};
+use builtin_dfs::{BuiltinDfs, BuiltinDfsFileMeta};
 use bytes::Bytes;
 use http::{Request, StatusCode};
 use hyper::{client::HttpConnector, Body, Client};
@@ -90,34 +90,34 @@ impl BuiltinDfsTestContext {
     }
 }
 
-/// Test status_server head_object API via BuiltinDfs and HTTP.
+/// Test status_server meta API via BuiltinDfs and HTTP.
 ///
-/// This test validates the complete head_object API functionality:
+/// This test validates the complete meta API functionality:
 /// 1. HTTP API returns 404 for non-existent files
 /// 2. HTTP API returns 200 with JSON metadata for existing files
 /// 3. BuiltinDfs::size() correctly parses file size from response
 /// 4. BuiltinDfs::exists() correctly determines file existence
 #[test]
-fn test_builtin_dfs_head_object() {
+fn test_builtin_dfs_meta() {
     init_log_for_test();
     let ctx = BuiltinDfsTestContext::new();
 
     // Test parameters
     let file_id = 12345u64;
     let file_type = FileType::Sst;
-    let file_data = b"Hello, status_server head_object API test!";
+    let file_data = b"Hello, status_server meta API test!";
     let expected_size = file_data.len() as u64;
 
-    // HTTP endpoint for head_object query
-    let head_url = format!(
-        "http://{}/dfs/{}?file_type={}&head_object=true",
+    // HTTP endpoint for meta query
+    let meta_url = format!(
+        "http://{}/dfs/{}?file_type={}&meta=true",
         ctx.status_addr,
         file_id,
         file_type.suffix()
     );
 
-    info!("Test 1: head_object before file creation - should return 404");
-    let resp = ctx.http_get(&head_url);
+    info!("Test 1: meta query before file creation - should return 404");
+    let resp = ctx.http_get(&meta_url);
     assert_eq!(
         resp.status(),
         StatusCode::NOT_FOUND,
@@ -134,8 +134,8 @@ fn test_builtin_dfs_head_object() {
     // Create the file
     ctx.create_file(file_id, file_data);
 
-    info!("Test 3: head_object after file creation - should return 200 with metadata");
-    let resp = ctx.http_get(&head_url);
+    info!("Test 3: meta query after file creation - should return 200 with metadata");
+    let resp = ctx.http_get(&meta_url);
     assert_eq!(
         resp.status(),
         StatusCode::OK,
@@ -148,8 +148,8 @@ fn test_builtin_dfs_head_object() {
         .block_on(hyper::body::to_bytes(resp.into_body()))
         .unwrap();
 
-    let info: BuiltinDfsObjectInfo =
-        serde_json::from_slice(&body_bytes).expect("Failed to parse head_object JSON response");
+    let info: BuiltinDfsFileMeta =
+        serde_json::from_slice(&body_bytes).expect("Failed to parse meta JSON response");
     assert_eq!(
         info.size, expected_size,
         "File size should match: expected {}, got {}",

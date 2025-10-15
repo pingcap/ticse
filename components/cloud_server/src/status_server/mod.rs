@@ -17,7 +17,7 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
-use builtin_dfs::BuiltinDfsObjectInfo;
+use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
@@ -1390,8 +1390,8 @@ impl StatusServer {
         u64::from_str(last).ok()
     }
 
-    /// Handle head_object request: return file metadata in JSON format.
-    async fn handle_head_object(
+    /// Handle meta request: return file metadata in JSON format.
+    async fn handle_meta(
         id: u64,
         file_type: FileType,
         ctx: &StatusContext,
@@ -1412,7 +1412,7 @@ impl StatusServer {
         });
         let res = future.await.unwrap();
         Ok(match res {
-            Ok(size) => make_head_object_response(size),
+            Ok(size) => make_meta_response(size),
             // Handle IO NotFound error
             Err(kvengine::Error::Io { err, .. }) if err.kind() == std::io::ErrorKind::NotFound => {
                 make_response(StatusCode::NOT_FOUND, "")
@@ -1439,12 +1439,12 @@ impl StatusServer {
         FileType,
         u64,         // start_off
         Option<u64>, // end_off
-        bool,        // head_object
+        bool,        // meta
     ) {
         let mut file_type: Option<FileType> = None;
         let mut start_off: Option<u64> = None;
         let mut end_off: Option<u64> = None;
-        let mut head_object: Option<bool> = None;
+        let mut meta: Option<bool> = None;
         if let Some(query) = req.uri().query() {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1457,15 +1457,13 @@ impl StatusServer {
             end_off = query_pairs
                 .get("end_off")
                 .and_then(|s| s.parse::<u64>().ok());
-            head_object = query_pairs
-                .get("head_object")
-                .and_then(|s| s.parse::<bool>().ok());
+            meta = query_pairs.get("meta").and_then(|s| s.parse::<bool>().ok());
         }
         (
             file_type.unwrap_or(FileType::Sst),
             start_off.unwrap_or_default(),
             end_off,
-            head_object.unwrap_or(false),
+            meta.unwrap_or(false),
         )
     }
 
@@ -1480,12 +1478,11 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
         }
         let id = id_opt.unwrap();
-        let (file_type, start_off, end_off, head_object) = Self::get_dfs_read_args(&req);
+        let (file_type, start_off, end_off, meta) = Self::get_dfs_read_args(&req);
 
-        if head_object {
-            // Handle head_object: return file metadata in HTTP headers (like S3 HEAD Object
-            // API)
-            return Self::handle_head_object(id, file_type, ctx).await;
+        if meta {
+            // Handle meta query: return file metadata as JSON
+            return Self::handle_meta(id, file_type, ctx).await;
         }
         let handle_res = tokio::runtime::Handle::try_current();
         if let Err(handle_err) = handle_res {
@@ -2624,12 +2621,11 @@ where
         .unwrap()
 }
 
-/// Create a head_object response with file metadata in JSON format.
+/// Create a meta response with file metadata in JSON format.
 ///
 /// Returns a JSON response containing file metadata like size.
-/// This is similar to S3 HEAD Object API but uses JSON body.
-fn make_head_object_response(file_size: u64) -> Response<Body> {
-    let info = BuiltinDfsObjectInfo { size: file_size };
+fn make_meta_response(file_size: u64) -> Response<Body> {
+    let info = BuiltinDfsFileMeta { size: file_size };
     let json = serde_json::to_string(&info).unwrap();
     Response::builder()
         .status(StatusCode::OK)

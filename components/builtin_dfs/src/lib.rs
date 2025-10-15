@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use tikv_util::{error, sys::thread::ThreadBuildWrapper, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
 
-/// BuiltinDfs object information returned by head_object API.
+/// File metadata returned by meta query API.
 ///
 /// Unlike S3 which returns file size in the Content-Length header with empty
 /// body, we return metadata as JSON in the response body. This is because the
@@ -33,7 +33,7 @@ use tokio::runtime::Runtime;
 /// keeping the body empty. Using JSON body provides better extensibility for
 /// future metadata fields.
 #[derive(Serialize, Deserialize, Debug)]
-pub struct BuiltinDfsObjectInfo {
+pub struct BuiltinDfsFileMeta {
     pub size: u64,
 }
 
@@ -269,19 +269,15 @@ impl BuiltinDfs {
         Ok(())
     }
 
-    /// Helper function for head_object metadata queries.
+    /// Helper function for file metadata queries.
     ///
-    /// This function queries multiple stores using head_object=true and returns
+    /// This function queries multiple stores using meta=true and returns
     /// file metadata from JSON response body.
     ///
     /// # Arguments
     /// * `file_id` - The file ID to query
     /// * `opts` - Query options including file type and shard information
-    async fn query_head_object(
-        &self,
-        file_id: u64,
-        opts: &Options,
-    ) -> dfs::Result<BuiltinDfsObjectInfo> {
+    async fn query_meta(&self, file_id: u64, opts: &Options) -> dfs::Result<BuiltinDfsFileMeta> {
         let mut stores = self.get_stores(opts).await?;
         stores.shuffle(&mut rand::thread_rng());
         let mut errors = Vec::new();
@@ -289,7 +285,7 @@ impl BuiltinDfs {
         for store_id in stores {
             let store_addr = self.get_store_addr(store_id).await?;
             let uri = Uri::try_from(format!(
-                "http://{}/dfs/{}?file_type={}&head_object=true",
+                "http://{}/dfs/{}?file_type={}&meta=true",
                 store_addr, file_id, opts.file_type
             ))
             .unwrap();
@@ -300,12 +296,11 @@ impl BuiltinDfs {
                     if status.is_success() {
                         // Parse JSON response body
                         match hyper::body::to_bytes(resp.into_body()).await {
-                            Ok(body) => match serde_json::from_slice::<BuiltinDfsObjectInfo>(&body)
-                            {
-                                Ok(object_info) => return Ok(object_info),
+                            Ok(body) => match serde_json::from_slice::<BuiltinDfsFileMeta>(&body) {
+                                Ok(meta) => return Ok(meta),
                                 Err(e) => {
                                     errors.push(dfs::Error::Other(format!(
-                                        "failed to parse head_object response: {}",
+                                        "failed to parse meta response: {}",
                                         e
                                     )));
                                 }
@@ -324,7 +319,7 @@ impl BuiltinDfs {
                             .map(|b| String::from_utf8_lossy(&b).to_string())
                             .unwrap_or_else(|_| "failed to read error message".to_string());
                         errors.push(dfs::Error::Other(format!(
-                            "head_object failed: {}:{}",
+                            "meta query failed: {}:{}",
                             status, err_msg
                         )));
                     }
@@ -332,10 +327,7 @@ impl BuiltinDfs {
                     // stores
                 }
                 Err(e) => {
-                    errors.push(dfs::Error::Other(format!(
-                        "head_object request failed: {}",
-                        e
-                    )));
+                    errors.push(dfs::Error::Other(format!("meta request failed: {}", e)));
                 }
             }
         }
@@ -343,7 +335,7 @@ impl BuiltinDfs {
         // Return the last error if any, otherwise a generic error
         if errors.is_empty() {
             Err(dfs::Error::Other(format!(
-                "head_object for file {} failed: file not found on any store",
+                "meta query for file {} failed: file not found on any store",
                 file_id
             )))
         } else {
@@ -355,13 +347,13 @@ impl BuiltinDfs {
 #[async_trait]
 impl dfs::Dfs for BuiltinDfs {
     async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
-        let object_info = self.query_head_object(file_id, &opts).await?;
-        Ok(object_info.size)
+        let meta = self.query_meta(file_id, &opts).await?;
+        Ok(meta.size)
     }
 
     async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
-        match self.query_head_object(file_id, &opts).await {
-            Ok(_object_info) => Ok(true), // Got metadata, file exists
+        match self.query_meta(file_id, &opts).await {
+            Ok(_meta) => Ok(true), // Got metadata, file exists
             Err(dfs::Error::Other(ref msg)) if msg.contains("file not found on any store") => {
                 // All stores returned 404, file doesn't exist
                 Ok(false)
