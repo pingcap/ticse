@@ -23,6 +23,7 @@ use crate::{
     error::{Error, Result},
     restore::RestoreConfig,
     restore_keyspace::{BackupCluster, RESTORE_RFENGINE_CONCURRENCY},
+    wal::WalChunkData,
 };
 
 pub const DEFAULT_MAX_ARCHIVE_FILE_SIZE: u64 = 1024 * 1024 * 1024;
@@ -229,6 +230,7 @@ pub struct ArchiveConfig {
     pub skip_keyspace_names: Option<HashSet<String>>,
     pub dry_run: bool,
     pub fetch_wal_timeout: Duration,
+    pub file_types_blacklist: Vec<String>,
 }
 
 impl ArchiveConfig {
@@ -250,6 +252,7 @@ impl ArchiveConfig {
             skip_keyspace_names: None,
             dry_run: true,
             fetch_wal_timeout: Duration::from_secs(600), // 10 minutes
+            file_types_blacklist: vec![],
         }
     }
 
@@ -460,7 +463,11 @@ fn write_archive_packages_and_index(
     archive_backup: ArchiveBackup,
     next_day_files: &HashMap<u64, FileType>,
 ) -> Result<()> {
-    let deleted = get_sorted_deleted_files(&archive_backup.files, next_day_files);
+    let deleted = get_sorted_deleted_files(
+        &archive_backup.files,
+        next_day_files,
+        &config.file_types_blacklist,
+    );
     info!(
         "get deleted files {} on {}",
         deleted.len(),
@@ -531,11 +538,22 @@ fn write_archive_packages_and_index(
 fn get_sorted_deleted_files(
     old: &HashMap<u64, FileType>,
     new: &HashMap<u64, FileType>,
+    file_types_blacklist: &[String],
 ) -> Vec<TableFile> {
+    let file_types_blacklist = file_types_blacklist
+        .iter()
+        .map(|s| FileType::try_from(s.as_str()).unwrap())
+        .collect::<Vec<_>>();
     let mut deleted: Vec<_> = old
         .iter()
         .filter_map(|(&file_id, &ftype)| {
-            (!new.contains_key(&file_id)).then_some(TableFile { id: file_id, ftype })
+            (!file_types_blacklist.contains(&ftype) && !new.contains_key(&file_id)).then_some(
+                TableFile {
+                    id: file_id,
+                    ftype,
+                    shard_id: 0,
+                },
+            )
         })
         .collect();
     deleted.sort_by_key(|f| f.id);
@@ -830,7 +848,7 @@ pub fn get_archived_wals_from_addresses(
     s3fs: &S3Fs,
     date: &str,
     addrs: Vec<ObjectAddress>,
-) -> Result<Vec<Bytes>> {
+) -> Result<Vec<WalChunkData>> {
     let runtime = s3fs.get_runtime();
     let addrs_len = addrs.len();
     let mut handles = Vec::with_capacity(addrs_len);
@@ -852,7 +870,8 @@ pub fn get_archived_wals_from_addresses(
     for res in runtime.block_on(futures::future::join_all(handles)) {
         match res.unwrap() {
             Ok(data) => {
-                wal_chunks.push(data);
+                // TODO: use `ChunkData::LocalFile`.
+                wal_chunks.push(WalChunkData::Memory(data));
             }
             Err(err) => {
                 errs.push(err);
@@ -869,7 +888,7 @@ pub fn get_archived_wals(
     s3fs: &S3Fs,
     date: &str,
     store_meta: &StoreMeta,
-) -> Result<Vec<(u32, Vec<Bytes>)>> {
+) -> Result<Vec<(u32, Vec<WalChunkData>)>> {
     let wal_addrs = get_archived_wal_addresses(store_meta)?;
     let mut wals = Vec::with_capacity(wal_addrs.len());
     for (epoch, addrs) in wal_addrs {
@@ -1731,6 +1750,7 @@ mod tests {
             files.push(TableFile {
                 id: file_id,
                 ftype: get_file_type(file_id),
+                shard_id: 0,
             });
         }
         writer.append_table_files(files).unwrap();
@@ -1857,6 +1877,7 @@ mod tests {
                 files.push(TableFile {
                     id: file_id,
                     ftype: get_file_type(get_file_id(j, i)),
+                    shard_id: 0,
                 });
             }
             writer.append_table_files(files).unwrap();
@@ -1896,7 +1917,7 @@ mod tests {
                     get_archived_wals(&reader.s3fs, reader.get_start_date(), &store_meta).unwrap();
                 assert_eq!(wals.len(), 1);
                 assert_eq!(wals[0].0, get_wal_epoch(store_id));
-                assert_eq!(wals[0].1[0], get_wal_chunk(store_id));
+                assert_eq!(wals[0].1[0].must_get_bytes(), get_wal_chunk(store_id));
             }
         }
         for j in 0..NUM_DATES {

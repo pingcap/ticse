@@ -6,16 +6,15 @@ edition = "2021"
 
 [dependencies]
 api_version = { workspace = true }
-async-trait = "0.1"
 atty = "0.2"
 bytes = "1.0"
+check_table = { workspace = true }
 chrono = "0.4"
 clap = { version = "3.2", features = ["derive"] }
 cloud_encryption = { workspace = true }
 cloud_worker = { workspace = true }
 colored = "2.0"
 engine_traits = { workspace = true }
-farmhash = "1.1.5"
 futures = "0.3"
 hex = "0.4"
 http = "0.2.8"
@@ -31,11 +30,9 @@ raft-proto = { version = "0.7.0", default-features = false }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
-schema = { workspace = true }
 security = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
-serde_ignored = "0.1"
 serde_json = "1.0"
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }

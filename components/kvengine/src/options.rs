@@ -187,8 +187,8 @@ impl Default for FlowControlOptions {
             enable: false,
             soft_region_mem_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
             hard_region_mem_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
-            soft_region_l0table_size_limit: DEFAULT_BASE_SIZE * 4,
-            hard_region_l0table_size_limit: DEFAULT_BASE_SIZE * 16,
+            soft_region_l0table_size_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
+            hard_region_l0table_size_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
             max_region_speed_limit: DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
             min_region_speed_limit: DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
         }
@@ -229,7 +229,13 @@ pub trait RecoverHandler: Clone + Send {
     // Recovers from the shard's state to the state that is stored in the toState
     // property. So the Engine has a chance to execute pre-split command.
     // If toState is nil, the implementation should recovers to the latest state.
-    fn recover(&self, engine: &Engine, shard: &Arc<Shard>, info: &ShardMeta) -> Result<()>;
+    fn recover(
+        &self,
+        engine: &Engine,
+        shard: &Arc<Shard>,
+        info: &ShardMeta,
+        is_parent: bool,
+    ) -> Result<()>;
 }
 
 pub trait MetaIterator {

@@ -125,8 +125,6 @@ pub(crate) const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // S
 
 pub(crate) const RESTART_TSO_SVC_ENV_KEY: &str = "RESTART_TSO_SVC";
 
-pub(crate) const ENABLE_KV_ENGINE_META_DIFF_ENV_KEY: &str = "ENABLE_KV_ENGINE_META_DIFF";
-
 pub(crate) const MEMORY_CAPACITY_RATIO: f64 = 0.8; // Reserve 20% memory for PD, TiDB, and TiFlash.
 
 const DFS_LOAD_MEMORY_USAGE: u64 = 256 * 1024 * 1024; // 256MB
@@ -357,6 +355,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
     let dfs_load_concurrency_per_core =
         DFS_LOAD_MEMORY_USAGE / cpu_cores / tikv_server_nodes_count as u64 / KV_TARGET_FILE_SIZE.0;
     let dfs_load_concurrency_per_request = dfs_load_concurrency_per_core / 8; // 64
+    let rfengine_target_file_size = switches.rfengine_target_file_size;
 
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
@@ -382,15 +381,14 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
         conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(60);
         conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
-        conf.raft_store.enable_kv_engine_meta_diff = switches.enable_kv_engine_meta_diff;
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
 
-        conf.rfengine.target_file_size = ReadableSize::mb(8);
+        conf.rfengine.target_file_size = rfengine_target_file_size;
         conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
+        conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 16;
         conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
         conf.rfengine.wal_secondary_dir = Path::new(&conf.rfengine.wal_sync_dir)
             .with_file_name("wal2")
@@ -1055,12 +1053,13 @@ pub(crate) struct Switches {
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
     pub vector_common_handle: bool,
-    pub enable_kv_engine_meta_diff: bool,
     pub txn_check_backup_ts: bool,
     pub enable_tiflash_write_node: bool,
     pub enable_value_cache: bool,
     pub tidb_next_gen: bool,
     pub tidb_gc_lifetime: String, // ReadableDuration, e.g. "90s".
+    pub rfengine_target_file_size: ReadableSize,
+    pub enable_oss_chaos: bool,
 }
 
 impl Switches {
@@ -1084,12 +1083,13 @@ impl Switches {
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
-        let enable_kv_engine_meta_diff = env_switch(ENABLE_KV_ENGINE_META_DIFF_ENV_KEY);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
         let enable_tiflash_write_node = env_switch(ENABLE_TIFLASH_WRITE_NODE_ENV_KEY);
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let tidb_next_gen = env_switch_opt("TIDB_NEXT_GEN", 0);
         let tidb_gc_lifetime = env_param("TIDB_GC_LIFETIME", TIDB_GC_LIFETIME.to_string());
+        let rfengine_target_file_size = ReadableSize::mb(8);
+        let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
 
         Self {
             remote_cop_min_block_size,
@@ -1105,12 +1105,13 @@ impl Switches {
             async_commit_switch_on,
             ia_table_ratio,
             vector_common_handle: rng.gen_bool(0.8),
-            enable_kv_engine_meta_diff,
             txn_check_backup_ts,
             enable_tiflash_write_node,
             enable_value_cache,
             tidb_next_gen,
             tidb_gc_lifetime,
+            rfengine_target_file_size,
+            enable_oss_chaos,
         }
     }
 }

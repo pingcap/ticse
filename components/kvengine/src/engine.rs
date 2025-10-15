@@ -241,7 +241,7 @@ impl Engine {
                     // Ingest the parent shard before recovery, as recoverer depends on the shard
                     // existing in kvengine.
                     let normal_shard = self.insert_shard(parent_shard.clone());
-                    recoverer.recover(self, &parent_shard, parent)?;
+                    recoverer.recover(self, &parent_shard, parent, true)?;
                     parents.insert(IdVer::new(parent.id, parent.ver), parent_shard);
                     // Do not keep the parent in the engine as we only use the parent's mem-table
                     // for children.
@@ -282,7 +282,7 @@ impl Engine {
                 if let Some(parent) = parent_shard {
                     shard.add_parent_data(parent)
                 }
-                recoverer.recover(&engine, &shard, &meta).unwrap();
+                recoverer.recover(&engine, &shard, &meta, false).unwrap();
                 token_tx.send(true).unwrap();
             });
         }
@@ -1082,6 +1082,21 @@ impl ShardTag {
             engine_id: req.engine_id,
             id_ver: IdVer::new(req.shard_id, req.shard_ver),
         }
+    }
+
+    // Get `engine_id` from first peer when it is None.
+    pub fn from_region(engine_id: Option<u64>, region: &kvproto::metapb::Region) -> Self {
+        let engine_id = engine_id.unwrap_or_else(|| {
+            region
+                .get_peers()
+                .first()
+                .map(|p| p.store_id)
+                .unwrap_or_default()
+        });
+        Self::new(
+            engine_id,
+            IdVer::new(region.id, region.get_region_epoch().version),
+        )
     }
 
     pub fn with_region_version(mut self, region_ver: u64) -> Self {
