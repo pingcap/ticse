@@ -323,9 +323,7 @@ mod tests {
     use tantivy::{collector::TopDocs, directory::MmapDirectory};
 
     use super::*;
-    use crate::table::fts::{
-        iter::PkReader, test_util::*, BytesDirectory, EDedicatedFile, EPackedFileLp,
-    };
+    use crate::table::fts::{iter::PkReader, BytesDirectory, EDedicatedFile, EPackedFileLp};
 
     fn create_bytes_directory_from_files(
         tantivy_files: &BTreeMap<String, Vec<u8>>,
@@ -400,7 +398,7 @@ mod tests {
 
     // Helper function to create test index
     fn create_test_index_bytes(documents: &[&str]) -> Result<Vec<u8>> {
-        let mut index_writer = IndexWriterInMemory::new("STANDARD_V1")?;
+        let mut index_writer = clara_fts::IndexWriterInMemory::new("STANDARD_V1")?;
         for content in documents {
             index_writer.add_document(content)?;
         }

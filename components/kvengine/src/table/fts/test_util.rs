@@ -1,7 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use kvenginepb::fts::FullTextIndexDef;
-use tantivy::schema::Field;
 use tidb_query_datatype::{
     codec::{
         data_type::ScalarValue,
