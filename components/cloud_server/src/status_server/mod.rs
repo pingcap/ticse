@@ -1423,6 +1423,12 @@ impl StatusServer {
             {
                 make_response(StatusCode::NOT_FOUND, "")
             }
+            // Handle table IO error with NotFound message
+            Err(kvengine::Error::TableError(kvengine::table::Error::Io(ref msg)))
+                if msg.contains("NotFound") || msg.contains("No such file") =>
+            {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
             Err(e) => {
                 error!("Error getting file metadata: {:?}", e);
                 make_response(
