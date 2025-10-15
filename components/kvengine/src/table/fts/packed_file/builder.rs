@@ -9,7 +9,6 @@ use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
-use tikv_util::codec::number::NumberEncoder;
 use xorf::BinaryFuse8;
 
 use super::PackedFileFooter;

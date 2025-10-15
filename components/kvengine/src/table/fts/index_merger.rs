@@ -5,49 +5,16 @@ use tantivy::{
     Index, TantivyError,
 };
 
-use super::{AsyncSortedPkIterator, SortedPkIterator};
+use super::iter::OrderedPkIterator;
 
-/// Simple adapter that wraps any SortedPkIterator and adds index_id for merging
-pub struct IndexedPkIterator<T: SortedPkIterator> {
+/// Adapter that wraps any OrderedPkIterator and adds index_id for merging
+pub struct IndexedPkIterator<T: OrderedPkIterator> {
     inner: T,
     index_id: usize,
     doc_id: u32,
 }
 
-impl<T: SortedPkIterator> IndexedPkIterator<T> {
-    pub fn new(inner: T, index_id: usize) -> Self {
-        Self {
-            inner,
-            index_id,
-            doc_id: 0,
-        }
-    }
-
-    /// Get the next item: (pk_bytes, version, index_id, doc_id)
-    pub fn next(&mut self) -> Option<(Vec<u8>, u64, usize, u32)> {
-        if let Some((pk_bytes, version, _is_deleted)) = self.inner.next() {
-            let result = (pk_bytes.to_vec(), version, self.index_id, self.doc_id);
-            self.doc_id += 1;
-            Some(result)
-        } else {
-            None
-        }
-    }
-
-    pub fn index_id(&self) -> usize {
-        self.index_id
-    }
-}
-
-/// Async adapter that wraps any AsyncSortedPkIterator and adds index_id for
-/// merging
-pub struct AsyncIndexedPkIterator<T: AsyncSortedPkIterator> {
-    inner: T,
-    index_id: usize,
-    doc_id: u32,
-}
-
-impl<T: AsyncSortedPkIterator> AsyncIndexedPkIterator<T> {
+impl<T: OrderedPkIterator> IndexedPkIterator<T> {
     pub fn new(inner: T, index_id: usize) -> Self {
         Self {
             inner,
@@ -72,16 +39,15 @@ impl<T: AsyncSortedPkIterator> AsyncIndexedPkIterator<T> {
     }
 }
 
-/// Merge PK iterators and build doc_mapping
+/// Merge PK iterators and build doc_mapping (async version)
 /// Supports version sorting: ascending primary key, descending version
 ///
-/// This function works with any collection of SortedPkIterator implementations
-/// (like PackedFileLpPKIterator) and only returns
+/// This function works with any collection of OrderedPkIterator implementations
+/// (like PackedFileLpPkIterator) and only returns
 /// the doc_mapping needed for index merging.
 ///
-/// NOTE: this function is only for merge Index between FTS index file
-/// (PackedFile).
-pub fn merge_indexed_pk_iterators<T: SortedPkIterator>(
+/// NOTE: this function is for merging Index between FTS index files.
+pub async fn merge_indexed_pk_iterators<T: OrderedPkIterator>(
     iterators: Vec<T>,
     indexes: &[&Index],
 ) -> tantivy::Result<Vec<tantivy::DocAddress>> {
@@ -107,12 +73,12 @@ pub fn merge_indexed_pk_iterators<T: SortedPkIterator>(
         .collect();
 
     // Perform the merge and build doc_mapping directly
-    merge_iterators(indexed_iterators, &segments_per_index)
+    merge_iterators_async(indexed_iterators, &segments_per_index).await
 }
 
 /// Multi-way merge for IndexedPkIterator types
 /// This function merges iterators and builds doc_mapping directly
-fn merge_iterators<T: SortedPkIterator>(
+async fn merge_iterators_async<T: OrderedPkIterator>(
     iterators: Vec<IndexedPkIterator<T>>,
     segments_per_index: &[usize],
 ) -> tantivy::Result<Vec<tantivy::DocAddress>> {
@@ -122,89 +88,6 @@ fn merge_iterators<T: SortedPkIterator>(
 
     // Initialize with first element from each non-empty iterator
     let mut active_iterators: Vec<(IndexedPkIterator<T>, (Vec<u8>, u64, usize, u32))> = Vec::new();
-
-    for mut iterator in iterators {
-        if let Some(first_item) = iterator.next() {
-            active_iterators.push((iterator, first_item));
-        }
-    }
-
-    // Multi-way merge using simple linear scan
-    while !active_iterators.is_empty() {
-        // Find the minimum element
-        let mut min_idx = 0;
-        for (i, (_, (pk_bytes, version, ..))) in active_iterators.iter().enumerate().skip(1) {
-            let (_, (min_pk_bytes, min_version, ..)) = &active_iterators[min_idx];
-            if pk_bytes < min_pk_bytes || (pk_bytes == min_pk_bytes && version > min_version) {
-                min_idx = i;
-            }
-        }
-
-        // Remove the minimum element and add to result
-        let (mut iterator, (_, _, index_id, doc_id)) = active_iterators.remove(min_idx);
-        merged_entries.push((index_id, doc_id));
-
-        // Try to get next item from the same iterator
-        if let Some(next_item) = iterator.next() {
-            active_iterators.push((iterator, next_item));
-        }
-    }
-
-    // Build doc_mapping directly from merged entries
-    build_doc_mapping_from_entries(&merged_entries, segments_per_index)
-}
-
-/// Async version of merge_indexed_pk_iterators for async iterators
-/// Supports version sorting: ascending primary key, descending version
-///
-/// This function works with AsyncSortedPkIterator implementations
-/// (like DedicatedFilePkIterator) and only returns
-/// the doc_mapping needed for index merging.
-///
-/// NOTE: this function is only for merge Index between FTS index file
-/// (DedicatedFile).
-pub async fn merge_indexed_pk_iterators_async<T: AsyncSortedPkIterator>(
-    iterators: Vec<T>,
-    indexes: &[&Index],
-) -> tantivy::Result<Vec<tantivy::DocAddress>> {
-    // Validate that each index has exactly one segment
-    let mut segments_per_index = Vec::new();
-    for (i, index) in indexes.iter().enumerate() {
-        let segment_ids = index.searchable_segment_ids()?;
-        if segment_ids.len() != 1 {
-            return Err(TantivyError::InternalError(format!(
-                "Index {} has {} segments, expected 1 segment",
-                i,
-                segment_ids.len()
-            )));
-        }
-        segments_per_index.push(segment_ids.len());
-    }
-
-    // Wrap each iterator with AsyncIndexedPkIterator to add index_id tracking
-    let indexed_iterators: Vec<AsyncIndexedPkIterator<T>> = iterators
-        .into_iter()
-        .enumerate()
-        .map(|(index_id, iter)| AsyncIndexedPkIterator::new(iter, index_id))
-        .collect();
-
-    // Perform the merge and build doc_mapping directly
-    merge_iterators_async(indexed_iterators, &segments_per_index).await
-}
-
-/// Multi-way merge for AsyncIndexedPkIterator types
-/// This function merges async iterators and builds doc_mapping directly
-async fn merge_iterators_async<T: AsyncSortedPkIterator>(
-    iterators: Vec<AsyncIndexedPkIterator<T>>,
-    segments_per_index: &[usize],
-) -> tantivy::Result<Vec<tantivy::DocAddress>> {
-    // Estimate total capacity for better memory allocation
-    let total_capacity: usize = iterators.len() * 100; // Conservative estimate
-    let mut merged_entries = Vec::with_capacity(total_capacity);
-
-    // Initialize with first element from each non-empty iterator
-    let mut active_iterators: Vec<(AsyncIndexedPkIterator<T>, (Vec<u8>, u64, usize, u32))> =
-        Vec::new();
 
     for mut iterator in iterators {
         if let Some(first_item) = iterator
@@ -247,7 +130,7 @@ async fn merge_iterators_async<T: AsyncSortedPkIterator>(
 
 /// Build doc_mapping from merged entries
 fn build_doc_mapping_from_entries(
-    merged_entries: &[(usize, u32)], // (version, index_id, doc_id)
+    merged_entries: &[(usize, u32)], // (index_id, doc_id)
     segments_per_index: &[usize],
 ) -> tantivy::Result<Vec<tantivy::DocAddress>> {
     // Calculate segment offsets
@@ -440,7 +323,9 @@ mod tests {
     use tantivy::{collector::TopDocs, directory::MmapDirectory};
 
     use super::*;
-    use crate::table::fts::{test_util::*, BytesDirectory};
+    use crate::table::fts::{
+        iter::PkReader, test_util::*, BytesDirectory, EDedicatedFile, EPackedFileLp,
+    };
 
     fn create_bytes_directory_from_files(
         tantivy_files: &BTreeMap<String, Vec<u8>>,
@@ -578,7 +463,10 @@ mod tests {
             .get_logical_partition(b"lp_test")
             .await?
             .unwrap();
-
+        let lp1 = match lp1 {
+            EPackedFileLp::Int(lp1) => lp1,
+            _ => panic!("Expected IntPk variant"),
+        };
         let bytes_dir = create_bytes_directory_from_buffer(lp1.tantivy_index_data().to_vec())?;
         let mut index1 = tantivy::Index::open(bytes_dir)?;
         index1.set_tokenizers(tokenizer.clone());
@@ -611,16 +499,19 @@ mod tests {
             .get_logical_partition(b"lp_test")
             .await?
             .unwrap();
-
+        let lp2 = match lp2 {
+            EPackedFileLp::Int(lp2) => lp2,
+            _ => panic!("Expected IntPk variant"),
+        };
         let bytes_dir = create_bytes_directory_from_buffer(lp2.tantivy_index_data().to_vec())?;
         let mut index2 = tantivy::Index::open(bytes_dir)?;
         index2.set_tokenizers(tokenizer.clone());
 
         // merge packed_file
-        let iter1 = lp1.pk_iter();
-        let iter2 = lp2.pk_iter();
+        let iter1 = lp1.pk_iter()?;
+        let iter2 = lp2.pk_iter()?;
         let indexes = [&index1, &index2];
-        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes)?;
+        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
         let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
         let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
@@ -715,7 +606,10 @@ mod tests {
             .get_logical_partition(b"lp_test")
             .await?
             .unwrap();
-
+        let lp1 = match lp1 {
+            EPackedFileLp::Common(lp1) => lp1,
+            _ => panic!("Expected CommonPK variant"),
+        };
         let bytes_dir = create_bytes_directory_from_buffer(lp1.tantivy_index_data().to_vec())?;
         let mut index1 = tantivy::Index::open(bytes_dir)?;
         index1.set_tokenizers(tokenizer.clone());
@@ -748,16 +642,19 @@ mod tests {
             .get_logical_partition(b"lp_test")
             .await?
             .unwrap();
-
+        let lp2 = match lp2 {
+            EPackedFileLp::Common(lp2) => lp2,
+            _ => panic!("Expected CommonPK variant"),
+        };
         let bytes_dir = create_bytes_directory_from_buffer(lp2.tantivy_index_data().to_vec())?;
         let mut index2 = tantivy::Index::open(bytes_dir)?;
         index2.set_tokenizers(tokenizer.clone());
 
         // merge packed_file
-        let iter1 = lp1.pk_iter();
-        let iter2 = lp2.pk_iter();
+        let iter1 = lp1.pk_iter()?;
+        let iter2 = lp2.pk_iter()?;
         let indexes = [&index1, &index2];
-        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes)?;
+        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
         let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
         let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
@@ -820,7 +717,9 @@ mod tests {
     async fn test_dedicated_file_merge_with_int_pks() -> Result<()> {
         use std::io::Cursor;
 
-        use crate::table::fts::{DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions};
+        use crate::table::fts::{
+            DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, IntPk,
+        };
 
         let tokenizer = clara_fts::TOKENIZERS.clone();
 
@@ -834,16 +733,11 @@ mod tests {
             create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder1 = DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            options,
-            1,
-            true,
-            b"test_lp_mixed",
-        )?;
-        builder1.add_pk_int(index1_data[0].0, 100, false)?;
-        builder1.add_pk_int(index1_data[1].0, 100, false)?;
-        builder1.add_pk_int(index1_data[2].0, 100, false)?;
+        let mut builder1: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp_mixed")?;
+        builder1.add_pk(index1_data[0].0, 100, false)?;
+        builder1.add_pk(index1_data[1].0, 100, false)?;
+        builder1.add_pk(index1_data[2].0, 100, false)?;
         let index_map = create_index_map_from_buffer(index1_bytes.clone())?;
         builder1.finish(index_map)?;
         let bytes_dir = create_bytes_directory_from_buffer(index1_bytes)?;
@@ -851,6 +745,10 @@ mod tests {
         index1.set_tokenizers(tokenizer.clone());
 
         let (_g, dedicated_file1) = DedicatedFile::from_buffer(&buffer).await?;
+        let dedicated_file1 = match dedicated_file1 {
+            EDedicatedFile::Int(f) => f,
+            _ => panic!("Expected IntPk variant"),
+        };
 
         // dedicated_file 2
         let index2_data = [
@@ -862,16 +760,11 @@ mod tests {
             create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder2 = DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            options,
-            1,
-            true,
-            b"test_lp_mixed",
-        )?;
-        builder2.add_pk_int(index2_data[0].0, 100, false)?;
-        builder2.add_pk_int(index2_data[1].0, 100, false)?;
-        builder2.add_pk_int(index2_data[2].0, 100, false)?;
+        let mut builder2: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp_mixed")?;
+        builder2.add_pk(index2_data[0].0, 100, false)?;
+        builder2.add_pk(index2_data[1].0, 100, false)?;
+        builder2.add_pk(index2_data[2].0, 100, false)?;
         let index_map2 = create_index_map_from_buffer(index2_bytes.clone())?;
         builder2.finish(index_map2)?;
         let bytes_dir = create_bytes_directory_from_buffer(index2_bytes)?;
@@ -879,12 +772,16 @@ mod tests {
         index2.set_tokenizers(tokenizer.clone());
 
         let (_g, dedicated_file2) = DedicatedFile::from_buffer(&buffer).await?;
+        let dedicated_file2 = match dedicated_file2 {
+            EDedicatedFile::Int(f) => f,
+            _ => panic!("Expected IntPk variant"),
+        };
 
         // merge dedicated_file
-        let iter1 = dedicated_file1.pk_iter().await?;
-        let iter2 = dedicated_file2.pk_iter().await?;
+        let iter1 = dedicated_file1.pk_iter()?;
+        let iter2 = dedicated_file2.pk_iter()?;
         let indexes = [&index1, &index2];
-        let doc_mapping = merge_indexed_pk_iterators_async(vec![iter1, iter2], &indexes).await?;
+        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
         let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
         let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
@@ -946,7 +843,9 @@ mod tests {
     async fn test_dedicated_file_merge_with_common_pks() -> Result<()> {
         use std::io::Cursor;
 
-        use crate::table::fts::{DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions};
+        use crate::table::fts::{
+            CommonPk, DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions,
+        };
 
         let tokenizer = clara_fts::TOKENIZERS.clone();
 
@@ -960,16 +859,11 @@ mod tests {
             create_test_index_bytes(&[index1_data[0].1, index1_data[1].1, index1_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder1 = DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            options,
-            1,
-            false,
-            b"test_lp_mixed",
-        )?;
-        builder1.add_pk_common(index1_data[0].0, 100, false)?;
-        builder1.add_pk_common(index1_data[1].0, 100, false)?;
-        builder1.add_pk_common(index1_data[2].0, 100, false)?;
+        let mut builder1: DedicatedFileBuilder<_, CommonPk> =
+            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp_mixed")?;
+        builder1.add_pk(index1_data[0].0, 100, false)?;
+        builder1.add_pk(index1_data[1].0, 100, false)?;
+        builder1.add_pk(index1_data[2].0, 100, false)?;
         let index_map = create_index_map_from_buffer(index1_bytes.clone())?;
         builder1.finish(index_map)?;
         let bytes_dir = create_bytes_directory_from_buffer(index1_bytes)?;
@@ -977,6 +871,10 @@ mod tests {
         index1.set_tokenizers(tokenizer.clone());
 
         let (_g, dedicated_file1) = DedicatedFile::from_buffer(&buffer).await?;
+        let dedicated_file1 = match dedicated_file1 {
+            EDedicatedFile::Common(f) => f,
+            _ => panic!("Expected CommonPK variant"),
+        };
 
         // dedicated_file 2
         let index2_data = [
@@ -988,16 +886,11 @@ mod tests {
             create_test_index_bytes(&[index2_data[0].1, index2_data[1].1, index2_data[2].1])?;
         let mut buffer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
-        let mut builder2 = DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            options,
-            1,
-            false,
-            b"test_lp_mixed",
-        )?;
-        builder2.add_pk_common(index2_data[0].0, 100, false)?;
-        builder2.add_pk_common(index2_data[1].0, 100, false)?;
-        builder2.add_pk_common(index2_data[2].0, 100, false)?;
+        let mut builder2: DedicatedFileBuilder<_, CommonPk> =
+            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp_mixed")?;
+        builder2.add_pk(index2_data[0].0, 100, false)?;
+        builder2.add_pk(index2_data[1].0, 100, false)?;
+        builder2.add_pk(index2_data[2].0, 100, false)?;
         let index_map2 = create_index_map_from_buffer(index2_bytes.clone())?;
         builder2.finish(index_map2)?;
         let bytes_dir = create_bytes_directory_from_buffer(index2_bytes)?;
@@ -1005,12 +898,16 @@ mod tests {
         index2.set_tokenizers(tokenizer.clone());
 
         let (_g, dedicated_file2) = DedicatedFile::from_buffer(&buffer).await?;
+        let dedicated_file2 = match dedicated_file2 {
+            EDedicatedFile::Common(f) => f,
+            _ => panic!("Expected CommonPK variant"),
+        };
 
         // merge dedicated_file
-        let iter1 = dedicated_file1.pk_iter().await?;
-        let iter2 = dedicated_file2.pk_iter().await?;
+        let iter1 = dedicated_file1.pk_iter()?;
+        let iter2 = dedicated_file2.pk_iter()?;
         let indexes = [&index1, &index2];
-        let doc_mapping = merge_indexed_pk_iterators_async(vec![iter1, iter2], &indexes).await?;
+        let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
         let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
         let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;

@@ -7,7 +7,6 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
-use codec::number::NumberCodec;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
