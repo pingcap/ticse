@@ -588,6 +588,7 @@ impl S3FsCore {
             .get("Content-Length")
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
+        info!("headers: {:?}, cap: {}", resp.headers, cap);
         if cap > 0 {
             writer.reserve_capacity(cap);
         }
