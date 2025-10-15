@@ -47,7 +47,7 @@ message ChangeSet {
   bool clear_columnar = 26;
   // Used for shard meta persist by diff.
   Snapshot snapshot_diff = 27;
-  FtsL0Create fts_l0_create = 28;
+  FtsL0Update fts_l0_update = 28;
 }
 
 // A set of small changesets of the same peer.
@@ -61,7 +61,6 @@ message Compaction {
   repeated uint64 bottomDeletes = 5;
   bool conflicted = 6;
   repeated BlobCreate blobTables = 7;
-  repeated FtsL0Create fts_l0_creates = 8;
 }
 
 message MajorCompaction {
@@ -127,8 +126,8 @@ message Snapshot {
   uint64 columnar_l2_snap_version = 18;
 
   // Below are FTS related fields
-  repeated FtsL0Create fts_l0_segments = 30;
-  repeated uint64 fts_unconverted_l0s = 31;
+  repeated TableIndexId fts_indexes = 40;
+  repeated FtsL0File fts_l0_files = 41;
 }
 
 message L0Create {
@@ -277,8 +276,21 @@ message VectorIndexDef {
   repeated bytes spec_values = 5;
 }
 
-message FtsL0Create {
+message TableIndexId {
+  int64 table_id = 1;
+  int64 index_id = 2;
+}
+
+message FtsL0Update {
+  repeated TableIndexId add_indexes = 1;    // Addition - add new indexes to existing configuration
+  repeated FtsL0File add_files = 2;         // Addition - add new FTS L0 files
+}
+
+message FtsL0File {
   uint64 id = 1;
-  uint64 source_l0_sst_id = 4; // ID of the source SST L0 file.
-  uint64 version = 5;  // Used to determine old or new
+  uint32 meta_offset = 2;
+
+  bytes smallest = 3;
+  bytes biggest = 4;
+  uint64 snap_version = 5;
 }

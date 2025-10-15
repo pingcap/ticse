@@ -8,9 +8,9 @@ use crate::{
     table::fts::iter::{IntPk, PkReader},
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
 impl PackedFile<()> {
-    #[cfg(test)]
     pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, PackedFile<()>)> {
         let tester = IaFileTester::default();
         let ia_file = tester

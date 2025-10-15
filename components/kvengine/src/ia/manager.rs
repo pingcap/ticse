@@ -823,7 +823,8 @@ impl Manifest {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
 pub mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 

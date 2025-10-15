@@ -8,8 +8,9 @@ mod iter;
 mod layer;
 mod packed_file;
 
-#[cfg(test)]
-mod test_util;
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
+pub mod test_util;
 
 pub use cache::*;
 pub use compact::*;

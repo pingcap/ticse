@@ -9048,6 +9048,7 @@ dependencies = [
  "causal_ts",
  "cdc",
  "chrono",
+ "clara_fts",
  "cloud_encryption",
  "cloud_server",
  "cloud_worker",
