@@ -244,7 +244,7 @@ impl RfEngineCore {
             let wal_secondary_dir = PathBuf::from(&cfg.wal_secondary_dir);
             let secondary_writer = WalWriter::new(
                 &wal_secondary_dir,
-                wal_size,
+                wal_size as usize,
                 compression_threshold,
                 compacted_epoch.clone(),
                 writer_type,
@@ -419,12 +419,12 @@ impl RfEngineCore {
         let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
         if rotated {
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
-            self.try_send_task(ServiceTask::Rotate {
-                epoch_id: epoch_id - 1,
-            });
-        }
-        if self.is_async_wal_enabled() {
-            self.try_send_task(ServiceTask::Write { wb });
+            self.task_sender
+                .send(ServiceTask::Rotate {
+                    epoch_id: epoch_id - 1, // the epoch of the old raft log
+                    cache_wb_for_compact: true,
+                })
+                .unwrap();
         }
         self.task_sender.send(ServiceTask::Write { wb }).unwrap();
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());

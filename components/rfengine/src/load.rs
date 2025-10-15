@@ -1,12 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::VecDeque, 
-    fs,
-    os::unix::fs::FileExt,
-    path::Path,
-    sync::{atomic::Ordering, Arc},
-};
+use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 
 use bytes::Bytes;
 use tikv_util::{info, warn};
@@ -114,8 +108,9 @@ impl RfEngineCore {
                 }
             });
             if let Some(wb) = wb {
-                let wb_vec = Arc::new(wb.into_vector());
-                self.task_sender.send(ServiceTask::Write { wb: wb_vec });
+                let _ = self.task_sender.send(ServiceTask::Write {
+                    wb: wb.into_vector().into(),
+                });
             }
         });
         match sync_iteration_result {

@@ -453,8 +453,8 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(u32, u64, bool)> {
-        for peer_batch in wb.peers.values() {
+    pub(crate) fn write_batch(&mut self, wb: &[PeerBatch]) -> Result<(u32, u64, bool)> {
+        for peer_batch in wb {
             self.append_region_data(peer_batch);
         }
         self.flush()
@@ -571,7 +571,7 @@ const DOUBLE_WRITE_UNHEALTHY_THRESHOLD: usize = 4096;
 impl WalWriterExt {
     pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
         match self {
-            WalWriterExt::SingleWriter(writer) => writer.write_batch(wb.as_slice()),
+            WalWriterExt::SingleWriter(writer) => writer.write_batch(&wb),
             WalWriterExt::DoubleWriter(double_writer) => double_writer.write_batch(wb),
         }
     }
