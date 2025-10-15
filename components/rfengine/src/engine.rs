@@ -419,14 +419,16 @@ impl RfEngineCore {
         let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
         if rotated {
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
-            self.task_sender
-                .send(ServiceTask::Rotate {
-                    epoch_id: epoch_id - 1, // the epoch of the old raft log
-                    cache_wb_for_compact: true,
-                })
-                .unwrap();
+            if let Err(e) = self.task_sender.send(ServiceTask::Rotate {
+                epoch_id: epoch_id - 1, // the epoch of the old raft log
+                cache_wb_for_compact: true,
+            }) {
+                warn!("send service rotate task failed: {:?}", e);
+            }
         }
-        self.task_sender.send(ServiceTask::Write { wb }).unwrap();
+        if let Err(e) = self.task_sender.send(ServiceTask::Write { wb }) {
+            warn!("send service write task failed: {:?}", e);
+        }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         if rotated {
             return Ok(file_off as usize);
