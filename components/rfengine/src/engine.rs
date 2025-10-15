@@ -314,6 +314,7 @@ impl RfEngineCore {
                 compact_rate_limiter,
                 cfg.compact_wal_sync_concurrency,
                 rlog_file_size,
+                cfg.wal_delay_sync_threshold.0 as usize,
                 peer_rlog_files,
             );
             if let Some(dfs_statistic) = service_worker.dfs_statistic() {
