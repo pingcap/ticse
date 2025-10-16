@@ -16,7 +16,6 @@ use futures::{Future, TryFutureExt};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use slog_global::*;
 use tikv_util::{
-    box_err,
     errors::IoError,
     mpsc::{Receiver, Sender},
 };
