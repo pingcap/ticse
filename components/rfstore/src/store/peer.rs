@@ -3517,7 +3517,7 @@ impl Peer {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
                 let cs = custom_log.get_change_set().unwrap();
-                let has_pending_unconverted_l0 = if cs.has_columnar_compaction() {
+                let has_pending_convert_l0 = if cs.has_columnar_compaction() {
                     let row_l0s = cs
                         .get_columnar_compaction()
                         .get_row_l0s()
@@ -3533,7 +3533,7 @@ impl Peer {
                 } else {
                     false
                 };
-                if !cs.has_initial_flush() && !has_pending_unconverted_l0 {
+                if !cs.has_initial_flush() && !has_pending_convert_l0 {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }
