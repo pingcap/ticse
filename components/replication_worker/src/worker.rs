@@ -569,7 +569,8 @@ impl ReplicationWorker {
             self.send_region_not_found(conn_id, &request);
             return Ok(());
         };
-        if shard.ver != request.get_region_epoch().get_version() {
+        let request_ver = request.get_region_epoch().get_version();
+        if shard.ver != request_ver {
             self.send_epoch_not_match(conn_id, &request);
             return Ok(());
         }
@@ -578,9 +579,17 @@ impl ReplicationWorker {
         let delegate = self
             .region_delegates
             .entry(region_id)
-            .or_insert_with(|| RegionDelegate::new(merged_store_id, region_id));
+            .or_insert_with(|| RegionDelegate::new(merged_store_id, region_id, shard.ver));
+        if delegate.region_ver != request_ver {
+            // Delegate is stale. Return error to let client retry.
+            warn!("{} cdc register: delegate is stale", tag; "req" => ?request, "conn" => ?conn_id,
+                "delegate.ver" => delegate.region_ver, "request_ver" => request_ver);
+            self.send_server_is_busy(conn_id, &request, "delegate is stale".to_string());
+            return Ok(());
+        }
 
         let snap_access = shard.new_snap_access();
+        assert_eq!(delegate.region_ver, snap_access.get_version());
 
         let need_scan_locks = delegate.resolver.is_none();
         let check_duplicated = delegate.requests.check_duplicated(&request, conn_id);
@@ -654,10 +663,15 @@ impl ReplicationWorker {
         };
         conn_regions.insert(region_id);
 
-        let delegate = self
-            .region_delegates
-            .entry(region_id)
-            .or_insert_with(|| RegionDelegate::new(merged_store_id, region_id));
+        let delegate = self.region_delegates.entry(region_id).or_insert_with(|| {
+            RegionDelegate::new(merged_store_id, region_id, snap_access.get_version())
+        });
+        if delegate.region_ver != request.get_region_epoch().get_version() {
+            info!("{} cdc register: delegate version not match, skip", tag;
+                "conn" => ?conn_id, "request" => %request.request_id, "delegate.ver" => delegate.region_ver);
+            self.send_epoch_not_match(conn_id, &request);
+            return Ok(());
+        }
 
         let init_id = match delegate.requests.add(&request, conn_id) {
             Ok(init_id) => init_id,
@@ -1543,18 +1557,17 @@ impl ReplicationWorker {
             debug!("{} handle_applied: region delegate not found, skip", tag; "events" => ?region_events);
             return sink_err_requests;
         };
+        let tag = tag.with_region_version(delegate.region_ver);
+        if region_events.region_version != delegate.region_ver {
+            warn!("{} handle_applied: version not match", tag; "events.version" => region_events.region_version);
+            debug_assert!(
+                false,
+                "{} version not match, events: {:?}",
+                tag, region_events.events
+            );
+        }
 
         for (req_key, req_info) in delegate.requests.iter_mut() {
-            let tag = tag.with_region_version(req_info.region_version);
-            if region_events.region_version != req_info.region_version {
-                warn!("{} handle_applied: version not match", tag; "events.version" => region_events.region_version);
-                debug_assert!(
-                    false,
-                    "{} version not match, events: {:?}",
-                    tag, region_events.events
-                );
-            }
-
             let Some(conn) = self.conns.get(&req_key.conn_id) else {
                 warn!("{} handle_applied: conn not found, skip", tag;
                     "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
@@ -1666,7 +1679,7 @@ impl ReplicationWorker {
 
             let mut error = cdcpb::Error::new();
             error.mut_region_not_found().set_region_id(source_region.id);
-            self.remove_stale_requests(tag, source_region.id, u64::MAX, error);
+            self.remove_stale_delegate(tag, source_region.id, error);
         }
 
         let mut error = cdcpb::Error::new();
@@ -1679,27 +1692,14 @@ impl ReplicationWorker {
             error.mut_region_not_found().set_region_id(region_id);
         }
 
-        self.remove_stale_requests(tag, region_id, region_version, error);
+        self.remove_stale_delegate(tag, region_id, error);
     }
 
-    fn remove_stale_requests(
-        &mut self,
-        tag: ShardTag,
-        region_id: u64,
-        region_version: u64,
-        error: cdcpb::Error,
-    ) {
-        if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
-            let mut requests_to_remove = vec![];
-            for (req_key, request) in delegate.requests.iter() {
-                if request.region_version <= region_version {
-                    requests_to_remove.push(*req_key);
-                }
-            }
-            info!("{} handle_applied_admin: send error to requests", tag;
-                "err" => ?error, "requests" => ?requests_to_remove);
-            for req_key in requests_to_remove {
-                delegate.requests.remove(&req_key).unwrap();
+    fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
+        if let Some(mut delegate) = self.region_delegates.remove(&region_id) {
+            debug!("{} remove_stale_delegate: send error to requests", tag;
+                "err" => ?error, "requests" => ?delegate.requests.keys());
+            for (req_key, _) in delegate.requests.drain() {
                 let Some(conn) = self.conns.get(&req_key.conn_id) else {
                     continue;
                 };
@@ -1708,13 +1708,11 @@ impl ReplicationWorker {
                 event.set_request_id(req_key.request_id.into_inner());
                 event.set_error(error.clone());
                 if let Err(err) = conn.get_sink().unbounded_send(CdcEvent::Event(event), true) {
-                    warn!("{} remove_stale_requests: send error failed: {:?}", tag, err;
+                    warn!("{} remove_stale_delegate: send error failed: {:?}", tag, err;
                         "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
                 }
             }
-            if delegate.requests.is_empty() {
-                self.remove_region(region_id);
-            }
+            self.remove_region(region_id);
         }
     }
 
