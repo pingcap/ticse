@@ -356,7 +356,8 @@ impl ObjectStorageWorker {
                 "{}: handle_sync put wal epoch {} chunk {}",
                 store_id, epoch_id, self.chunk_id
             );
-            self.next_chunk(false)?;
+            // Waiting upload finish isn't necessary here.
+            let _ = self.next_chunk(false)?;
         }
 
         // Sync WAL of `epoch_id` from `self.sync_off` to file_off
@@ -391,7 +392,8 @@ impl ObjectStorageWorker {
         debug!("{}: handle_rotate epoch {}", self.get_engine_id(), epoch_id);
         // Call next_chunk even self.buf is empty. This can cover the case the last
         // chunk flushed during stop with no `.last` suffix.
-        self.next_chunk(true)?;
+        // Waiting upload finish isn't necessary.
+        let _ = self.next_chunk(true)?;
         self.async_wal_file = None;
         self.epoch_id = epoch_id + 1;
         self.start_off = 0;
@@ -474,7 +476,7 @@ impl ObjectStorageWorker {
         self.chunk_id += 1;
         self.buf.clear();
         let ret =
-            handle.map_err(|err| Error::Other(box_err!("failed to join background task: {}", err)));
+            handle.map_err(|err| Error::Other(format!("failed to join background task: {}", err)));
         Ok(ret)
     }
 
