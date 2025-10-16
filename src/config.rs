@@ -4195,7 +4195,10 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{atomic::AtomicUsize, Arc},
+        time::Duration,
+    };
 
     use api_version::{ApiV1, KvFormat};
     use case_macros::*;
@@ -5082,14 +5085,13 @@ mod tests {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
-        let (scheduler, _receiver) = dummy_scheduler();
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
-                scheduler,
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                Arc::new(AtomicUsize::new(0)),
             )),
         );
 

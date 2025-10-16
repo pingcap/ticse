@@ -10,7 +10,10 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     str::{self, FromStr},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -132,6 +135,17 @@ const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
 // Maximum TTL when fail to get stores info from PD.
 const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
 
+macro_rules! check_admission {
+    ($c:expr, $l:literal) => {
+        if $c.admission_level.load(Relaxed) > $l {
+            return Ok(make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server is busy".to_owned(),
+            ));
+        }
+    };
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct LogLevelRequest {
@@ -170,6 +184,7 @@ pub struct StatusServer {
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
     region_info_accessor: RegionInfoAccessor,
+    admission_level: Arc<AtomicUsize>,
 }
 
 impl StatusServer {
@@ -183,6 +198,7 @@ impl StatusServer {
         concurrency_manager: ConcurrencyManager,
         pd_client: Arc<dyn PdClient>,
         region_info_accessor: RegionInfoAccessor,
+        admission_level: Arc<AtomicUsize>,
     ) -> Result<Self> {
         let thread_pool = Builder::new_multi_thread()
             .enable_all()
@@ -191,7 +207,6 @@ impl StatusServer {
             .after_start_wrapper(|| debug!("Status server started"))
             .before_stop_wrapper(|| debug!("stopping status server"))
             .build()?;
-
         let (close_tx, close_rx) = oneshot::channel::<()>();
         Ok(StatusServer {
             thread_pool: Arc::new(thread_pool),
@@ -207,6 +222,7 @@ impl StatusServer {
             concurrency_manager,
             pd_client,
             region_info_accessor,
+            admission_level,
         })
     }
 
@@ -570,6 +586,8 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        // used by tiflash add replica and manual select information_schema.
+        check_admission!(ctx, 1);
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
@@ -644,6 +662,8 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        // used by tiflash add index and manual select information_schema.
+        check_admission!(ctx, 1);
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if !query_pairs.contains_key("keyspace_id") {
@@ -698,9 +718,10 @@ impl StatusServer {
     // snapshot data
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
-        engine: &kvengine::Engine,
-        router: &RaftRouter,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used by tiflash read.
+        let engine = &ctx.kvengine;
         let path = req.uri().path();
         let last = get_last_path_segment(path);
         let query = req.uri().query().unwrap_or("");
@@ -738,7 +759,7 @@ impl StatusServer {
         let callback = Callback::Read(Box::new(move |res| {
             cb(res);
         }));
-        router.send_casual_msg(
+        ctx.router.send_casual_msg(
             shard_id,
             CasualMessage::CheckLeader {
                 shard_ver,
@@ -866,8 +887,10 @@ impl StatusServer {
 
     async fn dump_kvengine_meta(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used by load_data worker.
+        let engine = &ctx.kvengine;
         let path = req.uri().path();
         let last = get_last_path_segment(path);
         let meta_bin = u64::from_str(last)
@@ -890,12 +913,14 @@ impl StatusServer {
 
     async fn dump_kvengine_stats(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        let engine = &ctx.kvengine;
         let path = req.uri().path();
         let last = get_last_path_segment(path);
         let res;
         if let Ok(id) = u64::from_str(last) {
+            check_admission!(ctx, 0); // manual debug.
             // get all shard state in given keyspace id.
             if path.starts_with("/kvengine/keyspace") {
                 let range = ApiV2::get_txn_keyspace_range(id as u32);
@@ -917,13 +942,16 @@ impl StatusServer {
                 res = serde_json::to_string_pretty(&shard_stats);
             }
         } else if path.starts_with("/kvengine/all") {
+            check_admission!(ctx, 0); // manual debug.
             let all_shard_stats = engine.get_all_shard_stats();
             res = serde_json::to_string_pretty(&all_shard_stats);
         } else if path.starts_with("/kvengine/active_lite") {
+            check_admission!(ctx, 2); // used by schema manager.
             // get all active shard stats lite.
             let all_active_lite = engine.get_all_active_shard_stats_lite();
             res = serde_json::to_string(&all_active_lite);
         } else if path.starts_with("/kvengine/files") {
+            check_admission!(ctx, 2); // used by dfsgc.
             let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
                 .get_all_shard_id_vers()
                 .iter()
@@ -943,9 +971,11 @@ impl StatusServer {
             all_shard_files.push((0, blacklist_file_ids));
             res = serde_json::to_string(&all_shard_files);
         } else if path.starts_with("/kvengine/compactor") {
+            check_admission!(ctx, 0); // manual debug.
             let remote_urls = engine.comp_client.get_remote_compactors();
             res = serde_json::to_string_pretty(&remote_urls);
         } else {
+            check_admission!(ctx, 0); // manual debug.
             let all_shard_stats = engine.get_all_shard_stats();
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             res = serde_json::to_string_pretty(&engine_stats);
@@ -961,8 +991,10 @@ impl StatusServer {
 
     async fn add_remote_compactor(
         req: Request<Body>,
-        comp_client: &kvengine::CompactionClient,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used by tikv-worker.
+        let comp_client = &ctx.kvengine.comp_client;
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -1004,6 +1036,7 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used by load data worker.
         let cs = Self::get_change_set_request(req).await?;
         let tag = tag_from_cs(&ctx.kvengine, &cs);
         info!("[{}] receive ingest_files request: {:?}", tag, cs);
@@ -1067,8 +1100,10 @@ impl StatusServer {
 
     async fn dump_rfengine_stats(
         req: Request<Body>,
-        engine: &RfEngine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 0); // manual debug.
+        let engine = &ctx.rfengine;
         let path = req.uri().path();
         let last = get_last_path_segment(path);
         let res = if let Ok(peer_id) = u64::from_str(last) {
@@ -1092,8 +1127,10 @@ impl StatusServer {
     // code maybe PARTIAL_CONTENT if the request epoch_id is not the latest.
     async fn rfengine_wal_chunk(
         req: Request<Body>,
-        engine: &RfEngine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used by restore and replication worker.
+        let engine = &ctx.rfengine;
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         if !engine.is_lightweight_backup_enabled() {
             return Ok(bad_request_resp("lightweight backup not enabled"));
@@ -1159,9 +1196,11 @@ impl StatusServer {
     // ChangeSet in the body will be used instead of empty ChangeSet.
     async fn unsafe_recover(
         req: Request<Body>,
-        rf: &RfEngine,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // manual call.
+        let rf = &ctx.rfengine;
+        let engine = &ctx.kvengine;
         let bad_request_resp =
             |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned() + "\n");
         let path = req.uri().path();
@@ -1378,9 +1417,11 @@ impl StatusServer {
     // Note: return 404 when no match region is found.
     async fn major_compact(
         req: Request<Body>,
-        rf: &RfEngine,
-        router: &RaftRouter,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // manual call.
+        let rf = &ctx.rfengine;
+        let router = &ctx.router;
         info!("major compact request: {:?}", req);
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         let not_found_resp = |msg: &str| make_response(StatusCode::NOT_FOUND, msg.to_owned());
@@ -1488,11 +1529,10 @@ impl StatusServer {
     // Flush all regions of the specified table(s) for regions whose leader is the
     // current TiKV, and wait until flush finished. Maximum wait time is 60s.
     // table_id can be a single table ID or comma-separated list of table IDs.
-    async fn flush(
-        req: Request<Body>,
-        router: &RaftRouter,
-        kvengine: &kvengine::Engine,
-    ) -> hyper::Result<Response<Body>> {
+    async fn flush(req: Request<Body>, ctx: &StatusContext) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // manual call.
+        let kvengine = &ctx.kvengine;
+        let router = &ctx.router;
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if !query_pairs.contains_key("keyspace_id") || !query_pairs.contains_key("table_id") {
@@ -1773,6 +1813,7 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // used for remote cop and may fallback.
         let id_opt = Self::get_dfs_file_id(&req);
         if id_opt.is_none() {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
@@ -1838,8 +1879,10 @@ impl StatusServer {
 
     async fn handle_dfs_file_create(
         req: Request<Body>,
-        engine: kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // used in builtin dfs.
+        let engine = ctx.kvengine.clone();
         let id_opt = Self::get_dfs_file_id(&req);
         if id_opt.is_none() {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
@@ -1867,9 +1910,11 @@ impl StatusServer {
 
     async fn handle_recovery(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
         data_dir: &str,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // manual call.
+        let engine = &ctx.kvengine;
         let path = req.uri().path();
         match path {
             "/recovery/mode" => Ok(recovery::handle_mode(req, || {
@@ -1891,6 +1936,7 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used for backup.
         let body = hyper::body::to_bytes(req.into_body()).await?;
         let backup_config: serde_json::Result<rfengine::BackupConfig> =
             serde_json::from_slice(&body);
@@ -1977,8 +2023,10 @@ impl StatusServer {
 
     async fn rfengine_track_wal_progress(
         req: Request<Body>,
-        engine: &RfEngine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used by replication worker.
+        let engine = &ctx.rfengine;
         let body = hyper::body::to_bytes(req.into_body()).await?;
         let _track_req: TrackWalProgressRequest = match serde_json::from_slice(&body) {
             Ok(track_req) => track_req,
@@ -2065,6 +2113,7 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used for restore.
         let accept_pb = req.headers().is_accept_protobuf();
         let req = Self::get_restore_shard_request(req).await?;
         let tag = tag_from_cs(&ctx.kvengine, &req.cs);
@@ -2135,9 +2184,11 @@ impl StatusServer {
 
     async fn handle_schema_file(
         req: Request<Body>,
-        router: &RaftRouter,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 2); // used for schema file update.
+        let engine = &ctx.kvengine;
+        let router = &ctx.router;
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -2191,8 +2242,10 @@ impl StatusServer {
     /// [&keyspace_id=xxx][&shard_id=1][&confirm_all=true|false]
     async fn handle_clear_columnar(
         req: Request<Body>,
-        router: &RaftRouter,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // manual call to fix data.
+        let router = &ctx.router;
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -2272,8 +2325,10 @@ impl StatusServer {
     /// POST /build_columnar?switch=true|false
     async fn handle_build_columnar(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 1); // manual call.
+        let engine = &ctx.kvengine;
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
@@ -2347,6 +2402,7 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 0); // may fallback to pd.
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -2375,8 +2431,8 @@ impl StatusServer {
                 format!("Internal Server Error {}", e),
             ));
         }
-        match future.await {
-            Ok(resp) => {
+        match tokio::time::timeout(Duration::from_millis(50), future).await {
+            Ok(Ok(resp)) => {
                 let body = if debug {
                     format!("{:?}", resp).into_bytes()
                 } else {
@@ -2390,9 +2446,9 @@ impl StatusServer {
                 };
                 Ok(Response::new(body.into()))
             }
-            Err(e) => Ok(make_response(
+            _ => Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
+                "Internal Server Error",
             )),
         }
     }
@@ -2401,6 +2457,7 @@ impl StatusServer {
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
+        check_admission!(ctx, 0); // may fallback to pd.
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -2450,8 +2507,8 @@ impl StatusServer {
                 format!("Internal Server Error {}", e),
             ));
         }
-        match future.await {
-            Ok(resp) => {
+        match tokio::time::timeout(Duration::from_millis(50), future).await {
+            Ok(Ok(resp)) => {
                 let body = if debug {
                     format!("{:#?}", resp).into_bytes()
                 } else {
@@ -2465,9 +2522,9 @@ impl StatusServer {
                 };
                 Ok(Response::new(body.into()))
             }
-            Err(e) => Ok(make_response(
+            _ => Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
+                "Internal Server Error",
             )),
         }
     }
@@ -2517,9 +2574,10 @@ impl StatusServer {
 
     fn handle_get_metrics(
         req: Request<Body>,
-        mgr: &ConfigController,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
-        let should_simplify = mgr.get_current().server.simplify_metrics;
+        check_admission!(ctx, 0);
+        let should_simplify = ctx.cfg_controller.get_current().server.simplify_metrics;
         let gz_encoding = client_accept_gzip(&req);
         let metrics = if gz_encoding {
             // gzip can reduce the body size to less than 1/10.
@@ -2558,6 +2616,7 @@ impl StatusServer {
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
+            admission_level: self.admission_level.clone(),
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -2601,7 +2660,7 @@ impl StatusServer {
 
                         let resp = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => {
-                                Self::handle_get_metrics(req, &ctx.cfg_controller)
+                                Self::handle_get_metrics(req, &ctx)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
                             (Method::GET, "/debug/pprof/heap_list") => {
@@ -2623,20 +2682,27 @@ impl StatusServer {
                                 ))
                             }
                             (Method::GET, "/debug/pprof/heap") => {
+                                check_admission!(ctx, 1); // manual debug.
                                 Self::dump_heap_prof_to_resp(req)
                             }
                             (Method::GET, "/debug/pprof/cmdline") => Self::get_cmdline(req),
                             (Method::GET, "/debug/pprof/symbol") => {
                                 Self::get_symbol_count(req)
                             }
-                            (Method::POST, "/debug/pprof/symbol") => Self::get_symbol(req).await,
+                            (Method::POST, "/debug/pprof/symbol") => {
+                                check_admission!(ctx, 1); // manual debug.
+                                Self::get_symbol(req).await
+                            },
                             (Method::GET, "/config") => {
+                                // control the admission level, do not check.
                                 Self::get_config(req, &ctx.cfg_controller).await
                             }
                             (Method::POST, "/config") => {
+                                // control the admission level, do not check.
                                 Self::update_config(ctx.cfg_controller.clone(), req).await
                             }
                             (Method::GET, "/debug/pprof/profile") => {
+                                check_admission!(ctx, 1); // manual debug.
                                 Self::dump_cpu_prof_to_resp(req).await
                             }
                             (Method::GET, "/debug/fail_point") => {
@@ -2665,19 +2731,20 @@ impl StatusServer {
                                 Ok(resp)
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
+                                check_admission!(ctx, 1); // manual debug.
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
                                 let res = if path.starts_with("/kvengine/snapshot/") {
-                                    Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
+                                    Self::dump_kvengine_snapshot(req, &ctx).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
                                     Self::collect_columnar_status(req, &ctx).await
                                 } else if path.starts_with("/kvengine/columnar_index_stats") {
                                     Self::collect_columnar_index_stats(req, &ctx).await
                                 } else if path.starts_with("/kvengine/meta/") {
-                                    Self::dump_kvengine_meta(req, &ctx.kvengine).await
+                                    Self::dump_kvengine_meta(req, &ctx).await
                                 } else {
-                                    Self::dump_kvengine_stats(req, &ctx.kvengine).await
+                                    Self::dump_kvengine_stats(req, &ctx).await
                                 };
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .kvengine
@@ -2686,13 +2753,13 @@ impl StatusServer {
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
-                                    let res = Self::rfengine_wal_chunk(req, &ctx.rfengine).await;
+                                    let res = Self::rfengine_wal_chunk(req, &ctx).await;
                                     STATUS_REQ_HISTOGRAM_STATIC
                                         .rf_wal_chunk
                                         .observe(start.saturating_elapsed().as_secs_f64());
                                     res
                                 } else {
-                                    Self::dump_rfengine_stats(req, &ctx.rfengine).await
+                                    Self::dump_rfengine_stats(req, &ctx).await
                                 }
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
@@ -2703,7 +2770,7 @@ impl StatusServer {
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
-                                let res = Self::rfengine_track_wal_progress(req, &ctx.rfengine).await;
+                                let res = Self::rfengine_track_wal_progress(req, &ctx).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .rf_track_wal_progress
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2717,7 +2784,7 @@ impl StatusServer {
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
-                                Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
+                                Self::add_remote_compactor(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
                                 let res = Self::ingest_files(req, &ctx).await;
@@ -2727,36 +2794,36 @@ impl StatusServer {
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
-                                Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await
+                                Self::unsafe_recover(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/major-compact") => {
-                                Self::major_compact(req, &ctx.rfengine, &ctx.router).await
+                                Self::major_compact(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/flush") => {
-                                Self::flush(req, &ctx.router, &ctx.kvengine).await
+                                Self::flush(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
-                                let res = Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await;
+                                let res = Self::handle_schema_file(req, &ctx).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .schema_file
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/clear_columnar") => {
-                                Self::handle_clear_columnar(req, &ctx.router).await
+                                Self::handle_clear_columnar(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/build_columnar") => {
-                                Self::handle_build_columnar(req, &ctx.kvengine).await
+                                Self::handle_build_columnar(req, &ctx).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_read(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/dfs/") => {
-                                Self::handle_dfs_file_create(req, ctx.kvengine.clone()).await
+                                Self::handle_dfs_file_create(req, &ctx).await
                             }
                             (Method::GET | Method::POST, path) if path.starts_with("/recovery/") => {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
-                                Self::handle_recovery(req, &ctx.kvengine, data_dir).await
+                                Self::handle_recovery(req, &ctx, data_dir).await
                             }
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         };
@@ -2837,6 +2904,7 @@ struct StatusContext {
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
+    admission_level: Arc<AtomicUsize>,
 }
 
 // To unify TLS/Plain connection usage in start_serve function

@@ -20,7 +20,10 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic::AtomicU64, Arc, Once},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize},
+        Arc, Once,
+    },
     thread, u64,
 };
 
@@ -148,6 +151,7 @@ pub struct TikvServer {
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
+    status_admission_level: Arc<AtomicUsize>,
 }
 
 struct Servers {
@@ -267,6 +271,7 @@ impl TikvServer {
         );
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
+        let status_admission_level = config.server.status_admission_level;
 
         // Initialize raftstore channels.
         let rfstore_conf =
@@ -350,6 +355,7 @@ impl TikvServer {
             overload_protector,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
+            status_admission_level: Arc::new(AtomicUsize::new(status_admission_level)),
         }
     }
 
@@ -759,6 +765,13 @@ impl TikvServer {
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
 
+        let server_cfg_manager = tikv::server::ServerConfigManager::new(
+            server_config.clone(),
+            server.get_grpc_mem_quota().clone(),
+            self.status_admission_level.clone(),
+        );
+        cfg_controller.register(tikv::config::Module::Server, Box::new(server_cfg_manager));
+
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
             &self.config.import,
@@ -957,6 +970,7 @@ impl TikvServer {
                 self.concurrency_manager.clone(),
                 self.pd_client.clone(),
                 self.region_info_accessor.clone(),
+                self.status_admission_level.clone(),
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {

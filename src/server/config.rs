@@ -1,6 +1,10 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, i32, isize, sync::Arc, time::Duration};
+use std::{
+    cmp, i32, isize,
+    sync::{atomic::AtomicUsize, Arc},
+    time::Duration,
+};
 
 use collections::HashMap;
 use engine_traits::{perf_level_serde, PerfLevel};
@@ -11,10 +15,9 @@ use regex::Regex;
 use tikv_util::{
     config::{self, ReadableDuration, ReadableSize, VersionTrack},
     sys::SysQuota,
-    worker::Scheduler,
 };
 
-use super::{snap::Task as SnapTask, Result};
+use super::Result;
 pub use crate::storage::config::Config as StorageConfig;
 
 pub const DEFAULT_CLUSTER_ID: u64 = 0;
@@ -84,6 +87,9 @@ pub struct Config {
 
     #[online_config(skip)]
     pub status_thread_pool_size: usize,
+
+    // the level to control what status API can be executed.
+    pub status_admission_level: usize,
 
     pub max_grpc_send_msg_len: i32,
 
@@ -229,6 +235,7 @@ impl Default for Config {
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
+            status_admission_level: 0,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -423,9 +430,9 @@ impl Config {
 }
 
 pub struct ServerConfigManager {
-    tx: Scheduler<SnapTask>,
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
+    status_admission_level: Arc<AtomicUsize>,
 }
 
 unsafe impl Send for ServerConfigManager {}
@@ -433,14 +440,14 @@ unsafe impl Sync for ServerConfigManager {}
 
 impl ServerConfigManager {
     pub fn new(
-        tx: Scheduler<SnapTask>,
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
+        status_admission_level: Arc<AtomicUsize>,
     ) -> ServerConfigManager {
         ServerConfigManager {
-            tx,
             config,
             grpc_mem_quota,
+            status_admission_level,
         }
     }
 }
@@ -458,8 +465,10 @@ impl ConfigManager for ServerConfigManager {
                     .clone()
                     .resize_memory(mem_quota.0 as usize);
             }
-            if let Err(e) = self.tx.schedule(SnapTask::RefreshConfigEvent) {
-                error!("server configuration manager schedule refresh snapshot work task failed"; "err"=> ?e);
+            if let Some(value) = c.get("status_admission_level") {
+                let level: usize = value.clone().into();
+                self.status_admission_level
+                    .store(level, std::sync::atomic::Ordering::SeqCst);
             }
         }
         info!("server configuration changed"; "change" => ?c);

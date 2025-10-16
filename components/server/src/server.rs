@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     time::Duration,
@@ -930,9 +930,9 @@ where
         cfg_controller.register(
             tikv::config::Module::Server,
             Box::new(ServerConfigManager::new(
-                server.get_snap_worker_scheduler(),
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
+                Arc::new(AtomicUsize::new(0)),
             )),
         );
 

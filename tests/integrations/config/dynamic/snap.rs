@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{mpsc::channel, Arc},
+    sync::{atomic::AtomicUsize, mpsc::channel, Arc},
     time::Duration,
 };
 
@@ -47,15 +47,14 @@ fn start_server(
     );
     let (raft_router, _) = create_raft_batch_system::<RocksEngine, RaftLogEngine>(&cfg.raft_store);
     let mut snap_worker = Worker::new("snap-handler").lazy_build("snap-handler");
-    let snap_worker_scheduler = snap_worker.scheduler();
     let server_config = Arc::new(VersionTrack::new(cfg.server.clone()));
     let cfg_controller = ConfigController::new(cfg);
     cfg_controller.register(
         tikv::config::Module::Server,
         Box::new(ServerConfigManager::new(
-            snap_worker_scheduler,
             server_config.clone(),
             ResourceQuota::new(None),
+            Arc::new(AtomicUsize::new(0)),
         )),
     );
     let snap_runner = SnapHandler::new(
