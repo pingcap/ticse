@@ -155,6 +155,8 @@ pub(crate) struct RaftWorker {
     tick_millis: u64,
     store_fsm: StoreFsm,
     batch_msg_count: usize,
+    max_batch_msg_limit: usize,
+    max_batch_msg_size: usize,
     aux_task_senders: Vec<Sender<Vec<PeerInbox>>>,
     aux_res_receivers: Vec<Receiver<()>>,
     sent_aux_task: Vec<bool>,
@@ -166,8 +168,7 @@ pub(crate) struct RaftWorker {
     active_aux_count: usize,
 }
 
-const MAX_BATCH_COUNT: usize = 1024;
-const MAX_BATCH_SIZE: usize = 1024 * 1024;
+const DEFAULT_BATCH_SIZE_PER_MSG: usize = 1 * 1024;
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 
 impl RaftWorker {
@@ -188,6 +189,7 @@ impl RaftWorker {
             apply_receivers.push(receiver);
         }
         let tick_millis = ctx.cfg.raft_base_tick_interval.as_millis();
+        let max_batch_msg_limit = ctx.cfg.store_max_batch_size;
         (
             Self {
                 ctx,
@@ -200,6 +202,8 @@ impl RaftWorker {
                 tick_millis,
                 store_fsm,
                 batch_msg_count: 0,
+                max_batch_msg_limit,
+                max_batch_msg_size: max_batch_msg_limit * DEFAULT_BATCH_SIZE_PER_MSG,
                 aux_task_senders: vec![],
                 aux_res_receivers: vec![],
                 sent_aux_task: vec![],
@@ -393,7 +397,9 @@ impl RaftWorker {
                 while let Ok((region_id, msg)) = self.receiver.try_recv() {
                     batch_size += msg.size();
                     self.append_msg(inboxes, region_id, msg);
-                    if self.batch_msg_count > MAX_BATCH_COUNT || batch_size > MAX_BATCH_SIZE {
+                    if self.batch_msg_count > self.max_batch_msg_limit
+                        || batch_size > self.max_batch_msg_size
+                    {
                         break;
                     }
                 }

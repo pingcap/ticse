@@ -115,6 +115,9 @@ pub struct Config {
 
     pub schema_worker_count: usize,
 
+    /// Derived from `raftstore.store-max-batch-size`.
+    pub store_max_batch_size: usize,
+
     // The maximum batch size for raft worker.
     pub raft_worker_max_batch_size: ReadableSize,
 
@@ -177,6 +180,7 @@ impl Default for Config {
             // worker.
             aux_worker_max_util: 60,
             schema_worker_count: 1,
+            store_max_batch_size: 1024,
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
         }
@@ -227,6 +231,10 @@ impl Config {
         cfg.raft_log_gc_tick_interval = old.raft_log_gc_tick_interval;
         if old.raft_log_gc_size_limit.is_some() {
             cfg.raft_log_gc_size_limit = old.raft_log_gc_size_limit;
+        }
+
+        if old.store_batch_system.max_batch_size.is_some() {
+            cfg.store_max_batch_size = old.store_batch_system.max_batch_size();
         }
 
         cfg.region_split_size = old_cop.region_split_size;
