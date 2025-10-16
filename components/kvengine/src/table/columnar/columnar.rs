@@ -153,7 +153,7 @@ pub(crate) struct TableMeta {
 
 impl TableMeta {
     pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> Self {
-        let mut size = buf.len() as u64;
+        let mut size = buf.len();
         let num_cols = buf.get_u32_le();
         let (handle_column, remained) = ColumnMeta::parse(buf);
         buf = remained;
@@ -183,17 +183,17 @@ impl TableMeta {
         // refine the size
         let column_meta_mem_size = std::mem::size_of::<ColumnMeta>();
         let self_mem_size = std::mem::size_of::<TableMeta>();
-        size += (column_meta_mem_size * num_cols as usize) as u64;
-        size += self_mem_size as u64;
-        size += uncompressed_buf.len() as u64;
-        size -= compressed_handle_idx_buf.len() as u64;
+        size += column_meta_mem_size * num_cols as usize;
+        size += self_mem_size;
+        size += uncompressed_buf.len();
+        size -= compressed_handle_idx_buf.len();
         handle_index_buf.parse(&uncompressed_buf);
         let handle_index = HandleIndex::new(handle_index_buf);
         let _table_props_len = buf.get_u32_le() as usize;
         let _properties = &buf[.._table_props_len];
         Self {
             table_id,
-            size,
+            size: size as u64,
             handle_index,
             handle_column: Arc::new(handle_column),
             version_column: Arc::new(version_column),
