@@ -1810,41 +1810,18 @@ impl PartitionTableWorkload {
         }
     }
 
-    /// Initialize the partition test table with RANGE COLUMNS partitioning on
-    /// ts_day
+    /// Initialize the partition test table with hash partitioning
     async fn prepare_partition_table(&self) -> Result<()> {
         let tag = format!("partition-table-{}", self.keyspace_id);
 
-        // Generate partition definitions for RANGE COLUMNS
-        // Create 30 daily partitions starting from 2025-04-01
-        let base_date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
-        let mut partition_defs = Vec::new();
-        for i in 1..=30 {
-            let partition_date = base_date + chrono::Duration::days(i);
-            partition_defs.push(format!(
-                "PARTITION `P_LT_{}` VALUES LESS THAN ('{}')",
-                partition_date.format("%Y-%m-%d"),
-                partition_date.format("%Y-%m-%d")
-            ));
-        }
-        let partitions_clause = partition_defs.join(",\n ");
-
-        // Create table with device heartbeat schema and RANGE COLUMNS partitioning on
-        // ts_day
+        // Create table with simplified schema and HASH partitioning on id
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` (
-                `device_sn` VARCHAR(64) NOT NULL,
-                `ts_day` DATE NOT NULL,
-                `topic` VARCHAR(100) DEFAULT NULL,
-                `create_time` DATETIME DEFAULT NULL,
-                `update_time` DATETIME DEFAULT NULL,
-                PRIMARY KEY (`device_sn`, `ts_day`),
-                KEY `idx_heartbeat` (`device_sn`, `ts_day`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin 
-            PARTITION BY RANGE COLUMNS(`ts_day`) (
-                {}
-            )",
-            partitions_clause
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                data VARCHAR(100),
+                created_at DATETIME
+            ) PARTITION BY HASH(id) PARTITIONS {}",
+            self.partition_count
         );
 
         info!(
@@ -1875,56 +1852,40 @@ impl PartitionTableWorkload {
             COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT * 5,
         )
         .await;
+
+        // Analyze the table to improve query multiple partitions.
+        let analyze_sql = format!("ANALYZE TABLE `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}`");
+        info!("{} analyzing table: {}", tag, analyze_sql);
+        sqlx::query(&analyze_sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| "Failed to analyze table")?;
+
         info!("{} partition table prepared, columnar table is ready", tag);
 
         Ok(())
     }
 
     /// Generate insert SQLs for partition table, data will be distributed
-    /// across partitions by RANGE COLUMNS(ts_day)
+    /// across partitions by HASH(id)
     fn generate_insert_sqls(&self, count: usize) -> Vec<String> {
         let mut rng = rand::thread_rng();
         let mut sqls = vec!["BEGIN".to_string()];
 
-        // Generate ts_day within partition range (2025-04-01 to 2025-04-30)
-        let base_date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
-
         for _ in 0..count {
-            // Generate random device_sn (device serial number)
-            let device_sn = format!("DEV_{}", random_str(&mut rng, 16, true));
-
-            // Generate ts_day within the partition range (0-29 days from base_date)
-            let day_offset = rng.gen_range(0..29);
-            let ts_day = base_date + chrono::Duration::days(day_offset);
-
-            // Generate random topic
-            let topics = ["heartbeat", "status", "metrics", "event"];
-            let topic = topics[rng.gen_range(0..topics.len())];
-
-            // Generate create_time and update_time as datetime
-            let create_time = NaiveDateTime::new(
-                ts_day,
-                NaiveTime::from_hms_opt(
-                    rng.gen_range(0..24),
-                    rng.gen_range(0..60),
-                    rng.gen_range(0..60),
-                )
-                .unwrap_or(NaiveTime::MIN),
-            );
-            let update_time = create_time + chrono::Duration::minutes(rng.gen_range(0..60));
+            let data = random_str(&mut rng, 50, true);
+            let created_at = NaiveDateTime::from_timestamp_opt(
+                rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
+                0,
+            )
+            .unwrap_or(NaiveDateTime::MIN);
 
             let sql = format!(
                 "INSERT INTO `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
-                (device_sn, ts_day, topic, create_time, update_time) 
-                VALUES ('{}', '{}', '{}', '{}', '{}')
-                ON DUPLICATE KEY UPDATE 
-                topic = VALUES(topic),
-                update_time = VALUES(update_time)",
-                device_sn,
-                ts_day.format("%Y-%m-%d"),
-                topic,
-                create_time.format("%Y-%m-%d %H:%M:%S"),
-                update_time.format("%Y-%m-%d %H:%M:%S")
+                (data, created_at) 
+                VALUES ('{}', '{}')",
+                data,
+                created_at.format("%Y-%m-%d %H:%M:%S")
             );
             sqls.push(sql);
         }
@@ -1933,59 +1894,47 @@ impl PartitionTableWorkload {
         sqls
     }
 
-    /// Generate delete SQLs, deletion by device_sn and ts_day will test
-    /// partition pruning
+    /// Generate delete SQLs, deletion by id will test partition pruning
     fn generate_delete_sqls(&self, count: usize) -> Vec<String> {
         let mut rng = rand::thread_rng();
+        let max_id = self.max_id.load(Relaxed);
         let mut sqls = vec![];
 
-        // Generate ts_day within partition range
-        let base_date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        if max_id > 0 {
+            for _ in 0..count {
+                let operation_type = rng.gen_range(0..3);
 
-        for _ in 0..count {
-            let operation_type = rng.gen_range(0..3);
-
-            let sql = match operation_type {
-                0 => {
-                    // Delete by ts_day range (tests partition pruning)
-                    let day_offset = rng.gen_range(0..25);
-                    let start_day = base_date + chrono::Duration::days(day_offset);
-                    let end_day = start_day + chrono::Duration::days(3);
-                    format!(
-                        "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
-                        WHERE ts_day BETWEEN '{}' AND '{}' LIMIT 5",
-                        start_day.format("%Y-%m-%d"),
-                        end_day.format("%Y-%m-%d")
-                    )
-                }
-                1 => {
-                    // Delete by specific device_sn and ts_day (tests partition pruning with primary
-                    // key)
-                    let device_sn = format!("DEV_{}", random_str(&mut rng, 16, true));
-                    let day_offset = rng.gen_range(0..29);
-                    let ts_day = base_date + chrono::Duration::days(day_offset);
-                    format!(
-                        "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
-                        WHERE device_sn = '{}' AND ts_day = '{}'",
-                        device_sn,
-                        ts_day.format("%Y-%m-%d")
-                    )
-                }
-                _ => {
-                    // Delete by topic and ts_day condition
-                    let topics = ["heartbeat", "status", "metrics", "event"];
-                    let topic = topics[rng.gen_range(0..topics.len())];
-                    let day_offset = rng.gen_range(0..29);
-                    let ts_day = base_date + chrono::Duration::days(day_offset);
-                    format!(
-                        "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
-                        WHERE topic = '{}' AND ts_day = '{}' LIMIT 3",
-                        topic,
-                        ts_day.format("%Y-%m-%d")
-                    )
-                }
-            };
-            sqls.push(sql);
+                let sql = match operation_type {
+                    0 => {
+                        // Delete by id range
+                        let id = rng.gen_range(1..=max_id);
+                        format!(
+                            "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                            WHERE id BETWEEN {} AND {} LIMIT 5",
+                            id,
+                            id + 10
+                        )
+                    }
+                    1 => {
+                        // Delete by specific id (tests partition pruning)
+                        let id = rng.gen_range(1..=max_id);
+                        format!(
+                            "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                            WHERE id = {}",
+                            id
+                        )
+                    }
+                    _ => {
+                        // Delete by data condition
+                        format!(
+                            "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                            WHERE data LIKE '%{}%' LIMIT 3",
+                            random_str(&mut rng, 2, true)
+                        )
+                    }
+                };
+                sqls.push(sql);
+            }
         }
 
         sqls
@@ -2071,31 +2020,25 @@ impl PartitionTableWorkload {
             return Ok(());
         }
 
-        // Step 2: Verify data consistency with ts_day range query (tests partition
-        // pruning)
-        let base_date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
-        let day_offset = rand::random::<i64>() % 20;
-        let ts_day_start = base_date + chrono::Duration::days(day_offset);
-        let ts_day_end = ts_day_start + chrono::Duration::days(5);
-
+        // Step 2: Verify data consistency with id range query (tests partition pruning)
+        let id_start = rand::random::<u64>() % tikv_count.max(1) as u64;
+        let id_end = id_start + 50;
         let verify_query = |use_tiflash: bool| {
             format!(
-                "SELECT {} device_sn, ts_day, topic, create_time, update_time 
+                "SELECT {} id, data, created_at 
                 FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
-                WHERE ts_day BETWEEN '{}' AND '{}' 
-                ORDER BY device_sn, ts_day 
+                WHERE id BETWEEN {} AND {} 
+                ORDER BY id 
                 LIMIT 50",
                 get_engine_hint(use_tiflash, PARTITION_TABLE_NAME),
-                ts_day_start.format("%Y-%m-%d"),
-                ts_day_end.format("%Y-%m-%d")
+                id_start,
+                id_end
             )
         };
 
         info!(
-            "{} verifying data with ts_day range [{}, {}]",
-            tag,
-            ts_day_start.format("%Y-%m-%d"),
-            ts_day_end.format("%Y-%m-%d")
+            "{} verifying data with id range [{}, {}]",
+            tag, id_start, id_end
         );
         let tikv_rows = sqlx::query(&verify_query(false))
             .fetch_all(&mut tx)
@@ -2123,48 +2066,32 @@ impl PartitionTableWorkload {
 
         // Step 3: Compare row data
         for (tikv_row, tiflash_row) in tikv_rows.iter().zip(tiflash_rows.iter()) {
-            let tikv_device_sn: &str = tikv_row.get("device_sn");
-            let tiflash_device_sn: &str = tiflash_row.get("device_sn");
-            if tikv_device_sn != tiflash_device_sn {
+            let tikv_id: i64 = tikv_row.get("id");
+            let tiflash_id: i64 = tiflash_row.get("id");
+            if tikv_id != tiflash_id {
                 error!(
-                    "{} device_sn mismatch: TiKV={}, TiFlash={}",
-                    tag, tikv_device_sn, tiflash_device_sn
+                    "{} id mismatch: TiKV id={}, TiFlash id={}",
+                    tag, tikv_id, tiflash_id
                 );
                 return Err(anyhow::anyhow!(
-                    "device_sn mismatch: TiKV={}, TiFlash={}",
-                    tikv_device_sn,
-                    tiflash_device_sn
+                    "ID mismatch: TiKV id={}, TiFlash id={}",
+                    tikv_id,
+                    tiflash_id
                 ));
             }
 
-            let tikv_ts_day: NaiveDate = tikv_row.get("ts_day");
-            let tiflash_ts_day: NaiveDate = tiflash_row.get("ts_day");
-            if tikv_ts_day != tiflash_ts_day {
+            let tikv_data: &str = tikv_row.get("data");
+            let tiflash_data: &str = tiflash_row.get("data");
+            if tikv_data != tiflash_data {
                 error!(
-                    "{} ts_day mismatch for device_sn={}: TiKV={}, TiFlash={}",
-                    tag, tikv_device_sn, tikv_ts_day, tiflash_ts_day
+                    "{} data mismatch for id={}: TiKV={}, TiFlash={}",
+                    tag, tikv_id, tikv_data, tiflash_data
                 );
                 return Err(anyhow::anyhow!(
-                    "ts_day mismatch for device_sn={}: TiKV={}, TiFlash={}",
-                    tikv_device_sn,
-                    tikv_ts_day,
-                    tiflash_ts_day
-                ));
-            }
-
-            let tikv_topic: Option<&str> = tikv_row.get("topic");
-            let tiflash_topic: Option<&str> = tiflash_row.get("topic");
-            if tikv_topic != tiflash_topic {
-                error!(
-                    "{} topic mismatch for device_sn={}, ts_day={}: TiKV={:?}, TiFlash={:?}",
-                    tag, tikv_device_sn, tikv_ts_day, tikv_topic, tiflash_topic
-                );
-                return Err(anyhow::anyhow!(
-                    "topic mismatch for device_sn={}, ts_day={}: TiKV={:?}, TiFlash={:?}",
-                    tikv_device_sn,
-                    tikv_ts_day,
-                    tikv_topic,
-                    tiflash_topic
+                    "Data mismatch for id={}: TiKV={}, TiFlash={}",
+                    tikv_id,
+                    tikv_data,
+                    tiflash_data
                 ));
             }
         }
