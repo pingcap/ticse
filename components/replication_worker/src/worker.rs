@@ -36,7 +36,9 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use log_wrappers::Value as LogValue;
-use merged_engine::{ForceStop, MergedEngine, MergedEngineContext, StoreProgress};
+use merged_engine::{
+    peer_is_skippable, ForceStop, MergedEngine, MergedEngineContext, StoreProgress,
+};
 use native_br::{
     common::{assemble_wal_chunks, collect_wal_chunks_with_retry, CollectWalChunksContext},
     wal::AssembledWalData,
@@ -998,9 +1000,13 @@ impl ReplicationWorker {
                     // The region may have been merged.
                     continue;
                 };
-                let mut region = region_local_state.take_region();
-                let tag = ShardTag::from_region(None, &region);
+                let tag = ShardTag::from_region(None, region_local_state.get_region());
+                if peer_is_skippable(&region_local_state) {
+                    debug!("{} report_region: skip", tag);
+                    continue;
+                }
 
+                let mut region = region_local_state.take_region();
                 region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
                 region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
                 debug!("{} report_region", tag; "region" => ?region);
