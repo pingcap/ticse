@@ -1297,8 +1297,14 @@ impl<'a> PeerMsgHandler<'a> {
             raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
+
             let table_count = shard.get_columnar_table_ids().len();
-            let estimated_entries = if table_count > MAX_COLUMNAR_TABLES_IN_SHARD {
+            let max_tables_threshold = fail::eval("max_columnar_tables_threshold", |t| {
+                t.and_then(|s: String| s.parse::<usize>().ok())
+            })
+            .flatten()
+            .unwrap_or(MAX_COLUMNAR_TABLES_IN_SHARD);
+            let estimated_entries = if table_count > max_tables_threshold {
                 estimated_entries_by_table_count(table_count)
             } else {
                 estimated_entries
