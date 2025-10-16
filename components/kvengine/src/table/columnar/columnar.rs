@@ -182,7 +182,7 @@ impl TableMeta {
         decompress_pack(compressed_handle_idx_buf, &mut uncompressed_buf);
         // refine the size
         let column_meta_mem_size = std::mem::size_of::<ColumnMeta>();
-        let self_mem_size = std::mem::size_of::<TableMeta>;
+        let self_mem_size = std::mem::size_of::<TableMeta>();
         size += (column_meta_mem_size * num_cols as usize) as u64;
         size += self_mem_size as u64;
         size += uncompressed_buf.len() as u64;
