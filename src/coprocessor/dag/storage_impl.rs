@@ -104,7 +104,7 @@ impl<S: Store> Storage for TikvStorage<S> {
                 "keyspace_id" => snap_info.map(|(keyspace, _)| keyspace),
                 "region_id" => snap_info.map(|(_, region)| region),
                 "key" => log_wrappers::Value::key(key.as_slice()),
-                "value_len" => value.len()
+                "value" => log_wrappers::Value::value(value.as_slice()),
             );
         }
         Ok(kv)
