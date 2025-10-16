@@ -39,7 +39,7 @@ pub struct ColumnarMetaCache {
 impl Default for ColumnarMetaCache {
     fn default() -> Self {
         let mem_limit = SysQuota::memory_limit_in_bytes();
-        Self::new(mem_limit / 1000)
+        Self::new(mem_limit / 500)
     }
 }
 

@@ -173,7 +173,7 @@ impl Default for Config {
             dfs_load_concurrency_per_request: 16,
             fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
             value_cache_capacity: 0.into(),
-            columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.1),
+            columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
