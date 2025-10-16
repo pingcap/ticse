@@ -209,6 +209,7 @@ fn test_backup_on_scaling_up() {
             s3fs.clone(),
             restore_config.clone(),
             cluster.get_pd_client(),
+            None,
             &runtime,
             None,
             reporter.clone(),
@@ -299,6 +300,7 @@ fn test_restore_on_disk_full() {
                 s3fs.clone(),
                 RestoreConfig::default(),
                 pd_client,
+                None,
                 &runtime,
                 None,
                 reporter,
@@ -505,10 +507,16 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false)]
-#[case::with_override_pack(true, false)]
-#[case::with_move(false, true)]
-fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another_pfx: bool) {
+#[case::trivial(false, false, false)]
+#[case::with_override_pack(true, false, false)]
+#[case::with_move(false, true, false)]
+#[case::with_point_in_time(false, false, true)]
+#[case::with_moved_point_in_time(false, true, true)]
+fn test_native_br_service_x(
+    #[case] override_pack: bool,
+    #[case] copy_to_another_pfx: bool,
+    #[case] with_point_in_time: bool,
+) {
     test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
@@ -645,7 +653,13 @@ fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another
         packed_backup.path
     };
 
-    let restore = block_on(br_cli.restore_packed_backup(2, &restore_path, "ks2")).unwrap();
+    let restore = block_on(br_cli.restore_packed_backup(
+        2,
+        &restore_path,
+        "ks2",
+        with_point_in_time.then_some(datetime0 - chrono::Duration::milliseconds(1)),
+    ))
+    .unwrap();
     println!(">>> {restore:?}");
 
     assert!(TryWaiter::timeout(100).interval(1).try_wait(|| {
@@ -806,6 +820,7 @@ fn test_backup_pessimistic_lock() {
         s3fs.clone(),
         restore_config.clone(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter.clone(),
@@ -984,6 +999,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter.clone(),
@@ -1163,6 +1179,7 @@ fn test_check_backup_ts_with_async_commit() {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter.clone(),

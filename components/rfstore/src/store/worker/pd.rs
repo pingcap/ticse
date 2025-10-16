@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     fmt::{self, Display, Formatter, Write},
     mem,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -39,13 +42,14 @@ use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
 use schema::schema::StorageClass;
 use tikv_util::{
-    debug, error, info,
+    debug, defer, error, info,
     store::{find_peer, QueryStats},
     time::UnixSecs,
     timer::GLOBAL_TIMER_HANDLE,
     topn::TopN,
     warn,
     worker::{Runnable, Scheduler},
+    GLOBAL_SERVER_READINESS,
 };
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
@@ -403,6 +407,8 @@ pub struct PdRunner {
     remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
+
+    update_gc_safe_point_in_progress: Arc<AtomicBool>,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -466,6 +472,8 @@ impl PdRunner {
             remote,
             kv,
             raft_cpu_collector,
+
+            update_gc_safe_point_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -935,12 +943,13 @@ impl PdRunner {
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["raft", ""])
             .set(rf_engine_stats.total_mem_size as i64);
+        let engine_dfs_stat = store_info.rf_engine.take_dfs_stats();
         let mut rf_dfs_stat = DfsStatItem::default();
         let scope = rf_dfs_stat.mut_scope();
         scope.set_component("rfengine".to_owned());
         scope.set_is_global(true);
-        rf_dfs_stat.set_write_requests(rf_engine_stats.dfs_requests);
-        rf_dfs_stat.set_written_bytes(rf_engine_stats.dfs_uploaded_bytes);
+        rf_dfs_stat.set_write_requests(engine_dfs_stat.requests);
+        rf_dfs_stat.set_written_bytes(engine_dfs_stat.uploaded_bytes);
         stats.mut_dfs().push(rf_dfs_stat);
 
         // TODO(x): set slow score
@@ -953,6 +962,14 @@ impl PdRunner {
                 Ok(_resp) => {
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
+                    if GLOBAL_SERVER_READINESS
+                        .connected_to_pd
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        // Log when the server readiness condition changes.
+                        info!("ServerReadiness: connected to PD");
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
@@ -1280,9 +1297,21 @@ impl PdRunner {
     }
 
     fn handle_update_gc_safe_point(&mut self) {
+        // Avoid multiple concurrent updating process when PD responses slowly.
+        if self
+            .update_gc_safe_point_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
+        let update_gc_safe_point_in_progress_flag = self.update_gc_safe_point_in_progress.clone();
         let f = async move {
+            defer!(update_gc_safe_point_in_progress_flag.store(false, Ordering::SeqCst));
+
             match pd_client.get_all_keyspaces_gc_states().await {
                 Ok(cluster_gc_states) => {
                     // Update metrics.

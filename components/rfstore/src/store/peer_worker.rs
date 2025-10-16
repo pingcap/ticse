@@ -11,14 +11,19 @@ use std::{
 use crossbeam::channel::RecvTimeoutError;
 use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
-use raftstore::store::{
-    metrics::{
-        STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
-        STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+use memory::MEMTRACE_APPLY_INFLIGHT;
+use raftstore::{
+    coprocessor::CoprocessorHost,
+    store::{
+        metrics::{
+            STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
+            STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+        },
+        util,
     },
-    util,
 };
 use rfengine::WriteBatch;
+use tikv_alloc::TraceEvent;
 use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
@@ -73,12 +78,16 @@ impl PeerInbox {
         peer_fsm.peer.handle_raft_ready(ctx, None);
         if !ctx.apply_msgs.msgs.is_empty() {
             peer_fsm.may_change_apply_worker();
+            let msgs = mem::take(&mut ctx.apply_msgs.msgs);
+            let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
             let peer_batch = ApplyBatch {
-                msgs: mem::take(&mut ctx.apply_msgs.msgs),
+                msgs,
+                estimated_size,
                 applier: self.peer.applier.clone(),
                 applying_cnt: peer_fsm.applying_cnt.clone(),
                 send_time: tikv_util::time::Instant::now(),
             };
+            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Add(estimated_size));
             peer_batch
                 .applying_cnt
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -93,6 +102,11 @@ impl PeerInbox {
         // Filter out the elapsed time longer than recorded and replace the minimum one
         // if any.
         let elapsed = start.saturating_elapsed();
+        let applier = self.peer.applier.lock().unwrap();
+        applier
+            .store_time_histogram
+            .observe(duration_to_sec(elapsed));
+
         // If this peer handle cost is too short, skip the statistics to avoid iterate.
         if elapsed < Duration::from_millis(10) {
             return;
@@ -461,18 +475,23 @@ impl RaftWorker {
             PeerMsg::Persisted(_) => {}
             PeerMsg::PrepareCommitMergeResult(..) => {}
             PeerMsg::PrepareTxnFileResult { .. } => {}
+            PeerMsg::RaftlogFetched(_) => {}
         }
     }
 
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &mut PeerFsm) {
         if !self.ctx.apply_msgs.msgs.is_empty() {
             peer_fsm.may_change_apply_worker();
+            let msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
+            let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
             let peer_batch = ApplyBatch {
-                msgs: mem::take(&mut self.ctx.apply_msgs.msgs),
+                msgs,
+                estimated_size,
                 applier: applier.clone(),
                 applying_cnt: peer_fsm.applying_cnt.clone(),
                 send_time: tikv_util::time::Instant::now(),
             };
+            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Add(estimated_size));
             peer_batch
                 .applying_cnt
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -583,14 +602,16 @@ impl ApplyWorker {
         engine: kvengine::Engine,
         router: RaftRouter,
         receiver: Receiver<Option<ApplyBatch>>,
+        coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
     ) -> Self {
-        let ctx = ApplyContext::new(engine, Some(router));
+        let ctx = ApplyContext::new(engine, Some(router), coprocessor_host);
         Self { ctx, receiver }
     }
 
     pub(crate) fn run(&mut self) {
         let mut loop_cnt = 0u64;
         while let Ok(Some(mut batch)) = self.receiver.recv() {
+            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Sub(batch.estimated_size));
             let timer = tikv_util::time::Instant::now();
             self.ctx.apply_wait.observe(duration_to_sec(
                 timer.saturating_duration_since(batch.send_time),
@@ -608,7 +629,6 @@ impl ApplyWorker {
             loop_cnt += 1;
             if loop_cnt % 128 == 0 {
                 self.ctx.apply_wait.flush();
-                self.ctx.apply_time.flush();
             }
         }
     }
@@ -635,7 +655,6 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
         info!("raft worker batch loop takes {:?}", batch_duration);
     }
     let dur = duration_to_sec(batch_duration);
-    ctx.raft_metrics.store_time.observe(dur);
     ctx.raft_metrics.process_ready.observe(dur);
     ctx.raft_metrics.maybe_flush();
     ctx.current_time = None;

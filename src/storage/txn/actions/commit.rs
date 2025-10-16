@@ -26,7 +26,7 @@ pub async fn commit<S: Snapshot>(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts,).into()
     ));
 
-    let mut lock = match reader.load_lock(&key)? {
+    let lock = match reader.load_lock(&key)? {
         Some(mut lock) if lock.ts == reader.start_ts => {
             let mut min_commit_ts = lock.min_commit_ts;
             let mut reject_by_backup_ts = false;
@@ -116,14 +116,10 @@ pub async fn commit<S: Snapshot>(
             };
         }
     };
-    let short_value = match reader.cloud_reader {
-        Some(_) => None, // cloud reader doesn't need to put short value to commit entry.
-        None => lock.short_value.take(),
-    };
     let mut write = Write::new(
         WriteType::from_lock_type(lock.lock_type).unwrap(),
         reader.start_ts,
-        short_value,
+        None,
     )
     .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
     .set_txn_source(lock.txn_source);
@@ -144,8 +140,8 @@ pub mod tests {
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
-    use tikv_kv::SnapContext;
-    use txn_types::TimeStamp;
+    use tikv_kv::{SnapContext, WriteData};
+    use txn_types::{ReqType, TimeStamp};
 
     use super::*;
     #[cfg(test)]
@@ -200,7 +196,9 @@ pub mod tests {
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
         commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap();
-        write(engine, &ctx, txn.into_modifies());
+        let mut data = WriteData::from_modifies(txn.into_modifies());
+        data.extra.req_type = ReqType::Commit;
+        write(engine, &ctx, data);
     }
 
     pub fn must_err<E: Engine>(

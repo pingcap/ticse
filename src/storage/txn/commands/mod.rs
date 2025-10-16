@@ -172,12 +172,24 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
             None
         };
         if for_update_ts == 0 {
+            // Disallow skip_constraint_check for optimistic transactions
+            let mut skip_constraint_check = req.get_skip_constraint_check();
+            if skip_constraint_check {
+                warn!(
+                    "skip_constraint_check is not allowed for optimistic transactions; \
+                     start_ts={}",
+                    req.get_start_version()
+                );
+                // Override the flag to false for optimistic transactions
+                skip_constraint_check = false;
+            }
+
             Prewrite::new(
                 req.take_mutations().into_iter().map(Into::into).collect(),
                 req.take_primary_lock(),
                 req.get_start_version().into(),
                 req.get_lock_ttl(),
-                req.get_skip_constraint_check(),
+                skip_constraint_check,
                 req.get_txn_size(),
                 req.get_min_commit_ts().into(),
                 req.get_max_commit_ts().into(),
@@ -557,29 +569,12 @@ type LockWritesVals = (
 pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: &Key,
-    mut ts: TimeStamp,
+    ts: TimeStamp,
 ) -> Result<LockWritesVals> {
-    let mut writes = vec![];
     let mut values = vec![];
     let lock = reader.load_lock(key)?;
-    if let Some(reader) = reader.cloud_reader.as_mut() {
-        writes = reader.scan_write_for_key(key, ts)?;
-        writes.extend(reader.get_extras(key));
-    } else {
-        loop {
-            let opt = reader.seek_write(key, ts).await?;
-            match opt {
-                Some((commit_ts, write)) => {
-                    writes.push((commit_ts, write));
-                    if commit_ts.is_zero() {
-                        break;
-                    }
-                    ts = commit_ts.prev();
-                }
-                None => break,
-            };
-        }
-    }
+    let mut writes = reader.cloud_reader.scan_write_for_key(key, ts)?;
+    writes.extend(reader.cloud_reader.get_extras(key));
     for (ts, v) in reader.scan_values_in_default(key)? {
         values.push((ts, v));
     }

@@ -15,10 +15,12 @@ use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
+use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
+    time::{duration_to_sec, Instant},
 };
 use tipb::ColumnInfo;
 use txn_types::Lock;
@@ -37,7 +39,7 @@ use crate::{
             SchemaFile, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
-        sstable::SsTable,
+        sstable::{L0Table, SsTable},
         table,
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
@@ -392,6 +394,8 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -424,6 +428,8 @@ impl SnapAccessCore {
             blob_prefetcher,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -447,6 +453,32 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
+        }
+    }
+
+    pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
+        let blob_prefetcher = Some(BlobPrefetcher::new(
+            self.data.blob_tbl_map.clone(),
+            self.blob_table_prefetch_size,
+            self.encryption_key.clone(),
+        ));
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.keyspace_prefix());
+        Iterator {
+            all_versions: true,
+            reversed,
+            read_ts: self.get_read_ts(WRITE_CF, None),
+            key,
+            val: table::Value::new(),
+            inner: self.new_delta_write_iterator(since_ts),
+            blob_prefetcher,
+            data,
+            range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -746,6 +778,30 @@ impl SnapAccessCore {
             iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
         }
         Box::new(AsyncMergeIterator::new(iters, false, false))
+    }
+
+    pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
+        self.check_sync(cf);
+
+        for mem_tbl in &self.data.mem_tbls {
+            if !mem_tbl.get_cf(cf).is_empty() {
+                f(TableRef::Memtable(mem_tbl));
+            }
+        }
+        for l0 in &self.data.l0_tbls {
+            if l0.get_cf(cf).is_some() {
+                f(TableRef::L0(l0))
+            }
+        }
+        let scf = self.data.get_cf(cf);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.len() == 0 {
+                continue;
+            }
+            for tbl in &*lh.tables {
+                f(TableRef::SsTable(tbl))
+            }
+        }
     }
 
     pub fn get_write_sequence(&self) -> u64 {
@@ -1054,6 +1110,8 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         };
 
         let mut rows = vec![];
@@ -1629,6 +1687,8 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
+    next_time: LocalHistogram,
+    seek_time: LocalHistogram,
 }
 
 impl Iterator {
@@ -1670,7 +1730,7 @@ impl Iterator {
 
     #[maybe_async::both]
     pub async fn next(&mut self) {
-        let _t = ENGINE_SEEK_DURATION.next.start_timer();
+        let timer = Instant::now();
 
         if self.all_versions
             && self.valid()
@@ -1682,6 +1742,9 @@ impl Iterator {
         }
         next!(self.inner).await;
         self.parse_item().await;
+
+        self.next_time
+            .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
     fn update_item(&mut self) {
@@ -1716,7 +1779,7 @@ impl Iterator {
     // direction. Behavior would be reversed is iterating backwards.
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
-        let _t = ENGINE_SEEK_DURATION.seek.start_timer();
+        let timer = Instant::now();
 
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind().await;
@@ -1724,6 +1787,9 @@ impl Iterator {
             self.inner.seek(InnerKey::from_outer_key(key)).await;
         }
         self.parse_item().await;
+
+        self.seek_time
+            .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
     // rewind would rewind the iterator cursor all the way to zero-th position,
@@ -1732,7 +1798,7 @@ impl Iterator {
     // with a seek().
     #[maybe_async::both]
     pub async fn rewind(&mut self) {
-        let _t = ENGINE_SEEK_DURATION.seek.start_timer();
+        let timer = Instant::now();
 
         self.inner.rewind().await;
         if self.inner.valid() {
@@ -1748,6 +1814,9 @@ impl Iterator {
             }
         }
         self.parse_item().await;
+
+        self.seek_time
+            .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
     pub fn set_all_versions(&mut self, all_versions: bool) {
@@ -1845,6 +1914,12 @@ impl Iterator {
             self.inner.key() >= self.data.inner_end()
         }
     }
+}
+
+pub enum TableRef<'a> {
+    Memtable(&'a CfTable),
+    L0(&'a L0Table),
+    SsTable(&'a SsTable),
 }
 
 /// To check that the key already exists or not.

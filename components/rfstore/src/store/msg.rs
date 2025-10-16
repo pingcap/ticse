@@ -15,7 +15,7 @@ use kvproto::{
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use raftstore::store::util::KeysInfoFormatter;
+use raftstore::store::{fsm::ChangeObserver, util::KeysInfoFormatter};
 use strum::{EnumCount, EnumVariantNames};
 use tikv_util::time::Instant;
 
@@ -51,6 +51,7 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
+    RaftlogFetched(crate::store::worker::FetchedLogs),
 }
 
 impl PeerMsg {
@@ -67,6 +68,16 @@ impl PeerMsg {
             PeerMsg::RaftCommand(cmd) => {
                 if cmd.request.has_custom_request() {
                     return cmd.request.get_custom_request().data.len();
+                }
+                0
+            }
+            PeerMsg::RaftlogFetched(res) => {
+                if let Ok(ents) = &res.logs.ents {
+                    let mut size = 0;
+                    for entry in ents.iter() {
+                        size += entry.data.len();
+                    }
+                    return size;
                 }
                 0
             }
@@ -89,6 +100,7 @@ impl PeerMsg {
             PeerMsg::PrepareCommitMergeResult(..) => 10,
             PeerMsg::PrepareTxnFileResult { .. } => 11,
             PeerMsg::Persisted(_) => 12,
+            PeerMsg::RaftlogFetched(_) => 13,
         }
     }
 }
@@ -128,6 +140,22 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
     },
     ResumeTxnFile(u64 /* commit index */),
+    Change {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    },
+}
+
+impl ApplyMsg {
+    pub fn estimated_size(&self) -> usize {
+        match self {
+            // Currently only MsgApply (potentially large) is
+            // considered.
+            ApplyMsg::Apply(m) => m.estimated_size(),
+            _ => 0,
+        }
+    }
 }
 
 pub enum StoreMsg {
@@ -371,6 +399,11 @@ impl MsgApply {
             bucket_meta: None,
         }
     }
+
+    pub fn estimated_size(&self) -> usize {
+        let entries_size: usize = self.entries.iter().map(|e| e.data.len()).sum();
+        entries_size
+    }
 }
 
 #[derive(Debug)]
@@ -545,7 +578,17 @@ impl fmt::Debug for Callback {
 /// messages to Raft groups to update some important internal status.
 #[derive(Debug)]
 pub enum SignificantMsg {
-    StoreUnreachable { store_id: u64 },
+    StoreUnreachable {
+        store_id: u64,
+    },
+    /// Capture changes of a region.
+    CaptureChange {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        callback: Callback,
+        can_apply: bool,
+    },
+    LeaderCallback(Callback),
 }
 
 /// Message that will be sent to a peer.
