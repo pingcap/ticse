@@ -7,6 +7,8 @@ use tantivy::{
 
 use super::iter::OrderedPkIterator;
 
+const INDEX_WRITER_HEAP_SIZE: usize = 50_000_000;
+
 /// Merge PK iterators and build doc_mapping for index merging.
 ///
 /// This function performs a multi-way merge of ordered PK iterators,
@@ -36,85 +38,103 @@ pub async fn merge_indexed_pk_iterators<T: OrderedPkIterator>(
     merge_iterators_async(iterators).await
 }
 
-/// Multi-way merge implementation that directly builds DocAddress vector.
-///
-/// This function merges multiple ordered iterators and constructs the final
-/// doc_mapping in a single pass, avoiding intermediate data structures.
+/// Iterator state wrapper for BinaryHeap-based k-way merge.
+struct IteratorState<T: OrderedPkIterator> {
+    iterator: T,
+    index_id: usize,
+    doc_id: u32,
+    pk_bytes: Vec<u8>,
+    version: u64,
+}
+
+impl<T: OrderedPkIterator> PartialEq for IteratorState<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.pk_bytes == other.pk_bytes && self.version == other.version
+    }
+}
+
+impl<T: OrderedPkIterator> Eq for IteratorState<T> {}
+
+impl<T: OrderedPkIterator> PartialOrd for IteratorState<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: OrderedPkIterator> Ord for IteratorState<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // BinaryHeap is max-heap, reverse comparison for min-heap behavior
+        // Sort by: ascending pk_bytes, then descending version
+        match other.pk_bytes.cmp(&self.pk_bytes) {
+            std::cmp::Ordering::Equal => self.version.cmp(&other.version),
+            other_cmp => other_cmp,
+        }
+    }
+}
+
+/// Multi-way merge implementation using BinaryHeap for O(m*log n) complexity.
 async fn merge_iterators_async<T: OrderedPkIterator>(
     iterators: impl IntoIterator<Item = T>,
 ) -> tantivy::Result<Vec<tantivy::DocAddress>> {
-    // Wrap each iterator with its metadata: (iterator, index_id, doc_id, current_item)
-    // where current_item is (pk_bytes, version)
-    let mut active_iterators: Vec<(T, usize, u32, (Vec<u8>, u64))> = Vec::new();
+    use std::collections::BinaryHeap;
 
-    // Initialize: get first item from each iterator
+    let mut heap = BinaryHeap::new();
+
+    // Initialize heap with first item from each iterator
     for (index_id, mut iterator) in iterators.into_iter().enumerate() {
-        // Get the first item, converting borrowed data to owned immediately
-        let first_item = {
-            let next_result = iterator
-                .next()
-                .await
-                .map_err(|e| TantivyError::InternalError(e.to_string()))?;
-
-            next_result.map(|(pk_bytes, version, _is_deleted)| {
-                (pk_bytes.to_vec(), version)
-            })
-        };
-
-        if let Some((pk_bytes_owned, version)) = first_item {
-            active_iterators.push((iterator, index_id, 0, (pk_bytes_owned, version)));
+        if let Some((pk_bytes, version)) = next_item(&mut iterator).await? {
+            heap.push(IteratorState {
+                iterator,
+                index_id,
+                doc_id: 0,
+                pk_bytes,
+                version,
+            });
         }
     }
 
-    // Pre-allocate doc_mapping with estimated capacity
-    let total_capacity = active_iterators.len() * 100;
-    let mut doc_mapping = Vec::with_capacity(total_capacity);
+    let mut doc_mapping = Vec::new();
 
-    // Multi-way merge using simple linear scan
-    while !active_iterators.is_empty() {
-        // Find the minimum element based on (pk_bytes, -version) ordering
-        let mut min_idx = 0;
-        for i in 1..active_iterators.len() {
-            let (_, _, _, (pk_bytes, version)) = &active_iterators[i];
-            let (_, _, _, (min_pk_bytes, min_version)) = &active_iterators[min_idx];
+    // K-way merge using BinaryHeap
+    while let Some(mut state) = heap.pop() {
+        doc_mapping.push(tantivy::DocAddress::new(
+            state.index_id as u32,
+            state.doc_id,
+        ));
 
-            // Sort by: ascending pk_bytes, then descending version
-            if pk_bytes < min_pk_bytes || (pk_bytes == min_pk_bytes && version > min_version) {
-                min_idx = i;
-            }
-        }
-
-        // Remove the minimum element and build DocAddress directly
-        let (mut iterator, index_id, doc_id, _) = active_iterators.remove(min_idx);
-
-        // Directly construct DocAddress: segment_id = index_id (since each index has 1 segment)
-        doc_mapping.push(tantivy::DocAddress::new(index_id as u32, doc_id));
-
-        // Try to get next item from the same iterator, converting borrowed data to owned immediately
-        let next_item = {
-            let next_result = iterator
-                .next()
-                .await
-                .map_err(|e| TantivyError::InternalError(e.to_string()))?;
-
-            next_result.map(|(pk_bytes, version, _is_deleted)| {
-                (pk_bytes.to_vec(), version)
-            })
-        };
-
-        if let Some((pk_bytes_owned, version)) = next_item {
-            active_iterators.push((iterator, index_id, doc_id + 1, (pk_bytes_owned, version)));
+        // Advance iterator and re-insert if not exhausted
+        if let Some((pk_bytes, version)) = next_item(&mut state.iterator).await? {
+            heap.push(IteratorState {
+                iterator: state.iterator,
+                index_id: state.index_id,
+                doc_id: state.doc_id + 1,
+                pk_bytes,
+                version,
+            });
         }
     }
 
     Ok(doc_mapping)
 }
 
-/// Merge multiple tantivy indexes into a single index with custom document ordering.
+/// Helper to get next item from iterator and convert to owned data.
+async fn next_item<T: OrderedPkIterator>(
+    iterator: &mut T,
+) -> tantivy::Result<Option<(Vec<u8>, u64)>> {
+    let next_result = iterator
+        .next()
+        .await
+        .map_err(|e| TantivyError::InternalError(e.to_string()))?;
+
+    Ok(next_result.map(|(pk_bytes, version, _is_deleted)| (pk_bytes.to_vec(), version)))
+}
+
+/// Merge multiple tantivy indexes into a single index with custom document
+/// ordering.
 ///
-/// This function takes a slice of tantivy Index references, merges them into a new
-/// index stored in the provided directory, and uses the provided doc_mapping to
-/// control the document ordering in the merged result.
+/// This function takes a slice of tantivy Index references, merges them into a
+/// new index stored in the provided directory, and uses the provided
+/// doc_mapping to control the document ordering in the merged result.
 ///
 /// # Parameters
 /// - `indexes`: Source indexes to merge (must have compatible schemas)
@@ -173,13 +193,18 @@ where
         doc_id_mapping::SegmentDocIdMapping, merger::IndexMerger as TantivyIndexMerger,
     };
 
-    let target_index = Index::create(directory.box_clone(), first_schema, indexes[0].settings().clone())?;
+    let target_index = Index::create(
+        directory.box_clone(),
+        first_schema,
+        indexes[0].settings().clone(),
+    )?;
     let target_segment = target_index.new_segment();
 
     // Create SegmentDocIdMapping for custom document ordering
-    // The third parameter (vec![None; ...]) represents the "alive sets" for each segment.
-    // None means all documents in the segment are alive (not deleted), which is correct
-    // for our use case since we're merging indexes without deletions.
+    // The third parameter (vec![None; ...]) represents the "alive sets" for each
+    // segment. None means all documents in the segment are alive (not deleted),
+    // which is correct for our use case since we're merging indexes without
+    // deletions.
     let segment_doc_id_mapping = SegmentDocIdMapping::new(
         doc_mapping,
         tantivy::indexer::doc_id_mapping::MappingType::Shuffled,
@@ -187,8 +212,9 @@ where
     );
 
     // Create IndexMerger with custom alive sets
-    // The last parameter (vec![None; ...]) specifies which documents are alive in each segment.
-    // None means all documents are alive, which is appropriate for merging without deletions.
+    // The last parameter (vec![None; ...]) specifies which documents are alive in
+    // each segment. None means all documents are alive, which is appropriate
+    // for merging without deletions.
     let merger = TantivyIndexMerger::open_with_custom_alive_set(
         target_index.schema(),
         target_index.settings().clone(),
@@ -209,7 +235,7 @@ where
     // segment available for search operations.
     {
         let mut index_writer: tantivy::IndexWriter<tantivy::schema::TantivyDocument> =
-            target_index.writer(50_000_000)?;
+            target_index.writer(INDEX_WRITER_HEAP_SIZE)?;
         index_writer.add_segment(segment_meta)?;
         index_writer.commit()?;
     }
@@ -247,7 +273,7 @@ mod tests {
         // Convert Vec<u8> to Bytes for efficient access
         let get_bytes = |key: &str| -> Result<Bytes> {
             if let Some(data) = tantivy_files.get(key) {
-                Ok(Bytes::from(data.clone()))
+                Ok(Bytes::copy_from_slice(data))
             } else {
                 if key == "json1" {
                     return Ok(Bytes::new());
@@ -334,7 +360,7 @@ mod tests {
 
         let indexes = [&index];
         let res = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, vec![]);
-        assert!(res.is_err());
+        res.unwrap_err();
 
         Ok(())
     }
@@ -425,7 +451,8 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
+        let mut index_merge =
+            merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
@@ -567,7 +594,8 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
+        let mut index_merge =
+            merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
@@ -693,7 +721,8 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
+        let mut index_merge =
+            merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
@@ -818,7 +847,8 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
+        let mut index_merge =
+            merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
