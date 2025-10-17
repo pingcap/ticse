@@ -2106,7 +2106,7 @@ impl PartitionTableWorkload {
         let agg_query = |use_tiflash: bool| {
             format!(
                 "SELECT {} 
-                COUNT(*) as cnt, 
+                COUNT(*) as cnt 
                 FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}`",
                 get_engine_hint(use_tiflash, PARTITION_TABLE_NAME)
             )
