@@ -2219,8 +2219,7 @@ impl PartitionTableWorkload {
                     info!("{} consistency verification passed", tag);
                 }
                 Err(err) => {
-                    // Don't panic here, just log the error for investigation
-                    error!("{} consistency verification failed: {}", tag, err);
+                    panic!("{} consistency verification failed: {}", tag, err);
                 }
             }
             tokio::time::sleep(Duration::from_secs(8)).await;
