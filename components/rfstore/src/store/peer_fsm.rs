@@ -36,7 +36,10 @@ use kvproto::{
 use protobuf::Message;
 use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
-use raftstore::store::util;
+use raftstore::store::{
+    fsm::{new_read_index_request, ChangeObserver},
+    util,
+};
 use rand::{thread_rng, Rng};
 use schema::schema::StorageClass;
 use strum::{EnumCount, VariantNames};
@@ -48,6 +51,7 @@ use tikv_util::{
     sys::thread::StdThreadBuildWrapper,
     time::{duration_to_sec, SlowTimer},
     trace, warn,
+    worker::Scheduler,
 };
 use txn_types::{Key, WriteBatchFlags};
 
@@ -61,6 +65,7 @@ use crate::{
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
+        peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
@@ -105,6 +110,7 @@ impl PeerFsm {
         cfg: &Config,
         engines: Engines,
         region: &metapb::Region,
+        read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<PeerFsm> {
         let meta_peer = match find_peer(region, store_id) {
             None => {
@@ -116,7 +122,7 @@ impl PeerFsm {
             }
             Some(peer) => peer.clone(),
         };
-        let peer = Peer::new(store_id, cfg, engines, region, meta_peer)?;
+        let peer = Peer::new(store_id, cfg, engines, region, meta_peer, read_scheduler)?;
         info!(
             "create peer";
             "region" => peer.tag(),
@@ -150,6 +156,7 @@ impl PeerFsm {
         region_id: u64,
         region_epoch: metapb::RegionEpoch,
         peer: metapb::Peer,
+        read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<PeerFsm> {
         // We will remove tombstone key when apply snapshot
 
@@ -158,7 +165,7 @@ impl PeerFsm {
         // Peer state key contains version, so that we have to set it to prevent
         // destroyed uninitialized peer from being created by raft msg again.
         region.set_region_epoch(region_epoch);
-        let peer = Peer::new(store_id, cfg, engines, &region, peer)?;
+        let peer = Peer::new(store_id, cfg, engines, &region, peer, read_scheduler)?;
         info!(
             "replicate peer";
             "region" => peer.tag(),
@@ -296,6 +303,9 @@ impl<'a> PeerMsgHandler<'a> {
                 } => {
                     self.on_prepared_txn_file(entry_index, peer_id);
                 }
+                PeerMsg::RaftlogFetched(fetched) => {
+                    self.on_raft_log_fetched(fetched.context, fetched.logs);
+                }
             }
             slow_log!(
                 T timer,
@@ -395,6 +405,65 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
     }
 
+    fn on_leader_callback(&mut self, cb: Callback) {
+        let msg = new_read_index_request(
+            self.region_id(),
+            self.region().get_region_epoch().clone(),
+            self.fsm.peer.peer.clone(),
+        );
+        self.propose_raft_command(msg, cb, None);
+    }
+
+    fn on_capture_change(
+        &mut self,
+        cmd: ChangeObserver,
+        region_epoch: RegionEpoch,
+        cb: Callback,
+        can_apply: bool,
+    ) {
+        if can_apply {
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
+                cmd,
+                region_epoch,
+                cb,
+            });
+            return;
+        }
+
+        let region_id = self.region_id();
+        fail_point!("raft_on_capture_change");
+        let mut msg =
+            new_read_index_request(region_id, region_epoch.clone(), self.fsm.peer.peer.clone());
+        // Allow to capture change even is in flashback state.
+        // TODO: add a test case for this kind of situation.
+        if self.region().is_in_flashback {
+            let mut flags = WriteBatchFlags::from_bits_check(msg.get_header().get_flags());
+            flags.insert(WriteBatchFlags::FLASHBACK);
+            msg.mut_header().set_flags(flags.bits());
+        }
+        let raft_router = self.ctx.global.router.clone();
+        self.propose_raft_command(
+            msg,
+            Callback::Read(Box::new(move |resp| {
+                // Return the error
+                if resp.response.get_header().has_error() {
+                    cb.invoke_read(resp);
+                    return;
+                }
+                raft_router.significant_send(
+                    region_id,
+                    SignificantMsg::CaptureChange {
+                        cmd,
+                        region_epoch,
+                        callback: cb,
+                        can_apply: true,
+                    },
+                );
+            })),
+            None,
+        );
+    }
+
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
         match msg {
             SignificantMsg::StoreUnreachable { store_id } => {
@@ -403,6 +472,15 @@ impl<'a> PeerMsgHandler<'a> {
                         self.fsm.peer.raft_group.report_unreachable(peer_id);
                     }
                 }
+            }
+            SignificantMsg::CaptureChange {
+                cmd,
+                region_epoch,
+                callback,
+                can_apply,
+            } => self.on_capture_change(cmd, region_epoch, callback, can_apply),
+            SignificantMsg::LeaderCallback(cb) => {
+                self.on_leader_callback(cb);
             }
         }
     }
@@ -2002,6 +2080,44 @@ impl<'a> PeerMsgHandler<'a> {
             .apply_msgs
             .msgs
             .push(ApplyMsg::ResumeTxnFile(entry_index));
+    }
+
+    /// Handle completion of async raft log fetch, similar to raftstore's
+    /// implementation
+    pub(crate) fn on_raft_log_fetched(
+        &mut self,
+        context: GetEntriesContext,
+        res: Box<RaftlogFetchResult>,
+    ) {
+        let low = res.low;
+
+        // If the peer is not the leader anymore or is being destroyed, ignore the
+        // result.
+        if !self.peer.is_leader() || self.peer.pending_remove {
+            self.peer.mut_store().clean_async_fetch_res(low);
+            return;
+        }
+
+        if self.peer.term() != res.term {
+            // term has changed, the result may be not correct.
+            self.peer.mut_store().clean_async_fetch_res(low);
+            return;
+        }
+
+        // Update async fetch result
+        self.peer.mut_store().update_async_fetch_res(low, Some(res));
+
+        // Notify the raft group that entries have been fetched
+        self.peer.raft_group.on_entries_fetched(context);
+
+        // Clean the async fetch result immediately after use to free memory
+        self.peer.mut_store().clean_async_fetch_res(low);
+
+        info!(
+            "{} async raft log fetch completed and processed",
+            self.peer.tag();
+            "low" => low,
+        );
     }
 
     pub(crate) fn update_max_lag_metrics(&mut self) {

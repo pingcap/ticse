@@ -5,6 +5,7 @@ use rand::Rng;
 use security::SecurityConfig;
 
 mod gc;
+mod test_async_fetch;
 mod test_async_io;
 mod test_compaction;
 mod test_load_data;
@@ -14,6 +15,8 @@ mod test_rfengine;
 mod test_split_region;
 mod test_transaction;
 mod test_trim_over_bound;
+
+mod test_local_file_gc;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use tidb_query_datatype::codec::table;

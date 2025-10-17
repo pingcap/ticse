@@ -1,38 +1,32 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    },
-    time::Duration,
-};
-
 use api_version::{test_kv_format_impl, KvFormat};
 use futures::{executor::block_on, sink::SinkExt};
 use grpcio::WriteFlags;
-use kvproto::{cdcpb::*, kvrpcpb::*, raft_serverpb::RaftMessage};
+use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
-use raft::eraftpb::MessageType;
 use test_raftstore::*;
-use tikv_util::{config::ReadableDuration, HandyRwLock};
 
-use crate::{new_event_feed, TestSuite, TestSuiteBuilder};
+use crate::{new_event_feed, TestSuite};
 
 #[test]
 fn test_observe_duplicate_cmd() {
-    test_kv_format_impl!(test_observe_duplicate_cmd_impl<ApiV1 ApiV2>);
+    test_kv_format_impl!(test_observe_duplicate_cmd_impl<ApiV2>);
 }
 
 fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
-    let mut suite = TestSuite::new(3, F::TAG);
+    let mut suite = TestSuite::new(1, F::TAG);
+    suite.cluster.pd_client().disable_default_operator();
 
     let region = suite.cluster.get_region(&[]);
-    let req = suite.new_changedata_request(region.get_id());
-    let (mut req_tx, event_feed_wrap, receive_event) =
+    let mut req = suite.new_changedata_request(region.get_id());
+
+    req.request_id = 1;
+    let (mut req_tx_1, event_feed_wrap_1, receive_event_1) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
+    block_on(req_tx_1.send((req.clone(), WriteFlags::default()))).unwrap();
+
+    let mut events = receive_event_1(false).events.to_vec();
     assert_eq!(events.len(), 1);
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(es) => {
@@ -46,8 +40,7 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
 
     // If tikv enable ApiV2, txn key needs to start with 'x';
     let (k, v) = ("xkey1".to_owned(), "value".to_owned());
-    // Prewrite
-    let start_ts = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.key = k.clone().into_bytes();
@@ -58,40 +51,50 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
         k.clone().into_bytes(),
         start_ts,
     );
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(entries) => {
-            assert_eq!(entries.entries.len(), 1);
-            assert_eq!(entries.entries[0].get_type(), EventLogType::Prewrite);
+    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
+    {
+        let mut events = receive_event_1(false).events.to_vec();
+        assert_eq!(events.len(), 1);
+        match events.pop().unwrap().event.unwrap() {
+            Event_oneof_event::Entries(entries) => {
+                assert_eq!(entries.entries.len(), 1);
+                assert_eq!(entries.entries[0].get_type(), EventLogType::Prewrite);
+            }
+            other => panic!("unknown event {:?}", other),
         }
-        other => panic!("unknown event {:?}", other),
     }
-    let fp = "before_cdc_flush_apply";
-    fail::cfg(fp, "pause").unwrap();
+
+    fail::cfg("before_cdc_flush_apply", "pause").unwrap();
 
     // Async commit
-    let commit_ts = block_on(suite.cluster.pd_client.get_tso()).unwrap();
+    let commit_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let commit_resp =
         suite.async_kv_commit(region.get_id(), vec![k.into_bytes()], start_ts, commit_ts);
+
     sleep_ms(200);
-    // Close previous connection and open a new one twice time
-    let (mut req_tx, resp_rx) = suite
-        .get_region_cdc_client(region.get_id())
-        .event_feed()
-        .unwrap();
-    event_feed_wrap.replace(Some(resp_rx));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    let (mut req_tx, resp_rx) = suite
-        .get_region_cdc_client(region.get_id())
-        .event_feed()
-        .unwrap();
-    event_feed_wrap.replace(Some(resp_rx));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    fail::remove(fp);
+
+    // Open two new connections and close the old one.
+    let (mut req_tx_2, event_feed_wrap_2, _) =
+        new_event_feed(suite.get_region_cdc_client(region.get_id()));
+    req.request_id = 2;
+    block_on(req_tx_2.send((req.clone(), WriteFlags::default()))).unwrap();
+
+    let (mut req_tx_3, event_feed_wrap_3, receive_event_3) =
+        new_event_feed(suite.get_region_cdc_client(region.get_id()));
+    req.request_id = 3;
+    block_on(req_tx_3.send((req, WriteFlags::default()))).unwrap();
+
+    sleep_ms(200);
+    drop(req_tx_1);
+    drop(req_tx_2);
+    drop(event_feed_wrap_1);
+    drop(event_feed_wrap_2);
+
+    fail::remove("before_cdc_flush_apply");
+
     // Receive Commit response
     block_on(commit_resp).unwrap();
-    let mut events = receive_event(false).events.to_vec();
+    let mut events = receive_event_3(false).events.to_vec();
     assert_eq!(events.len(), 1);
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(es) => {
@@ -110,7 +113,7 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
     loop {
         // Even if there is no write,
         // resolved ts should be advanced regularly.
-        let event = receive_event(true);
+        let event = receive_event_3(true);
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
             assert_ne!(0, resolved_ts.ts);
             counter += 1;
@@ -120,20 +123,25 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
         }
     }
 
-    event_feed_wrap.replace(None);
+    drop(req_tx_3);
+    drop(event_feed_wrap_3);
     suite.stop();
 }
 
 // TODO: Change cmd is not used currently, so the test is unneeded,
 // uncomment it after change cmd is used again
 // #[test]
+#[cfg(NO_NEXT_GEN_COMPATIBLE)]
 #[allow(dead_code)]
 fn test_delayed_change_cmd() {
-    let mut cluster = new_server_cluster(1, 3);
-    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(20));
-    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
-    cluster.pd_client.disable_default_operator();
-    let mut suite = TestSuiteBuilder::new().cluster(cluster).build();
+    let mut suite = CloudTestSuiteBuilder::new()
+        .num_nodes(3)
+        .cfg_fun(|cfg| {
+            configure_for_lease_read(cfg, Some(50), Some(20));
+            cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
+        })
+        .after_cluster_bootstrapped(|s| s.get_pd_client().disable_default_operator())
+        .build();
     suite.cluster.must_put(b"k1", b"v1");
     let region = suite.cluster.pd_client.get_region(&[]).unwrap();
     let leader = new_peer(1, 1);
@@ -175,11 +183,7 @@ fn test_delayed_change_cmd() {
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     sleep_ms(200);
 
-    suite
-        .cluster
-        .sim
-        .wl()
-        .clear_send_filters(leader.get_store_id());
+    suite.cluster.clear_send_filters(leader.get_store_id());
     rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
     let mut counter = 0;

@@ -554,17 +554,6 @@ pub enum Error {
     NoSuchKey(String),
     #[error("hyper error {0}")]
     Hyper(String),
-    #[error("aws sdk error {0}")]
-    AwsSdk(String),
-}
-
-impl<E> From<aws_sdk_s3::error::SdkError<E>> for Error
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    fn from(err: aws_sdk_s3::error::SdkError<E>) -> Self {
-        Error::AwsSdk(err.to_string())
-    }
 }
 
 impl From<io::Error> for Error {
@@ -585,6 +574,26 @@ impl<E: Debug> From<rusoto_core::RusotoError<E>> for Error {
     fn from(err: rusoto_core::RusotoError<E>) -> Self {
         Error::S3(format!("{:?}", err))
     }
+}
+
+pub trait ReservableWriter: std::io::Write {
+    fn reserve_capacity(&mut self, additional: u64);
+}
+
+impl ReservableWriter for Vec<u8> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for bytes::buf::Writer<bytes::BytesMut> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.get_mut().reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for std::fs::File {
+    fn reserve_capacity(&mut self, _additional: u64) {}
 }
 
 #[cfg(test)]
