@@ -673,10 +673,10 @@ impl MergedEngine {
 
             let Some(region_state) = rfstore::store::load_last_peer_state(merged_raft, peer_id)
             else {
+                // The region is destroyed.
                 let states = merged_raft.get_peer_all_states(peer_id, false);
-                warn!("{} recover_from_merged_raft_engine: no peer state", tag;
+                info!("{} recover_from_merged_raft_engine: no peer state, skip", tag;
                         "peer" => peer_id, "states" => ?states);
-                debug_assert!(false);
                 continue;
             };
             let region_version = region_state.get_region().get_region_epoch().get_version();

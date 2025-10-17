@@ -101,8 +101,7 @@ pub mod local_provider {
         cdc_bin_path: String,
         tidb_bin_path: String,
         base_port: u16,
-        // E.g., "info", "debug". Currently, for "rep-cdc" only.
-        log_level: String,
+        log_level: String, // E.g., "info", "debug".
 
         pub pd_child: Option<Child>,
         pub cdc_child: Option<Child>,
