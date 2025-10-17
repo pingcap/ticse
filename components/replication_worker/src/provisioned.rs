@@ -158,6 +158,7 @@ pub mod local_provider {
             cmd.arg("--name=pd")
                 .arg(format!("--data-dir={}", data_dir.display()))
                 .arg(format!("--log-file={}", log_file.display()))
+                .arg(format!("--log-level={}", &self.log_level))
                 .arg(format!("--client-urls={}", self.pd_client_url()))
                 .arg(format!("--peer-urls={}", self.local_pd_peer_url()))
                 .arg(format!("--initial-cluster={}", initial_cluster))

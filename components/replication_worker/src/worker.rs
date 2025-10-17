@@ -340,8 +340,10 @@ impl ReplicationWorker {
             let has_msg = res.is_ok();
             match res {
                 Ok(msg) => {
+                    try_force_stop!(self);
                     self.handle_msg(msg);
                     while let Ok(msg) = self.rx.try_recv() {
+                        try_force_stop!(self);
                         self.handle_msg(msg);
                     }
                 }
@@ -373,7 +375,6 @@ impl ReplicationWorker {
     }
 
     fn handle_msg(&mut self, msg: CdcMsg) {
-        try_force_stop!(self);
         match msg {
             CdcMsg::AddKeyspace {
                 keyspace_id,
