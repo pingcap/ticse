@@ -7,52 +7,20 @@ use tantivy::{
 
 use super::iter::OrderedPkIterator;
 
-/// Adapter that wraps any OrderedPkIterator and adds index_id for merging
-pub struct IndexedPkIterator<T: OrderedPkIterator> {
-    inner: T,
-    index_id: usize,
-    doc_id: u32,
-}
-
-impl<T: OrderedPkIterator> IndexedPkIterator<T> {
-    pub fn new(inner: T, index_id: usize) -> Self {
-        Self {
-            inner,
-            index_id,
-            doc_id: 0,
-        }
-    }
-
-    /// Get the next item: (pk_bytes, version, index_id, doc_id)
-    pub async fn next(&mut self) -> anyhow::Result<Option<(Vec<u8>, u64, usize, u32)>> {
-        if let Some((pk_bytes, version, _is_deleted)) = self.inner.next().await? {
-            let result = (pk_bytes.to_vec(), version, self.index_id, self.doc_id);
-            self.doc_id += 1;
-            Ok(Some(result))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn index_id(&self) -> usize {
-        self.index_id
-    }
-}
-
-/// Merge PK iterators and build doc_mapping (async version)
-/// Supports version sorting: ascending primary key, descending version
+/// Merge PK iterators and build doc_mapping for index merging.
 ///
-/// This function works with any collection of OrderedPkIterator implementations
-/// (like PackedFileLpPkIterator) and only returns
-/// the doc_mapping needed for index merging.
+/// This function performs a multi-way merge of ordered PK iterators,
+/// supporting version sorting: ascending primary key, descending version.
 ///
-/// NOTE: this function is for merging Index between FTS index files.
+/// Returns a Vec<DocAddress> that maps the new merged document order
+/// to the original (segment_id, doc_id) pairs.
+///
+/// NOTE: This function is designed for merging FTS index files.
 pub async fn merge_indexed_pk_iterators<T: OrderedPkIterator>(
-    iterators: Vec<T>,
+    iterators: impl IntoIterator<Item = T>,
     indexes: &[&Index],
 ) -> tantivy::Result<Vec<tantivy::DocAddress>> {
     // Validate that each index has exactly one segment
-    let mut segments_per_index = Vec::new();
     for (i, index) in indexes.iter().enumerate() {
         let segment_ids = index.searchable_segment_ids()?;
         if segment_ids.len() != 1 {
@@ -62,257 +30,203 @@ pub async fn merge_indexed_pk_iterators<T: OrderedPkIterator>(
                 segment_ids.len()
             )));
         }
-        segments_per_index.push(segment_ids.len());
     }
 
-    // Wrap each iterator with IndexedPkIterator to add index_id tracking
-    let indexed_iterators: Vec<IndexedPkIterator<T>> = iterators
-        .into_iter()
-        .enumerate()
-        .map(|(index_id, iter)| IndexedPkIterator::new(iter, index_id))
-        .collect();
-
-    // Perform the merge and build doc_mapping directly
-    merge_iterators_async(indexed_iterators, &segments_per_index).await
+    // Perform multi-way merge and build doc_mapping directly
+    merge_iterators_async(iterators).await
 }
 
-/// Multi-way merge for IndexedPkIterator types
-/// This function merges iterators and builds doc_mapping directly
+/// Multi-way merge implementation that directly builds DocAddress vector.
+///
+/// This function merges multiple ordered iterators and constructs the final
+/// doc_mapping in a single pass, avoiding intermediate data structures.
 async fn merge_iterators_async<T: OrderedPkIterator>(
-    iterators: Vec<IndexedPkIterator<T>>,
-    segments_per_index: &[usize],
+    iterators: impl IntoIterator<Item = T>,
 ) -> tantivy::Result<Vec<tantivy::DocAddress>> {
-    // Estimate total capacity for better memory allocation
-    let total_capacity: usize = iterators.len() * 100; // Conservative estimate
-    let mut merged_entries = Vec::with_capacity(total_capacity);
+    // Wrap each iterator with its metadata: (iterator, index_id, doc_id, current_item)
+    // where current_item is (pk_bytes, version)
+    let mut active_iterators: Vec<(T, usize, u32, (Vec<u8>, u64))> = Vec::new();
 
-    // Initialize with first element from each non-empty iterator
-    let mut active_iterators: Vec<(IndexedPkIterator<T>, (Vec<u8>, u64, usize, u32))> = Vec::new();
+    // Initialize: get first item from each iterator
+    for (index_id, mut iterator) in iterators.into_iter().enumerate() {
+        // Get the first item, converting borrowed data to owned immediately
+        let first_item = {
+            let next_result = iterator
+                .next()
+                .await
+                .map_err(|e| TantivyError::InternalError(e.to_string()))?;
 
-    for mut iterator in iterators {
-        if let Some(first_item) = iterator
-            .next()
-            .await
-            .map_err(|e| TantivyError::InternalError(e.to_string()))?
-        {
-            active_iterators.push((iterator, first_item));
+            next_result.map(|(pk_bytes, version, _is_deleted)| {
+                (pk_bytes.to_vec(), version)
+            })
+        };
+
+        if let Some((pk_bytes_owned, version)) = first_item {
+            active_iterators.push((iterator, index_id, 0, (pk_bytes_owned, version)));
         }
     }
 
+    // Pre-allocate doc_mapping with estimated capacity
+    let total_capacity = active_iterators.len() * 100;
+    let mut doc_mapping = Vec::with_capacity(total_capacity);
+
     // Multi-way merge using simple linear scan
     while !active_iterators.is_empty() {
-        // Find the minimum element
+        // Find the minimum element based on (pk_bytes, -version) ordering
         let mut min_idx = 0;
-        for (i, (_, (pk_bytes, version, ..))) in active_iterators.iter().enumerate().skip(1) {
-            let (_, (min_pk_bytes, min_version, ..)) = &active_iterators[min_idx];
+        for i in 1..active_iterators.len() {
+            let (_, _, _, (pk_bytes, version)) = &active_iterators[i];
+            let (_, _, _, (min_pk_bytes, min_version)) = &active_iterators[min_idx];
+
+            // Sort by: ascending pk_bytes, then descending version
             if pk_bytes < min_pk_bytes || (pk_bytes == min_pk_bytes && version > min_version) {
                 min_idx = i;
             }
         }
 
-        // Remove the minimum element and add to result
-        let (mut iterator, (_, _, index_id, doc_id)) = active_iterators.remove(min_idx);
-        merged_entries.push((index_id, doc_id));
+        // Remove the minimum element and build DocAddress directly
+        let (mut iterator, index_id, doc_id, _) = active_iterators.remove(min_idx);
 
-        // Try to get next item from the same iterator
-        if let Some(next_item) = iterator
-            .next()
-            .await
-            .map_err(|e| TantivyError::InternalError(e.to_string()))?
-        {
-            active_iterators.push((iterator, next_item));
+        // Directly construct DocAddress: segment_id = index_id (since each index has 1 segment)
+        doc_mapping.push(tantivy::DocAddress::new(index_id as u32, doc_id));
+
+        // Try to get next item from the same iterator, converting borrowed data to owned immediately
+        let next_item = {
+            let next_result = iterator
+                .next()
+                .await
+                .map_err(|e| TantivyError::InternalError(e.to_string()))?;
+
+            next_result.map(|(pk_bytes, version, _is_deleted)| {
+                (pk_bytes.to_vec(), version)
+            })
+        };
+
+        if let Some((pk_bytes_owned, version)) = next_item {
+            active_iterators.push((iterator, index_id, doc_id + 1, (pk_bytes_owned, version)));
         }
-    }
-
-    // Build doc_mapping directly from merged entries
-    build_doc_mapping_from_entries(&merged_entries, segments_per_index)
-}
-
-/// Build doc_mapping from merged entries
-fn build_doc_mapping_from_entries(
-    merged_entries: &[(usize, u32)], // (index_id, doc_id)
-    segments_per_index: &[usize],
-) -> tantivy::Result<Vec<tantivy::DocAddress>> {
-    // Calculate segment offsets
-    let mut segment_offsets = Vec::with_capacity(segments_per_index.len());
-    let mut offset = 0u32;
-    for &segment_count in segments_per_index {
-        segment_offsets.push(offset);
-        offset += segment_count as u32;
-    }
-
-    // Build DocAddress with pre-allocated capacity
-    let mut doc_mapping = Vec::with_capacity(merged_entries.len());
-    for &(index_id, doc_id) in merged_entries {
-        let segment_offset = segment_offsets[index_id];
-        doc_mapping.push(tantivy::DocAddress::new(segment_offset, doc_id));
     }
 
     Ok(doc_mapping)
 }
 
-pub struct FtsIndexMerger<'a, D> {
-    indexes: &'a [&'a Index],
+/// Merge multiple tantivy indexes into a single index with custom document ordering.
+///
+/// This function takes a slice of tantivy Index references, merges them into a new
+/// index stored in the provided directory, and uses the provided doc_mapping to
+/// control the document ordering in the merged result.
+///
+/// # Parameters
+/// - `indexes`: Source indexes to merge (must have compatible schemas)
+/// - `directory`: Target directory for the merged index
+/// - `doc_mapping`: Custom document ordering mapping
+///
+/// # Returns
+/// The merged tantivy Index with a single segment containing all documents
+/// in the order specified by doc_mapping.
+pub fn merge_indexes<D>(
+    indexes: &[&Index],
     directory: D,
-}
-
-impl<'a, D> FtsIndexMerger<'a, D>
+    doc_mapping: Vec<tantivy::DocAddress>,
+) -> tantivy::Result<Index>
 where
     D: Directory + DirectoryClone,
 {
-    /// Create a new FtsIndexMerger (simplified version)
-    pub fn new(indexes: &'a [&'a Index], directory: D) -> tantivy::Result<Self> {
-        if indexes.is_empty() {
+    // Validate inputs
+    if indexes.is_empty() {
+        return Err(TantivyError::InternalError(
+            "Cannot merge with no indexes".into(),
+        ));
+    }
+
+    if indexes.len() == 1 {
+        return Err(TantivyError::InternalError(
+            "Expected 2 or more indexes, but got 1 index".into(),
+        ));
+    }
+
+    // Verify schema compatibility
+    let first_schema = indexes[0].schema();
+    for index in &indexes[1..] {
+        if index.schema() != first_schema {
             return Err(TantivyError::InternalError(
-                "Cannot create merger with no indexes".into(),
+                "Cannot merge indices with different schemas".into(),
             ));
         }
-
-        if indexes.len() == 1 {
-            return Err(TantivyError::InternalError(
-                "Expected 2 or more indexes, but got 1 index in merge process".into(),
-            ));
-        }
-
-        Ok(Self { indexes, directory })
     }
 
-    /// Merge the indexes using externally provided doc_mapping
-    pub fn merge_with_doc_mapping(
-        self,
-        doc_mapping: Vec<tantivy::DocAddress>,
-    ) -> tantivy::Result<Index> {
-        // Step 1: Verifying schema compatibility
-        Self::verify_schema_compatibility(self.indexes)?;
-
-        // Step 2: Collect all segments
-        let (all_segments, _) = Self::collect_segments(self.indexes)?;
-
-        if all_segments.is_empty() {
-            return Err(TantivyError::InternalError(
-                "No segments have been found to merge".into(),
-            ));
-        }
-
-        // Step 3: Use externally provided doc_mapping to perform the merge directly
-        let merged_index =
-            Self::perform_merge(self.indexes, &self.directory, &all_segments, doc_mapping)?;
-
-        // Step 4: Verify the results
-        Self::verify_single_segment(&merged_index)?;
-
-        Ok(merged_index)
+    // Collect all segments
+    let mut all_segments = Vec::new();
+    for index in indexes {
+        let segments = index.searchable_segments()?;
+        all_segments.extend(segments);
     }
 
-    /// Verify that all indices have compatible schemas
-    fn verify_schema_compatibility(indexes: &[&Index]) -> tantivy::Result<()> {
-        let first_schema = indexes[0].schema();
-        for index in &indexes[1..] {
-            if index.schema() != first_schema {
-                return Err(TantivyError::InternalError(
-                    "Cannot merge indices with different schemas".into(),
-                ));
-            }
-        }
-        Ok(())
+    if all_segments.is_empty() {
+        return Err(TantivyError::InternalError(
+            "No segments found to merge".into(),
+        ));
     }
 
-    /// Collect all searchable segments from all indices
-    fn collect_segments(
-        indexes: &[&Index],
-    ) -> tantivy::Result<(Vec<tantivy::Segment>, Vec<usize>)> {
-        let mut all_segments = Vec::new();
-        let mut segments_per_index = Vec::with_capacity(indexes.len());
+    // Perform the merge
+    use tantivy::indexer::{
+        doc_id_mapping::SegmentDocIdMapping, merger::IndexMerger as TantivyIndexMerger,
+    };
 
-        // First pass: collect segment counts to pre-allocate
-        let mut total_segments = 0;
-        for index in indexes {
-            let segment_ids = index.searchable_segment_ids()?;
-            let segment_count = segment_ids.len();
-            segments_per_index.push(segment_count);
-            total_segments += segment_count;
-        }
+    let target_index = Index::create(directory.box_clone(), first_schema, indexes[0].settings().clone())?;
+    let target_segment = target_index.new_segment();
 
-        // Pre-allocate with exact capacity
-        all_segments.reserve_exact(total_segments);
+    // Create SegmentDocIdMapping for custom document ordering
+    // The third parameter (vec![None; ...]) represents the "alive sets" for each segment.
+    // None means all documents in the segment are alive (not deleted), which is correct
+    // for our use case since we're merging indexes without deletions.
+    let segment_doc_id_mapping = SegmentDocIdMapping::new(
+        doc_mapping,
+        tantivy::indexer::doc_id_mapping::MappingType::Shuffled,
+        vec![None; all_segments.len()], // All documents are alive
+    );
 
-        // Second pass: collect actual segments
-        for index in indexes {
-            let segments = index.searchable_segments()?;
-            all_segments.extend(segments);
-        }
+    // Create IndexMerger with custom alive sets
+    // The last parameter (vec![None; ...]) specifies which documents are alive in each segment.
+    // None means all documents are alive, which is appropriate for merging without deletions.
+    let merger = TantivyIndexMerger::open_with_custom_alive_set(
+        target_index.schema(),
+        target_index.settings().clone(),
+        &all_segments,
+        vec![None; all_segments.len()], // All documents are alive
+    )?;
 
-        Ok((all_segments, segments_per_index))
+    // Create SegmentSerializer and perform the merge
+    let segment_serializer =
+        tantivy::indexer::SegmentSerializer::for_segment(target_segment.clone(), true)?;
+    let num_docs = merger.write_with_custom_mapping(segment_serializer, segment_doc_id_mapping)?;
+
+    // Register the new segment with the index metadata
+    let segment_meta = target_index.new_segment_meta(target_segment.id(), num_docs);
+
+    // Add the segment to the index and commit to make it searchable
+    // This step is necessary to update the index metadata and make the merged
+    // segment available for search operations.
+    {
+        let mut index_writer: tantivy::IndexWriter<tantivy::schema::TantivyDocument> =
+            target_index.writer(50_000_000)?;
+        index_writer.add_segment(segment_meta)?;
+        index_writer.commit()?;
     }
 
-    /// Perform the actual index merge with custom document mapping
-    fn perform_merge(
-        indexes: &[&Index],
-        directory: &D,
-        all_segments: &[tantivy::Segment],
-        doc_mapping: Vec<tantivy::DocAddress>,
-    ) -> tantivy::Result<Index> {
-        use tantivy::indexer::{
-            doc_id_mapping::SegmentDocIdMapping, merger::IndexMerger as TantivyIndexMerger,
-        };
+    // Verify the merged index has exactly one segment
+    let reader = target_index.reader()?;
+    let searcher = reader.searcher();
+    let segment_count = searcher.segment_readers().len();
 
-        let first_schema = indexes[0].schema();
-        let first_settings = indexes[0].settings().clone();
-        let target_index = Index::create(directory.box_clone(), first_schema, first_settings)?;
-        let target_segment = target_index.new_segment();
-
-        // Create SegmentDocIdMapping for the merge
-        let segment_doc_id_mapping = SegmentDocIdMapping::new(
-            doc_mapping,
-            tantivy::indexer::doc_id_mapping::MappingType::Shuffled,
-            vec![None; all_segments.len()],
-        );
-
-        // Create IndexMerger for merging with custom document ordering
-        let merger = TantivyIndexMerger::open_with_custom_alive_set(
-            target_index.schema(),
-            target_index.settings().clone(),
-            all_segments,
-            vec![None; all_segments.len()],
-        )?;
-
-        // Create SegmentSerializer for the target segment
-        let segment_serializer =
-            tantivy::indexer::SegmentSerializer::for_segment(target_segment.clone(), true)?;
-
-        // Perform the actual merge with custom document ordering
-        let num_docs =
-            merger.write_with_custom_mapping(segment_serializer, segment_doc_id_mapping)?;
-
-        // Update the index metadata with the new segment
-        let segment_meta = target_index.new_segment_meta(target_segment.id(), num_docs);
-
-        // Add the segment to the index so it becomes searchable
-        {
-            let mut index_writer: tantivy::IndexWriter<tantivy::schema::TantivyDocument> =
-                target_index.writer(50_000_000)?;
-            index_writer.add_segment(segment_meta)?;
-            index_writer.commit()?;
-        }
-
-        Ok(target_index)
+    if segment_count != 1 {
+        return Err(TantivyError::InternalError(format!(
+            "Merged index should have exactly 1 segment, but got {}",
+            segment_count
+        )));
     }
 
-    /// Verify the merged index has exactly one segment
-    fn verify_single_segment(index: &Index) -> tantivy::Result<()> {
-        let reader = index.reader()?;
-        let searcher = reader.searcher();
-        let segment_count = searcher.segment_readers().len();
-
-        if segment_count != 1 {
-            return Err(TantivyError::InternalError(format!(
-                "Merged index should have exactly 1 segment, but got {}. This violates the constraint.",
-                segment_count
-            )));
-        }
-
-        Ok(())
-    }
+    Ok(target_index)
 }
 
 #[cfg(test)]
@@ -419,7 +333,7 @@ mod tests {
         let index = tantivy::Index::open(bytes_dir)?;
 
         let indexes = [&index];
-        let res = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?);
+        let res = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, vec![]);
         assert!(res.is_err());
 
         Ok(())
@@ -511,8 +425,7 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
-        let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
+        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
@@ -654,8 +567,7 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
-        let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
+        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
@@ -781,8 +693,7 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
-        let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
+        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
@@ -907,8 +818,7 @@ mod tests {
         let indexes = [&index1, &index2];
         let doc_mapping = merge_indexed_pk_iterators(vec![iter1, iter2], &indexes).await?;
 
-        let merger = FtsIndexMerger::new(&indexes, MmapDirectory::create_from_tempdir()?)?;
-        let mut index_merge = merger.merge_with_doc_mapping(doc_mapping)?;
+        let mut index_merge = merge_indexes(&indexes, MmapDirectory::create_from_tempdir()?, doc_mapping)?;
         index_merge.set_tokenizers(tokenizer.clone());
 
         let reader_merge = index_merge.reader()?;
