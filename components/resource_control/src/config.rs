@@ -25,6 +25,7 @@ pub struct Config {
     pub smoothing_factor: f64,
     pub active_quota_ratio: f64,
     pub min_quota_ratio: f64,
+    pub uniformity_score: f64,
     pub severity_stressed_factor: f64,
     pub severity_critical_factor: f64,
     pub severity_exhausted_factor: f64,
@@ -58,6 +59,7 @@ impl Default for Config {
             smoothing_factor: 0.9,
             active_quota_ratio: 0.8,
             min_quota_ratio: 0.01,
+            uniformity_score: 0.5,
             severity_stressed_factor: 1.0,
             severity_critical_factor: 1.0,
             severity_exhausted_factor: 1.0,
@@ -100,6 +102,9 @@ impl Config {
         }
         if self.min_quota_ratio <= 0.0 || self.min_quota_ratio >= 1.0 {
             return Err("min-quota-ratio must be a float in the range (0.0, 1.0).".into());
+        }
+        if self.uniformity_score <= 0.0 || self.uniformity_score >= 1.0 {
+            return Err("uniformity-score must be a float in the range (0.0, 1.0).".into());
         }
         if self.severity_threshold_stressed <= 0.0
             || self.severity_threshold_stressed >= self.severity_threshold_critical

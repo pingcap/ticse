@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use tikv_util::{error, sys::thread::Pid};
 
-use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
+use crate::{resource::DiskType, CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
 
 pub struct ThreadCollector {
     process_id: Pid,
@@ -120,7 +120,10 @@ impl ResourceCollector {
         }
         let used_bytes = self.disk.collect_used_bytes();
         let event = ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Disk { used_bytes },
+            resource: Resource::Disk {
+                disk_type: DiskType::Space,
+                bytes: used_bytes,
+            },
             scope: Scope::Global,
             severity: Severity::Normal,
         });

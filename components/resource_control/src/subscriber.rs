@@ -8,7 +8,7 @@ use std::{
 use tikv_util::{info, sys::SysQuota};
 
 use crate::{
-    usage::{KeyspaceInstantUsages, Usages},
+    usage::{InstantUsages, InstantUsagesSnapshot, KeyspaceInstantUsages, Usages},
     Config, ReadLimiter, ResourceEvent, Severity, SeverityThreshold, TransferLeaderLimiter,
     ACTIVE_KEYSPACE_READ_BYTES,
 };
@@ -106,10 +106,20 @@ impl ReadSubscriberData {
                 let mut keyspace_usages = usages
                     .usages
                     .iter()
-                    .map(|(keyspace_id, usages)| (*keyspace_id, usages.bytes(), usages.qps()))
+                    .map(|(keyspace_id, usages)| {
+                        let uniformity_score =
+                            if let Some(buckets) = usages.split_usages_into_buckets(10) {
+                                let bucket_score = |usages: &InstantUsages| usages.bytes() as f64;
+                                InstantUsagesSnapshot::uniformity_score(&buckets, bucket_score)
+                            } else {
+                                None
+                            };
+                        let defer = uniformity_score.unwrap_or(1.0) > self.config.uniformity_score;
+                        (*keyspace_id, usages.bytes(), usages.qps(), defer)
+                    })
                     .clone()
-                    .collect::<Vec<(u32, u64, usize)>>();
-                keyspace_usages.retain(|(_, bytes, _)| *bytes > heavy_usage);
+                    .collect::<Vec<(u32, u64, usize, bool)>>();
+                keyspace_usages.retain(|(_, bytes, ..)| *bytes > heavy_usage);
                 keyspace_usages.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
                 let max_read_bytes = self.max_read_bytes.max(bytes_usage) as f64;
                 let active_quota_read_bytes =
@@ -117,7 +127,7 @@ impl ReadSubscriberData {
                 let min_read_bytes_quota = (max_read_bytes * self.config.min_quota_ratio) as u64;
                 let mut active_bytes = 0u64;
                 let mut active_pos = 0usize;
-                for (keyspace_id, bytes, _) in keyspace_usages.iter() {
+                for (keyspace_id, bytes, ..) in keyspace_usages.iter() {
                     ACTIVE_KEYSPACE_READ_BYTES
                         .with_label_values(&[&keyspace_id.to_string()])
                         .set(*bytes as i64);
@@ -141,16 +151,19 @@ impl ReadSubscriberData {
                         if keyspace_usages.is_empty() {
                             return;
                         }
-                        let (keyspace_id, _, qps) = keyspace_usages[0];
+                        let (keyspace_id, _, qps, defer) = keyspace_usages[0];
+                        info!(
+                            "read subscriber active read quota, keyspace_id: {}, qps: {}, defer: {}",
+                            keyspace_id, qps, defer
+                        );
+                        if defer {
+                            return;
+                        }
                         self.read_limiter.update_limit(
                             keyspace_id,
                             Some(qps as f64 * factor),
                             Some(f64::INFINITY),
                             now,
-                        );
-                        info!(
-                            "read subscriber active read quota, keyspace_id: {}, qps: {}",
-                            keyspace_id, qps
                         );
                         return;
                     }
@@ -159,11 +172,11 @@ impl ReadSubscriberData {
                 };
                 let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
                 let window_secs = self.config.window_size.as_secs_f64();
-                for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
+                for (idx, (keyspace_id, bytes, qps, defer)) in keyspace_usages.iter().enumerate() {
                     if idx > active_pos {
                         break;
                     }
-                    let (qps, target_bytes) = if *bytes > keyspace_read_bytes_quota {
+                    let (qps, target_bytes) = if *bytes > keyspace_read_bytes_quota && !*defer {
                         let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
                             + keyspace_read_bytes_quota as f64
                                 * (1.0 - self.config.smoothing_factor))
@@ -177,8 +190,8 @@ impl ReadSubscriberData {
                         (f64::INFINITY, f64::INFINITY)
                     };
                     info!(
-                        "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
-                        keyspace_id, qps, target_bytes
+                        "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}, defer: {}",
+                        keyspace_id, qps, target_bytes, defer
                     );
                     self.read_limiter.update_limit(
                         *keyspace_id,

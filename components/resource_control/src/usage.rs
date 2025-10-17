@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    ops::Sub,
     time::{Duration, Instant},
 };
 
@@ -76,10 +77,98 @@ impl InstantUsages {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
+pub struct InstantUsagesSnapshot {
+    pub(crate) window_size: Duration,
+    pub(crate) window_end: Instant,
+    pub(crate) usages: InstantUsages,
+}
+
+impl InstantUsagesSnapshot {
+    pub(crate) fn total(&self) -> usize {
+        self.usages.total()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn duration(&self) -> Duration {
+        self.usages.duration()
+    }
+
+    pub(crate) fn qps(&self) -> usize {
+        self.usages.qps()
+    }
+
+    pub(crate) fn cpu_time(&self) -> f64 {
+        self.usages.cpu_time()
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.usages.bytes()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn latest_bytes(&self) -> u64 {
+        self.usages.latest_bytes()
+    }
+
+    pub(crate) fn split_usages_into_buckets(
+        &self,
+        bucket_count: usize,
+    ) -> Option<Vec<InstantUsages>> {
+        let total = self.total();
+        if total == 0 || bucket_count == 0 {
+            return None;
+        }
+        let window_start = self.window_end.sub(self.window_size);
+        let bucket_width = self.window_size.as_secs_f64() / bucket_count as f64;
+        let mut buckets: Vec<InstantUsages> = vec![InstantUsages::default(); bucket_count];
+        for usage in &self.usages.usages {
+            let idx =
+                ((usage.instant - window_start).as_secs_f64() / bucket_width).floor() as usize;
+            if idx < bucket_count {
+                buckets[idx].usages.push(usage.clone());
+            }
+        }
+        Some(buckets)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn uniformity_score_with_count(buckets: &[InstantUsages]) -> Option<f64> {
+        let score = |usages: &InstantUsages| usages.total() as f64;
+        InstantUsagesSnapshot::uniformity_score(buckets, score)
+    }
+
+    // If resource metrics have not been collected for the full time window, their
+    // distribution over time may be uneven. Resource control is therefore delayed
+    // to avoid applying resource restrictions prematurely.
+    // The uniformity score is calculated using the `Coefficient of Variation`. The
+    // smaller the uniformity score, the more stable the distribution.
+    // https://en.wikipedia.org/wiki/Coefficient_of_variation
+    pub(crate) fn uniformity_score<F>(buckets: &[InstantUsages], score: F) -> Option<f64>
+    where
+        F: Fn(&InstantUsages) -> f64,
+    {
+        if buckets.is_empty() {
+            return None;
+        }
+        let scores: Vec<f64> = buckets
+            .iter()
+            .map(|b| if b.total() == 0 { 0.0 } else { score(b) })
+            .collect();
+        let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+        if mean == 0.0 {
+            return None;
+        }
+        let variance = scores.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / scores.len() as f64;
+        let standard_deviation = variance.sqrt();
+        Some(standard_deviation / mean)
+    }
+}
+
+#[derive(Clone)]
 pub struct GlobalInstantUsages {
     pub(crate) resource_type: ResourceType,
-    pub(crate) usages: InstantUsages,
+    pub(crate) usages: InstantUsagesSnapshot,
 }
 
 impl GlobalInstantUsages {
@@ -101,7 +190,7 @@ impl GlobalInstantUsages {
 #[derive(Clone, Default)]
 pub struct KeyspaceInstantUsages {
     pub(crate) resource_type: ResourceType,
-    pub(crate) usages: Vec<(u32, InstantUsages)>,
+    pub(crate) usages: Vec<(u32, InstantUsagesSnapshot)>,
 }
 
 impl KeyspaceInstantUsages {
@@ -126,13 +215,24 @@ pub struct InstantUsage {
     pub(crate) usage: ResourceValue,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WindowUsages {
     pub(crate) resource_type: ResourceType,
+    pub(crate) window_size: Duration,
+    pub(crate) window_end: Instant,
     pub(crate) queue: VecDeque<InstantUsage>,
 }
 
 impl WindowUsages {
+    fn new(window_size: Duration) -> WindowUsages {
+        WindowUsages {
+            resource_type: Default::default(),
+            window_size,
+            window_end: Instant::now(),
+            queue: Default::default(),
+        }
+    }
+
     fn total(&self) -> usize {
         self.queue.len()
     }
@@ -141,13 +241,18 @@ impl WindowUsages {
         let usages = self.queue.iter().cloned().collect();
         GlobalInstantUsages {
             resource_type: self.resource_type,
-            usages: InstantUsages { usages },
+            usages: InstantUsagesSnapshot {
+                window_size: self.window_size,
+                window_end: self.window_end,
+                usages: InstantUsages { usages },
+            },
         }
     }
 
-    fn evict_old(&mut self, window_size: Duration, now: Instant) {
+    fn evict_old(&mut self, now: Instant) {
+        self.window_end = now;
         while let Some(instant_usage) = self.queue.front() {
-            if now.duration_since(instant_usage.instant) > window_size {
+            if now.duration_since(instant_usage.instant) > self.window_size {
                 self.queue.pop_front();
             } else {
                 break;
@@ -155,11 +260,11 @@ impl WindowUsages {
         }
     }
 
-    fn append(&mut self, window_size: Duration, now: Instant, usage: Usage) {
+    fn append(&mut self, now: Instant, usage: Usage) {
         if self.resource_type.is_unknown() {
             self.resource_type = usage.resource_type;
         }
-        self.evict_old(window_size, now);
+        self.evict_old(now);
         self.queue.push_back(InstantUsage {
             instant: now,
             usage: usage.resource_value,
@@ -168,11 +273,11 @@ impl WindowUsages {
 }
 
 #[derive(Default)]
-pub struct GlobalUsages {
+pub struct GlobalUsageWindow {
     pub(crate) usages: HashMap<ResourceType, WindowUsages>,
 }
 
-impl GlobalUsages {
+impl GlobalUsageWindow {
     fn total(&self) -> usize {
         self.usages.values().map(|v| v.total()).sum()
     }
@@ -184,25 +289,28 @@ impl GlobalUsages {
             .collect()
     }
 
-    fn evict_old(&mut self, window_size: Duration, now: Instant) {
+    fn evict_old(&mut self, now: Instant) {
         self.usages.retain(|_, window_usages| {
-            window_usages.evict_old(window_size, now);
+            window_usages.evict_old(now);
             window_usages.total() > 0
         })
     }
 
     fn append(&mut self, window_size: Duration, now: Instant, usage: Usage) {
-        let window_usages = self.usages.entry(usage.resource_type).or_default();
-        window_usages.append(window_size, now, usage);
+        let window_usages = self
+            .usages
+            .entry(usage.resource_type)
+            .or_insert(WindowUsages::new(window_size));
+        window_usages.append(now, usage);
     }
 }
 
 #[derive(Default)]
-pub struct KeyspaceUsages {
+pub struct KeyspaceUsageWindow {
     pub(crate) usages: HashMap<ResourceType, HashMap<u32, WindowUsages>>,
 }
 
-impl KeyspaceUsages {
+impl KeyspaceUsageWindow {
     fn total(&self) -> usize {
         self.usages
             .values()
@@ -231,10 +339,10 @@ impl KeyspaceUsages {
             .collect()
     }
 
-    fn evict_old(&mut self, window_size: Duration, now: Instant) {
+    fn evict_old(&mut self, now: Instant) {
         self.usages.retain(|_, keyspace_usages| {
             keyspace_usages.retain(|_, usages| {
-                usages.evict_old(window_size, now);
+                usages.evict_old(now);
                 usages.total() > 0
             });
             !keyspace_usages.is_empty()
@@ -243,14 +351,16 @@ impl KeyspaceUsages {
 
     fn append(&mut self, keyspace_id: u32, window_size: Duration, now: Instant, usage: Usage) {
         let keyspaces = self.usages.entry(usage.resource_type).or_default();
-        let window_usages = keyspaces.entry(keyspace_id).or_default();
-        window_usages.append(window_size, now, usage);
+        let window_usages = keyspaces
+            .entry(keyspace_id)
+            .or_insert(WindowUsages::new(window_size));
+        window_usages.append(now, usage);
     }
 }
 
 pub struct ResourceUsage {
-    pub(crate) global_usages: GlobalUsages,
-    pub(crate) keyspace_usages: KeyspaceUsages,
+    pub(crate) global_usage_window: GlobalUsageWindow,
+    pub(crate) keyspace_usage_window: KeyspaceUsageWindow,
     pub(crate) window_size: Duration,
     pub(crate) smoothing_factor: f64, /* The `smoothing_factor` is used to control the weight
                                        * ratio between the
@@ -278,8 +388,8 @@ impl ResourceUsage {
             config, severity_threshold
         );
         Self {
-            global_usages: GlobalUsages::default(),
-            keyspace_usages: KeyspaceUsages::default(),
+            global_usage_window: GlobalUsageWindow::default(),
+            keyspace_usage_window: KeyspaceUsageWindow::default(),
             window_size: config.window_size.0,
             smoothing_factor: config.smoothing_factor,
             active_quota_ratio: config.active_quota_ratio,
@@ -312,7 +422,7 @@ impl ResourceUsage {
         resource_type: ResourceType,
         keyspace_id: u32,
     ) -> Option<GlobalInstantUsages> {
-        self.keyspace_usages
+        self.keyspace_usage_window
             .usages
             .get(&resource_type)
             .and_then(|usages| {
@@ -323,20 +433,19 @@ impl ResourceUsage {
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.keyspace_usages.total() + self.global_usages.total()
+        self.keyspace_usage_window.total() + self.global_usage_window.total()
     }
 
     pub(crate) fn usage(&self) -> (Vec<GlobalInstantUsages>, Vec<KeyspaceInstantUsages>) {
-        let global_usages = self.global_usages.usage();
-        let keyspace_usages = self.keyspace_usages.usage();
+        let global_usages = self.global_usage_window.usage();
+        let keyspace_usages = self.keyspace_usage_window.usage();
         (global_usages, keyspace_usages)
     }
 
     fn evict_old(&mut self) {
-        let window_size = self.window_size;
         let now = Instant::now();
-        self.global_usages.evict_old(window_size, now);
-        self.keyspace_usages.evict_old(window_size, now);
+        self.global_usage_window.evict_old(now);
+        self.keyspace_usage_window.evict_old(now);
     }
 
     pub(crate) fn on_metric(&mut self, metric: &Metric) {
@@ -358,13 +467,14 @@ impl ResourceUsage {
     fn on_global_metric(&mut self, metric: &Metric, now: Instant) {
         let window_size = self.window_size;
         let resource_usage = metric.resource.resource_usage();
-        self.global_usages.append(window_size, now, resource_usage);
+        self.global_usage_window
+            .append(window_size, now, resource_usage);
     }
 
     fn on_keyspace_metric(&mut self, keyspace_id: u32, metric: &Metric, now: Instant) {
         let window_size = self.window_size;
         let resource_usage = metric.resource.resource_usage();
-        self.keyspace_usages
+        self.keyspace_usage_window
             .append(keyspace_id, window_size, now, resource_usage);
     }
 

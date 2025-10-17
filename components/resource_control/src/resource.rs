@@ -220,7 +220,9 @@ pub enum ResourceType {
         cpu_type: CpuType,
     },
     Memory,
-    Disk,
+    Disk {
+        disk_type: DiskType,
+    },
     Network,
     Read,
     Write,
@@ -244,7 +246,7 @@ pub enum Resource {
     // Physical
     Cpu { cpu_type: CpuType, cpu_time: f64 },
     Memory { used_bytes: u64 },
-    Disk { used_bytes: u64 },
+    Disk { disk_type: DiskType, bytes: u64 },
     Network { used_bytes: u64 },
     // Logical
     Read { bytes: u64 },
@@ -268,6 +270,12 @@ pub enum CpuType {
     RemoteCoprocessor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiskType {
+    Io,
+    Space,
+}
+
 impl Resource {
     #[allow(dead_code)]
     pub(crate) fn resource_type(&self) -> ResourceType {
@@ -287,9 +295,11 @@ impl Resource {
                 resource_type: ResourceType::Memory,
                 resource_value: ResourceValue::Bytes { value: *used_bytes },
             },
-            Resource::Disk { used_bytes } => Usage {
-                resource_type: ResourceType::Disk,
-                resource_value: ResourceValue::Bytes { value: *used_bytes },
+            Resource::Disk { disk_type, bytes } => Usage {
+                resource_type: ResourceType::Disk {
+                    disk_type: *disk_type,
+                },
+                resource_value: ResourceValue::Bytes { value: *bytes },
             },
             Resource::Network { used_bytes } => Usage {
                 resource_type: ResourceType::Network,
