@@ -33,7 +33,10 @@ impl Preprocessor {
     ) -> Option<Self> {
         let shard_meta =
             rfstore::store::load_engine_meta(raft, store_id, region_id).or_else(|| {
-                info!("{} new_preprocessor: no engine meta for region", region_id);
+                info!(
+                    "{}:{} new_preprocessor: no engine meta for region",
+                    store_id, region_id
+                );
                 None
             })?;
         let encryption_key = shard_meta
@@ -109,5 +112,9 @@ impl Preprocessor {
         if let Some(new_region) = self.preprocessed_region.take() {
             self.region = new_region;
         }
+    }
+
+    pub(crate) fn mut_shard_meta(&mut self) -> Option<&mut ShardMeta> {
+        self.shard_meta.as_mut()
     }
 }

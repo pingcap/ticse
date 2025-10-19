@@ -168,7 +168,7 @@ impl ReplicationWorker {
             .http_client(hyper::Client::builder())
             .unwrap();
         let runtime = ctx.fs.get_runtime();
-        let merged_engine = MergedEngine::new(ctx.clone(), None)?;
+        let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspace_services = HashMap::default();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
@@ -608,9 +608,13 @@ impl ReplicationWorker {
 
         let snap_access = shard.new_snap_access();
         if need_scan_locks {
-            if let Err(_) = self.tx.send(CdcMsg::SpawnScanLocks {
-                snap_access: snap_access.clone(),
-            }) {
+            if self
+                .tx
+                .send(CdcMsg::SpawnScanLocks {
+                    snap_access: snap_access.clone(),
+                })
+                .is_err()
+            {
                 self.send_server_is_busy(
                     conn_id,
                     &request,
