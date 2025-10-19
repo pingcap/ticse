@@ -607,21 +607,20 @@ impl ReplicationWorker {
         }
 
         let snap_access = shard.new_snap_access();
-        if need_scan_locks {
-            if self
+        if need_scan_locks
+            && self
                 .tx
                 .send(CdcMsg::SpawnScanLocks {
                     snap_access: snap_access.clone(),
                 })
                 .is_err()
-            {
-                self.send_server_is_busy(
-                    conn_id,
-                    &request,
-                    "handle_register: spawn scan locks failed".to_string(),
-                );
-                return Err(box_err!("{} spawn scan locks failed", tag));
-            }
+        {
+            self.send_server_is_busy(
+                conn_id,
+                &request,
+                "handle_register: spawn scan locks failed".to_string(),
+            );
+            return Err(box_err!("{} spawn scan locks failed", tag));
         }
         if need_incremental_scan {
             if let Err(SendError(msg)) = self.tx.send(CdcMsg::SpawnRegisterHandler {
