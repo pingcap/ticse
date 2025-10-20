@@ -19,7 +19,7 @@ use crate::{
 };
 
 pub fn initial_region(store_id: u64, region_id: u64, peer_id: u64) -> metapb::Region {
-    let (start_key, end_key) = ApiV2::get_null_keyspace_range();
+    let (start_key, end_key) = ApiV2::get_system_keyspace_range();
     let mut region = metapb::Region::default();
     region.set_id(region_id);
     region.set_start_key(start_key);

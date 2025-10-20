@@ -3,6 +3,7 @@
 use bytes::Buf;
 use codec::byte::MemComparableByteCodec;
 use engine_traits::Result;
+use lazy_static::lazy_static;
 use tikv_util::codec::{
     bytes as codecBytes,
     number::{self, NumberEncoder},
@@ -19,12 +20,32 @@ pub const RAW_KEY_PREFIX_END: u8 = RAW_KEY_PREFIX + 1;
 pub const TXN_KEY_PREFIX: u8 = b'x';
 pub const TIDB_META_KEY_PREFIX: u8 = b'm';
 pub const TIDB_TABLE_KEY_PREFIX: u8 = b't';
+/// Attention: the DEFAULT_KEYSPACE_ID is reserved for other usage. **DO NOT**
+/// directly use it.
 pub const DEFAULT_KEYSPACE_ID: u32 = 0;
 pub const DEFAULT_KEY_SPACE_ID: [u8; 3] = [0, 0, 0]; // reserve 3 bytes for key space id.
 pub const DEFAULT_KEY_SPACE_ID_END: [u8; 3] = [0, 0, 1];
 pub const KEYSPACE_ID_LEN: usize = DEFAULT_KEY_SPACE_ID.len();
 pub const KEYSPACE_PREFIX_LEN: usize = KEYSPACE_ID_LEN + 1;
-pub const UNKNOWN_KEYSPACE_ID: [u8; 3] = [0xFF, 0xFF, 0xFF];
+/// MAX_VALID_KEYSPACE_ID is the max valid keyspace id.
+/// Valid keyspace id range is [0, 0xFFFFFF](uint24max, or 16777215)
+/// In kv encode, the first byte is represented by r/x, which means txn kv/raw
+/// kv, so there are 24 bits left.
+const MAX_VALID_KEYSPACE_ID: u32 = 0xFFFFFF;
+lazy_static! {
+    pub static ref MAX_VALID_KEYSPACE_SUFFIX: Vec<u8> = {
+        let max_valid_keyspace = MAX_VALID_KEYSPACE_ID.to_be_bytes();
+        Vec::from(&max_valid_keyspace[1..4])
+    };
+}
+/// The first keyspace used in Next-Gen.
+pub const SYSTEM_KEYSPACE_ID: u32 = MAX_VALID_KEYSPACE_ID - 1;
+lazy_static! {
+    pub static ref SYSTEM_KEYSPACE_SUFFIX: Vec<u8> = {
+        let system_keyspace = SYSTEM_KEYSPACE_ID.to_be_bytes();
+        Vec::from(&system_keyspace[1..4])
+    };
+}
 
 pub const TIDB_RANGES: &[(&[u8], &[u8])] = &[
     (&[TIDB_META_KEY_PREFIX], &[TIDB_META_KEY_PREFIX + 1]),
@@ -268,6 +289,15 @@ impl ApiV2 {
         apiv2_key
     }
 
+    pub fn add_system_keyspace_prefix(key: &[u8]) -> Vec<u8> {
+        let mut apiv2_key =
+            Vec::with_capacity(ApiV2::get_encode_len(key.len() + KEYSPACE_PREFIX_LEN));
+        apiv2_key.push(TXN_KEY_PREFIX);
+        apiv2_key.extend(&(*SYSTEM_KEYSPACE_SUFFIX));
+        apiv2_key.extend(key);
+        apiv2_key
+    }
+
     /// Return `None` when the key is not an API V2 key.
     pub fn get_u32_keyspace_id_by_key(key: &[u8]) -> Option<u32> {
         match Self::parse_key_mode(key) {
@@ -311,6 +341,11 @@ impl ApiV2 {
         keyspace_id == NULL_KEYSPACE_ID
     }
 
+    #[inline]
+    pub fn is_system_keyspace(keyspace_id: u32) -> bool {
+        keyspace_id == SYSTEM_KEYSPACE_ID
+    }
+
     pub fn get_keyspace_prefix_by_id(keyspace_id: u32) -> Vec<u8> {
         if Self::is_default_keyspace(keyspace_id) {
             return vec![];
@@ -328,6 +363,8 @@ impl ApiV2 {
         } else if Self::is_null_keyspace(keyspace_id) {
             return NULL_KEYSPACE.to_vec();
         }
+        // The end of this txn keyspace should be keyspace_id + 1, reflecting
+        // that the range of this keyspace should be [keyspace_id, keyspace_id + 1).
         Self::get_keyspace_prefix_by_id(keyspace_id + 1)
     }
 
@@ -374,6 +411,11 @@ impl ApiV2 {
     #[inline]
     pub fn get_null_keyspace_range() -> (Vec<u8>, Vec<u8>) {
         ApiV2::get_keyspace_range_by_id(NULL_KEYSPACE_ID)
+    }
+
+    #[inline]
+    pub fn get_system_keyspace_range() -> (Vec<u8>, Vec<u8>) {
+        ApiV2::get_keyspace_range_by_id(SYSTEM_KEYSPACE_ID)
     }
 
     pub const ENCODED_LOGICAL_DELETE: [u8; 1] = [ValueMeta::DELETE_FLAG.bits];
@@ -426,7 +468,10 @@ mod tests {
     };
 
     use crate::{
-        api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX},
+        api_v2::{
+            is_whole_keyspace_range, KEYSPACE_PREFIX_LEN, MAX_VALID_KEYSPACE_ID,
+            MAX_VALID_KEYSPACE_SUFFIX, SYSTEM_KEYSPACE_ID, SYSTEM_KEYSPACE_SUFFIX, TXN_KEY_PREFIX,
+        },
         ApiV2, KvFormat, RawValue,
     };
 
@@ -598,13 +643,24 @@ mod tests {
         let keyspace_id_str = ApiV2::get_keyspace_id_str(user_key_prefix);
         assert_eq!(keyspace_id_pd_alloc_str, keyspace_id_str);
 
-        let key_with_null_keyspace = ApiV2::add_null_keyspace_prefix(b"test");
+        let key_with_null_keyspace = ApiV2::add_null_keyspace_prefix(b"null");
         assert_eq!(key_with_null_keyspace[0], NULL_KEYSPACE_PREFIX);
         assert_eq!(
             key_with_null_keyspace[1..KEYSPACE_PREFIX_LEN],
             *NULL_KEYSPACE_SUFFIX
         );
         assert!(ApiV2::get_keyspace_prefix(&key_with_null_keyspace).is_none());
+
+        let key_with_system_keyspace = ApiV2::add_system_keyspace_prefix(b"system");
+        assert_eq!(key_with_system_keyspace[0], TXN_KEY_PREFIX);
+        assert_eq!(
+            key_with_system_keyspace[3] + 1,
+            MAX_VALID_KEYSPACE_SUFFIX[2]
+        );
+        assert_eq!(
+            key_with_system_keyspace[1..KEYSPACE_PREFIX_LEN],
+            *SYSTEM_KEYSPACE_SUFFIX
+        );
     }
 
     #[test]
@@ -615,12 +671,26 @@ mod tests {
             null.extend(&(*NULL_KEYSPACE_SUFFIX));
             null
         };
+        let mut system_keyspace = {
+            let mut system = vec![];
+            system.push(TXN_KEY_PREFIX);
+            system.extend(&(*SYSTEM_KEYSPACE_SUFFIX));
+            system
+        };
         let cases = vec![
             (vec![], None),
             (vec![b'x', 0], None),
             (vec![b'x', 0, 0, 1], Some(1)),
             (vec![b'x', 1, 2, 3, 4, 5], Some(0x10203)),
             (null_keyspace, Some(NULL_KEYSPACE_ID)),
+            (system_keyspace.clone(), Some(SYSTEM_KEYSPACE_ID)),
+            (
+                {
+                    system_keyspace[3] += 1;
+                    system_keyspace
+                },
+                Some(MAX_VALID_KEYSPACE_ID),
+            ),
         ];
 
         for (key, expected) in cases.into_iter() {
@@ -638,6 +708,11 @@ mod tests {
                 100000,
                 vec![b'x', 0x01, 0x86, 0xA0],
                 vec![b'x', 0x01, 0x86, 0xA1],
+            ),
+            (
+                SYSTEM_KEYSPACE_ID,
+                vec![b'x', 0xFF, 0xFF, 0xFE],
+                vec![b'x', 0xFF, 0xFF, 0xFF],
             ),
         ];
 
@@ -660,12 +735,20 @@ mod tests {
             (
                 NULL_KEYSPACE_ID,
                 vec![NULL_KEYSPACE_PREFIX],
-                vec![
-                    NULL_KEYSPACE_PREFIX,
-                    NULL_KEYSPACE_SUFFIX[0],
-                    NULL_KEYSPACE_SUFFIX[1],
-                    NULL_KEYSPACE_SUFFIX[2],
-                ],
+                Vec::from(NULL_KEYSPACE),
+            ),
+            (
+                SYSTEM_KEYSPACE_ID,
+                {
+                    let mut system_keyspace_prefix = vec![TXN_KEY_PREFIX];
+                    system_keyspace_prefix.extend(&(*SYSTEM_KEYSPACE_SUFFIX));
+                    system_keyspace_prefix
+                },
+                {
+                    let mut system_keyspace_end = vec![TXN_KEY_PREFIX];
+                    system_keyspace_end.extend(&(*MAX_VALID_KEYSPACE_SUFFIX));
+                    system_keyspace_end
+                },
             ),
         ];
         for (keyspace_id, prefix, end) in cases {
@@ -696,10 +779,6 @@ mod tests {
                 i
             );
         }
-
-        let (null_keyspace_start, null_keyspace_end) = ApiV2::get_null_keyspace_range();
-        assert_eq!(null_keyspace_start, vec![NULL_KEYSPACE_PREFIX]);
-        assert_eq!(null_keyspace_end, NULL_KEYSPACE);
     }
 
     #[test]
