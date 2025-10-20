@@ -13,9 +13,7 @@ use rusoto_core::{
     region::Region,
     request::{HttpClient, HttpConfig},
 };
-use rusoto_credential::{
-    AutoRefreshingProvider, AwsCredentials, ChainProvider, CredentialsError, ProvideAwsCredentials,
-};
+use rusoto_credential::{AwsCredentials, ChainProvider, CredentialsError, ProvideAwsCredentials};
 use rusoto_sts::WebIdentityProvider;
 use tikv_util::{
     stream::{retry_ext, RetryError, RetryExt},
@@ -97,18 +95,13 @@ where
     ).await
 }
 
-pub struct CredentialsProvider(AutoRefreshingProvider<DefaultCredentialsProvider>);
+pub struct CredentialsProvider(ActiveRefreshingProvider);
 
 impl CredentialsProvider {
     pub fn new() -> io::Result<CredentialsProvider> {
-        Ok(CredentialsProvider(
-            AutoRefreshingProvider::new(DefaultCredentialsProvider::default()).map_err(|e| {
-                Error::new(
-                    ErrorKind::Other,
-                    format!("create aws credentials provider error: {}", e),
-                )
-            })?,
-        ))
+        Ok(CredentialsProvider(ActiveRefreshingProvider::new(
+            Arc::new(DefaultCredentialsProvider::default()),
+        )))
     }
 }
 
@@ -130,9 +123,11 @@ pub struct DefaultCredentialsProvider {
 
 impl Default for DefaultCredentialsProvider {
     fn default() -> DefaultCredentialsProvider {
+        let mut web_identity_provider = WebIdentityProvider::from_k8s_env();
+        web_identity_provider.duration_seconds = Some(12 * 60 * 60); // 12 hours.
         DefaultCredentialsProvider {
             default_provider: ChainProvider::new(),
-            web_identity_provider: WebIdentityProvider::from_k8s_env(),
+            web_identity_provider,
         }
     }
 }
@@ -262,7 +257,7 @@ impl ProvideAwsCredentials for ActiveRefreshingProvider {
                 }
                 Err(err) => {
                     warn!("failed to refresh credentials {:?}", err);
-                    state.refresh_at = Some(Utc::now() + chrono::Duration::seconds(3));
+                    state.refresh_at = Some(Utc::now() + chrono::Duration::seconds(15));
                 }
             }
         }
