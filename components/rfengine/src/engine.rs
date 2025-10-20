@@ -399,7 +399,7 @@ impl RfEngineCore {
             }
         }
         if !truncated_logs.is_empty() {
-            if let (Err(e)) = self
+            if let Err(e) = self
                 .task_sender
                 .send(ServiceTask::Truncates(truncated_logs))
             {
