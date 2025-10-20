@@ -17,7 +17,7 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
-use bytes::{Buf, BufMut, Bytes, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
@@ -132,6 +132,9 @@ const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
 // Maximum TTL when fail to get stores info from PD.
 const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
 
+// When doing unsafe recover, add this delta to term and last_index.
+const UNSAFE_RECOVER_DELTA: u64 = 64;
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct LogLevelRequest {
@@ -234,7 +237,7 @@ impl StatusServer {
         term: u64,
         inner_key_off: u32,
         new_cs: Option<ChangeSet>,
-        prop_encryption_val: Option<&Bytes>,
+        prop_encryption_val: Option<Bytes>,
     ) -> Result<kvenginepb::ChangeSet> {
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
@@ -1236,23 +1239,6 @@ impl StatusServer {
             return Ok(bad_request_resp("query parameters invalid"));
         };
 
-        let recover_encryption_key_from_region: Option<u64> = query_pairs
-            .get("recover_encryption_key_from")
-            .and_then(|s| u64::from_str(s).ok());
-        let prop_encryption_val = if let Some(from_region) = recover_encryption_key_from_region {
-            let Some(shard) = engine.get_shard(from_region) else {
-                let msg = format!("recover_encryption_key_from region({from_region}) not found");
-                return Ok(bad_request_resp(&msg));
-            };
-            let Some(prop_val) = shard.get_property(ENCRYPTION_KEY) else {
-                let msg = format!("region {from_region} is not encrypted");
-                return Ok(bad_request_resp(&msg));
-            };
-            Some(prop_val)
-        } else {
-            None
-        };
-
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
         let body = hyper::body::to_bytes(req.into_body()).await?;
@@ -1314,8 +1300,8 @@ impl StatusServer {
             let raft_state_last_index = old_raft_state.get_last_index();
             let raft_log_last_index = rf.get_last_index(peer_id).unwrap_or(RAFT_INIT_LOG_INDEX);
             let origin_last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
-            // Add a delta to last_index 3 to replicate empty snapshot to followers.
-            let last_index = origin_last_index + 3;
+            // Add a delta to last_index to replicate empty snapshot to followers.
+            let last_index = origin_last_index + UNSAFE_RECOVER_DELTA;
             info!(
                 "unsafe_recover region: {} peer: {} truncate raft log to {}",
                 region_id, peer_id, last_index
@@ -1339,9 +1325,10 @@ impl StatusServer {
             let mut properties = kvengine::Properties::new();
             properties = properties.apply_pb(snap.get_properties());
             let meta_term = properties.get(TERM_KEY).unwrap().get_u64_le();
+            let prop_encryption_val = properties.get(ENCRYPTION_KEY);
 
-            // Add a delta to term 3 make sure it's greater than term in pd cache.
-            let term = std::cmp::max(raft_log_term, meta_term) + 3;
+            // Add a delta to term make sure it's greater than term in pd cache.
+            let term = std::cmp::max(raft_log_term, meta_term) + UNSAFE_RECOVER_DELTA;
 
             let _ = match Self::write_empty_engine_meta(
                 rf,
@@ -1353,7 +1340,7 @@ impl StatusServer {
                 term,
                 inner_key_off,
                 cs_snap.clone(),
-                prop_encryption_val.as_ref(),
+                prop_encryption_val,
             ) {
                 Ok(cs) => {
                     info!(

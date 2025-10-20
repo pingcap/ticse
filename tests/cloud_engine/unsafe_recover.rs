@@ -8,6 +8,7 @@ use http::{Request, Uri};
 use hyper::Body;
 use kvengine::ShardStats;
 use pd_client::PdClient;
+use rstest::rstest;
 use test_cloud_server::{alloc_node_id_vec, must_wait, ServerCluster};
 use test_pd_client::PdClientExt;
 use test_util::init_log_for_test;
@@ -15,8 +16,10 @@ use tikv_util::{codec::bytes::encode_bytes, info};
 
 use crate::generate_keyspace_key;
 
-#[test]
-fn test_unsafe_recover() {
+#[rstest]
+#[case(false)]
+#[case::encryption(true)]
+fn test_unsafe_recover(#[case] encryption: bool) {
     init_log_for_test();
 
     let keyspace_id = 42;
@@ -29,7 +32,9 @@ fn test_unsafe_recover() {
     let mut client = cluster.new_client();
     let i_to_key = generate_keyspace_key(keyspace_id);
 
-    let cfg = KeyspaceEncryptionConfig { enabled: true };
+    let cfg = KeyspaceEncryptionConfig {
+        enabled: encryption,
+    };
     pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     client.split_keyspaces([keyspace_id]);
     cluster.wait_region_replicated(&i_to_key(0), 3);
@@ -59,16 +64,16 @@ fn test_unsafe_recover() {
         10,
         || "wait for initial flushed timeout".to_string(),
     );
-    assert!(right_stats.encryption);
+    assert_eq!(right_stats.encryption, encryption);
 
-    // Recover (clear encryption key).
+    // Perform unsafe recover.
     {
-        cluster.create_panic_region_mark(target_node_id, right_region.id);
+        cluster.create_region_panic_mark(target_node_id, right_region.id);
         cluster.restart_node(target_node_id, Duration::from_secs(0), false, |_, _| {});
         thread::sleep(Duration::from_secs(1));
 
-        request_unsafe_recover(&cluster, target_node_id, right_region.id, None);
-        cluster.remove_panic_region_mark(target_node_id, right_region.id);
+        request_unsafe_recover(&cluster, target_node_id, right_region.id);
+        cluster.remove_region_panic_mark(target_node_id, right_region.id);
         cluster.restart_node(target_node_id, Duration::from_secs(0), false, |_, _| {});
         thread::sleep(Duration::from_secs(3));
 
@@ -78,58 +83,20 @@ fn test_unsafe_recover() {
             .get_kvengine(target_node_id)
             .get_shard_stat_opt(right_region.id)
             .unwrap();
-        assert!(!right_stats.encryption);
-        pd_client.merge_region(right_region.id, left_region.id);
-        thread::sleep(Duration::from_secs(3));
-        assert!(!pd_client.check_merged(right_region.id));
-        pd_client.cancel_operator(left_region.id);
-        pd_client.cancel_operator(right_region.id);
-    }
-
-    // Recover encryption key.
-    {
-        cluster.create_panic_region_mark(target_node_id, right_region.id);
-        cluster.restart_node(target_node_id, Duration::from_secs(0), false, |_, _| {});
-        thread::sleep(Duration::from_secs(1));
-
-        request_unsafe_recover(
-            &cluster,
-            target_node_id,
-            right_region.id,
-            Some(left_region.id),
-        );
-        cluster.remove_panic_region_mark(target_node_id, right_region.id);
-        cluster.restart_node(target_node_id, Duration::from_secs(0), false, |_, _| {});
-        thread::sleep(Duration::from_secs(3));
-
-        must_transfer_leader(&cluster, right_region.id, target_node_id);
-
-        right_stats = cluster
-            .get_kvengine(target_node_id)
-            .get_shard_stat_opt(right_region.id)
-            .unwrap();
-        assert!(right_stats.encryption);
+        assert_eq!(right_stats.encryption, encryption);
         pd_client.must_merge(right_region.id, left_region.id);
     }
 
     cluster.stop();
 }
 
-fn request_unsafe_recover(
-    cluster: &ServerCluster,
-    node_id: u16,
-    region_id: u64,
-    recover_encryption_key_from: Option<u64>,
-) {
+fn request_unsafe_recover(cluster: &ServerCluster, node_id: u16, region_id: u64) {
     let _enter = cluster.get_dfs().unwrap().get_runtime().enter();
     let cluster_id = cluster.get_pd_client().get_cluster_id().unwrap();
     let status_addr = cluster.status_addr(node_id);
-    let mut addr = format!(
+    let addr = format!(
         "http://{status_addr}/unsafe_recover/clear?cluster_id={cluster_id}&region_id={region_id}"
     );
-    if let Some(from_region) = recover_encryption_key_from {
-        addr.push_str(&format!("&recover_encryption_key_from={from_region}"));
-    }
     let uri = Uri::from_str(&addr).unwrap();
 
     let req = Request::post(uri).body(Body::empty()).unwrap();
