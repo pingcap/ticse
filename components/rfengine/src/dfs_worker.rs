@@ -12,13 +12,13 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
-use futures::{Future, TryFutureExt};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use slog_global::*;
 use tikv_util::{
     errors::IoError,
     mpsc::{Receiver, Sender},
 };
+use tokio::task::JoinHandle;
 
 use crate::{
     compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
@@ -85,6 +85,13 @@ impl LightweightBackupConfig {
     }
 }
 
+struct BackgroundUpload {
+    // [{engine_id}:{wal_epoch_id}:{wal_start_offset}:{wal_len}]
+    tag: String,
+    epoch_id: u32,
+    join_handle: JoinHandle<()>,
+}
+
 pub(crate) struct ObjectStorageWorker {
     config: LightweightBackupConfig,
     engine_id: Arc<AtomicU64>,
@@ -101,6 +108,7 @@ pub(crate) struct ObjectStorageWorker {
     memory_limiter: MemoryLimiter,
 
     statistic: Arc<DfsStatistic>,
+    background_uploads: Vec<BackgroundUpload>,
 }
 
 impl ObjectStorageWorker {
@@ -133,6 +141,7 @@ impl ObjectStorageWorker {
             healthy: dfs_worker_healthy,
             memory_limiter,
             statistic,
+            background_uploads: vec![],
         }
     }
 
@@ -264,15 +273,10 @@ impl ObjectStorageWorker {
                 ObjectStorageTask::Flush => {
                     // Send flush task before close in normal case. If close without flush, we can
                     // construct the case for wal chunk recovery in random test.
-                    if !self.buf.is_empty()
-                        && self
-                            .next_chunk(false)
-                            // Wait the flush task to finish.
-                            .and_then(|jh| self.s3fs.get_runtime().block_on(jh))
-                            .is_err()
-                    {
+                    if !self.buf.is_empty() && self.next_chunk(false).is_err() {
                         self.healthy.set_unhealthy(self.epoch_id, "handle flush");
                     }
+                    self.wait_uploads();
                 }
                 ObjectStorageTask::Close => unreachable!(),
             }
@@ -356,7 +360,7 @@ impl ObjectStorageWorker {
                 store_id, epoch_id, self.chunk_id
             );
             // Waiting upload finish isn't necessary here.
-            let _ = self.next_chunk(false)?;
+            self.next_chunk(false)?;
         }
 
         // Sync WAL of `epoch_id` from `self.sync_off` to file_off
@@ -391,8 +395,7 @@ impl ObjectStorageWorker {
         debug!("{}: handle_rotate epoch {}", self.get_engine_id(), epoch_id);
         // Call next_chunk even self.buf is empty. This can cover the case the last
         // chunk flushed during stop with no `.last` suffix.
-        // Waiting upload finish isn't necessary.
-        let _ = self.next_chunk(true)?;
+        self.next_chunk(true)?;
         self.async_wal_file = None;
         self.epoch_id = epoch_id + 1;
         self.start_off = 0;
@@ -435,10 +438,41 @@ impl ObjectStorageWorker {
         Ok(chunk)
     }
 
-    /// # Returns
-    ///
-    /// A future that resolves when the background upload finished.
-    fn next_chunk(&mut self, rotate: bool) -> Result<impl Future<Output = Result<()>>> {
+    fn wait_a_upload(&self, upload: BackgroundUpload) {
+        match self.s3fs.get_runtime().block_on(upload.join_handle) {
+            Ok(()) => info!("noticed an upload has finished."; "tag" => upload.tag),
+            Err(err) => {
+                let msg = format!(
+                    "wait_a_upload: background task exits abnormally: {}",
+                    upload.tag
+                );
+                error!("wait_a_upload failed"; "err" => ?err, "tag" => upload.tag);
+                self.healthy.set_unhealthy(upload.epoch_id, &msg);
+            }
+        }
+    }
+
+    /// Remove finished background uploads.
+    /// Won't block on unfinished uploads.
+    fn gc_finished_uploads(&mut self) {
+        let (finished, unfinished): (Vec<_>, Vec<_>) = std::mem::take(&mut self.background_uploads)
+            .into_iter()
+            .partition(|upload| upload.join_handle.is_finished());
+        self.background_uploads = unfinished;
+
+        finished.into_iter().for_each(|v| self.wait_a_upload(v));
+    }
+
+    /// Wait all background uploads to finish.
+    fn wait_uploads(&mut self) {
+        std::mem::take(&mut self.background_uploads)
+            .into_iter()
+            .for_each(|upload| self.wait_a_upload(upload));
+    }
+
+    fn next_chunk(&mut self, rotate: bool) -> Result<()> {
+        self.gc_finished_uploads();
+
         let store_id = self.get_engine_id();
         let file_key = if rotate {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
@@ -471,12 +505,24 @@ impl ObjectStorageWorker {
             drop(acquired);
         });
 
+        let last_start_off = self.start_off;
         self.start_off = self.sync_off;
         self.chunk_id += 1;
         self.buf.clear();
-        let ret =
-            handle.map_err(|err| Error::Other(format!("failed to join background task: {}", err)));
-        Ok(ret)
+
+        let bg_upload = BackgroundUpload {
+            tag: format!(
+                "[{}:{}:{}:{}]",
+                self.get_engine_id(),
+                epoch_id,
+                last_start_off,
+                self.start_off - last_start_off,
+            ),
+            epoch_id,
+            join_handle: handle,
+        };
+        self.background_uploads.push(bg_upload);
+        Ok(())
     }
 
     fn need_compression(&self) -> bool {
