@@ -8,7 +8,6 @@ use std::{
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
-use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
@@ -29,7 +28,7 @@ use kvengine::{
     },
     table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
-    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, GLOBAL_SHARD_END_KEY,
+    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, UserMeta, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{
     coprocessor::DelegateResponse,
@@ -853,23 +852,6 @@ impl Drop for CloudSstReader {
     }
 }
 
-pub const USER_META_FORMAT_V1: u8 = 1;
-
-#[derive(Clone, Copy)]
-pub struct UserMeta {
-    pub start_ts: u64,
-    pub commit_ts: u64,
-}
-
-impl UserMeta {
-    pub fn from_slice(buf: &[u8]) -> Self {
-        assert_eq!(buf[0], USER_META_FORMAT_V1);
-        Self {
-            start_ts: LittleEndian::read_u64(&buf[1..]),
-            commit_ts: LittleEndian::read_u64(&buf[9..]),
-        }
-    }
-}
 #[derive(Clone)]
 pub struct SnapCache {
     core: Arc<SnapCacheCore>,
