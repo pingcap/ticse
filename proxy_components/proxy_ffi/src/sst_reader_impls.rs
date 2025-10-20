@@ -271,6 +271,10 @@ pub unsafe extern "C" fn ffi_read_column(
     build_from_string(buf)
 }
 
+pub unsafe extern "C" fn ffi_physical_table_id(mut reader: ColumnarReaderPtr) -> i64 {
+    reader.as_mut().ffi_physical_table_id()
+}
+
 pub unsafe extern "C" fn ffi_make_sst_reader(
     view: SSTView,
     proxy_ptr: RaftStoreProxyPtr,

@@ -231,6 +231,7 @@ struct CloudStorageEngineInterfaces {
   RustStrWithView (*fn_read_handle)(ColumnarReaderPtr);
   RustStrWithView (*fn_read_version)(ColumnarReaderPtr);
   RustStrWithView (*fn_read_column)(ColumnarReaderPtr, int64_t);
+  int64_t (*fn_physical_table_id)(ColumnarReaderPtr);
 };
 
 enum class MsgPBType : uint32_t {
