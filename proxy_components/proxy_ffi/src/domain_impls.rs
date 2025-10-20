@@ -3,6 +3,7 @@
 use std::pin::Pin;
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use kvengine::CloudColumnarReaders;
 
 use super::{
     interfaces_ffi,
@@ -12,7 +13,6 @@ use super::{
     },
     read_index_helper, utils,
 };
-use crate::CloudColumnarReader;
 
 pub fn into_sst_views(snaps: Vec<(&[u8], ColumnFamilyType)>) -> Vec<SSTView> {
     let mut snaps_view = vec![];
@@ -173,7 +173,7 @@ pub extern "C" fn ffi_gc_rust_ptr(data: RawVoidPtr, type_: interfaces_ffi::RawRu
             drop(Box::from_raw(data as *mut RustStrWithViewVecInner));
         },
         RawRustPtrType::ColumnarReader => unsafe {
-            drop(Box::from_raw(data as *mut CloudColumnarReader));
+            drop(Box::from_raw(data as *mut CloudColumnarReaders));
         },
         _ => unreachable!(),
     }

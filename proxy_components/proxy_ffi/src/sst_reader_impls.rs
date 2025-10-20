@@ -4,7 +4,7 @@ use std::{cell::RefCell, convert::TryInto, sync::Arc};
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
-use kvengine::{LOCK_CF, WRITE_CF};
+use kvengine::{CloudColumnarReaders, TableCtx, LOCK_CF, WRITE_CF};
 use protobuf::{parse_from_bytes, Message};
 
 use super::{
@@ -19,7 +19,7 @@ use crate::{
     interfaces_ffi::{
         ColumnarReaderPtr, EngineIteratorSeekType, RawRustPtr, RustStrWithView, SSTFormatKind,
     },
-    CloudColumnarReader, RawRustPtrType,
+    RawRustPtrType,
 };
 
 #[allow(clippy::clone_on_copy)]
@@ -76,8 +76,8 @@ impl Clone for SSTView {
 }
 
 impl ColumnarReaderPtr {
-    unsafe fn as_mut(&mut self) -> &mut CloudColumnarReader {
-        &mut *(self.inner.ptr as *mut CloudColumnarReader)
+    unsafe fn as_mut(&mut self) -> &mut CloudColumnarReaders {
+        &mut *(self.inner.ptr as *mut CloudColumnarReaders)
     }
 }
 
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
-    ranges: BaseBuffView,
+    tables_range_view: BaseBuffView,
     columns: BaseBuffView, // columns is a serialized TableInfo message
     table_scan: BaseBuffView,
     filter_conditions: BaseBuffView,
@@ -151,7 +151,6 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     let cols = columns.to_slice();
     let mut cols_pb = tipb::TableInfo::default();
     cols_pb.merge_from_bytes(cols).unwrap();
-    let table_id = cols_pb.get_table_id();
     let columns = cols_pb.take_columns();
     let mut table_scan_pb = tipb::Executor::default();
     table_scan_pb
@@ -177,22 +176,52 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         offset += data_len;
         filter_conditions_pb.push(expr);
     }
-    let ranges_bytes = ranges.to_slice();
-    let mut ranges_pb = vec![];
+
+    let parse_table_ranges = |ranges_bytes: &[u8]| -> Vec<tipb::KeyRange> {
+        let mut ranges_pb = vec![];
+        let mut offset = 0;
+        while offset < ranges_bytes.len() {
+            let data_len =
+                u32::from_le_bytes(ranges_bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 4;
+            let range =
+                parse_from_bytes::<tipb::KeyRange>(&ranges_bytes[offset..offset + data_len])
+                    .expect(&format!(
+                        "Failed to parse tipb::KeyRange, offset: {}, len: {}",
+                        offset,
+                        ranges_bytes.len()
+                    ));
+            offset += data_len;
+            ranges_pb.push(range);
+        }
+        ranges_pb.sort_by(|a, b| a.get_low().cmp(&b.get_low()));
+        ranges_pb
+    };
+
+    let mut tables = vec![];
     offset = 0;
-    while offset < ranges_bytes.len() {
-        let data_len =
-            u32::from_le_bytes(ranges_bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    while offset < tables_range_view.to_slice().len() {
+        let table_id = i64::from_le_bytes(
+            tables_range_view.to_slice()[offset..offset + 8]
+                .try_into()
+                .unwrap(),
+        );
+        offset += 8;
+        let ranges_data_len = u32::from_le_bytes(
+            tables_range_view.to_slice()[offset..offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         offset += 4;
-        let range = parse_from_bytes::<tipb::KeyRange>(&ranges_bytes[offset..offset + data_len])
-            .expect(&format!(
-                "Failed to parse tipb::KeyRange, offset: {}, len: {}",
-                offset,
-                ranges_bytes.len()
-            ));
-        offset += data_len;
-        ranges_pb.push(range);
+        let ranges_bytes = &tables_range_view.to_slice()[offset..offset + ranges_data_len];
+        offset += ranges_data_len;
+        let ranges_pb = parse_table_ranges(ranges_bytes);
+        tables.push(TableCtx {
+            table_id,
+            ranges: ranges_pb,
+        });
     }
+    tables.sort_by(|a, b| a.table_id.cmp(&b.table_id));
 
     let mut ann_query_info_pb = tipb::AnnQueryInfo::default();
     ann_query_info_pb
@@ -204,9 +233,8 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     let reader = cloud_helper.make_columnar_reader(
         shard_id,
         shard_ver,
-        table_id,
         start_ts,
-        ranges_pb,
+        tables,
         &columns,
         table_scan_pb,
         filter_conditions_pb,
