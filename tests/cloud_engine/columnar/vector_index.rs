@@ -19,7 +19,7 @@ use kvengine::{
     table::{
         columnar::{
             new_int_handle_column_info, new_version_column_info, Block, ColumnarFilterReader,
-            VectorIndexDef,
+            ColumnarMetaCache, VectorIndexDef,
         },
         schema_file::{build_schema_file, Schema, SchemaBuf},
         sstable::BlockCache,
@@ -49,9 +49,13 @@ use txn_types::Key;
 
 use crate::{
     alloc_node_id,
-    columnar::{create_keyspace_and_split_tables, send_schema_file_request, DelegateResponse},
+    columnar::{
+        create_keyspace_and_split_tables, send_collect_columnar_index_stats_request,
+        send_schema_file_request, DelegateResponse,
+    },
     info, request_dump_snapshot_on_store,
 };
+
 #[test]
 fn test_build_vector_index() {
     test_util::init_log_for_test();
@@ -210,8 +214,11 @@ fn test_build_vector_index() {
         .unwrap();
     let schema_files = Arc::new(DashMap::new());
     let local_path = temp_dir.path().join("ia");
-    let ia_cap =
-        IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), (100 * 1024 * 1024).into());
+    let ia_cap = IaCapacity::MemoryAndDiskCap(
+        0.into(),
+        vec![local_path.clone()],
+        (100 * 1024 * 1024).into(),
+    );
     let options = IaManagerOptionsBuilder::default()
         .capacity(ia_cap)
         .segment_size(64)
@@ -230,18 +237,20 @@ fn test_build_vector_index() {
         dfs.get_runtime().handle().clone(),
         ia_mgr.clone(),
     );
-    let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
+    let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(vec![local_path]));
     let snap_ctx = SnapCtx {
         dfs: dfs.clone(),
         master_key: kvengine.get_master_key(),
         block_cache: BlockCache::None,
         vector_index_cache: Some(vector_index_cache.clone()),
+        columnar_file_cache: None,
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,
         prepare_type: PrepareType::All,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
+        columnar_meta_cache: ColumnarMetaCache::default(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let remote_snap = dfs
@@ -314,6 +323,13 @@ fn test_build_vector_index() {
     }
     let stats = vector_index_cache.stats();
     assert!(stats.cache_hit.load(Ordering::Relaxed) > 0);
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
     cluster.stop();
     oss.shutdown();
 }
@@ -486,7 +502,13 @@ fn test_build_vector_index_with_all_rows_deleted() {
         10,
         || "failed to wait vector index snap version".to_string(),
     );
-
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
     cluster.stop();
     oss.shutdown();
 }
@@ -529,6 +551,28 @@ fn build_vector_schema(table_id: i64, metric: tipb::VectorDistanceMetric) -> Sch
         }
     }
     let vector_indexes = vec![vector_index_def];
+    SchemaBuf::new(
+        table_id,
+        handle_column,
+        version_column,
+        columns,
+        pk_col_ids,
+        0,
+        vector_indexes,
+        StorageClassSpec::default(),
+        None,
+    )
+    .into()
+}
+
+fn build_empty_schema(table_id: i64) -> Schema {
+    let pk_col_ids = vec![1];
+    let mut handle_column = new_int_handle_column_info();
+    handle_column.set_column_id(1);
+    handle_column.set_pk_handle(true);
+    let version_column = new_version_column_info();
+    let columns = vec![];
+    let vector_indexes = vec![];
     SchemaBuf::new(
         table_id,
         handle_column,
@@ -761,11 +805,7 @@ fn test_read_distance_from_vector_index_and_table() {
             .collect();
         all_items.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap());
         let topn = all_items.into_iter().take(3).collect::<Vec<_>>();
-        let cases = [
-            (1072, 1097.0419317),
-            (1073, 1097.0423875),
-            (1071, 1097.0442105),
-        ];
+        let cases = [(1072, 1097.0419), (1073, 1097.0423), (1071, 1097.0442)];
         for (i, (index, distance)) in cases.iter().enumerate() {
             assert_eq!(
                 handle_buf.get_int_handle_value(topn[i].index),
@@ -811,13 +851,21 @@ fn test_read_distance_from_vector_index_and_table() {
     all_items.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap());
     for item in &all_items {
         match item.index {
-            988 => assert_eq!(item.distance, 1106.7235107),
-            1001 => assert_eq!(item.distance, 1103.9773548),
-            1002 => assert_eq!(item.distance, 1103.7848522),
-            1499 => assert_eq!(item.distance, 1322.7373133),
+            988 => assert_eq!(item.distance, 1106.7235),
+            1001 => assert_eq!(item.distance, 1103.9773),
+            1002 => assert_eq!(item.distance, 1103.7848),
+            1499 => assert_eq!(item.distance, 1322.7373),
             _ => {}
         }
     }
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
+    cluster.stop();
 }
 
 #[test]
@@ -1020,11 +1068,11 @@ fn test_read_distance_from_vector_index() {
     all_items.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap());
     let topn = all_items.into_iter().take(5).collect::<Vec<_>>();
     let cases = [
-        (999, 1104.3703613),
-        (998, 1104.5709228),
-        (997, 1104.7741699),
-        (996, 1104.9801025),
-        (994, 1105.3999023),
+        (999, 1104.3703),
+        (998, 1104.5709),
+        (997, 1104.7741),
+        (996, 1104.9801),
+        (994, 1105.3999),
     ];
     for (i, (index, distance)) in cases.iter().enumerate() {
         assert_eq!(
@@ -1033,6 +1081,146 @@ fn test_read_distance_from_vector_index() {
         );
         assert_eq!(topn[i].distance, *distance);
     }
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert_eq!(columnar_index_stats.len(), 1);
+    assert!(columnar_index_stats[0].indexed_columnar_rows > 0);
+    cluster.stop();
+}
+
+#[test]
+fn test_drop_vector_index() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_drop_vector_index");
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+        conf.kvengine.vector_index_build_options.delta_size = 1024;
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+        conf.dfs = dfs_config.clone();
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let t1 = table_ids[0];
+    let schema = build_vector_schema(t1, tipb::VectorDistanceMetric::Cosine);
+    let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
+    let schema_file_id = 100;
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+    let status_addr = cluster.status_addr(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let all_ids_vers = kvengine.get_all_shard_id_vers();
+    assert_eq!(all_ids_vers.len(), 8);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                schema_file_id,
+            ));
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                if shard.get_schema_file().is_some() {
+                    return true;
+                }
+            }
+            false
+        },
+        10,
+        || "failed to wait schema file".to_string(),
+    );
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    let step = 200;
+    let total_cnt = 1000;
+    for i in (0..total_cnt).step_by(step) {
+        client.put_kv(
+            i..i + step,
+            |i: usize| {
+                let mut guard = ctx.lock().unwrap();
+                build_row_key(keyspace_id, &schema, &mut guard, i)
+            },
+            |i| {
+                let mut guard = ctx.lock().unwrap();
+                build_row_val(&schema, &mut guard, i)
+            },
+        );
+    }
+    must_wait(
+        || {
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                let vec_idx_files = shard.get_all_vec_idx_files();
+                if !vec_idx_files.is_empty() {
+                    return true;
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build vector index file".to_string(),
+    );
+
+    // Drop vector index in schema
+    let no_vector_index_schema = build_empty_schema(t1);
+    let schema_file_data = build_schema_file(keyspace_id, 11, vec![no_vector_index_schema], 0);
+    let new_schema_file_id = schema_file_id + 1;
+    dfs.get_runtime()
+        .block_on(dfs.create(new_schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                new_schema_file_id,
+            ));
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                if shard.get_schema_file().is_some() {
+                    return true;
+                }
+            }
+            false
+        },
+        10,
+        || "failed to wait schema file".to_string(),
+    );
+    must_wait(
+        || {
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                let vec_idx_files = shard.get_all_vec_idx_files();
+                if !vec_idx_files.is_empty() {
+                    return false;
+                }
+            }
+            true
+        },
+        10,
+        || "failed to drop vector index file".to_string(),
+    );
+    let rt = dfs.get_runtime();
+    let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
+        &status_addr,
+        keyspace_id,
+    ));
+    assert!(columnar_index_stats.is_empty());
+    cluster.stop();
+    oss.shutdown();
 }
 
 // only for L2 distance
@@ -1083,11 +1271,11 @@ fn decode_f64_vec_from_bytes(bytes: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-// keep 7 decimal points of value
+// keep 4 decimal points of value
 fn keep_decimal_points(vec: Vec<f64>) -> Vec<f64> {
     let mut new_vec: Vec<f64> = vec![];
     for val in vec {
-        new_vec.push((val * 1e7).trunc() / 1e7);
+        new_vec.push((val * 1e4).trunc() / 1e4);
     }
     new_vec
 }

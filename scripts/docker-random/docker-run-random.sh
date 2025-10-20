@@ -133,14 +133,14 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--upgrade-test-duration" "$2")
 		shift
 		;;
-	--disable-ia-for-old-version)
-		RUN_ARGS+=("--disable-ia-for-old-version")
-		;;
-	--enable-kv-engine-meta-diff)
-		RUN_ARGS+=("--enable-kv-engine-meta-diff")
+	--disable-value-cache)
+		RUN_ARGS+=("--disable-value-cache")
 		;;
 	--enable-tiflash-write-node)
 		RUN_ARGS+=("--enable-tiflash-write-node")
+		;;
+	--tidb-next-gen)
+		RUN_ARGS+=("--tidb-next-gen")
 		;;
 	--help)
 		show_help
@@ -206,5 +206,5 @@ for ((i = 0; i < "$CONCURRENCY"; i++)); do
 		$TMP_VOLUME \
 		$LOG_VOLUME \
 		"$IMAGE" \
-		/bin/sh /random/run-random.sh "$i" "$TESTNAME" "${RUN_ARGS[@]}"
+		/bin/bash /random/run-random.sh "$i" "$TESTNAME" "${RUN_ARGS[@]}"
 done

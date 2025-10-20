@@ -16,7 +16,12 @@ use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
-use kvengine::{context::IaCtx, GLOBAL_SHARD_END_KEY};
+use kvengine::{
+    context::IaCtx,
+    table::{DataBound, InnerKey},
+    table_id::get_table_id_from_data_bound,
+    GLOBAL_SHARD_END_KEY,
+};
 use kvproto::{
     metapb,
     metapb::Region,
@@ -33,9 +38,12 @@ use pd_client::{merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat
 use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
+use resource_control::TransferLeaderLimiter;
 use tikv_util::{
+    codec::bytes::decode_bytes,
     debug, error, info,
     store::{find_peer, QueryStats},
+    sys::disk::get_disks_stats,
     time::UnixSecs,
     timer::GLOBAL_TIMER_HANDLE,
     topn::TopN,
@@ -91,6 +99,8 @@ pub struct HeartbeatTask {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_columnar_size: u64,
+    pub approximate_columnar_kv_size: u64,
     pub replication_status: Option<RegionReplicationStatus>,
     pub bucket_stat: Option<BucketStat>,
 }
@@ -126,6 +136,7 @@ pub enum PdTask {
     },
     DestroyPeer {
         region_id: u64,
+        keyspace_id: Option<u32>,
     },
     UpdateMaxTimestamp {
         region_id: u64,
@@ -146,6 +157,7 @@ pub enum PdTask {
     },
     RoleChanged {
         region_id: u64,
+        keyspace_id: Option<u32>,
         role: StateRole,
     },
     UpdateRaftCpuUtil,
@@ -238,6 +250,8 @@ pub struct PeerStat {
     pub approximate_keys: u64,
     pub approximate_size: u64,
     pub approximate_kv_size: u64,
+    pub approximate_columnar_size: u64,
+    pub approximate_columnar_kv_size: u64,
     pub role: StateRole,
 
     pub down_peers: Vec<pdpb::PeerStats>,
@@ -328,8 +342,15 @@ impl Display for PdTask {
             PdTask::WriteStats { ref write_stats } => {
                 write!(f, "get the write statistics {:?}", write_stats)
             }
-            PdTask::DestroyPeer { ref region_id } => {
-                write!(f, "destroy peer of region {}", region_id)
+            PdTask::DestroyPeer {
+                ref region_id,
+                keyspace_id,
+            } => {
+                write!(
+                    f,
+                    "destroy peer of region {} keyspace_id {:?}",
+                    region_id, keyspace_id
+                )
             }
             PdTask::UpdateMaxTimestamp { region_id, .. } => write!(
                 f,
@@ -348,8 +369,18 @@ impl Display for PdTask {
             PdTask::SyncRegionById { region_id, .. } => {
                 write!(f, "sync region by id: {}", region_id)
             }
-            PdTask::RoleChanged { region_id, role } => {
-                write!(f, "region {} change role to {:?}", region_id, role)
+            PdTask::RoleChanged {
+                region_id,
+                keyspace_id,
+                role,
+            } => {
+                write!(
+                    f,
+                    "region {} keyspace {} change role to {:?}",
+                    region_id,
+                    keyspace_id.unwrap_or_default(),
+                    role
+                )
             }
             PdTask::UpdateRaftCpuUtil => write!(f, "update raft cpu utilization"),
         }
@@ -379,6 +410,7 @@ pub struct PdRunner {
     remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
+    transfer_leader_limiter: TransferLeaderLimiter,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -422,6 +454,7 @@ impl PdRunner {
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
         raft_cpu_collector: CpuUtilCollector,
+        transfer_leader_limiter: TransferLeaderLimiter,
     ) -> PdRunner {
         // TODO(x): support stats monitor.
         let cluster_id = pd_client.get_cluster_id().unwrap();
@@ -442,6 +475,7 @@ impl PdRunner {
             remote,
             kv,
             raft_cpu_collector,
+            transfer_leader_limiter,
         }
     }
 
@@ -612,10 +646,38 @@ impl PdRunner {
                 .map_or(false, |is_tiflash| *is_tiflash)
         });
 
+        // TODO: remove this after columnar kv size freshed.
+        let columnar_one_table = if let (Ok(lower_bound), Ok(upper_bound)) = (
+            decode_bytes(&mut region.get_start_key(), false),
+            decode_bytes(&mut region.get_end_key(), false),
+        ) {
+            let data_bound = DataBound::new(
+                InnerKey::from_outer_key(&lower_bound),
+                InnerKey::from_outer_end_key(&upper_bound),
+                false,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            min_table_id == max_table_id && region_stat.approximate_columnar_size > 0
+        } else {
+            false
+        };
+        // If there has tiflash replicas, use the kv size as the columnar kv size.
+        let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
+            Some(region_stat.approximate_kv_size)
+        // TODO: uncomment after columnar kv size freshed.
+        // } else if region_stat.approximate_columnar_kv_size > 0 {
+        //     Some(region_stat.approximate_columnar_kv_size)
+        } else if region_stat.approximate_columnar_size > 0 {
+            Some(region_stat.approximate_columnar_size)
+        } else {
+            None
+        };
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         PdRunner::set_storage_size_metric(
-            &region,
+            region.id,
+            keyspace_id,
             Some(region_stat.approximate_kv_size),
-            has_tiflash_replicas,
+            columnar_kv_size,
         );
 
         let changed = self
@@ -663,27 +725,22 @@ impl PdRunner {
     }
 
     pub fn set_storage_size_metric(
-        region: &metapb::Region,
+        region_id: u64,
+        keyspace_id: Option<u32>,
         kv_size: Option<u64>,
-        has_tiflash_replicas: bool,
+        columnar_kv_size: Option<u64>,
     ) {
-        let keyspace_id = rfengine::get_region_keyspace_id_str(region);
-        let region_id = region.get_id();
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
         match keyspace_id {
             None => {}
-            Some(keyspace_id_string) => {
+            Some(keyspace_id) => {
+                let keyspace_id_string = keyspace_id.to_string();
                 let keyspace_id_str = keyspace_id_string.as_str();
                 match kv_size {
                     None => {
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "used",
-                            region_id_str,
-                            keyspace_id_str,
-                        ]);
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "tiflash_used",
                             region_id_str,
                             keyspace_id_str,
                         ]);
@@ -694,15 +751,39 @@ impl PdRunner {
                             "region_id_str" => region_id_str,
                             "keyspace_id_str" => keyspace_id_str,
                             "kv_size"=>size,
-                            "has_tiflash_replicas" => has_tiflash_replicas,
                         );
                         STORE_SIZE_GAUGE_VEC
                             .with_label_values(&["used", region_id_str, keyspace_id_str])
                             .set(size as i64);
-                        let tiflash_size = if has_tiflash_replicas { size } else { 0 };
+                    }
+                }
+                match columnar_kv_size {
+                    None => {
+                        if STORE_SIZE_GAUGE_VEC
+                            .get_metric_with_label_values(&[
+                                "tiflash_used",
+                                region_id_str,
+                                keyspace_id_str,
+                            ])
+                            .is_ok()
+                        {
+                            let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                                "tiflash_used",
+                                region_id_str,
+                                keyspace_id_str,
+                            ]);
+                        }
+                    }
+                    Some(size) => {
+                        debug!(
+                            "update STORE_SIZE_GAUGE_VEC";
+                            "region_id_str" => region_id_str,
+                            "keyspace_id_str" => keyspace_id_str,
+                            "columnar_kv_size"=> size,
+                        );
                         STORE_SIZE_GAUGE_VEC
                             .with_label_values(&["tiflash_used", region_id_str, keyspace_id_str])
-                            .set(tiflash_size as i64);
+                            .set(size as i64);
                     }
                 }
             }
@@ -715,17 +796,18 @@ impl PdRunner {
         store_info: StoreInfo,
         _send_detailed_report: bool,
     ) {
-        let disk_stats = match fs2::statvfs(store_info.kv_engine.path()) {
-            Err(e) => {
-                error!(
-                    "get disk stat for rocksdb failed";
-                    "engine_path" => store_info.kv_engine.path(),
-                    "err" => ?e
-                );
-                return;
-            }
-            Ok(stats) => stats,
-        };
+        let (total_space, available_space) =
+            match get_disks_stats(&store_info.kv_engine.opts.local_dirs) {
+                Err(e) => {
+                    error!(
+                        "get disk stat for rocksdb failed";
+                        "engine_path" => store_info.kv_engine.path(),
+                        "err" => ?e
+                    );
+                    return;
+                }
+                Ok(stats) => stats,
+            };
 
         let mut report_peers = HashMap::default();
         for (region_id, region_peer) in &mut self.region_peers {
@@ -755,7 +837,7 @@ impl PdRunner {
 
         stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
 
-        let disk_cap = disk_stats.total_space();
+        let disk_cap = total_space;
         let capacity = if store_info.capacity == 0 || disk_cap < store_info.capacity {
             disk_cap
         } else {
@@ -768,7 +850,7 @@ impl PdRunner {
 
         // Note: `available + used_size` may be larger than `capacity`, when some
         // regions are sharing the same table files.
-        let available = disk_stats.available_space();
+        let available = available_space;
         store_info.kv_engine.set_available_space(available);
 
         if available == 0 {
@@ -985,6 +1067,7 @@ impl PdRunner {
     fn schedule_heartbeat_receiver(&mut self) {
         let router = self.router.clone();
         let store_id = self.store_id;
+        let transfer_leader_limiter = self.transfer_leader_limiter.clone();
 
         let fut = self.pd_client
             .handle_region_heartbeat_response(store_id, Box::new(move |mut resp: pdpb::RegionHeartbeatResponse| {
@@ -1025,11 +1108,22 @@ impl PdRunner {
                     let req = new_change_peer_v2_request(change_peer_v2.take_changes().into());
                     send_admin_request(&router, region_id, epoch, peer, req, Callback::None);
                 } else if resp.has_transfer_leader() {
+                    let mut transfer_leader = resp.take_transfer_leader();
+                    if !transfer_leader_limiter.allow(){
+                        let rate = transfer_leader_limiter.rate();
+                        info!(
+                            "reject transfer leader";
+                            "region" => tag,
+                            "from_peer" => ?peer,
+                            "to_peer" => ?transfer_leader.get_peer(),
+                            "rate" => rate,
+                        );
+                        return;
+                    }
                     PD_HEARTBEAT_COUNTER_VEC
                         .with_label_values(&["transfer leader"])
                         .inc();
 
-                    let mut transfer_leader = resp.take_transfer_leader();
                     info!(
                         "try to transfer leader";
                         "region" => tag,
@@ -1124,7 +1218,7 @@ impl PdRunner {
         }
     }
 
-    fn handle_destroy_peer(&mut self, region_id: u64) {
+    fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
         match self.region_peers.remove(&region_id) {
@@ -1134,6 +1228,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
+        Self::set_storage_size_metric(region_id, keyspace_id, None, None);
     }
 
     #[allow(unused)]
@@ -1371,12 +1466,13 @@ impl PdRunner {
         resp
     }
 
-    fn handle_role_changed(&mut self, region_id: u64, role: StateRole) {
+    fn handle_role_changed(&mut self, region_id: u64, keyspace_id: Option<u32>, role: StateRole) {
         let peer_stat = self.region_peers.entry(region_id).or_default();
         peer_stat.role = role;
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
+            Self::set_storage_size_metric(region_id, keyspace_id, None, None)
         }
     }
 }
@@ -1430,6 +1526,8 @@ impl Runnable for PdRunner {
                     peer_stat.approximate_size = hb_task.approximate_size;
                     peer_stat.approximate_keys = hb_task.approximate_keys;
                     peer_stat.approximate_kv_size = hb_task.approximate_kv_size;
+                    peer_stat.approximate_columnar_size = hb_task.approximate_columnar_size;
+                    peer_stat.approximate_columnar_kv_size = hb_task.approximate_columnar_kv_size;
 
                     let read_bytes_delta =
                         peer_stat.read_bytes - peer_stat.last_region_report_read_bytes;
@@ -1481,6 +1579,8 @@ impl Runnable for PdRunner {
                         approximate_size: hb_task.approximate_size,
                         approximate_keys: hb_task.approximate_keys,
                         approximate_kv_size: hb_task.approximate_kv_size,
+                        approximate_columnar_size: hb_task.approximate_columnar_size,
+                        approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,
                         last_report_ts,
                         cpu_usage: 0,
                     },
@@ -1499,7 +1599,10 @@ impl Runnable for PdRunner {
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
             PdTask::WriteStats { write_stats } => self.handle_write_stats(write_stats),
-            PdTask::DestroyPeer { region_id } => self.handle_destroy_peer(region_id),
+            PdTask::DestroyPeer {
+                region_id,
+                keyspace_id,
+            } => self.handle_destroy_peer(region_id, keyspace_id),
             PdTask::UpdateMaxTimestamp {
                 region_id,
                 initial_status,
@@ -1521,8 +1624,12 @@ impl Runnable for PdRunner {
             } => {
                 self.handle_sync_region_by_id(region_id, callback);
             }
-            PdTask::RoleChanged { region_id, role } => {
-                self.handle_role_changed(region_id, role);
+            PdTask::RoleChanged {
+                region_id,
+                keyspace_id,
+                role,
+            } => {
+                self.handle_role_changed(region_id, keyspace_id, role);
             }
             PdTask::UpdateRaftCpuUtil => {
                 self.raft_cpu_collector.update();

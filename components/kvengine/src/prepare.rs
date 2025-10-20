@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     iter::Iterator,
     ops::Deref,
     os::unix::fs::{FileExt, MetadataExt},
@@ -17,7 +17,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::mapref::entry::Entry;
-use file_system::{IoOp, IoType};
+use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
@@ -37,6 +37,7 @@ use crate::{
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         file::{FdCache, File, InMemFile, LocalFile},
+        get_local_dir,
         schema_file::SchemaFile,
         sstable::{SsTable, SsTableCore, SsTableProperty, PROP_KEY_MAX_TS},
         vector_index::VectorIndexFile,
@@ -329,7 +330,9 @@ impl EngineCore {
                     fm,
                     self.cache.clone(),
                     None,
+                    None,
                     encryption_key.clone(),
+                    self.columnar_meta_cache.clone(),
                 )?;
                 continue;
             }
@@ -447,7 +450,9 @@ impl EngineCore {
             &fm,
             self.cache.clone(),
             None,
+            None,
             encryption_key,
+            self.columnar_meta_cache.clone(),
         )?;
         Ok(())
     }
@@ -532,7 +537,7 @@ impl EngineCore {
                 }
             }
         }
-        new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
+        new_l0s.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
         let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
         for cf in 0..NUM_CFS {
             let scf = &mut scf_builders.as_mut_slice()[cf];
@@ -570,7 +575,6 @@ impl EngineCore {
         file_path: &Path,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
-        let mut sync_time = start_time;
         let tmp_file_name = Self::tmp_file_path(file_path);
         if use_direct_io {
             let mut writer =
@@ -581,28 +585,25 @@ impl EngineCore {
         } else {
             let mut file = std::fs::File::create(&tmp_file_name)
                 .table_ctx(id, "write_local_file.create_tmp")?;
-            let mut start_off = 0;
-            let write_batch_size = 256 * 1024;
-            while start_off < data.len() {
-                self.rate_limiter
-                    .request(IoType::Compaction, IoOp::Write, write_batch_size);
-                let end_off = std::cmp::min(start_off + write_batch_size, data.len());
-                file.write_all(&data[start_off..end_off])
-                    .table_ctx(id, "write_local_file.write_tmp")?;
-                start_off = end_off;
+            let synced_data = file_system::write_all_with_rate_limiter(
+                &mut file,
+                data.chunk(),
+                &self.rate_limiter,
+                256 * 1024,
+            )
+            .table_ctx(id, "write_local_file.write_tmp")?;
+            if synced_data < data.len() {
+                file.sync_data()
+                    .table_ctx(id, "write_local_file.sync_tmp")?;
             }
-            sync_time = Instant::now_coarse();
-            file.sync_data()
-                .table_ctx(id, "write_local_file.sync_tmp")?;
         }
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         let end_time = Instant::now_coarse();
         let takes_msg = format!(
-            "{:?}(w:{:?},s:{:?},r:{:?})", // total(write,sync,rename)
+            "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
             end_time.saturating_duration_since(start_time),
-            sync_time.saturating_duration_since(start_time),
-            rename_time.saturating_duration_since(sync_time),
+            rename_time.saturating_duration_since(start_time),
             end_time.saturating_duration_since(rename_time)
         );
         info!(
@@ -645,7 +646,7 @@ impl EngineCore {
         let mut f = fs::File::open(path).table_ctx(id, "read_local_file.open")?;
         if let Some(end_off) = end_off {
             let mut buf = vec![0; (end_off - start_off) as usize];
-            f.read_at(&mut buf, start_off).dfs_ctx(id, "read")?;
+            f.read_exact_at(&mut buf, start_off).dfs_ctx(id, "read")?;
             Ok(buf.into())
         } else {
             if start_off > 0 {
@@ -685,10 +686,10 @@ impl EngineCore {
         fm: &FileMeta,
         use_direct_io: bool,
     ) -> Result<Option<IaFile>> {
-        let IaCtx::Enabled(ia_mgr, data_dir) = self.ia_ctx.clone() else {
+        let IaCtx::Enabled(ia_mgr, data_dirs) = self.ia_ctx.clone() else {
             return Ok(None);
         };
-
+        let data_dir = get_local_dir(&data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
         let mut table_meta_file = self.open_local_file_with_file_path(
             id,
@@ -779,11 +780,12 @@ impl EngineCore {
         permit: Option<DfsLoadLimiterPermit>,
         use_direct_io: bool,
     ) -> Result<IaFile> {
-        let IaCtx::Enabled(ia_mgr, data_dir) = &self.ia_ctx else {
+        let IaCtx::Enabled(ia_mgr, data_dirs) = &self.ia_ctx else {
             unreachable!("ia_ctx should be enabled");
         };
 
         let data_len = table_meta_data.len();
+        let data_dir = get_local_dir(data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
         self.write_local_file_with_file_path(id, table_meta_data, use_direct_io, &meta_file_path)?;
         drop(permit);
@@ -957,23 +959,23 @@ impl EngineCore {
     }
 
     pub(crate) fn local_sst_file_path(&self, file_id: u64) -> PathBuf {
-        self.opts.local_dir.join(new_sst_filename(file_id))
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_sst_filename(file_id))
     }
 
     pub(crate) fn local_blob_file_path(&self, file_id: u64) -> PathBuf {
-        self.opts.local_dir.join(new_blob_filename(file_id))
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_blob_filename(file_id))
     }
 
     pub(crate) fn local_schema_file_path(&self, file_id: u64) -> PathBuf {
-        self.opts.local_dir.join(new_schema_filename(file_id))
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_schema_filename(file_id))
     }
 
     pub(crate) fn local_columnar_file_path(&self, file_id: u64) -> PathBuf {
-        self.opts.local_dir.join(new_columnar_filename(file_id))
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_columnar_filename(file_id))
     }
 
     pub(crate) fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
-        self.opts.local_dir.join(new_vector_index_filename(file_id))
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_vector_index_filename(file_id))
     }
 
     fn tmp_file_path(file_path: &Path) -> PathBuf {

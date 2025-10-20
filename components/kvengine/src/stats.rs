@@ -9,6 +9,7 @@ use schema::schema::{
     StorageClass, StorageClassSpec, STORAGE_CLASS_SPEC_STR_AUTO, STORAGE_CLASS_TIER_IA,
 };
 use serde::Deserialize;
+use tikv_util::set_current_region;
 
 use crate::{
     metrics::{
@@ -16,7 +17,8 @@ use crate::{
         ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
     },
     table::{BoundedDataSet, DataBound, InnerKey},
-    IdVer, LevelHandler, COLUMNAR_LEVELS, EXTRA_CF, NUM_CFS, WRITE_CF,
+    IdVer, LevelHandler, MajorCompactionType, COLUMNAR_LEVELS, EXTRA_CF, LOCK_CF, NUM_CFS,
+    WRITE_CF,
 };
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -27,6 +29,7 @@ pub struct EngineStats {
     pub num_initial_flushed_shard: usize,
     pub num_active_shards: usize,
     pub num_compacting_shards: usize,
+    pub num_pending_compaction_shards: usize,
     pub num_has_del_prefixes_shards: usize,
     pub num_inner_key_shards: usize,
     pub ready_destroy_range_shards: Vec<IdVer>,
@@ -135,6 +138,8 @@ impl super::Engine {
             }
             if shard.compacting {
                 engine_stats.num_compacting_shards += 1;
+            } else if shard.compaction_score > 1.0 {
+                engine_stats.num_pending_compaction_shards += 1;
             }
             if shard.flushed {
                 engine_stats.num_initial_flushed_shard += 1;
@@ -183,6 +188,7 @@ impl super::Engine {
                 let engine_col_level = &mut engine_stats.columnar_levels[i];
                 engine_col_level.num_files += col_level.num_files;
                 engine_col_level.data_size += col_level.data_size;
+                engine_col_level.data_kv_size += col_level.data_kv_size;
             }
             engine_stats.vector_indexes.data_size += shard.vector_indexes.data_size;
             engine_stats.vector_indexes.num_files += shard.vector_indexes.num_files;
@@ -232,6 +238,7 @@ impl super::Engine {
         table_id: i64,
         index_id: Option<i64>, /* used for vector index, to be removed (use
                                 * collect_columnar_index_stats instead) */
+        shard_ids: Vec<u64>,
     ) -> ColumnarStatusResp {
         let mut ready = 0;
         let mut vector_index_ready = 0;
@@ -245,17 +252,9 @@ impl super::Engine {
             InnerKey::from_outer_end_key(&table_upper_key),
             false,
         );
-        let keyspace_shard_ids = self.get_keyspace_shards(keyspace_id);
-        if keyspace_shard_ids.is_none() {
-            return ColumnarStatusResp {
-                ready: 0,
-                vector_index_ready: 0,
-                total: 0,
-            };
-        }
-        keyspace_shard_ids.unwrap().iter().for_each(|shard_id| {
+        shard_ids.iter().for_each(|shard_id| {
             if let Some(shard) = self.get_shard(*shard_id) {
-                if shard.overlap_bound(table_bound) {
+                if shard.keyspace_id == keyspace_id && shard.overlap_bound(table_bound) {
                     if shard.has_columnar_table(table_id) {
                         ready += 1;
                     }
@@ -276,16 +275,20 @@ impl super::Engine {
     }
 
     /// Returns the aggregated stats about columnar indexes for all shards.
-    pub fn collect_columnar_index_stats(&self, keyspace_id: u32) -> Vec<super::ColumnarIndexStats> {
+    pub fn collect_columnar_index_stats(
+        &self,
+        keyspace_id: u32,
+    ) -> crate::Result<Vec<super::ColumnarIndexStats>> {
         let mut res_map = super::ColumnarIndexStatsByTableIndex::default();
         if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
-            shard_ids.iter().for_each(|shard_id| {
+            for shard_id in shard_ids.iter() {
                 if let Some(shard) = self.get_shard(*shard_id) {
                     if shard.is_active() {
-                        res_map.merge_from(shard.collect_columnar_index_stats());
+                        set_current_region(*shard_id);
+                        res_map.merge_from(shard.collect_columnar_index_stats()?);
                     }
                 }
-            });
+            }
         }
         // Just take out map values as a vector and return the vector.
         // We cannot return the map directly because map key is a tuple and cannot be
@@ -296,7 +299,7 @@ impl super::Engine {
                 .cmp(&b.table_id)
                 .then(a.index_id.cmp(&b.index_id))
         });
-        res_vec
+        Ok(res_vec)
     }
 }
 
@@ -326,7 +329,6 @@ pub struct ShardStats {
     pub l0_table_size: u64,
     pub l0_cf_table_size: [u64; NUM_CFS],
     pub cfs: Vec<CfStats>,
-    pub col_levels_stats: Vec<LevelStats>,
 
     pub index_size: u64,
     pub in_mem_index_size: u64,
@@ -368,6 +370,7 @@ pub struct ShardStats {
     pub schema_version: i64,
     pub schema_restore_version: u64,
     pub columnar_tables: usize,
+    pub unconverted_l0_count: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub vector_indexes: VectorIndexStats,
     pub encryption: bool,
@@ -407,7 +410,7 @@ impl ShardStats {
     }
 }
 
-#[derive(Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ShardStatsLite {
@@ -473,6 +476,7 @@ impl CfStats {
 pub struct ColumnarLevelStats {
     pub num_files: usize,
     pub data_size: u64,
+    pub data_kv_size: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
@@ -495,10 +499,15 @@ pub struct LevelStatsLite {
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
+    // The followings are for LOCK_CF & level 1+ only.
+    pub lv1plus_min_max_lock_ts: u64,
+    // The following are for EXTRA_CF & level 1 only.
+    pub lv1_min_max_extra_ts: u64,
     // The following is for WRITE_CF & EXTRA_CF
     pub max_ts: u64,
     // The following is for Columnar.
     pub columnar_size: u64,
+    pub columnar_kv_size: u64, // Total kv size of columnar tables.
 }
 
 impl LevelStatsLite {
@@ -513,6 +522,25 @@ impl LevelStatsLite {
             self.lv2plus_tombs += other.lv2plus_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.columnar_size += other.columnar_size;
+            self.columnar_kv_size += other.columnar_kv_size;
+        } else if cf == LOCK_CF {
+            #[allow(clippy::collapsible_if)]
+            if other.lv1plus_min_max_lock_ts > 0 {
+                if self.lv1plus_min_max_lock_ts == 0
+                    || self.lv1plus_min_max_lock_ts > other.lv1plus_min_max_lock_ts
+                {
+                    self.lv1plus_min_max_lock_ts = other.lv1plus_min_max_lock_ts;
+                }
+            }
+        } else if cf == EXTRA_CF {
+            #[allow(clippy::collapsible_if)]
+            if other.lv1_min_max_extra_ts > 0 {
+                if self.lv1_min_max_extra_ts == 0
+                    || self.lv1_min_max_extra_ts > other.lv1_min_max_extra_ts
+                {
+                    self.lv1_min_max_extra_ts = other.lv1_min_max_extra_ts;
+                }
+            }
         }
         self.max_ts = max_ts_by_cf(self.max_ts, cf, other.max_ts);
     }
@@ -535,7 +563,6 @@ pub struct LevelStats {
     pub tombs: usize,
     pub kv_size: u64,
     pub in_use_blob_size: u64,
-    pub columnar_size: u64,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
@@ -724,15 +751,6 @@ impl super::Shard {
             }
             cfs.push(cf_stat);
         }
-        let mut col_levels_stats = vec![];
-        for cl in data.col_levels.levels.as_slice() {
-            let mut level_stats = LevelStats::default();
-            level_stats.level = cl.level;
-            for tbl in cl.files.as_slice() {
-                level_stats.columnar_size += tbl.size();
-            }
-            col_levels_stats.push(level_stats);
-        }
         total_size += in_use_blob_size;
         let priority = self.compaction_priority.read().unwrap().clone();
         let compaction_cf = priority.as_ref().map_or(0, |x| x.cf());
@@ -742,10 +760,16 @@ impl super::Shard {
         let schema_version = data.schema_version;
         let schema_restore_version = data.restore_version;
         let columnar_tables = data.columnar_table_ids.len();
+        let unconverted_l0_count = data.col_levels.unconverted_l0s.len();
         let mut columnar_levels = vec![ColumnarLevelStats::default(); COLUMNAR_LEVELS];
         for (i, l) in data.col_levels.levels.iter().enumerate() {
             columnar_levels[i].num_files = l.files.len();
             columnar_levels[i].data_size = l.files.iter().map(|c| c.get_file().size()).sum();
+            columnar_levels[i].data_kv_size = l
+                .files
+                .iter()
+                .map(|c| c.get_estimated_kv_size() as u64)
+                .sum();
         }
         let mut vector_indexes = VectorIndexStats::default();
         for vi in data.vector_indexes.get_all() {
@@ -776,7 +800,6 @@ impl super::Shard {
             total_blob_size,
             in_use_blob_size,
             cfs,
-            col_levels_stats,
             base_version: self.get_base_version(),
             meta_sequence: self.get_meta_sequence(),
             write_sequence: self.get_write_sequence(),
@@ -800,7 +823,8 @@ impl super::Shard {
             has_del_prefixes: !pending_ops.del_prefixes.is_empty(),
             ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
             trim_over_bound: pending_ops.trim_over_bound,
-            manual_major_compaction: pending_ops.manual_major_compaction,
+            manual_major_compaction: pending_ops.manual_major_compaction
+                != MajorCompactionType::Disable,
             storage_class_spec: sc_spec,
             ia: ia_stats,
             is_sync: data.is_sync(),
@@ -809,6 +833,7 @@ impl super::Shard {
             schema_version,
             schema_restore_version,
             columnar_tables,
+            unconverted_l0_count,
             columnar_levels,
             vector_indexes,
             encryption: self.is_encrypted(),
@@ -926,11 +951,14 @@ mod tests {
             data_size: 10000,
             blob_size: 20000,
             kv_size: 8000,
+            columnar_kv_size: 1000,
             ia_kv_size: 800,
             entries: 2000,
             lv2plus_max_ts: 50,
             lv2plus_tombs: 1000,
             lv2plus_entries_write_cf: 1500,
+            lv1plus_min_max_lock_ts: 80,
+            lv1_min_max_extra_ts: 30,
             max_ts: 100,
             columnar_size: 30000,
         };
@@ -945,11 +973,14 @@ mod tests {
                 data_size: 20000,
                 blob_size: 40000,
                 kv_size: 16000,
+                columnar_kv_size: 2000,
                 ia_kv_size: 1600,
                 entries: 4000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
                 lv2plus_entries_write_cf: 3000,
+                lv1plus_min_max_lock_ts: 80,
+                lv1_min_max_extra_ts: 30,
                 max_ts: 110,
                 columnar_size: 60000,
             }
@@ -957,18 +988,22 @@ mod tests {
 
         stats2.max_ts = 120;
         stats2.lv2plus_max_ts = 70;
+        stats2.lv1plus_min_max_lock_ts = 60;
         stats1.add(&stats2, LOCK_CF);
         assert_eq!(
             stats1,
             LevelStatsLite {
                 data_size: 30000,
                 blob_size: 60000,
-                kv_size: 16000,   // unchanged
-                ia_kv_size: 1600, // unchanged
+                kv_size: 16000,         // unchanged
+                columnar_kv_size: 2000, // unchanged
+                ia_kv_size: 1600,       // unchanged
                 entries: 6000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
+                lv1plus_min_max_lock_ts: 60,    // unchanged
+                lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 110,                    // unchanged
                 columnar_size: 60000,
             }
@@ -981,12 +1016,15 @@ mod tests {
             LevelStatsLite {
                 data_size: 40000,
                 blob_size: 80000,
-                kv_size: 16000,   // unchanged
-                ia_kv_size: 1600, // unchanged
+                kv_size: 16000,         // unchanged
+                columnar_kv_size: 2000, // unchanged
+                ia_kv_size: 1600,       // unchanged
                 entries: 8000,
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
+                lv1plus_min_max_lock_ts: 60,    // unchanged
+                lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,
                 columnar_size: 60000,
             }
@@ -1001,11 +1039,14 @@ mod tests {
                 data_size: 40000,               // unchanged
                 blob_size: 80000,               // unchanged
                 kv_size: 16000,                 // unchanged
+                columnar_kv_size: 2000,         // unchanged
                 ia_kv_size: 1600,               // unchanged
                 entries: 8000,                  // unchanged
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
+                lv1plus_min_max_lock_ts: 60,    // unchanged
+                lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,                    // unchanged
                 columnar_size: 70000,
             }

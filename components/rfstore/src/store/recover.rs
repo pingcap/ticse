@@ -3,10 +3,12 @@
 use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-use kvengine::{collect_snap_lock_txn_file_refs, Engine, FilePrepareType, Shard, ShardMeta};
+use kvengine::{
+    collect_snap_lock_txn_file_refs, table::SnapVersion, Engine, FilePrepareType, Shard, ShardMeta,
+};
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
@@ -171,10 +173,10 @@ impl RecoverHandler {
         (region, raft_state.last_preprocessed_index)
     }
 
-    fn get_state_keys(&self, peer_id: u64) -> Vec<Vec<u8>> {
+    fn get_state_keys(&self, peer_id: u64) -> Vec<Bytes> {
         let mut state_keys = vec![];
         self.rf_engine.iterate_peer_states(peer_id, false, |k, _| {
-            state_keys.push(k.to_vec());
+            state_keys.push(k.clone());
             true
         });
         state_keys
@@ -207,6 +209,7 @@ impl RecoverHandler {
         ctx: &mut ApplyContext,
         shard: &Arc<Shard>,
         meta: &ShardMeta,
+        is_parent: bool,
     ) -> kvengine::Result<()> {
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
@@ -262,7 +265,7 @@ impl RecoverHandler {
                     // children to copy.
                     ctx.engine.switch_mem_table(
                         shard,
-                        meta.base_version + ctx.exec_log_index,
+                        SnapVersion::new(meta.base_version, ctx.exec_log_index),
                         true,
                         ctx.exec_log_index,
                     );
@@ -276,7 +279,8 @@ impl RecoverHandler {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
                     prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
                 }
-                let cs = if rlog::is_engine_meta_log(custom.data) {
+                let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
+                    // parent table may failed to apply change set, because write cf sst is mising.
                     Some(recover_change_set(
                         ctx,
                         e,
@@ -297,6 +301,9 @@ impl RecoverHandler {
             applier.apply_state.applied_index = ctx.exec_log_index;
             applier.apply_state.applied_index_term = ctx.exec_log_term;
         }
+        if let Some(last_entry) = entries.last() {
+            shard.update_write_sequence_on_recover(last_entry.index);
+        }
         Ok(())
     }
 }
@@ -307,9 +314,10 @@ impl kvengine::RecoverHandler for RecoverHandler {
         engine: &Engine,
         shard: &Arc<Shard>,
         meta: &ShardMeta,
+        is_parent: bool,
     ) -> kvengine::Result<()> {
         let mut ctx = ApplyContext::new(engine.clone(), None);
-        self.recover_with_apply_ctx(&mut ctx, shard, meta)
+        self.recover_with_apply_ctx(&mut ctx, shard, meta, is_parent)
     }
 }
 

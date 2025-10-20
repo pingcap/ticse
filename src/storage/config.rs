@@ -218,10 +218,10 @@ pub struct FlowControlConfig {
     pub soft_region_mem_limit: ReadableSize,
     #[online_config(skip)]
     pub hard_region_mem_limit: ReadableSize,
-    // Region level flow controls for L0 table size, defaults to 4 x LSM base_size.
+    // Region level flow controls for L0 table size, defaults to the same as soft_region_mem_limit.
     #[online_config(skip)]
     pub soft_region_l0table_size_limit: Option<ReadableSize>,
-    // Region level flow controls for L0 table size, defaults to 16 x LSM base_size.
+    // Region level flow controls for L0 table size, defaults to the same as hard_region_mem_limit.
     #[online_config(skip)]
     pub hard_region_l0table_size_limit: Option<ReadableSize>,
     // Max speed limit of single region when size of memory usage reaches `soft_region_mem_limit`,
@@ -307,9 +307,10 @@ pub struct BlockCacheConfig {
 
 impl Default for BlockCacheConfig {
     fn default() -> BlockCacheConfig {
+        let total_mem = SysQuota::memory_limit_in_bytes();
         BlockCacheConfig {
             shared: true,
-            capacity: None,
+            capacity: Some(ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)),
             num_shard_bits: 6,
             strict_capacity_limit: false,
             high_pri_pool_ratio: 0.8,

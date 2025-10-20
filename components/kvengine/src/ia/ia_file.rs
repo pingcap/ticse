@@ -19,18 +19,19 @@ use schema::schema::StorageClass;
 
 use crate::{
     dfs,
-    dfs::FileType,
+    dfs::{Dfs, FileType},
     ia::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
-    new_columnar_filename, new_sst_filename, new_vector_index_filename,
+    new_blob_filename, new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
+        blobtable::{self, blobtable::BlobTable},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, InMemFile, MmapData},
         search, sstable,
-        sstable::SsTable,
+        sstable::{Index, SsTable},
         vector_index::VectorIndexFileFooter,
         Error, Result,
     },
@@ -71,6 +72,7 @@ impl IaFile {
             FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
             FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
+            FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {:?}",
                 fm.file_type
@@ -241,6 +243,41 @@ impl IaFile {
         Ok(f)
     }
 
+    fn open_for_blob(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
+        let footer_data = table_meta_file.read_footer(BlobTable::footer_size())?;
+        let mut footer = blobtable::builder::BlobFooter::default();
+        footer.unmarshal(&footer_data);
+        if !footer.is_match() {
+            return Err(Error::IaMgr(format!(
+                "{id} open for blob: footer not match"
+            )));
+        }
+
+        let meta_size = table_meta_file.size();
+        let table_meta_off = footer.index_offset as u64;
+        let segment_size = mgr.segment_size() as u64;
+        let mut f = Self {
+            id,
+            size: table_meta_off + meta_size,
+            ftype: FileType::Blob,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file: table_meta_file.clone(),
+            mgr,
+        };
+
+        let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
+        let mut builder = SegmentOffsetsBuilder::new(segment_size);
+        let index = Index::new_for_blob(table_offsets_data)?;
+        for pos in 0..index.num_blocks() {
+            builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
+        }
+        builder.push_boundary(table_meta_off);
+        f.segment_offsets = builder.finish();
+
+        Ok(f)
+    }
+
     async fn read_range(&self, mut read_at: ReadAt<'_>) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
 
@@ -257,7 +294,7 @@ impl IaFile {
         let ident = self.align_to_segment(start_off, end_off)?;
         debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
         self.mgr
-            .read_segment(ident, self.ftype, None, None, &mut read_at)
+            .read_segment(ident, self.ftype, None, None, &mut read_at, None)
             .await
     }
 
@@ -273,11 +310,14 @@ impl IaFile {
         data_dir: &Path,
         opts: &dfs::Options,
         ia_mgr: &IaManager,
+        dfs: Option<&dyn Dfs>,
     ) -> Result<Bytes> {
         let local_path = table_meta_file_local_path(file_id, ftype, data_dir);
         let local_path_cloned = local_path.clone();
         let runtime = ia_mgr.get_dfs().get_runtime();
         let read_result = runtime.spawn_blocking(move || fs::read(local_path_cloned));
+        let ia_dfs = ia_mgr.get_dfs();
+        let dfs = dfs.unwrap_or(ia_dfs);
         let table_meta_data = match read_result.await.unwrap() {
             Ok(bytes) => {
                 let should_set_mtime = ia_mgr.access_table_meta(file_id);
@@ -298,13 +338,9 @@ impl IaFile {
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let opts = opts.with_type(ftype).with_start_off(table_meta_off);
-                let bytes = ia_mgr
-                    .get_dfs()
-                    .read_file(file_id, opts)
-                    .await
-                    .map_err(|err| {
-                        Error::IaMgr(format!("{} prepare meta: failed: {:?}", file_id, err))
-                    })?;
+                let bytes = dfs.read_file(file_id, opts).await.map_err(|err| {
+                    Error::IaMgr(format!("{} prepare meta: failed: {:?}", file_id, err))
+                })?;
                 let bytes_cloned = bytes.clone();
                 let save_res = runtime.spawn_blocking(move || {
                     Self::save_table_meta(file_id, &local_path, &bytes_cloned)
@@ -442,7 +478,7 @@ impl File for IaFile {
             end_off: self.table_meta_off,
         };
 
-        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
+        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype, None).await?;
 
         let file = segment_handle.into_inner();
         Ok(file.mmap()?.to_aligned())
@@ -467,7 +503,7 @@ impl File for IaFile {
                     continue;
                 }
                 ident_set.insert(ident.start_off);
-                if !self.mgr.is_segment_cached(&ident) {
+                if !self.mgr.is_segment_cached(ident) {
                     segments.push(ident);
                 }
                 total_segments += 1;
@@ -486,6 +522,10 @@ impl File for IaFile {
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
+    }
+
+    fn mem_size(&self) -> u64 {
+        self.table_meta_file.size() + self.segment_offsets.len() as u64 * 8 + 8 * 3 + 1
     }
 }
 
@@ -599,6 +639,11 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
         FileType::VectorIndex => data_dir.join(format!(
             "{}.{}",
             new_vector_index_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
+        FileType::Blob => data_dir.join(format!(
+            "{}.{}",
+            new_blob_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
         _ => unimplemented!("file type not supported: {:?}", file_type),

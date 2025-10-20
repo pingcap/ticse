@@ -32,7 +32,8 @@ use crate::{
 // work for most applications. Consider using that as a starting point before
 // customizing it for your own needs.
 pub struct Options {
-    pub local_dir: PathBuf,
+    pub local_dirs: Vec<PathBuf>,
+
     /// Base_size is th maximum L1 size before trigger a compaction.
     /// The L2 size is 10x of the base size, L3 size is 100x of the base size.
     pub base_size: u64,
@@ -98,6 +99,8 @@ pub struct Options {
     build_columnar: AtomicBool,
     /// Enable columnar table read.
     pub read_columnar: bool,
+    /// Enable gc lock & extra cf.
+    pub gc_lock_extra_cf: bool,
 
     /// Threshold of low available space. Reject some requests when available
     /// space is lower than this.
@@ -107,7 +110,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            local_dir: PathBuf::from("/tmp"),
+            local_dirs: vec![PathBuf::from("/tmp")],
             base_size: DEFAULT_BASE_SIZE,
             max_block_cache_size: 0,
             num_compactors: 3,
@@ -136,6 +139,7 @@ impl Default for Options {
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             read_columnar: false,
+            gc_lock_extra_cf: false,
             low_space_threshold: 0,
         }
     }
@@ -183,8 +187,8 @@ impl Default for FlowControlOptions {
             enable: false,
             soft_region_mem_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
             hard_region_mem_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
-            soft_region_l0table_size_limit: DEFAULT_BASE_SIZE * 4,
-            hard_region_l0table_size_limit: DEFAULT_BASE_SIZE * 16,
+            soft_region_l0table_size_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
+            hard_region_l0table_size_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
             max_region_speed_limit: DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
             min_region_speed_limit: DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
         }
@@ -225,7 +229,13 @@ pub trait RecoverHandler: Clone + Send {
     // Recovers from the shard's state to the state that is stored in the toState
     // property. So the Engine has a chance to execute pre-split command.
     // If toState is nil, the implementation should recovers to the latest state.
-    fn recover(&self, engine: &Engine, shard: &Arc<Shard>, info: &ShardMeta) -> Result<()>;
+    fn recover(
+        &self,
+        engine: &Engine,
+        shard: &Arc<Shard>,
+        info: &ShardMeta,
+        is_parent: bool,
+    ) -> Result<()>;
 }
 
 pub trait MetaIterator {

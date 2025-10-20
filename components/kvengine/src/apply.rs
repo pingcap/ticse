@@ -19,13 +19,14 @@ use crate::{
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFile, ColumnarLevels},
+        columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
-        BoundedDataSet, TxnFile,
+        BoundedDataSet, SnapVersion, TxnFile,
     },
+    table_id::get_table_id_from_ingest_files,
     *,
 };
 
@@ -107,7 +108,9 @@ impl ChangeSet {
         meta: &FileMeta,
         cache: BlockCache,
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
+        columnar_file_cache: Option<ColumnarFileCache>,
         encryption_key: Option<EncryptionKey>,
+        columnar_meta_cache: ColumnarMetaCache,
     ) -> Result<()> {
         match meta.file_type {
             FileType::Sst => {
@@ -124,7 +127,10 @@ impl ChangeSet {
                 self.blob_tables.insert(id, blob_table);
             }
             FileType::Columnar => {
-                self.col_files.insert(id, ColumnarFile::open(file)?);
+                self.col_files.insert(
+                    id,
+                    ColumnarFile::open(file, columnar_file_cache, columnar_meta_cache.clone())?,
+                );
             }
             FileType::Schema => {
                 self.schema_file = Some(SchemaFile::open(file)?);
@@ -227,7 +233,7 @@ pub(crate) fn create_snapshot_tables(
             );
         }
     }
-    l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+    l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
 
     if prepare_sst {
         for blob_create in blob_creates {
@@ -288,7 +294,7 @@ pub(crate) fn create_snapshot_tables(
                 );
             }
         }
-        col_levels.l2_snap_version = snap.columnar_l2_snap_version;
+        col_levels.l2_snap_version = snap.columnar_l2_snap_version.into();
         col_levels.sort();
         for vec_idx_pb in snap.get_vector_indexes() {
             for vec_idx_file_pb in vec_idx_pb.get_files() {
@@ -303,7 +309,7 @@ pub(crate) fn create_snapshot_tables(
                 vec_idx_pb.get_table_id(),
                 vec_idx_pb.get_index_id(),
                 vec_idx_pb.get_col_id(),
-                vec_idx_pb.get_snap_version(),
+                vec_idx_pb.get_snap_version().into(),
             );
         }
         vector_indexes.sort();
@@ -315,6 +321,7 @@ pub(crate) fn create_snapshot_tables(
     builder.set_lock_txn_files(tables.lock_txn_files.clone());
     builder.set_columnar_levels(col_levels);
     builder.set_vector_indexes(vector_indexes);
+    builder.set_persisted_version(SnapVersion::new(snap.base_version, snap.data_sequence));
 }
 
 // Note: keep consistency with `create_snapshot_tables`.
@@ -424,8 +431,8 @@ impl EngineCore {
             self.apply_restore_shard(&shard, cs)?;
         } else if cs.has_update_schema_meta() {
             self.apply_update_schema_meta(&shard, cs);
-        } else if cs.get_clear_columnar() {
-            self.apply_clear_columnar(&shard);
+        } else if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
+            self.apply_clear_columnar(&shard, cs);
         } else if cs.get_property_key() == STORAGE_CLASS_KEY {
             self.apply_update_storage_class(&shard, cs);
         }
@@ -448,6 +455,7 @@ impl EngineCore {
         let flush = cs.get_flush();
         let old_data = shard.get_data();
         let mut new_mem_tbls = old_data.mem_tbls.clone();
+        let flush_version = flush.get_version().into();
         if flush.has_l0_create() || !flush.get_l0_creates().is_empty() {
             let mut l0s = vec![];
             if flush.has_l0_create() {
@@ -459,10 +467,10 @@ impl EngineCore {
                 let l0_tbl = cs.l0_tables.get(&l0_create.get_id()).unwrap().clone();
                 l0s.push(l0_tbl);
             }
-            let l0_version = l0s.first().unwrap().version();
+            let l0_snap_version = l0s.first().unwrap().snap_version();
             let last = new_mem_tbls.pop().unwrap();
-            let last_version = last.get_version();
-            if last_version != l0_version {
+            let last_version = last.get_snap_version();
+            if last_version != l0_snap_version {
                 #[cfg(feature = "debug-trace-mem-table")]
                 {
                     debug::dump_mem_table_actions(shard.id);
@@ -474,7 +482,7 @@ impl EngineCore {
                     shard.tag(),
                     last_version,
                     last.size(),
-                    l0_version,
+                    l0_snap_version,
                     shard.get_meta_sequence(),
                     cs.sequence,
                 );
@@ -493,6 +501,7 @@ impl EngineCore {
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0_tbls);
             builder.set_columnar_levels(col_levels);
+            builder.set_persisted_version(flush_version);
             shard.set_data(builder.build());
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
         } else {
@@ -504,12 +513,12 @@ impl EngineCore {
                 let last = new_mem_tbls.pop().unwrap();
                 let mut builder = ShardDataBuilder::new(old_data);
                 builder.set_mem_tbls(new_mem_tbls);
+                builder.set_persisted_version(flush_version);
                 shard.set_data(builder.build());
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
             }
         }
-        store_u64(&shard.snap_version, flush.get_version());
-        shard.clear_finished_txn_file_refs(flush.version);
+        shard.clear_finished_txn_file_refs(flush.version.into());
     }
 
     fn apply_initial_flush(&self, shard: &Shard, cs: &ChangeSet) {
@@ -533,14 +542,17 @@ impl EngineCore {
         // `lock_txn_files` is ignored because it does not depend on initial flush to
         // keep consistency between peers, as only target region has txn file locks.
         builder.set_lock_txn_files(data.lock_txn_files.clone());
-        let mut max_flushed_mem_tbl_version = 0;
+        let mut max_flushed_mem_tbl_version = SnapVersion::zero();
+        let new_snap_version =
+            SnapVersion::new(initial_flush.base_version, initial_flush.data_sequence);
+        builder.set_persisted_version(new_snap_version);
         mem_tbls.retain(|x| {
-            let version = x.get_version();
+            let mem_tbl_snap_version = x.get_snap_version();
             let flushed =
-                version > 0 && version <= initial_flush.base_version + initial_flush.data_sequence;
+                mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version <= new_snap_version;
             if flushed {
-                if max_flushed_mem_tbl_version < version {
-                    max_flushed_mem_tbl_version = version;
+                if max_flushed_mem_tbl_version < mem_tbl_snap_version {
+                    max_flushed_mem_tbl_version = mem_tbl_snap_version;
                 }
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(x.clone()));
             }
@@ -605,8 +617,10 @@ impl EngineCore {
             let cf = comp.cf as usize;
             let new_top_level = self.new_level(shard, cs, &data, cf, &mut del_files, false);
             new_cfs[cf].set_level(new_top_level);
-            let new_bottom_level = self.new_level(shard, cs, &data, cf, &mut del_files, true);
-            new_cfs[cf].set_level(new_bottom_level);
+            if CF_LEVELS[cf] > comp.level as usize {
+                let new_bottom_level = self.new_level(shard, cs, &data, cf, &mut del_files, true);
+                new_cfs[cf].set_level(new_bottom_level);
+            }
             // For move down operation, the TableCreates may contains TopDeletes, we don't
             // want to delete them.
             for create in comp.get_table_creates() {
@@ -746,7 +760,7 @@ impl EngineCore {
                         .into_iter()
                         .map(|id| cs.l0_tables.get(&id).unwrap().clone()),
                 );
-                new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
+                new_l0s.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
             } else {
                 let old_level = new_cfs[cf as usize].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();
@@ -793,13 +807,12 @@ impl EngineCore {
                     );
                 }
             }
-            for deleted in tc.get_table_deletes() {
-                new_col_levels
-                    .unconverted_l0s
-                    .retain(|l0| l0.id() != deleted.get_id());
-            }
         }
-
+        for deleted in tc.get_table_deletes() {
+            new_col_levels
+                .unconverted_l0s
+                .retain(|l0| l0.id() != deleted.get_id());
+        }
         let mut columnar_deletes = HashSet::new();
         for deleted in tc.get_columnar_deletes() {
             columnar_deletes.insert(deleted.get_id());
@@ -977,7 +990,7 @@ impl EngineCore {
             let l0_table = cs.l0_tables.get(&l0_create.get_id()).unwrap().clone();
             new_l0s.push(l0_table);
         }
-        new_l0s.sort_unstable_by(|a, b| b.version().cmp(&a.version()));
+        new_l0s.sort_unstable_by(|a, b| b.snap_version().cmp(&a.snap_version()));
         let mut scf_builder = ShardCfBuilder::new(0);
         for level in &old_data.cfs[0].levels {
             for old_tbl in level.tables.as_ref() {
@@ -990,11 +1003,16 @@ impl EngineCore {
         }
         let new_cf = scf_builder.build();
         let mut new_cfs = old_data.cfs.clone();
+        let mut columnar_table_ids = old_data.columnar_table_ids.clone();
+        if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
+            columnar_table_ids.retain(|id| *id != table_id);
+        }
         new_cfs[0] = new_cf;
         let mut builder = ShardDataBuilder::new(old_data);
         builder.set_l0_tbls(new_l0s);
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
+        builder.set_columnar_table_ids(columnar_table_ids);
         shard.set_data(builder.build());
         Ok(())
     }
@@ -1036,6 +1054,7 @@ impl EngineCore {
             cs.get_restore_version(),
             cs.get_schema_file(),
         );
+        builder.set_persisted_version(SnapVersion::new(snap.base_version, cs.sequence));
         let new_data = builder.build();
         let new_inner_key_off = new_data.inner_key_off;
         new_shard.set_data(new_data);
@@ -1046,7 +1065,6 @@ impl EngineCore {
         store_u64(&new_shard.write_sequence, cs.sequence);
         debug_assert!(!cs.has_parent());
         store_bool(&new_shard.initial_flushed, true);
-        store_u64(&new_shard.snap_version, snap.base_version + cs.sequence);
 
         let old_data = old_shard.get_data();
         let old_inner_key_off = old_data.inner_key_off;
@@ -1056,9 +1074,9 @@ impl EngineCore {
         }
 
         info!(
-            "{} restore shard: mem_table_version {}, change {:?}",
+            "{} restore shard: mem_table_snap_version {}, change {:?}",
             new_shard.tag(),
-            new_shard.load_mem_table_version(),
+            new_shard.load_mem_table_snap_version(),
             &cs,
         );
         if old_inner_key_off != new_inner_key_off {
@@ -1128,11 +1146,21 @@ impl EngineCore {
         }
     }
 
-    fn apply_clear_columnar(&self, shard: &Shard) {
-        info!("{} shard apply clear_columnar", shard.tag());
+    fn apply_clear_columnar(&self, shard: &Shard, cs: &ChangeSet) {
+        let restore_version = if cs.has_clear_columnar_with_restore_version() {
+            cs.get_clear_columnar_with_restore_version()
+                .get_restore_version()
+        } else {
+            shard.get_data().restore_version
+        };
+        info!(
+            "{} shard apply clear_columnar, restore_version: {:?}",
+            shard.tag(),
+            restore_version
+        );
         let old_data = shard.get_data();
         let mut builder = ShardDataBuilder::new(old_data);
-        builder.clear_schema();
+        builder.clear_schema(restore_version);
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
         builder.set_columnar_table_ids(vec![]);
@@ -1144,11 +1172,12 @@ impl EngineCore {
             return;
         }
         let col_comp = cs.get_columnar_compaction();
+        let is_manual_major_compaction = col_comp.get_is_manual_major_compaction();
         let col_change = col_comp.get_columnar_change();
         let old_data = shard.get_data();
         let mut new_col_levels = old_data.col_levels.clone();
         if col_comp.target_level == 2 {
-            new_col_levels.l2_snap_version = col_comp.get_snap_version();
+            new_col_levels.l2_snap_version = col_comp.get_snap_version().into();
         }
         let deletes: HashSet<u64> = col_change
             .get_columnar_deletes()
@@ -1164,9 +1193,10 @@ impl EngineCore {
         new_col_levels
             .unconverted_l0s
             .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
-        if old_data.columnar_table_ids.is_empty() {
+        let mut columnar_table_ids = old_data.columnar_table_ids.clone();
+        if columnar_table_ids.is_empty() {
             // If the columnar_table_ids is empty, this must be the first columnar major
-            // compaction.
+            // compaction or manual columnar major compaction.
             let new_flushed_l0_tbls: Vec<L0Table> = old_data
                 .l0_tbls
                 .iter()
@@ -1175,7 +1205,6 @@ impl EngineCore {
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
-        let mut columnar_table_ids = old_data.columnar_table_ids.clone();
         let mut clear_schema = false;
         if col_comp.get_snap_version() == 0 {
             new_col_levels.unconverted_l0s.clear();
@@ -1201,14 +1230,18 @@ impl EngineCore {
         }
         let mut vector_indexes = old_data.vector_indexes.clone();
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
+        let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
         if clear_schema {
-            builder.clear_schema();
+            builder.clear_schema(old_restore_version);
         }
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);
         builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
+        if is_manual_major_compaction {
+            shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
+        }
     }
 
     fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {
@@ -1231,7 +1264,7 @@ impl EngineCore {
             update_vector_index.table_id,
             update_vector_index.index_id,
             update_vector_index.col_id,
-            update_vector_index.snap_version,
+            update_vector_index.snap_version.into(),
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_vector_indexes(vector_indexes);

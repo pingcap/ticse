@@ -66,6 +66,8 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_columnar_size: u64,
+    pub approximate_columnar_kv_size: u64,
     pub last_report_ts: UnixSecs,
     // cpu_usage is the CPU time usage of the leader region since the last heartbeat,
     // which is calculated by cpu_time_delta/heartbeat_reported_interval.
@@ -405,6 +407,10 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    fn get_all_stores_async(&self, _exclude_tombstone: bool) -> PdFuture<Vec<metapb::Store>> {
+        unimplemented!();
+    }
+
     /// Gets cluster meta information.
     fn get_cluster_config(&self) -> Result<metapb::Cluster> {
         unimplemented!();
@@ -559,7 +565,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!()
     }
 
-    fn get_min_tso(&self) -> Result<TimeStamp> {
+    fn get_min_tso(&self) -> PdFuture<TimeStamp> {
         unimplemented!()
     }
 

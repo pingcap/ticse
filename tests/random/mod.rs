@@ -29,6 +29,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use codec::number::NumberEncoder;
 use futures::executor::block_on;
@@ -36,7 +37,10 @@ use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
-    table::schema_file::build_schema_file,
+    table::{
+        file::InMemFile,
+        schema_file::{build_schema_file, SchemaFile},
+    },
 };
 use kvproto::metapb::Store;
 use native_br::{common::send_request_to_store_with_retry, error::Error::HttpError};
@@ -51,7 +55,7 @@ use test_cloud_server::{
     scheduler::Scheduler,
     tidb::TidbCluster,
     try_wait_result,
-    util::broadcast_schema_file_request,
+    util::broadcast_schema_file_request_and_check,
     ServerCluster,
 };
 use test_pd_client::TestPdClient;
@@ -91,6 +95,7 @@ lazy_static::lazy_static! {
     pub static ref JEPSEN_BANK_TXN_RETRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref UNIQUE_WORKLOAD_TXN_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref UNIQUE_WORKLOAD_CONFLICT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref UNIQUE_TABLE_DDL_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref COLUMNAR_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref COLUMNAR_RETRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref ALTER_TABLE_NON_IA_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -285,6 +290,7 @@ pub(crate) fn spawn_major_compact(
                         security_mgr,
                         store.clone(),
                         keyspace_id,
+                        false,
                     )));
                 }
                 for handle in handles {
@@ -303,11 +309,12 @@ pub(crate) async fn request_major_compact_on_store(
     security_mgr: Arc<SecurityManager>,
     store: Store,
     keyspace_id: u32,
+    columnar: bool,
 ) -> Result<()> {
     let uri = security_mgr
         .build_uri(format!(
-            "{}/major-compact?major_compact=true&keyspace_id={}",
-            &store.status_address, keyspace_id
+            "{}/major-compact?major_compact=true&keyspace_id={}&columnar={}",
+            &store.status_address, keyspace_id, columnar
         ))
         .unwrap();
     let req = || Request::post(&uri).body(Body::empty()).unwrap();
@@ -415,10 +422,12 @@ pub(crate) fn spawn_keyspace_write(
     })
 }
 
+const OSS_CHAOS_INTERVAL: Duration = Duration::from_secs(10);
+
 pub(crate) fn spawn_oss_chaos(
     oss: &ObjectStorageService,
     interval: Duration,
-    timeout: Duration,
+    running: Running,
 ) -> JoinHandle<()> {
     let write_limiter = oss.write_limiter();
     let origin_rate = write_limiter.get_io_rate_limit();
@@ -431,8 +440,7 @@ pub(crate) fn spawn_oss_chaos(
     ];
     std::thread::spawn(move || {
         let mut rng = thread_rng();
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
+        while running.get() {
             let interval_secs = (1..=interval.as_secs()).choose(&mut rng).unwrap();
             thread::sleep(Duration::from_secs(interval_secs));
 
@@ -511,21 +519,23 @@ async fn create_new_keyspace(
     let stores = pd_client.get_all_stores(true).unwrap();
     if !keyspace_meta.schemas().is_empty() {
         let schema_version = 10;
-        let schema_data =
-            build_schema_file(new_keyspace, schema_version, keyspace_meta.schemas(), 0);
+        let schema_data: Bytes =
+            build_schema_file(new_keyspace, schema_version, keyspace_meta.schemas(), 0).into();
         let schema_file_id = pd_client.alloc_id().unwrap();
         fs.create(
             schema_file_id,
-            schema_data.into(),
+            schema_data.clone(),
             dfs::Options::default().with_type(FileType::Schema),
         )
         .await
         .unwrap();
+        let schema_file =
+            SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
         // Setup schema file to stores.
-        broadcast_schema_file_request(
+        broadcast_schema_file_request_and_check(
             &stores,
             new_keyspace,
-            schema_file_id,
+            &schema_file,
             Duration::from_secs(30),
         )
         .await;

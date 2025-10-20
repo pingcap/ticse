@@ -1,5 +1,5 @@
 ARG TIDB_VERSION=v7.5.0
-ARG PD_VERSION=v8.1.0
+ARG PD_VERSION=v8.5.0
 ARG TIKV_VERSION
 ARG TIFLASH_VERSION=v8.5.0
 
@@ -11,7 +11,7 @@ FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 FROM hub-new.pingcap.net/kvaas/minio:latest as minio
 FROM hub-new.pingcap.net/kvaas/mc:latest as mc
 
-FROM amazonlinux:2023.5.20241001.1
+FROM hub-new.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
 RUN dnf update -y && dnf install -y \
     procps-ng \
     binutils \

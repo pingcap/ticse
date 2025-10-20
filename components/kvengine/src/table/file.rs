@@ -101,6 +101,12 @@ pub trait File: std::any::Any + Sync + Send {
 
     /// Cast to `Any`. Used for downcast.
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
+
+    /// `mem_size` returns the size of the file in memory. Used for cache
+    /// weight calculation.
+    fn mem_size(&self) -> u64 {
+        0
+    }
 }
 
 pub enum MmapData {
@@ -215,14 +221,14 @@ impl File for LocalFile {
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
-        fd.read_at(&mut buf, off)
+        fd.read_exact_at(&mut buf, off)
             .table_ctx(self.id(), "local.read")?;
         Ok(Bytes::from(buf))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         let fd = self.get_file()?;
-        fd.read_at(buf, offset)
+        fd.read_exact_at(buf, offset)
             .table_ctx(self.id(), "local.read_at")?;
         Ok(())
     }

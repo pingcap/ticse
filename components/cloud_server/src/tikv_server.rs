@@ -38,6 +38,7 @@ use grpcio::{EnvBuilder, Environment};
 use kvengine::{
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
+    IoContext,
 };
 use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
@@ -55,6 +56,10 @@ use raftstore::{
         RawConsistencyCheckObserver,
     },
     RegionInfoAccessor,
+};
+use resource_control::{
+    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
+    TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
@@ -142,6 +147,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
+    resource_controller: ResourceController,
 }
 
 struct Servers {
@@ -313,6 +319,7 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
+        let resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::spawn(move || {
@@ -342,6 +349,7 @@ impl TikvServer {
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
+            resource_controller,
         }
     }
 
@@ -373,6 +381,7 @@ impl TikvServer {
         {
             self.run_prometheus_push();
         }
+        self.resource_controller.run();
     }
 
     fn run_watch_ks_gc_safepoint(&mut self) {
@@ -657,6 +666,15 @@ impl TikvServer {
             Box::new(overload_cfg_manager),
         );
 
+        let resource_control_cfg_manager = resource_control::ConfigManager::new(
+            self.resource_controller.publisher(),
+            self.config.resource_control.clone(),
+        );
+        cfg_controller.register(
+            tikv::config::Module::ResourceControl,
+            Box::new(resource_control_cfg_manager),
+        );
+
         let storage_read_pool_handle = unified_read_pool.handle();
         let reporter = rfstore::store::FlowStatsReporter::new(pd_sender);
         let storage = create_raft_storage::<_, F>(
@@ -725,6 +743,7 @@ impl TikvServer {
                 .remote_coprocessor_min_process_duration
                 .0,
         );
+        copr.set_resource_controller(self.resource_controller.clone());
         // Create server
         let server = Server::new(
             node.id(),
@@ -787,6 +806,7 @@ impl TikvServer {
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             self.concurrency_manager.clone(),
+            self.resource_controller.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -935,6 +955,8 @@ impl TikvServer {
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
                 self.concurrency_manager.clone(),
+                self.pd_client.clone(),
+                self.region_info_accessor.clone(),
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {
@@ -970,7 +992,9 @@ impl TikvServer {
 
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
+        self.raw_engines.raft.close_writer();
         self.overload_protector.stop();
+        self.resource_controller.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
 
@@ -1041,7 +1065,18 @@ impl TikvServer {
             None => ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize,
             Some(c) => c.0 as usize,
         };
-        kv_opts.local_dir = kv_engine_path;
+        kv_opts.local_dirs = vec![kv_engine_path];
+        for dir in &conf.kvengine.extra_dirs {
+            kv_opts.local_dirs.push(PathBuf::from(dir));
+        }
+        for local_dir in &kv_opts.local_dirs {
+            if !local_dir.exists() {
+                fs::create_dir_all(local_dir).unwrap();
+            }
+            if !local_dir.is_dir() {
+                panic!("path {:?} is not dir", local_dir);
+            }
+        }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
@@ -1085,10 +1120,12 @@ impl TikvServer {
         kv_opts.flow_control.hard_region_mem_limit = flow_control.hard_region_mem_limit.0;
         kv_opts.flow_control.soft_region_l0table_size_limit = flow_control
             .soft_region_l0table_size_limit
-            .map_or(kv_opts.base_size * 4, |x| x.0);
+            .unwrap_or(flow_control.soft_region_mem_limit)
+            .0;
         kv_opts.flow_control.hard_region_l0table_size_limit = flow_control
             .hard_region_l0table_size_limit
-            .map_or(kv_opts.base_size * 16, |x| x.0);
+            .unwrap_or(flow_control.hard_region_mem_limit)
+            .0;
         kv_opts.flow_control.max_region_speed_limit = flow_control.max_region_speed_limit.0;
         kv_opts.flow_control.min_region_speed_limit = flow_control.min_region_speed_limit.0;
 
@@ -1105,17 +1142,15 @@ impl TikvServer {
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.read_columnar = conf.kvengine.read_columnar;
+        kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
 
         kv_opts.low_space_threshold = conf
             .storage
             .low_space_threshold
-            .as_disk_size(&kv_opts.local_dir)
-            .unwrap_or_else(|err| {
-                warn!("get disk size of local dir failed: {:?}", err; "path" => ?kv_opts.local_dir);
-                0
-            });
+            .as_disks_size(&kv_opts.local_dirs)
+            .ctx("get_disks_stats")?;
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
@@ -1345,6 +1380,35 @@ impl TikvServer {
         ));
         let flow_controller = FlowController::Cloud(limiter.clone());
         (flow_controller, limiter)
+    }
+
+    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
+        let mut resource_controller = ResourceController::new(config.resource_control.clone());
+
+        // Read
+        let read_limiter = ReadLimiter::new(config.resource_control.clone());
+        resource_controller.set_read_limiter(read_limiter.clone());
+        let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+            },
+            Box::new(read_subscriber.clone()),
+        );
+        resource_controller
+            .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+
+        // Transfer Leader
+        let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());
+        resource_controller.set_transfer_leader_limiter(transfer_leader_limiter.clone());
+        let transfer_leader_subscriber =
+            TransferLeaderSubscriber::new(transfer_leader_limiter, config.resource_control.clone());
+        resource_controller.register_subscriber(
+            ResourceType::TransferLeader,
+            Box::new(transfer_leader_subscriber.clone()),
+        );
+
+        resource_controller
     }
 }
 

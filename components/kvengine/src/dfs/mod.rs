@@ -2,6 +2,7 @@
 
 mod config;
 mod metrics;
+mod remote_cached;
 mod s3;
 
 use std::{
@@ -22,6 +23,7 @@ use bytes::Bytes;
 pub use config::{Config as DFSConfig, ConnOptions as DFSConnOptions};
 use file_system;
 use metrics::*;
+pub use remote_cached::*;
 pub use s3::*;
 use thiserror::Error;
 use tikv_util::time::Instant;
@@ -313,7 +315,7 @@ impl Dfs for LocalFs {
         let mut fd = std::fs::File::open(local_file_name).dfs_ctx(file_id, "open")?;
         let buf = if let Some(end_off) = opts.end_off {
             let mut buf = vec![0; (end_off - opts.start_off) as usize];
-            fd.read_at(&mut buf, opts.start_off)
+            fd.read_exact_at(&mut buf, opts.start_off)
                 .dfs_ctx(file_id, "read")?;
             buf
         } else {
@@ -435,6 +437,8 @@ pub enum Error {
     NoSuchKey(String),
     #[error("Hyper error {0}")]
     Hyper(String),
+    #[error("The DFS is read only")]
+    ReadOnly,
 }
 
 impl From<io::Error> for Error {
@@ -455,6 +459,30 @@ impl<E: Debug> From<rusoto_core::RusotoError<E>> for Error {
     fn from(err: rusoto_core::RusotoError<E>) -> Self {
         Error::S3(format!("{:?}", err))
     }
+}
+
+pub trait ReservableWriter: std::io::Write {
+    fn reserve_capacity(&mut self, additional: u64);
+}
+
+impl ReservableWriter for Vec<u8> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for bytes::buf::Writer<bytes::BytesMut> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.get_mut().reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for std::fs::File {
+    fn reserve_capacity(&mut self, _additional: u64) {}
+}
+
+impl<W: std::io::Write> ReservableWriter for std::io::BufWriter<W> {
+    fn reserve_capacity(&mut self, _additional: u64) {}
 }
 
 #[cfg(test)]

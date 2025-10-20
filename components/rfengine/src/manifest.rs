@@ -170,12 +170,9 @@ impl Manifest {
             }
             for state_pb in peer_meta_pb.get_states() {
                 if state_pb.value.is_empty() {
-                    peer_meta.states.remove(state_pb.get_key());
+                    peer_meta.remove_state(state_pb.get_key());
                 } else {
-                    peer_meta.states.insert(
-                        state_pb.get_key().to_vec().into(),
-                        state_pb.get_value().to_vec().into(),
-                    );
+                    peer_meta.set_state(state_pb.get_key(), state_pb.get_value());
                 }
             }
             for file in peer_meta_pb.get_files() {
@@ -299,9 +296,9 @@ pub(crate) fn persist_change_set(
     let mut header_buf = Vec::with_capacity(8);
     header_buf.put_u32_le(crc32c::crc32c(&buf));
     header_buf.put_u32_le(buf.len() as u32);
-    file.write_at(&header_buf, offset)?;
+    file.write_all_at(&header_buf, offset)?;
     offset += 8;
-    file.write_at(&buf, offset)?;
+    file.write_all_at(&buf, offset)?;
     offset += buf.len() as u64;
     file.sync_data()?;
     Ok(offset)
