@@ -317,7 +317,7 @@ impl BuiltinDfs {
                         let err_msg = hyper::body::to_bytes(resp.into_body())
                             .await
                             .map(|b| String::from_utf8_lossy(&b).to_string())
-                            .unwrap_or_else(|_| "failed to read error message".to_string());
+                            .unwrap_or_else(|e| fmt!("failed to read error message: {}", e));
                         errors.push(dfs::Error::Other(format!(
                             "meta query failed: {}:{}",
                             status, err_msg
