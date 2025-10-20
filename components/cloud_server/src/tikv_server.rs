@@ -139,7 +139,7 @@ pub struct TikvServer {
     region_info_accessor: RegionInfoAccessor,
     coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
     to_stop: Vec<Box<dyn Stop>>,
-    lock_files: Vec<(File, PathBuf)>,
+    lock_files: Vec<File>,
     concurrency_manager: ConcurrencyManager,
     env: Arc<Environment>,
     background_worker: Worker,
@@ -520,17 +520,17 @@ impl TikvServer {
                 if cur_port == port
                     && (cur_ip == ip || cur_ip.is_unspecified() || ip.is_unspecified())
                 {
-                    let f = try_lock_conflict_addr(&file_path, "1");
+                    let f = try_lock_conflict_addr(&file_path);
                     if let Err(e) = f.unlock() {
-                        warn!("lock_conflict: unlock failed: {:?}", e; "path" => file_path.display())
+                        warn!("unlock failed: {:?}", e; "path" => file_path.display())
                     }
                 }
             }
         }
 
         let cur_path = search_base.join(cur_addr.to_string().replace(':', "_"));
-        let cur_file = try_lock_conflict_addr(&cur_path, "2");
-        self.lock_files.push((cur_file, cur_path));
+        let cur_file = try_lock_conflict_addr(cur_path);
+        self.lock_files.push(cur_file);
     }
 
     fn init_fs(&mut self) {
@@ -544,7 +544,7 @@ impl TikvServer {
                 self.store_path.display()
             );
         }
-        self.lock_files.push((f, lock_path));
+        self.lock_files.push(f);
 
         if tikv_util::panic_mark_file_exists(&self.config.storage.data_dir) {
             fatal!(
@@ -1001,11 +1001,9 @@ impl TikvServer {
         self.background_worker.stop();
         self.raw_engines.kv.close();
 
-        for (f, fpath) in self.lock_files {
+        for f in self.lock_files {
             if let Err(e) = f.unlock() {
-                warn!("lock_conflict: unlock failed: {:?}", e; "path" => ?fpath);
-            } else {
-                info!("lock_conflict: unlocked"; "path" => ?fpath);
+                warn!("unlock failed: {:?}", e);
             }
         }
     }
@@ -1637,7 +1635,7 @@ fn check_system_config(config: &TikvConfig) {
     }
 }
 
-fn try_lock_conflict_addr<P: AsRef<Path>>(path: P, tag: &str) -> File {
+fn try_lock_conflict_addr<P: AsRef<Path>>(path: P) -> File {
     let f = File::create(path.as_ref()).unwrap_or_else(|e| {
         fatal!(
             "failed to create lock at {}: {}",
@@ -1646,15 +1644,12 @@ fn try_lock_conflict_addr<P: AsRef<Path>>(path: P, tag: &str) -> File {
         )
     });
 
-    if let Err(e) = f.try_lock_exclusive() {
+    if f.try_lock_exclusive().is_err() {
         fatal!(
-            "{} already in use, maybe another instance is binding with this address: {}: {:?}",
-            path.as_ref().file_name().unwrap().to_str().unwrap(),
-            tag,
-            e
+            "{} already in use, maybe another instance is binding with this address.",
+            path.as_ref().file_name().unwrap().to_str().unwrap()
         );
     }
-    info!("lock_conflict: flocked"; "path" => path.as_ref().display());
     f
 }
 
