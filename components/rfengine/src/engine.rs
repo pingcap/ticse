@@ -399,9 +399,12 @@ impl RfEngineCore {
             }
         }
         if !truncated_logs.is_empty() {
-            self.task_sender
+            if let (Err(e)) = self
+                .task_sender
                 .send(ServiceTask::Truncates(truncated_logs))
-                .unwrap();
+            {
+                warn!("send service Truncates task failed {:?}", e);
+            }
         }
         ENGINE_APPLY_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
     }
