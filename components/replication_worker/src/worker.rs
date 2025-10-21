@@ -956,7 +956,7 @@ impl ReplicationWorker {
         }
 
         let merged_store_id = self.merged_store_id();
-        info!("{} send_resolved_ts", merged_store_id; "last_update_time" => self.last_update_ts);
+        info!("send_resolved_ts"; "last_update_time" => self.last_update_ts, "store" => merged_store_id);
         self.resolved_regions.clear();
         for (&region_id, delegate) in &mut self.region_delegates {
             try_force_stop_err!(self);
