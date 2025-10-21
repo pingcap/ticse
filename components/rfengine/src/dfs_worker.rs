@@ -438,7 +438,7 @@ impl ObjectStorageWorker {
         Ok(chunk)
     }
 
-    fn wait_a_upload(&self, upload: BackgroundUpload) {
+    fn wait_an_upload(&self, upload: BackgroundUpload) {
         match self.s3fs.get_runtime().block_on(upload.join_handle) {
             Ok(()) => info!("noticed an upload has finished."; "tag" => upload.tag),
             Err(err) => {
@@ -460,14 +460,14 @@ impl ObjectStorageWorker {
             .partition(|upload| upload.join_handle.is_finished());
         self.background_uploads = unfinished;
 
-        finished.into_iter().for_each(|v| self.wait_a_upload(v));
+        finished.into_iter().for_each(|v| self.wait_an_upload(v));
     }
 
     /// Wait all background uploads to finish.
     fn wait_uploads(&mut self) {
         std::mem::take(&mut self.background_uploads)
             .into_iter()
-            .for_each(|upload| self.wait_a_upload(upload));
+            .for_each(|upload| self.wait_an_upload(upload));
     }
 
     fn next_chunk(&mut self, rotate: bool) -> Result<()> {
