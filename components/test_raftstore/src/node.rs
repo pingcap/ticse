@@ -34,7 +34,7 @@ use resource_metering::CollectorRegHandle;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
 use tikv::{
-    config::{ConfigController, Module},
+    config::{ConfigController, Module, TikvConfig},
     import::SstImporter,
     server::{raftkv::ReplicaReadLockChecker, Node, Result as ServerResult},
 };
@@ -246,7 +246,9 @@ impl Simulator for NodeCluster {
         let mut node = Node::new(
             system,
             &cfg.server,
-            Arc::new(VersionTrack::new(raft_store)),
+            Arc::new(VersionTrack::new(
+                TikvConfig::compatible_adjust_to_raftstore(&raft_store),
+            )),
             cfg.storage.api_version(),
             Arc::clone(&self.pd_client),
             Arc::default(),
@@ -352,7 +354,9 @@ impl Simulator for NodeCluster {
         raftstore_cfg
             .validate(region_split_size, enable_region_bucket, region_bucket_size)
             .unwrap();
-        let raft_store = Arc::new(VersionTrack::new(raftstore_cfg));
+        let raft_store = Arc::new(VersionTrack::new(
+            TikvConfig::compatible_adjust_to_raftstore(&raftstore_cfg),
+        ));
         cfg_controller.register(
             Module::Raftstore,
             Box::new(RaftstoreConfigManager::new(
