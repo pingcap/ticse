@@ -825,7 +825,7 @@ impl SchemaManager {
         schemas: Vec<Schema>,
         keyspace_shard_stats: &[ShardStatsLite],
         stores: &[Store],
-        tx: tikv_util::mpsc::Sender<(u32, u64, i64)>,
+        tx: tikv_util::mpsc::Sender<Result<(u32, u64, i64)>>,
         runtime: &tokio::runtime::Runtime,
     ) -> Result<u32> {
         let schema_restore_version = keyspace_shard_stats
@@ -867,6 +867,9 @@ impl SchemaManager {
             if let Err(err) = res {
                 error!("{}: failed to update schema file", keyspace_id;
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
+                let _ = tx_clone
+                    .send(Err(err))
+                    .map_err(|e| warn!("{}: send failed: {:?}", keyspace_id, e));
                 return;
             }
             if let Err(err) =
@@ -874,6 +877,9 @@ impl SchemaManager {
             {
                 error!("{}: failed to write schema file to local", keyspace_id;
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
+                let _ = tx_clone
+                    .send(Err(err))
+                    .map_err(|e| warn!("{}: send failed: {:?}", keyspace_id, e));
                 return;
             }
 
@@ -889,7 +895,7 @@ impl SchemaManager {
             )
             .await;
             let _ = tx_clone
-                .send((keyspace_id, file_id, schema_version))
+                .send(Ok((keyspace_id, file_id, schema_version)))
                 .map_err(|err| {
                     // Should happen only when `refresh_keyspace_schema` is aborted.
                     warn!("{} refresh keyspace schema: send failed: {:?}", keyspace_id, err;
@@ -903,11 +909,13 @@ impl SchemaManager {
     /// Handles completion of all spawned tasks and saves meta file
     fn handle_task_completion(
         &self,
-        rx: tikv_util::mpsc::Receiver<(u32, u64, i64)>,
+        rx: tikv_util::mpsc::Receiver<Result<(u32, u64, i64)>>,
         spawn_task_count: u32,
     ) -> Result<()> {
         for _ in 0..spawn_task_count {
-            let (keyspace_id, file_id, schema_version) = rx.recv().unwrap();
+            let Ok((keyspace_id, file_id, schema_version)) = rx.recv().unwrap() else {
+                continue;
+            };
             self.meta_file
                 .add_file(keyspace_id, file_id, schema_version);
             self.meta_file
@@ -929,7 +937,7 @@ impl SchemaManager {
         keyspace_stats: &HashMap<u32, Vec<ShardStatsLite>>,
         stores: &[Store],
     ) -> Result<()> {
-        let (tx, rx) = tikv_util::mpsc::unbounded::<(u32, u64, i64)>();
+        let (tx, rx) = tikv_util::mpsc::unbounded::<Result<(u32, u64, i64)>>();
         let runtime = self.ctx.s3fs.get_runtime();
         let mut spawn_task_count = 0;
 
