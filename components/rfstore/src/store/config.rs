@@ -7,7 +7,6 @@ use engine_traits::{perf_level_serde, PerfLevel};
 use fail::fail_point;
 use online_config::OnlineConfig;
 use raftstore::{
-    coprocessor,
     coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
     store::config::SPLIT_REGION_MAX_KEYS_DEF,
     Result,
@@ -121,6 +120,7 @@ pub struct Config {
     /// Similar to the max_leader_missing_duration, instead it will log warnings
     /// and try to alert monitoring systems, if there is any.
     pub abnormal_leader_missing_duration: ReadableDuration,
+    pub peer_stale_state_check_interval: ReadableDuration,
     /// Interval to check peer states with ver low frequency.
     pub peer_check_long_interval: ReadableDuration,
 
@@ -382,10 +382,6 @@ pub struct Config {
     pub raft_log_gc_no_kv_count: u64,
 }
 
-// WARNING:
-// These default values will be replaced by raftstore::Config through the
-// `from_old` method at tikv-server startup. DO NOT rely on these default
-// values.
 impl Default for Config {
     fn default() -> Config {
         let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
@@ -425,6 +421,7 @@ impl Default for Config {
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
+            peer_stale_state_check_interval: ReadableDuration::minutes(5),
             peer_check_long_interval: ReadableDuration::minutes(5),
             leader_transfer_max_log_lag: 512,
             snap_apply_batch_size: ReadableSize::mb(10),
@@ -562,91 +559,6 @@ impl Config {
     #[cfg(not(any(test, feature = "testexport")))]
     pub fn allow_remove_leader(&self) -> bool {
         false
-    }
-
-    pub fn from_old(old: &raftstore::store::Config, old_cop: &coprocessor::Config) -> Self {
-        let mut cfg = Config::default();
-        cfg.raft_base_tick_interval = old.raft_base_tick_interval;
-        cfg.raft_heartbeat_ticks = old.raft_heartbeat_ticks;
-        if cfg.split_region_check_tick_interval > old.split_region_check_tick_interval {
-            // The default old interval is too large, we only set if it's smaller for test.
-            cfg.split_region_check_tick_interval = old.split_region_check_tick_interval;
-        }
-        cfg.split_region_max_keys = old.split_region_max_keys;
-        cfg.raft_election_timeout_ticks = old.raft_election_timeout_ticks;
-        cfg.raft_min_election_timeout_ticks = old.raft_min_election_timeout_ticks;
-        cfg.raft_max_election_timeout_ticks = old.raft_max_election_timeout_ticks;
-        cfg.raft_max_size_per_msg = old.raft_max_size_per_msg;
-        cfg.raft_max_inflight_msgs = old.raft_max_inflight_msgs;
-        cfg.raft_entry_max_size = old.raft_entry_max_size;
-        cfg.raft_store_max_leader_lease = old.raft_store_max_leader_lease;
-        cfg.renew_leader_lease_advance_duration = old.renew_leader_lease_advance_duration;
-        cfg.allow_remove_leader = old.allow_remove_leader();
-        cfg.pd_heartbeat_tick_interval = old.pd_heartbeat_tick_interval;
-        cfg.pd_store_heartbeat_tick_interval = old.pd_store_heartbeat_tick_interval;
-        cfg.max_peer_down_duration = old.max_peer_down_duration;
-        cfg.max_leader_missing_duration = old.max_leader_missing_duration;
-        cfg.abnormal_leader_missing_duration = old.abnormal_leader_missing_duration;
-        cfg.peer_check_long_interval = old.peer_long_check_interval;
-        cfg.leader_transfer_max_log_lag = old.leader_transfer_max_log_lag;
-        cfg.raft_log_gc_tick_interval = old.raft_log_gc_tick_interval;
-        if old.raft_log_gc_size_limit.is_some() {
-            cfg.raft_log_gc_size_limit = old.raft_log_gc_size_limit;
-        }
-        cfg.raft_log_gc_no_kv_count = old.raft_log_gc_no_kv_count;
-
-        cfg.region_split_size = old_cop.region_split_size;
-        if let Some(split_keys) = old_cop.region_split_keys {
-            cfg.region_split_keys = split_keys;
-        }
-        cfg.enable_region_bucket = old_cop.enable_region_bucket;
-        cfg.region_bucket_size = old_cop.region_bucket_size;
-
-        let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
-        cfg.aux_worker_count = num_cpus / 8;
-        cfg.apply_batch_system.pool_size = old.apply_batch_system.pool_size;
-        cfg.apply_batch_system.low_priority_pool_size =
-            old.apply_batch_system.low_priority_pool_size;
-
-        cfg.local_file_gc_tick_interval = old.local_file_gc_tick_interval;
-        cfg.local_file_gc_timeout = old.local_file_gc_timeout;
-
-        cfg.schema_worker_count = (num_cpus / 16).max(1);
-
-        cfg.raft_worker_max_batch_size = old.raft_worker_max_batch_size;
-
-        cfg.io_worker_min_write_duration = old.io_worker_min_write_duration;
-
-        if cfg!(debug_assertions) && cfg.raft_base_tick_interval.as_millis() < 100 {
-            // It is a test config, adjust the fields not included in the old.
-            cfg.update_gc_safe_point_interval.0 = cfg.raft_base_tick_interval.0 * 60;
-            cfg.switch_mem_table_check_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60;
-            if cfg.local_file_gc_timeout.0 > cfg.raft_base_tick_interval.0 * 20 * 30 {
-                cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
-                cfg.local_file_gc_tick_interval.0 = cfg.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
-            }
-            // cover aux worker in test
-            if cfg.aux_worker_count == 0 {
-                cfg.aux_worker_count = 1;
-            }
-            cfg.main_worker_max_util = 16;
-            cfg.aux_worker_max_util = 12;
-
-            cfg.schema_worker_count = cfg.schema_worker_count.max(2);
-        }
-
-        cfg.capacity = old.capacity;
-
-        (|| {
-            fail_point!(
-                "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
-                |_| {
-                    cfg.update_gc_safe_point_interval = cfg.raft_base_tick_interval;
-                }
-            )
-        })();
-
-        cfg
     }
 
     pub fn validate(
@@ -916,6 +828,15 @@ impl Config {
 
             self.schema_worker_count = self.schema_worker_count.max(2);
         }
+
+        (|| {
+            fail_point!(
+                "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
+                |_| {
+                    cfg.update_gc_safe_point_interval = cfg.raft_base_tick_interval;
+                }
+            )
+        })();
 
         Ok(())
     }
