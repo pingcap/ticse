@@ -521,6 +521,10 @@ impl TikvServer {
                     && (cur_ip == ip || cur_ip.is_unspecified() || ip.is_unspecified())
                 {
                     let f = try_lock_conflict_addr(&file_path);
+                    // The `unlock` is not necessary according to https://man7.org/linux/man-pages/man2/flock.2.html.
+                    // But actually, without the `unlock` here, the `try_lock_conflict_addr` after
+                    // the loop will occasionally fail.
+                    // And the reason is unknown yet.
                     if let Err(e) = f.unlock() {
                         warn!("unlock failed: {:?}", e; "path" => file_path.display())
                     }
