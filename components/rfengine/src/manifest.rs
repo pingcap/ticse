@@ -20,7 +20,7 @@ use protobuf::Message;
 use tikv_util::{error, info, warn};
 
 use crate::{
-    metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name, writer::EPOCH_ROTATE_LEN, PeerMeta,
+    metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name, writer::EPOCH_SNAPSHOT_LEN, PeerMeta,
     TRUNCATE_ALL_INDEX,
 };
 
@@ -308,12 +308,12 @@ impl Manifest {
     ///
     /// We only do snapshot every EPOCH_ROTATE_LEN(4) epochs.
     pub(crate) fn should_snapshot(&self) -> bool {
-        self.epoch_id % EPOCH_ROTATE_LEN == 0
+        self.epoch_id % EPOCH_SNAPSHOT_LEN == 0
     }
 
     /// The epoch of next snapshot.
     pub(crate) fn next_snapshot_epoch(epoch_id: u32) -> u32 {
-        (epoch_id + EPOCH_ROTATE_LEN) / EPOCH_ROTATE_LEN * EPOCH_ROTATE_LEN
+        epoch_id.saturating_add(EPOCH_SNAPSHOT_LEN) / EPOCH_SNAPSHOT_LEN * EPOCH_SNAPSHOT_LEN
     }
 }
 
@@ -333,9 +333,9 @@ pub(crate) fn persist_change_set(
     let mut header_buf = Vec::with_capacity(8);
     header_buf.put_u32_le(crc32c::crc32c(&buf));
     header_buf.put_u32_le(buf.len() as u32);
-    file.write_at(&header_buf, offset)?;
+    file.write_all_at(&header_buf, offset)?;
     offset += 8;
-    file.write_at(&buf, offset)?;
+    file.write_all_at(&buf, offset)?;
     offset += buf.len() as u64;
     file.sync_data()?;
     Ok(offset)
@@ -439,10 +439,14 @@ mod tests {
     use super::*;
     #[test]
     fn test_next_snapshot_epoch() {
-        assert_eq!(Manifest::next_snapshot_epoch(0), 4);
-        assert_eq!(Manifest::next_snapshot_epoch(1), 4);
-        assert_eq!(Manifest::next_snapshot_epoch(3), 4);
+        assert_eq!(Manifest::next_snapshot_epoch(0), 8);
+        assert_eq!(Manifest::next_snapshot_epoch(1), 8);
+        assert_eq!(Manifest::next_snapshot_epoch(3), 8);
         assert_eq!(Manifest::next_snapshot_epoch(4), 8);
+        assert_eq!(Manifest::next_snapshot_epoch(7), 8);
+        assert_eq!(Manifest::next_snapshot_epoch(8), 16);
+        assert_eq!(Manifest::next_snapshot_epoch(9), 16);
+        assert_eq!(Manifest::next_snapshot_epoch(u32::MAX), 0xffff_fff8);
     }
 
     #[test]

@@ -1328,12 +1328,12 @@ pub fn restore(
         let wal_path = wal_file_name(dir, store_meta.get_manifest().epoch_id + 1);
         let file = OpenOptions::new().write(true).open(wal_path).unwrap();
         for (i, (_, data)) in objects.into_iter().enumerate() {
-            file.write_at(&data, store_meta.get_wal_chunks()[i].start_off)
+            file.write_all_at(&data, store_meta.get_wal_chunks()[i].start_off)
                 .unwrap();
         }
         let end_off = wal_chunks.last().unwrap().end_off;
         let eof = vec![0u8; 4096];
-        file.write_at(&eof, end_off).unwrap();
+        file.write_all_at(&eof, end_off).unwrap();
         file.sync_data().unwrap();
     }
     match keyspace {
@@ -2150,7 +2150,23 @@ mod tests {
             let writer = engine.writer.lock().unwrap();
             writer.get_epoch_id()
         };
-
+        {
+            let filename = wal_file_name(dir_path, current_epoch + 1);
+            let mut it = WalIterator::new(dir_path.to_owned(), current_epoch + 1);
+            let fd = File::open(filename.clone()).unwrap();
+            let mut buf_reader: Box<dyn std::io::Read> = Box::new(BufReader::new(fd));
+            let Error::Corruption {
+                msg: _,
+                epoch_id: _,
+                offset,
+                data: _,
+            } = it.check_wal_header(&mut buf_reader).unwrap_err()
+            else {
+                panic!("expected corruption error");
+            };
+            // header epoch mismatch error offset should be 0
+            assert_eq!(offset, 0);
+        }
         for ep in compacted_epoch + 1..=current_epoch {
             let filename = wal_file_name(dir_path, ep);
             let mut it = WalIterator::new(dir_path.to_owned(), ep);
