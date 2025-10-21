@@ -4,74 +4,23 @@ version = "0.0.1"
 edition = "2018"
 publish = false
 
-[[test]]
-name = "failpoints"
-path = "failpoints/mod.rs"
-required-features = ["failpoints", "testexport"]
-
-[[test]]
-name = "integrations"
-path = "integrations/mod.rs"
-required-features = ["testexport"]
-
-[[test]]
-name = "cloud_engine"
-path = "cloud_engine/mod.rs"
-required-features = ["testexport"]
-
-[[test]]
-name = "cloud_integrations"
-path = "cloud_integrations/mod.rs"
-required-features = ["testexport"]
-
-[[test]]
-name = "random"
-path = "random/mod.rs"
-required-features = ["testexport"]
-
-[[test]]
-name = "cloud_engine_failpoints"
-path = "cloud_engine_failpoints/mod.rs"
-required-features = ["failpoints", "testexport"]
-
-[[test]]
-name = "rfstore"
-path = "rfstore/mod.rs"
-required-features = ["testexport"]
-
-[[bench]]
-name = "raftstore"
-harness = false
-path = "benches/raftstore/mod.rs"
-
-[[bench]]
-name = "coprocessor_executors"
-harness = false
-path = "benches/coprocessor_executors/mod.rs"
-
-[[bench]]
-name = "hierarchy"
-harness = false
-path = "benches/hierarchy/mod.rs"
-
-[[bench]]
-name = "misc"
-path = "benches/misc/mod.rs"
-test = true
-
-[[bench]]
-name = "deadlock_detector"
-harness = false
-path = "benches/deadlock_detector/mod.rs"
-
-[[bench]]
-name = "storage_class"
-harness = false
-path = "cloud_engine_benches/storage_class/mod.rs"
-
 [features]
-default = ["failpoints", "testexport", "test-engine-kv-rocksdb", "test-engine-raft-raft-engine", "cloud-aws", "cloud-gcp", "cloud-azure"]
-failpoints = ["fail/failpoints", "tikv/failpoints", "pd_client/failpoints", "tikv_util/failpoints", "native_br/failpoints"]
+default = [
+    "failpoints",
+    "testexport",
+    "test-engine-kv-rocksdb",
+    "test-engine-raft-raft-engine",
+    "cloud-aws",
+    "cloud-gcp",
+    "cloud-azure",
+]
+failpoints = [
+    "fail/failpoints",
+    "tikv/failpoints",
+    "pd_client/failpoints",
+    "tikv_util/failpoints",
+    "native_br/failpoints",
+]
 cloud-aws = ["external_storage_export/cloud-aws"]
 cloud-gcp = ["external_storage_export/cloud-gcp"]
 cloud-azure = ["external_storage_export/cloud-azure"]
@@ -92,18 +41,10 @@ profiling = ["profiler/profiling"]
 # Ref: https://docs.rs/env_logger/latest/env_logger/#enabling-logging
 env-logger = ["tikv_util/env-logger"]
 
-test-engine-kv-rocksdb = [
-    "raftstore/test-engine-kv-rocksdb"
-]
-test-engine-raft-raft-engine = [
-    "raftstore/test-engine-raft-raft-engine"
-]
-test-engines-rocksdb = [
-    "raftstore/test-engines-rocksdb",
-]
-test-engines-panic = [
-    "raftstore/test-engines-panic",
-]
+test-engine-kv-rocksdb = ["raftstore/test-engine-kv-rocksdb"]
+test-engine-raft-raft-engine = ["raftstore/test-engine-raft-raft-engine"]
+test-engines-rocksdb = ["raftstore/test-engines-rocksdb"]
+test-engines-panic = ["raftstore/test-engines-panic"]
 jemalloc = ["tikv/jemalloc"]
 mimalloc = ["tikv/mimalloc"]
 snmalloc = ["tikv/snmalloc"]
@@ -234,3 +175,68 @@ tokio = { version = "1.5", features = ["rt-multi-thread"] }
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 criterion-perf-events = "0.1"
 perfcnt = "0.7"
+
+[[test]]
+name = "failpoints"
+path = "failpoints/mod.rs"
+required-features = ["failpoints", "testexport"]
+
+[[test]]
+name = "integrations"
+path = "integrations/mod.rs"
+required-features = ["testexport"]
+
+[[test]]
+name = "cloud_engine"
+path = "cloud_engine/mod.rs"
+required-features = ["testexport"]
+
+[[test]]
+name = "cloud_integrations"
+path = "cloud_integrations/mod.rs"
+required-features = ["testexport"]
+
+[[test]]
+name = "random"
+path = "random/mod.rs"
+required-features = ["testexport"]
+
+[[test]]
+name = "cloud_engine_failpoints"
+path = "cloud_engine_failpoints/mod.rs"
+required-features = ["failpoints", "testexport"]
+
+[[test]]
+name = "rfstore"
+path = "rfstore/mod.rs"
+required-features = ["testexport"]
+
+[[bench]]
+name = "raftstore"
+harness = false
+path = "benches/raftstore/mod.rs"
+
+[[bench]]
+name = "coprocessor_executors"
+harness = false
+path = "benches/coprocessor_executors/mod.rs"
+
+[[bench]]
+name = "hierarchy"
+harness = false
+path = "benches/hierarchy/mod.rs"
+
+[[bench]]
+name = "misc"
+path = "benches/misc/mod.rs"
+test = true
+
+[[bench]]
+name = "deadlock_detector"
+harness = false
+path = "benches/deadlock_detector/mod.rs"
+
+[[bench]]
+name = "storage_class"
+harness = false
+path = "cloud_engine_benches/storage_class/mod.rs"

@@ -2806,7 +2806,7 @@ impl ConfigManager for LogConfigManager {
             let log_level = LogLevel::try_from(v)?;
             set_log_level(log_level.0);
         }
-        if let Some(ConfigValue::Bool(enable)) = changes.get("txn-info-logging") {
+        if let Some(ConfigValue::Bool(enable)) = changes.get("txn_info_logging") {
             set_txn_info_logging(*enable);
         }
         info!("update log config"; "config" => ?changes);

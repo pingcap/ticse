@@ -99,7 +99,8 @@ use tikv_util::{
     txn_debug,
 };
 use tracker::{
-    clear_tls_tracker_token, set_tls_tracker_token, with_tls_tracker, TrackedFuture, TrackerToken,
+    clear_tls_tracker_token, get_tls_trace_id, set_tls_tracker_token, with_tls_tracker,
+    TrackedFuture, TrackerToken,
 };
 use txn_types::{Key, KvPair, Lock, LockType, TimeStamp, TsSet, Value};
 
@@ -595,6 +596,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
         txn_debug!(
             "Storage::get entry";
+        "trace_id" => get_tls_trace_id(),
             "key" => %key,
             "start_ts" => ?start_ts,
             "keyspace_id" => ctx.get_keyspace_id(),
@@ -980,6 +982,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let keys_count = keys.len();
         txn_debug!(
             "Storage::batch_get entry";
+        "trace_id" => get_tls_trace_id(),
             "keys_count" => keys_count,
             "start_ts" => ?start_ts,
             "region_id" => ctx.get_region_id(),
@@ -1140,6 +1143,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     };
                     txn_debug!(
                         "Storage::batch_get result";
+			"trace_id" => get_tls_trace_id(),
                         "keys_count" => keys_count,
                         "start_ts" => ?start_ts,
                         "region_id" => ctx.get_region_id(),

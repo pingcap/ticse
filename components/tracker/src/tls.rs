@@ -4,6 +4,7 @@ use std::{
     cell::Cell,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -13,6 +14,7 @@ use crate::{slab::TrackerToken, Tracker, GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN}
 
 thread_local! {
     static TLS_TRACKER_TOKEN: Cell<TrackerToken> = Cell::new(INVALID_TRACKER_TOKEN);
+    static TLS_TRACE_ID: Cell<Option<Arc<str>>> = Cell::new(None);
 }
 
 pub fn set_tls_tracker_token(token: TrackerToken) {
@@ -21,12 +23,25 @@ pub fn set_tls_tracker_token(token: TrackerToken) {
     })
 }
 
+pub fn set_tls_trace_id(v: Option<Arc<str>>) {
+    TLS_TRACE_ID.with(|c| c.set(v))
+}
+
 pub fn clear_tls_tracker_token() {
     set_tls_tracker_token(INVALID_TRACKER_TOKEN);
 }
 
 pub fn get_tls_tracker_token() -> TrackerToken {
     TLS_TRACKER_TOKEN.with(|c| c.get())
+}
+
+pub fn get_tls_trace_id() -> Option<Arc<str>> {
+    TLS_TRACE_ID.with(|c| {
+        let v = c.take();
+        let ret = v.clone();
+        c.set(v);
+        ret
+    })
 }
 
 pub fn with_tls_tracker<F>(mut f: F)
@@ -43,6 +58,7 @@ pub struct TrackedFuture<F> {
     #[pin]
     future: F,
     tracker: TrackerToken,
+    trace_id: Option<Arc<str>>,
 }
 
 impl<F> TrackedFuture<F> {
@@ -50,6 +66,7 @@ impl<F> TrackedFuture<F> {
         TrackedFuture {
             future,
             tracker: get_tls_tracker_token(),
+            trace_id: get_tls_trace_id(),
         }
     }
 }
@@ -61,9 +78,16 @@ impl<F: Future> Future for TrackedFuture<F> {
         let this = self.project();
         TLS_TRACKER_TOKEN.with(|c| {
             c.set(*this.tracker);
-            let res = this.future.poll(cx);
-            c.set(INVALID_TRACKER_TOKEN);
-            res
-        })
+        });
+        TLS_TRACE_ID.with(|c| {
+            c.set(this.trace_id.clone());
+        });
+
+        let res = this.future.poll(cx);
+
+        TLS_TRACKER_TOKEN.with(|c| c.set(INVALID_TRACKER_TOKEN));
+        TLS_TRACE_ID.with(|c| c.set(None));
+
+        res
     }
 }
