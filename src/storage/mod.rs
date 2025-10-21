@@ -596,7 +596,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
         txn_debug!(
             "Storage::get entry";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "key" => %key,
             "start_ts" => ?start_ts,
             "keyspace_id" => ctx.get_keyspace_id(),
@@ -737,6 +737,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     });
                     txn_debug!(
                         "Storage::get result";
+                        "trace_id" => get_tls_trace_id(),
                         "key" => %key,
                         "start_ts" => ?start_ts,
                         "keyspace_id" => ctx.get_keyspace_id(),

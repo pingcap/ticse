@@ -7,6 +7,7 @@ use std::{
 
 use ::tracker::{
     get_tls_trace_id, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
+    TrackedFuture,
     GLOBAL_TRACKERS,
 };
 use api_version::{dispatch_api_version, KvFormat};
@@ -624,7 +625,8 @@ impl<E: Engine> Endpoint<E> {
                 task_id,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
-        async move { res.await? }
+        // TrackedFuture::new(async move { res.await? })
+	async move { res.await? }
     }
 
     /// Parses and handles a unary request. Returns a future that will never
@@ -666,7 +668,7 @@ impl<E: Engine> Endpoint<E> {
                 .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
             txn_debug!(
                     "Coprocessor request entry";
-            "trace_id" => get_tls_trace_id(),
+                    "trace_id" => get_tls_trace_id(),
                     "start_ts" => req.start_ts,
                     "keyspace_id" => keyspace_id,
                     "region_id" => region_id,
