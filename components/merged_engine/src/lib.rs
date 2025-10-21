@@ -363,7 +363,7 @@ impl MergedEngine {
             )
         }));
 
-        // Should be executed after `load_shards_impl` to setup the dependency.
+        // Should be invoked after `load_shards_impl` (to setup the dependency).
         let delay_destroy_regions =
             box_try!(Self::destroy_regions_on_startup(&raft, tombstone_regions));
 
@@ -444,7 +444,7 @@ impl MergedEngine {
         let mut metas = StdHashMap::default();
         recoverer.iterate(|cs| {
             debug_assert!(cs.has_snapshot());
-            if tombstone_regions.is_some_and(|rs| rs.contains(&cs.shard_id)) {
+            if tombstone_regions.is_some_and(|x| x.contains(&cs.shard_id)) {
                 return;
             }
             let keyspace_id = get_keyspace_id_of_snapshot(cs.get_snapshot());

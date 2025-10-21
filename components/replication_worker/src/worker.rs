@@ -1073,7 +1073,7 @@ impl ReplicationWorker {
                         // The keyspace has been removed.
                         return;
                     }
-                    warn!("{} failed to heartbeat region: {:?}", tag, err);
+                    warn!("{} report_region failed: {:?}", tag, err);
                     continue;
                 }
             }
@@ -1319,7 +1319,7 @@ impl ReplicationWorker {
         let resp = rep_pd_cli.region_heartbeat(1, region, leader, stats, None);
         tokio::spawn(async move {
             if let Err(err) = resp.await {
-                warn!("{} region heartbeat failed", tag; "err" => ?err);
+                warn!("{} report_region_to_rep_pd failed", tag; "err" => ?err);
             }
         });
     }
