@@ -12,7 +12,10 @@ use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use kvproto::raft_serverpb::StoreIdent;
 use pd_client::PdClient;
 use protobuf::Message;
-use rfengine::{load_store_ident, region_state_key, RfEngine, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
+use rfengine::{
+    load_store_ident, region_state_key, RfEngine, RfEngineWriteMode, KV_ENGINE_META_KEY,
+    STORE_IDENT_KEY,
+};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::load_region_state;
 use security::{GetSecurityManager, SecurityConfig};
@@ -239,7 +242,7 @@ fn generate_store_config(path: &str, wal_target_size: ReadableSize) -> TikvConfi
     config.raft_engine.enable = false;
     config.rfengine.lightweight_backup = false;
     config.rfengine.target_file_size = wal_target_size;
-    config.rfengine.cli_mode = true;
+    config.rfengine.write_mode = RfEngineWriteMode::Cli;
     config
 }
 

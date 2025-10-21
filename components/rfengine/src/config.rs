@@ -2,6 +2,16 @@
 
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriteMode {
+    #[serde(alias = "direct-io")]
+    DirectIo,
+    Cli,
+    #[serde(alias = "buffered-io")]
+    BufferedIo,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -36,13 +46,12 @@ pub struct Config {
     /// Default: "128MB"
     pub wal_chunk_target_file_size: ReadableSize,
 
-    /// Open RfEngine in cli mode used by tools. Skip serde for this field to
-    /// avoid misconfiguration. If cli_mode is set, the sync WAL writer will
-    /// avoid sync to improve performance.
+    /// Open RfEngine in different mode for write.
+    /// If write_mode is set with "cli", the sync WAL writer will avoid sync to
+    /// improve performance.
     ///
-    /// Default: false
-    #[serde(skip)]
-    pub cli_mode: bool,
+    /// Default: "direct-io"
+    pub write_mode: WriteMode,
 
     /// Rlog file cache capacity. Available only when `lightweight_backup` is
     /// enabled.
@@ -105,7 +114,7 @@ impl Default for Config {
             wal_sync_dir: "".to_owned(),
             lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
-            cli_mode: false,
+            write_mode: WriteMode::DirectIo,
             rlog_cache_capacity: ReadableSize::mb(128),
             rlog_cache_size_threshold: ReadableSize::kb(4),
             dfs_worker_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
@@ -124,5 +133,40 @@ impl Config {
         let mut cfg = Self::default();
         cfg.target_file_size = ReadableSize(target_file_size as u64);
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serde() {
+        let value = Config::default();
+        let dump = toml::to_string_pretty(&value).unwrap();
+        let load = toml::from_str(&dump).unwrap();
+        assert_eq!(value, load);
+        assert_eq!(load.write_mode, WriteMode::DirectIo);
+    }
+
+    #[test]
+    fn test_custom() {
+        let custom = r#"
+            wal-sync-dir = "custom_dir"
+            compact-bytes-per-sec = "2KB"
+            target-file-size = "1MB"
+            write-mode = "buffered-io"
+            lightweight-backup = true
+            rlog-cache-capacity = "1MiB"
+            rlog-file-size = "32MiB"
+        "#;
+        let load: Config = toml::from_str(custom).unwrap();
+        assert_eq!(load.wal_sync_dir, "custom_dir");
+        assert_eq!(load.compact_bytes_per_sec, ReadableSize::kb(2));
+        assert_eq!(load.target_file_size, ReadableSize::mb(1));
+        assert_eq!(load.write_mode, WriteMode::BufferedIo);
+        assert!(load.lightweight_backup);
+        assert_eq!(load.rlog_cache_capacity, ReadableSize::mb(1));
+        assert_eq!(load.rlog_file_size, ReadableSize::mb(32));
     }
 }
