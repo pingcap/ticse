@@ -1705,7 +1705,6 @@ mod tests {
                     tx_size_after.send((true, size)).unwrap();
                 }
                 Err(err) => {
-                    println!("size after create error {:?}", err);
                     tx_size_after.send((false, 0)).unwrap();
                 }
             }
