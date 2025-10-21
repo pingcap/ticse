@@ -23,7 +23,7 @@ use kvproto::{
     raft_cmdpb::*,
     raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
 };
-use pd_client::{BucketStat, PdClient};
+use pd_client::{keyspace::init_keyspace_manager, BucketStat, PdClient};
 use raft::eraftpb::ConfChangeType;
 use rfstore::{
     router::{RaftRouter, RaftStoreRouter},
@@ -182,6 +182,8 @@ impl<T: Simulator> Cluster<T> {
         );
 
         let security_manager = Arc::new(SecurityManager::new(&cfg.security).unwrap());
+        // Initialize the keyspace manager
+        init_keyspace_manager(pd_client.clone());
         // TODO: In the future, maybe it's better to test both case where
         // `use_delete_range` is true and false
         Cluster {

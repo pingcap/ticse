@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
@@ -312,7 +313,7 @@ pub(crate) const RAW_INITIAL_END_KEY: &[u8] = &[255, 255, 255, 255, 255, 255, 25
 pub fn raw_start_key(region: &metapb::Region) -> Vec<u8> {
     // only initialized region's start_key can be encoded, otherwise there must be
     // bugs somewhere.
-    if region.start_key.is_empty() {
+    if region.start_key.is_empty() || ApiV2::is_system_key(&region.start_key) {
         return EMPTY_KEY.to_vec();
     }
     let mut slice = region.start_key.as_slice();
@@ -323,7 +324,7 @@ pub fn raw_start_key(region: &metapb::Region) -> Vec<u8> {
 pub fn raw_end_key(region: &metapb::Region) -> Vec<u8> {
     // only initialized region's end_key can be encoded, otherwise there must be
     // bugs somewhere.
-    if region.end_key.is_empty() {
+    if region.end_key.is_empty() || ApiV2::is_system_end_key(&region.end_key) {
         return RAW_INITIAL_END_KEY.to_vec();
     }
     let mut slice = region.end_key.as_slice();

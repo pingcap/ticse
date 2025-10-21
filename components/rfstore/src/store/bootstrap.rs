@@ -2,6 +2,7 @@
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut};
+use keys::EMPTY_KEY;
 use kvproto::{
     metapb,
     raft_serverpb::{PeerState, RegionLocalState, StoreIdent},
@@ -19,6 +20,13 @@ use crate::{
 };
 
 pub fn initial_region(store_id: u64, region_id: u64, peer_id: u64) -> metapb::Region {
+    // Initialize the first region with the `SYSTEM` keyspace.
+    //
+    // Note: This change from initializing with the `DEFAULT` keyspace to the
+    // `SYSTEM` keyspace aligns with the global design for inner keyspace usage
+    // in the next-generation architecture. The `SYSTEM` keyspace is reserved
+    // for system/internal metadata and ensures consistency with the intended
+    // separation of user and system data.
     let (start_key, end_key) = ApiV2::get_system_keyspace_range();
     let mut region = metapb::Region::default();
     region.set_id(region_id);

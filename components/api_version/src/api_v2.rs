@@ -405,7 +405,18 @@ impl ApiV2 {
 
     #[inline]
     pub fn is_null_key(key: &[u8]) -> bool {
-        key.len() >= 1 && key[0] == NULL_KEYSPACE_PREFIX
+        key.len() >= KEYSPACE_PREFIX_LEN && key[0] == NULL_KEYSPACE_PREFIX
+    }
+
+    #[inline]
+    pub fn is_system_key(key: &[u8]) -> bool {
+        ApiV2::is_txn_key(key) && &key[1..KEYSPACE_PREFIX_LEN] == SYSTEM_KEYSPACE_SUFFIX.as_slice()
+    }
+
+    #[inline]
+    pub fn is_system_end_key(key: &[u8]) -> bool {
+        ApiV2::is_txn_key(key)
+            && &key[1..KEYSPACE_PREFIX_LEN] == MAX_VALID_KEYSPACE_SUFFIX.as_slice()
     }
 
     #[inline]
