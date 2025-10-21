@@ -413,7 +413,6 @@ impl EngineCore {
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         let (id, meta, data, ia_ctx, _permit, _memory_guard) = result_tx.recv().unwrap()?;
-        info!("doing_recv_file_data");
         fail_point!("doing_recv_file_data");
         fail_point!("return_recv_file_data", |_| { Ok(()) });
         let data_len = data.len();
