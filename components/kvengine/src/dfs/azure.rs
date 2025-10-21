@@ -663,6 +663,12 @@ impl Dfs for AzureFs {
             .await
     }
 
+    async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
+        let file_key = self.file_key(file_id, opts.file_type);
+        self.object_size(file_key, format!("{}.{}", file_id, opts.file_type.suffix()))
+            .await
+    }
+
     async fn read_file(&self, file_id: u64, opts: Options) -> crate::dfs::Result<Bytes> {
         let filename = if let Some(end_off) = opts.end_off {
             format!("{}-{}-{}.seg", file_id, opts.start_off, end_off)

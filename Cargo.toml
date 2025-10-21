@@ -299,6 +299,7 @@ aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
 backup = { path = "components/backup", default-features = false }
+builtin_dfs = { path = "components/builtin_dfs" }
 case_macros = { path = "components/case_macros" }
 check_table = { path = "components/check_table" }
 cdc = { path = "components/cdc", default-features = false }

@@ -780,6 +780,13 @@ impl EngineCore {
         }
     }
 
+    pub fn local_file_size(&self, id: u64, file_type: FileType) -> Result<u64> {
+        let _guard = self.lock_file(id);
+        let path = self.local_file_path(id, file_type);
+        let meta = fs::metadata(path).table_ctx(id, "local_file_size.metadata")?;
+        Ok(meta.size())
+    }
+
     pub(crate) fn open_local_file(
         &self,
         id: u64,
