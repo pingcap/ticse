@@ -23,6 +23,7 @@ use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
+    executor::block_on,
     future::{ok, poll_fn},
     prelude::*,
 };
@@ -2776,16 +2777,16 @@ impl StatusServer {
         }));
 
         let close_rx = self.close_rx.take().unwrap();
-        let thread_pool = self.thread_pool.clone();
-        let close_handle = std::thread::spawn(move || {
-            thread_pool.block_on(async move {
-                tokio::select! {
-                    res = server => {
-                        res.expect("status server exit with error");
-                    }
-                    _ = close_rx => {}
+        let async_handle = self.thread_pool.spawn(async move {
+            tokio::select! {
+                res = server => {
+                    res.expect("status server exit with error");
                 }
-            })
+                _ = close_rx => {}
+            }
+        });
+        let close_handle = std::thread::spawn(move || {
+            let _ = block_on(async_handle);
         });
         self.close_handle = Some(close_handle);
     }
