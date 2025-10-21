@@ -9,7 +9,8 @@ use online_config::OnlineConfig;
 use raftstore::{
     coprocessor,
     coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
-    Result, store::config::SPLIT_REGION_MAX_KEYS_DEF,
+    store::config::SPLIT_REGION_MAX_KEYS_DEF,
+    Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::with_prefix;
@@ -375,7 +376,7 @@ pub struct Config {
     /// MVCC.
     #[serde(alias = "update_safe_ts_interval")]
     pub update_gc_safe_point_interval: ReadableDuration,
-  
+
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
