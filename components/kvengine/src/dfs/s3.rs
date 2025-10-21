@@ -1704,7 +1704,7 @@ mod tests {
                 Ok(size) => {
                     tx_size_after.send((true, size)).unwrap();
                 }
-                Err(err) => {
+                Err(_err) => {
                     tx_size_after.send((false, 0)).unwrap();
                 }
             }
