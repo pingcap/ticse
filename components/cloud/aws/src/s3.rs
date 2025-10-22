@@ -227,7 +227,8 @@ impl S3Storage {
                 builder = builder.region(Region::new(region.to_string()));
             }
 
-            let credentials_provider: io::Result<AssumeRoleProvider> = block_on(async {
+            let rt = tokio::runtime::Runtime::new()?;
+            let credentials_provider: io::Result<AssumeRoleProvider> = rt.block_on(async {
                 let sdk_config = aws_config::defaults(BehaviorVersion::latest())
                     .http_client(client.clone())
                     .load()
