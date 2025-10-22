@@ -230,14 +230,11 @@ impl ReadExecutor for LocalReader {
             if !shard.is_active() {
                 return Err(Error::NotLeader(region_id, None));
             }
-        }
-        if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
-            if snap.get_version() == region_ver {
-                return Ok(RegionSnapshot::from_snapshot(
-                    snap,
-                    self.kv_engine.get_value_cache(),
-                ));
-            }
+            let snap = shard.new_snap_access();
+            return Ok(RegionSnapshot::from_snapshot(
+                snap,
+                self.kv_engine.get_value_cache(),
+            ));
         }
         Err(Error::StaleCommand)
     }
