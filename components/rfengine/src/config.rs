@@ -129,7 +129,7 @@ pub struct Config {
     /// Smaller values are allowed, but rlog offloading may be delayed until the
     /// corresponding rlog files are generated (i.e., after WAL compaction).
     ///
-    /// Default: "0MB" (disabled)
+    /// Default: "4GB"
     pub rlog_soft_memory_limit: ReadableSize,
 }
 
@@ -158,7 +158,7 @@ impl Default for Config {
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
             delay_compaction_epoches: 0,
             max_batch_size: ReadableSize::mb(256),
-            rlog_soft_memory_limit: ReadableSize::mb(0),
+            rlog_soft_memory_limit: ReadableSize::gb(4),
         }
     }
 }
