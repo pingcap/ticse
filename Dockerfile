@@ -82,6 +82,7 @@ RUN rustup self update \
 COPY scripts ./scripts
 COPY etc ./etc
 COPY Cargo.lock ./Cargo.lock
+COPY .cargo/config.toml ./.cargo/config.toml
 
 COPY --from=prepare /output/ ./
 
