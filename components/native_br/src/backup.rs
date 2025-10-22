@@ -868,6 +868,7 @@ impl IncrementalBackupFile {
 
 #[cfg(test)]
 mod tests {
+    use api_version::ApiV2;
     use chrono::{DateTime, NaiveDateTime, Utc};
     use kvengine::dfs::Dfs;
     use kvproto::metapb::Store;
@@ -1024,7 +1025,11 @@ mod tests {
             "local".to_string(),
             "bkt".to_string(),
         );
-        let pd_client = TestPdClient::new(1, false);
+        let pd_client = TestPdClient::new(
+            1,
+            false,
+            Some(Vec::from(ApiV2::get_system_keyspace_start_key())),
+        );
 
         // Use cluster_id to distinguish with different backup meta.
         const CLUSTER_ID_INCREMENTAL: u64 = 1;

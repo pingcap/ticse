@@ -426,7 +426,7 @@ impl ApiV2 {
         ApiV2::get_keyspace_range_by_id(NULL_KEYSPACE_ID)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     #[inline]
     pub fn get_system_keyspace_start_key() -> &'static [u8] {
         &SYSTEM_KEYSPACE

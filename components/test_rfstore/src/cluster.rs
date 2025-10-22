@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2, ApiV2};
+use api_version::ApiV2;
 use cloud_encryption::MasterKey;
 use cloud_server::server::Result as ServerResult;
 use collections::{HashMap, HashSet};
@@ -162,8 +162,8 @@ pub struct Cluster<T: Simulator> {
     pub pd_client: Arc<TestPdClient>,
     security_manager: Arc<SecurityManager>,
 
-    // Default keyspace id used for adding / removing KV pairs.
-    pub keyspace_id: u32,
+    // Default keyspace name used for adding / removing KV pairs.
+    pub keyspace_name: Option<Vec<u8>>,
 }
 
 impl<T: Simulator> Cluster<T> {
@@ -188,6 +188,7 @@ impl<T: Simulator> Cluster<T> {
         let security_manager = Arc::new(SecurityManager::new(&cfg.security).unwrap());
         // Initialize the keyspace manager
         init_keyspace_manager(pd_client.clone());
+        let keyspace_name = pd_client.get_cur_keyspace_name();
         // TODO: In the future, maybe it's better to test both case where
         // `use_delete_range` is true and false
         Cluster {
@@ -205,7 +206,7 @@ impl<T: Simulator> Cluster<T> {
             sim,
             pd_client,
             security_manager,
-            keyspace_id: api_v2::SYSTEM_KEYSPACE_ID,
+            keyspace_name,
         }
     }
 
@@ -216,10 +217,6 @@ impl<T: Simulator> Cluster<T> {
 
     pub fn id(&self) -> u64 {
         self.cfg.server.cluster_id
-    }
-
-    pub fn reset_keyspace_id(&mut self, new_keyspace_id: u32) {
-        self.keyspace_id = new_keyspace_id;
     }
 
     pub fn pre_start_check(&mut self) -> result::Result<(), Box<dyn StdError>> {
@@ -635,7 +632,20 @@ impl<T: Simulator> Cluster<T> {
         // in the next-generation architecture. The `SYSTEM` keyspace is reserved
         // for system/internal metadata and ensures consistency with the intended
         // separation of user and system data.
-        let (start_key, end_key) = ApiV2::get_system_keyspace_range();
+        let keyspace_name = self.keyspace_name.clone().unwrap();
+        assert_eq!(
+            keyspace_name,
+            Vec::from(ApiV2::get_system_keyspace_start_key())
+        );
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
+        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let system_range = ApiV2::get_system_keyspace_range();
+        assert_eq!(start_key, system_range.0);
+        assert_eq!(end_key, system_range.1);
+        println!(
+            "add first region, with system keyspace -- range: {:?}",
+            system_range
+        );
         let mut region = metapb::Region::default();
         let region_id = self.pd_client.alloc_id().unwrap();
         let peer_id = self.pd_client.alloc_id().unwrap();
@@ -674,7 +684,20 @@ impl<T: Simulator> Cluster<T> {
         // in the next-generation architecture. The `SYSTEM` keyspace is reserved
         // for system/internal metadata and ensures consistency with the intended
         // separation of user and system data.
-        let (start_key, end_key) = ApiV2::get_system_keyspace_range();
+        let keyspace_name = self.keyspace_name.clone().unwrap();
+        assert_eq!(
+            keyspace_name,
+            Vec::from(ApiV2::get_system_keyspace_start_key())
+        );
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
+        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let system_range = ApiV2::get_system_keyspace_range();
+        assert_eq!(start_key, system_range.0);
+        assert_eq!(end_key, system_range.1);
+        println!(
+            "bootstrap with first region, with system keyspace -- range: {:?}",
+            system_range
+        );
         let mut region = metapb::Region::default();
         region.set_id(1);
         region.set_start_key(start_key);
@@ -971,9 +994,7 @@ impl<T: Simulator> Cluster<T> {
     }
 
     pub fn get_region(&self, key: &[u8]) -> metapb::Region {
-        let mut key_with_keyspace = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id);
-        key_with_keyspace.extend(key);
-        self.get_region_with(&key_with_keyspace, |_| true)
+        self.get_region_with(&key, |_| true)
     }
 
     pub fn get_region_id(&self, key: &[u8]) -> u64 {
