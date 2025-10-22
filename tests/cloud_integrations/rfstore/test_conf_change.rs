@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
 use futures::executor::block_on;
 use kvproto::{
     metapb::{self, PeerRole},

@@ -429,7 +429,7 @@ impl ApiV2 {
     #[cfg(test)]
     #[inline]
     pub fn get_system_keyspace_start_key() -> &'static [u8] {
-        &(*SYSTEM_KEYSPACE)
+        &SYSTEM_KEYSPACE
     }
 
     #[inline]
