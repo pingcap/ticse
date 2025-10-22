@@ -11,7 +11,7 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -1002,12 +1002,25 @@ impl ObjectStorage for S3Fs {
     fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
+        cache: Option<&ObjectCache>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let get_object = |key: String, opts: GetObjectOptions| {
+        let get_object = |key: String, opts: GetObjectOptions, cache: Option<ObjectCache>| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
             async move {
-                match fs.get_object(full_key, key.clone(), opts).await {
+                let res = match cache {
+                    Some(cache) => {
+                        let key_cp = key.clone();
+                        let with = async move {
+                            fs.get_object(full_key, key_cp, opts).await
+                        };
+                        cache.get_or_insert_async(&key, with).await
+                    }
+                    None => {
+                        fs.get_object(full_key, key.clone(), opts).await
+                    }
+                };
+                match res {
                     Ok(data) => Ok((key, data)),
                     Err(err) => Err(format!("put {} failed {:?}", &key, err)),
                 }
@@ -1018,13 +1031,13 @@ impl ObjectStorage for S3Fs {
         if keys.len() == 1 {
             let mut keys = keys;
             let (key, opts) = keys.pop().unwrap();
-            let res = runtime.block_on(get_object(key, opts))?;
+            let res = runtime.block_on(get_object(key, opts, cache.cloned()))?;
             return Ok(vec![res]);
         }
 
         let mut join_set = tokio::task::JoinSet::new();
         for (key, opts) in keys {
-            join_set.spawn_on(get_object(key, opts), runtime.handle());
+            join_set.spawn_on(get_object(key, opts, cache.cloned()), runtime.handle());
         }
 
         runtime.block_on(async move {
