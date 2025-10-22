@@ -47,7 +47,7 @@ impl ObjectStorageWorkerHandle {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 #[serde(rename_all = "kebab-case")] // Be uniform with status server interfaces.
 pub struct WalProgress {
     pub epoch: u32,
@@ -332,6 +332,7 @@ impl ServiceWorker {
                 epoch: writer.epoch_id,
                 offset: writer.file_off,
             };
+            info!("{}: get_progress: {:?}", self.get_engine_id(), progress);
             Ok(progress)
         } else {
             Err(Error::AsyncWriterDisabled)
