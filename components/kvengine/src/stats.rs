@@ -25,6 +25,7 @@ pub struct EngineStats {
     pub num_initial_flushed_shard: usize,
     pub num_active_shards: usize,
     pub num_compacting_shards: usize,
+    pub num_pending_compaction_shards: usize,
     pub num_has_del_prefixes_shards: usize,
     pub num_inner_key_shards: usize,
     pub ready_destroy_range_shards: Vec<IdVer>,
@@ -132,6 +133,8 @@ impl super::Engine {
             }
             if shard.compacting {
                 engine_stats.num_compacting_shards += 1;
+            } else if shard.compaction_score > 1.0 {
+                engine_stats.num_pending_compaction_shards += 1;
             }
             if shard.flushed {
                 engine_stats.num_initial_flushed_shard += 1;
@@ -339,6 +342,7 @@ pub struct ShardStats {
     pub schema_version: i64,
     pub schema_restore_version: u64,
     pub columnar_tables: usize,
+    pub unconverted_l0_count: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub vector_indexes: VectorIndexStats,
 }
@@ -588,7 +592,7 @@ impl super::Shard {
                     if cf == WRITE_CF {
                         tombs += cf_tbl.tombs as usize;
                         kv_size += cf_tbl.kv_size;
-                        cf_tbl.expire_cache(0);
+                        cf_tbl.expire_cache(0, self.opt.file_ttl);
                         if cf_tbl.has_open_file() {
                             open_files += 1;
                         }
@@ -618,7 +622,7 @@ impl super::Shard {
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
                 for t in l.tables.as_slice() {
-                    t.expire_cache(l.level);
+                    t.expire_cache(l.level, self.opt.file_ttl);
                     if t.has_open_file() {
                         open_files += 1;
                     }
@@ -691,6 +695,7 @@ impl super::Shard {
             .map(|sf| sf.get_restore_version())
             .unwrap_or_default();
         let columnar_tables = data.columnar_table_ids.len();
+        let unconverted_l0_count = data.col_levels.unconverted_l0s.len();
         let mut columnar_levels = vec![ColumnarLevelStats::default(); COLUMNAR_LEVELS];
         for (i, l) in data.col_levels.levels.iter().enumerate() {
             columnar_levels[i].num_files = l.files.len();
@@ -757,6 +762,7 @@ impl super::Shard {
             schema_version,
             schema_restore_version,
             columnar_tables,
+            unconverted_l0_count,
             columnar_levels,
             vector_indexes,
         }

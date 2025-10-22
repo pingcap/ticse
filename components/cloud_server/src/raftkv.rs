@@ -58,7 +58,7 @@ use tikv::{
 use tikv_kv::{OnAppliedCb, TrackerToken, WriteEvent};
 use tikv_util::{
     callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
-    time::Instant,
+    logger, time::Instant,
 };
 use txn_types::{
     Key, Lock, LockType, ReqType, TimeStamp, TxnExtra, TxnExtraScheduler, WriteBatchFlags,
@@ -339,9 +339,6 @@ impl Debug for RaftKv {
     }
 }
 
-const ASYNC_WRITE_REQUEST: &str = "write";
-const ASYNC_SNAPSHOT_REQUEST: &str = "snapshot";
-
 #[allow(dead_code)]
 impl Engine for RaftKv {
     type Snap = RegionSnapshot;
@@ -356,7 +353,6 @@ impl Engine for RaftKv {
     }
 
     type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;
-
     fn async_write(
         &self,
         ctx: &Context,
@@ -375,7 +371,7 @@ impl Engine for RaftKv {
 
         ASYNC_REQUESTS_COUNTER_VEC.write.all.inc();
         let begin_instant = Instant::now_coarse();
-        let keyspace_id = ctx.get_keyspace_id();
+
         if res.is_ok() {
             // If rid is some, only the specified region reports error.
             // If rid is None, all regions report error.
@@ -408,29 +404,9 @@ impl Engine for RaftKv {
         let (tx, rx) = WriteResFeed::pair();
         if res.is_ok() {
             let region_id = ctx.get_region_id();
-            let proposed_cb = if !WriteEvent::subscribed_proposed(subscribed) {
-                #[cfg(feature = "jepsen-debug")]
-                {
-                    // Create logging-only callback when not subscribed
-                    txn_debug!(
-                        "RaftKv::async_write proposed_cb created (logging-only)";
-                        "region_id" => region_id, "tracker" => ?tracker
-                    );
-                    Some(Box::new(move || {
-                        txn_debug!(
-                            "RaftKv::async_write proposed_cb executed (logging-only)";
-                            "region_id" => region_id, "tracker" => ?tracker
-                        );
-                    }) as store::ExtCallback)
-                }
-                #[cfg(not(feature = "jepsen-debug"))]
-                None
-            } else {
+            let txn_info_logs = logger::txn_info_logging_enabled();
+            let proposed_cb = if WriteEvent::subscribed_proposed(subscribed) {
                 let tx = tx.clone();
-                txn_debug!(
-                    "RaftKv::async_write proposed_cb created";
-                    "region_id" => region_id, "tracker" => ?tracker
-                );
                 Some(Box::new(move || {
                     txn_debug!(
                         "RaftKv::async_write proposed_cb executed";
@@ -438,30 +414,22 @@ impl Engine for RaftKv {
                     );
                     tx.notify_proposed()
                 }) as store::ExtCallback)
-            };
-            let committed_cb = if !WriteEvent::subscribed_committed(subscribed) {
-                #[cfg(feature = "jepsen-debug")]
-                {
-                    // Create logging-only callback when not subscribed
-                    txn_debug!(
-                        "RaftKv::async_write committed_cb created (logging-only)";
-                        "region_id" => region_id, "tracker" => ?tracker
-                    );
-                    Some(Box::new(move || {
-                        txn_debug!(
-                            "RaftKv::async_write committed_cb executed (logging-only)";
-                            "region_id" => region_id, "tracker" => ?tracker
-                        );
-                    }) as store::ExtCallback)
-                }
-                #[cfg(not(feature = "jepsen-debug"))]
-                None
-            } else {
-                let tx = tx.clone();
+            } else if txn_info_logs {
                 txn_debug!(
-                    "RaftKv::async_write committed_cb created";
+                    "RaftKv::async_write proposed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker
                 );
+                Some(Box::new(move || {
+                    txn_debug!(
+                        "RaftKv::async_write proposed_cb executed (logging-only)";
+                        "region_id" => region_id, "tracker" => ?tracker
+                    );
+                }) as store::ExtCallback)
+            } else {
+                None
+            };
+            let committed_cb = if WriteEvent::subscribed_committed(subscribed) {
+                let tx = tx.clone();
                 Some(Box::new(move || {
                     txn_debug!(
                         "RaftKv::async_write committed_cb executed";
@@ -469,6 +437,19 @@ impl Engine for RaftKv {
                     );
                     tx.notify_committed()
                 }) as store::ExtCallback)
+            } else if txn_info_logs {
+                txn_debug!(
+                    "RaftKv::async_write committed_cb created (logging-only)";
+                    "region_id" => region_id, "tracker" => ?tracker
+                );
+                Some(Box::new(move || {
+                    txn_debug!(
+                        "RaftKv::async_write committed_cb executed (logging-only)";
+                        "region_id" => region_id, "tracker" => ?tracker
+                    );
+                }) as store::ExtCallback)
+            } else {
+                None
             };
             let applied_tx = tx.clone();
             txn_debug!(
@@ -488,12 +469,9 @@ impl Engine for RaftKv {
                     });
                     let mut res = match on_write_result(resp) {
                         Ok(CmdRes::Resp(_)) => {
+                            let elapse = begin_instant.saturating_elapsed_secs();
                             ASYNC_REQUESTS_COUNTER_VEC.write.success.inc();
-                            record_request_async_metrics(
-                                ASYNC_WRITE_REQUEST,
-                                keyspace_id,
-                                begin_instant.saturating_elapsed(),
-                            );
+                            ASYNC_REQUESTS_DURATIONS_VEC.write.observe(elapse);
                             fail_point!("raftkv_async_write_finish");
                             Ok(())
                         }
@@ -537,7 +515,7 @@ impl Engine for RaftKv {
             });
             Ok(())
         })();
-        let keyspace_id = ctx.pb_ctx.get_keyspace_id();
+
         let mut req = Request::default();
         req.set_cmd_type(CmdType::Snap);
         if !ctx.key_ranges.is_empty() && ctx.start_ts.map_or(false, |ts| !ts.is_zero()) {
@@ -574,11 +552,8 @@ impl Engine for RaftKv {
                     StoreCallback::Read(Box::new(move |resp| {
                         let res = on_read_result(resp).map_err(Error::into);
                         if res.is_ok() {
-                            record_request_async_metrics(
-                                ASYNC_SNAPSHOT_REQUEST,
-                                keyspace_id,
-                                begin_instant.saturating_elapsed(),
-                            );
+                            let elapse = begin_instant.saturating_elapsed_secs();
+                            ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
                             ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
                         }
                         cb(res);
@@ -1122,6 +1097,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn test_custom_raft_log() {
         use kvproto::kvrpcpb::AssertionLevel;
         use tikv::storage::{

@@ -49,6 +49,7 @@ use tikv_util::{
     topn::TopN,
     warn,
     worker::{Runnable, Scheduler},
+    GLOBAL_SERVER_READINESS,
 };
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
@@ -907,7 +908,20 @@ impl PdRunner {
             mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
         }
         for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
-            store_info.kv_engine.trigger_compact(id_ver);
+            if let Ok(shard) = store_info
+                .kv_engine
+                .get_shard_with_ver(id_ver.id, id_ver.ver)
+            {
+                // If the shard is not active, no need to trigger compact.
+                if !shard.is_active() {
+                    continue;
+                }
+                // Send trigger refresh states to peer.
+                self.router.send(
+                    shard.id,
+                    PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
+                );
+            }
         }
 
         for cf in 0..kv_engine_stats.cf_total_sizes.len() {
@@ -942,12 +956,13 @@ impl PdRunner {
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["raft", ""])
             .set(rf_engine_stats.total_mem_size as i64);
+        let engine_dfs_stat = store_info.rf_engine.take_dfs_stats();
         let mut rf_dfs_stat = DfsStatItem::default();
         let scope = rf_dfs_stat.mut_scope();
         scope.set_component("rfengine".to_owned());
         scope.set_is_global(true);
-        rf_dfs_stat.set_write_requests(rf_engine_stats.dfs_requests);
-        rf_dfs_stat.set_written_bytes(rf_engine_stats.dfs_uploaded_bytes);
+        rf_dfs_stat.set_write_requests(engine_dfs_stat.requests);
+        rf_dfs_stat.set_written_bytes(engine_dfs_stat.uploaded_bytes);
         stats.mut_dfs().push(rf_dfs_stat);
 
         // TODO(x): set slow score
@@ -960,6 +975,14 @@ impl PdRunner {
                 Ok(_resp) => {
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
+                    if GLOBAL_SERVER_READINESS
+                        .connected_to_pd
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        // Log when the server readiness condition changes.
+                        info!("ServerReadiness: connected to PD");
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);

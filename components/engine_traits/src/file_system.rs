@@ -2,10 +2,8 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use file_system::{get_io_rate_limiter, get_io_type, IoOp, IoRateLimiter};
-use futures::Stream;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -63,7 +61,7 @@ impl FileSystemInspector for EngineFileSystemInspector {
 /// * (Some(s), Some(e)): read range [s, e).
 /// * (Some(s), None): read from `s` to end of object.
 /// * (None, Some(n)): read last `n` bytes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct GetObjectOptions {
     pub start_off: Option<u64>,
     pub end_off: Option<u64>,
@@ -79,11 +77,15 @@ impl GetObjectOptions {
         // For example:
         // The first 10 bytes: Range: bytes=0-9
         // The last 10 bytes: Range: bytes=-10
-        format!(
-            "{}-{}",
-            self.start_off.map_or(String::new(), |s| format!("{}", s)),
-            self.end_off.map_or(String::new(), |e| format!("{}", e - 1))
-        )
+        if self.start_off.is_none() && self.end_off.is_some() {
+            format!("-{}", self.end_off.unwrap())
+        } else {
+            format!(
+                "{}-{}",
+                self.start_off.map_or(String::new(), |s| format!("{}", s)),
+                self.end_off.map_or(String::new(), |e| format!("{}", e - 1))
+            )
+        }
     }
 }
 
@@ -97,26 +99,19 @@ pub struct ListObjectContent {
     pub size: u64, // in bytes.
 }
 
-#[async_trait]
 pub trait ObjectStorage: Sync + Send {
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String>;
+
+    /// Note: The order of returned objects may not be the same as `keys`.
     fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
     ) -> std::result::Result<Vec<(String, Bytes)>, String>;
+
     fn list_objects(
         &self,
         start_after: &str, // The key to start after when listing objects (exclusive).
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String>;
-
-    async fn download_objects(
-        &self,
-        items: Vec<(String, GetObjectOptions)>,
-        concurrency: usize,
-        dest_dir: std::path::PathBuf,
-    ) -> std::pin::Pin<
-        Box<dyn Stream<Item = std::result::Result<(String, std::path::PathBuf), String>> + Send>,
-    >;
 }

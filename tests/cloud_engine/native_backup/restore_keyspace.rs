@@ -439,6 +439,7 @@ fn test_restore_keyspace_impl(
         s3fs.clone(),
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        None,
         runtime,
         truncate_ts,
         reporter.clone(),
@@ -483,6 +484,7 @@ fn test_restore_keyspace_impl(
             s3fs,
             RestoreConfig::default(),
             cluster.get_pd_client(),
+            None,
             runtime,
             Some(truncate_ts_pitr),
             reporter,
@@ -537,7 +539,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
             conf.coprocessor.region_split_size = ReadableSize::kb(128); // kv_opts.base_size = 8kb
             conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-            conf.rfengine.target_file_size = ReadableSize::kb(128);
+            conf.rfengine.target_file_size = ReadableSize::kb(512);
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
             conf.enable_inner_key_offset = true;
@@ -866,6 +868,7 @@ fn test_restore_archived_keyspace_impl(
                 s3fs.clone(),
                 restore_config,
                 cluster.get_pd_client(),
+                None,
                 runtime,
                 None,
                 reporter.clone(),
@@ -1078,6 +1081,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter,
@@ -1205,6 +1209,7 @@ fn test_restore_keyspace_with_no_chunk() {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter,
@@ -1307,6 +1312,7 @@ fn test_restore_keyspace_with_slow_dfs() {
             s3fs.clone(),
             RestoreConfig::default(),
             cluster.get_pd_client(),
+            None,
             &runtime,
             None,
             reporter.clone(),
@@ -1455,6 +1461,7 @@ fn test_restore_keyspace_with_schema() {
         s3fs.clone(),
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter,
@@ -1646,6 +1653,7 @@ fn test_restore_keyspace_with_failed_store(
         s3fs.clone(),
         restore_config.clone(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter.clone(),
@@ -1670,6 +1678,7 @@ fn test_restore_keyspace_with_failed_store(
         s3fs,
         restore_config,
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter,
@@ -1957,6 +1966,7 @@ fn test_restore_packed_backup(
             ..Default::default()
         },
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         Arc::new(DummyStepReporter::default()),

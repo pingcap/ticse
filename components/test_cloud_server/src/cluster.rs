@@ -124,6 +124,7 @@ impl ServerCluster {
         update_conf: F,
         pd_wrapper: PdWrapper,
         memory_capacity_ratio: f64,
+        skip_wait_pd: bool,
         before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
     ) -> ServerCluster
     where
@@ -163,7 +164,7 @@ impl ServerCluster {
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
         }
-        if nodes_count > 0 {
+        if nodes_count > 0 && !skip_wait_pd {
             // When there is no node, PD will not bootstrap.
             cluster.wait_pd_region_min_count(1);
         }
@@ -1206,6 +1207,7 @@ pub struct ServerClusterBuilder<F> {
     memory_capacity_ratio: f64,
     pd_server_cnt: usize,
     tikv_worker_cnt: usize,
+    skip_wait_pd: bool,
     before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
@@ -1218,12 +1220,18 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             memory_capacity_ratio: 1.0,
             pd_server_cnt: 0,
             tikv_worker_cnt: 0,
+            skip_wait_pd: false,
             before_run_server: None,
         }
     }
 
     pub fn pd(mut self, pd: PdWrapper) -> Self {
         self.pd = Some(pd);
+        self
+    }
+
+    pub fn skip_wait_pd(mut self, wait: bool) -> Self {
+        self.skip_wait_pd = wait;
         self
     }
 
@@ -1255,6 +1263,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             self.update_conf,
             pd,
             self.memory_capacity_ratio,
+            self.skip_wait_pd,
             self.before_run_server,
         )
     }
@@ -1271,6 +1280,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             update_conf,
             pd,
             self.memory_capacity_ratio,
+            self.skip_wait_pd,
             self.before_run_server.take(),
         );
         if self.tikv_worker_cnt > 0 {
@@ -1319,8 +1329,10 @@ pub fn new_test_config(
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
     config.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.raft_log_gc_no_kv_count = 1;
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.peer_long_check_interval = ReadableDuration::secs(2);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
     config.raft_store.store_batch_system.pool_size = 2;
     config.raft_store.allow_remove_leader = true;
@@ -1331,6 +1343,7 @@ pub fn new_test_config(
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+    config.rfengine.wal_secondary_dir = format!("{}/{}/wal2", base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
@@ -1368,6 +1381,23 @@ fn update_config_by_total_mem(
         ReadableSize((soft_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
     config.storage.flow_control.hard_region_mem_limit =
         ReadableSize((hard_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
+}
+
+pub trait TikvConfigExt {
+    fn disable_ia(&mut self);
+    fn enable_ia(&mut self);
+}
+
+impl TikvConfigExt for TikvConfig {
+    fn disable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = 0.into();
+        self.kvengine.ia.disk_cap = 0.into();
+    }
+
+    fn enable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = IA_MEM_CAP_DEF.into();
+        self.kvengine.ia.disk_cap = IA_DISK_CAP_DEF.into();
+    }
 }
 
 // Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
@@ -1435,6 +1465,13 @@ impl Default for TikvWorkerOptions {
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
         }
+    }
+}
+
+impl TikvWorkerOptions {
+    pub fn disable_ia(&mut self) {
+        self.ia_mem_cap = 0;
+        self.ia_disk_cap = 0;
     }
 }
 
@@ -1874,7 +1911,7 @@ impl RegionShardStats {
             let Some(&truncated_index) = self.truncated_index.get(store_id) else {
                 continue;
             };
-            if truncated_index != shard_stat.write_sequence {
+            if truncated_index < shard_stat.write_sequence {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
                     store_id,

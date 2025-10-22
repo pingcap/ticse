@@ -16,9 +16,6 @@ use memmap2::Mmap;
 
 use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
 
-// 30 minutes idle file would be closed.
-const FILE_TTL: u64 = 30 * 60;
-
 #[async_trait::async_trait]
 pub trait File: Sync + Send {
     // id returns the id of the file.
@@ -74,7 +71,7 @@ pub trait File: Sync + Send {
     /// `expire_open_file` closes the file if it's idle for a long time.
     ///
     /// It will be reopened and cached on next read.
-    fn expire_open_file(&self) {}
+    fn expire_open_file(&self, _ttl: u64) {}
 
     fn is_open(&self) -> bool {
         false
@@ -168,20 +165,20 @@ impl File for LocalFile {
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
-        fd.read_at(&mut buf, off)
+        fd.read_exact_at(&mut buf, off)
             .table_ctx(self.id(), "local.read")?;
         Ok(Bytes::from(buf))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         let fd = self.get_file()?;
-        fd.read_at(buf, offset)
+        fd.read_exact_at(buf, offset)
             .table_ctx(self.id(), "local.read_at")?;
         Ok(())
     }
 
-    fn expire_open_file(&self) {
-        self.fd.expire(FILE_TTL)
+    fn expire_open_file(&self, ttl: u64) {
+        self.fd.expire(ttl)
     }
 
     fn is_open(&self) -> bool {

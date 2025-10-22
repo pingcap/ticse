@@ -1,13 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::VecDeque,
-    fs,
-    os::unix::fs::FileExt,
-    path::{Path, PathBuf},
-    sync::atomic::Ordering,
-};
+use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 
+use bytes::Bytes;
 use tikv_util::{info, warn};
 
 use crate::{
@@ -113,7 +108,9 @@ impl RfEngineCore {
                 }
             });
             if let Some(wb) = wb {
-                self.task_sender.send(ServiceTask::Write { wb }).unwrap();
+                let _ = self.task_sender.send(ServiceTask::Write {
+                    wb: wb.into_vector().into(),
+                });
             }
         });
         match sync_iteration_result {
@@ -154,24 +151,12 @@ impl RfEngineCore {
     // snapshot.
     pub fn replay_wal_file(
         &self,
-        chunk_mem_reader: Option<Box<dyn std::io::Read>>,
-        chunk_file_paths: Vec<PathBuf>,
+        file_data: Bytes,
         epoch_id: u32,
         end_offset: u64, // u64::MAX means replay all the chunk
         full_restore: bool,
     ) -> Result<()> {
-        assert!(chunk_mem_reader.is_some() || !chunk_file_paths.is_empty());
-
-        let mut it = if !chunk_file_paths.is_empty() {
-            WalIterator::new_from_chunks_file_and_extra_chunk(
-                chunk_file_paths,
-                chunk_mem_reader,
-                epoch_id,
-            )
-        } else {
-            WalIterator::new_from_chunks(chunk_mem_reader, epoch_id, 0)
-        };
-
+        let mut it = WalIterator::new_from_chunks(file_data, epoch_id, 0);
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.
             if offset > end_offset {
@@ -275,28 +260,7 @@ mod tests {
     use bytes::Buf;
 
     use super::{config::Config, *};
-    use crate::test_util::{init_logger, make_log_data, make_state_kv, try_wait};
-
-    fn prepare_rfengine(engine: &RfEngine) {
-        let mut wb = WriteBatch::new();
-        for peer_id in 1..=10_u64 {
-            let (key, val) = make_state_kv(2, 1);
-            let region_id = peer_id + 1;
-            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
-        }
-        engine.write(wb).unwrap();
-        for idx in 1..=1050_u64 {
-            let mut wb = WriteBatch::new();
-            for peer_id in 1..=10_u64 {
-                let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
-                let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
-            }
-            engine.write(wb).unwrap();
-        }
-        assert_eq!(engine.peers.len(), 10);
-    }
+    use crate::test_util::{init_logger, make_log_data, make_state_kv, prepare_rfengine, try_wait};
 
     #[test]
     fn test_load_async_corruption() {
@@ -313,7 +277,7 @@ mod tests {
         engine.stop_worker(true);
 
         let writer = engine.writer.lock().unwrap();
-        let current_epoch = writer.epoch_id;
+        let current_epoch = writer.get_epoch_id();
 
         let mut it = WalIterator::new(dir_path.to_owned(), current_epoch);
         it.iterate_batch(|_, _| {
@@ -356,7 +320,7 @@ mod tests {
         engine.stop_worker(true);
 
         let writer = engine.writer.lock().unwrap();
-        let current_epoch = writer.epoch_id;
+        let current_epoch = writer.get_epoch_id();
 
         let mut async_it = WalIterator::new(dir_path.to_owned(), current_epoch);
         async_it
@@ -430,12 +394,10 @@ mod tests {
         // Rollback MANIFEST to the previous backup one.
         fs::copy(&manifest_filename_bak, &manifest_filename).unwrap();
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
-        let (compacted_epoch, current_epoch) = {
+        let compacted_epoch = engine.compacted_epoch.load(Ordering::Relaxed);
+        let current_epoch = {
             let writer = engine.writer.lock().unwrap();
-            (
-                writer.compacted_epoch.load(Ordering::SeqCst),
-                writer.epoch_id,
-            )
+            writer.get_epoch_id()
         };
         engine.stop_worker(false);
         drop(engine);
@@ -478,11 +440,13 @@ mod tests {
             || {
                 let (cb, fut) = tikv_util::future::paired_future_callback();
                 engine.dump_wal_chunk(epoch, start_off, end_off, cb);
-                let chunks = futures::executor::block_on(fut)
-                    .unwrap()
-                    .inspect_err(|e| info!("dump wal chunk failed: {:?}", e))
-                    .ok()
-                    .map(|(chunks, _)| Box::new(chunks.reader()) as Box<dyn std::io::Read>);
+                let chunks = match futures::executor::block_on(fut).unwrap() {
+                    Ok((chunks, _)) => chunks,
+                    Err(e) => {
+                        info!("dump wal chunk failed: {:?}", e);
+                        return false;
+                    }
+                };
                 let mut async_it = WalIterator::new_from_chunks(chunks, epoch, 0);
                 if let Err(e) = async_it.iterate_batch(|_, _| {
                     // Do nothing but verify checksum.
