@@ -6,8 +6,11 @@ use std::{
 };
 
 use async_trait::async_trait;
-use aws_config::{sts::AssumeRoleProvider, BehaviorVersion, Region, SdkConfig};
-use aws_credential_types::{provider::ProvideCredentials, Credentials};
+use aws_config::{sts::AssumeRoleProvider, BehaviorVersion, Region, SdkConfi};
+use aws_credential_types::{
+    provider::{ProvideCredentials, SharedCredentialsProvider},
+    Credentials,
+};
 use aws_sdk_s3::{
     config::HttpClient,
     operation::get_object::GetObjectError,
@@ -224,9 +227,20 @@ impl S3Storage {
                 builder = builder.region(Region::new(region.to_string()));
             }
 
-            let credentials_provider: AssumeRoleProvider =
-                block_on(async { builder.build_from_provider(credentials_provider).await });
-            Self::new_with_creds_client(config, client, credentials_provider)
+            let credentials_provider: io::Result<AssumeRoleProvider> = block_on(async {
+                let mut sdk_config =
+                    Self::load_sdk_config(&config, util::new_http_client(), credentials_provider)
+                        .await?;
+                let sdk_config = sdk_config
+                    .into_builder()
+                    .credentials_provider(SharedCredentialsProvider::new(credentials_provider))
+                    .build();
+
+                builder = builder.configure(&sdk_config);
+                Ok(builder.build().await)
+            });
+
+            Self::new_with_creds_client(config, client, credentials_provider?)
         } else {
             // or just use original cred_provider to access s3.
             Self::new_with_creds_client(config, client, credentials_provider)
