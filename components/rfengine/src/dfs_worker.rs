@@ -576,7 +576,6 @@ impl ObjectStorageWorker {
             drop(acquired);
         });
 
-
         let bg_upload = BackgroundUpload {
             tag: format!(
                 "[{}:{}:{}:{}]",
