@@ -185,6 +185,7 @@ impl StatusServer {
         pd_client: Arc<dyn PdClient>,
         region_info_accessor: RegionInfoAccessor,
     ) -> Result<Self> {
+        console_subscriber::init();
         let thread_pool = Builder::new_multi_thread()
             .enable_all()
             .worker_threads(status_thread_pool_size)

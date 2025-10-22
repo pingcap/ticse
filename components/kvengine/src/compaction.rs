@@ -5389,7 +5389,6 @@ async fn build_vector_index_file(
     let buf = vec_builder.build()?;
     let file_id = id_allocator.alloc_id().await;
     let fs = &ctx.dfs;
-    let _enter = fs.get_runtime().enter();
     fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
         .await?;
     let vec_idx_file = new_vector_index_file_pb(

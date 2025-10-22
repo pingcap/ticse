@@ -239,11 +239,7 @@ async fn handle_coprocessor(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
     let body = hyper::body::to_bytes(body).await?;
-    spawn_and_await(
-        ctx.thread_pool.clone(),
-        handle_remote_coprocessor(ctx, parts, body),
-    )
-    .await
+    handle_remote_coprocessor(ctx, parts, body).await
 }
 
 async fn handle_load_data(

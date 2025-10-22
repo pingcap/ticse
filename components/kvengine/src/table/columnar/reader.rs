@@ -794,7 +794,7 @@ impl ColumnarMvccReader {
             return Ok(Some(1.0));
         }
 
-        let _enter = ia_mgr.enter_runtime();
+        // let _enter = ia_mgr.enter_runtime();
         let mut tasks = vec![];
         let deadline = Deadline::from_now(timeout);
         let prefetch_segments = idents.len();

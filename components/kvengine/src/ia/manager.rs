@@ -408,7 +408,6 @@ impl IaManagerCore {
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
-        let _enter = dfs.get_runtime().enter();
         Ok(dfs.read_file(ident.file_id, opts).await?)
     }
 
