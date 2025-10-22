@@ -2335,91 +2335,82 @@ def RaftProcess() -> RowPanel:
     layout.row(
         [
             heatmap_panel(
+                title="rfstore batch message count",
+                description="Number of messages polled in one batch by the main peer worker",
+                metric="rfstore_receive_msgs_count_bucket",
+            ),
+            heatmap_panel(
+                title="rfstore batch message size",
+                description="Size of messages polled in one batch by the main peer worker",
+                metric="rfstore_receive_msgs_size_bytes_bucket",
+                yaxis=yaxis(format=UNITS.SHORT),
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="rfstore main worker time breakdown",
+                description="Time spent in different steps of the rfstore main worker loop",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_store_msg_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-handle-store-msg-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_receive_msgs_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-receive-msgs-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_sync_aux_worker_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-sync-aux-workers-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_send_aux_task_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-send-aux-tasks-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_process_msgs_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-process-msgs-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                ],
+            ),
+            heatmap_panel(
                 title="Replica read lock checking duration",
                 description="Replica read lock checking duration",
                 yaxis=yaxis(format=UNITS.SECONDS),
                 metric="tikv_replica_read_lock_check_duration_seconds_bucket",
-            ),
-            graph_panel(
-                title="Fsm reschedule ops",
-                description="The number of fsm reschedule ops",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_batch_system_fsm_reschedule_total",
-                            by_labels=["type"],
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm schedule wait duration",
-                description="Duration of store fsm waiting to be polled",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_schedule_wait_seconds_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm schedule wait duration",
-                description="Duration of apply fsm waiting to be polled.e",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_schedule_wait_seconds_bucket",
-                label_selectors=['type="apply"'],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm poll duration",
-                description="Total time for an store FSM to finish processing all messages, potentially over multiple polling rounds.",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_poll_seconds_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm poll duration",
-                description="Total time for an apply FSM to finish processing all messages, potentially over multiple polling rounds",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_poll_seconds_bucket",
-                label_selectors=['type="apply"'],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm poll round",
-                description="Number of polling rounds for an store FSM to finish processing all messages",
-                metric="tikv_batch_system_fsm_poll_rounds_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm poll round",
-                description="Number of polling rounds for an apply FSM to finish processing all messages",
-                metric="tikv_batch_system_fsm_poll_rounds_bucket",
-                label_selectors=['type="apply"'],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm count per poll",
-                description="Number of store fsm polled in one poll",
-                metric="tikv_batch_system_fsm_count_per_poll_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm count per poll",
-                description="Number of apply fsm polled in one poll",
-                metric="tikv_batch_system_fsm_count_per_poll_bucket",
-                label_selectors=['type="apply"'],
             ),
         ]
     )
