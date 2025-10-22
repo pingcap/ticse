@@ -2,7 +2,6 @@
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut};
-use keys::EMPTY_KEY;
 use kvproto::{
     metapb,
     raft_serverpb::{PeerState, RegionLocalState, StoreIdent},

@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::{api_v2, ApiV2};
 use cloud_encryption::MasterKey;
 use cloud_server::server::Result as ServerResult;
 use collections::{HashMap, HashSet};
@@ -160,6 +161,9 @@ pub struct Cluster<T: Simulator> {
     pub sim: Arc<RwLock<T>>,
     pub pd_client: Arc<TestPdClient>,
     security_manager: Arc<SecurityManager>,
+
+    // Default keyspace id used for adding / removing KV pairs.
+    pub keyspace_id: u32,
 }
 
 impl<T: Simulator> Cluster<T> {
@@ -201,6 +205,7 @@ impl<T: Simulator> Cluster<T> {
             sim,
             pd_client,
             security_manager,
+            keyspace_id: api_v2::SYSTEM_KEYSPACE_ID,
         }
     }
 
@@ -211,6 +216,10 @@ impl<T: Simulator> Cluster<T> {
 
     pub fn id(&self) -> u64 {
         self.cfg.server.cluster_id
+    }
+
+    pub fn reset_keyspace_id(&mut self, new_keyspace_id: u32) {
+        self.keyspace_id = new_keyspace_id;
     }
 
     pub fn pre_start_check(&mut self) -> result::Result<(), Box<dyn StdError>> {
@@ -619,12 +628,20 @@ impl<T: Simulator> Cluster<T> {
     // region But another node may request bootstrap at same time and get
     // is_bootstrap false Add Region but not set bootstrap to true
     pub fn add_first_region(&self) -> Result<()> {
+        // Initialize the first region with the `SYSTEM` keyspace.
+        //
+        // Note: This change from initializing with the `DEFAULT` keyspace to the
+        // `SYSTEM` keyspace aligns with the global design for inner keyspace usage
+        // in the next-generation architecture. The `SYSTEM` keyspace is reserved
+        // for system/internal metadata and ensures consistency with the intended
+        // separation of user and system data.
+        let (start_key, end_key) = ApiV2::get_system_keyspace_range();
         let mut region = metapb::Region::default();
         let region_id = self.pd_client.alloc_id().unwrap();
         let peer_id = self.pd_client.alloc_id().unwrap();
         region.set_id(region_id);
-        region.set_start_key(keys::EMPTY_KEY.to_vec());
-        region.set_end_key(keys::EMPTY_KEY.to_vec());
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
         region.mut_region_epoch().set_version(INIT_EPOCH_VER);
         region.mut_region_epoch().set_conf_ver(INIT_EPOCH_CONF_VER);
         let peer = new_peer(peer_id, peer_id);
@@ -650,10 +667,18 @@ impl<T: Simulator> Cluster<T> {
             // self.key_managers_map.insert(id, self.key_managers[i].clone());
         }
 
+        // Initialize the first region with the `SYSTEM` keyspace.
+        //
+        // Note: This change from initializing with the `DEFAULT` keyspace to the
+        // `SYSTEM` keyspace aligns with the global design for inner keyspace usage
+        // in the next-generation architecture. The `SYSTEM` keyspace is reserved
+        // for system/internal metadata and ensures consistency with the intended
+        // separation of user and system data.
+        let (start_key, end_key) = ApiV2::get_system_keyspace_range();
         let mut region = metapb::Region::default();
         region.set_id(1);
-        region.set_start_key(keys::EMPTY_KEY.to_vec());
-        region.set_end_key(keys::EMPTY_KEY.to_vec());
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
         region.mut_region_epoch().set_version(INIT_EPOCH_VER);
         region.mut_region_epoch().set_conf_ver(INIT_EPOCH_CONF_VER);
 
@@ -946,7 +971,9 @@ impl<T: Simulator> Cluster<T> {
     }
 
     pub fn get_region(&self, key: &[u8]) -> metapb::Region {
-        self.get_region_with(key, |_| true)
+        let mut key_with_keyspace = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id);
+        key_with_keyspace.extend(key);
+        self.get_region_with(&key_with_keyspace, |_| true)
     }
 
     pub fn get_region_id(&self, key: &[u8]) -> u64 {

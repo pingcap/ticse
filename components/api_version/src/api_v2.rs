@@ -41,10 +41,12 @@ lazy_static! {
 /// The first keyspace used in Next-Gen.
 pub const SYSTEM_KEYSPACE_ID: u32 = MAX_VALID_KEYSPACE_ID - 1;
 lazy_static! {
-    pub static ref SYSTEM_KEYSPACE_SUFFIX: Vec<u8> = {
-        let system_keyspace = SYSTEM_KEYSPACE_ID.to_be_bytes();
-        Vec::from(&system_keyspace[1..4])
+    pub static ref SYSTEM_KEYSPACE: Vec<u8> = {
+        let mut system_keyspace = SYSTEM_KEYSPACE_ID.to_be_bytes();
+        system_keyspace[0] = TXN_KEY_PREFIX;
+        system_keyspace.to_vec()
     };
+    pub static ref SYSTEM_KEYSPACE_SUFFIX: Vec<u8> = Vec::from(&SYSTEM_KEYSPACE[1..4]);
 }
 
 pub const TIDB_RANGES: &[(&[u8], &[u8])] = &[
@@ -422,6 +424,12 @@ impl ApiV2 {
     #[inline]
     pub fn get_null_keyspace_range() -> (Vec<u8>, Vec<u8>) {
         ApiV2::get_keyspace_range_by_id(NULL_KEYSPACE_ID)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn get_system_keyspace_start_key() -> &'static [u8] {
+        &(*SYSTEM_KEYSPACE)
     }
 
     #[inline]

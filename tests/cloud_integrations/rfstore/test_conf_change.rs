@@ -791,10 +791,7 @@ fn test_conf_change_fast() {
     // TODO: add global setting for the keyspace in UTs to replace all previous
     // DEFAULT keyspace with SYSTEM keyspace.
     let r1 = cluster.run_conf_change();
-    let range = ApiV2::get_system_keyspace_range();
-    let mut key = range.0.clone();
-    key.extend(b"k1");
-    cluster.must_put(&key, b"v1");
+    cluster.must_put(b"k1", b"v1");
     let timer = Instant::now();
     // If conf change relies on heartbeat, it will take more than 5 seconds to
     // finish, hence it must timeout.
