@@ -1079,6 +1079,7 @@ fn test_node_merge_long_isolated() {
     configure_for_merge(&mut cluster.cfg);
     config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
     cluster.cfg.raft_store.max_leader_missing_duration = ReadableDuration::millis(150);
+    cluster.cfg.raft_store.abnormal_leader_missing_duration = ReadableDuration::millis(150);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
