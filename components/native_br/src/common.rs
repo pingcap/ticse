@@ -753,7 +753,7 @@ fn collect_all_chunk_files(
         .collect::<Vec<_>>();
 
     let mut chunks = dfs
-        .get_objects(chunk_keys_with_option)
+        .get_objects(chunk_keys_with_option, None)
         .map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
 
     chunks.sort_by(|a, b| a.0.cmp(&b.0));
