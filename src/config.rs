@@ -3182,6 +3182,15 @@ impl TikvConfig {
             .rfengine
             .wal_sync_dir
             .replace("${data-dir}", &self.storage.data_dir);
+        self.rfengine.wal_secondary_dir = self
+            .rfengine
+            .wal_secondary_dir
+            .replace("${data-dir}", &self.storage.data_dir);
+        if !self.rfengine.wal_secondary_dir.is_empty()
+            && self.rfengine.wal_secondary_dir == self.rfengine.wal_sync_dir
+        {
+            return Err("rfengine.wal_secondary_dir can't be same as rfengine.wal_sync_dir".into());
+        }
 
         let kv_db_path = self.infer_kv_engine_path(None)?;
         if kv_db_path == self.raft_store.raftdb_path {
@@ -4203,7 +4212,7 @@ mod tests {
     use tikv_kv::RocksEngine as RocksDBEngine;
     use tikv_util::{
         config::VersionTrack,
-        logger::get_log_level,
+        logger::{get_log_level, txn_info_logging_enabled},
         quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
         worker::{dummy_scheduler, ReceiverWrapper},
@@ -4906,6 +4915,7 @@ mod tests {
 
         cfg_controller.register(Module::Log, Box::new(LogConfigManager));
 
+        // Test log level changes
         cfg_controller.update_config("log.level", "warn").unwrap();
         assert_eq!(get_log_level().unwrap(), Level::Warning);
         assert_eq!(
@@ -4920,6 +4930,28 @@ mod tests {
             cfg_controller.get_current().log.level,
             LogLevel(Level::Warning)
         );
+
+        // Test txn-info-logging changes
+        // Set to false explicitly
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
+
+        // Enable txn_info_logging
+        cfg_controller
+            .update_config("log.txn-info-logging", "true")
+            .unwrap();
+        assert!(txn_info_logging_enabled());
+        assert!(cfg_controller.get_current().log.txn_info_logging);
+
+        // Disable txn_info_logging again
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
     }
 
     #[test]

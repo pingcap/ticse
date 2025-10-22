@@ -70,9 +70,8 @@ use crate::{
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
         RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT,
+        PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -360,6 +359,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
         }
     }
 
@@ -391,8 +391,8 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_RAFT_LOG_GC) {
             self.on_raft_log_gc_tick();
         }
-        if self.ticker.is_on_tick(PEER_TICK_CHECK_STALE_STATE) {
-            self.on_check_peer_stale_state_tick();
+        if self.ticker.is_on_tick(PEER_TICK_CHECK_LONG) {
+            self.on_check_long_tick();
         }
     }
 
@@ -402,7 +402,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
-        self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
+        self.ticker.schedule(PEER_TICK_CHECK_LONG);
     }
 
     fn on_leader_callback(&mut self, cb: Callback) {
@@ -1501,44 +1501,46 @@ impl<'a> PeerMsgHandler<'a> {
         epoch: &metapb::RegionEpoch,
         split_keys: &[Vec<u8>],
     ) -> Result<()> {
+        let tag = self.peer.tag();
         if split_keys.is_empty() {
             error!(
                 "no split key is specified.";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
             );
-            return Err(box_err!(
-                "{} no split key is specified.",
-                self.fsm.peer.tag()
-            ));
+            return Err(box_err!("{} no split key is specified.", tag));
+        }
+        if split_keys.len() > self.ctx.cfg.split_region_max_keys {
+            error!(
+                "number of split keys exceeds limit";
+                "tag" => tag,
+            );
+            return Err(box_err!("{} number of split keys exceeds limit", tag));
         }
         for key in split_keys {
             if key.is_empty() {
                 error!(
                     "split key should not be empty!!!";
-                    "tag" => self.peer.tag(),
+                    "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                 );
-                return Err(box_err!(
-                    "{} split key should not be empty",
-                    self.fsm.peer.tag()
-                ));
+                return Err(box_err!("{} split key should not be empty", tag));
             }
             if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
                 error!(
                     "split key decode error";
-                    "tag" => self.peer.tag(),
+                    "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                     "err" => ?err,
                 );
-                return Err(box_err!("{} split key decode failed", self.fsm.peer.tag()));
+                return Err(box_err!("{} split key decode failed", tag));
             }
         }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
             info!(
                 "not leader, skip.";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
             );
             return Err(Error::NotLeader(
@@ -1556,7 +1558,7 @@ impl<'a> PeerMsgHandler<'a> {
         if latest_epoch.get_version() != epoch.get_version() {
             info!(
                 "epoch changed, retry later";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
                 "prev_epoch" => ?region.get_region_epoch(),
                 "epoch" => ?epoch,
@@ -1564,9 +1566,7 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(Error::EpochNotMatch(
                 format!(
                     "{} epoch changed {:?} != {:?}, retry later",
-                    self.fsm.peer.tag(),
-                    latest_epoch,
-                    epoch
+                    tag, latest_epoch, epoch
                 ),
                 vec![region.to_owned()],
             ));
@@ -1577,7 +1577,6 @@ impl<'a> PeerMsgHandler<'a> {
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
-                let tag = self.peer.tag();
                 info!("{} prepare split: txn file locks exist, retry later", tag;
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
@@ -1879,6 +1878,16 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }));
         self.propose_raft_command(cmd, cb, None);
+    }
+
+    fn on_trigger_refresh_shard_states(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::TriggerRefreshShardStates);
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
@@ -2200,29 +2209,34 @@ impl<'a> PeerMsgHandler<'a> {
             // It's possible that the shard mem-table is empty but the data sequence is
             // smaller. All the entries between persisted_log_idx and last_idx are no kv
             // entries, there is no chance to trigger flush, the data sequence fall behind.
-            if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-                let shard_write_sequence = shard.get_write_sequence();
-                if shard.data_all_persisted() && shard_write_sequence > persisted_log_idx {
-                    // Advance the data sequence to the shard write sequence.
-                    //
-                    // The leader change empty entry doesn't update the shard write sequence.
-                    // So there can be many empty entries that can not be GCed.
-
-                    // Update data sequence to shard write sequence instead of last index because
-                    // we don't want to pay the cost to rewrite shard meta on each leader change.
+            let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) else {
+                return;
+            };
+            if shard.data_all_persisted() {
+                // All raft logs are applied and mem-table is empty, we can safely truncate to
+                // 'to_truncate_idx'. But we don't want to pay the cost of
+                // rewriting shard meta on each leader change. So we tolerate
+                // config.raft_log_gc_no_kv_count to reduce the frequency of shard meta
+                // rewriting.
+                let truncate_no_kv_logs =
+                    persisted_log_idx + self.ctx.cfg.raft_log_gc_no_kv_count < to_truncate_idx;
+                // change set raft logs are less frequent, we can always truncate it.
+                let truncate_change_set_logs = shard.get_write_sequence() > persisted_log_idx;
+                if truncate_no_kv_logs || truncate_change_set_logs {
+                    // Advance the data sequence to to_truncate_idx.
                     let store = self.peer.mut_store();
-                    let term = store.term(shard_write_sequence).unwrap();
+                    let term = store.term(to_truncate_idx).unwrap();
                     // workaround for borrow checker.
                     let mut shard_meta = store.shard_meta.take().unwrap();
-                    shard_meta.data_sequence = shard_write_sequence;
+                    shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
                     write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
                     self.peer.mut_store().shard_meta = Some(shard_meta);
-                    persisted_log_idx = shard_write_sequence;
+                    persisted_log_idx = to_truncate_idx;
                     info!(
                         "{} shard meta advanced data sequence to {}",
                         self.peer.tag(),
-                        shard_write_sequence
+                        to_truncate_idx,
                     );
                 }
             }
@@ -2257,13 +2271,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_check_peer_stale_state_tick(&mut self) {
-        if self.fsm.peer.pending_remove {
-            return;
-        }
-
-        self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
-
+    fn on_check_peer_stale_state(&mut self) {
         if self.fsm.peer.is_applying_snapshot() || self.fsm.peer.has_pending_snapshot() {
             return;
         }
@@ -2327,6 +2335,29 @@ impl<'a> PeerMsgHandler<'a> {
                     )
                 }
             }
+        }
+    }
+
+    fn on_check_long_tick(&mut self) {
+        if self.fsm.peer.pending_remove {
+            return;
+        }
+        self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        self.on_check_peer_stale_state();
+        self.on_check_failed_compaction()
+    }
+
+    fn on_check_failed_compaction(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        let kv = &self.ctx.global.engines.kv;
+        let Some(shard) = kv.get_shard(self.region_id()) else {
+            return;
+        };
+        if shard.has_failed_compaction() {
+            info!("{} re-trigger failed compaction", self.peer.tag());
+            kv.trigger_compact(shard.id_ver());
         }
     }
 
