@@ -18,7 +18,8 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashMapExt, HashSet};
+pub use engine_traits::ObjectCache;
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{header, Request};
 use hyper::Body;
@@ -156,6 +157,7 @@ pub fn restore_keyspace_with_cfg(
     runtime: &Runtime,
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
+    object_cache: Option<ObjectCache>,
 ) -> Result<RestoredKeyspace> {
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_retry_timeout(config.timeout_pd_control.0);
@@ -200,6 +202,7 @@ pub fn restore_keyspace_with_cfg(
         runtime,
         truncate_ts,
         reporter,
+        object_cache,
     )
 }
 
@@ -249,6 +252,7 @@ pub fn restore_keyspace(
     runtime: &Runtime,
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
+    object_cache: Option<ObjectCache>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
@@ -339,6 +343,7 @@ pub fn restore_keyspace(
         load_all_tables: false,
         override_dfs: None,
         offline_packing: false,
+        object_cache,
     };
     let mut cluster = BackupCluster::new_opt(opt)?;
     step!(
@@ -656,6 +661,7 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
+    pub object_cache: ObjectCache,
 }
 
 pub struct BackupCluster {
@@ -770,6 +776,7 @@ impl BackupCluster {
         archiving: bool,
         archive_reader: Option<ArchiveReader>,
         load_all_tables: bool, // `true` for "check_table" ONLY.
+        object_cache: Option<ObjectCache>,
     ) -> Result<BackupCluster> {
         Self::new_opt(BackupClusterOptions {
             cluster_meta: cluster_meta.clone(),
@@ -914,6 +921,7 @@ impl BackupCluster {
             } else {
                 None
             };
+            let object_cache = object_cache.clone();
             std::thread::spawn(move || {
                 let res = BackupCluster::setup_raft_engine(
                     &tag,
@@ -928,6 +936,7 @@ impl BackupCluster {
                     archive_store_meta,
                     offline_packing,
                     restore_conf.lower_memory,
+                    object_cache,
                 );
                 if let Err(err) = &res {
                     warn!(
@@ -1111,6 +1120,7 @@ impl BackupCluster {
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
         offline_packing: bool,
         lower_memory: bool,
+        object_cache: Option<ObjectCache>,
     ) -> Result<RfEngine> {
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
             ArchiveReader::read_store_rlog_files(&dfs, date, store_meta)?
@@ -1120,6 +1130,7 @@ impl BackupCluster {
                 &dfs.get_prefix(),
                 cluster_backup,
                 store_id,
+                object_cache.as_ref(),
             )?
         };
         rfengine::lightweight_restore(
@@ -1153,6 +1164,7 @@ impl BackupCluster {
             full_restore: false,
             fetch_wal_timeout,
             cache_dir,
+            object_cache,
         };
         replay_wal_logs(tag, ctx, archive_store_meta, rlog_files.snap_epoch)?;
         Ok(rf_engine)
@@ -1188,6 +1200,7 @@ impl BackupCluster {
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
         offline_packing: bool,
         low_memory: bool,
+        object_cache: Option<ObjectCache>,
     ) -> Result<RfEngine> {
         if cluster_backup.is_lightweight {
             Self::setup_raft_engine_for_lightweight(
@@ -1203,6 +1216,7 @@ impl BackupCluster {
                 archive_store_meta,
                 offline_packing,
                 low_memory,
+                object_cache,
             )
         } else {
             Self::setup_raft_engine_for_normal(store_id, cluster_backup, conf, dfs)
