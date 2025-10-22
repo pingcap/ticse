@@ -267,6 +267,7 @@ fn test_serde_custom_tikv_config() {
         check_peers_availability_interval: ReadableDuration::secs(30),
         raft_worker_max_batch_size: ReadableSize::mb(1),
         io_worker_min_write_duration: ReadableDuration::millis(1),
+        ..Default::default()
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {
