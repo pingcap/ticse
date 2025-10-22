@@ -26,6 +26,9 @@ pub struct Config {
     /// It's used to reduce the latency of writing wal.
     pub wal_sync_dir: String,
 
+    /// The directory to support double write for low tail latency.
+    pub wal_secondary_dir: String,
+
     /// Whether to enable the lightweight backup.
     ///
     /// Default: false
@@ -103,6 +106,7 @@ impl Default for Config {
             target_file_size: ReadableSize::mb(512),
             worker_rate_limit: ReadableSize::mb(125),
             wal_sync_dir: "".to_owned(),
+            wal_secondary_dir: "".to_owned(),
             lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
             cli_mode: false,
@@ -111,7 +115,7 @@ impl Default for Config {
             dfs_worker_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
             write_throttle_duration: ReadableDuration::millis(10),
             compact_wal_sync_concurrency: 2,
-            rlog_soft_memory_limit: ReadableSize::mb(0),
+            rlog_soft_memory_limit: ReadableSize::gb(4),
             rlog_file_size: ReadableSize::mb(256),
             compact_bytes_per_sec: ReadableSize::mb(200),
         }
