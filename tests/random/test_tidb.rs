@@ -929,11 +929,7 @@ pub(crate) struct Switches {
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
     pub txn_check_backup_ts: bool,
-    pub enable_value_cache: bool,
-    pub tidb_next_gen: bool,
-    pub tidb_gc_lifetime: String, // ReadableDuration, e.g. "90s".
     pub rfengine_target_file_size: ReadableSize,
-    pub enable_oss_chaos: bool,
 }
 
 impl Switches {
@@ -962,11 +958,7 @@ impl Switches {
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
-        let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
-        let tidb_next_gen = env_switch_opt("TIDB_NEXT_GEN", 0);
-        let tidb_gc_lifetime = env_param("TIDB_GC_LIFETIME", TIDB_GC_LIFETIME.to_string());
         let rfengine_target_file_size = ReadableSize::mb(8);
-        let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
 
         Self {
             remote_cop_min_block_size,
@@ -982,11 +974,7 @@ impl Switches {
             async_commit_switch_on,
             ia_table_ratio,
             txn_check_backup_ts,
-            enable_value_cache,
-            tidb_next_gen,
-            tidb_gc_lifetime,
             rfengine_target_file_size,
-            enable_oss_chaos,
         }
     }
 }
