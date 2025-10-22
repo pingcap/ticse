@@ -37,8 +37,8 @@ use pd_client::{PdClient, PdFuture};
 use prometheus::{register_int_gauge, IntGauge};
 use thiserror::Error;
 use tikv_util::{future::block_on_timeout, retry::sleep_async, time::Instant, *};
-use txn_types::{Key, Lock, TimeStamp};
 use tracker::get_tls_trace_id;
+use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{
     key_handle::{KeyHandle, KeyHandleGuard},
@@ -248,7 +248,7 @@ impl ConcurrencyManager {
 
         txn_debug!(
             "ConcurrencyManager::update_max_ts entry";
-	    "trace_id" => get_tls_trace_id(),
+        "trace_id" => get_tls_trace_id(),
             "new_ts" => ?new_ts,
             "old_max_ts" => ?self.max_ts(),
             "source" => source.clone().into_error_source()

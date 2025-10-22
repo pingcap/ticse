@@ -22,7 +22,6 @@ thiserror = "1.0"
 tikv_util = { workspace = true }
 tokio = { version = "1.5", features = ["macros", "sync", "time"] }
 txn_types = { workspace = true }
-tracker = { workspace = true }
 
 [dev-dependencies]
 criterion = "0.4"

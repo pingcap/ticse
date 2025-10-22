@@ -7,8 +7,7 @@ use std::{
 
 use ::tracker::{
     get_tls_trace_id, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
-    TrackedFuture,
-    GLOBAL_TRACKERS,
+    TrackedFuture, GLOBAL_TRACKERS,
 };
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
@@ -628,7 +627,7 @@ impl<E: Engine> Endpoint<E> {
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         // TrackedFuture::new(async move { res.await? })
-	async move { res.await? }
+        async move { res.await? }
     }
 
     /// Parses and handles a unary request. Returns a future that will never
@@ -669,27 +668,27 @@ impl<E: Engine> Endpoint<E> {
                 .last()
                 .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
             txn_debug!(
-                    "Coprocessor request entry";
-                    "trace_id" => get_tls_trace_id(),
-                    "start_ts" => req.start_ts,
-                    "keyspace_id" => keyspace_id,
-                    "region_id" => region_id,
-                    "range_count" => range_count,
-                    "first_range_start" => first_range
-                        .as_ref()
-                        .map(|r| log_wrappers::Value::key(&r.0)),
-                    "first_range_end" => first_range
-                        .as_ref()
-                        .map(|r| log_wrappers::Value::key(&r.1)),
-                    "last_range_start" => last_range
-                        .as_ref()
-                        .map(|r| log_wrappers::Value::key(&r.0)),
-                    "last_range_end" => last_range
-                        .as_ref()
-                        .map(|r| log_wrappers::Value::key(&r.1)),
-                    "request_source" => %ctx_ref.get_request_source(),
-                    "peer" => ?peer
-                );
+                "Coprocessor request entry";
+                "trace_id" => get_tls_trace_id(),
+                "start_ts" => req.start_ts,
+                "keyspace_id" => keyspace_id,
+                "region_id" => region_id,
+                "range_count" => range_count,
+                "first_range_start" => first_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.0)),
+                "first_range_end" => first_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.1)),
+                "last_range_start" => last_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.0)),
+                "last_range_end" => last_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.1)),
+                "request_source" => %ctx_ref.get_request_source(),
+                "peer" => ?peer
+            );
         }
         let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             req.get_context(),
