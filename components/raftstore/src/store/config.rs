@@ -343,6 +343,13 @@ pub struct Config {
     /// The minimum duration for IO worker to write data.
     /// This is used to avoid too frequent writes to avoid write amplification.
     pub io_worker_min_write_duration: ReadableDuration,
+
+    /// The minimal count of region pending on applying raft logs.
+    /// Only when the count of regions which not pending on applying logs is
+    /// less than the threshold, can the raftstore supply service.
+    #[doc(hidden)]
+    #[online_config(hidden)]
+    pub min_pending_apply_region_count: u64,
 }
 
 impl Default for Config {
@@ -465,6 +472,7 @@ impl Default for Config {
             check_peers_availability_interval: ReadableDuration::secs(30),
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
+            min_pending_apply_region_count: 10,
         }
     }
 }
@@ -817,6 +825,12 @@ impl Config {
                     )))
                 }
             }
+        }
+
+        if self.min_pending_apply_region_count == 0 {
+            return Err(box_err!(
+                "min_pending_apply_region_count must be greater than 0"
+            ));
         }
 
         Ok(())

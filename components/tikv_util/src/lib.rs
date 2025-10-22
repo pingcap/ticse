@@ -760,10 +760,9 @@ lazy_static! {
 pub struct ServerReadiness {
     /// Indicates whether the server has connected to PD.
     pub connected_to_pd: AtomicBool,
-    // TODO: include more conditions.
-    // /// Indicates whether a sufficient number of Raft peers have caught up
-    // /// applying logs.
-    // pub raft_peers_caught_up: AtomicBool,
+    /// Indicates whether a sufficient number of Raft peers have caught up
+    /// applying logs.
+    pub raft_peers_caught_up: AtomicBool,
 }
 
 impl ServerReadiness {

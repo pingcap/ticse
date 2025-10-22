@@ -130,6 +130,12 @@ pub struct Config {
     // The minimum duration for IO worker to write data.
     // This is used to avoid too frequent writes to avoid write amplification.
     pub io_worker_min_write_duration: ReadableDuration,
+
+    /// The minimal count of region pending on applying raft logs.
+    /// Only when the count of regions which not pending on applying logs is
+    /// less than the threshold, can the raftstore supply service.
+    #[online_config(hidden)]
+    pub min_pending_apply_region_count: u64,
 }
 
 // WARNING:
@@ -190,6 +196,7 @@ impl Default for Config {
             schema_worker_count: 1,
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
+            min_pending_apply_region_count: 10,
         }
     }
 }
@@ -262,7 +269,7 @@ impl Config {
         cfg.raft_worker_max_batch_size = old.raft_worker_max_batch_size;
 
         cfg.io_worker_min_write_duration = old.io_worker_min_write_duration;
-
+        cfg.min_pending_apply_region_count = old.min_pending_apply_region_count;
         if cfg!(debug_assertions) && cfg.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
             cfg.update_gc_safe_point_interval.0 = cfg.raft_base_tick_interval.0 * 60;
