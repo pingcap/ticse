@@ -3251,6 +3251,7 @@ impl TikvConfig {
         self.coprocessor.validate()?;
         self.raft_store.validate(
             self.coprocessor.region_split_size,
+            self.coprocessor.region_split_keys,
             self.coprocessor.enable_region_bucket,
             self.coprocessor.region_bucket_size,
         )?;

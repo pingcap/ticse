@@ -933,6 +933,7 @@ where
             .raft_store
             .validate(
                 self.config.coprocessor.region_split_size,
+                self.config.coprocessor.region_split_keys,
                 self.config.coprocessor.enable_region_bucket,
                 self.config.coprocessor.region_bucket_size,
             )

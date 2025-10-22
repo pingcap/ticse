@@ -113,6 +113,7 @@ impl Simulator for NodeCluster {
         rf_store_cfg
             .validate(
                 cfg.coprocessor.region_split_size,
+                cfg.coprocessor.region_split_keys,
                 cfg.coprocessor.enable_region_bucket,
                 cfg.coprocessor.region_bucket_size,
             )

@@ -564,6 +564,7 @@ impl Config {
     pub fn validate(
         &mut self,
         region_split_size: ReadableSize,
+        region_split_keys: Option<u64>,
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
@@ -766,6 +767,9 @@ impl Config {
         }
 
         self.region_split_size = region_split_size;
+        if let Some(split_keys) = region_split_keys {
+            self.region_split_keys = split_keys;
+        }
         self.enable_region_bucket = enable_region_bucket;
         self.region_bucket_size = region_bucket_size;
         match self.raft_log_gc_size_limit {
@@ -844,3 +848,5 @@ impl Config {
     // TODO
     pub fn write_into_metrics(&self) {}
 }
+
+// TODO: online configurations for RfStoreConfig

@@ -238,6 +238,7 @@ impl Simulator for NodeCluster {
         raft_store
             .validate(
                 cfg.coprocessor.region_split_size,
+                cfg.coprocessor.region_split_keys,
                 cfg.coprocessor.enable_region_bucket,
                 cfg.coprocessor.region_bucket_size,
             )
@@ -348,11 +349,17 @@ impl Simulator for NodeCluster {
         );
 
         let region_split_size = cfg.coprocessor.region_split_size;
+        let region_split_keys = cfg.coprocessor.region_split_keys;
         let enable_region_bucket = cfg.coprocessor.enable_region_bucket;
         let region_bucket_size = cfg.coprocessor.region_bucket_size;
         let mut raftstore_cfg = cfg.tikv.raft_store;
         raftstore_cfg
-            .validate(region_split_size, enable_region_bucket, region_bucket_size)
+            .validate(
+                region_split_size,
+                region_split_keys,
+                enable_region_bucket,
+                region_bucket_size,
+            )
             .unwrap();
         let raft_store = Arc::new(VersionTrack::new(
             TikvConfig::compatible_adjust_to_raftstore(&raftstore_cfg),
