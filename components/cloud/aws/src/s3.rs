@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use aws_config::{sts::AssumeRoleProvider, BehaviorVersion, Region, SdkConfi};
+use aws_config::{sts::AssumeRoleProvider, BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::{
     provider::{ProvideCredentials, SharedCredentialsProvider},
     Credentials,
@@ -207,7 +207,7 @@ impl S3Storage {
         credentials_provider: Creds,
     ) -> io::Result<Self>
     where
-        Http: HttpClient + 'static,
+        Http: HttpClient + Clone + 'static,
         Creds: ProvideCredentials + 'static,
     {
         if config.role_arn.is_some() {
@@ -228,9 +228,9 @@ impl S3Storage {
             }
 
             let credentials_provider: io::Result<AssumeRoleProvider> = block_on(async {
-                let mut sdk_config =
-                    Self::load_sdk_config(&config, util::new_http_client(), credentials_provider)
-                        .await?;
+                let sdk_config = block_on(aws_config::defaults(BehaviorVersion::latest())
+                .http_client(client.clone())
+                .load());
                 let sdk_config = sdk_config
                     .into_builder()
                     .credentials_provider(SharedCredentialsProvider::new(credentials_provider))
