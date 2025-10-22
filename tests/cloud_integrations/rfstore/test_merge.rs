@@ -30,6 +30,9 @@ fn test_node_merge_with_slow_learner() {
     let mut cluster = new_node_cluster(1, 2);
     configure_for_merge(&mut cluster.cfg);
     cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize(256));
+    cluster.cfg.raft_store.raft_log_gc_threshold = 40;
+    cluster.cfg.raft_store.raft_log_gc_count_limit = Some(40);
+    cluster.cfg.raft_store.merge_max_log_gap = 15;
     cluster.pd_client.disable_default_operator();
 
     // Create a cluster with peer 1 as leader and peer 2 as learner.
