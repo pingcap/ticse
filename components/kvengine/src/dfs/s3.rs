@@ -627,6 +627,22 @@ impl S3FsCore {
         Ok(writer.into_inner().freeze())
     }
 
+    pub async fn get_object_with_cache(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        cache: Option<&ObjectCache>,
+    ) -> crate::dfs::Result<Bytes> {
+        match cache {
+            Some(cache) => {
+                let with = async { self.get_object(key.clone(), file_name, opts).await };
+                cache.get_or_insert_async(&key, with).await
+            }
+            None => self.get_object(key, file_name, opts).await,
+        }
+    }
+
     pub async fn get_object_to_writer<W, F>(
         &self,
         key: String,
@@ -1009,23 +1025,15 @@ impl ObjectStorage for S3Fs {
         keys: Vec<(String, GetObjectOptions)>,
         cache: Option<&ObjectCache>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let get_object = |key: String, opts: GetObjectOptions, cache: Option<ObjectCache>| {
+        let get_object = |key: String, opts: GetObjectOptions, cache: Option<&ObjectCache>| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
+            let cache = cache.cloned();
             async move {
-                let res = match cache {
-                    Some(cache) => {
-                        let key_cp = key.clone();
-                        let with = async move {
-                            fs.get_object(full_key, key_cp, opts).await
-                        };
-                        cache.get_or_insert_async(&key, with).await
-                    }
-                    None => {
-                        fs.get_object(full_key, key.clone(), opts).await
-                    }
-                };
-                match res {
+                match fs
+                    .get_object_with_cache(full_key, key.clone(), opts, cache.as_ref())
+                    .await
+                {
                     Ok(data) => Ok((key, data)),
                     Err(err) => Err(format!("get {} failed {:?}", &key, err)),
                 }
@@ -1036,13 +1044,13 @@ impl ObjectStorage for S3Fs {
         if keys.len() == 1 {
             let mut keys = keys;
             let (key, opts) = keys.pop().unwrap();
-            let res = runtime.block_on(get_object(key, opts, cache.cloned()))?;
+            let res = runtime.block_on(get_object(key, opts, cache))?;
             return Ok(vec![res]);
         }
 
         let mut join_set = tokio::task::JoinSet::new();
         for (key, opts) in keys {
-            join_set.spawn_on(get_object(key, opts, cache.cloned()), runtime.handle());
+            join_set.spawn_on(get_object(key, opts, cache), runtime.handle());
         }
 
         runtime.block_on(async move {

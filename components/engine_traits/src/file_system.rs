@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::ops;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -130,16 +129,11 @@ impl quick_cache::Weighter<String, Bytes> for ObjectWeighter {
 #[derive(Clone)]
 pub struct ObjectCache {
     cache: Arc<
-        quick_cache::sync::Cache<
-            String,
-            Bytes,
-            ObjectWeighter,
-            quick_cache::DefaultHashBuilder,
-        >
-    >
+        quick_cache::sync::Cache<String, Bytes, ObjectWeighter, quick_cache::DefaultHashBuilder>,
+    >,
 }
 
-impl ops::Deref for ObjectCache {
+impl std::ops::Deref for ObjectCache {
     type Target = quick_cache::sync::Cache<String, Bytes, ObjectWeighter>;
 
     fn deref(&self) -> &Self::Target {
