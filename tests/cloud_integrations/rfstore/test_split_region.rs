@@ -352,7 +352,7 @@ fn test_apply_new_version_snapshot() {
     // truncate the log quickly so that we can force sending snapshot.
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
     cluster.cfg.raft_store.raft_log_gc_count_limit = Some(5);
-    cluster.cfg.raft_store.merge_max_log_gap = Some(4);
+    cluster.cfg.raft_store.merge_max_log_gap = 4;
     cluster.cfg.raft_store.raft_log_gc_threshold = 5;
 
     // We use three nodes([1, 2, 3]) for this test.
