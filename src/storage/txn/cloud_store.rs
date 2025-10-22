@@ -40,7 +40,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     async fn get(&self, user_key: &Key, statistics: &mut Statistics) -> Result<Option<Value>> {
         txn_debug!(
             "CloudStore::get entry";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
             "keyspace_id" => self.snapshot.get_keyspace_id(),
@@ -64,7 +64,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
         txn_debug!(
             "CloudStore::get result";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
             "keyspace_id" => self.snapshot.get_keyspace_id(),
@@ -79,7 +79,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     async fn incremental_get(&mut self, user_key: &Key) -> Result<Option<Value>> {
         txn_debug!(
             "CloudStore::incremental_get entry";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
             "keyspace_id" => self.snapshot.get_keyspace_id(),
@@ -104,7 +104,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
         txn_debug!(
             "CloudStore::incremental_get result";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
             "keyspace_id" => self.snapshot.get_keyspace_id(),
@@ -148,7 +148,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
         txn_debug!(
             "CloudStore::batch_get result";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "keys_count" => keys.len(),
             "start_ts" => ?self.start_ts,
             "keyspace_id" => self.snapshot.get_keyspace_id(),
@@ -176,7 +176,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     ) -> Result<Self::Scanner> {
         txn_debug!(
             "CloudStore::scanner entry";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "desc" => desc,
             "start_ts" => ?self.start_ts,
             "keyspace_id" => self.snapshot.get_keyspace_id(),
@@ -806,7 +806,7 @@ impl super::Scanner for CloudStoreScanner {
 
         txn_debug!(
             "CloudStoreScanner::next";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "start_ts" => ?self.start_ts,
             "keyspace_id" => self.snap.get_keyspace_id(),
             "region_id" => self.snap.get_id(),

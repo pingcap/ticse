@@ -2081,6 +2081,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tokio",
+ "tracker",
  "txn_types",
 ]
 
@@ -4637,9 +4638,8 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tiancaiamao/kvproto?branch=trace-id#d20c36fda02bbfa5fd96519af778711382b9cdb5"
+source = "git+https://github.com/tiancaiamao/kvproto?branch=trace-id#aadabcdd778c82db45bcc3dd5fd57255df6e830c"
 dependencies = [
- "bytes",
  "futures 0.3.28",
  "grpcio",
  "protobuf",
@@ -10685,6 +10685,7 @@ dependencies = [
  "pin-project",
  "prometheus",
  "slab",
+ "slog",
 ]
 
 [[package]]

@@ -129,7 +129,6 @@ where
         header: RaftRequestHeader,
     ) -> std::result::Result<SnapshotResult, errorpb::Error> {
         let mut req = Request::default();
-        info!("async snapshot called, is it sst service?");
         req.set_cmd_type(CmdType::Snap);
         let mut cmd = RaftCmdRequest::default();
         cmd.set_header(header);

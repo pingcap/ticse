@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    fmt::Write,
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -9,12 +10,36 @@ use std::{
 };
 
 use pin_project::pin_project;
+use slog::{Record, Serializer, Value};
 
 use crate::{slab::TrackerToken, Tracker, GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN};
 
+#[derive(Clone, Default)]
+pub struct TraceId(pub Option<Arc<[u8]>>);
+
+impl Value for TraceId {
+    fn serialize(
+        &self,
+        _record: &Record<'_>,
+        key: slog::Key,
+        serializer: &mut dyn Serializer,
+    ) -> slog::Result {
+        match &self.0 {
+            Some(arc) => {
+                let mut hex = String::with_capacity(arc.len() * 2);
+                for b in arc.iter() {
+                    let _ = write!(&mut hex, "{:02x}", b);
+                }
+                serializer.emit_str(key, &hex)
+            }
+            None => serializer.emit_str(key, "None"),
+        }
+    }
+}
+
 thread_local! {
     static TLS_TRACKER_TOKEN: Cell<TrackerToken> = Cell::new(INVALID_TRACKER_TOKEN);
-    static TLS_TRACE_ID: Cell<Option<Arc<str>>> = Cell::new(None);
+    static TLS_TRACE_ID: Cell<TraceId> = Cell::new(TraceId(None));
 }
 
 pub fn set_tls_tracker_token(token: TrackerToken) {
@@ -23,7 +48,7 @@ pub fn set_tls_tracker_token(token: TrackerToken) {
     })
 }
 
-pub fn set_tls_trace_id(v: Option<Arc<str>>) {
+pub fn set_tls_trace_id(v: TraceId) {
     TLS_TRACE_ID.with(|c| c.set(v))
 }
 
@@ -35,7 +60,7 @@ pub fn get_tls_tracker_token() -> TrackerToken {
     TLS_TRACKER_TOKEN.with(|c| c.get())
 }
 
-pub fn get_tls_trace_id() -> Option<Arc<str>> {
+pub fn get_tls_trace_id() -> TraceId {
     TLS_TRACE_ID.with(|c| {
         let v = c.take();
         let ret = v.clone();
@@ -58,7 +83,7 @@ pub struct TrackedFuture<F> {
     #[pin]
     future: F,
     tracker: TrackerToken,
-    trace_id: Option<Arc<str>>,
+    trace_id: TraceId,
 }
 
 impl<F> TrackedFuture<F> {
@@ -86,7 +111,7 @@ impl<F: Future> Future for TrackedFuture<F> {
         let res = this.future.poll(cx);
 
         TLS_TRACKER_TOKEN.with(|c| c.set(INVALID_TRACKER_TOKEN));
-        TLS_TRACE_ID.with(|c| c.set(None));
+        TLS_TRACE_ID.with(|c| c.set(TraceId(None)));
 
         res
     }

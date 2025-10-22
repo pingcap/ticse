@@ -51,7 +51,7 @@ use tikv_util::{
     time::Instant,
     worker::Scheduler,
 };
-use tracker::{set_tls_trace_id, TrackedFuture};
+use tracker::{set_tls_trace_id, TraceId, TrackedFuture};
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
@@ -1492,7 +1492,7 @@ fn future_get<L: LockManager, F: KvFormat>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(Some(Arc::from(trace_id)));
+    set_tls_trace_id(TraceId(Some(Arc::from(trace_id))));
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1554,7 +1554,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(Some(Arc::from(trace_id)));
+    set_tls_trace_id(TraceId(Some(Arc::from(trace_id))));
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1619,7 +1619,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(Some(Arc::from(trace_id)));
+    set_tls_trace_id(TraceId(Some(Arc::from(trace_id))));
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
@@ -1663,7 +1663,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(Some(Arc::from(trace_id)));
+    set_tls_trace_id(TraceId(Some(Arc::from(trace_id))));
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -1705,7 +1705,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(Some(Arc::from(trace_id)));
+    set_tls_trace_id(TraceId(Some(Arc::from(trace_id))));
     let (cb, f) = paired_future_callback();
     let res = storage.delete_range(
         req.take_context(),
@@ -1740,7 +1740,7 @@ fn future_copr<E: Engine>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(Some(Arc::from(trace_id)));
+    set_tls_trace_id(TraceId(Some(Arc::from(trace_id))));
     let ret = copr.parse_and_handle_unary_request(req, peer);
     async move { Ok(ret.await) }.boxed()
 }
@@ -1753,7 +1753,7 @@ macro_rules! txn_command_future {
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
             $prelude
             let trace_id = $req.get_context().get_trace_id();
-            set_tls_trace_id(Some(Arc::from(trace_id)));
+            set_tls_trace_id(TraceId(Some(Arc::from(trace_id))));
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 

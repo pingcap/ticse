@@ -100,14 +100,14 @@ impl<S: Store> Storage for TikvStorage<S> {
                 .get_kvengine_snap()
                 .map(|snap| (snap.get_keyspace_id(), snap.get_id()));
             txn_debug!(
-                    "TikvStorage::scan_next";
-            "trace_id" => get_tls_trace_id(),
-                    "read_ts" => read_ts,
-                    "keyspace_id" => snap_info.map(|(keyspace, _)| keyspace),
-                    "region_id" => snap_info.map(|(_, region)| region),
-                    "key" => log_wrappers::Value::key(key.as_slice()),
-                    "value" => log_wrappers::Value::value(value.as_slice()),
-                );
+                "TikvStorage::scan_next";
+                "trace_id" => get_tls_trace_id(),
+                "read_ts" => read_ts,
+                "keyspace_id" => snap_info.map(|(keyspace, _)| keyspace),
+                "region_id" => snap_info.map(|(_, region)| region),
+                "key" => log_wrappers::Value::key(key.as_slice()),
+                "value" => log_wrappers::Value::value(value.as_slice()),
+            );
         }
         Ok(kv)
     }

@@ -983,7 +983,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let keys_count = keys.len();
         txn_debug!(
             "Storage::batch_get entry";
-        "trace_id" => get_tls_trace_id(),
+            "trace_id" => get_tls_trace_id(),
             "keys_count" => keys_count,
             "start_ts" => ?start_ts,
             "region_id" => ctx.get_region_id(),
@@ -1144,7 +1144,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     };
                     txn_debug!(
                         "Storage::batch_get result";
-			"trace_id" => get_tls_trace_id(),
+                        "trace_id" => get_tls_trace_id(),
                         "keys_count" => keys_count,
                         "start_ts" => ?start_ts,
                         "region_id" => ctx.get_region_id(),

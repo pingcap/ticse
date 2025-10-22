@@ -7,7 +7,7 @@ use std::{
 
 use ::tracker::{
     get_tls_trace_id, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
-    TrackedFuture, GLOBAL_TRACKERS,
+    GLOBAL_TRACKERS,
 };
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;

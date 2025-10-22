@@ -35,9 +35,7 @@ use tikv_util::{
     time::Instant,
     worker::Scheduler,
 };
-use tracker::{
-    set_tls_trace_id, set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS,
-};
+use tracker::{set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS};
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
@@ -1234,9 +1232,6 @@ fn future_get<E: Engine, L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
-    let trace_id = req.get_context().get_trace_id();
-    info!("future_get here"; "trace_id" => trace_id);
-    set_tls_trace_id(Some(Arc::from(trace_id)));
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
