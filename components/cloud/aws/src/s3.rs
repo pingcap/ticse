@@ -228,9 +228,10 @@ impl S3Storage {
             }
 
             let credentials_provider: io::Result<AssumeRoleProvider> = block_on(async {
-                let sdk_config = block_on(aws_config::defaults(BehaviorVersion::latest())
-                .http_client(client.clone())
-                .load());
+                let sdk_config = aws_config::defaults(BehaviorVersion::latest())
+                    .http_client(client.clone())
+                    .load()
+                    .await;
                 let sdk_config = sdk_config
                     .into_builder()
                     .credentials_provider(SharedCredentialsProvider::new(credentials_provider))
