@@ -11,6 +11,7 @@ use protobuf::Message;
 use tidb_query_common::{execute_stats::ExecSummary, storage::IntervalRange};
 use tikv_alloc::trace::MemoryTraceGuard;
 use tipb::{DagRequest, SelectResponse, StreamResponse};
+use tracker::get_tls_trace_id;
 
 pub use self::storage_impl::TikvStorage;
 use crate::{
@@ -100,6 +101,10 @@ impl BatchDagHandler {
         max_resp_size: u64,
         quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
+        txn_debug!(
+            "BatchDagHandler::new get kvengine snap";
+            "trace_id" => get_tls_trace_id()
+        );
         let snap = store.get_kvengine_snap();
         Ok(Self {
             runner: tidb_query_executors::runner::BatchExecutorsRunner::from_request::<_, F>(

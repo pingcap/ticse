@@ -1572,7 +1572,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_reverse(),
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let mut resp = ScanResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1607,7 +1607,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1624,7 +1624,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -1651,7 +1651,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1675,7 +1675,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_limit() as usize,
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1687,7 +1687,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1715,7 +1715,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
         cb,
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = match res {
             Err(e) => Err(e),
             Ok(_) => f.await?,
@@ -1727,7 +1727,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
             resp.set_error(format!("{}", e));
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 

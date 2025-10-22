@@ -847,7 +847,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                         txn_debug!(
                             "process cmd with snapshot";
-			    "trace_id" => get_tls_trace_id(),
+                            "trace_id" => get_tls_trace_id(),
                             "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
                         );
                         sched.process(snapshot, task).await;
