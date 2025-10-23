@@ -58,10 +58,7 @@ use tikv_util::{
     time::{duration_to_sec, Instant},
     timer::GLOBAL_TIMER_HANDLE,
 };
-use tracker::{
-    get_tls_trace_id, get_tls_tracker_token, set_tls_trace_id, set_tls_tracker_token, TraceId,
-    TrackerToken,
-};
+use tracker::{get_tls_tracker_token, set_tls_tracker_token, TrackerToken};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -117,18 +114,16 @@ type SVec<T> = SmallVec<[T; 4]>;
 pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
-    pub(super) trace_id: TraceId,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
 }
 
 impl Task {
     /// Creates a task for a running command.
-    pub(super) fn new(cid: u64, tracker: TrackerToken, trace_id: TraceId, cmd: Command) -> Task {
+    pub(super) fn new(cid: u64, tracker: TrackerToken, cmd: Command) -> Task {
         Task {
             cid,
             tracker,
-            trace_id,
             cmd,
             extra_op: ExtraOp::Noop,
         }
@@ -413,7 +408,6 @@ impl<L: LockManager> SchedulerInner<L> {
                     .inc();
                 txn_debug!(
                     "acquire_lock_on_wakeup: deadline exceeded";
-                    "trace_id" => get_tls_trace_id(),
                     "cid" => cid, "lock" => ?tctx.lock
                 );
                 return Err((tctx.lock.region_id, e.into()));
@@ -602,7 +596,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let tracker = get_tls_tracker_token();
         txn_debug!(
             "received new command";
-            "cid" => cid, "cmd" => ?cmd
+            "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker
         );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
@@ -623,11 +617,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
-            self.inner.new_task_context(
-                Task::new(cid, tracker, get_tls_trace_id(), cmd),
-                callback,
-                prepared_latches,
-            )
+            self.inner
+                .new_task_context(Task::new(cid, tracker, cmd), callback, prepared_latches)
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
 
@@ -759,10 +750,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         F: Future<Output = ()> + Send + 'static,
     {
         if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
-            txn_debug!("try spawn task failed";
-		       "trace_id" => get_tls_trace_id(),
-		       "cid" => cid,
-		       "err" => ?err);
+            txn_debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
@@ -780,12 +768,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
-        set_tls_trace_id(task.trace_id.clone());
         set_tls_tracker_token(task.tracker);
         txn_debug!(
             "Scheduler::execute";
-            "trace_id" => get_tls_trace_id(),
-            "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id()
+            "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id(), "tracker" => ?task.tracker
         );
         let sched = self.clone();
         let pri = task.cmd.priority();
@@ -847,7 +833,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                         txn_debug!(
                             "process cmd with snapshot";
-                            "trace_id" => get_tls_trace_id(),
                             "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
                         );
                         sched.process(snapshot, task).await;
@@ -855,7 +840,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                        txn_debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err, "trace_id" => get_tls_trace_id());
+                        txn_debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
                         sched.finish_with_err(task.cid, Error::from(err));
                     }
                 }
@@ -879,7 +864,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let tracker = tctx.task.as_ref().map(|t| t.tracker);
         txn_debug!(
             "write command finished with error";
-            "trace_id" => get_tls_trace_id(),
             "cid" => cid, "err" => ?err, "tracker" => ?tracker
         );
         SCHED_STAGE_COUNTER_VEC.get(tctx.tag).error.inc();
@@ -904,7 +888,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         txn_debug!(
             "Scheduler::on_read_finished";
-            "trace_id" => get_tls_trace_id(),
             "cid" => cid, "tag" => ?tag, "result" => ?pr
         );
         let tctx = self.inner.dequeue_task_context(cid);
@@ -947,7 +930,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         txn_debug!(
             "Scheduler::on_write_finished";
-            "trace_id" => get_tls_trace_id(),
             "cid" => cid, "tag" => ?tag, "pipelined" => pipelined,
             "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
         );
@@ -1044,10 +1026,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let is_first_lock = lock_info.parameters.is_first_lock;
         let wait_timeout = lock_info.parameters.wait_timeout;
 
-        txn_debug!("wait for lock";
-		   "trace_id" => get_tls_trace_id(),
-		   "cid" => cid, "key" => %key, "start_ts" => ?start_ts,
-		   "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
+        txn_debug!("wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
 
         let diag_ctx = DiagnosticContext {
             key: lock_info.key.to_raw().unwrap(),
@@ -1205,7 +1184,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         tag: CommandKind,
         stage: CommandStageKind,
     ) {
-        txn_debug!("early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage, "trace_id" => get_tls_trace_id());
+        txn_debug!("early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage);
         SCHED_STAGE_COUNTER_VEC.get(tag).get(stage).inc();
         cb.execute(pr);
         // It won't release locks here until write finished.
@@ -1268,7 +1247,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// `ReadFinished` message back to the `Scheduler`.
     async fn process_read(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_read");
-        txn_debug!("process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker, "trace_id" => get_tls_trace_id());
+        txn_debug!("process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker);
 
         if let Some(snap_access) = snapshot.get_kvengine_snap() {
             tikv_util::set_current_region(snap_access.get_id());
@@ -1378,7 +1357,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // the error to the callback, and releases the latches.
             Err(err) => {
                 SCHED_STAGE_COUNTER_VEC.get(tag).prepare_write_err.inc();
-                txn_debug!("write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker, "trace_id" => get_tls_trace_id());
+                txn_debug!("write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
                 scheduler.finish_with_err(cid, err);
                 return;
             }
@@ -2014,7 +1993,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
                         txn_debug!(
                             "txn file: get snapshot failed";
-                            "trace_id" => get_tls_trace_id(),
                             "cid" => cid, "cmd" => ?cmd, "err" => ?err
                         );
                         Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);

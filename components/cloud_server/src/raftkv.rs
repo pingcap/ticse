@@ -60,7 +60,6 @@ use tikv_util::{
     callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
     logger, time::Instant,
 };
-use tracker::TraceId;
 use txn_types::{
     Key, Lock, LockType, ReqType, TimeStamp, TxnExtra, TxnExtraScheduler, WriteBatchFlags,
     WriteRef, WriteType,
@@ -403,59 +402,50 @@ impl Engine for RaftKv {
         self.schedule_txn_extra(txn_extra);
 
         let (tx, rx) = WriteResFeed::pair();
-        let trace_id: TraceId = TraceId(Some(Arc::from(ctx.get_trace_id())));
         if res.is_ok() {
             let region_id = ctx.get_region_id();
             let txn_info_logs = logger::txn_info_logging_enabled();
-            let trace_id_1 = trace_id.clone();
             let proposed_cb = if WriteEvent::subscribed_proposed(subscribed) {
                 let tx = tx.clone();
                 Some(Box::new(move || {
                     txn_debug!(
-                                "RaftKv::async_write proposed_cb executed";
-                                "region_id" => region_id, "tracker" => ?tracker,
-                                "trace_id" => trace_id_1
+                        "RaftKv::async_write proposed_cb executed";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_proposed()
                 }) as store::ExtCallback)
             } else if txn_info_logs {
                 txn_debug!(
                     "RaftKv::async_write proposed_cb created (logging-only)";
-                    "region_id" => region_id, "tracker" => ?tracker,
-                    "trace_id" => &trace_id_1
+                    "region_id" => region_id, "tracker" => ?tracker
                 );
                 Some(Box::new(move || {
                     txn_debug!(
-                                "RaftKv::async_write proposed_cb executed (logging-only)";
-                                "region_id" => region_id, "tracker" => ?tracker,
-                                "trace_id" => trace_id_1
+                        "RaftKv::async_write proposed_cb executed (logging-only)";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                 }) as store::ExtCallback)
             } else {
                 None
             };
-            let trace_id_2 = trace_id.clone();
             let committed_cb = if WriteEvent::subscribed_committed(subscribed) {
                 let tx = tx.clone();
                 Some(Box::new(move || {
                     txn_debug!(
-                                "RaftKv::async_write committed_cb executed";
-                                "region_id" => region_id, "tracker" => ?tracker,
-                                "trace_id" => trace_id_2
+                        "RaftKv::async_write committed_cb executed";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_committed()
                 }) as store::ExtCallback)
             } else if txn_info_logs {
                 txn_debug!(
                     "RaftKv::async_write committed_cb created (logging-only)";
-                    "region_id" => region_id, "tracker" => ?tracker,
-                    "trace_id" => &trace_id_2
+                    "region_id" => region_id, "tracker" => ?tracker
                 );
                 Some(Box::new(move || {
                     txn_debug!(
-                                "RaftKv::async_write committed_cb executed (logging-only)";
-                                "region_id" => region_id, "tracker" => ?tracker,
-                                "trace_id" => trace_id_2
+                        "RaftKv::async_write committed_cb executed (logging-only)";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                 }) as store::ExtCallback)
             } else {
@@ -463,16 +453,14 @@ impl Engine for RaftKv {
             };
             let applied_tx = tx.clone();
             txn_debug!(
-                    "RaftKv::async_write applied_cb created";
-                    "region_id" => region_id, "tracker" => ?tracker,
-                    "trace_id" => trace_id.clone()
+                "RaftKv::async_write applied_cb created";
+                "region_id" => region_id, "tracker" => ?tracker
             );
             let applied_cb = must_call(
                 Box::new(move |resp: WriteResponse| {
                     txn_debug!(
-                                "RaftKv::async_write applied_cb executed";
-                                "region_id" => region_id, "resp" => ?resp, "tracker" => ?tracker,
-                                "trace_id" => trace_id.clone()
+                        "RaftKv::async_write applied_cb executed";
+                        "region_id" => region_id, "resp" => ?resp, "tracker" => ?tracker
                     );
                     fail_point!("applied_cb_return_undetermined_err", |_| {
                         applied_tx.notify(Err(kv::Error::from(Error::Undetermined(

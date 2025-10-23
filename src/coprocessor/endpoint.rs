@@ -6,7 +6,7 @@ use std::{
 };
 
 use ::tracker::{
-    get_tls_trace_id, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
+    self, get_tls_trace_id, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
     TrackedFuture, GLOBAL_TRACKERS,
 };
 use api_version::{dispatch_api_version, KvFormat};
@@ -668,7 +668,6 @@ impl<E: Engine> Endpoint<E> {
                 .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
             txn_debug!(
                 "Coprocessor request entry";
-                "trace_id" => get_tls_trace_id(),
                 "start_ts" => req.start_ts,
                 "keyspace_id" => keyspace_id,
                 "region_id" => region_id,

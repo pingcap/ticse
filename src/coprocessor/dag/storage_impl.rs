@@ -3,7 +3,6 @@
 use tidb_query_common::storage::{
     IntervalRange, OwnedKvPair, PointRange, Result as QeResult, Storage,
 };
-use tracker::get_tls_trace_id;
 use txn_types::Key;
 
 use crate::{
@@ -101,7 +100,6 @@ impl<S: Store> Storage for TikvStorage<S> {
                 .map(|snap| (snap.get_keyspace_id(), snap.get_id()));
             txn_debug!(
                 "TikvStorage::scan_next";
-                "trace_id" => get_tls_trace_id(),
                 "read_ts" => read_ts,
                 "keyspace_id" => snap_info.map(|(keyspace, _)| keyspace),
                 "region_id" => snap_info.map(|(_, region)| region),
