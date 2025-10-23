@@ -300,7 +300,8 @@ fn setup_raft_engine(
             fetch_wal_timeout: Duration::from_secs(1), /* NOTE: Retry is unnecessary for full
                                                         * restoration. */
             cache_dir,
-            object_cache: None,
+            wal_chunks_cache: None,
+            from_archive: false,
         };
         replay_wal_logs_from_backup(tag, &ctx, snap_epoch_opt.unwrap())?;
     }

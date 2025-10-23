@@ -518,12 +518,12 @@ impl ObjectStorageWorker {
 pub fn assemble_wal_chunks(chunks: Vec<Bytes>) -> Result<BytesMut> {
     let mut epoch_wal = BytesMut::new();
     for chunk in chunks.into_iter() {
-        epoch_wal.put(decompress_wal_chunk(chunk)?);
+        epoch_wal.put(decompress_wal_chunk(&chunk)?);
     }
     Ok(epoch_wal)
 }
 
-pub fn decompress_wal_chunk(chunk: Bytes) -> Result<Bytes> {
+pub fn decompress_wal_chunk(chunk: &Bytes) -> Result<Bytes> {
     // Read chunk header.
     let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
     let decompressed_data = match header.compression_type {
@@ -542,6 +542,11 @@ pub fn convert_to_decompressed_wal_chunk(chunk: Bytes) -> Result<Bytes> {
             let src = chunk.slice(ChunkHeader::len()..);
 
             let decompressed_size = get_lz4_decompressed_size(&src).ctx("get_decompressed_size")?;
+            debug!(
+                "convert_to_decompressed_wal_chunk: {} -> {}",
+                src.len(),
+                decompressed_size
+            );
             let mut buffer = Vec::with_capacity(ChunkHeader::len() + decompressed_size);
 
             let chunk_header = ChunkHeader::new(CompressionType::NoCompression);
@@ -774,23 +779,14 @@ mod tests {
         thread_rng().fill_bytes(data.as_mut_slice());
 
         let chunk_compressed = make_wal_chunk(&data, CompressionType::Lz4Compression);
-        assert_eq!(
-            &decompress_wal_chunk(chunk_compressed.clone()).unwrap(),
-            &data
-        );
+        assert_eq!(&decompress_wal_chunk(&chunk_compressed).unwrap(), &data);
 
         let chunk_no_compress = make_wal_chunk(&data, CompressionType::NoCompression);
-        assert_eq!(
-            &decompress_wal_chunk(chunk_no_compress.clone().into()).unwrap(),
-            &data
-        );
+        assert_eq!(&decompress_wal_chunk(&chunk_no_compress).unwrap(), &data);
 
         let chunk_no_compress1 = convert_to_decompressed_wal_chunk(chunk_compressed).unwrap();
         assert_eq!(chunk_no_compress1, chunk_no_compress);
-        assert_eq!(
-            decompress_wal_chunk(chunk_no_compress1.into()).unwrap(),
-            data
-        );
+        assert_eq!(decompress_wal_chunk(&chunk_no_compress1).unwrap(), data);
     }
 
     #[test]
