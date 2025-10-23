@@ -1025,11 +1025,7 @@ mod tests {
             "local".to_string(),
             "bkt".to_string(),
         );
-        let pd_client = TestPdClient::new(
-            1,
-            false,
-            Some(Vec::from(ApiV2::get_system_keyspace_start_key())),
-        );
+        let pd_client = TestPdClient::new(1, false, None);
 
         // Use cluster_id to distinguish with different backup meta.
         const CLUSTER_ID_INCREMENTAL: u64 = 1;
