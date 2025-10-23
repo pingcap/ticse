@@ -1638,7 +1638,7 @@ mod tests {
 
     fn create_local_storage_backend(path: String) -> StorageBackend {
         let mut local = Local::default();
-        local.set_path(path.into());
+        local.set_path(path);
 
         let mut sb = StorageBackend::default();
         sb.set_local(local);

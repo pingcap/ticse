@@ -37,7 +37,6 @@ use pd_client::{PdClient, PdFuture};
 use prometheus::{register_int_gauge, IntGauge};
 use thiserror::Error;
 use tikv_util::{future::block_on_timeout, retry::sleep_async, time::Instant, *};
-use tracker::get_tls_trace_id;
 use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{

@@ -2,8 +2,6 @@
 
 //! The macros crate contains all useful needed macros.
 
-use tracker::get_tls_trace_id;
-
 /// A shortcut to box an error.
 #[macro_export]
 macro_rules! box_err {
