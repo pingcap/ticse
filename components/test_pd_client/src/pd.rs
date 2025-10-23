@@ -2405,7 +2405,7 @@ impl PdClientExt for TestPdClient {
         keys.sort();
         let real_keys = keys
             .iter()
-            .map(|k| self.concat_keyspace_prefix_if_necessary(&k))
+            .map(|k| self.concat_keyspace_prefix_if_necessary(k))
             .collect();
         let op = Operator::SplitRegion {
             region_epoch: region.take_region_epoch(),
