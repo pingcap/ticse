@@ -79,6 +79,10 @@ fn test_node_merge_with_slow_learner() {
 
     pd_client.must_merge(left.get_id(), right.get_id());
 
+    // Ensure all other peers are already flushed and ready for split.
+    cluster.must_put(b"k1", b"v11");
+    must_get_equal(&cluster.get_engine(1), right.get_id(), b"k1", b"v11");
+
     // Test slow learner will be cleaned up when merge can't be continued.
     let region = pd_client.get_region(b"k1").unwrap();
     let split_k5 = Key::from_raw(b"k5");
