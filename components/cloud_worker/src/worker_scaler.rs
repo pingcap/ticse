@@ -859,7 +859,7 @@ fn parse_task_id_by_pod_name(pod_name: &str) -> String {
 }
 
 fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
-    // pvc name format: {pvc-template-name}-ldw-0
+    // pvc name format: {pvc-template-name}-ldw-{task-id}-0
     // task-id:         {keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}
     //
     let fields: Vec<&str> = pvc_name.split('-').collect();
@@ -990,7 +990,7 @@ mod tests {
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
-        format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
+        format!("{}-ldw-{}-0", pvc_template_name, task_id)
     }
 
     #[test]
