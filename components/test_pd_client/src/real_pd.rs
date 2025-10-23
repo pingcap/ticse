@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
 use kvproto::{metapb, pdpb};

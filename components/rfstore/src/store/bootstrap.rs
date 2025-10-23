@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use api_version::ApiV2;
 use bytes::{Buf, BufMut};
 use kvproto::{
     metapb,
@@ -10,14 +9,11 @@ use protobuf::{Message, RepeatedField};
 use rfengine::{
     raft_state_key, region_state_key, KV_ENGINE_META_KEY, PREPARE_BOOTSTRAP_KEY, STORE_IDENT_KEY,
 };
-use tikv_util::{box_err, codec::bytes::encode_bytes, store::new_peer};
+use tikv_util::{box_err, store::new_peer};
 
 use super::peer_storage::{write_initial_raft_state, INIT_EPOCH_CONF_VER, INIT_EPOCH_VER};
 use crate::{
-    store::{
-        self, raw_end_key, raw_start_key, write_peer_state, Engines, RAFT_INIT_LOG_INDEX,
-        RAFT_INIT_LOG_TERM, TERM_KEY,
-    },
+    store::{write_peer_state, Engines, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY},
     Result,
 };
 
@@ -26,11 +22,15 @@ pub fn initial_region(store_id: u64, region_id: u64, peer_id: u64) -> metapb::Re
     region.set_id(region_id);
     #[cfg(any(test, features = "testexport"))]
     {
-        region.set_start_key(store::EMPTY_KEY.to_vec());
-        region.set_end_key(store::EMPTY_KEY.to_vec());
+        use crate::store::EMPTY_KEY;
+
+        region.set_start_key(EMPTY_KEY.to_vec());
+        region.set_end_key(EMPTY_KEY.to_vec());
     }
     #[cfg(not(any(test, feature = "testexport")))]
     {
+        use api_version::ApiV2;
+        use tikv_util::codec::bytes::encode_bytes;
         // Initialize the first region with the `SYSTEM` keyspace.
         //
         // Note: This change from initializing with the `DEFAULT` keyspace to the
@@ -119,6 +119,8 @@ pub fn initial_change_set(region: &metapb::Region, shard_ver: u64) -> kvengine::
     }
     #[cfg(not(any(test, feature = "testexport")))]
     {
+        use crate::store::{raw_end_key, raw_start_key};
+
         snap.set_outer_start(raw_start_key(region));
         snap.set_outer_end(raw_end_key(region));
     }

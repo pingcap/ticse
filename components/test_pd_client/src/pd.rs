@@ -43,7 +43,6 @@ use pd_client::{
 use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
 use tikv_util::{
-    codec::bytes::{decode_bytes, encode_bytes},
     store::{check_key_in_region, find_peer, is_learner, new_learner_peer, new_peer, QueryStats},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -1635,28 +1634,6 @@ impl TestPdClient {
     pub fn get_cur_keyspace_name(&self) -> Option<Vec<u8>> {
         self.keyspace_name.clone()
     }
-
-    // Help funtionction if the pd_client used in next-gen with pre-defined
-    // keyspace.
-    pub fn concat_keyspace_prefix_if_necessary(&self, key: &[u8]) -> Vec<u8> {
-        assert!(self.keyspace_name.is_none());
-        if let Some(prefix) = self.keyspace_name.as_ref() {
-            let mut key_with_keyspace = prefix.clone();
-            let key_clone = key.to_vec();
-            // If the key is encoded, we should decode it and add the keyspace prefix to it.
-            match decode_bytes(&mut key_clone.as_slice(), false) {
-                Ok(k) => {
-                    key_with_keyspace.extend(&k);
-                    key_with_keyspace = encode_bytes(&key_with_keyspace);
-                }
-                Err(_) => key_with_keyspace.extend(key),
-            }
-            key_with_keyspace
-        } else {
-            // For dedicated => no keyspace-id.
-            key.to_vec()
-        }
-    }
 }
 
 impl GetSecurityManager for TestPdClient {}
@@ -1728,25 +1705,22 @@ impl PdClient for TestPdClient {
     fn get_region(&self, key: &[u8]) -> Result<metapb::Region> {
         self.check_bootstrap()?;
 
-        let real_key = self.concat_keyspace_prefix_if_necessary(key);
         for _ in 1..500 {
             sleep_ms(10);
-            if let Some(region) = self.cluster.rl().get_region(data_key(&real_key)) {
-                if check_key_in_region(&real_key, &region) {
+            if let Some(region) = self.cluster.rl().get_region(data_key(&key)) {
+                if check_key_in_region(&key, &region) {
                     return Ok(region);
                 }
             }
         }
 
         Err(box_err!(
-            "no region contains key {}, converted_key {}",
-            log_wrappers::hex_encode_upper(key),
-            log_wrappers::hex_encode_upper(real_key)
+            "no region contains key {}",
+            log_wrappers::hex_encode_upper(key)
         ))
     }
 
     fn get_region_async<'k>(&'k self, key: &'k [u8]) -> BoxFuture<'k, Result<metapb::Region>> {
-        let real_key = self.concat_keyspace_prefix_if_necessary(key);
         let timer = self.timer.clone();
         Box::pin(async move {
             self.check_bootstrap()?;
@@ -1756,8 +1730,8 @@ impl PdClient for TestPdClient {
                     .compat()
                     .await
                     .unwrap();
-                if let Some(region) = self.cluster.rl().get_region(data_key(&real_key)) {
-                    if check_key_in_region(&real_key, &region) {
+                if let Some(region) = self.cluster.rl().get_region(data_key(&key)) {
+                    if check_key_in_region(&key, &region) {
                         return Ok(region);
                     }
                 }
@@ -1779,18 +1753,7 @@ impl PdClient for TestPdClient {
         if let Err(e) = self.check_bootstrap() {
             return Box::pin(err(e));
         }
-        let (real_key, real_end_key) = if key.is_empty() && end_key.is_empty() {
-            (key.to_vec(), end_key.to_vec())
-        } else {
-            (
-                self.concat_keyspace_prefix_if_necessary(&key),
-                self.concat_keyspace_prefix_if_necessary(&end_key),
-            )
-        };
-        let regions = self
-            .cluster
-            .rl()
-            .scan_regions(real_key, real_end_key, limit);
+        let regions = self.cluster.rl().scan_regions(key, end_key, limit);
         Box::pin(ok(regions))
     }
 
@@ -2000,8 +1963,7 @@ impl PdClient for TestPdClient {
                     let Ok(region) = self.get_region_async(&key).await else {
                         continue;
                     };
-                    let real_key = self.concat_keyspace_prefix_if_necessary(&key);
-                    if real_key.as_slice() == region.get_start_key() {
+                    if key.as_slice() == region.get_start_key() {
                         keys_set.remove(&key);
                         region_ids.insert(region.get_id());
                         continue;
@@ -2404,14 +2366,10 @@ impl PdClientExt for TestPdClient {
     ) {
         // Make sure the keys are sorted.
         keys.sort();
-        let real_keys = keys
-            .iter()
-            .map(|k| self.concat_keyspace_prefix_if_necessary(&k))
-            .collect();
         let op = Operator::SplitRegion {
             region_epoch: region.take_region_epoch(),
             policy,
-            keys: real_keys,
+            keys,
         };
         self.schedule_operator(region.get_id(), op);
     }

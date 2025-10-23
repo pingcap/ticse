@@ -1020,10 +1020,7 @@ impl<T: Simulator> Cluster<T> {
     fn get_impl(&mut self, cf: &str, key: &[u8], read_quorum: bool) -> Option<Vec<u8>> {
         let mut resp = self.request(
             key,
-            vec![new_get_cf_cmd(
-                cf,
-                &self.pd_client.concat_keyspace_prefix_if_necessary(key),
-            )],
+            vec![new_get_cf_cmd(cf, key)],
             read_quorum,
             Duration::from_secs(5),
         );

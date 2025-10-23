@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use api_version::ApiV2;
 use cloud_server::{node::Node, server::Result as ServerResult};
 use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;

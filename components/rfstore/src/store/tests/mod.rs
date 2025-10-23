@@ -8,7 +8,6 @@ use std::{
     sync::{atomic::AtomicU64, Arc, Mutex},
 };
 
-use api_version::ApiV2;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvengine::limiter::StoreLimiter;
