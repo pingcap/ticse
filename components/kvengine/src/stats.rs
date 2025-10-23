@@ -197,7 +197,7 @@ impl super::Engine {
             engine_stats.vector_indexes.data_size += shard.vector_indexes.data_size;
             engine_stats.vector_indexes.num_files += shard.vector_indexes.num_files;
             shard_file_count += shard.vector_indexes.num_files;
-            engine_stats.tops.collect(&shard, shard_file_count);
+            engine_stats.tops.collect(shard, shard_file_count);
             engine_stats.ia.merge(&shard.ia);
         }
         ENGINE_OPEN_FILES.set(engine_stats.open_files);
