@@ -20,7 +20,7 @@ use crate::{
 pub fn initial_region(store_id: u64, region_id: u64, peer_id: u64) -> metapb::Region {
     let mut region = metapb::Region::default();
     region.set_id(region_id);
-    #[cfg(any(test, features = "testexport"))]
+    #[cfg(any(test, feature = "testexport"))]
     {
         use crate::store::EMPTY_KEY;
 
@@ -113,7 +113,7 @@ pub fn initial_change_set(region: &metapb::Region, shard_ver: u64) -> kvengine::
     change_set.set_shard_ver(shard_ver);
     change_set.set_sequence(RAFT_INIT_LOG_INDEX);
     let mut snap = kvenginepb::Snapshot::default();
-    #[cfg(any(test, features = "testexport"))]
+    #[cfg(any(test, feature = "testexport"))]
     {
         snap.set_outer_end(kvengine::GLOBAL_SHARD_END_KEY.to_vec());
     }

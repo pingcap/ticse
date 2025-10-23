@@ -868,7 +868,6 @@ impl IncrementalBackupFile {
 
 #[cfg(test)]
 mod tests {
-    use api_version::ApiV2;
     use chrono::{DateTime, NaiveDateTime, Utc};
     use kvengine::dfs::Dfs;
     use kvproto::metapb::Store;
