@@ -92,9 +92,9 @@ pub struct Config {
     /// concurrency per core for loading dfs files.
     pub dfs_load_concurrency_per_core: usize,
 
-    /// memory ratio for dfs file loading (0.0-1.0), used to calculate
-    /// memory limit fro file loading based on system memory.
-    pub dfs_load_memory_ratio: Option<f64>,
+    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
+    /// memory limit for file loading based on system memory.
+    pub dfs_load_memory_ratio: f64,
 
     /// Open-file cache TTL (seconds).
     /// Controls how long an idle opened file (FD) is kept in the
@@ -140,7 +140,7 @@ impl Default for Config {
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
             // Default memory ratio: 25% of system memory
-            dfs_load_memory_ratio: Some(0.25),
+            dfs_load_memory_ratio: 0.25,
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Moka,
             blob_table_build_options: Default::default(),

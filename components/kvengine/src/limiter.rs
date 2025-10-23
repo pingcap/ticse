@@ -271,10 +271,33 @@ impl DfsLoadLimiter {
     /// memory is available. This will block indefinitely until enough
     /// memory is released by other operations. For critical operations like
     /// file loading, we must wait until memory is available.
+    ///
+    /// If the file size exceeds the total memory capacity, this function
+    /// will skip memory limiting and log a warning instead of deadlocking.
     pub(crate) async fn acquire_memory_blocking(
         &self,
         file_size: u64,
     ) -> tikv_util::memory::MemoryLimiterGuard {
+        let capacity = self.memory_limiter.capacity();
+
+        // Check if file size exceeds the total capacity - if so, we can never
+        // acquire enough memory and would deadlock. Skip memory limiting for
+        // this file and log a warning.
+        if file_size > capacity {
+            warn!(
+                "file size exceeds dfs load memory capacity, skipping memory limit for this file";
+                "file_size" => file_size,
+                "capacity" => capacity,
+                "file_size_mb" => file_size / (1024 * 1024),
+                "capacity_mb" => capacity / (1024 * 1024)
+            );
+            // Return a dummy guard with 0 size to avoid deadlock
+            return self
+                .memory_limiter
+                .acquire(0)
+                .expect("acquiring 0 bytes should always succeed");
+        }
+
         loop {
             match self.memory_limiter.acquire(file_size) {
                 Ok(guard) => return guard,
@@ -346,6 +369,94 @@ mod tests {
         for (usage, soft, hard, max, min, expected) in corner_cases {
             let result = RegionLimiter::calculate_throttle(usage, soft, hard, max, min);
             assert_eq!(result, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_acquire_memory_blocking() {
+        use crate::Options;
+
+        // Test case 1: file_size within capacity - should acquire memory successfully
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 1024 * 1024; // 1 MB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Try to acquire 512 KB (within capacity)
+            let file_size = 512 * 1024;
+            let guard = limiter.acquire_memory_blocking(file_size).await;
+
+            // Should succeed and track the memory
+            assert_eq!(limiter.memory_limiter.used(), file_size);
+
+            // Drop the guard to release memory
+            drop(guard);
+            assert_eq!(limiter.memory_limiter.used(), 0);
+        }
+
+        // Test case 2: file_size exceeds capacity - should skip memory limiting
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 1024 * 1024; // 1 MB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Try to acquire 2 MB (exceeds capacity)
+            let file_size = 2 * 1024 * 1024;
+            let guard = limiter.acquire_memory_blocking(file_size).await;
+
+            // Should succeed but not track the memory (returns 0-size guard)
+            // Memory usage should be 0 because we skipped memory limiting
+            assert_eq!(limiter.memory_limiter.used(), 0);
+
+            // Drop the guard - should still be 0
+            drop(guard);
+            assert_eq!(limiter.memory_limiter.used(), 0);
+        }
+
+        // Test case 3: Multiple concurrent acquisitions within capacity
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 1024 * 1024; // 1 MB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Acquire 400 KB three times in sequence (total 1.2 MB would exceed)
+            let file_size = 400 * 1024;
+
+            let guard1 = limiter.acquire_memory_blocking(file_size).await;
+            assert_eq!(limiter.memory_limiter.used(), file_size);
+
+            let guard2 = limiter.acquire_memory_blocking(file_size).await;
+            assert_eq!(limiter.memory_limiter.used(), file_size * 2);
+
+            // Release first guard
+            drop(guard1);
+            assert_eq!(limiter.memory_limiter.used(), file_size);
+
+            // Now we can acquire another one
+            let guard3 = limiter.acquire_memory_blocking(file_size).await;
+            assert_eq!(limiter.memory_limiter.used(), file_size * 2);
+
+            drop(guard2);
+            drop(guard3);
+            assert_eq!(limiter.memory_limiter.used(), 0);
         }
     }
 }

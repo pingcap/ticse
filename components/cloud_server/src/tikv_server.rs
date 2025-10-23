@@ -1233,7 +1233,7 @@ impl TikvServer {
             Some(c) => c.0 as usize,
         };
         let dfs_load_memory_limit = {
-            let ratio = conf.kvengine.dfs_load_memory_ratio.unwrap_or(0.25); // Default 25%
+            let ratio = conf.kvengine.dfs_load_memory_ratio;
             ((total_mem as f64) * ratio) as u64
         };
 

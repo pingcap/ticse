@@ -852,14 +852,13 @@ mod tests {
 
         // Create mock components with very small memory limit
         let config = KvEngineConfig {
-            dfs_load_memory_ratio: Some(0.25), // Very small ratio to get ~2KB limit
+            dfs_load_memory_ratio: 0.25, // Very small ratio to get ~2KB limit
             ..Default::default()
         };
 
         let mut opts = Options::default();
         opts.local_dir = temp_dir.path().to_path_buf();
-        opts.dfs_load_memory_limit =
-            (config.dfs_load_memory_ratio.unwrap() * 10f64 * 1024f64) as u64; // 2KB memory cap
+        opts.dfs_load_memory_limit = (config.dfs_load_memory_ratio * 10f64 * 1024f64) as u64; // 2KB memory cap
 
         let mock_fs = Arc::new(MockDfs::new(2048)); // 2KB files with 1s sleep
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
