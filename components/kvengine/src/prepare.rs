@@ -384,23 +384,21 @@ impl EngineCore {
                 let permit = dfs_load_limiter.acquire_permit().await;
 
                 // 1) First match: create memory guard only for IaCtx::Disabled
-                let mut memory_guard: Option<MemoryLimiterGuard> = None;
-                match &ia_ctx {
+                let memory_guard = match &ia_ctx {
                     IaCtx::Disabled => {
                         match fs.size(id, opts.with_type(fm.file_type)).await {
                             Ok(total) => {
-                                info!("acquiring memory for file"; "file_id" => id, "alloc_size" => total);
                                 let guard = dfs_load_limiter.acquire_memory_blocking(total).await;
-                                info!("successfully acquired memory for file"; "file_id" => id, "alloc_size" => total);
-                                memory_guard = Some(guard);
+                                Some(guard)
                             }
                             Err(err) => {
                                 warn!("failed to head file size, fallback to post-read accounting"; "file_id" => id, "err" => ?err);
+                                None
                             }
                         }
                     }
-                    IaCtx::Enabled(_, _) => {}
-                }
+                    IaCtx::Enabled(_, _) => None,
+                };
 
                 // 2) Second match: actually read the file (keeps original read branches)
                 let res = match ia_ctx {

@@ -5381,6 +5381,17 @@ def KvEngine() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel_histogram_quantiles(
+                title="DFS Load Memory Wait Duration",
+                description="Wait duration when acquiring DFS load memory (only recorded when memory is not immediately available)",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_load_memory_wait_duration_seconds",
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel(
                 title="CacheFS Hit",
                 description="Count of CacheFS hit",

@@ -13,7 +13,10 @@ use tikv_util::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{metrics::ENGINE_THROTTLE_ACTION_COUNTER, KvEngineConfig, Options, ShardTag};
+use crate::{
+    metrics::{ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_THROTTLE_ACTION_COUNTER},
+    KvEngineConfig, Options, ShardTag,
+};
 
 /// All members are in bytes.
 #[derive(Clone, Default, Debug)]
@@ -298,14 +301,21 @@ impl DfsLoadLimiter {
                 .expect("acquiring 0 bytes should always succeed");
         }
 
+        let start = Instant::now();
+        let mut waited = false;
+
         loop {
             match self.memory_limiter.acquire(file_size) {
-                Ok(guard) => return guard,
-                Err(exceeded) => {
-                    info!("waiting for memory to be available"; 
-                        "file_size" => file_size, 
-                        "exceeded" => exceeded);
-
+                Ok(guard) => {
+                    // Only record wait time if we actually had to wait
+                    if waited {
+                        let wait_duration = start.saturating_elapsed_secs();
+                        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.observe(wait_duration);
+                    }
+                    return guard;
+                }
+                Err(_exceeded) => {
+                    waited = true;
                     // Wait a bit before retrying - file loading is critical, so we must wait
                     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
                 }
@@ -456,6 +466,58 @@ mod tests {
 
             drop(guard2);
             drop(guard3);
+            assert_eq!(limiter.memory_limiter.used(), 0);
+        }
+
+        // Test case 4: Verify wait duration metric is recorded when blocking occurs
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 500 * 1024; // 500 KB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Get the initial metric count
+            let initial_count =
+                crate::metrics::ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.get_sample_count();
+
+            // Acquire 400 KB - should succeed immediately (no wait)
+            let guard1 = limiter.acquire_memory_blocking(400 * 1024).await;
+            assert_eq!(limiter.memory_limiter.used(), 400 * 1024);
+
+            // Spawn a task that will try to acquire 300 KB (total would be 700 KB > 500 KB)
+            // This should block and wait
+            let limiter_clone = limiter.clone();
+            let handle = tokio::spawn(async move {
+                let guard2 = limiter_clone.acquire_memory_blocking(300 * 1024).await;
+                guard2
+            });
+
+            // Give the task time to start and begin waiting
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+            // Release the first guard to allow the second task to proceed
+            drop(guard1);
+
+            // Wait for the second task to complete
+            let guard2 = handle.await.unwrap();
+            assert_eq!(limiter.memory_limiter.used(), 300 * 1024);
+
+            // Verify the wait duration metric was recorded
+            let final_count =
+                crate::metrics::ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.get_sample_count();
+            assert!(
+                final_count > initial_count,
+                "Wait duration metric should be recorded when blocking occurs. Initial: {}, Final: {}",
+                initial_count,
+                final_count
+            );
+
+            drop(guard2);
             assert_eq!(limiter.memory_limiter.used(), 0);
         }
     }
