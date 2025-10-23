@@ -550,8 +550,8 @@ impl ObjectStorageWorker {
             wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
         };
         let buf_len = self.buf.len();
-        let chunk = self.take_chunk_data()?;
         let last_start_off = self.start_off;
+        let chunk = self.take_chunk_data()?;
         info!(
             "{}: put wal chunk {} len {} compress len {}",
             store_id,
