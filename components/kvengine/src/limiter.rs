@@ -492,10 +492,10 @@ mod tests {
             // Spawn a task that will try to acquire 300 KB (total would be 700 KB > 500 KB)
             // This should block and wait
             let limiter_clone = limiter.clone();
-            let handle = tokio::spawn(async move {
-                let guard2 = limiter_clone.acquire_memory_blocking(300 * 1024).await;
-                guard2
-            });
+            let handle =
+                tokio::spawn(
+                    async move { limiter_clone.acquire_memory_blocking(300 * 1024).await },
+                );
 
             // Give the task time to start and begin waiting
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
