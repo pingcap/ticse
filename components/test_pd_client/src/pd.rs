@@ -1707,8 +1707,8 @@ impl PdClient for TestPdClient {
 
         for _ in 1..500 {
             sleep_ms(10);
-            if let Some(region) = self.cluster.rl().get_region(data_key(&key)) {
-                if check_key_in_region(&key, &region) {
+            if let Some(region) = self.cluster.rl().get_region(data_key(key)) {
+                if check_key_in_region(key, &region) {
                     return Ok(region);
                 }
             }
@@ -1730,8 +1730,8 @@ impl PdClient for TestPdClient {
                     .compat()
                     .await
                     .unwrap();
-                if let Some(region) = self.cluster.rl().get_region(data_key(&key)) {
-                    if check_key_in_region(&key, &region) {
+                if let Some(region) = self.cluster.rl().get_region(data_key(key)) {
+                    if check_key_in_region(key, &region) {
                         return Ok(region);
                     }
                 }

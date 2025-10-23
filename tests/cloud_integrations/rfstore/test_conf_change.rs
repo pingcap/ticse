@@ -787,8 +787,6 @@ fn test_conf_change_fast() {
     configure_for_lease_read(&mut cluster.cfg, Some(5000), None);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
-    // TODO: add global setting for the keyspace in UTs to replace all previous
-    // DEFAULT keyspace with SYSTEM keyspace.
     let r1 = cluster.run_conf_change();
     cluster.must_put(b"k1", b"v1");
     let timer = Instant::now();
