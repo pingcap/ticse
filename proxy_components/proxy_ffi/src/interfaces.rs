@@ -371,6 +371,9 @@ pub mod root {
                     arg2: i64,
                 ) -> root::DB::RustStrWithView,
             >,
+            pub fn_physical_table_id: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr) -> i64,
+            >,
         }
         #[repr(u32)]
         #[derive(Debug, Clone, Hash, PartialEq, Eq)]

@@ -90,6 +90,7 @@ impl RaftStoreProxyFFIHelper {
                 fn_read_handle: Some(ffi_read_handle),
                 fn_read_version: Some(ffi_read_handle),
                 fn_read_column: Some(ffi_read_column),
+                fn_physical_table_id: Some(ffi_physical_table_id),
             },
             fn_server_info: None,
             fn_make_read_index_task: Some(ffi_make_read_index_task),
