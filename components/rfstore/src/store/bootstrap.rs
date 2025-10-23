@@ -10,11 +10,14 @@ use protobuf::{Message, RepeatedField};
 use rfengine::{
     raft_state_key, region_state_key, KV_ENGINE_META_KEY, PREPARE_BOOTSTRAP_KEY, STORE_IDENT_KEY,
 };
-use tikv_util::{box_err, store::new_peer};
+use tikv_util::{box_err, codec::bytes::encode_bytes, store::new_peer};
 
 use super::peer_storage::{write_initial_raft_state, INIT_EPOCH_CONF_VER, INIT_EPOCH_VER};
 use crate::{
-    store::{write_peer_state, Engines, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY},
+    store::{
+        raw_end_key, raw_start_key, write_peer_state, Engines, RAFT_INIT_LOG_INDEX,
+        RAFT_INIT_LOG_TERM, TERM_KEY,
+    },
     Result,
 };
 
@@ -29,8 +32,8 @@ pub fn initial_region(store_id: u64, region_id: u64, peer_id: u64) -> metapb::Re
     let (start_key, end_key) = ApiV2::get_system_keyspace_range();
     let mut region = metapb::Region::default();
     region.set_id(region_id);
-    region.set_start_key(start_key);
-    region.set_end_key(end_key);
+    region.set_start_key(encode_bytes(&start_key));
+    region.set_end_key(encode_bytes(&end_key));
     region.mut_region_epoch().set_version(INIT_EPOCH_VER);
     region.mut_region_epoch().set_conf_ver(INIT_EPOCH_CONF_VER);
     region.mut_peers().push(new_peer(store_id, peer_id));
@@ -102,8 +105,8 @@ pub fn initial_change_set(region: &metapb::Region, shard_ver: u64) -> kvengine::
     change_set.set_shard_ver(shard_ver);
     change_set.set_sequence(RAFT_INIT_LOG_INDEX);
     let mut snap = kvenginepb::Snapshot::default();
-    snap.set_outer_start(region.get_start_key().to_vec());
-    snap.set_outer_end(kvengine::GLOBAL_SHARD_END_KEY.to_vec());
+    snap.set_outer_start(raw_start_key(region));
+    snap.set_outer_end(raw_end_key(region));
     snap.set_data_sequence(RAFT_INIT_LOG_INDEX);
     let props = new_initial_properties(region.get_id());
     snap.set_properties(props);

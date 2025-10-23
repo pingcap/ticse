@@ -642,10 +642,6 @@ impl<T: Simulator> Cluster<T> {
         let system_range = ApiV2::get_system_keyspace_range();
         assert_eq!(start_key, system_range.0);
         assert_eq!(end_key, system_range.1);
-        println!(
-            "add first region, with system keyspace -- range: {:?}",
-            system_range
-        );
         let mut region = metapb::Region::default();
         let region_id = self.pd_client.alloc_id().unwrap();
         let peer_id = self.pd_client.alloc_id().unwrap();
@@ -694,10 +690,6 @@ impl<T: Simulator> Cluster<T> {
         let system_range = ApiV2::get_system_keyspace_range();
         assert_eq!(start_key, system_range.0);
         assert_eq!(end_key, system_range.1);
-        println!(
-            "bootstrap with first region, with system keyspace -- range: {:?}",
-            system_range
-        );
         let mut region = metapb::Region::default();
         region.set_id(1);
         region.set_start_key(start_key);
@@ -1020,7 +1012,10 @@ impl<T: Simulator> Cluster<T> {
     fn get_impl(&mut self, cf: &str, key: &[u8], read_quorum: bool) -> Option<Vec<u8>> {
         let mut resp = self.request(
             key,
-            vec![new_get_cf_cmd(cf, key)],
+            vec![new_get_cf_cmd(
+                cf,
+                &self.pd_client.concat_keyspace_prefix_if_necessary(key),
+            )],
             read_quorum,
             Duration::from_secs(5),
         );

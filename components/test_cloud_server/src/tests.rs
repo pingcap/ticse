@@ -138,11 +138,16 @@ fn test_split_regions() {
     test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
+
     let pd_client = cluster.get_pd_client();
 
     let keys0: Vec<Vec<u8>> = [10, 20, 30]
         .into_iter()
         .map(|i| encode_bytes(&i_to_key(i)))
+        .collect();
+    let keys0_with_keyspace_prefix: Vec<Vec<u8>> = keys0
+        .iter()
+        .map(|k| pd_client.concat_keyspace_prefix_if_necessary(k))
         .collect();
     {
         let new_regions =
@@ -159,7 +164,7 @@ fn test_split_regions() {
             })
             .collect::<Vec<_>>();
         region_keys.sort();
-        assert_eq!(region_keys, keys0);
+        assert_eq!(region_keys, keys0_with_keyspace_prefix);
 
         let mut all_regions = block_on(pd_client.scan_regions(vec![], vec![], 100))
             .unwrap()
@@ -167,12 +172,16 @@ fn test_split_regions() {
             .map(|mut r| r.take_region().take_start_key())
             .collect::<Vec<_>>();
         all_regions.sort();
-        assert_eq!(all_regions[1..], keys0[..]); // Skip first region with empty start key.
+        assert_eq!(all_regions[1..], keys0_with_keyspace_prefix[..]); // Skip first region with empty start key.
     }
 
-    let mut keys1: Vec<Vec<u8>> = [5, 10, 15, 25, 30, 40, 50]
+    let keys1: Vec<Vec<u8>> = [5, 10, 15, 25, 30, 40, 50]
         .into_iter()
         .map(|i| encode_bytes(&i_to_key(i)))
+        .collect();
+    let mut keys1_with_keyspace_prefix: Vec<Vec<u8>> = keys1
+        .iter()
+        .map(|k| pd_client.concat_keyspace_prefix_if_necessary(k))
         .collect();
     {
         let new_regions =
@@ -189,8 +198,8 @@ fn test_split_regions() {
             })
             .collect::<Vec<_>>();
         region_keys.sort();
-        keys1.retain(|k| !keys0.contains(k));
-        assert_eq!(region_keys, keys1);
+        keys1_with_keyspace_prefix.retain(|k| !keys0_with_keyspace_prefix.contains(k));
+        assert_eq!(region_keys, keys1_with_keyspace_prefix);
 
         let mut all_regions = block_on(pd_client.scan_regions(vec![], vec![], 100))
             .unwrap()
@@ -198,8 +207,8 @@ fn test_split_regions() {
             .map(|mut r| r.take_region().take_start_key())
             .collect::<Vec<_>>();
         let expected = {
-            let mut expected = keys0.clone();
-            expected.append(&mut keys1);
+            let mut expected = keys0_with_keyspace_prefix.clone();
+            expected.append(&mut keys1_with_keyspace_prefix);
             expected.sort();
             expected.dedup();
             expected
