@@ -1,5 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use api_version::{
+    api_v2::{DEFAULT_KEYSPACE_ID, SYSTEM_KEYSPACE_ID},
+    ApiV2,
+};
 use bytes::{Buf, BufMut};
 use kvproto::{
     metapb,
@@ -9,38 +15,56 @@ use protobuf::{Message, RepeatedField};
 use rfengine::{
     raft_state_key, region_state_key, KV_ENGINE_META_KEY, PREPARE_BOOTSTRAP_KEY, STORE_IDENT_KEY,
 };
-use tikv_util::{box_err, store::new_peer};
+use tikv_util::{box_err, codec::bytes::encode_bytes, store::new_peer};
 
 use super::peer_storage::{write_initial_raft_state, INIT_EPOCH_CONF_VER, INIT_EPOCH_VER};
 use crate::{
-    store::{write_peer_state, Engines, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY},
+    store::{
+        raw_end_key, raw_start_key, write_peer_state, Engines, EMPTY_KEY, RAFT_INIT_LOG_INDEX,
+        RAFT_INIT_LOG_TERM, TERM_KEY,
+    },
     Result,
 };
+
+#[cfg(not(any(test, feature = "testexport")))]
+/// The keyspace id for bootstrapping.
+///
+/// Use `SYSTEM` keyspace by default.
+static BOOTSTRAP_KEYSPACE_ID: AtomicU32 = AtomicU32::new(SYSTEM_KEYSPACE_ID);
+#[cfg(any(test, feature = "testexport"))]
+/// For testing, use `DEFAULT` keyspace by default.`
+static BOOTSTRAP_KEYSPACE_ID: AtomicU32 = AtomicU32::new(DEFAULT_KEYSPACE_ID);
+
+#[cfg(any(test, feature = "testexport"))]
+pub fn reset_bootstrap_keyspace_id(keyspace_id: u32) {
+    BOOTSTRAP_KEYSPACE_ID.store(keyspace_id, Ordering::Release);
+}
+
+pub fn get_bootstrap_keyspace_id() -> u32 {
+    BOOTSTRAP_KEYSPACE_ID.load(Ordering::Acquire)
+}
 
 pub fn initial_region(store_id: u64, region_id: u64, peer_id: u64) -> metapb::Region {
     let mut region = metapb::Region::default();
     region.set_id(region_id);
-    #[cfg(any(test, feature = "testexport"))]
-    {
-        use crate::store::EMPTY_KEY;
-
-        region.set_start_key(EMPTY_KEY.to_vec());
-        region.set_end_key(EMPTY_KEY.to_vec());
-    }
-    #[cfg(not(any(test, feature = "testexport")))]
-    {
-        use api_version::ApiV2;
-        use tikv_util::codec::bytes::encode_bytes;
-        // Initialize the first region with the `SYSTEM` keyspace.
-        //
-        // Note: This change from initializing with the `DEFAULT` keyspace to the
-        // `SYSTEM` keyspace aligns with the global design for inner keyspace usage
-        // in the next-generation architecture. The `SYSTEM` keyspace is reserved
-        // for system/internal metadata and ensures consistency with the intended
-        // separation of user and system data.
-        let (start_key, end_key) = ApiV2::get_system_keyspace_range();
-        region.set_start_key(encode_bytes(&start_key));
-        region.set_end_key(encode_bytes(&end_key));
+    match get_bootstrap_keyspace_id() {
+        DEFAULT_KEYSPACE_ID => {
+            region.set_start_key(EMPTY_KEY.to_vec());
+            region.set_end_key(EMPTY_KEY.to_vec());
+        }
+        id => {
+            assert_eq!(id, SYSTEM_KEYSPACE_ID);
+            // Initialize the first region with the `SYSTEM` keyspace.
+            //
+            // Note: This change from initializing with the `DEFAULT` keyspace to the
+            // `SYSTEM` keyspace aligns with the global design for inner keyspace usage
+            // in the next-generation architecture. The `SYSTEM` keyspace is reserved
+            // for system/internal metadata and ensures consistency with the intended
+            // separation of user and system data.
+            let (start_key, end_key) = ApiV2::get_system_keyspace_range();
+            region.set_start_key(encode_bytes(&start_key));
+            region.set_end_key(encode_bytes(&end_key));
+        }
     }
     region.mut_region_epoch().set_version(INIT_EPOCH_VER);
     region.mut_region_epoch().set_conf_ver(INIT_EPOCH_CONF_VER);
@@ -113,16 +137,16 @@ pub fn initial_change_set(region: &metapb::Region, shard_ver: u64) -> kvengine::
     change_set.set_shard_ver(shard_ver);
     change_set.set_sequence(RAFT_INIT_LOG_INDEX);
     let mut snap = kvenginepb::Snapshot::default();
-    #[cfg(any(test, feature = "testexport"))]
-    {
-        snap.set_outer_end(kvengine::GLOBAL_SHARD_END_KEY.to_vec());
-    }
-    #[cfg(not(any(test, feature = "testexport")))]
-    {
-        use crate::store::{raw_end_key, raw_start_key};
+    match get_bootstrap_keyspace_id() {
+        DEFAULT_KEYSPACE_ID => {
+            snap.set_outer_end(kvengine::GLOBAL_SHARD_END_KEY.to_vec());
+        }
+        id => {
+            assert_eq!(id, SYSTEM_KEYSPACE_ID);
 
-        snap.set_outer_start(raw_start_key(region));
-        snap.set_outer_end(raw_end_key(region));
+            snap.set_outer_start(raw_start_key(region));
+            snap.set_outer_end(raw_end_key(region));
+        }
     }
     snap.set_data_sequence(RAFT_INIT_LOG_INDEX);
     let props = new_initial_properties(region.get_id());

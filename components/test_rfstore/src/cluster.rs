@@ -637,7 +637,7 @@ impl<T: Simulator> Cluster<T> {
                 keyspace_name,
                 &Vec::from(ApiV2::get_system_keyspace_start_key())
             );
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
+            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(keyspace_name).unwrap();
             let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
             let system_range = ApiV2::get_system_keyspace_range();
             assert_eq!(start_key, system_range.0);
@@ -689,7 +689,7 @@ impl<T: Simulator> Cluster<T> {
                 keyspace_name,
                 &Vec::from(ApiV2::get_system_keyspace_start_key())
             );
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
+            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(keyspace_name).unwrap();
             let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
             let system_range = ApiV2::get_system_keyspace_range();
             assert_eq!(start_key, system_range.0);
