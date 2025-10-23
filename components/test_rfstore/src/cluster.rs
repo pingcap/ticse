@@ -632,16 +632,20 @@ impl<T: Simulator> Cluster<T> {
         // in the next-generation architecture. The `SYSTEM` keyspace is reserved
         // for system/internal metadata and ensures consistency with the intended
         // separation of user and system data.
-        let keyspace_name = self.keyspace_name.clone().unwrap();
-        assert_eq!(
-            keyspace_name,
-            Vec::from(ApiV2::get_system_keyspace_start_key())
-        );
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
-        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-        let system_range = ApiV2::get_system_keyspace_range();
-        assert_eq!(start_key, system_range.0);
-        assert_eq!(end_key, system_range.1);
+        let (start_key, end_key) = if let Some(keyspace_name) = self.keyspace_name.as_ref() {
+            assert_eq!(
+                keyspace_name,
+                &Vec::from(ApiV2::get_system_keyspace_start_key())
+            );
+            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
+            let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+            let system_range = ApiV2::get_system_keyspace_range();
+            assert_eq!(start_key, system_range.0);
+            assert_eq!(end_key, system_range.1);
+            (start_key, end_key)
+        } else {
+            (keys::EMPTY_KEY.to_vec(), keys::EMPTY_KEY.to_vec())
+        };
         let mut region = metapb::Region::default();
         let region_id = self.pd_client.alloc_id().unwrap();
         let peer_id = self.pd_client.alloc_id().unwrap();
@@ -680,16 +684,20 @@ impl<T: Simulator> Cluster<T> {
         // in the next-generation architecture. The `SYSTEM` keyspace is reserved
         // for system/internal metadata and ensures consistency with the intended
         // separation of user and system data.
-        let keyspace_name = self.keyspace_name.clone().unwrap();
-        assert_eq!(
-            keyspace_name,
-            Vec::from(ApiV2::get_system_keyspace_start_key())
-        );
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
-        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-        let system_range = ApiV2::get_system_keyspace_range();
-        assert_eq!(start_key, system_range.0);
-        assert_eq!(end_key, system_range.1);
+        let (start_key, end_key) = if let Some(keyspace_name) = self.keyspace_name.as_ref() {
+            assert_eq!(
+                keyspace_name,
+                &Vec::from(ApiV2::get_system_keyspace_start_key())
+            );
+            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&keyspace_name).unwrap();
+            let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+            let system_range = ApiV2::get_system_keyspace_range();
+            assert_eq!(start_key, system_range.0);
+            assert_eq!(end_key, system_range.1);
+            (start_key, end_key)
+        } else {
+            (keys::EMPTY_KEY.to_vec(), keys::EMPTY_KEY.to_vec())
+        };
         let mut region = metapb::Region::default();
         region.set_id(1);
         region.set_start_key(start_key);

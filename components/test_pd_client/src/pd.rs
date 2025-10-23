@@ -1639,6 +1639,7 @@ impl TestPdClient {
     // Help funtionction if the pd_client used in next-gen with pre-defined
     // keyspace.
     pub fn concat_keyspace_prefix_if_necessary(&self, key: &[u8]) -> Vec<u8> {
+        assert!(self.keyspace_name.is_none());
         if let Some(prefix) = self.keyspace_name.as_ref() {
             let mut key_with_keyspace = prefix.clone();
             let key_clone = key.to_vec();

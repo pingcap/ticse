@@ -273,11 +273,7 @@ pub fn new_node_cluster(mut id: u16, count: usize) -> Cluster<NodeCluster> {
     if id == 0 {
         id = 1;
     }
-    let pd_client = Arc::new(TestPdClient::new(
-        id as u64,
-        false,
-        Some(Vec::from(ApiV2::get_system_keyspace_start_key())),
-    ));
+    let pd_client = Arc::new(TestPdClient::new(id as u64, false, None));
     let sim = Arc::new(RwLock::new(NodeCluster::new(Arc::clone(&pd_client))));
     Cluster::new(id, count, sim, pd_client)
 }
