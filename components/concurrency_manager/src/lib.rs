@@ -248,7 +248,6 @@ impl ConcurrencyManager {
 
         txn_debug!(
             "ConcurrencyManager::update_max_ts entry";
-            "trace_id" => get_tls_trace_id(),
             "new_ts" => ?new_ts,
             "old_max_ts" => ?self.max_ts(),
             "source" => source.clone().into_error_source()
