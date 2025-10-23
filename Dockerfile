@@ -67,6 +67,8 @@ RUN echo $'[source.crates-io]\n\
 replace-with = "aliyun"\n\
 [source.aliyun]\n\
 registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"\n\
+[build]\n\
+rustflags = ["--cfg", "tokio_unstable"]\n\
 ' > /root/.cargo/config.toml
 ENV CARGO_UNSTABLE_SPARSE_REGISTRY true
 ENV PATH /root/.cargo/bin/:$PATH
@@ -82,7 +84,6 @@ RUN rustup self update \
 COPY scripts ./scripts
 COPY etc ./etc
 COPY Cargo.lock ./Cargo.lock
-COPY .cargo/config.toml ./.cargo/config.toml
 
 COPY --from=prepare /output/ ./
 
