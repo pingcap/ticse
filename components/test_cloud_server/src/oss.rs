@@ -1157,38 +1157,38 @@ mod tests {
 
             for (start_off, end_off, expected) in cases {
                 let s3fs = s3fs.clone();
-                    let key = s3fs.file_key(1, FileType::Sst);
-                    let file_name = "1".to_string();
-                    let opts = engine_traits::GetObjectOptions { start_off, end_off };
-                    let read_data = s3fs
-                        .get_object(key.clone(), file_name.clone(), opts)
-                        .await
-                        .unwrap();
-                    assert_eq!(read_data, expected);
+                let key = s3fs.file_key(1, FileType::Sst);
+                let file_name = "1".to_string();
+                let opts = engine_traits::GetObjectOptions { start_off, end_off };
+                let read_data = s3fs
+                    .get_object(key.clone(), file_name.clone(), opts)
+                    .await
+                    .unwrap();
+                assert_eq!(read_data, expected);
 
-                    let build_writer = || {
-                        let f = tempfile().unwrap();
-                        Ok(std::io::BufWriter::new(f))
-                    };
-                    let (writer, len) = s3fs
-                        .get_object_to_writer(key, file_name, opts, build_writer)
-                        .await
-                        .unwrap();
-                    let mut f = writer.into_inner().unwrap();
-                    assert_eq!(len as usize, expected.len());
-                    {
-                        let mut read_data = Vec::with_capacity(len as usize);
-                        f.rewind().unwrap();
-                        f.read_to_end(&mut read_data).unwrap();
-                        assert_eq!(&read_data, expected.as_ref());
-                    }
-                    {
-                        // Test for `read_exact_at`:
-                        let mut read_data = vec![0; len as usize];
-                        f.read_exact_at(&mut read_data, 0).unwrap();
-                        assert_eq!(&read_data, expected.as_ref());
-                    }
+                let build_writer = || {
+                    let f = tempfile().unwrap();
+                    Ok(std::io::BufWriter::new(f))
+                };
+                let (writer, len) = s3fs
+                    .get_object_to_writer(key, file_name, opts, build_writer)
+                    .await
+                    .unwrap();
+                let mut f = writer.into_inner().unwrap();
+                assert_eq!(len as usize, expected.len());
+                {
+                    let mut read_data = Vec::with_capacity(len as usize);
+                    f.rewind().unwrap();
+                    f.read_to_end(&mut read_data).unwrap();
+                    assert_eq!(&read_data, expected.as_ref());
                 }
+                {
+                    // Test for `read_exact_at`:
+                    let mut read_data = vec![0; len as usize];
+                    f.read_exact_at(&mut read_data, 0).unwrap();
+                    assert_eq!(&read_data, expected.as_ref());
+                }
+            }
         });
 
         drop(s3fs);
