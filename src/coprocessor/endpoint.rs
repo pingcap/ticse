@@ -561,6 +561,7 @@ impl<E: Engine> Endpoint<E> {
         let deadline = tracker.req_ctx.deadline;
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
+        let handle_request_future = TrackedFuture::new(handle_request_future);
 
         let deadline_res = if let Some(semaphore) = &semaphore {
             limit_concurrency(handle_request_future, semaphore, LIGHT_TASK_THRESHOLD).await

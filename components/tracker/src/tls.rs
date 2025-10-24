@@ -17,6 +17,16 @@ use crate::{slab::TrackerToken, Tracker, GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN}
 #[derive(Clone, Default)]
 pub struct TraceId(pub Option<Arc<[u8]>>);
 
+impl TraceId {
+    pub fn new(trace_id: &[u8]) -> TraceId {
+        if !trace_id.is_empty() {
+            TraceId(Some(Arc::from(trace_id)))
+        } else {
+            TraceId(None)
+        }
+    }
+}
+
 impl Value for TraceId {
     fn serialize(
         &self,
