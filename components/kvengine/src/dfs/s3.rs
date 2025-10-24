@@ -632,11 +632,11 @@ impl S3FsCore {
         key: String,
         file_name: String,
         opts: GetObjectOptions,
-        cache: Option<&ObjectCacheWithHook>,
+        cache_with_hook: Option<&ObjectCacheWithHook>,
     ) -> crate::dfs::Result<Bytes> {
-        match cache {
-            Some(cache) => {
-                let ObjectCacheWithHook { cache, hook } = cache;
+        match cache_with_hook {
+            Some(cache_with_hook) => {
+                let ObjectCacheWithHook { cache, hook } = cache_with_hook;
                 let with = async {
                     match self.get_object(key.clone(), file_name, opts).await {
                         Ok(data) => hook.invoke(data).map_err(|e| Error::Hook(e)),

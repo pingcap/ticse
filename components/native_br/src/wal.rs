@@ -52,7 +52,7 @@ impl WalChunkData {
             Self::Memory(_) => unreachable!(),
             Self::MemoryWithMeta { .. } => unreachable!(),
             Self::LocalFile { meta, local_obj } => {
-                (meta.clone(), WalChunkDataHolder::Local(local_obj))
+                (meta.clone(), WalChunkDataHolder::LocalObject(local_obj))
             }
         }
     }
@@ -152,21 +152,21 @@ impl AssembledWalData {
 }
 
 pub enum WalChunkDataHolder {
-    Local(TempLocalObject),
+    LocalObject(TempLocalObject),
     Memory(Bytes),
 }
 
 impl WalChunkDataHolder {
     fn close(&mut self) {
         match self {
-            Self::Local(local_object) => local_object.close(),
+            Self::LocalObject(local_object) => local_object.close(),
             Self::Memory(_) => {}
         }
     }
 
-    fn clone_inner(&self) -> WalChunkDataHolderForReader {
+    fn reader(&self) -> WalChunkDataHolderForReader {
         match self {
-            Self::Local(local_object) => {
+            Self::LocalObject(local_object) => {
                 WalChunkDataHolderForReader::Local(local_object.clone_inner())
             }
             Self::Memory(bytes) => WalChunkDataHolderForReader::Memory(bytes.clone()),
@@ -180,7 +180,7 @@ pub enum WalChunkDataHolderForReader {
 }
 
 impl WalChunkDataHolderForReader {
-    fn load(&mut self) -> io::Result<Bytes> {
+    fn load_chunk_data(&mut self) -> io::Result<Bytes> {
         match self {
             Self::Local(local_object) => {
                 let mut buf = vec![0; local_object.len as usize];
@@ -287,11 +287,7 @@ impl From<&LocalWalChunks> for LocalWalChunksForReader {
     fn from(chunks: &LocalWalChunks) -> Self {
         Self {
             metas: chunks.metas.clone(),
-            data_holders: chunks
-                .data_holders
-                .iter()
-                .map(|x| x.clone_inner())
-                .collect(),
+            data_holders: chunks.data_holders.iter().map(|x| x.reader()).collect(),
             online_chunk: chunks.online_chunk.clone(),
         }
     }
@@ -381,7 +377,7 @@ impl LocalWalChunksReader {
         let chunk = if idx < self.chunks.metas.len() {
             let meta = &self.chunks.metas[idx];
             let data_holder = &mut self.chunks.data_holders[idx];
-            let data = data_holder.load()?;
+            let data = data_holder.load_chunk_data()?;
             Some(CurrentChunk {
                 start_off: meta.start_off,
                 data,
@@ -428,8 +424,8 @@ impl LocalWalChunksReader {
             debug_assert_eq!(self.read_off, current_chunk.end_off());
             self.current_chunk = None;
             let current_chunk_idx = self.current_chunk_idx.as_mut().unwrap();
-            if let Some(local_obj) = self.chunks.data_holders.get_mut(*current_chunk_idx) {
-                local_obj.close();
+            if let Some(holder) = self.chunks.data_holders.get_mut(*current_chunk_idx) {
+                holder.close();
             }
             *current_chunk_idx += 1;
         }
@@ -591,7 +587,7 @@ mod tests {
             let mut obj = TempLocalObject::create(path).unwrap();
             obj.write_all(&chunk).unwrap();
             obj.close();
-            data_holders.push(WalChunkDataHolder::Local(obj));
+            data_holders.push(WalChunkDataHolder::LocalObject(obj));
         }
 
         LocalWalChunks {

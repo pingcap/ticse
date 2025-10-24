@@ -58,7 +58,8 @@ pub fn decompress_lz4(content: &[u8]) -> std::io::Result<Vec<u8>> {
 
 // Ref: https://github.com/10XGenomics/lz4-rs/blob/v1.25/src/block/mod.rs#L169
 // Must use the above `compress_lz4` to compress (and `prepend_size` must be
-// true). Besides, it's safe as `decompress_to_buffer` will check to size again.
+// true).
+// Besides, it's safe as `decompress_to_buffer` will check the size again.
 pub fn get_lz4_decompressed_size(src: &[u8]) -> std::io::Result<usize> {
     if src.len() < 4 {
         return Err(std::io::Error::new(

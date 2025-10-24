@@ -860,7 +860,7 @@ fn replay_wal_chunks(
     backup_offset: u64,
 ) -> Result<()> {
     // Assemble WAL chunks in memory.
-    // Archive lacks of WAL chunk meta, so does not support assemble on demand.
+    // TODO: support archive.
     let mut epoch_wal =
         assemble_wal_chunks(chunks, ctx.wal_chunks_cache.is_some() && !ctx.from_archive)?;
     info!(
@@ -913,8 +913,11 @@ pub fn collect_snapshot_meta_rlog_files(
     prefix: &str,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
-    object_cache: Option<&ObjectCacheWithHook>,
+    object_cache_no_hook: Option<&ObjectCacheWithHook>,
 ) -> Result<StoreRlog> {
+    // Must have no hook.
+    debug_assert!(object_cache_no_hook.map_or(true, |x| !x.has_hook()));
+
     let store_meta = cluster_backup
         .get_stores()
         .iter()
@@ -968,7 +971,7 @@ pub fn collect_snapshot_meta_rlog_files(
             full_key,
             store_meta_key.clone(),
             GetObjectOptions::default(),
-            object_cache,
+            object_cache_no_hook,
         ))
         .map_err(|e| {
             tikv_util::error!(
@@ -998,7 +1001,7 @@ pub fn collect_snapshot_meta_rlog_files(
             full_key,
             raft_file_key.clone(),
             GetObjectOptions::default(),
-            object_cache,
+            object_cache_no_hook,
         ))
         .map_err(|e| {
             tikv_util::error!(
@@ -1493,6 +1496,7 @@ where
 }
 
 // Note: The order of metas in result will change.
+// TODO: eliminate duplicated codes with `get_objects_to_files`.
 pub async fn get_objects_with_cache<M>(
     dfs: &S3Fs,
     metas: Vec<(M, GetObjectOptions)>,

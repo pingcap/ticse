@@ -19,7 +19,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
-use engine_traits::{CacheInsertHook, ObjectCacheWithHook};
+use engine_traits::ObjectCacheWithHook;
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{header, Request};
 use hyper::Body;
@@ -915,7 +915,7 @@ impl BackupCluster {
         };
         let wal_chunks_cache = object_cache_no_hook.map(|cache| {
             let hook = |chunk| convert_to_decompressed_wal_chunk(chunk).map_err(|e| e.to_string());
-            cache.with_hook(CacheInsertHook::Hook(Arc::new(hook)))
+            cache.with_hook(Arc::new(hook))
         });
         let ctx = ReplayWalLogsContext {
             pd_client,

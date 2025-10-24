@@ -1159,7 +1159,7 @@ impl NativeBrManager {
             info!("native_br: create object cache"; "capacity" => object_cache_capacity);
             ObjectCache::new(
                 object_cache_capacity,
-                config.native_br.wal_chunk_target_file_size.0 / 3,
+                config.native_br.wal_chunk_target_file_size.0,
             )
         });
         let mut context = BrContext {

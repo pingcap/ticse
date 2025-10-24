@@ -542,16 +542,12 @@ pub fn convert_to_decompressed_wal_chunk(chunk: Bytes) -> Result<Bytes> {
             let src = chunk.slice(ChunkHeader::len()..);
 
             let decompressed_size = get_lz4_decompressed_size(&src).ctx("get_decompressed_size")?;
-            debug!(
-                "convert_to_decompressed_wal_chunk: {} -> {}",
-                src.len(),
-                decompressed_size
-            );
-            let mut buffer = Vec::with_capacity(ChunkHeader::len() + decompressed_size);
+            let cap = ChunkHeader::len() + decompressed_size;
+            let mut buffer = Vec::with_capacity(cap);
 
             let chunk_header = ChunkHeader::new(CompressionType::NoCompression);
             chunk_header.encode_to(&mut buffer);
-            buffer.resize(ChunkHeader::len() + decompressed_size, 0);
+            buffer.resize(cap, 0);
             let size = decompress_lz4_to_buffer(&src, &mut buffer[ChunkHeader::len()..])
                 .ctx("decompress_to_buffer")?;
             debug_assert_eq!(size, decompressed_size);

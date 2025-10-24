@@ -117,6 +117,7 @@ pub trait ObjectStorage: Sync + Send {
     ) -> StdResult<(Vec<ListObjectContent>, Option<String>), String>;
 }
 
+/// The hook will be invoked when the object insert to object cache.
 pub type CacheInsertHookFn = Arc<dyn Fn(Bytes) -> StdResult<Bytes, String> + Sync + Send>;
 
 #[derive(Clone)]
@@ -141,11 +142,16 @@ pub struct ObjectCacheWithHook {
 }
 
 impl ObjectCacheWithHook {
-    pub fn with_hook(self, hook: CacheInsertHook) -> Self {
+    #[must_use]
+    pub fn with_hook(self, hook_fn: CacheInsertHookFn) -> Self {
         Self {
             cache: self.cache,
-            hook,
+            hook: CacheInsertHook::Hook(hook_fn),
         }
+    }
+
+    pub fn has_hook(&self) -> bool {
+        !matches!(self.hook, CacheInsertHook::None)
     }
 }
 
