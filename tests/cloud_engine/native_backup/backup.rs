@@ -265,8 +265,12 @@ fn test_periodic_backup() {
         backup_delay: ReadableDuration::secs(1),
         ..Default::default()
     };
-    let mut backup_worker =
-        backup_worker::BackupWorker::new(backup_config, pd_client.clone(), Duration::from_secs(2));
+    let mut backup_worker = backup_worker::BackupWorker::new(
+        backup_config,
+        pd_client.clone(),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
 
     let now = Utc::now().date_naive();
     let files = try_wait_result(

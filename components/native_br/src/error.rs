@@ -102,6 +102,8 @@ pub enum Error {
     RfengineDfsWorkerUnhealthy(String),
     #[error("Fetch RfEngine WAL chunk error due to epoch {epoch_id} overwritten")]
     RfengineWalEpochOverwritten { epoch_id: u32 },
+    #[error("Stopped")]
+    Stopped,
 }
 
 #[derive(Debug, thiserror::Error)]
