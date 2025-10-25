@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt,
+    cmp, fmt, mem,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -28,7 +28,7 @@ use crate::{
         SharedResult,
     },
     error::{Error, SharedError},
-    metrics::{NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
+    metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
@@ -148,7 +148,9 @@ struct BackupRunner {
     last_backup_time: Instant,
     last_backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
+
     pending_reqs: Vec<BackupRequest>,
+    pending_batches: Vec<BackupBatch>,
 
     stop: bool,
 }
@@ -169,6 +171,7 @@ impl BackupRunner {
             last_backup_ts: 0,
             last_backup_meta: None,
             pending_reqs: vec![],
+            pending_batches: vec![],
             stop: false,
         }
     }
@@ -206,24 +209,29 @@ impl BackupRunner {
         self.pending_reqs.push(BackupRequest::new(cb));
     }
 
+    fn handle_stop(&mut self) {
+        let err = SharedError::from(Error::Stopped);
+        for req in self.pending_reqs.drain(..) {
+            req.cb(Err(err.clone()));
+        }
+        for req in self.pending_batches.drain(..).flat_map(|x| x.reqs) {
+            req.cb(Err(err.clone()));
+        }
+    }
+
     fn handle_pending_backups(&mut self) {
-        let now = Instant::now_coarse();
-        let reqs = self
-            .pending_reqs
-            .extract_if(|x| x.req_time + self.config.backup_delay.0 <= now)
-            .collect::<Vec<_>>();
-        if reqs.is_empty() {
+        self.gather_batch();
+        if let Some(batch) = self.extract_batch() {
+            self.do_lightweight_backup(batch);
+        }
+    }
+
+    fn gather_batch(&mut self) {
+        if self.pending_reqs.is_empty() {
             return;
         }
+        let reqs = mem::take(&mut self.pending_reqs);
 
-        self.do_lightweight_backup(reqs);
-    }
-
-    fn prepare_backup(&self) -> Result<u64 /* backup_ts */> {
-        backup::get_backup_ts(self.pd_client.as_ref()).map_err(Into::into)
-    }
-
-    fn do_lightweight_backup(&mut self, reqs: Vec<BackupRequest>) {
         let backup_ts = match self.prepare_backup() {
             Ok(backup_ts) => backup_ts,
             Err(err) => {
@@ -237,13 +245,47 @@ impl BackupRunner {
             }
         };
 
+        let batch = BackupBatch {
+            reqs,
+            backup_ts,
+            req_time: Instant::now_coarse(),
+        };
+        self.pending_batches.push(batch);
+    }
+
+    fn extract_batch(&mut self) -> Option<BackupBatch> {
+        if self.pending_batches.is_empty() {
+            return None;
+        }
+
+        let now = Instant::now_coarse();
+        let mut batches = self
+            .pending_batches
+            .extract_if(|x| x.req_time + self.config.backup_delay.0 <= now)
+            .collect::<Vec<_>>();
+        let mut last_batch = batches.pop()?;
+        // Merge batch.
+        for batch in batches {
+            // Get maximum for safe.
+            last_batch.backup_ts = cmp::max(batch.backup_ts, last_batch.backup_ts);
+            last_batch.reqs.extend(batch.reqs);
+        }
+        Some(last_batch)
+    }
+
+    fn prepare_backup(&self) -> Result<u64 /* backup_ts */> {
+        backup::get_backup_ts(self.pd_client.as_ref()).map_err(Into::into)
+    }
+
+    fn do_lightweight_backup(&mut self, batch: BackupBatch) {
+        let backup_ts = batch.backup_ts;
         if self.last_backup_ts > 0
             && IncrementalBackupFile::from_backup_ts(self.last_backup_ts).name()
                 == IncrementalBackupFile::from_backup_ts(backup_ts).name()
         {
             warn!("backup worker: backup_ts conflict, retry";
                 "backup_ts" => backup_ts, "last_backup_ts" => self.last_backup_ts);
-            self.pending_reqs.extend(reqs);
+            self.pending_batches.push(batch);
             return;
         }
 
@@ -258,14 +300,14 @@ impl BackupRunner {
             backup_ts,
             self.last_backup_meta.clone(),
         );
-        self.handle_backup_result(backup_ts, res, reqs);
+        self.handle_backup_result(backup_ts, res, batch);
     }
 
     fn handle_backup_result(
         &mut self,
         backup_ts: u64,
         res: Result<(String, ClusterBackupMeta)>,
-        reqs: Vec<BackupRequest>,
+        batch: BackupBatch,
     ) {
         match res {
             Ok((backup_path, backup_meta)) => {
@@ -277,16 +319,17 @@ impl BackupRunner {
                 }
 
                 NATIVE_BR_BACKUP_SUCCESS.inc();
+                NATIVE_BR_BACKUP_BATCH_SIZE.observe(batch.reqs.len() as f64);
                 let backup_file =
                     Arc::new(IncrementalBackupFile::try_from_full_path(&backup_path).unwrap());
-                for req in reqs {
+                for req in batch.reqs {
                     req.cb(Ok(backup_file.clone()));
                 }
             }
             Err(err) => {
                 NATIVE_BR_BACKUP_ERROR.inc();
                 let err = SharedError::from(err);
-                for req in reqs {
+                for req in batch.reqs {
                     req.cb(Err(err.clone()));
                 }
             }
@@ -319,10 +362,7 @@ impl Runnable for BackupRunner {
             }
             BackupTask::Stop { cb } => {
                 self.stop = true;
-                let err = SharedError::from(Error::Stopped);
-                for req in self.pending_reqs.drain(..) {
-                    req.cb(Err(err.clone()));
-                }
+                self.handle_stop();
                 cb(());
             }
         }
@@ -331,6 +371,10 @@ impl Runnable for BackupRunner {
 
 impl RunnableWithTimer for BackupRunner {
     fn on_timeout(&mut self) {
+        if self.stop {
+            return;
+        }
+
         if self.last_backup_time.saturating_elapsed() < MIN_BACKUP_INTERVAL {
             // The backup is named according to the seconds of TSO physical time.
             // So skip this round to avoid the name conflict.
@@ -358,29 +402,38 @@ impl RunnableWithTimer for BackupRunner {
 
 struct BackupRequest {
     cb: Option<InstantBackupCallback>,
-    req_time: Instant,
 }
 
 impl BackupRequest {
     fn new(cb: InstantBackupCallback) -> Self {
-        Self {
-            cb: Some(cb),
-            req_time: Instant::now_coarse(),
-        }
+        Self { cb: Some(cb) }
     }
 
     fn new_periodic_backup() -> Self {
-        Self {
-            cb: None,
-            req_time: Instant::now_coarse(),
-        }
+        Self { cb: None }
     }
 
-    fn cb(self, res: SharedResult<Arc<IncrementalBackupFile>>) {
-        if let Some(cb) = self.cb {
+    fn cb(mut self, res: SharedResult<Arc<IncrementalBackupFile>>) {
+        if let Some(cb) = self.cb.take() {
             cb(res);
         }
     }
+}
+
+impl Drop for BackupRequest {
+    fn drop(&mut self) {
+        // For safety
+        if let Some(cb) = self.cb.take() {
+            debug_assert!(false, "backup request dropped without callback");
+            cb(Err(Error::Dropped.into()));
+        }
+    }
+}
+
+struct BackupBatch {
+    reqs: Vec<BackupRequest>,
+    backup_ts: u64,
+    req_time: Instant,
 }
 
 #[cfg(test)]

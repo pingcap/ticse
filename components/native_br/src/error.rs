@@ -104,6 +104,8 @@ pub enum Error {
     RfengineWalEpochOverwritten { epoch_id: u32 },
     #[error("Stopped")]
     Stopped,
+    #[error("Dropped")]
+    Dropped,
 }
 
 #[derive(Debug, thiserror::Error)]
