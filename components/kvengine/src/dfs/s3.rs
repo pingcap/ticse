@@ -760,7 +760,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging", &tagging.to_url_encoded());
             }
             if let Some(storage_class) = storage_class.as_ref() {
-                if self.is_on_aws() {
+                if self.is_on_aws() || self.is_on_aliyun() {
                     req.add_header("x-amz-storage-class", storage_class);
                 } else {
                     debug!(
