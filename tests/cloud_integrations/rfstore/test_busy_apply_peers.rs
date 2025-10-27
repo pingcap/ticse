@@ -14,7 +14,7 @@ fn test_on_check_busy_on_apply_peers() {
     let mut cluster = new_node_cluster(0, 3);
 
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(5);
-    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(40);
     cluster.cfg.raft_store.leader_transfer_max_log_lag = 10;
     cluster.cfg.raft_store.check_long_uncommitted_interval = ReadableDuration::millis(10); // short check interval for recovery
     cluster.cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(50);
