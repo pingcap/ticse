@@ -88,8 +88,7 @@ impl LightweightBackupConfig {
 }
 
 struct BackgroundUpload {
-    // [{engine_id}:{wal_epoch_id}:{wal_start_offset}:{wal_len}]
-    tag: String,
+    file_key: String,
     epoch_id: u32,
     join_handle: JoinHandle<()>,
 }
@@ -510,13 +509,13 @@ impl ObjectStorageWorker {
 
     fn wait_an_upload(&self, upload: BackgroundUpload) {
         match self.s3fs.get_runtime().block_on(upload.join_handle) {
-            Ok(()) => info!("noticed an upload has finished."; "tag" => upload.tag),
+            Ok(()) => info!("noticed an upload has finished."; "tag" => upload.file_key),
             Err(err) => {
                 let msg = format!(
                     "wait_a_upload: background task exits abnormally: {}",
-                    upload.tag
+                    upload.file_key
                 );
-                error!("wait_a_upload failed"; "err" => ?err, "tag" => upload.tag);
+                error!("wait_a_upload failed"; "err" => ?err, "tag" => upload.file_key);
                 self.healthy.set_unhealthy(upload.epoch_id, &msg);
             }
         }
@@ -525,10 +524,10 @@ impl ObjectStorageWorker {
     /// Remove finished background uploads.
     /// Won't block on unfinished uploads.
     fn gc_finished_uploads(&mut self) {
-        let (finished, unfinished): (Vec<_>, Vec<_>) = std::mem::take(&mut self.background_uploads)
-            .into_iter()
-            .partition(|upload| upload.join_handle.is_finished());
-        self.background_uploads = unfinished;
+        let finished = self
+            .background_uploads
+            .extract_if(|upload| upload.join_handle.is_finished())
+            .collect::<Vec<_>>();
 
         finished.into_iter().for_each(|v| self.wait_an_upload(v));
     }
@@ -550,7 +549,6 @@ impl ObjectStorageWorker {
             wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
         };
         let buf_len = self.buf.len();
-        let last_start_off = self.start_off;
         let chunk = self.take_chunk_data()?;
         info!(
             "{}: put wal chunk {} len {} compress len {}",
@@ -564,26 +562,23 @@ impl ObjectStorageWorker {
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
         let stat = Arc::clone(&self.statistic);
-        let handle = self.s3fs.get_runtime().spawn_blocking(move || {
-            let length = chunk.len();
-            if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
-                error!("{} put wal chunk failed", store_id, ; "err" => ?err);
-                healthy.set_unhealthy(epoch_id, "put wal chunk");
-            }
-            stat.request_count.fetch_add(1, Ordering::SeqCst);
-            stat.uploaded_bytes
-                .fetch_add(length as u64, Ordering::SeqCst);
-            drop(acquired);
-        });
+        let handle = {
+            let file_key = file_key.clone();
+            self.s3fs.get_runtime().spawn_blocking(move || {
+                let length = chunk.len();
+                if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
+                    error!("{} put wal chunk failed", store_id, ; "err" => ?err);
+                    healthy.set_unhealthy(epoch_id, "put wal chunk");
+                }
+                stat.request_count.fetch_add(1, Ordering::SeqCst);
+                stat.uploaded_bytes
+                    .fetch_add(length as u64, Ordering::SeqCst);
+                drop(acquired);
+            })
+        };
 
         let bg_upload = BackgroundUpload {
-            tag: format!(
-                "[{}:{}:{}:{}]",
-                self.get_engine_id(),
-                epoch_id,
-                last_start_off,
-                self.start_off - last_start_off,
-            ),
+            file_key,
             epoch_id,
             join_handle: handle,
         };
