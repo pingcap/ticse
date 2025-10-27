@@ -911,6 +911,11 @@ impl MergedEngine {
 
     pub fn region_is_synced(&self, region_id: u64) -> Option<bool> {
         let progress = self.region_progresses.get(&region_id)?;
+        debug_assert!(
+            progress.synced_index <= progress.commit_index,
+            "unexpected progress: {:?}",
+            progress
+        );
         Some(progress.synced_index >= progress.commit_index)
     }
 
@@ -1202,7 +1207,6 @@ impl MergedEngine {
             try_force_stop_err!(self);
             let Some(raft_log) = progress.entries.get(&log_index) else {
                 // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3654
-                progress.synced_index = log_index - 1;
                 info!("{} sync_region: no raft log: {}", tag, log_index;
                     "progress" => ?progress);
                 break;
@@ -1214,7 +1218,6 @@ impl MergedEngine {
                     let commit_merge = admin.get_commit_merge();
                     if !finished_regions.contains(&commit_merge.get_source().get_id()) {
                         // need to process source region first.
-                        progress.synced_index = log_index - 1;
                         res = SyncRegionResult::Postponed;
                         info!(
                             "{} commit merge postponed at {}, low {}, high {}",
@@ -1252,12 +1255,13 @@ impl MergedEngine {
             }
             entries.push(entry);
 
+            progress.synced_index = log_index;
+
             if log_index + 1 < high
                 && wb_encoded_len >= self.ctx.config.raft_write_batch_size.0 as i64
             {
                 debug!("{} sync_region: wb exceed size limit, break at {}", tag, log_index;
                     "wb_size" => wb_encoded_len, "low" => low, "high" => high);
-                progress.synced_index = log_index;
                 res = SyncRegionResult::Resume;
                 break;
             }
@@ -1358,20 +1362,19 @@ impl MergedEngine {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
-            let commit_index = progress.commit_index;
-            progress.synced_index = commit_index;
-            // We need to keep the uncommitted index for the next round.
-            progress.entries.retain(|&index, _| index > commit_index);
+            let synced_index = progress.synced_index;
+            // We need to keep the not-synced logs for the next round.
+            progress.entries.retain(|&index, _| index > synced_index);
 
             // Skip truncating region with dependents. The parent region may need the old
             // raft logs on recover.
-            let truncated_index = progress.truncated_index;
+            let truncated_index = cmp::min(progress.truncated_index, synced_index);
             let truncate_raft_log =
                 self.truncate_region_raft_log(region_id, truncated_index, raft_wb);
 
             debug!(
                 "{} update_progress_and_truncate: truncate entries <= {}, raft log <= {:?}",
-                tag, commit_index, truncate_raft_log
+                tag, synced_index, truncate_raft_log
             );
         }
     }

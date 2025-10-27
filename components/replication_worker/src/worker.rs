@@ -968,7 +968,10 @@ impl ReplicationWorker {
 
             let Some(region_is_synced) = self.merged_engine.region_is_synced(region_id) else {
                 // The region is newly inserted but not start to sync yet.
-                warn!("{} send_resolved_ts: region not in merged_engine, skip", tag);
+                warn!(
+                    "{} send_resolved_ts: region not in merged_engine, skip",
+                    tag
+                );
                 continue;
             };
             if !region_is_synced {
