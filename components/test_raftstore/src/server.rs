@@ -803,7 +803,7 @@ impl Cluster<ServerCluster> {
 }
 
 pub fn new_server_cluster(id: u64, count: usize) -> Cluster<ServerCluster> {
-    let pd_client = Arc::new(TestPdClient::new(id, false));
+    let pd_client = Arc::new(TestPdClient::new(id, false, None));
     let sim = Arc::new(RwLock::new(ServerCluster::new(Arc::clone(&pd_client))));
     Cluster::new(id, count, sim, pd_client, ApiVersion::V1)
 }
@@ -813,13 +813,13 @@ pub fn new_server_cluster_with_api_ver(
     count: usize,
     api_ver: ApiVersion,
 ) -> Cluster<ServerCluster> {
-    let pd_client = Arc::new(TestPdClient::new(id, false));
+    let pd_client = Arc::new(TestPdClient::new(id, false, None));
     let sim = Arc::new(RwLock::new(ServerCluster::new(Arc::clone(&pd_client))));
     Cluster::new(id, count, sim, pd_client, api_ver)
 }
 
 pub fn new_incompatible_server_cluster(id: u64, count: usize) -> Cluster<ServerCluster> {
-    let pd_client = Arc::new(TestPdClient::new(id, true));
+    let pd_client = Arc::new(TestPdClient::new(id, true, None));
     let sim = Arc::new(RwLock::new(ServerCluster::new(Arc::clone(&pd_client))));
     Cluster::new(id, count, sim, pd_client, ApiVersion::V1)
 }

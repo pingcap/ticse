@@ -138,6 +138,7 @@ fn test_split_regions() {
     test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
+
     let pd_client = cluster.get_pd_client();
 
     let keys0: Vec<Vec<u8>> = [10, 20, 30]

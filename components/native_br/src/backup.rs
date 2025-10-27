@@ -1024,7 +1024,7 @@ mod tests {
             "local".to_string(),
             "bkt".to_string(),
         );
-        let pd_client = TestPdClient::new(1, false);
+        let pd_client = TestPdClient::new(1, false, None);
 
         // Use cluster_id to distinguish with different backup meta.
         const CLUSTER_ID_INCREMENTAL: u64 = 1;

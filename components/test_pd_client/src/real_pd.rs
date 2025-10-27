@@ -153,7 +153,7 @@ impl PdWrapper {
     ) -> Self {
         let cluster_id =
             cluster_id.unwrap_or_else(|| CLUSTER_ID_ALLOCATOR.fetch_add(1, Ordering::Relaxed));
-        let client = Arc::new(TestPdClient::new(cluster_id, false));
+        let client = Arc::new(TestPdClient::new(cluster_id, false, None));
         let server = (pd_server_count > 0).then(|| {
             let pd_service = crate::Service::new(client.clone());
             test_pd::Server::with_case(pd_server_count, Arc::new(pd_service))

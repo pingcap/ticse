@@ -11,10 +11,7 @@ use concurrency_manager::ConcurrencyManager;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
 use pd_client::{Error as PdError, FeatureGate, PdClient, INVALID_ID};
 use protobuf::Message;
-use raftstore::{
-    coprocessor::dispatcher::CoprocessorHost,
-    store::{initial_region, FlowStatsReporter},
-};
+use raftstore::{coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter};
 use resource_metering::ResourceTagFactory;
 use rfstore::{
     store::{
@@ -287,7 +284,7 @@ impl Node {
             "region_id" => region_id,
         );
 
-        let region = initial_region(store_id, region_id, peer_id);
+        let region = store::initial_region(store_id, region_id, peer_id);
         store::prepare_bootstrap_cluster(engines, &region, peer_id)?;
         Ok(region)
     }
