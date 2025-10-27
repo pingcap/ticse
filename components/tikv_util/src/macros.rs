@@ -184,6 +184,11 @@ macro_rules! impl_display_as_debug {
     };
 }
 
+// Used in `txn_debug!` macro.
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use tracker::get_tls_trace_id as __get_tls_trace_id;
+
 /// Transaction debug logging macro controlled by `log.txn-info-logging`.
 /// When promotion is enabled, logs at info level for visibility; otherwise it
 /// logs at debug level.
@@ -198,9 +203,9 @@ macro_rules! txn_debug {
     // slog-style: message; key-value pairs
     ($msg:expr; $($args:tt)*) => {
         if $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
-            $crate::info!($msg; $($args)*);
+            $crate::info!($msg; "trace_id" => $crate::macros::__get_tls_trace_id(), $($args)*);
         } else {
-            $crate::debug!($msg; $($args)*);
+            $crate::debug!($msg; "trace_id" => $crate::macros::__get_tls_trace_id(), $($args)*);
         }
     };
     // Standard format string style: message with format args

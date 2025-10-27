@@ -113,7 +113,7 @@ impl<'a> Value<'a> {
     }
 }
 
-impl slog::Value for Value<'_> {
+impl<'a> slog::Value for Value<'a> {
     #[inline]
     fn serialize(
         &self,
@@ -129,7 +129,7 @@ impl slog::Value for Value<'_> {
     }
 }
 
-impl fmt::Display for Value<'_> {
+impl<'a> fmt::Display for Value<'a> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if REDACT_INFO_LOG.load(Ordering::Relaxed) {
@@ -141,7 +141,7 @@ impl fmt::Display for Value<'_> {
     }
 }
 
-impl fmt::Debug for Value<'_> {
+impl<'a> fmt::Debug for Value<'a> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)

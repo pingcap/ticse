@@ -62,7 +62,10 @@ use tikv_util::{
     timer::GLOBAL_TIMER_HANDLE,
     txn_debug,
 };
-use tracker::{TrackerToken, get_tls_tracker_token, set_tls_tracker_token};
+use tracker::{
+    TraceId, TrackedFuture, TrackerToken, get_tls_trace_id, get_tls_tracker_token,
+    set_tls_trace_id, set_tls_tracker_token,
+};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -128,16 +131,18 @@ type SVec<T> = SmallVec<[T; 4]>;
 pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
+    pub(super) trace_id: TraceId,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
 }
 
 impl Task {
     /// Creates a task for a running command.
-    pub(super) fn new(cid: u64, tracker: TrackerToken, cmd: Command) -> Task {
+    pub(super) fn new(cid: u64, tracker: TrackerToken, trace_id: TraceId, cmd: Command) -> Task {
         Task {
             cid,
             tracker,
+            trace_id,
             cmd,
             extra_op: ExtraOp::Noop,
         }
@@ -741,10 +746,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
         let ts = cmd.ts().into_inner();
+        let trace_id = get_tls_trace_id();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
-            self.inner
-                .new_task_context(Task::new(cid, tracker, cmd), callback, prepared_latches)
+            self.inner.new_task_context(
+                Task::new(cid, tracker, trace_id, cmd),
+                callback,
+                prepared_latches,
+            )
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
 
@@ -923,6 +932,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
         set_tls_tracker_token(task.tracker);
+        set_tls_trace_id(task.trace_id.clone());
         txn_debug!(
             "Scheduler::execute";
             "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id(), "tracker" => ?task.tracker
@@ -931,7 +941,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let pri = task.cmd.priority();
         let cid = task.cid;
         let tag = task.cmd.tag();
-        self.try_spawn(
+        self.try_spawn(TrackedFuture::new(
             async move {
                 fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
@@ -991,7 +1001,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         sched.finish_with_err(task.cid, Error::from(err));
                     }
                 }
-            },
+            }),
             pri,
             cid,
             tag,

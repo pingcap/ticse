@@ -2058,6 +2058,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tokio",
+ "tracker",
  "txn_types",
 ]
 
@@ -11009,12 +11010,14 @@ version = "0.0.1"
 dependencies = [
  "collections",
  "crossbeam-utils 0.8.21",
+ "hex 0.4.3",
  "kvproto",
  "lazy_static",
  "parking_lot 0.12.0",
  "pin-project",
  "prometheus",
  "slab",
+ "slog",
 ]
 
 [[package]]
