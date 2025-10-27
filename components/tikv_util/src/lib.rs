@@ -771,6 +771,7 @@ impl ServerReadiness {
     /// All conditions must be met for the server to be considered ready.
     pub fn is_ready(&self) -> bool {
         self.connected_to_pd.load(Ordering::SeqCst)
+            && self.raft_peers_caught_up.load(Ordering::SeqCst)
     }
 
     pub fn to_json(&self) -> String {
