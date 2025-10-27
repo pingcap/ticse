@@ -1147,9 +1147,9 @@ impl Dfs for S3Fs {
     /// Permanently remove the file on S3.
     /// This method should be used by `DfsGc` ONLY to meet GC rules.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {
-        if self.is_on_aws() {
+        if self.is_on_aws() || self.is_on_aliyun() {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS",
+                "{} permanently_remove is forbidden on AWS or alibaba cloud",
                 file_id
             )));
         }
