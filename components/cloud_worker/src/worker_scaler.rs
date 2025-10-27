@@ -849,10 +849,10 @@ fn parse_task_id_by_pod_name(pod_name: &str) -> String {
     //
     let fields: Vec<&str> = pod_name.split('-').collect();
     if fields.len() == 6 {
-        // load-data-worker-1-1701753296955293956-139-0-0
+        // ldw-1-1701753296955293956-139-0-0
         return format!("{}-{}-{}-{}", fields[1], fields[2], fields[3], fields[4]);
     } else if fields.len() == 7 {
-        // load-data-worker-1-11701753296955293956-139--1-0
+        // ldw-1-11701753296955293956-139--1-0
         return format!("{}-{}-{}--{}", fields[1], fields[2], fields[3], fields[5]);
     }
     "".to_string()
