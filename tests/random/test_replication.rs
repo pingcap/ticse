@@ -143,6 +143,11 @@ fn test_random_replication() {
 
     // Start replication worker.
     info!("start replication worker");
+    let rfengine_wal_target_size = cluster
+        .get_any_node_config()
+        .unwrap()
+        .rfengine
+        .target_file_size;
     let mut worker_conf = cloud_worker::Config::default();
     worker_conf.data_dir = rep_dir.to_str().unwrap().to_string();
     worker_conf.addr = "127.0.0.1:5998".to_string();
@@ -153,6 +158,8 @@ fn test_random_replication() {
     rep_config.override_from_env();
     rep_config.enabled = true;
     rep_config.tolerate_store_err = false;
+    rep_config.update_stores_wal_size_limit =
+        (rfengine_wal_target_size * NODES_COUNT as u64).into();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);

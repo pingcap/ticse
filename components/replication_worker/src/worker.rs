@@ -67,7 +67,7 @@ use crate::{
         build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc,
         send_request_to_store, DISPATCH_CDC_TIMEOUT,
     },
-    wal::{StoreWalProgresses, WalCache, WalProgressFetcher, WalProgressTargets},
+    wal::{StoreWalProgresses, UpdateWalResult, WalCache, WalProgressFetcher, WalProgressTargets},
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
     ReplicationService, ReplicationWorkerConfig, Result,
 };
@@ -125,6 +125,7 @@ pub struct ReplicationWorker {
     last_update_ts: TimeStamp,
     wal_progress_targets: WalProgressTargets,
     wal_cache: WalCache,
+    update_stores_wal_size_limit: u64,
 
     working_dir: PathBuf,
     stop: bool,
@@ -214,6 +215,7 @@ impl ReplicationWorker {
             .build()
             .unwrap();
         let interval = config.report_region_interval.0;
+        let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
         for (&keyspace_id, ks_svc) in &keyspace_services {
             let raft = merged_engine.get_raft();
             let kv = merged_engine.get_kv();
@@ -250,6 +252,7 @@ impl ReplicationWorker {
             last_update_ts: TimeStamp::zero(),
             wal_progress_targets: WalProgressTargets::default(),
             wal_cache: WalCache::default(),
+            update_stores_wal_size_limit,
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -960,6 +963,20 @@ impl ReplicationWorker {
         self.resolved_regions.clear();
         for (&region_id, delegate) in &mut self.region_delegates {
             try_force_stop_err!(self);
+            tikv_util::set_current_region(region_id);
+            let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
+
+            let Some(region_is_synced) = self.merged_engine.region_is_synced(region_id) else {
+                // The region is newly inserted but not start to sync yet.
+                warn!("{} send_resolved_ts: region not in merged_engine, skip", tag);
+                continue;
+            };
+            if !region_is_synced {
+                warn!("{} send_resolved_ts: region is not synced, skip", tag;
+                    "progress" => ?self.merged_engine.get_region_progress(region_id));
+                continue;
+            }
+
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
@@ -1008,16 +1025,26 @@ impl ReplicationWorker {
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
         let Some((target_ts, target_progresses)) = self.wal_progress_targets.front() else {
-            debug!("maybe_update_merged_engine: no new target");
+            debug!("maybe_update_merged_engine: no new target"; "store" => self.merged_store_id());
             return Ok(());
         };
-        self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
+        let update_stores_res =
+            self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
+        debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
         self.merged_engine.sync_merged(&mut self.apply_ctx)?;
         self.apply_ctx.flush_observer();
 
-        let target = self.wal_progress_targets.pop_front();
-        debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
-        self.last_update_ts = target_ts;
+        match update_stores_res {
+            UpdateWalResult::Finished { .. } => {
+                let target = self.wal_progress_targets.pop_front();
+                debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
+                self.last_update_ts = target_ts;
+            }
+            UpdateWalResult::NotFinished { wal_size } => {
+                info!("maybe_update_merged_engine: update_stores not finished";
+                    "wal_size" => wal_size, "store" => self.merged_store_id());
+            }
+        }
         Ok(())
     }
 
@@ -1086,13 +1113,13 @@ impl ReplicationWorker {
         &mut self,
         timeout: Duration,
         targets: StoreWalProgresses,
-    ) -> Result<()> {
+    ) -> Result<UpdateWalResult> {
         let mut last_err: Option<Error> = None;
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
             try_force_stop_err!(self);
             match self.update_stores(&targets) {
-                Ok(()) => return Ok(()),
+                Ok(x) => return Ok(x),
                 Err(err) => {
                     last_err = Some(err);
                     std::thread::sleep(Duration::from_secs(1));
@@ -1102,9 +1129,12 @@ impl ReplicationWorker {
         Err(last_err.unwrap())
     }
 
-    fn update_stores(&mut self, targets: &StoreWalProgresses) -> Result<()> {
+    fn update_stores(&mut self, targets: &StoreWalProgresses) -> Result<UpdateWalResult> {
         let _enter = self.ctx.fs.get_runtime().enter();
         let stores = get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
+        let wal_size_limit = self.update_stores_wal_size_limit / targets.len() as u64;
+        let mut total_wal_size = 0;
+        let mut finished = true;
         let mut errors = vec![];
         for (&store_id, &target) in targets {
             let Some(target) = target else {
@@ -1112,29 +1142,55 @@ impl ReplicationWorker {
                 continue;
             };
             let store = stores.iter().find(|s| s.id == store_id);
-            if let Err(err) = self.update_store_wal(store_id, store, target) {
-                warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                errors.push(err);
+            match self.update_store_wal(store_id, store, target, wal_size_limit) {
+                Ok(UpdateWalResult::Finished { wal_size }) => total_wal_size += wal_size,
+                Ok(UpdateWalResult::NotFinished { wal_size }) => {
+                    total_wal_size += wal_size;
+                    finished = false;
+                }
+                Err(err) => {
+                    warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
+                    errors.push(err);
+                }
+            }
+
+            if total_wal_size >= self.update_stores_wal_size_limit {
+                finished = false;
+                break;
             }
         }
         if errors.len() <= self.tolerate_store_err() {
-            return Ok(());
+            let res = if finished {
+                UpdateWalResult::Finished {
+                    wal_size: total_wal_size,
+                }
+            } else {
+                UpdateWalResult::NotFinished {
+                    wal_size: total_wal_size,
+                }
+            };
+            return Ok(res);
         }
         Err(errors.pop().unwrap())
     }
+
+    // fn get_stores_lag(&self, targets: &StoreWalProgresses) {
+    //
+    // }
 
     fn update_store_wal(
         &mut self,
         store_id: u64,
         store: Option<&metapb::Store>,
         target: StoreProgress,
-    ) -> Result<()> {
+        wal_size_limit: u64,
+    ) -> Result<UpdateWalResult> {
         let store_progress = self.merged_engine.get_or_insert_store_progress(store_id);
         info!("update_store_wal";
             "store" => store_id, "current" => %store_progress, "target" => %target);
         if store_progress >= target {
             debug!("update_store_wal: store is up-to-date"; "store" => store_id);
-            return Ok(());
+            return Ok(UpdateWalResult::Finished { wal_size: 0 });
         }
 
         let get_end_off = |epoch: u32| {
@@ -1157,17 +1213,26 @@ impl ReplicationWorker {
         };
 
         let security_mgr = self.ctx.pd.get_security_mgr();
+        let mut total_wal_size = 0;
         let mut epoch = store_progress.epoch;
         let mut start_off = store_progress.offset;
         while (epoch, start_off) < (target.epoch, target.offset) {
             try_force_stop_err!(self);
+
+            if total_wal_size >= wal_size_limit {
+                return Ok(UpdateWalResult::NotFinished {
+                    wal_size: total_wal_size,
+                });
+            }
 
             let end_off = get_end_off(epoch);
             debug!("update_store_wal"; "store" => store_id, "epoch" => epoch,
                 "start" => start_off, "end" => end_off);
 
             if store.is_none() || epoch <= near_overwritten_epoch(target.epoch) {
-                let rotated = self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                let (rotated, wal_size) =
+                    self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                total_wal_size += wal_size;
                 (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
                 continue;
             }
@@ -1186,7 +1251,9 @@ impl ReplicationWorker {
             let (status, data) =
                 block_on(send_request_to_store(req, &http_client, FETCH_WAL_TIMEOUT))?;
             if status == StatusCode::GONE {
-                let rotated = self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                let (rotated, wal_size) =
+                    self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
+                total_wal_size += wal_size;
                 (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
                 continue;
             }
@@ -1195,6 +1262,7 @@ impl ReplicationWorker {
                 return Err(box_err!("{}", err_str));
             }
             let end_off = start_off + data.len() as u64;
+            total_wal_size += data.len() as u64;
             self.merged_engine
                 .update_wal(store_id, epoch, start_off, end_off, data.reader())?;
             let rotate = if epoch < target.epoch {
@@ -1209,7 +1277,9 @@ impl ReplicationWorker {
             }
             (epoch, start_off) = next_epoch_offset(epoch, end_off, rotate);
         }
-        Ok(())
+        Ok(UpdateWalResult::Finished {
+            wal_size: total_wal_size,
+        })
     }
 
     fn update_store_wal_from_s3(
@@ -1218,7 +1288,7 @@ impl ReplicationWorker {
         epoch_id: u32,
         start_off: u64,
         target: StoreProgress,
-    ) -> Result<bool /* rotated */> {
+    ) -> Result<(bool /* rotated */, u64 /* wal_size */)> {
         info!("update_store_wal_from_s3"; "store" => store_id,
             "epoch" => epoch_id, "start" => start_off, "target" => %target);
         let wal_data = match self.wal_cache.get_mut(store_id, epoch_id) {
@@ -1235,6 +1305,7 @@ impl ReplicationWorker {
         } else {
             wal_data.len()
         };
+        let wal_size = end_off - start_off;
         let reader = box_try!(wal_data.range_reader(start_off, end_off));
         self.merged_engine
             .update_wal(store_id, epoch_id, start_off, end_off, reader)?;
@@ -1243,7 +1314,7 @@ impl ReplicationWorker {
             self.wal_cache.remove_cache(store_id);
             self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
         }
-        Ok(rotate)
+        Ok((rotate, wal_size))
     }
 
     // Fetch the complete WAL of the epoch.

@@ -222,3 +222,9 @@ impl WalCache {
         self.inner.contains_key(&store_id)
     }
 }
+
+#[derive(Debug)]
+pub(crate) enum UpdateWalResult {
+    Finished { wal_size: u64 },
+    NotFinished { wal_size: u64 },
+}
