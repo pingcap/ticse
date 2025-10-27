@@ -7,6 +7,7 @@ use online_config::OnlineConfig;
 use raftstore::{
     coprocessor,
     coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
+    store::config::SPLIT_REGION_MAX_KEYS_DEF,
 };
 use serde::{Deserialize, Serialize};
 use tikv_util::config::{ReadableDuration, ReadableSize};
@@ -54,7 +55,8 @@ pub struct Config {
     /// Similar to the max_leader_missing_duration, instead it will log warnings
     /// and try to alert monitoring systems, if there is any.
     pub abnormal_leader_missing_duration: ReadableDuration,
-    pub peer_stale_state_check_interval: ReadableDuration,
+    /// Interval to check peer states with ver low frequency.
+    pub peer_check_long_interval: ReadableDuration,
 
     pub leader_transfer_max_log_lag: u64,
 
@@ -72,8 +74,15 @@ pub struct Config {
     // gc will be forced trigger.
     pub raft_log_gc_size_limit: Option<ReadableSize>,
 
+    /// When mem-table is empty and applied to last index,
+    /// if no kv raft log entries exceeds this value, gc will be triggered.
+    pub raft_log_gc_no_kv_count: u64,
+
     // Interval (ms) to check region whether need to be split or not.
     pub split_region_check_tick_interval: ReadableDuration,
+
+    // Maximum number of split_keys in a split region request.
+    pub split_region_max_keys: usize,
 
     // Interval (ms) to check region whether need to switch mem-table or not.
     pub switch_mem_table_check_tick_interval: ReadableDuration,
@@ -146,14 +155,16 @@ impl Default for Config {
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
-            peer_stale_state_check_interval: ReadableDuration::minutes(5),
+            peer_check_long_interval: ReadableDuration::minutes(5),
             leader_transfer_max_log_lag: 512,
             raft_store_max_leader_lease: ReadableDuration::secs(9),
             renew_leader_lease_advance_duration: ReadableDuration::secs(0),
             allow_remove_leader: false,
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
+            raft_log_gc_no_kv_count: 4,
             split_region_check_tick_interval: ReadableDuration::secs(3),
+            split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             switch_mem_table_check_tick_interval: ReadableDuration::minutes(1),
             region_split_size: ReadableSize::mb(SPLIT_SIZE_MB),
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
@@ -212,6 +223,7 @@ impl Config {
             // The default old interval is too large, we only set if it's smaller for test.
             cfg.split_region_check_tick_interval = old.split_region_check_tick_interval;
         }
+        cfg.split_region_max_keys = old.split_region_max_keys;
         cfg.raft_election_timeout_ticks = old.raft_election_timeout_ticks;
         cfg.raft_min_election_timeout_ticks = old.raft_min_election_timeout_ticks;
         cfg.raft_max_election_timeout_ticks = old.raft_max_election_timeout_ticks;
@@ -226,12 +238,13 @@ impl Config {
         cfg.max_peer_down_duration = old.max_peer_down_duration;
         cfg.max_leader_missing_duration = old.max_leader_missing_duration;
         cfg.abnormal_leader_missing_duration = old.abnormal_leader_missing_duration;
-        cfg.peer_stale_state_check_interval = old.peer_stale_state_check_interval;
+        cfg.peer_check_long_interval = old.peer_long_check_interval;
         cfg.leader_transfer_max_log_lag = old.leader_transfer_max_log_lag;
         cfg.raft_log_gc_tick_interval = old.raft_log_gc_tick_interval;
         if old.raft_log_gc_size_limit.is_some() {
             cfg.raft_log_gc_size_limit = old.raft_log_gc_size_limit;
         }
+        cfg.raft_log_gc_no_kv_count = old.raft_log_gc_no_kv_count;
 
         if old.store_batch_system.max_batch_size.is_some() {
             cfg.store_max_batch_size = old.store_batch_system.max_batch_size();

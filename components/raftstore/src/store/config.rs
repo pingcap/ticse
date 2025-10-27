@@ -22,6 +22,8 @@ use time::Duration as TimeDuration;
 use super::worker::{RaftStoreBatchComponent, RefreshConfigTask};
 use crate::Result;
 
+pub const SPLIT_REGION_MAX_KEYS_DEF: usize = 1024;
+
 lazy_static! {
     pub static ref CONFIG_RAFTSTORE_GAUGE: prometheus::GaugeVec = register_gauge_vec!(
         "tikv_config_raftstore",
@@ -94,6 +96,8 @@ pub struct Config {
 
     // Interval (ms) to check region whether need to be split or not.
     pub split_region_check_tick_interval: ReadableDuration,
+    // Maximum number of split_keys in a split region request.
+    pub split_region_max_keys: usize,
     /// When size change of region exceed the diff since last check, it
     /// will be checked again whether it should be split.
     pub region_split_check_diff: Option<ReadableSize>,
@@ -130,6 +134,9 @@ pub struct Config {
     /// and try to alert monitoring systems, if there is any.
     pub abnormal_leader_missing_duration: ReadableDuration,
     pub peer_stale_state_check_interval: ReadableDuration,
+
+    /// Interval to check peer states with very low frequency, defaults to 5min.
+    pub peer_long_check_interval: ReadableDuration,
 
     #[online_config(hidden)]
     pub leader_transfer_max_log_lag: u64,
@@ -326,6 +333,10 @@ pub struct Config {
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
 
+    /// When mem-table is empty and applied to last index,
+    /// if no kv raft log entries exceeds this value, gc will be triggered.
+    pub raft_log_gc_no_kv_count: u64,
+
     /// The maximum batch size for raft worker.
     pub raft_worker_max_batch_size: ReadableSize,
 
@@ -360,11 +371,13 @@ impl Default for Config {
             raft_log_gc_threshold: 50,
             raft_log_gc_count_limit: None,
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
+            raft_log_gc_no_kv_count: 4,
             raft_log_reserve_max_ticks: 6,
             raft_engine_purge_interval: ReadableDuration::secs(10),
             raft_entry_cache_life_time: ReadableDuration::secs(30),
             raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
             split_region_check_tick_interval: ReadableDuration::secs(10),
+            split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             region_split_check_diff: None,
             region_compact_check_interval: ReadableDuration::minutes(5),
             region_compact_check_step: 100,
@@ -380,6 +393,7 @@ impl Default for Config {
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
             peer_stale_state_check_interval: ReadableDuration::minutes(5),
+            peer_long_check_interval: ReadableDuration::minutes(5),
             leader_transfer_max_log_lag: 512,
             snap_apply_batch_size: ReadableSize::mb(10),
             region_worker_tick_interval: if cfg!(feature = "test") {

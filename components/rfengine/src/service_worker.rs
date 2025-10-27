@@ -30,7 +30,7 @@ use crate::{
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     metrics::ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER,
-    write_batch::WriteBatch,
+    write_batch::{PeerBatch, WriteBatch},
     writer::WalWriter,
     BackupTask, DfsStatistic, Error,
 };
@@ -60,7 +60,7 @@ pub(crate) enum ServiceTask {
         cache_wb_for_compact: bool,
     },
     Write {
-        wb: crate::write_batch::WriteBatch,
+        wb: Arc<Vec<PeerBatch>>,
     },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
@@ -90,6 +90,7 @@ const ASYNC_WRITER_SYNC_SIZE: u64 = 256 * 1024;
 /// API, compaction and backup tasks.
 pub(crate) struct ServiceWorker {
     engine_id: Arc<AtomicU64>,
+    epoch_id: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
     compact_wb: Option<WriteBatch>,
     // number of pending WriteBatch cached for compaction.
@@ -153,6 +154,7 @@ impl ServiceWorker {
             handle: Some(handle),
         };
 
+        let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
         let dfs_worker_handle = if let Some(cfg) = lightweight_backup_config {
             let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
             let mut dfs_worker = ObjectStorageWorker::new(
@@ -162,6 +164,7 @@ impl ServiceWorker {
                 healthy.clone(),
                 dfs_worker_rx,
                 compact_worker_tx,
+                service_worker_epoch.clone(),
                 statistic.clone(),
             );
             let handle = std::thread::Builder::new()
@@ -177,6 +180,7 @@ impl ServiceWorker {
         };
         ServiceWorker {
             engine_id,
+            epoch_id: service_worker_epoch,
             async_wal_writer,
             compact_wb: None,
             pending_compact_wb_count,
@@ -201,7 +205,7 @@ impl ServiceWorker {
         while let Ok(task) = self.rx.recv() {
             match task {
                 ServiceTask::Write { wb } => {
-                    self.handle_write(wb);
+                    self.handle_write(wb.to_vec());
                 }
                 ServiceTask::Dump {
                     epoch_id,
@@ -240,7 +244,7 @@ impl ServiceWorker {
         self.engine_id.load(Ordering::SeqCst)
     }
 
-    fn handle_write(&mut self, wb: crate::write_batch::WriteBatch) {
+    fn handle_write(&mut self, wb: Vec<PeerBatch>) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
             let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb).unwrap();
@@ -266,7 +270,9 @@ impl ServiceWorker {
             }
         }
         if let Some(compact_wb) = &mut self.compact_wb {
-            compact_wb.merge_write_batch(wb);
+            for peer_batch in wb {
+                compact_wb.merge_peer(peer_batch);
+            }
         }
     }
 
@@ -349,6 +355,7 @@ impl ServiceWorker {
         if let Some(writer) = self.async_wal_writer.as_mut() {
             debug_assert_eq!(writer.epoch_id, epoch_id);
             let file_off = writer.file_off;
+            self.epoch_id.store(epoch_id + 1, Ordering::SeqCst);
             writer.rotate().unwrap();
             if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
                 // Send rotate task to object storage worker.
