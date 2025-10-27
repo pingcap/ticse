@@ -201,6 +201,9 @@ pub struct Config {
     #[online_config(skip)]
     pub store_io_notify_capacity: usize,
 
+    /// Whether to enable `hiberate` feature.
+    ///
+    ///  Not implemented in Next-Gen. Use `true` by default for compatibility.
     #[online_config(skip)]
     pub future_poll_size: usize,
     #[online_config(skip)]
@@ -406,7 +409,7 @@ impl Default for Config {
             raft_engine_purge_interval: ReadableDuration::secs(10),
             raft_entry_cache_life_time: ReadableDuration::secs(30),
             raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
-            split_region_check_tick_interval: ReadableDuration::secs(10),
+            split_region_check_tick_interval: ReadableDuration::secs(3),
             region_split_check_diff: None,
             region_compact_check_interval: ReadableDuration::minutes(5),
             region_compact_check_step: 100,
