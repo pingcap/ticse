@@ -201,16 +201,19 @@ pub mod root {
             pub len: u64,
             pub type_: root::DB::RawCppPtrType,
         }
-        #[repr(u8)]
+        #[repr(u16)]
         #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum HttpRequestStatus {
-            Ok = 0,
-            ErrorParam = 1,
+            Ok = 200,
+            BadRequest = 400,
+            NotFound = 404,
+            InternalError = 500,
         }
         #[repr(C)]
         #[derive(Debug)]
         pub struct HttpRequestRes {
             pub status: root::DB::HttpRequestStatus,
+            pub api_name: root::DB::CppStrWithView,
             pub res: root::DB::CppStrWithView,
         }
         #[repr(C)]
@@ -846,7 +849,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 366637215609996344;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 1971715922147252287;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
