@@ -1216,12 +1216,14 @@ impl ServerCluster {
         use rand::prelude::*;
         let factor = *[0, 4, 32, 128].choose(&mut thread_rng()).unwrap();
         (factor > 0).then(|| {
+            // Ignore the "cache_for_decompressed_wal_chunks" for simplicity.
             let wal_chunk_size = self
                 .get_any_node_config()
                 .unwrap()
                 .rfengine
                 .wal_chunk_target_file_size
-                .0;
+                .0
+                / 3;
             ObjectCache::new(wal_chunk_size * factor, wal_chunk_size)
         })
     }

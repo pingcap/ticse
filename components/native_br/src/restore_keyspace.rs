@@ -792,6 +792,7 @@ impl BackupCluster {
             } else {
                 None
             };
+            let restore_conf_cp = restore_conf.clone();
             let object_cache = object_cache.clone();
             std::thread::spawn(move || {
                 let res = BackupCluster::setup_raft_engine(
@@ -805,7 +806,7 @@ impl BackupCluster {
                     fetch_wal_timeout,
                     archiving,
                     archive_store_meta,
-                    restore_conf.lower_memory,
+                    &restore_conf_cp,
                     object_cache,
                 );
                 if let Err(err) = &res {
@@ -877,7 +878,7 @@ impl BackupCluster {
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
-        lower_memory: bool,
+        restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
     ) -> Result<RfEngine> {
         let object_cache_no_hook: Option<ObjectCacheWithHook> = object_cache.map(Into::into);
@@ -906,17 +907,22 @@ impl BackupCluster {
 
         // When archiving, the dfs should have complete wal chunks.
         let complete_wal_chunks = archiving;
-        let cache_dir = if lower_memory {
+        let cache_dir = if restore_conf.lower_memory {
             let dir = Path::new(&conf.storage.data_dir).join("cache");
             box_try!(fs::create_dir_all(&dir));
             Some(dir)
         } else {
             None
         };
-        let wal_chunks_cache = object_cache_no_hook.map(|cache| {
-            let hook = |chunk| convert_to_decompressed_wal_chunk(chunk).map_err(|e| e.to_string());
-            cache.with_hook(Arc::new(hook))
-        });
+        let wal_chunks_cache = if restore_conf.cache_for_decompressed_wal_chunks {
+            object_cache_no_hook.map(|cache| {
+                let hook =
+                    |chunk| convert_to_decompressed_wal_chunk(chunk).map_err(|e| e.to_string());
+                cache.with_hook(Arc::new(hook))
+            })
+        } else {
+            object_cache_no_hook
+        };
         let ctx = ReplayWalLogsContext {
             pd_client,
             dfs,
@@ -962,7 +968,7 @@ impl BackupCluster {
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
-        low_memory: bool,
+        restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
     ) -> Result<RfEngine> {
         if cluster_backup.is_lightweight {
@@ -977,7 +983,7 @@ impl BackupCluster {
                 fetch_wal_timeout,
                 archiving,
                 archive_store_meta,
-                low_memory,
+                restore_conf,
                 object_cache,
             )
         } else {
