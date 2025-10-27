@@ -22,10 +22,13 @@ use tikv_util::{
 use tokio::task::JoinHandle;
 
 use crate::{
-    compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
-    last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
+    compact_worker::CompactTask,
+    compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
+    manifest::Manifest,
+    metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
     parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
-    writer::EPOCH_ROTATE_LEN, Error, Result,
+    writer::EPOCH_ROTATE_LEN,
+    Error, Result,
 };
 
 #[derive(Default)]
@@ -540,8 +543,6 @@ impl ObjectStorageWorker {
     }
 
     fn next_chunk(&mut self, rotate: bool) -> Result<()> {
-        self.gc_finished_uploads();
-
         let store_id = self.get_engine_id();
         let file_key = if rotate {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
@@ -562,6 +563,7 @@ impl ObjectStorageWorker {
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
         let stat = Arc::clone(&self.statistic);
+        metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
         let handle = {
             let file_key = file_key.clone();
             self.s3fs.get_runtime().spawn_blocking(move || {
@@ -573,6 +575,7 @@ impl ObjectStorageWorker {
                 stat.request_count.fetch_add(1, Ordering::SeqCst);
                 stat.uploaded_bytes
                     .fetch_add(length as u64, Ordering::SeqCst);
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
                 drop(acquired);
             })
         };
@@ -583,6 +586,7 @@ impl ObjectStorageWorker {
             join_handle: handle,
         };
         self.background_uploads.push(bg_upload);
+        self.gc_finished_uploads();
         Ok(())
     }
 
