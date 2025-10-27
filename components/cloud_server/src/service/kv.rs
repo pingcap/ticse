@@ -1500,7 +1500,7 @@ fn future_get<L: LockManager, F: KvFormat>(
         req.get_version().into(),
     );
 
-    TrackedFuture::new(async move {
+    async move {
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
@@ -1522,7 +1522,7 @@ fn future_get<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    })
+    }
     .boxed()
 }
 

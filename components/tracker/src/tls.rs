@@ -2,7 +2,6 @@
 
 use std::{
     cell::Cell,
-    fmt::Write,
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -35,13 +34,7 @@ impl Value for TraceId {
         serializer: &mut dyn Serializer,
     ) -> slog::Result {
         match &self.0 {
-            Some(arc) => {
-                let mut hex = String::with_capacity(arc.len() * 2);
-                for b in arc.iter() {
-                    let _ = write!(&mut hex, "{:02x}", b);
-                }
-                serializer.emit_str(key, &hex)
-            }
+            Some(arc) => serializer.emit_str(key, &hex::encode(arc)),
             None => serializer.emit_str(key, "None"),
         }
     }
