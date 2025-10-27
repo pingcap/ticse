@@ -198,8 +198,8 @@ impl RaftWorker {
                 store_fsm,
                 batch_msg_count: 0,
                 max_batch_msg_limit,
-                max_batch_msg_size: max_batch_msg_limit * 1024, /* Max size of each message
-                                                                 * should <= 1kb */
+                max_batch_msg_size: max_batch_msg_limit * 1024, /* Use 1 KB as the approximate
+                                                                 * per-message size */
                 aux_task_senders: vec![],
                 aux_res_receivers: vec![],
                 sent_aux_task: vec![],
