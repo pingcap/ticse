@@ -1004,8 +1004,6 @@ pub struct NativeBrConfig {
     /// restore.
     pub restore_tolerate_err: bool,
 
-    pub restore_concurrency_per_core: f64,
-
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
 }
@@ -1029,7 +1027,6 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
-            restore_concurrency_per_core: 1.0,
             lower_memory: false,
         }
     }
