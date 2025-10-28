@@ -46,7 +46,9 @@ use native_br::{
 use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfengine::{iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, TRUNCATE_ALL_INDEX};
+use rfengine::{
+    iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, KV_ENGINE_META_KEY, TRUNCATE_ALL_INDEX,
+};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
     store::{
@@ -1034,27 +1036,39 @@ impl MergedEngine {
                     debug!("{} update_wal: truncate all", tag; "origin" => %origin_tag);
                     continue;
                 }
-                if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
-                    progress
-                        .origin_commit_indexes
-                        .insert(store_id, raft_state.get_commit());
-                    if raft_state.get_commit() > progress.commit_index {
-                        progress.commit_index = raft_state.get_commit();
-                        debug!(
-                            "{} update_wal: advance commit index {}",
-                            tag, progress.commit_index; "origin" => %origin_tag);
-                    }
-                }
-                if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
-                    if progress.truncated_index < truncated_idx
-                        && truncated_idx != TRUNCATE_ALL_INDEX
-                    {
-                        progress.truncated_index = truncated_idx;
-                        if let Some(origin_commit) = progress.origin_commit_indexes.get(&store_id) {
-                            progress.commit_index_for_truncated = *origin_commit;
+                let is_restore_snapshot =
+                    if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
+                        let origin_commit = raft_state.get_commit();
+                        progress
+                            .origin_commit_indexes
+                            .insert(store_id, origin_commit);
+                        if origin_commit > progress.commit_index {
+                            progress.commit_index = origin_commit;
+                            debug!(
+                                "{} update_wal: advance commit index {}",
+                                tag, progress.commit_index; "origin" => %origin_tag);
                         }
-                        debug!("{} update_wal: set truncated index {}", tag, truncated_idx;
-                            "origin" => %origin_tag, "commit_for_truncated" => progress.commit_index_for_truncated);
+                        is_wb_for_restore_snapshot(tag, &origin_wb, peer_id, origin_commit)
+                    } else {
+                        false
+                    };
+                if !is_restore_snapshot {
+                    // Ignore the truncated index of peers just restored from snapshot.
+                    // As we don't handle restore snapshot, the logs before this truncated index may
+                    // not be persisted.
+                    if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
+                        if progress.truncated_index < truncated_idx
+                            && truncated_idx != TRUNCATE_ALL_INDEX
+                        {
+                            progress.truncated_index = truncated_idx;
+                            if let Some(origin_commit) =
+                                progress.origin_commit_indexes.get(&store_id)
+                            {
+                                progress.commit_index_for_truncated = *origin_commit;
+                            }
+                            debug!("{} update_wal: set truncated index {}", tag, truncated_idx;
+                                "origin" => %origin_tag, "commit_for_truncated" => progress.commit_index_for_truncated);
+                        }
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
@@ -1845,4 +1859,31 @@ pub fn peer_is_skippable(region_local_state: &RegionLocalState) -> bool {
     // keyspace.
     region_local_state.state == PeerState::Tombstone
         || !is_region_initialized(region_local_state.get_region())
+}
+
+// Ref: `PeerStorage::restore_snapshot`.
+fn is_wb_for_restore_snapshot(
+    tag: ShardTag,
+    wb: &rfengine::WriteBatch,
+    peer_id: u64,
+    commit_index: u64,
+) -> bool {
+    if let Some(shard_meta_bin) = wb.get_state(peer_id, KV_ENGINE_META_KEY) {
+        // `KV_ENGINE_META_DIFF_KEY` & `KV_ENGINE_META_SNAP_DIFF_KEY` are not checked as
+        // there would be other writes in the batch.
+        let mut cs = kvenginepb::ChangeSet::default();
+        if let Err(err) = cs.merge_from_bytes(&shard_meta_bin) {
+            warn!("unmarshal shard meta failed: {:?}", err);
+            debug_assert!(false);
+            return false;
+        }
+        let origin_tag = ShardTag::new(tag.engine_id, IdVer::new(cs.shard_id, cs.shard_ver));
+        let ok = cs.sequence > commit_index;
+        if ok {
+            debug!("{} is_wb_for_restore_snapshot: {}", tag, ok;
+                "origin" => %origin_tag, "seq" => cs.sequence, "commit" => commit_index);
+        }
+        return ok;
+    }
+    false
 }
