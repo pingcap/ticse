@@ -14,7 +14,7 @@ use k8s_openapi::{
 use kube::{api::PostParams, Api};
 use pd_client::PdClient;
 use security::SecurityConfig;
-use tikv_util::{info, warn};
+use tikv_util::{box_try, info, warn};
 
 use crate::{
     bootstrap, util::new_keyspace_pd_client, Error, KeyspaceService, KeyspaceStates,
@@ -74,17 +74,22 @@ impl KeyspaceService for KeyspaceKubeService {
     }
     async fn start(&mut self) -> Result<()> {
         let api = &self.kube_api;
-        api.create_pd(&self.scheme, self.keyspace_id).await?;
-        let pd_url = self.task_states.pd_url.clone();
-        let pd_client = new_keyspace_pd_client(pd_url, &self.sec_conf).await;
-        bootstrap(
-            pd_client.clone(),
-            self.conf.merged_engine.merged_store_id,
-            self.conf.advertise_addr.clone(),
-        )
-        .await?;
-        self.pd_client = Some(pd_client);
-        api.create_cdc(&self.scheme, self.keyspace_id).await?;
+        let start_pd = async {
+            api.create_pd(&self.scheme, self.keyspace_id).await?;
+            let pd_url = self.task_states.pd_url.clone();
+            let pd_client = new_keyspace_pd_client(pd_url, &self.sec_conf).await;
+            bootstrap(
+                pd_client.clone(),
+                self.conf.merged_engine.merged_store_id,
+                self.conf.advertise_addr.clone(),
+            )
+            .await?;
+            Ok::<_, Error>(pd_client)
+        };
+        let start_cdc = async { api.create_cdc(&self.scheme, self.keyspace_id).await };
+        let (res_pd, res_cdc) = futures::join!(start_pd, start_cdc);
+        self.pd_client = Some(box_try!(res_pd));
+        let _ = box_try!(res_cdc);
         Ok(())
     }
 
