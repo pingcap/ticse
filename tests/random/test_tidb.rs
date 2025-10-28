@@ -1061,7 +1061,7 @@ pub(crate) struct Switches {
     pub rfengine_target_file_size: ReadableSize,
     pub enable_oss_chaos: bool,
     pub enable_columnar_normal_workload: bool,
-    pub enable_columanr_dynamic_workload: bool,
+    pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
 }
 
@@ -1094,7 +1094,7 @@ impl Switches {
         let rfengine_target_file_size = ReadableSize::mb(8);
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
         let enable_columnar_normal_workload = env_switch("ENABLE_COLUMNAR_NORMAL_WORKLOAD");
-        let enable_columanr_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
+        let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
 
         Self {
@@ -1119,7 +1119,7 @@ impl Switches {
             rfengine_target_file_size,
             enable_oss_chaos,
             enable_columnar_normal_workload,
-            enable_columanr_dynamic_workload,
+            enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
         }
     }

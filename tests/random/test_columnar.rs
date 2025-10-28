@@ -227,7 +227,7 @@ pub(crate) async fn run_columnar_workload(
         }));
     }
 
-    if switches.enable_columanr_dynamic_workload {
+    if switches.enable_columnar_dynamic_workload {
         info!("run_columnar_workload, run dynamic column management workload");
         let pool_copy = pool.clone();
         let running_copy = running.clone();
