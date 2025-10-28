@@ -27,7 +27,7 @@ use crate::{
     compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
-    parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
+    wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
     writer::EPOCH_ROTATE_LEN,
     Error, Result, WalChunkMeta,
 };
