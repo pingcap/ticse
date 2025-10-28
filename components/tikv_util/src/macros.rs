@@ -199,7 +199,7 @@ macro_rules! txn_debug {
 macro_rules! shutdown_runtimes {
     ($($rt:expr),+ $(,)?) => {
         $(
-            if let Some(rt) = ::std::sync::Arc::into_inner($rt) {
+            if let Some(rt) = std::sync::Arc::into_inner($rt) {
                 rt.shutdown_background();
             }
         )+
