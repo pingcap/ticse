@@ -556,9 +556,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 let mut not_leader_err = kvproto::errorpb::Error::default();
                 not_leader_err.mut_not_leader().set_region_id(region_id);
                 if let Some(leader) = leader {
-                    let mut peer = metapb::Peer::default();
-                    peer.set_id(leader);
-                    not_leader_err.mut_not_leader().set_leader(peer);
+                    not_leader_err.mut_not_leader().set_leader(leader);
                 }
                 callback.execute(ProcessResult::Failed {
                     err: StorageError::from(StorageErrorInner::Kv(kv::Error::from(
@@ -577,7 +575,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
     }
 
-    fn check_leader(&self, region_id: u64) -> Option<u64> {
+    fn check_leader(&self, region_id: u64) -> Option<metapb::Peer> {
         if let Some(router) = self.inner.router.as_ref() {
             let (cb, fut) = paired_future_callback();
             let callback = Callback::Read(Box::new(move |res| {
@@ -602,8 +600,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
             if let Some(mut res) = res {
                 let mut err = res.response.take_header().take_error();
-                if err.has_not_leader() {
-                    return Some(err.take_not_leader().get_leader().get_id());
+                if err.has_not_leader() && err.get_not_leader().has_leader() {
+                    return Some(err.take_not_leader().take_leader());
                 }
             }
         }
