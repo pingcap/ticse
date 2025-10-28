@@ -129,7 +129,7 @@ impl Default for MergedEngineConfig {
             mem_table_size: ReadableSize::mb(128),
             raft_write_batch_size: ReadableSize::mb(4),
             force_ia: true,
-            get_latest_backup_timeout: ReadableDuration::secs(300),
+            get_latest_backup_timeout: ReadableDuration::minutes(30),
         }
     }
 }
