@@ -67,7 +67,10 @@ use crate::{
         build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc,
         send_request_to_store, DISPATCH_CDC_TIMEOUT,
     },
-    wal::{StoreWalProgresses, UpdateWalResult, WalCache, WalProgressFetcher, WalProgressTargets},
+    wal::{
+        StoreTargetAndLog, StoreWalProgresses, UpdateWalResult, WalCache, WalProgressFetcher,
+        WalProgressTargets,
+    },
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
     ReplicationService, ReplicationWorkerConfig, Result,
 };
@@ -1139,7 +1142,10 @@ impl ReplicationWorker {
         let mut total_wal_size = 0;
         let mut finished = true;
         let mut errors = vec![];
-        for (&store_id, &target) in targets {
+        let targets_and_lags = self.get_decreasing_stores_lag(targets);
+        for (store_id, target_and_lag) in targets_and_lags {
+            debug!("update_store_wal"; "store" => store_id, "lag" => ?target_and_lag);
+            let target = target_and_lag.target;
             let Some(target) = target else {
                 errors.push(box_err!("target store not ready: {}", store_id));
                 continue;
@@ -1177,9 +1183,36 @@ impl ReplicationWorker {
         Err(errors.pop().unwrap())
     }
 
-    // fn get_stores_lag(&self, targets: &StoreWalProgresses) {
-    //
-    // }
+    fn get_decreasing_stores_lag(
+        &mut self,
+        targets: &StoreWalProgresses,
+    ) -> Vec<(
+        u64, // store_id
+        StoreTargetAndLog,
+    )> {
+        let mut lags = vec![];
+        for (store_id, target) in targets {
+            let target_and_lag = if let Some(target) = target {
+                let current = self.merged_engine.get_or_insert_store_progress(*store_id);
+                let epoch_lag = target.epoch.saturating_sub(current.epoch);
+                let offset_lag = target.offset as i64 - current.offset as i64;
+                StoreTargetAndLog {
+                    target: Some(*target),
+                    epoch_lag,
+                    offset_lag,
+                }
+            } else {
+                StoreTargetAndLog {
+                    target: None,
+                    epoch_lag: 0,
+                    offset_lag: 0,
+                }
+            };
+            lags.push((*store_id, target_and_lag))
+        }
+        lags.sort_by(|m, n| m.1.compare(&n.1).reverse());
+        lags
+    }
 
     fn update_store_wal(
         &mut self,

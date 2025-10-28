@@ -158,6 +158,7 @@ fn test_random_replication() {
     rep_config.override_from_env();
     rep_config.enabled = true;
     rep_config.tolerate_store_err = false;
+    // rep_config.update_stores_wal_size_limit = u64::MAX.into();
     rep_config.update_stores_wal_size_limit =
         (rfengine_wal_target_size * NODES_COUNT as u64).into();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();

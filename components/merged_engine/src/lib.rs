@@ -142,6 +142,10 @@ pub struct RegionProgress {
     pub synced_index: u64,
     pub commit_index: u64,
     pub truncated_index: u64,
+
+    pub commit_index_for_truncated: u64,
+    // The original commit index sync from upstream.
+    pub origin_commit_indexes: HashMap<u64 /* store_id */, u64 /* commit_index */>,
 }
 
 impl fmt::Debug for RegionProgress {
@@ -155,6 +159,8 @@ impl fmt::Debug for RegionProgress {
             .field("synced", &self.synced_index)
             .field("commit", &self.commit_index)
             .field("truncated", &self.truncated_index)
+            .field("commit_for_truncated", &self.commit_index_for_truncated)
+            .field("origin_commits", &self.origin_commit_indexes)
             .finish()
     }
 }
@@ -168,6 +174,8 @@ impl RegionProgress {
             synced_index: 0,
             commit_index: 0,
             truncated_index: 0,
+            commit_index_for_truncated: 0,
+            origin_commit_indexes: HashMap::default(),
         }
     }
 
@@ -197,6 +205,19 @@ impl RegionProgress {
             }
         }
         self.entries.insert(log_index, or_insert());
+    }
+
+    pub fn is_synced(&self) -> bool {
+        debug_assert!(
+            self.synced_index <= self.commit_index,
+            "unexpected progress: {:?}",
+            self
+        );
+        self.synced_index >= self.commit_index
+    }
+
+    pub fn is_synced_for_truncate(&self) -> bool {
+        self.synced_index >= self.commit_index_for_truncated
     }
 }
 
@@ -616,7 +637,8 @@ impl MergedEngine {
 
                 // Committed entries will be replayed right away during the recovery process
                 // below.
-                let commit = raft_state.get_commit().max(region_progress.commit_index);
+                let origin_commit = raft_state.get_commit();
+                let commit = origin_commit.max(region_progress.commit_index);
                 if merged_commit_index >= commit {
                     continue;
                 }
@@ -657,6 +679,7 @@ impl MergedEngine {
                     region_progress.commit_index = commit;
                     region_progress.synced_index = preprocess_index;
                     region_progress.truncated_index = origin_truncated_index;
+                    region_progress.commit_index_for_truncated = origin_commit;
                 }
 
                 // merge raft logs
@@ -763,6 +786,7 @@ impl MergedEngine {
             region_progress.truncated_index = merged_raft
                 .get_truncated_index(region_id)
                 .unwrap_or(RAFT_INIT_LOG_INDEX);
+            region_progress.commit_index_for_truncated = raft_state.get_commit();
             if let Some(entries) = uncommitted_entries.get_region_entries(region_id) {
                 region_progress.entries = entries.clone();
             }
@@ -910,13 +934,9 @@ impl MergedEngine {
     }
 
     pub fn region_is_synced(&self, region_id: u64) -> Option<bool> {
-        let progress = self.region_progresses.get(&region_id)?;
-        debug_assert!(
-            progress.synced_index <= progress.commit_index,
-            "unexpected progress: {:?}",
-            progress
-        );
-        Some(progress.synced_index >= progress.commit_index)
+        self.region_progresses
+            .get(&region_id)
+            .map(|x| x.is_synced())
     }
 
     pub fn get_store_progress(&self, store_id: u64) -> Option<StoreProgress> {
@@ -1014,19 +1034,27 @@ impl MergedEngine {
                     debug!("{} update_wal: truncate all", tag; "origin" => %origin_tag);
                     continue;
                 }
-                if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
-                    if progress.truncated_index < truncated_idx
-                        && truncated_idx != TRUNCATE_ALL_INDEX
-                    {
-                        progress.truncated_index = truncated_idx;
-                    }
-                }
                 if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
+                    progress
+                        .origin_commit_indexes
+                        .insert(store_id, raft_state.get_commit());
                     if raft_state.get_commit() > progress.commit_index {
                         progress.commit_index = raft_state.get_commit();
                         debug!(
                             "{} update_wal: advance commit index {}",
                             tag, progress.commit_index; "origin" => %origin_tag);
+                    }
+                }
+                if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
+                    if progress.truncated_index < truncated_idx
+                        && truncated_idx != TRUNCATE_ALL_INDEX
+                    {
+                        progress.truncated_index = truncated_idx;
+                        if let Some(origin_commit) = progress.origin_commit_indexes.get(&store_id) {
+                            progress.commit_index_for_truncated = *origin_commit;
+                        }
+                        debug!("{} update_wal: set truncated index {}", tag, truncated_idx;
+                            "origin" => %origin_tag, "commit_for_truncated" => progress.commit_index_for_truncated);
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
@@ -1130,6 +1158,7 @@ impl MergedEngine {
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
         let mut finished_regions = HashSet::default();
+        let mut postponed_regions = HashSet::default();
         while let Some(updated_region) = update_queue.pop_front() {
             try_force_stop_err!(self);
             tikv_util::set_current_region(updated_region);
@@ -1144,7 +1173,16 @@ impl MergedEngine {
                     finished_regions.insert(updated_region);
                 }
                 SyncRegionResult::Postponed => {
-                    update_queue.push_back(updated_region);
+                    if !postponed_regions.contains(&updated_region) {
+                        postponed_regions.insert(updated_region);
+                        update_queue.push_back(updated_region);
+                    } else {
+                        debug!(
+                            "{}:{} sync_merged: region postponed to next round",
+                            merged_store_id, updated_region
+                        );
+                        self.updated_regions.insert(updated_region);
+                    }
                 }
                 SyncRegionResult::Resume => {
                     update_queue.push_front(updated_region);
@@ -1369,8 +1407,14 @@ impl MergedEngine {
             // Skip truncating region with dependents. The parent region may need the old
             // raft logs on recover.
             let truncated_index = cmp::min(progress.truncated_index, synced_index);
-            let truncate_raft_log =
-                self.truncate_region_raft_log(region_id, truncated_index, raft_wb);
+            let is_synced_for_truncate = progress.is_synced_for_truncate();
+            let truncate_raft_log = self.truncate_region_raft_log(
+                tag,
+                region_id,
+                truncated_index,
+                is_synced_for_truncate,
+                raft_wb,
+            );
 
             debug!(
                 "{} update_progress_and_truncate: truncate entries <= {}, raft log <= {:?}",
@@ -1381,25 +1425,38 @@ impl MergedEngine {
 
     fn truncate_region_raft_log(
         &mut self,
+        tag: ShardTag,
         region_id: u64,
-        truncated_index: u64,
+        mut truncated_index: u64,
+        is_synced_for_truncate: bool,
         raft_wb: &mut WriteBatch,
     ) -> Option<u64> {
-        // Skip truncate region with dependents and parent. The parent region may need
-        // the old raft logs on recover.
-        if self.raft.has_dependents(region_id)
-            || truncated_index <= self.raft.get_truncated_index(region_id).unwrap()
-        {
+        // Skip truncate region with dependents. The parent region may need the old raft
+        // logs on recover.
+        if self.raft.has_dependents(region_id) {
             return None;
         }
-        let shard_meta = self.preprocessors.get_mut(&region_id)?.mut_shard_meta()?;
-        if shard_meta.parent.is_some() {
+        let rf_truncated_index = self.raft.get_truncated_index(region_id)?;
+        if truncated_index <= rf_truncated_index {
             return None;
         }
 
-        if shard_meta.data_sequence < truncated_index {
+        let shard_meta = self.preprocessors.get_mut(&region_id)?.mut_shard_meta()?;
+        // Advance `data_sequence` only when region is synced for truncate.
+        // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3793
+        if is_synced_for_truncate && shard_meta.data_sequence < truncated_index {
             shard_meta.data_sequence = truncated_index;
+            debug!(
+                "{} truncate_region_raft_log: advance data_sequence: {}",
+                tag, shard_meta.data_sequence
+            );
             write_engine_meta(raft_wb, region_id, shard_meta);
+        }
+
+        let persisted_index = shard_meta.data_persisted_log_index();
+        truncated_index = cmp::min(truncated_index, persisted_index);
+        if truncated_index <= rf_truncated_index {
+            return None;
         }
         raft_wb.truncate_raft_log(region_id, region_id, truncated_index);
         Some(truncated_index)
