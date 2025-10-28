@@ -32,7 +32,7 @@ use rfstore::{
         load_last_raft_state, load_raft_truncated_state, prepare_bootstrap_cluster,
         state::{RaftApplyState, RaftState, RaftTruncatedState},
         transport::CasualRouter,
-        Callback, CasualMessage, Engines, RaftBatchSystem, StoreMeta, WriteResponse,
+        Callback, CasualMessage, Engines, RaftBatchSystem, StoreMeta, StoreMsg, WriteResponse,
         INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, PENDING_MSG_CAP,
     },
     Error, Result,
@@ -263,10 +263,7 @@ impl<T: Simulator> Cluster<T> {
             // let key_mgr = self.key_managers.last().unwrap().clone();
 
             // Initialize raftstore channels.
-            let mut rfstore_conf =
-                rfstore::store::Config::from_old(&self.cfg.raft_store, &self.cfg.coprocessor);
-            rfstore_conf.enable_inner_key_offset = self.cfg.enable_inner_key_offset;
-            let system = RaftBatchSystem::new(&engines, &rfstore_conf);
+            let system = RaftBatchSystem::new(&engines, &self.cfg.raft_store);
             let router = system.router();
 
             let store_meta = StoreMeta::new(PENDING_MSG_CAP);
@@ -342,10 +339,7 @@ impl<T: Simulator> Cluster<T> {
         // let key_mgr = self.key_managers_map[&node_id].clone();
 
         // Initialize raftstore channels.
-        let mut rfstore_conf =
-            rfstore::store::Config::from_old(&self.cfg.raft_store, &self.cfg.coprocessor);
-        rfstore_conf.enable_inner_key_offset = self.cfg.enable_inner_key_offset;
-        let system = RaftBatchSystem::new(&engines, &rfstore_conf);
+        let system = RaftBatchSystem::new(&engines, &self.cfg.raft_store);
         let router = system.router();
 
         let mut cfg = self.cfg.clone();
@@ -1672,10 +1666,9 @@ impl<T: Simulator> Cluster<T> {
         );
     }
 
-    pub fn must_send_store_heartbeat(&self, _node_id: u64) {
-        unimplemented!()
-        // let router = self.sim.rl().get_router(node_id).unwrap();
-        // router.send_store_msg(StoreMsg::Tick(StoreTick::PdStoreHeartbeat));
+    pub fn must_send_store_heartbeat(&self, node_id: u64) {
+        let router = self.sim.rl().get_router(node_id).unwrap();
+        router.send_store_msg(StoreMsg::PdStoreHeartbeatTick);
     }
 
     pub fn gc_peer(&mut self, region_id: u64, node_id: u64, peer: metapb::Peer) {
