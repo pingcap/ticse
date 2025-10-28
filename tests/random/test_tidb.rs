@@ -420,7 +420,6 @@ pub(crate) fn generate_update_conf_fn<'a>(
             ..Default::default()
         };
         conf.enable_ia();
-        conf.kvengine.gc_lock_extra_cf = switches.gc_lock_extra_cf;
 
         conf.storage.flow_control.enable = true;
         conf.storage.flow_control.min_region_speed_limit = ReadableSize(16);
