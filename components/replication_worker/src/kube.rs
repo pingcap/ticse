@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use k8s_openapi::{
     api::{
         apps::v1::StatefulSet,
-        core::v1::{PersistentVolumeClaim, Service, ServicePort, ServiceSpec},
+        core::v1::{EnvVar, PersistentVolumeClaim, Service, ServicePort, ServiceSpec},
     },
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
     Metadata,
@@ -23,6 +23,9 @@ use crate::{
 
 pub(crate) const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 const K8S_ANNOTATION_KEYSPACE_ID: &str = "serverless.tidbcloud.com/keyspace-id";
+
+const ENV_REP_PD_STS_NAME: &str = "REP_PD_STS_NAME";
+const ENV_REP_CDC_STS_NAME: &str = "REP_CDC_STS_NAME";
 
 pub(crate) const PD_PORT: i32 = 2379;
 pub(crate) const CDC_PORT: i32 = 8300;
@@ -160,11 +163,23 @@ impl KubeApi {
         Self::patch_annotations(metadata, keyspace_id);
         let pod_spec = spec.template.spec.as_mut().unwrap();
         let container = pod_spec.containers.first_mut().unwrap();
+
+        let envs = container.env.get_or_insert_default();
+        envs.push(EnvVar {
+            name: ENV_REP_PD_STS_NAME.into(),
+            value: Some(pd_sts_name.clone()),
+            ..Default::default()
+        });
+
+        // For backward compatibility. TODO: remove after deployment upgrade.
         let command = container.command.as_mut().unwrap();
-        let pd_client_url = self.compose_url(scheme, &pd_sts_name, PD_PORT);
-        let pd_peer_url = self.compose_url(scheme, &pd_sts_name, PD_PORT + 1);
-        command.push(format!("--advertise-client-urls={}", pd_client_url));
-        command.push(format!("--advertise-peer-urls={}", pd_peer_url));
+        if command.first().is_some_and(|x| !x.contains("/bin/sh")) {
+            let pd_client_url = self.compose_url(scheme, &pd_sts_name, PD_PORT);
+            let pd_peer_url = self.compose_url(scheme, &pd_sts_name, PD_PORT + 1);
+            command.push(format!("--advertise-client-urls={}", pd_client_url));
+            command.push(format!("--advertise-peer-urls={}", pd_peer_url));
+        }
+
         match self.sts_api.create(&Default::default(), &pd_sts).await {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -194,17 +209,34 @@ impl KubeApi {
         Self::patch_annotations(metadata, keyspace_id);
         let pod_spec = spec.template.spec.as_mut().unwrap();
         let container = pod_spec.containers.first_mut().unwrap();
-        let command = container.command.as_mut().unwrap();
         let pd_sts_name = self.pd_sts_name(keyspace_id);
-        command.push(format!("--addr={}", self.compose_listen_addr(CDC_PORT)));
-        command.push(format!(
-            "--advertise-addr={}",
-            self.compose_svc_addr(&cdc_sts_name, CDC_PORT)
-        ));
-        command.push(format!(
-            "--pd={}",
-            self.compose_url(scheme, &pd_sts_name, PD_PORT)
-        ));
+
+        // For backward compatibility. TODO: remove after deployment upgrade.
+        let command = container.command.as_mut().unwrap();
+        if command.first().is_some_and(|x| !x.contains("/bin/sh")) {
+            command.push(format!("--addr={}", self.compose_listen_addr(CDC_PORT)));
+            command.push(format!(
+                "--advertise-addr={}",
+                self.compose_svc_addr(&cdc_sts_name, CDC_PORT)
+            ));
+            command.push(format!(
+                "--pd={}",
+                self.compose_url(scheme, &pd_sts_name, PD_PORT)
+            ));
+        }
+
+        let envs = container.env.get_or_insert_default();
+        envs.push(EnvVar {
+            name: ENV_REP_PD_STS_NAME.into(),
+            value: Some(pd_sts_name),
+            ..Default::default()
+        });
+        envs.push(EnvVar {
+            name: ENV_REP_CDC_STS_NAME.into(),
+            value: Some(cdc_sts_name),
+            ..Default::default()
+        });
+
         match self.sts_api.create(&Default::default(), &cdc_sts).await {
             Ok(_) => Ok(()),
             Err(e) => {
