@@ -11,7 +11,7 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -42,6 +42,7 @@ pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
 pub const STORAGE_CLASS_INTELLIGENT_TIERING: &str = "INTELLIGENT_TIERING";
 pub const STORAGE_CLASS_STANDARD: &str = "STANDARD";
 pub const STORAGE_CLASS_STANDARD_IA: &str = "STANDARD_IA";
+pub const STORAGE_CLASS_GLACIER: &str = "GLACIER";
 pub const STORAGE_CLASS_GLACIER_IR: &str = "GLACIER_IR";
 
 const AWS_DOMAIN_STRING: &str = "amazonaws";
@@ -251,6 +252,10 @@ impl S3FsCore {
 
     pub fn is_on_aws(&self) -> bool {
         self.hostname.contains(AWS_DOMAIN_STRING)
+    }
+
+    pub fn is_on_aliyun(&self) -> bool {
+        self.hostname.contains(aliyun::DOMAIN_STRING)
     }
 
     // parse the sst file's suffix with format {idx}/{file_id}.sst
@@ -569,19 +574,23 @@ impl S3FsCore {
     }
 
     async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
-        let mut writer = BytesMut::new().writer();
-        self.read_body_to_writer(resp, &mut writer).await?;
+        let (writer, _) = self
+            .read_body_to_writer(resp, &|| Ok(BytesMut::new().writer()))
+            .await?;
         Ok(writer.into_inner().freeze())
     }
 
-    async fn read_body_to_writer<W>(
+    async fn read_body_to_writer<'a, W, F>(
         &self,
         resp: &mut Response,
-        writer: &mut W,
-    ) -> Result<u64 /* read_len */, HttpDispatchError>
+        build_writer: &'a F,
+    ) -> Result<(W, u64 /* read_len */), HttpDispatchError>
     where
         W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
     {
+        let mut writer =
+            build_writer().map_err(|e| HttpDispatchError::new(format!("build_writer: {:?}", e)))?;
         // Some interfaces may not return Content-Length header, e.g. ListObjects.
         let cap = resp
             .headers
@@ -608,7 +617,7 @@ impl S3FsCore {
                 "content_length" => cap, "read_len" => read_len);
             debug_assert!(false);
         }
-        Ok(read_len)
+        Ok((writer, read_len))
     }
 
     pub async fn get_object(
@@ -617,21 +626,38 @@ impl S3FsCore {
         file_name: String,
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
-        let mut writer = BytesMut::new().writer();
-        self.get_object_to_writer(key, file_name, opts, &mut writer)
+        let (writer, _) = self
+            .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
             .await?;
         Ok(writer.into_inner().freeze())
     }
 
-    pub async fn get_object_to_writer<W>(
+    pub async fn get_object_with_cache(
         &self,
         key: String,
         file_name: String,
         opts: GetObjectOptions,
-        writer: &mut W,
-    ) -> crate::dfs::Result<u64>
+        cache: Option<&ObjectCache>,
+    ) -> crate::dfs::Result<Bytes> {
+        match cache {
+            Some(cache) => {
+                let with = async { self.get_object(key.clone(), file_name, opts).await };
+                cache.get_or_insert_async(&key, with).await
+            }
+            None => self.get_object(key, file_name, opts).await,
+        }
+    }
+
+    pub async fn get_object_to_writer<W, F>(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        build_writer: F,
+    ) -> crate::dfs::Result<(W, u64)>
     where
         W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
     {
         let mut retry_cnt = 0;
         let start_time = Instant::now_coarse();
@@ -644,9 +670,9 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let res = self.read_body_to_writer(&mut resp, writer).await;
+                let res = self.read_body_to_writer(&mut resp, &build_writer).await;
                 match res {
-                    Ok(object_len) => {
+                    Ok((writer, object_len)) => {
                         info!(
                             "read file {}, size {}, takes {:?}, retry {}",
                             &file_name,
@@ -661,7 +687,7 @@ impl S3FsCore {
                         KVENGINE_DFS_LATENCY_VEC
                             .with_label_values(&["read"])
                             .observe(start_time.saturating_elapsed().as_millis() as f64);
-                        return Ok(object_len);
+                        return Ok((writer, object_len));
                     }
                     Err(err) => result = Err(err.into()),
                 }
@@ -734,7 +760,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging", &tagging.to_url_encoded());
             }
             if let Some(storage_class) = storage_class.as_ref() {
-                if self.is_on_aws() {
+                if self.is_on_aws() || self.is_on_aliyun() {
                     req.add_header("x-amz-storage-class", storage_class);
                 } else {
                     debug!(
@@ -885,7 +911,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging-directive", "REPLACE");
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
-                if self.is_on_aws() {
+                if self.is_on_aws() || self.is_on_aliyun() {
                     req.add_header("x-amz-storage-class", target_storage_class);
                 } else {
                     debug!(
@@ -1002,14 +1028,19 @@ impl ObjectStorage for S3Fs {
     fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
+        cache: Option<&ObjectCache>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let get_object = |key: String, opts: GetObjectOptions| {
+        let get_object = |key: String, opts: GetObjectOptions, cache: Option<&ObjectCache>| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
+            let cache = cache.cloned();
             async move {
-                match fs.get_object(full_key, key.clone(), opts).await {
+                match fs
+                    .get_object_with_cache(full_key, key.clone(), opts, cache.as_ref())
+                    .await
+                {
                     Ok(data) => Ok((key, data)),
-                    Err(err) => Err(format!("put {} failed {:?}", &key, err)),
+                    Err(err) => Err(format!("get {} failed {:?}", &key, err)),
                 }
             }
         };
@@ -1018,13 +1049,13 @@ impl ObjectStorage for S3Fs {
         if keys.len() == 1 {
             let mut keys = keys;
             let (key, opts) = keys.pop().unwrap();
-            let res = runtime.block_on(get_object(key, opts))?;
+            let res = runtime.block_on(get_object(key, opts, cache))?;
             return Ok(vec![res]);
         }
 
         let mut join_set = tokio::task::JoinSet::new();
         for (key, opts) in keys {
-            join_set.spawn_on(get_object(key, opts), runtime.handle());
+            join_set.spawn_on(get_object(key, opts, cache), runtime.handle());
         }
 
         runtime.block_on(async move {
@@ -1095,7 +1126,7 @@ impl Dfs for S3Fs {
     /// `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
         // Only AWS supports storage class.
-        let target_storage_class = if self.is_on_aws() {
+        let target_storage_class = if self.is_on_aws() || self.is_on_aliyun() {
             let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
             (new_storage_class != STORAGE_CLASS_DEFAULT).then_some(new_storage_class)
         } else {
@@ -1116,9 +1147,9 @@ impl Dfs for S3Fs {
     /// Permanently remove the file on S3.
     /// This method should be used by `DfsGc` ONLY to meet GC rules.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {
-        if self.is_on_aws() {
+        if self.is_on_aws() || self.is_on_aliyun() {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS",
+                "{} permanently_remove is forbidden on AWS or alibaba cloud",
                 file_id
             )));
         }

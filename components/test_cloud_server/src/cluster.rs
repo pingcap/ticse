@@ -15,6 +15,7 @@ use bytes::Bytes;
 use cloud_server::{server::GRPC_THREAD_PREFIX, TikvServer};
 use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
+use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{http, Body, Request};
@@ -38,6 +39,7 @@ use kvproto::{
 };
 use log_wrappers::Value;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
+use rand::Rng;
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
@@ -1211,6 +1213,24 @@ impl ServerCluster {
         keyspace_id
     }
 
+    pub fn create_object_cache_randomly(&self) -> Option<ObjectCache> {
+        use rand::prelude::*;
+        let factor = *[0, 4, 32, 128].choose(&mut thread_rng()).unwrap();
+        (factor > 0).then(|| {
+            let compressed_wal_chunk_size = self
+                .get_any_node_config()
+                .unwrap()
+                .rfengine
+                .wal_chunk_target_file_size
+                .0
+                / 3;
+            ObjectCache::new(
+                compressed_wal_chunk_size * factor,
+                compressed_wal_chunk_size,
+            )
+        })
+    }
+
     fn region_panic_mark_path(&self, node_id: u16, region_id: u64) -> PathBuf {
         Path::new(&self.get_node_config(node_id).storage.data_dir)
             .join(format!("panic_region_{}", region_id))
@@ -1384,7 +1404,9 @@ pub fn new_test_config(
     config.rocksdb.max_background_jobs = 2;
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
+    config.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+    config.rfengine.enable_compact_rate_limiter = rand::thread_rng().gen_bool(0.5);
     // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",
     // base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
