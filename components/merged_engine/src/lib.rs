@@ -1873,7 +1873,7 @@ fn is_wb_for_restore_snapshot(
         // `KV_ENGINE_META_DIFF_KEY` & `KV_ENGINE_META_SNAP_DIFF_KEY` are not checked as
         // there would be other writes in the batch.
         let mut cs = kvenginepb::ChangeSet::default();
-        if let Err(err) = cs.merge_from_bytes(&shard_meta_bin) {
+        if let Err(err) = cs.merge_from_bytes(shard_meta_bin) {
             warn!("unmarshal shard meta failed: {:?}", err);
             debug_assert!(false);
             return false;
