@@ -784,7 +784,7 @@ impl ReplicationWorker {
             complete_wal_chunks: true,
             fetch_wal_timeout: FETCH_WAL_TIMEOUT,
             cache_dir: Some(cache_dir),
-            object_cache: None,
+            wal_chunks_cache: None,
         };
         let tag = format!("{}:{}", store_id, epoch_id);
         // there is no online chunk for this epoch.
