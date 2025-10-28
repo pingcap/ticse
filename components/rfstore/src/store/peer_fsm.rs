@@ -1844,6 +1844,10 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
 
+        // Failpoint: Introduce a delay between level selection and raft proposal
+        // to test race conditions with concurrent compaction.
+        fail_point!("ingest_after_level_chosen");
+
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);

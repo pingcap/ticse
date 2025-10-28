@@ -1638,6 +1638,10 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
+        // Failpoint: pause after input files are determined but before compaction
+        // execution. This allows ingest to complete before compaction starts,
+        // creating a race condition for testing.
+        fail_point!("major_compaction_after_input_determined");
         Some(self.comp_client.compact(req).await.map(|mut cs| {
             let major_compaction = cs.mut_major_compaction();
             major_compaction.set_update_inner_key_offset(update_inner_key_offset);
