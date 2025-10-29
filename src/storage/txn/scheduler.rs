@@ -546,10 +546,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // Workaround for the issue that the pending command is keep increasing, when
         // there is no leader in raft group.
         if let Some(kvengine) = self.inner.engine.as_ref() {
-            let is_active = kvengine
+            let shard_is_active = kvengine
                 .get_shard(region_id)
                 .map(|shard| shard.is_active())
                 .unwrap_or(false);
+            let is_active = fail::eval("scheduler_shard_is_active", |t| {
+                t.and_then(|s: String| s.parse::<bool>().ok())
+            })
+            .flatten()
+            .unwrap_or(shard_is_active);
             if !is_active {
                 SCHED_STAGE_COUNTER_VEC.get(cmd.tag()).error.inc();
                 let leader = self.check_leader(region_id);
@@ -597,6 +602,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             } else {
                 futures_executor::block_on(fut).ok()
             };
+
+            info!("scheduler_check_leader: res {:?}", res);
 
             if let Some(mut res) = res {
                 let mut err = res.response.take_header().take_error();
