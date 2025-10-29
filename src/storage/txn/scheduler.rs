@@ -557,16 +557,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .unwrap_or(shard_is_active);
             if !is_active {
                 SCHED_STAGE_COUNTER_VEC.get(cmd.tag()).error.inc();
-                let leader = self.check_leader(region_id);
-                let mut not_leader_err = kvproto::errorpb::Error::default();
-                not_leader_err.mut_not_leader().set_region_id(region_id);
-                if let Some(leader) = leader {
-                    not_leader_err.mut_not_leader().set_leader(leader);
-                }
-                callback.execute(ProcessResult::Failed {
-                    err: StorageError::from(StorageErrorInner::Kv(kv::Error::from(
-                        kv::ErrorInner::Request(not_leader_err),
-                    ))),
+                let scheduler = self.clone();
+                self.inner.spawn_background(async move {
+                    let leader = Self::check_leader(scheduler, region_id).await;
+                    let mut not_leader_err = kvproto::errorpb::Error::default();
+                    not_leader_err.mut_not_leader().set_region_id(region_id);
+                    if let Some(leader) = leader {
+                        not_leader_err.mut_not_leader().set_leader(leader);
+                    }
+                    callback.execute(ProcessResult::Failed {
+                        err: StorageError::from(StorageErrorInner::Kv(kv::Error::from(
+                            kv::ErrorInner::Request(not_leader_err),
+                        ))),
+                    });
                 });
                 return;
             }
@@ -580,8 +583,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
     }
 
-    fn check_leader(&self, region_id: u64) -> Option<metapb::Peer> {
-        if let Some(router) = self.inner.router.as_ref() {
+    async fn check_leader(scheduler: Scheduler<E, L>, region_id: u64) -> Option<metapb::Peer> {
+        if let Some(router) = scheduler.inner.router.as_ref() {
             let (cb, fut) = paired_future_callback();
             let callback = Callback::Read(Box::new(move |res| {
                 cb(res);
@@ -593,17 +596,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     callback,
                 },
             );
-            let res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let (tx, rx) = tikv_util::mpsc::bounded(1);
-                handle.spawn_blocking(move || {
-                    let _ = tx.send(futures_executor::block_on(fut));
-                });
-                rx.recv().ok().and_then(|r| r.ok())
-            } else {
-                futures_executor::block_on(fut).ok()
-            };
 
-            if let Some(mut res) = res {
+            if let Ok(res) = fut.await {
+                let mut res = res;
                 let mut err = res.response.take_header().take_error();
                 if err.has_not_leader() && err.get_not_leader().has_leader() {
                     return Some(err.take_not_leader().take_leader());
