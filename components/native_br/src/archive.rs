@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut, Bytes};
 use chrono::NaiveDate;
 use collections::{HashMap, HashSet};
 use engine_traits::GetObjectOptions;
-use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, STORAGE_CLASS_GLACIER_IR};
+use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
@@ -1393,7 +1393,7 @@ impl ArchiveWriter {
                 data,
                 key.clone(),
                 None,
-                Some(STORAGE_CLASS_GLACIER_IR),
+                Some(self.s3fs.storage_class_glacier_ir()),
                 None,
             ))
             .unwrap();
