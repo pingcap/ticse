@@ -115,6 +115,40 @@ pub trait ObjectStorage: Sync + Send {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> StdResult<(Vec<ListObjectContent>, Option<String>), String>;
+
+    /// Initiates a multipart upload and returns its upload id.
+    fn begin_upload(&self, key: &str) -> StdResult<String, String> {
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Uploads one part and returns the ETag of the uploaded part.
+    fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> StdResult<String, String> {
+        let _ = (upload_id, part_number, data);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Completes a multipart upload task.
+    fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(u64, String)>, // (part_number, etag)
+    ) -> StdResult<(), String> {
+        let _ = (upload_id, parts);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Aborts a multipart upload task and discards uploaded parts.
+    fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> StdResult<(), String> {
+        let _ = upload_id;
+        Err(format!("multipart upload is not supported for {}", key))
+    }
 }
 
 /// The hook will be invoked when the object insert to object cache.

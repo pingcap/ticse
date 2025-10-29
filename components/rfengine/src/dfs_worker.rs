@@ -43,6 +43,8 @@ use crate::{
     writer::EPOCH_SNAPSHOT_LEN,
 };
 
+pub(crate) const SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: usize = 64 * 1024 * 1024;
+
 /// DFS request statistics meter.
 /// Used to observe the uploaded bytes and request count.
 #[derive(Default)]
@@ -121,10 +123,215 @@ impl DfsMeter {
     }
 }
 
+pub(crate) fn should_use_snapshot_rlog_multipart_upload(
+    object_size: usize,
+    threshold: usize,
+) -> bool {
+    threshold > 0 && object_size >= threshold
+}
+
+fn upload_snapshot_object(
+    dfs: &dyn Dfs,
+    key: &str,
+    data: Bytes,
+    multipart_upload_threshold: usize,
+) -> Result<()> {
+    upload_snapshot_object_with_part_size(
+        dfs,
+        key,
+        data,
+        multipart_upload_threshold,
+        SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+    )
+}
+
+fn upload_snapshot_object_with_part_size(
+    dfs: &dyn Dfs,
+    key: &str,
+    data: Bytes,
+    multipart_upload_threshold: usize,
+    part_size: usize,
+) -> Result<()> {
+    if !should_use_snapshot_rlog_multipart_upload(data.len(), multipart_upload_threshold) {
+        return dfs
+            .put_objects(vec![(key.to_owned(), data)])
+            .map_err(Error::Dfs);
+    }
+    upload_snapshot_object_by_multipart(dfs, key, data, part_size)
+}
+
+fn upload_snapshot_object_by_multipart(
+    dfs: &dyn Dfs,
+    key: &str,
+    data: Bytes,
+    part_size: usize,
+) -> Result<()> {
+    if part_size == 0 {
+        return Err(Error::Dfs(
+            "snapshot multipart upload part size must be non-zero".to_string(),
+        ));
+    }
+
+    let upload_id = dfs.begin_upload(key).map_err(Error::Dfs)?;
+    let mut parts = Vec::with_capacity(data.len().div_ceil(part_size));
+    let mut part_number = 1;
+    for start in (0..data.len()).step_by(part_size) {
+        let end = std::cmp::min(start + part_size, data.len());
+        let part = data.slice(start..end);
+        match dfs.upload_part(key, &upload_id, part_number, part) {
+            Ok(e_tag) => parts.push((part_number, e_tag)),
+            Err(err) => {
+                return abort_snapshot_multipart_upload_after_error(dfs, key, &upload_id, err);
+            }
+        }
+        part_number += 1;
+    }
+
+    match dfs.complete_multipart_upload(key, &upload_id, parts) {
+        Ok(()) => Ok(()),
+        Err(err) => abort_snapshot_multipart_upload_after_error(dfs, key, &upload_id, err),
+    }
+}
+
+fn abort_snapshot_multipart_upload_after_error(
+    dfs: &dyn Dfs,
+    key: &str,
+    upload_id: &str,
+    upload_err: String,
+) -> Result<()> {
+    if let Err(abort_err) = dfs.abort_multipart_upload(key, upload_id) {
+        warn!("abort snapshot multipart upload failed";
+            "key" => key,
+            "upload_id" => upload_id,
+            "err" => ?abort_err,
+        );
+    }
+    Err(Error::Dfs(upload_err))
+}
+
+pub(crate) enum PreparedSnapshotRlogObject {
+    Inline { key: String, data: Bytes },
+    Multipart(PendingSnapshotRlogMultipartUpload),
+}
+
+impl PreparedSnapshotRlogObject {
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            PreparedSnapshotRlogObject::Inline { key, .. } => key,
+            PreparedSnapshotRlogObject::Multipart(upload) => upload.key(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            PreparedSnapshotRlogObject::Inline { data, .. } => data.len(),
+            PreparedSnapshotRlogObject::Multipart(upload) => upload.len(),
+        }
+    }
+
+    fn is_multipart(&self) -> bool {
+        matches!(self, PreparedSnapshotRlogObject::Multipart(_))
+    }
+
+    fn upload(self, dfs: &dyn Dfs, multipart_upload_threshold: usize) -> Result<()> {
+        match self {
+            PreparedSnapshotRlogObject::Inline { key, data } => {
+                upload_snapshot_object(dfs, &key, data, multipart_upload_threshold)
+            }
+            PreparedSnapshotRlogObject::Multipart(upload) => upload.complete(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_inline_bytes(&self) -> Option<&Bytes> {
+        match self {
+            PreparedSnapshotRlogObject::Inline { data, .. } => Some(data),
+            PreparedSnapshotRlogObject::Multipart(_) => None,
+        }
+    }
+}
+
+pub(crate) struct PendingSnapshotRlogMultipartUpload {
+    dfs: Arc<dyn Dfs>,
+    key: String,
+    upload_id: String,
+    parts: Vec<(u64, String)>,
+    len: usize,
+    abort_on_drop: bool,
+}
+
+impl PendingSnapshotRlogMultipartUpload {
+    pub(crate) fn new(
+        dfs: Arc<dyn Dfs>,
+        key: String,
+        upload_id: String,
+        parts: Vec<(u64, String)>,
+        len: usize,
+    ) -> Self {
+        Self {
+            dfs,
+            key,
+            upload_id,
+            parts,
+            len,
+            abort_on_drop: true,
+        }
+    }
+
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn complete(mut self) -> Result<()> {
+        let parts = mem::take(&mut self.parts);
+        match self
+            .dfs
+            .complete_multipart_upload(&self.key, &self.upload_id, parts)
+        {
+            Ok(()) => {
+                self.abort_on_drop = false;
+                Ok(())
+            }
+            Err(err) => self.abort_after_error(err),
+        }
+    }
+
+    fn abort_after_error(&mut self, upload_err: String) -> Result<()> {
+        self.abort();
+        Err(Error::Dfs(upload_err))
+    }
+
+    fn abort(&mut self) {
+        if !self.abort_on_drop {
+            return;
+        }
+        self.abort_on_drop = false;
+        if let Err(abort_err) = self.dfs.abort_multipart_upload(&self.key, &self.upload_id) {
+            warn!("abort snapshot multipart upload failed";
+                "key" => &self.key,
+                "upload_id" => &self.upload_id,
+                "err" => ?abort_err,
+            );
+        }
+    }
+}
+
+impl Drop for PendingSnapshotRlogMultipartUpload {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LightweightBackupConfig {
     pub(crate) dir: PathBuf,
     pub(crate) wal_chunk_target_file_size: usize,
+    pub(crate) snapshot_rlog_multipart_upload_threshold: usize,
+    pub(crate) snapshot_rlog_multipart_upload_concurrency: usize,
     pub(crate) compression_type: CompressionType,
     // for upgrade compatibility, set rlog_compression_type to false first
     // so we need another compress configuration.
@@ -141,6 +348,8 @@ impl LightweightBackupConfig {
     pub(crate) fn new(
         dir: PathBuf,
         wal_chunk_target_file_size: usize,
+        snapshot_rlog_multipart_upload_threshold: usize,
+        snapshot_rlog_multipart_upload_concurrency: usize,
         compression_type: CompressionType,
         rlog_compression_type: CompressionType,
         rlog_cache_capacity: usize,
@@ -151,6 +360,8 @@ impl LightweightBackupConfig {
         Self {
             dir,
             wal_chunk_target_file_size,
+            snapshot_rlog_multipart_upload_threshold,
+            snapshot_rlog_multipart_upload_concurrency,
             compression_type,
             rlog_compression_type,
             rlog_cache_capacity,
@@ -864,21 +1075,48 @@ impl ObjectStorageWorker {
         // `rlog_obj` should be written to DFS at the end, as we scan for latest
         // snapshot by the rlog object.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1840.
+        let snapshot_rlog_multipart_upload_threshold =
+            self.config.snapshot_rlog_multipart_upload_threshold;
         let dfs = self.dfs.clone();
         let stat = Arc::clone(&self.statistic);
-        let join_handle: JoinHandle<Result<()>> = self.dfs.get_runtime().spawn_blocking(move || {
-            for obj in [meta_obj, prepared_snap.rlog_obj] {
-                let length = obj.1.len();
+        let join_handle: JoinHandle<Result<()>> =
+            self.dfs.get_runtime().spawn_blocking(move || {
+                let (meta_key, meta_data) = meta_obj;
+                let meta_len = meta_data.len();
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
-                if let Err(err) = dfs.put_objects(vec![obj]) {
-                    error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
-                    return Err(Error::Dfs(err));
-                }
-                stat.observe_request(length as u64);
+                let meta_upload_res = upload_snapshot_object(dfs.as_ref(), &meta_key, meta_data, 0);
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
-            }
-            Ok(())
-        });
+                if let Err(err) = meta_upload_res {
+                    error!("{} put snapshot object failed", engine_id;
+                        "key" => meta_key,
+                        "err" => ?err,
+                        "epoch" => epoch_id,
+                    );
+                    return Err(err);
+                }
+                stat.observe_request(meta_len as u64);
+
+                let rlog_obj = prepared_snap.rlog_obj;
+                let rlog_key = rlog_obj.key().to_owned();
+                let rlog_len = rlog_obj.len();
+                let rlog_is_multipart = rlog_obj.is_multipart();
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
+                let rlog_upload_res =
+                    rlog_obj.upload(dfs.as_ref(), snapshot_rlog_multipart_upload_threshold);
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
+                if let Err(err) = rlog_upload_res {
+                    error!("{} put snapshot object failed", engine_id;
+                        "key" => rlog_key,
+                        "err" => ?err,
+                        "epoch" => epoch_id,
+                    );
+                    return Err(err);
+                }
+                if !rlog_is_multipart {
+                    stat.observe_request(rlog_len as u64);
+                }
+                Ok(())
+            });
         self.snapshot_state = SnapshotState::Persisting(BackgroundSnapshot {
             delayed_to_epoch_id,
             join_handle,
@@ -1157,7 +1395,7 @@ pub(crate) enum ObjectStorageTask {
 
 pub(crate) struct PreparedSnapshot {
     pub(crate) store_meta: StoreBackupMeta,
-    pub(crate) rlog_obj: (String, Bytes),
+    pub(crate) rlog_obj: PreparedSnapshotRlogObject,
 }
 
 impl PreparedSnapshot {
@@ -1251,11 +1489,308 @@ impl Drop for MemoryLimiterGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
     use bytes::Bytes;
-    use kvengine::dfs::{DFSConfig, new_dfs_from_config};
+    use kvengine::dfs::{DFSConfig, Options, new_dfs_from_config};
     use rand::prelude::*;
 
     use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum UploadCall {
+        Put {
+            key: String,
+            len: usize,
+        },
+        Begin {
+            key: String,
+        },
+        Part {
+            key: String,
+            part_number: u64,
+            len: usize,
+        },
+        Complete {
+            key: String,
+            parts: Vec<(u64, String)>,
+        },
+        Abort {
+            key: String,
+            upload_id: String,
+        },
+    }
+
+    struct SnapshotUploadTestDfs {
+        runtime: tokio::runtime::Runtime,
+        calls: Mutex<Vec<UploadCall>>,
+        fail_upload_part: Option<u64>,
+    }
+
+    impl SnapshotUploadTestDfs {
+        fn new(fail_upload_part: Option<u64>) -> Self {
+            Self {
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                calls: Mutex::new(vec![]),
+                fail_upload_part,
+            }
+        }
+
+        fn calls(&self) -> Vec<UploadCall> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn record(&self, call: UploadCall) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    #[async_trait]
+    impl Dfs for SnapshotUploadTestDfs {
+        async fn exists(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<bool> {
+            Err(kvengine::dfs::Error::Other(
+                "exists is unsupported in SnapshotUploadTestDfs".to_string(),
+            ))
+        }
+
+        async fn size(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<u64> {
+            Err(kvengine::dfs::Error::Other(
+                "size is unsupported in SnapshotUploadTestDfs".to_string(),
+            ))
+        }
+
+        async fn read_file(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<Bytes> {
+            Err(kvengine::dfs::Error::Other(
+                "read_file is unsupported in SnapshotUploadTestDfs".to_string(),
+            ))
+        }
+
+        async fn create(
+            &self,
+            _file_id: u64,
+            _data: Bytes,
+            _opts: Options,
+        ) -> kvengine::dfs::Result<()> {
+            Err(kvengine::dfs::Error::Other(
+                "create is unsupported in SnapshotUploadTestDfs".to_string(),
+            ))
+        }
+
+        async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {}
+
+        async fn permanently_remove(
+            &self,
+            _file_id: u64,
+            _opts: Options,
+        ) -> kvengine::dfs::Result<()> {
+            Err(kvengine::dfs::Error::Other(
+                "permanently_remove is unsupported in SnapshotUploadTestDfs".to_string(),
+            ))
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            &self.runtime
+        }
+
+        fn get_prefix(&self) -> String {
+            String::new()
+        }
+
+        fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
+            for (key, data) in objects {
+                self.record(UploadCall::Put {
+                    key,
+                    len: data.len(),
+                });
+            }
+            Ok(())
+        }
+
+        fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+            self.record(UploadCall::Begin {
+                key: key.to_owned(),
+            });
+            Ok("upload-id".to_string())
+        }
+
+        fn upload_part(
+            &self,
+            key: &str,
+            _upload_id: &str,
+            part_number: u64,
+            data: Bytes,
+        ) -> std::result::Result<String, String> {
+            self.record(UploadCall::Part {
+                key: key.to_owned(),
+                part_number,
+                len: data.len(),
+            });
+            if self.fail_upload_part == Some(part_number) {
+                return Err(format!("part {} failed", part_number));
+            }
+            Ok(format!("etag-{}", part_number))
+        }
+
+        fn complete_multipart_upload(
+            &self,
+            key: &str,
+            _upload_id: &str,
+            parts: Vec<(u64, String)>,
+        ) -> std::result::Result<(), String> {
+            self.record(UploadCall::Complete {
+                key: key.to_owned(),
+                parts,
+            });
+            Ok(())
+        }
+
+        fn abort_multipart_upload(
+            &self,
+            key: &str,
+            upload_id: &str,
+        ) -> std::result::Result<(), String> {
+            self.record(UploadCall::Abort {
+                key: key.to_owned(),
+                upload_id: upload_id.to_owned(),
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_upload_snapshot_object_uses_put_below_threshold() {
+        let dfs = SnapshotUploadTestDfs::new(None);
+
+        upload_snapshot_object_with_part_size(&dfs, "meta", Bytes::from_static(b"1234"), 0, 2)
+            .unwrap();
+        upload_snapshot_object_with_part_size(&dfs, "rlog", Bytes::from_static(b"1234"), 5, 2)
+            .unwrap();
+
+        assert_eq!(
+            dfs.calls(),
+            vec![
+                UploadCall::Put {
+                    key: "meta".to_string(),
+                    len: 4
+                },
+                UploadCall::Put {
+                    key: "rlog".to_string(),
+                    len: 4
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_upload_snapshot_object_uses_multipart_at_threshold() {
+        let dfs = SnapshotUploadTestDfs::new(None);
+
+        upload_snapshot_object_with_part_size(&dfs, "rlog", Bytes::from_static(b"1234"), 4, 2)
+            .unwrap();
+
+        assert_eq!(
+            dfs.calls(),
+            vec![
+                UploadCall::Begin {
+                    key: "rlog".to_string()
+                },
+                UploadCall::Part {
+                    key: "rlog".to_string(),
+                    part_number: 1,
+                    len: 2,
+                },
+                UploadCall::Part {
+                    key: "rlog".to_string(),
+                    part_number: 2,
+                    len: 2,
+                },
+                UploadCall::Complete {
+                    key: "rlog".to_string(),
+                    parts: vec![(1, "etag-1".to_string()), (2, "etag-2".to_string()),],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_upload_snapshot_object_uses_multipart_over_threshold() {
+        let dfs = SnapshotUploadTestDfs::new(None);
+
+        upload_snapshot_object_with_part_size(&dfs, "rlog", Bytes::from_static(b"12345"), 4, 2)
+            .unwrap();
+
+        assert_eq!(
+            dfs.calls(),
+            vec![
+                UploadCall::Begin {
+                    key: "rlog".to_string()
+                },
+                UploadCall::Part {
+                    key: "rlog".to_string(),
+                    part_number: 1,
+                    len: 2,
+                },
+                UploadCall::Part {
+                    key: "rlog".to_string(),
+                    part_number: 2,
+                    len: 2,
+                },
+                UploadCall::Part {
+                    key: "rlog".to_string(),
+                    part_number: 3,
+                    len: 1,
+                },
+                UploadCall::Complete {
+                    key: "rlog".to_string(),
+                    parts: vec![
+                        (1, "etag-1".to_string()),
+                        (2, "etag-2".to_string()),
+                        (3, "etag-3".to_string()),
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_upload_snapshot_object_aborts_multipart_on_part_error() {
+        let dfs = SnapshotUploadTestDfs::new(Some(2));
+
+        let err =
+            upload_snapshot_object_with_part_size(&dfs, "rlog", Bytes::from_static(b"12345"), 4, 2)
+                .unwrap_err();
+
+        match err {
+            Error::Dfs(err) => assert_eq!(err, "part 2 failed"),
+            other => panic!("unexpected error {:?}", other),
+        }
+        assert_eq!(
+            dfs.calls(),
+            vec![
+                UploadCall::Begin {
+                    key: "rlog".to_string()
+                },
+                UploadCall::Part {
+                    key: "rlog".to_string(),
+                    part_number: 1,
+                    len: 2,
+                },
+                UploadCall::Part {
+                    key: "rlog".to_string(),
+                    part_number: 2,
+                    len: 2,
+                },
+                UploadCall::Abort {
+                    key: "rlog".to_string(),
+                    upload_id: "upload-id".to_string(),
+                },
+            ]
+        );
+    }
 
     #[test]
     fn test_chunk_header() {
@@ -1292,6 +1827,8 @@ mod tests {
             LightweightBackupConfig::new(
                 std::env::temp_dir(),
                 1024 * 1024,
+                0,
+                1,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
                 1024 * 1024,
@@ -1343,6 +1880,8 @@ mod tests {
             LightweightBackupConfig::new(
                 std::env::temp_dir(),
                 1024 * 1024,
+                0,
+                1,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
                 1024 * 1024,
@@ -1440,6 +1979,8 @@ mod tests {
             LightweightBackupConfig::new(
                 std::env::temp_dir(),
                 target_file_size,
+                0,
+                1,
                 CompressionType::Lz4Compression,
                 CompressionType::Lz4Compression,
                 1024 * 1024,

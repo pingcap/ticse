@@ -28,8 +28,9 @@ use rusoto_core::{
     signature::SignedRequest,
 };
 use rusoto_s3::{
-    CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, HeadObjectError,
-    ListObjectsV2Error, PutObjectError,
+    AbortMultipartUploadError, CompleteMultipartUploadError, CopyObjectError,
+    CreateMultipartUploadError, DeleteObjectError, GetObjectError, GetObjectTaggingError,
+    HeadObjectError, ListObjectsV2Error, PutObjectError, UploadPartError,
 };
 use tikv_util::{
     box_join_err,
@@ -559,6 +560,16 @@ impl S3FsCore {
             RusotoError::ParseError(_) => false,
             RusotoError::Unknown(resp) => Self::is_retryable_status(resp.status),
             RusotoError::Blocking => false,
+        }
+    }
+
+    fn is_multipart_upload_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
+        match rustoto_err {
+            // Multipart service errors such as NoSuchUpload are deterministic
+            // request-state errors. Retrying them only hides the real failure
+            // behind a long exponential backoff.
+            RusotoError::Service(_) => false,
+            _ => self.is_err_retryable(rustoto_err),
         }
     }
 
@@ -1501,6 +1512,257 @@ impl S3FsCore {
             self.storage_class_str(StorageClass::Default)
         }
     }
+
+    pub async fn begin_upload(
+        &self,
+        key: &str,
+        storage_class: Option<&str>,
+    ) -> Result<String, dfs::Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let full_key = format!("{}/{}", self.prefix, key);
+        let mut retry_cnt = 0;
+        loop {
+            let mut req = self.new_request("POST", &full_key);
+            req.params.put_key("uploads");
+            if let Some(storage_class) = storage_class {
+                if self.is_on_aws()
+                    || self.is_on_aliyun()
+                    || self.is_on_tencentcloud()
+                    || self.is_on_volcengine()
+                {
+                    self.provider.add_provider_header(
+                        &mut req,
+                        "x-amz-storage-class",
+                        storage_class,
+                    );
+                } else {
+                    debug!(
+                        "{} ignore storage_class {} which is not supported by {}",
+                        key, storage_class, self.hostname
+                    );
+                }
+            }
+            match self.dispatch_begin_upload_request(req).await {
+                Ok(upload_id) => {
+                    return Ok(upload_id);
+                }
+                Err(err) => {
+                    if self.is_multipart_upload_err_retryable(&err)
+                        && retry_cnt < self.opts.max_retry_count
+                    {
+                        retry_cnt += 1;
+                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        warn!(
+                            "retry begin multipart upload file {}, retry count {}, retry after {:?}, err {:?}",
+                            key, retry_cnt, retry_sleep, err,
+                        );
+                        tokio::time::sleep(retry_sleep).await;
+                        continue;
+                    }
+                    return Err(Error::S3(format!(
+                        "Begin multipart upload for file {} failed {:?}",
+                        key, err
+                    )));
+                }
+            };
+        }
+    }
+
+    async fn dispatch_begin_upload_request(
+        &self,
+        req: SignedRequest,
+    ) -> Result<String, RusotoError<CreateMultipartUploadError>> {
+        let mut resp = self
+            .dispatch(req, CreateMultipartUploadError::from_response)
+            .await?;
+        let body_res = self.read_body(&mut resp, false).await?;
+        let body_str = body_res
+            .to_str()
+            .map_err(|e| RusotoError::ParseError(format!("body to_str {}", e)))?;
+        let res: InitiateMultipartUploadResult = quick_xml::de::from_str(body_str)
+            .map_err(|e| RusotoError::ParseError(format!("parse body {}", e)))?;
+        Ok(res.upload_id)
+    }
+
+    pub async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> Result<String, dfs::Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let full_key = format!("{}/{}", self.prefix, key);
+        let mut retry_cnt = 0;
+        loop {
+            let mut req = self.new_request("PUT", &full_key);
+            req.add_param("uploadId", upload_id);
+            req.add_param("partNumber", &part_number.to_string());
+            req.add_header("Content-Length", &format!("{}", data.len()));
+            let data = data.clone();
+            let stream = futures::stream::once(async move { Ok(data) });
+            req.set_payload_stream(rusoto_core::ByteStream::new(stream));
+            match self.dispatch_upload_part_request(req).await {
+                Ok(e_tag) => {
+                    return Ok(e_tag);
+                }
+                Err(err) => {
+                    if self.is_multipart_upload_err_retryable(&err)
+                        && retry_cnt < self.opts.max_retry_count
+                    {
+                        retry_cnt += 1;
+                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        warn!(
+                            "retry upload part {} for file {}, retry count {}, retry after {:?}, err {:?}",
+                            part_number, key, retry_cnt, retry_sleep, err,
+                        );
+                        tokio::time::sleep(retry_sleep).await;
+                        continue;
+                    }
+                    return Err(Error::S3(format!(
+                        "Upload part {} for file {} failed {:?}",
+                        part_number, key, err
+                    )));
+                }
+            };
+        }
+    }
+
+    async fn dispatch_upload_part_request(
+        &self,
+        req: SignedRequest,
+    ) -> Result<String, RusotoError<UploadPartError>> {
+        let resp = self.dispatch(req, UploadPartError::from_response).await?;
+        if let Some(e_tag) = resp.headers.get("ETag") {
+            return Ok(normalize_multipart_e_tag(e_tag));
+        }
+        Err(RusotoError::ParseError(
+            "Upload part missing ETag in response".to_string(),
+        ))
+    }
+
+    pub async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(u64, String)>,
+    ) -> Result<(), dfs::Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let full_key = format!("{}/{}", self.prefix, key);
+        let mut retry_cnt = 0;
+        let complete_multipart_upload = CompleteMultipartUpload {
+            parts: parts
+                .into_iter()
+                .map(|(part_number, e_tag)| CompletedPart {
+                    part_number,
+                    e_tag: normalize_multipart_e_tag(&e_tag),
+                })
+                .collect(),
+        };
+        let body = complete_multipart_upload.to_xml();
+        loop {
+            let mut req = self.new_request("POST", &full_key);
+            req.add_param("uploadId", upload_id);
+            req.add_header("Content-Length", &format!("{}", body.len()));
+            req.set_payload(Some(body.clone().into_bytes()));
+            match self.dispatch_complete_multipart_upload_request(req).await {
+                Ok(_) => {
+                    return Ok(());
+                }
+                Err(err) => {
+                    let retryable_complete_body_err = matches!(
+                        &err,
+                        RusotoError::ParseError(msg)
+                            if msg.contains("without CompleteMultipartUploadResult")
+                    );
+                    if (retryable_complete_body_err || self.is_multipart_upload_err_retryable(&err))
+                        && retry_cnt < self.opts.max_retry_count
+                    {
+                        retry_cnt += 1;
+                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        warn!(
+                            "retry complete multipart upload for file {}, retry count {}, retry after {:?}, err {:?}",
+                            key, retry_cnt, retry_sleep, err,
+                        );
+                        tokio::time::sleep(retry_sleep).await;
+                        continue;
+                    }
+                    return Err(Error::S3(format!(
+                        "Complete multipart upload for file {} failed {:?}",
+                        key, err
+                    )));
+                }
+            };
+        }
+    }
+
+    async fn dispatch_complete_multipart_upload_request(
+        &self,
+        req: SignedRequest,
+    ) -> Result<(), RusotoError<CompleteMultipartUploadError>> {
+        let mut resp = self
+            .dispatch(req, CompleteMultipartUploadError::from_response)
+            .await?;
+        let body_res = self.read_body(&mut resp, false).await?;
+        let body_str = body_res
+            .to_str()
+            .map_err(|e| RusotoError::ParseError(format!("body to_str {}", e)))?;
+        if body_str.contains("<CompleteMultipartUploadResult") {
+            return Ok(());
+        }
+        Err(RusotoError::ParseError(format!(
+            "complete multipart upload got 200 without CompleteMultipartUploadResult: {}",
+            body_str
+        )))
+    }
+
+    pub async fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<(), dfs::Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let full_key = format!("{}/{}", self.prefix, key);
+        let mut retry_cnt = 0;
+        loop {
+            let mut req = self.new_request("DELETE", &full_key);
+            req.add_param("uploadId", upload_id);
+            match self
+                .dispatch(req, AbortMultipartUploadError::from_response)
+                .await
+            {
+                Ok(_) => {
+                    return Ok(());
+                }
+                Err(err) => {
+                    if self.is_multipart_upload_err_retryable(&err)
+                        && retry_cnt < self.opts.max_retry_count
+                    {
+                        retry_cnt += 1;
+                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        warn!(
+                            "retry abort multipart upload for file {}, retry count {}, retry after {:?}, err {:?}",
+                            key, retry_cnt, retry_sleep, err,
+                        );
+                        tokio::time::sleep(retry_sleep).await;
+                        continue;
+                    }
+                    return Err(Error::S3(format!(
+                        "Abort multipart upload for file {} failed {:?}",
+                        key, err
+                    )));
+                }
+            };
+        }
+    }
 }
 
 impl Drop for S3FsCore {
@@ -1615,6 +1877,51 @@ impl ObjectStorage for S3Fs {
             .block_on(self.list(start_after, prefix, max_keys))
             .map(|v| (v.0, v.2))
             .map_err(|err| format!("list failed {:?}", err))
+    }
+
+    fn begin_upload(&self, key: &str) -> Result<String, String> {
+        let runtime = self.get_runtime();
+        let storage_class_default = self.storage_class_str(StorageClass::Default);
+        runtime
+            .block_on(self.core.begin_upload(key, Some(storage_class_default)))
+            .map_err(|err| format!("begin upload failed {:?}", err))
+    }
+
+    fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> Result<String, String> {
+        let runtime = self.get_runtime();
+        runtime
+            .block_on(self.core.upload_part(key, upload_id, part_number, data))
+            .map_err(|err| {
+                format!(
+                    "upload part key:{} num: {} failed {:?}",
+                    key, part_number, err
+                )
+            })
+    }
+
+    fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(u64, String)>,
+    ) -> Result<(), String> {
+        let runtime = self.get_runtime();
+        runtime
+            .block_on(self.core.complete_multipart_upload(key, upload_id, parts))
+            .map_err(|err| format!("complete upload key:{} failed {:?}", key, err))
+    }
+
+    fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), String> {
+        let runtime = self.get_runtime();
+        runtime
+            .block_on(self.core.abort_multipart_upload(key, upload_id))
+            .map_err(|err| format!("abort upload key:{} failed {:?}", key, err))
     }
 }
 
@@ -1813,6 +2120,37 @@ impl Dfs for S3Fs {
         ObjectStorage::put_objects(self, objects)
     }
 
+    fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+        ObjectStorage::begin_upload(self, key)
+    }
+
+    fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> std::result::Result<String, String> {
+        ObjectStorage::upload_part(self, key, upload_id, part_number, data)
+    }
+
+    fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(u64, String)>,
+    ) -> std::result::Result<(), String> {
+        ObjectStorage::complete_multipart_upload(self, key, upload_id, parts)
+    }
+
+    fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> std::result::Result<(), String> {
+        ObjectStorage::abort_multipart_upload(self, key, upload_id)
+    }
+
     async fn raw_copy_object(
         &self,
         source_key: &str,
@@ -2003,6 +2341,60 @@ impl Tag {
     }
 }
 
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct InitiateMultipartUploadResult {
+    bucket: String,
+    key: String,
+    upload_id: String,
+}
+
+fn normalize_multipart_e_tag(e_tag: &str) -> String {
+    e_tag
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(e_tag)
+        .to_string()
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct CompleteMultipartUpload {
+    #[serde(rename = "Part")]
+    parts: Vec<CompletedPart>,
+}
+
+impl CompleteMultipartUpload {
+    fn to_xml(&self) -> String {
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for part in &self.parts {
+            xml.push_str("<Part><PartNumber>");
+            xml.push_str(&part.part_number.to_string());
+            xml.push_str("</PartNumber><ETag>");
+            xml.push_str(&escape_xml_text(&part.e_tag));
+            xml.push_str("</ETag></Part>");
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        xml
+    }
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct CompletedPart {
+    #[serde(rename = "PartNumber")]
+    part_number: u64,
+    #[serde(rename = "ETag")]
+    e_tag: String,
+}
+
+fn escape_xml_text(text: &str) -> String {
+    String::from_utf8(quick_xml::escape::escape(text.as_bytes()).into_owned()).unwrap()
+}
+
 struct Response {
     resp: HttpResponse,
 }
@@ -2158,6 +2550,20 @@ pub mod test_util {
         S3Fs::new_for_test_with_opts(s3c, "shard-db".into(), "prefix".into(), opts)
     }
 
+    /// Creates a test S3Fs where CompleteMultipartUpload returns HTTP 200 with
+    /// the given XML body.
+    pub fn new_test_s3fs_complete_multipart_error(error_body: &str) -> S3Fs {
+        let dispatcher = CompleteMultipartErrorDispatcher {
+            error_body: Arc::new(error_body.to_owned()),
+        };
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let opts = ConnOptions {
+            max_retry_count: 0,
+            ..Default::default()
+        };
+        S3Fs::new_for_test_with_opts(s3c, "shard-db".into(), "prefix".into(), opts)
+    }
+
     #[derive(Clone)]
     struct CopyErrorDispatcher {
         error_body: Arc<String>,
@@ -2187,6 +2593,27 @@ pub mod test_util {
         }
     }
 
+    #[derive(Clone)]
+    struct CompleteMultipartErrorDispatcher {
+        error_body: Arc<String>,
+    }
+
+    impl rusoto_core::request::DispatchSignedRequest for CompleteMultipartErrorDispatcher {
+        fn dispatch(
+            &self,
+            request: SignedRequest,
+            _timeout: Option<std::time::Duration>,
+        ) -> rusoto_core::request::DispatchSignedRequestFuture {
+            let error_body = self.error_body.clone();
+            Box::pin(async move {
+                MockRequestDispatcher::with_status(200)
+                    .with_body(&error_body)
+                    .dispatch(request, _timeout)
+                    .await
+            })
+        }
+    }
+
     pub fn new_test_s3fs(file_data: &[u8]) -> S3Fs {
         let state = Arc::new(Mutex::new(State {
             created: false,
@@ -2200,7 +2627,11 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
+    use std::{
+        fs,
+        io::Write,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     use bytes::Buf;
 
@@ -2488,6 +2919,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_complete_multipart_upload_to_xml() {
+        let upload = CompleteMultipartUpload {
+            parts: vec![
+                CompletedPart {
+                    part_number: 1,
+                    e_tag: "etag-1".to_string(),
+                },
+                CompletedPart {
+                    part_number: 2,
+                    e_tag: "etag-&-2".to_string(),
+                },
+            ],
+        };
+
+        assert_eq!(
+            upload.to_xml(),
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>etag-1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>etag-&amp;-2</ETag></Part></CompleteMultipartUpload>"
+        );
+    }
+
     fn make_unknown_error<T>(status: StatusCode) -> RusotoError<T> {
         RusotoError::Unknown(BufferedHttpResponse {
             status,
@@ -2520,6 +2972,28 @@ mod tests {
         // HTTP 400 (Bad Request) should NOT be retryable.
         let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
         assert!(!s3fs.is_err_retryable(&err));
+    }
+
+    #[test]
+    fn test_is_multipart_upload_err_retryable() {
+        let s3fs = new_test_s3fs(b"test");
+
+        let err = make_unknown_error::<UploadPartError>(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(s3fs.is_multipart_upload_err_retryable(&err));
+
+        let err = make_unknown_error::<UploadPartError>(StatusCode::TOO_MANY_REQUESTS);
+        assert!(s3fs.is_multipart_upload_err_retryable(&err));
+
+        let err = make_unknown_error::<UploadPartError>(StatusCode::BAD_REQUEST);
+        assert!(!s3fs.is_multipart_upload_err_retryable(&err));
+
+        let err = RusotoError::<CreateMultipartUploadError>::ParseError("bad xml".to_string());
+        assert!(!s3fs.is_multipart_upload_err_retryable(&err));
+
+        let err = RusotoError::Service(AbortMultipartUploadError::NoSuchUpload(
+            "missing upload".to_string(),
+        ));
+        assert!(!s3fs.is_multipart_upload_err_retryable(&err));
     }
 
     #[test]
@@ -2564,6 +3038,100 @@ mod tests {
             "error message should mention missing CopyObjectResult, got: {}",
             err_msg,
         );
+    }
+
+    #[test]
+    fn test_complete_multipart_upload_200_with_error() {
+        ::test_util::init_log_for_test();
+
+        let error_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <Error>\
+                <Code>InternalError</Code>\
+                <Message>We encountered an internal error. Please try again.</Message>\
+            </Error>";
+        let s3fs = crate::dfs::test_util::new_test_s3fs_complete_multipart_error(error_xml);
+
+        let result = s3fs.get_runtime().block_on(async {
+            s3fs.core
+                .complete_multipart_upload(
+                    "multipart-key",
+                    "upload-id",
+                    vec![(1, "etag-1".to_owned())],
+                )
+                .await
+        });
+        assert!(
+            result.is_err(),
+            "should detect CompleteMultipartUpload 200-with-Error"
+        );
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("without CompleteMultipartUploadResult"),
+            "error message should mention missing CompleteMultipartUploadResult, got: {}",
+            err_msg,
+        );
+    }
+
+    #[test]
+    fn test_s3_multipart_upload_with_env_config() {
+        ::test_util::init_log_for_test();
+
+        let mut config = Config::default();
+        config.override_from_env();
+        if config.s3_bucket.is_empty() {
+            return;
+        }
+        config.conn_options.max_retry_count = 0;
+        if config.prefix.is_empty() {
+            config.prefix = "multipart-env-test".to_string();
+        }
+
+        let now_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let key = format!("multipart-env-test/{now_millis}/object.bin");
+        let abort_key = format!("multipart-env-test/{now_millis}/aborted.bin");
+        let s3fs = S3Fs::new_from_config(config);
+
+        let part1 = Bytes::from(vec![b'a'; 5 * 1024 * 1024]);
+        let part2 = Bytes::from_static(b"tail");
+        let upload_id = ObjectStorage::begin_upload(&s3fs, &key).unwrap();
+        let e_tag1 = ObjectStorage::upload_part(&s3fs, &key, &upload_id, 1, part1.clone()).unwrap();
+        let e_tag2 = ObjectStorage::upload_part(&s3fs, &key, &upload_id, 2, part2.clone()).unwrap();
+
+        ObjectStorage::complete_multipart_upload(
+            &s3fs,
+            &key,
+            &upload_id,
+            vec![(1, e_tag1), (2, e_tag2)],
+        )
+        .unwrap();
+
+        let data = ObjectStorage::get_objects(
+            &s3fs,
+            vec![(key.clone(), GetObjectOptions::default())],
+            None,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+        assert_eq!(data.len(), part1.len() + part2.len());
+        assert_eq!(&data[..part1.len()], part1.as_ref());
+        assert_eq!(&data[part1.len()..], part2.as_ref());
+
+        let full_key = format!("{}/{}", s3fs.get_prefix(), key);
+        s3fs.get_runtime()
+            .block_on(s3fs.delete_object(full_key, key.clone()))
+            .unwrap();
+
+        let abort_upload_id = ObjectStorage::begin_upload(&s3fs, &abort_key).unwrap();
+        let abort_e_tag =
+            ObjectStorage::upload_part(&s3fs, &abort_key, &abort_upload_id, 1, part1).unwrap();
+        assert!(!abort_e_tag.is_empty());
+        ObjectStorage::abort_multipart_upload(&s3fs, &abort_key, &abort_upload_id).unwrap();
     }
 
     #[test]

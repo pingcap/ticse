@@ -7,7 +7,9 @@ use tikv_util::{
     warn,
 };
 
-use crate::{MAX_EPOCH_ROTATE_LEN, MIN_EPOCH_ROTATE_LEN};
+use crate::{
+    DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD, MAX_EPOCH_ROTATE_LEN, MIN_EPOCH_ROTATE_LEN,
+};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -49,6 +51,18 @@ pub struct Config {
     ///
     /// Default: "64MB"
     pub wal_chunk_target_file_size: ReadableSize,
+
+    /// Minimum snapshot rlog object size to use DFS multipart upload.
+    ///
+    /// 0 disables multipart upload for snapshot rlog backups.
+    ///
+    /// Default: "4GB"
+    pub snapshot_rlog_multipart_upload_threshold: ReadableSize,
+
+    /// Max concurrent part uploads for snapshot rlog multipart upload.
+    ///
+    /// Default: 4
+    pub snapshot_rlog_multipart_upload_concurrency: usize,
 
     /// Open RfEngine in cli mode used by tools. Skip serde for this field to
     /// avoid misconfiguration. If cli_mode is set, the sync WAL writer will
@@ -169,6 +183,10 @@ impl Default for Config {
             wal_double_write_unhealthy_size: ReadableSize::mb(256),
             lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
+            snapshot_rlog_multipart_upload_threshold: ReadableSize(
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD,
+            ),
+            snapshot_rlog_multipart_upload_concurrency: 4,
             cli_mode: false,
             disable_compaction: false,
             rlog_cache_capacity: ReadableSize::mb(128),
@@ -200,6 +218,14 @@ impl Config {
         if self.compaction_batch_size == 0 {
             return Err(
                 "rfengine compaction_batch_size is invalid, it must be at least 1".to_owned(),
+            );
+        }
+        if self.snapshot_rlog_multipart_upload_threshold.0 > 0
+            && self.snapshot_rlog_multipart_upload_concurrency == 0
+        {
+            return Err(
+                "rfengine snapshot_rlog_multipart_upload_concurrency is invalid, it must be at least 1 when snapshot_rlog_multipart_upload_threshold is non-zero"
+                    .to_owned(),
             );
         }
         // make sure epoch_rotate_len is valid.
@@ -274,6 +300,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_snapshot_rlog_multipart_upload_threshold() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.snapshot_rlog_multipart_upload_threshold.0,
+            DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD
+        );
+        assert_eq!(
+            cfg.snapshot_rlog_multipart_upload_threshold,
+            ReadableSize::gb(4)
+        );
+        assert_eq!(cfg.snapshot_rlog_multipart_upload_concurrency, 4);
+    }
+
     #[test]
     fn test_config_validate() {
         let tmp_dir = tempfile::Builder::new().tempdir().unwrap();

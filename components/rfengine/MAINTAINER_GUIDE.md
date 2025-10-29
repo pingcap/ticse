@@ -696,18 +696,24 @@ The snapshot is prepared by the compaction worker:
 - It uses the MANIFEST (excluding tombstones) to enumerate peers.
 - It aggregates rlog files by keyspace into one rlog object.
 - It appends a `StoreRaftLogBackupMeta` footer describing the object layout.
-- The rlog object is capped at ~4.5 GiB to stay below S3 object limits.
+- For large rlog objects, it starts a multipart upload and uploads parts while
+  constructing the object. The part upload concurrency is bounded, and uploaded
+  parts stay invisible until the DFS worker completes the multipart upload.
 
 The DFS worker then:
 
 - Verifies all WAL chunks up to `delayed_to_epoch` are uploaded.
-- Uploads snapshot meta first and rlog object last.
+- Uploads snapshot meta first.
+- Completes the pending multipart upload for the snapshot rlog object last, or
+  uploads the inline rlog object last when multipart upload was not used.
 - Marks healthy only after a successful snapshot when all WAL uploads succeeded.
 
 Rationale:
 
 - Uploading rlog last makes the snapshot discoverable only when complete.
 - The delayed epoch ensures snapshots reference a consistent WAL prefix.
+- Multipart upload is intentionally scoped to large rlog objects; snapshot meta
+  and WAL chunks keep using regular object puts.
 
 ## Backup and restore flows
 
@@ -899,6 +905,24 @@ durability and retention implications.
 - Controls the size of WAL chunks uploaded to object storage.
 - Larger chunks reduce the number of objects but increase retry cost.
 - Smaller chunks improve incremental recovery but increase object count.
+
+### `snapshot_rlog_multipart_upload_threshold`
+
+- Only used when lightweight backup is enabled.
+- The default is 4 GiB, below S3's 5 GiB single PUT object limit.
+- `0` disables multipart upload.
+- When non-zero, snapshot rlog objects at or above this threshold are uploaded
+  with DFS multipart upload while the object is being constructed.
+- Snapshot rlog objects larger than 10 GiB are rejected as oversize.
+- Snapshot meta objects and WAL chunk objects are not affected by this knob.
+
+### `snapshot_rlog_multipart_upload_concurrency`
+
+- Only used when lightweight backup and snapshot rlog multipart upload are
+  enabled.
+- The default is 4.
+- Bounds the number of snapshot rlog parts uploading concurrently, limiting
+  memory used by part buffers during large snapshot backup.
 
 ### `rlog_cache_capacity` and `rlog_cache_size_threshold`
 

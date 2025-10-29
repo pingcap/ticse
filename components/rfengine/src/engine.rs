@@ -319,6 +319,8 @@ impl RfEngineCore {
                     let cfg = LightweightBackupConfig::new(
                         dir.to_owned(),
                         cfg.wal_chunk_target_file_size.0 as usize,
+                        cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
+                        cfg.snapshot_rlog_multipart_upload_concurrency,
                         CompressionType::Lz4Compression,
                         CompressionType::Lz4Compression,
                         cfg.rlog_cache_capacity.0 as usize,

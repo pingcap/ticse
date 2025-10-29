@@ -146,6 +146,7 @@ impl ServiceWorker {
             manifest,
             compacted_epoch.clone(),
             lightweight_backup.as_ref(),
+            Arc::clone(&statistic),
             compact_rate_limiter,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop,

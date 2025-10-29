@@ -230,6 +230,44 @@ pub trait Dfs: Any + Sync + Send {
         Err("put_objects is unsupported".to_string())
     }
 
+    /// Initiates a synchronous multipart upload and returns its upload id.
+    fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Uploads one synchronous multipart upload part and returns its ETag.
+    fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> std::result::Result<String, String> {
+        let _ = (upload_id, part_number, data);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Completes a synchronous multipart upload task.
+    fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(u64, String)>,
+    ) -> std::result::Result<(), String> {
+        let _ = (upload_id, parts);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Aborts a synchronous multipart upload task and discards uploaded parts.
+    fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> std::result::Result<(), String> {
+        let _ = upload_id;
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
     fn file_key(&self, file_id: u64, file_type: FileType) -> String {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
         let prefix = self.get_prefix();
