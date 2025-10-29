@@ -15,7 +15,7 @@ use std::{
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use cdc::{CdcEvent, Conn, ConnId};
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashMapEntry, HashSet};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
@@ -1654,16 +1654,25 @@ impl ReplicationWorker {
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
-        self.cdc_addrs.remove(&keyspace_id);
-        let Some(ks) = self.keyspaces.remove(&keyspace_id) else {
-            cb(Err(Error::OtherError("keyspace not found".into())));
-            return;
+        let ks = match self.keyspaces.entry(keyspace_id) {
+            HashMapEntry::Vacant(_) => {
+                cb(Err(Error::OtherError("keyspace not found".into())));
+                return;
+            }
+            HashMapEntry::Occupied(e) => {
+                let svc = &e.get().service;
+                if !svc.get_states().feeds.is_empty() {
+                    cb(Err(Error::OtherError("changefeeds not empty".into())));
+                    return;
+                }
+                e.remove()
+            }
         };
+        self.cdc_addrs.remove(&keyspace_id);
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
-        let kv = self.merged_engine.get_kv();
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
-            kv.remove_shard(region_id);
+            self.merged_engine.remove_shard(region_id);
         });
         self.merged_engine.remove_keyspace(keyspace_id);
         self.ctx.fs.get_runtime().spawn(async move {
