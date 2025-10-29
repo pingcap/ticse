@@ -84,6 +84,7 @@ use tikv_util::{
     init_task_local_sync,
     logger::set_log_level,
     metrics::{dump, dump_to},
+    shutdown_runtimes,
     store::find_peer,
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     time::{Instant, UnixSecs},
@@ -2632,6 +2633,7 @@ impl StatusServer {
     pub fn stop(self) {
         let _ = self.close_tx.send(());
         let _ = self.close_handle.unwrap().join();
+        shutdown_runtimes!(self.thread_pool);
     }
 
     // Return listening address, this may only be used for outer test
