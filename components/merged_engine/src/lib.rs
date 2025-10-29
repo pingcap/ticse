@@ -499,7 +499,7 @@ impl MergedEngine {
                 Ok(x) => return Ok(x),
                 Err(BrError::MetaNotFound(_)) => {
                     warn!("get_latest_backup: not ready");
-                    thread::sleep(Duration::from_millis(500));
+                    thread::sleep(Duration::from_secs(5));
                     continue;
                 }
                 Err(err) => return Err(box_err!(err)),
