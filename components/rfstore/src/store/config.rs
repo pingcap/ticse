@@ -280,6 +280,8 @@ impl Config {
 
         cfg.io_worker_min_write_duration = old.io_worker_min_write_duration;
 
+        cfg.skip_storage_size_metrics_threshold = old.skip_store_size_metrics_threshold;
+
         if cfg!(debug_assertions) && cfg.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
             cfg.update_safe_ts_interval.0 = cfg.raft_base_tick_interval.0 * 60;
