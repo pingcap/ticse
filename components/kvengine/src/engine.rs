@@ -146,7 +146,7 @@ impl Engine {
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
-        let dfs_load_limiter = DfsLoadLimiter::new(&config);
+        let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: papaya::HashMap::new(),
@@ -458,8 +458,8 @@ pub struct EngineCore {
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
-    available_space_bytes: AtomicU64, // Set during store heartbeat.
-    worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
+    pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl Drop for EngineCore {
