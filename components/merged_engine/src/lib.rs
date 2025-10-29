@@ -152,12 +152,10 @@ pub struct RegionProgress {
 
 impl fmt::Debug for RegionProgress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut entries: Vec<_> = self.entries.keys().collect();
-        entries.sort_unstable();
         f.debug_struct("RegionProgress")
             .field("keyspace", &self.keyspace_id)
             .field("region", &self.region_id)
-            .field("entries", &entries)
+            .field("entries", &self.entries.len())
             .field("synced", &self.synced_index)
             .field("commit", &self.commit_index)
             .field("truncated", &self.truncated_index)
