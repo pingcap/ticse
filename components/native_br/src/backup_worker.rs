@@ -139,6 +139,32 @@ impl BackupWorker {
     }
 }
 
+#[cfg(feature = "testexport")]
+#[derive(Clone)]
+pub struct BackupWorkerHandle {
+    scheduler: Scheduler<BackupTask>,
+}
+
+#[cfg(feature = "testexport")]
+impl BackupWorkerHandle {
+    pub async fn instant_backup(&self) -> Result<Arc<IncrementalBackupFile>> {
+        let (cb, fut) = paired_future_callback();
+        self.scheduler
+            .schedule(BackupTask::InstantBackup { cb })
+            .map_err(|_| Error::Stopped)?;
+        fut.await.unwrap().map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl BackupWorker {
+    pub fn handle(&self) -> BackupWorkerHandle {
+        BackupWorkerHandle {
+            scheduler: self.scheduler.clone(),
+        }
+    }
+}
+
 struct BackupRunner {
     config: BackupConfig,
     pd_client: Arc<dyn PdClient>,
