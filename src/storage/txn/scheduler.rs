@@ -603,8 +603,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 futures_executor::block_on(fut).ok()
             };
 
-            info!("scheduler_check_leader: res {:?}", res);
-
             if let Some(mut res) = res {
                 let mut err = res.response.take_header().take_error();
                 if err.has_not_leader() && err.get_not_leader().has_leader() {
