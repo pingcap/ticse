@@ -684,6 +684,8 @@ impl PdRunner {
                 Some(region_stat.approximate_kv_size),
                 columnar_kv_size,
             );
+        } else {
+            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None);
         }
 
         let changed = self
