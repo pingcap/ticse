@@ -1752,7 +1752,7 @@ impl<'a> PeerMsgHandler<'a> {
                     not_leader.set_leader(p.clone());
                 }
             }
-        } else if self.region().get_region_epoch().version != shard_ver {
+        } else if shard_ver != 0 && self.region().get_region_epoch().version != shard_ver {
             let header = resp.mut_header();
             let error = header.mut_error();
             let epoch_not_match = error.mut_epoch_not_match();

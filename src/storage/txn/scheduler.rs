@@ -559,7 +559,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 SCHED_STAGE_COUNTER_VEC.get(cmd.tag()).error.inc();
                 let scheduler = self.clone();
                 self.inner.spawn_background(async move {
-                    let leader = Self::check_leader(scheduler, region_id).await;
+                    let leader = scheduler.check_leader(region_id).await;
                     let mut not_leader_err = kvproto::errorpb::Error::default();
                     not_leader_err.mut_not_leader().set_region_id(region_id);
                     if let Some(leader) = leader {
@@ -583,8 +583,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
     }
 
-    async fn check_leader(scheduler: Scheduler<E, L>, region_id: u64) -> Option<metapb::Peer> {
-        if let Some(router) = scheduler.inner.router.as_ref() {
+    async fn check_leader(self, region_id: u64) -> Option<metapb::Peer> {
+        if let Some(router) = self.inner.router.as_ref() {
             let (cb, fut) = paired_future_callback();
             let callback = Callback::Read(Box::new(move |res| {
                 cb(res);
