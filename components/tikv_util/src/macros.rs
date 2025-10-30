@@ -177,9 +177,9 @@ macro_rules! txn_debug {
     // slog-style: message; key-value pairs
     ($msg:expr; $($args:tt)*) => {
         if $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
-            info!($msg; $($args)*);
+            info!($msg; "trace_id" => tracker::get_tls_trace_id(), $($args)*);
         } else {
-            debug!($msg; $($args)*);
+            debug!($msg; "trace_id" => tracker::get_tls_trace_id(), $($args)*);
         }
     };
     // Standard format string style: message with format args
@@ -189,6 +189,20 @@ macro_rules! txn_debug {
         } else {
             log::debug!($($arg)+);
         }
+    };
+}
+
+/// Macro to consume Arc runtimes and call shutdown_background() if the Arc
+/// is uniquely owned. Usage:
+/// shutdown_runtimes!(arc_rt1, arc_rt2, ...);
+#[macro_export]
+macro_rules! shutdown_runtimes {
+    ($($rt:expr),+ $(,)?) => {
+        $(
+            if let Some(rt) = std::sync::Arc::into_inner($rt) {
+                rt.shutdown_background();
+            }
+        )+
     };
 }
 

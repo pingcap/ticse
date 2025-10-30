@@ -18,10 +18,8 @@ use file_system::{IoPriority, IoRateLimitMode};
 use kvproto::encryptionpb::EncryptionMethod;
 use pd_client::Config as PdConfig;
 use raft_log_engine::{ReadableSize as RaftEngineReadableSize, RecoveryMode};
-use raftstore::{
-    coprocessor::{Config as CopConfig, ConsistencyCheckMethod},
-    store::Config as RaftstoreConfig,
-};
+use raftstore::coprocessor::{Config as CopConfig, ConsistencyCheckMethod};
+use rfstore::store::config::Config as RaftstoreConfig;
 use security::SecurityConfig;
 use slog::Level;
 use tikv::{
