@@ -243,3 +243,12 @@ pub(crate) enum UpdateWalResult {
     Finished { wal_size: u64 },
     NotFinished { wal_size: u64 },
 }
+
+impl UpdateWalResult {
+    pub(crate) fn metric_label(&self) -> &'static str {
+        match self {
+            Self::Finished { .. } => "finished",
+            Self::NotFinished { .. } => "not_finished",
+        }
+    }
+}

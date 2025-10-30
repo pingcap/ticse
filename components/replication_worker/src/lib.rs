@@ -6,6 +6,7 @@ mod apply_observer;
 mod delegate;
 mod error;
 mod kube;
+mod metrics;
 mod provisioned;
 mod scheduler;
 mod ticdc_util;
