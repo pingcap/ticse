@@ -307,6 +307,7 @@ pub enum RegionChangeEvent {
     Update(RegionChangeReason),
     Destroy,
     UpdateBuckets(Arc<BucketMeta>),
+    UpdateLeader(u64),
 }
 
 pub trait RegionChangeObserver: Coprocessor {

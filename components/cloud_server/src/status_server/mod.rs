@@ -587,7 +587,7 @@ impl StatusServer {
         let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
         let encoded_table_prefix_key = Bytes::from(encode_bytes(&table_prefix_key));
-        let (cb, fut) = paired_future_callback();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
         let Ok(()) = ctx.region_info_accessor.seek_region(
             &encoded_table_prefix_key.clone(),
             Box::new(move |iter| {
@@ -602,7 +602,7 @@ impl StatusServer {
                         break;
                     }
                 }
-                cb(ids);
+                tx.send(ids).unwrap();
             }),
         ) else {
             return Ok(make_response(
@@ -610,7 +610,7 @@ impl StatusServer {
                 "region info accessor seek_region error".to_string(),
             ));
         };
-        let Ok(ids) = fut.await else {
+        let Ok(ids) = rx.recv() else {
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "region info accessor seek_region callback error".to_string(),
@@ -2354,36 +2354,19 @@ impl StatusServer {
             }
         };
 
-        let (callback, future) = paired_future_callback();
-        if let Err(e) = ctx
-            .region_info_accessor
-            .find_region_by_id(region_id, callback)
-        {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            ));
-        }
-        match future.await {
-            Ok(resp) => {
-                let body = if debug {
-                    format!("{:?}", resp).into_bytes()
-                } else {
-                    Self::make_sync_region_resp(
-                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
-                        ctx.rfengine.get_engine_id(),
-                        resp.as_slice(),
-                    )
-                    .write_to_bytes()
-                    .unwrap()
-                };
-                Ok(Response::new(body.into()))
-            }
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            )),
-        }
+        let resp = ctx.region_info_accessor.find_region_by_id(region_id);
+        let body = if debug {
+            format!("{:?}", resp).into_bytes()
+        } else {
+            Self::make_sync_region_resp(
+                ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                ctx.rfengine.get_engine_id(),
+                resp.as_slice(),
+            )
+            .write_to_bytes()
+            .unwrap()
+        };
+        Ok(Response::new(body.into()))
     }
 
     async fn handle_sync_region(
@@ -2429,36 +2412,21 @@ impl StatusServer {
             end.extend(GLOBAL_SHARD_END_KEY);
         }
         let end = encode_bytes(&end);
-        let (callback, future) = paired_future_callback();
-        if let Err(e) = ctx
+        let resp = ctx
             .region_info_accessor
-            .get_regions_in_range_opt(&start, &end, reverse, limit, callback)
-        {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            ));
-        }
-        match future.await {
-            Ok(resp) => {
-                let body = if debug {
-                    format!("{:#?}", resp).into_bytes()
-                } else {
-                    Self::make_sync_region_resp(
-                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
-                        ctx.rfengine.get_engine_id(),
-                        &resp,
-                    )
-                    .write_to_bytes()
-                    .unwrap()
-                };
-                Ok(Response::new(body.into()))
-            }
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            )),
-        }
+            .get_regions_in_range_opt(&start, &end, reverse, limit);
+        let body = if debug {
+            format!("{:#?}", resp).into_bytes()
+        } else {
+            Self::make_sync_region_resp(
+                ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                ctx.rfengine.get_engine_id(),
+                &resp,
+            )
+            .write_to_bytes()
+            .unwrap()
+        };
+        Ok(Response::new(body.into()))
     }
 
     fn make_sync_region_resp(
