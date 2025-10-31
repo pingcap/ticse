@@ -171,8 +171,8 @@ struct BackupRunner {
     periodic_backup_interval: Duration,
     batch_interval: Duration,
 
-    last_backup_time: Instant,
-    last_backup_ts: u64,
+    last_backup_time: Instant, // The `backup_time` of last batch.
+    last_backup_ts: u64,       // The `backup_ts` of last successful backup.
     last_backup_meta: Option<ClusterBackupMeta>,
 
     pending_reqs: Vec<BackupRequest>,
@@ -274,8 +274,9 @@ impl BackupRunner {
         let batch = BackupBatch {
             reqs,
             backup_ts,
-            req_time: Instant::now_coarse(),
+            backup_time: Instant::now_coarse(),
         };
+        self.last_backup_time = batch.backup_time;
         self.pending_batches.push(batch);
     }
 
@@ -287,7 +288,7 @@ impl BackupRunner {
         let now = Instant::now_coarse();
         let mut batches = self
             .pending_batches
-            .extract_if(|x| x.req_time + self.config.backup_delay.0 <= now)
+            .extract_if(|x| x.backup_time + self.config.backup_delay.0 <= now)
             .collect::<Vec<_>>();
         let mut last_batch = batches.pop()?;
         // Merge batch.
@@ -311,11 +312,9 @@ impl BackupRunner {
         {
             warn!("backup worker: backup_ts conflict, retry";
                 "backup_ts" => backup_ts, "last_backup_ts" => self.last_backup_ts);
-            self.pending_batches.push(batch);
+            self.pending_reqs.extend(batch.reqs);
             return;
         }
-
-        self.last_backup_time = Instant::now();
 
         info!("backup worker: start backup"; "backup_ts" => backup_ts);
         let res = backup::backup_cluster_with_ts(
@@ -459,7 +458,7 @@ impl Drop for BackupRequest {
 struct BackupBatch {
     reqs: Vec<BackupRequest>,
     backup_ts: u64,
-    req_time: Instant,
+    backup_time: Instant,
 }
 
 #[cfg(test)]
