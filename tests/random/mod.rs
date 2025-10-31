@@ -725,12 +725,18 @@ pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
                     id_ver, node_id
                 )
             });
-            assert_eq!(shard.id, region.region.id);
-            assert_eq!(shard.ver, region.region.get_region_epoch().get_version());
-            assert_eq!(shard.is_active(), region.role == StateRole::Leader);
+            let region_version = region.region.get_region_epoch().get_version();
+            assert_eq!(shard.ver, region_version, "shard {}", id_ver);
+            let region_is_leader = region.role == StateRole::Leader;
+            assert_eq!(shard.is_active(), region_is_leader, "shard {}", id_ver);
             let encoded_start_key = encode_bytes(&shard.outer_start);
-            let region2 = accessor.find_region_by_key(&encoded_start_key).unwrap();
-            assert_eq!(shard.id, region2.id)
+            let Ok(region2) = accessor.find_region_by_key(&encoded_start_key) else {
+                panic!(
+                    "region for start key {:?} not found in region info accessor on node {}",
+                    shard.outer_start, node_id
+                )
+            };
+            assert_eq!(shard.id, region2.id, "shard {}", id_ver);
         }
     }
 }
