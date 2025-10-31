@@ -816,7 +816,7 @@ mod tests {
 
     use super::DmaBuffer;
     use crate::{
-        compact_worker::wal_file_name,
+        bg_service_worker::wal_file_name,
         config::Config,
         iterator::WalIterator,
         test_util::{get_epoch_file_off, init_logger, prepare_rfengine, prepare_rfengine_with_idx},

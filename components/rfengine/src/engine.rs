@@ -165,8 +165,8 @@ pub struct RfEngineCore {
     /// Tracks the epoch ID that has been compacted.
     pub(crate) compacted_epoch: Arc<AtomicU32>,
 
-    /// Per-peer Rlog files, shared between RfEngineCore and CompactWorker.
-    /// Updated by the CompactWorker after compaction; read by RfEngineCore to
+    /// Per-peer Rlog files, shared between RfEngineCore and BgServiceWorker.
+    /// Updated by the BgServiceWorker after compaction; read by RfEngineCore to
     /// decide which raft entries to offload to disk. Uses `ArcSwap` for
     /// lock-free reads to avoid impacting RfEngineCore's write path.
     pub(crate) peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,

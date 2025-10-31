@@ -25,7 +25,10 @@ use tikv_util::{
 };
 
 use crate::{
-    compact_worker::{backup_callback, wal_file_name, CompactTask, CompactWorker, WorkerHandle},
+    bg_service_worker::{
+        backup_callback, wal_file_name, BgServiceWorker, Task as BackgroundServiceTask,
+        WorkerHandle,
+    },
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
@@ -97,7 +100,7 @@ pub(crate) struct ServiceWorker {
     pending_compact_wb_count: Arc<AtomicUsize>,
     bytes_since_last_sync: u64,
     rx: Receiver<ServiceTask>,
-    compact_worker_handle: WorkerHandle,
+    bg_service_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
     dfs_worker_healthy: Healthy,
     // Shared statistic across dfs worker and compact worker
@@ -127,10 +130,10 @@ impl ServiceWorker {
         });
         let engine_id = manifest.engine_id.clone();
         let pending_compact_wb_count = Arc::new(AtomicUsize::default());
-        let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
-        let mut compact_worker = CompactWorker::new(
+        let (bg_worker_tx, bg_worker_rx) = tikv_util::mpsc::unbounded();
+        let mut bg_service_worker = BgServiceWorker::new(
             dir.clone(),
-            compact_rx,
+            bg_worker_rx,
             manifest,
             compacted_epoch.clone(),
             lightweight_backup_config.as_ref(),
@@ -145,10 +148,10 @@ impl ServiceWorker {
         );
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())
-            .spawn_wrapper(move || compact_worker.run())
+            .spawn_wrapper(move || bg_service_worker.run())
             .unwrap();
-        let compact_worker_handle = WorkerHandle {
-            task_sender: compact_worker_tx.clone(),
+        let bg_service_worker_handle = WorkerHandle {
+            task_sender: bg_worker_tx.clone(),
             handle: Some(handle),
         };
 
@@ -161,7 +164,7 @@ impl ServiceWorker {
                 engine_id.clone(),
                 healthy.clone(),
                 dfs_worker_rx,
-                compact_worker_tx,
+                bg_worker_tx,
                 service_worker_epoch.clone(),
                 statistic.clone(),
             );
@@ -185,7 +188,7 @@ impl ServiceWorker {
             bytes_since_last_sync: 0,
             dfs_worker_handle,
             rx,
-            compact_worker_handle,
+            bg_service_worker_handle,
             dfs_worker_healthy: healthy,
             statistics: statistic,
         }
@@ -363,9 +366,9 @@ impl ServiceWorker {
                     .unwrap();
             }
         }
-        self.compact_worker_handle
+        self.bg_service_worker_handle
             .task_sender
-            .send(CompactTask::Compact {
+            .send(BackgroundServiceTask::Compact {
                 epoch_id,
                 compact_wb: self.compact_wb.take(),
             })
@@ -398,11 +401,11 @@ impl ServiceWorker {
             task_sender.send(ObjectStorageTask::Close).unwrap();
             handle.join().unwrap();
         }
-        self.compact_worker_handle
+        self.bg_service_worker_handle
             .task_sender
-            .send(CompactTask::Close)
+            .send(BackgroundServiceTask::Close)
             .unwrap();
-        let join_handle = self.compact_worker_handle.handle.take().unwrap();
+        let join_handle = self.bg_service_worker_handle.handle.take().unwrap();
         join_handle.join().unwrap();
     }
 
@@ -413,9 +416,9 @@ impl ServiceWorker {
         if task.config.lightweight {
             self.lightweight_backup(task);
         } else {
-            self.compact_worker_handle
+            self.bg_service_worker_handle
                 .task_sender
-                .send(CompactTask::HeavyBackup(task))
+                .send(BackgroundServiceTask::HeavyBackup(task))
                 .unwrap();
         }
     }

@@ -23,7 +23,7 @@ use tikv_util::{
 use tokio::task::JoinHandle;
 
 use crate::{
-    compact_worker::CompactTask,
+    bg_service_worker::Task as BackgroundServiceTask,
     compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
@@ -101,7 +101,7 @@ pub(crate) struct ObjectStorageWorker {
     config: LightweightBackupConfig,
     engine_id: Arc<AtomicU64>,
     task_rx: Receiver<ObjectStorageTask>,
-    compact_worker_tx: Sender<CompactTask>,
+    bg_service_task_tx: Sender<BackgroundServiceTask>,
     service_worker_epoch: Arc<AtomicU32>,
     buf: Vec<u8>,
     async_wal_file: Option<fs::File>,
@@ -131,7 +131,7 @@ impl ObjectStorageWorker {
         engine_id: Arc<AtomicU64>,
         dfs_worker_healthy: Healthy,
         task_rx: Receiver<ObjectStorageTask>,
-        compact_worker_tx: Sender<CompactTask>,
+        bg_service_task_tx: Sender<BackgroundServiceTask>,
         service_worker_epoch: Arc<AtomicU32>,
         statistic: Arc<DfsStatistic>,
     ) -> Self {
@@ -145,7 +145,7 @@ impl ObjectStorageWorker {
             epoch_id,
             engine_id,
             task_rx,
-            compact_worker_tx,
+            bg_service_task_tx,
             service_worker_epoch,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
             async_wal_file: None,
@@ -248,7 +248,9 @@ impl ObjectStorageWorker {
             Ok(need_snapshot) => {
                 if need_snapshot {
                     // Send task to compact worker to trigger a snapshot.
-                    self.compact_worker_tx.send(CompactTask::Snapshot).unwrap();
+                    self.bg_service_task_tx
+                        .send(BackgroundServiceTask::Snapshot)
+                        .unwrap();
                 }
             }
             Err(err) => {

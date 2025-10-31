@@ -57,14 +57,14 @@ const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
 const DELAY_SYNC_THRESHOLD: usize = 16 * 1024;
 
 pub(crate) struct WorkerHandle {
-    pub(crate) task_sender: Sender<CompactTask>,
+    pub(crate) task_sender: Sender<Task>,
     pub(crate) handle: Option<JoinHandle<()>>,
 }
 
-pub(crate) struct CompactWorker {
+pub(crate) struct BgServiceWorker {
     dir: PathBuf,
     manifest: Manifest,
-    task_rx: Receiver<CompactTask>,
+    task_rx: Receiver<Task>,
     snap_task_handle: Option<
         JoinHandle<
             std::result::Result<
@@ -98,10 +98,10 @@ pub(crate) struct CompactWorker {
     statistic: Arc<DfsStatistic>,
 }
 
-impl CompactWorker {
+impl BgServiceWorker {
     pub(crate) fn new(
         dir: PathBuf,
-        task_rx: Receiver<CompactTask>,
+        task_rx: Receiver<Task>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup_cfg: Option<&LightweightBackupConfig>,
@@ -153,15 +153,15 @@ impl CompactWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                CompactTask::Compact {
+                Task::Compact {
                     epoch_id,
                     compact_wb,
                 } => self.handle_compact(epoch_id, compact_wb),
-                CompactTask::HeavyBackup(task) => self.handle_heavy_backup(task),
-                CompactTask::Snapshot => {
+                Task::HeavyBackup(task) => self.handle_heavy_backup(task),
+                Task::Snapshot => {
                     self.handle_snapshot();
                 }
-                CompactTask::Close => {
+                Task::Close => {
                     self.handle_close();
                     return;
                 }
@@ -1037,7 +1037,7 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
-pub(crate) enum CompactTask {
+pub(crate) enum Task {
     Compact {
         epoch_id: u32,
         // cache write batch for compact.
@@ -1246,7 +1246,7 @@ mod tests {
         raft_log_file_name, region_state_key, store_raft_log_file_key,
         test_util::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
         write_batch::PeerBatch,
-        CompactWorker, RfEngine, RfEngineConfig, WalWriter, WriterType,
+        BgServiceWorker, RfEngine, RfEngineConfig, WalWriter, WriterType,
     };
 
     const RANDOM_STR_MAX_LEN: usize = 1024;
@@ -1291,7 +1291,7 @@ mod tests {
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let mut worker = CompactWorker::new(
+        let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1408,7 +1408,7 @@ mod tests {
     }
 
     fn generate_rlog_files(
-        worker: &mut CompactWorker,
+        worker: &mut BgServiceWorker,
         raft_logs: &mut RaftLogs,
         peer_id: u64,
         region_id: u64,
@@ -1449,7 +1449,7 @@ mod tests {
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let mut worker = CompactWorker::new(
+        let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1588,10 +1588,13 @@ mod tests {
     fn test_get_keyspace_id_from_peer() {
         init_logger();
         let mut peer_meta = rfenginepb::PeerMeta::default();
-        assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 0);
+        assert_eq!(BgServiceWorker::get_keyspace_id_from_peer(1, &peer_meta), 0);
         write_keyspace_state(&mut peer_meta, 100);
         write_keyspace_state(&mut peer_meta, 200);
-        assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 200);
+        assert_eq!(
+            BgServiceWorker::get_keyspace_id_from_peer(1, &peer_meta),
+            200
+        );
     }
 
     #[test]
@@ -1604,7 +1607,7 @@ mod tests {
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let mut worker = CompactWorker::new(
+        let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1680,7 +1683,7 @@ mod tests {
         let (_, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
-        let mut worker = CompactWorker::new(
+        let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
