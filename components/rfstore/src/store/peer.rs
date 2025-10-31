@@ -2899,11 +2899,8 @@ impl Peer {
             "peer_id" => self.peer_id(),
             "region" => ?region,
         );
-
         // TODO(x) update commit group
-        meta.region_map.put(region);
-        let readers = meta.readers.pin();
-        readers.insert(self.region_id, ReadDelegate::from_peer(self));
+        meta.set_region(region, self, RegionChangeReason::RestoreSnapshot);
         true
     }
 

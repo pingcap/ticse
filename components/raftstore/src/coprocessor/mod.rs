@@ -299,6 +299,7 @@ pub enum RegionChangeReason {
     CommitMerge,
     RollbackMerge,
     RestoreShard,
+    RestoreSnapshot,
 }
 
 #[derive(Clone, Debug, PartialEq)]

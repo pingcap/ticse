@@ -3,11 +3,10 @@
 use std::{
     collections::Bound::{Excluded, Unbounded},
     fmt::{Display, Formatter, Result as FmtResult},
-    sync::{mpsc, Arc, Mutex, RwLock},
+    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 
-use collections::HashSet;
 use engine_traits::KvEngine;
 use itertools::Itertools;
 use kvproto::metapb::Region;
@@ -106,6 +105,10 @@ impl RegionInfo {
             .get_peers()
             .iter()
             .find(|p| p.get_id() == self.leader_id)
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.role == StateRole::Leader
     }
 }
 
@@ -223,20 +226,19 @@ pub struct RegionCollector {
     // HashMap: region_id -> (Region, State)
     regions: RegionsMap,
 
-    region_leaders: Arc<RwLock<HashSet<u64>>>,
-
     region_ranges_skl: RegionRangesMap,
 }
 
-impl RegionCollector {
-    pub fn new(region_leaders: Arc<RwLock<HashSet<u64>>>) -> Self {
+impl Default for RegionCollector {
+    fn default() -> Self {
         Self {
-            region_leaders,
             regions: Arc::new(HashMap::new()),
             region_ranges_skl: Arc::new(crossbeam_skiplist::SkipMap::default()),
         }
     }
+}
 
+impl RegionCollector {
     pub fn create_region(&mut self, region: Region, role: StateRole) {
         let end_key = RangeKey::from_end_key(region.get_end_key().to_vec());
         let region_id = region.get_id();
@@ -411,21 +413,10 @@ impl RegionCollector {
                 "region_id" => region.get_id(),
             )
         }
-        self.region_leaders
-            .write()
-            .unwrap()
-            .remove(&region.get_id());
     }
 
     fn handle_role_change(&mut self, region: Region, new_role: StateRole) {
         let region_id = region.get_id();
-
-        if new_role == StateRole::Leader {
-            self.region_leaders.write().unwrap().insert(region_id);
-        } else {
-            self.region_leaders.write().unwrap().remove(&region_id);
-        }
-
         {
             let guard = self.regions.guard();
             if self.regions.get(&region_id, &guard).is_some() {
@@ -584,6 +575,24 @@ impl RegionCollector {
         regions
     }
 
+    pub fn handle_get_region_ids_in_range(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Vec<u64> {
+        let end_key = RangeKey::from_end_key(end_key);
+        let mut region_ids = vec![];
+        let guard = self.regions.guard();
+        for e in self
+            .region_ranges_skl
+            .range((Excluded(RangeKey::from_start_key(start_key)), Unbounded))
+        {
+            if let Some(region_info) = self.regions.get(e.value(), &guard) {
+                if RangeKey::from_start_key(region_info.region.get_start_key().to_vec()) > end_key {
+                    break;
+                }
+                region_ids.push(region_info.region.get_id());
+            }
+        }
+        region_ids
+    }
+
     fn handle_raftstore_event(&mut self, event: RaftStoreEvent) {
         {
             let region = event.get_region();
@@ -657,7 +666,7 @@ impl RunnableWithTimer for RegionCollector {
         let guard = self.regions.guard();
         for (_k, r) in self.regions.iter(&guard) {
             count += 1;
-            if r.role == StateRole::Leader {
+            if r.is_leader() {
                 leader += 1;
             }
             buckets_count += r.buckets.keys.len().saturating_sub(1);
@@ -698,9 +707,8 @@ impl RegionInfoAccessor {
     /// once. If it's needed in different places, just clone it, and their
     /// contents are shared.
     pub fn new(host: &mut CoprocessorHost<impl KvEngine>) -> Self {
-        let region_leaders = Arc::new(RwLock::new(HashSet::default()));
         let worker = WorkerBuilder::new("region-collector-worker").create();
-        let collector = RegionCollector::new(region_leaders);
+        let collector = RegionCollector::default();
         let scheduler = worker.start_with_timer("region-collector-worker", collector.clone());
         register_region_event_listener(host, scheduler.clone());
 
@@ -709,11 +717,6 @@ impl RegionInfoAccessor {
             scheduler,
             collector,
         }
-    }
-
-    /// Get a set of region leader ids.
-    pub fn region_leaders(&self) -> Arc<RwLock<HashSet<u64>>> {
-        self.collector.region_leaders.clone()
     }
 
     /// Stops the `RegionInfoAccessor`. It should be stopped after raftstore.
@@ -744,6 +747,19 @@ impl RegionInfoAccessor {
             reverse,
             limit,
         )
+    }
+
+    pub fn get_region_ids_in_range(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Vec<u64> {
+        self.collector
+            .handle_get_region_ids_in_range(start_key, end_key)
+    }
+
+    pub fn map_len(&self) -> usize {
+        self.collector.regions.len()
+    }
+
+    pub fn skl_len(&self) -> usize {
+        self.collector.region_ranges_skl.len()
     }
 }
 
@@ -873,10 +889,6 @@ mod tests {
     use txn_types::Key;
 
     use super::*;
-
-    fn new_region_collector() -> RegionCollector {
-        RegionCollector::new(Arc::new(RwLock::new(HashSet::default())))
-    }
 
     fn new_region(id: u64, start_key: &[u8], end_key: &[u8], version: u64) -> Region {
         let mut region = Region::default();
@@ -1124,7 +1136,7 @@ mod tests {
 
     #[test]
     fn test_ignore_invalid_version() {
-        let mut c = new_region_collector();
+        let mut c = RegionCollector::default();
 
         c.handle_raftstore_event(RaftStoreEvent::CreateRegion {
             region: new_region(1, b"k1", b"k3", 0),
@@ -1153,7 +1165,7 @@ mod tests {
             region_with_conf(6, b"k7", b"", 20, 10),
         ];
 
-        let mut c = new_region_collector();
+        let mut c = RegionCollector::default();
         must_load_regions(&mut c, regions);
 
         assert!(c.check_region_range(&region_with_conf(1, b"", b"k1", 10, 10), false));
@@ -1216,7 +1228,7 @@ mod tests {
             new_region(6, b"k7", b"", 1),
         ];
 
-        let mut c = new_region_collector();
+        let mut c = RegionCollector::default();
         must_load_regions(&mut c, &init_regions);
         let mut regions: Vec<_> = init_regions
             .iter()
@@ -1247,7 +1259,7 @@ mod tests {
         check_collection(&c, &[]);
 
         // Test that the region with the same id will be kept in the collection
-        c = new_region_collector();
+        c = RegionCollector::default();
         must_load_regions(&mut c, &init_regions);
 
         c.check_region_range(&new_region(3, b"k1", b"k7", 2), true);
@@ -1266,7 +1278,7 @@ mod tests {
 
     #[test]
     fn test_basic_updating() {
-        let mut c = new_region_collector();
+        let mut c = RegionCollector::default();
         let init_regions = &[
             new_region(1, b"", b"k1", 1),
             new_region(2, b"k1", b"k9", 1),
@@ -1334,7 +1346,7 @@ mod tests {
     /// correct, no matter what the events' order to happen is.
     /// Values in `seq` and of `derive_index` start from 1.
     fn test_split_impl(derive_index: usize, seq: &[usize]) {
-        let mut c = new_region_collector();
+        let mut c = RegionCollector::default();
         let init_regions = &[
             new_region(1, b"", b"k1", 1),
             new_region(2, b"k1", b"k9", 1),
@@ -1387,7 +1399,7 @@ mod tests {
     }
 
     fn test_merge_impl(to_left: bool, update_first: bool) {
-        let mut c = new_region_collector();
+        let mut c = RegionCollector::default();
         let init_regions = &[
             region_with_conf(1, b"", b"k1", 1, 1),
             region_with_conf(2, b"k1", b"k2", 1, 100),
@@ -1431,7 +1443,7 @@ mod tests {
 
     #[test]
     fn test_extreme_cases() {
-        let mut c = new_region_collector();
+        let mut c = RegionCollector::default();
         let init_regions = &[
             new_region(1, b"", b"k1", 1),
             new_region(2, b"k1", b"k9", 1),

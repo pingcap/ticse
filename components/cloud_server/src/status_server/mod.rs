@@ -14,7 +14,7 @@ use std::{
 };
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
@@ -31,6 +31,7 @@ use hyper::{
     Body, Method, Request, Response, Server, StatusCode,
 };
 use hyper_rustls::acceptor::TlsStream;
+use keys::next_key;
 use kvengine::{
     dfs::FileType,
     table::{BoundedDataSet, InnerKey, SnapVersion},
@@ -586,36 +587,11 @@ impl StatusServer {
         };
         let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
-        let encoded_table_prefix_key = Bytes::from(encode_bytes(&table_prefix_key));
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
-        let Ok(()) = ctx.region_info_accessor.seek_region(
-            &encoded_table_prefix_key.clone(),
-            Box::new(move |iter| {
-                let mut ids = vec![];
-                for region in iter {
-                    ids.push(region.region.id);
-                    if !region
-                        .region
-                        .end_key
-                        .starts_with(encoded_table_prefix_key.chunk())
-                    {
-                        break;
-                    }
-                }
-                tx.send(ids).unwrap();
-            }),
-        ) else {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "region info accessor seek_region error".to_string(),
-            ));
-        };
-        let Ok(ids) = rx.recv() else {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "region info accessor seek_region callback error".to_string(),
-            ));
-        };
+        let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
+        let encoded_table_prefix_end_key = next_key(&encoded_table_prefix_key);
+        let ids = ctx
+            .region_info_accessor
+            .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
         let resp = ctx
             .kvengine
             .collect_columnar_status(keyspace_id, table_id, index_id, ids);

@@ -717,6 +717,8 @@ pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
         let accessor = cluster.get_region_info_accessor(node_id);
         let kvengine = cluster.get_kvengine(node_id);
         let id_vers = kvengine.get_all_shard_id_vers();
+        assert_eq!(id_vers.len(), accessor.map_len());
+        assert_eq!(id_vers.len(), accessor.skl_len());
         for id_ver in id_vers {
             let shard = kvengine.get_shard(id_ver.id).unwrap();
             let region = accessor.find_region_by_id(id_ver.id).unwrap_or_else(|| {
@@ -727,8 +729,7 @@ pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
             });
             let region_version = region.region.get_region_epoch().get_version();
             assert_eq!(shard.ver, region_version, "shard {}", id_ver);
-            let region_is_leader = region.role == StateRole::Leader;
-            assert_eq!(shard.is_active(), region_is_leader, "shard {}", id_ver);
+            assert_eq!(shard.is_active(), region.is_leader(), "shard {}", id_ver);
             let encoded_start_key = encode_bytes(&shard.outer_start);
             let Ok(region2) = accessor.find_region_by_key(&encoded_start_key) else {
                 panic!(

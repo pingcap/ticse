@@ -563,7 +563,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if let Some(region_info_accessor) = self.inner.region_info_accessor.as_ref() {
             let region = region_info_accessor.find_region_by_id(region_id);
             if let Some(region) = region {
-                if region.role == StateRole::Leader {
+                let is_leader = fail::eval("check_leader_peer_is_leader", |t| {
+                    t.and_then(|s: String| s.parse::<bool>().ok())
+                })
+                .flatten()
+                .unwrap_or(region.is_leader());
+                if is_leader {
                     return Ok(());
                 }
                 let mut not_leader_err = kvproto::errorpb::Error::default();
