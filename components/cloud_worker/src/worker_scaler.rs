@@ -748,25 +748,9 @@ impl WorkerScaler {
         }
 
         let svc_name = new_worker_svc_name(task_id);
-        match self.svc_api.get(&svc_name).await {
-            Ok(_) => {}
-            Err(kube::Error::Api(e)) if e.code == 404 => {
-                let sts_name = new_worker_sts_name(task_id);
-                if let Err(create_err) = self
-                    .create_svc(svc_name.clone(), sts_name, self.config.worker_port as i32)
-                    .await
-                {
-                    warn!(
-                        "failed to create svc {} for task {}: {:?}",
-                        svc_name, task_id, create_err
-                    );
-                    return;
-                }
-            }
-            Err(err) => {
-                warn!("get svc {} err {:?}", svc_name, err);
-                return;
-            }
+        if let Err(err) = self.svc_api.get(&svc_name).await {
+            warn!("check svc {} err {:?}", svc_name, err);
+            return;
         }
         let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
         let mut worker_pod = locked_worker_pod.write().await;
