@@ -414,7 +414,6 @@ impl WorkerScaler {
             )));
         }
 
-        tokio::time::sleep(Duration::from_secs(5)).await;
         match self.pods_map.entry(task_id.to_string()) {
             Entry::Occupied(_) => {
                 // don't return directly because the pod may be not ready.
