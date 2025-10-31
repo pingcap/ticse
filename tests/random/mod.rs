@@ -45,7 +45,6 @@ use kvengine::{
 use kvproto::metapb::Store;
 use native_br::{common::send_request_to_store_with_retry, error::Error::HttpError};
 use pd_client::PdClient;
-use raft::StateRole;
 use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};

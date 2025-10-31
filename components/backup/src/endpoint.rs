@@ -22,7 +22,6 @@ use kvproto::{
     metapb::*,
 };
 use online_config::OnlineConfig;
-use raft::StateRole;
 use raftstore::coprocessor::RegionInfoProvider;
 use tikv::{
     config::BackupConfig,
@@ -1241,6 +1240,7 @@ pub mod tests {
     use file_system::{IoOp, IoRateLimiter, IoType};
     use futures::{executor::block_on, stream::StreamExt};
     use kvproto::metapb;
+    use raft::StateRole;
     use raftstore::coprocessor::{RegionCollector, Result as CopResult, SeekRegionCallback};
     use rand::Rng;
     use tempfile::TempDir;

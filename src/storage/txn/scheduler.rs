@@ -47,7 +47,6 @@ use kvproto::{
 };
 use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
-use raft::StateRole;
 use raftstore::{
     coprocessor::RegionInfoProvider,
     store::{FlowStatsReporter, TxnExt},
