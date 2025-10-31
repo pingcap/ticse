@@ -1005,13 +1005,11 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let full_source_key = format!("{}/{}", self.bucket, source_key);
+        let full_source_key = format!("/{}/{}", self.bucket, source_key);
         loop {
             let mut req = self.new_request("PUT", target_key);
-            req.add_header(
-                self.provider.build_header_key("copy-source"),
-                &full_source_key,
-            );
+            // `x-oss-copy-source` not effective on Aliyun, but `x-amz-copy-source` works.
+            req.add_header("x-amz-copy-source", &full_source_key);
             req.add_header(
                 self.provider.build_header_key("metadata-directive"),
                 "REPLACE",

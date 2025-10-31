@@ -10,6 +10,7 @@ mod backup;
 mod check_columnar;
 mod check_table;
 mod common;
+mod dfs;
 mod dfsgc;
 mod http;
 mod mvcc;
@@ -38,6 +39,7 @@ use crate::{
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_columnar::{execute_check_columnar, CheckColumnarArgs},
     check_table::{execute_check_table, CheckTableArgs},
+    dfs::{execute_dfs, DfsCommand},
     dfsgc::{execute_dfsgc, DfsGcArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
@@ -61,6 +63,9 @@ fn main() {
     match x.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
+        }
+        Dfs(dfs_cmd) => {
+            execute_dfs(dfs_cmd);
         }
         UnsafeRecover(unsafe_recover) => {
             execute_unsafe_recover(unsafe_recover);
@@ -158,6 +163,8 @@ pub struct Cli {
 pub enum Commands {
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
+    /// Basic dfs operations.
+    Dfs(DfsCommand),
     /// Unsafely recover the cluster by directly modifying the data on the raft
     /// engine.
     UnsafeRecover(UnsafeRecoverArgs),
