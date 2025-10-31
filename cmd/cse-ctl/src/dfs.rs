@@ -7,14 +7,26 @@ use clap::{Parser, Subcommand};
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs, Tagging};
 
+// On AWS
+// /cse-ctl dfs put ./upload.log prefix/data.log \
+// --storage-class STANDARD \
+// --tags "env=prod&delete=true"
+//
+// /cse-ctl dfs copy prefix/data.log prefix/data1.log \
+// --storage-class STANDARD_IA \
+// --tags "delete=true"
+//
+// /cse-ctl dfs get prefix/data1.log ./downloaded.log
+//
+// On Aliyun
 // /cse-ctl dfs put ./upload.log prefix/data.log \
 // --storage-class Standard \
 // --tags "env=prod&delete=true"
-
+//
 // /cse-ctl dfs copy prefix/data.log prefix/data1.log \
 // --storage-class IA \
 // --tags "delete=true"
-
+//
 // /cse-ctl dfs get prefix/data1.log ./downloaded.log
 
 #[derive(Parser)]
