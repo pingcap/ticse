@@ -607,7 +607,7 @@ impl PdRunner {
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
-        region_stat: RegionStat,
+        mut region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
         skip_storage_size_metric: bool,
     ) {
@@ -676,6 +676,18 @@ impl PdRunner {
         } else {
             None
         };
+        // Since the columnar kv size is equal to the kv size when there has any TiFlash
+        // replicas or columnar one table, we mannually set the columnar kv size
+        // here. Once `region_stat.approximate_columnar_kv_size` is refreshed, as
+        // mentioned in the comment above inside the if-else statement where
+        // `columnar_kv_size` is set, we should no longer update the columnar KV size
+        // to `region_stat.approximate_columnar_kv_size` manually here.
+        if let Some(columnar_kv_size) = columnar_kv_size {
+            // Ensure the original value won't be overwritten unexpectedly.
+            if region_stat.approximate_columnar_kv_size == 0 {
+                region_stat.approximate_columnar_kv_size = columnar_kv_size;
+            }
+        }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         if !skip_storage_size_metric {
             PdRunner::set_storage_size_metric(
