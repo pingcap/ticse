@@ -76,3 +76,4 @@ zipf = "7.0"
 
 [dev-dependencies]
 collections = { path = "../collections" }
+rfengine = { path = "../rfengine", features = ["testexport"] }
