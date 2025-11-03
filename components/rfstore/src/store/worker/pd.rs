@@ -1707,7 +1707,7 @@ impl PdRunner {
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
-        region_stat: RegionStat,
+        mut region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
         skip_storage_size_metric: bool,
         bucket_meta: Option<metapb::BucketMeta>,

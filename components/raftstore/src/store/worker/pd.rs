@@ -23,3 +23,4 @@ pub trait FlowStatsReporter: Send + Clone + Sync + 'static {
 
     fn report_write_stats(&self, write_stats: WriteStats);
 }
+

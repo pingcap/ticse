@@ -337,8 +337,8 @@ impl super::Engine {
                 .iter()
                 .map(|mem_tbl| mem_tbl.size())
                 .sum::<u64>();
-            let cached_stats = shard.store_usage_stats.read().unwrap().clone();
 
+            let cached_stats = shard.store_usage_stats.read().unwrap().clone();
             store_stats.mem_tables_size += mem_table_size;
             store_stats.total_data_size += cached_stats.total_data_size;
             store_stats.ia.merge(&cached_stats.ia);
