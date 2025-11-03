@@ -46,6 +46,9 @@ use crate::{
     *,
 };
 
+pub const MIN_EPOCH_ROTATE_LEN: usize = 4;
+pub const MAX_EPOCH_ROTATE_LEN: usize = 32;
+
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 
@@ -173,7 +176,12 @@ impl RfEngineCore {
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         let wal_secondary_dir =
             (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
-        init_wal_files(dir, wal_sync_dir.as_ref(), wal_secondary_dir.as_ref())?;
+        init_wal_files(
+            dir,
+            wal_sync_dir.as_ref(),
+            wal_secondary_dir.as_ref(),
+            cfg.epoch_rotate_len,
+        )?;
 
         // Lock the rfengine directory to prevent concurrent opening.
         let lock_path = dir.join("LOCK");
@@ -724,10 +732,11 @@ pub fn lightweight_restore(
     snap_epoch: u32,
     snap_meta: Bytes,
     snap_rlog: Bytes,
+    epoch_rotate_len: usize,
 ) -> Result<u32> {
     let start_time = Instant::now_coarse();
 
-    init_wal_files(dir, None, None)?;
+    init_wal_files(dir, None, None, epoch_rotate_len)?;
 
     let mut snap_store_meta = StoreBackupMeta::default();
     if snap_epoch > 0 {
@@ -778,13 +787,14 @@ pub fn restore(
     store_id: u64,
     dir: &Path,
     keyspace: Option<u32>,
+    epoch_rotate_len: usize,
 ) {
     let store_meta = cluster_backup
         .get_stores()
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
-    init_wal_files(dir, None, None).unwrap();
+    init_wal_files(dir, None, None, epoch_rotate_len).unwrap();
     let wal_chunks = store_meta.get_wal_chunks();
     if !wal_chunks.is_empty() {
         let keys: Vec<(String, GetObjectOptions)> = wal_chunks
@@ -830,11 +840,12 @@ pub(crate) fn init_wal_files(
     dir: &Path,
     wal_sync_dir: Option<&PathBuf>,
     wal_secondary_dir: Option<&PathBuf>,
+    epoch_rotate_len: usize,
 ) -> Result<()> {
     if !dir.exists() {
         create_dir_all(dir)?;
     }
-    open_wal_files(dir)?;
+    open_wal_files(dir, epoch_rotate_len)?;
     if let Some(wal_secondary_dir) = wal_secondary_dir {
         if !wal_secondary_dir.exists() {
             create_dir_all(wal_secondary_dir)?;
@@ -851,12 +862,12 @@ pub(crate) fn init_wal_files(
     // In case the upgrade process is interrupted, we can resume it later.
     let upgrade_mark_file = upgrade_mark_file_path(dir);
     if !upgrade_mark_file.exists() {
-        if all_wal_files_exists(wal_sync_dir.as_path()) {
+        if all_wal_files_exists(wal_sync_dir.as_path(), epoch_rotate_len) {
             return Ok(()); // already upgraded.
         }
         File::create(upgrade_mark_file.as_path())?;
     }
-    copy_wal_files(dir, wal_sync_dir.as_path())?;
+    copy_wal_files(dir, wal_sync_dir.as_path(), epoch_rotate_len)?;
     fs::remove_file(upgrade_mark_file.as_path())?;
     file_system::sync_dir(dir)?;
     Ok(())
@@ -866,10 +877,10 @@ fn upgrade_mark_file_path(dir: &Path) -> PathBuf {
     dir.join("upgrade_mark")
 }
 
-fn open_wal_files(dir: &Path) -> Result<()> {
-    // create 4 wal files and always reuse them, so we never need to sync dir on
-    // writer thread.
-    for i in 0..4 {
+fn open_wal_files(dir: &Path, epoch_rotate_len: usize) -> Result<()> {
+    // create epoch_rotate_len wal files and always reuse them, so we never need to
+    // sync dir on writer thread.
+    for i in 0..epoch_rotate_len {
         let file_path = wal_file_path(dir, i);
         let _ = open_direct_file(&file_path, true)?;
     }
@@ -877,12 +888,12 @@ fn open_wal_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wal_file_path(dir: &Path, idx: usize) -> PathBuf {
+pub(crate) fn wal_file_path(dir: &Path, idx: usize) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
-fn all_wal_files_exists(dir: &Path) -> bool {
-    for i in 0..4 {
+fn all_wal_files_exists(dir: &Path, epoch_rotate_len: usize) -> bool {
+    for i in 0..epoch_rotate_len {
         if !wal_file_path(dir, i).exists() {
             return false;
         }
@@ -890,8 +901,8 @@ fn all_wal_files_exists(dir: &Path) -> bool {
     true
 }
 
-fn copy_wal_files(dir: &Path, wal_sync_dir: &Path) -> Result<()> {
-    for i in 0..4 {
+fn copy_wal_files(dir: &Path, wal_sync_dir: &Path, epoch_rotate_len: usize) -> Result<()> {
+    for i in 0..epoch_rotate_len {
         let src_file_path = wal_file_path(dir, i);
         let dst_file_path = wal_file_path(wal_sync_dir, i);
         fs::copy(src_file_path, dst_file_path)?;
@@ -1620,17 +1631,20 @@ mod tests {
     fn test_init_wal_files() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        init_wal_files(tmp_dir.path(), None, None).unwrap();
+        let epoch_rotate_len = 4;
+        init_wal_files(tmp_dir.path(), None, None, epoch_rotate_len).unwrap();
         let check_file_exists = |path: &Path| {
-            for idx in 0..4 {
+            for idx in 0..epoch_rotate_len {
                 assert!(wal_file_path(path, idx).exists());
             }
         };
         check_file_exists(tmp_dir.path());
 
-        let file_contents: Vec<String> = (0..4).map(|i| format!("wal {}", i)).collect();
+        let file_contents: Vec<String> = (0..epoch_rotate_len)
+            .map(|i| format!("wal {}", i))
+            .collect();
         let write_files = |path: &Path| {
-            for idx in 0..4 {
+            for idx in 0..epoch_rotate_len {
                 let wal_file_path = wal_file_path(path, idx);
                 fs::write(wal_file_path.as_path(), file_contents[idx].as_bytes()).unwrap();
             }
@@ -1640,10 +1654,10 @@ mod tests {
 
         // upgrade to use wal_sync_dir
         let wal_sync_dir = tmp_dir.path().join("wal_sync_dir");
-        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None).unwrap();
+        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None, epoch_rotate_len).unwrap();
         assert!(!upgrade_mark_file_path(tmp_dir.path()).exists());
         let check_files = || {
-            for idx in 0..4 {
+            for idx in 0..epoch_rotate_len {
                 let async_wal_file_path = wal_file_path(tmp_dir.path(), idx);
                 assert!(async_wal_file_path.exists());
                 let sync_wal_file_path = wal_file_path(&wal_sync_dir, idx);
@@ -1660,7 +1674,7 @@ mod tests {
         File::create(upgrade_mark_file_path(tmp_dir.path())).unwrap();
 
         // init_wal_files again should recover from the interrupted upgrade.
-        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None).unwrap();
+        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None, epoch_rotate_len).unwrap();
         check_files();
 
         // wal_secondary_dir is created no matter if wal_sync_dir is provided.
@@ -1669,11 +1683,18 @@ mod tests {
             tmp_dir.path(),
             Some(&wal_sync_dir),
             Some(&wal_secondary_dir),
+            epoch_rotate_len,
         )
         .unwrap();
         assert!(wal_secondary_dir.exists());
         fs::remove_dir(wal_secondary_dir.as_path()).unwrap();
-        init_wal_files(tmp_dir.path(), None, Some(&wal_secondary_dir)).unwrap();
+        init_wal_files(
+            tmp_dir.path(),
+            None,
+            Some(&wal_secondary_dir),
+            epoch_rotate_len,
+        )
+        .unwrap();
         assert!(wal_secondary_dir.exists());
     }
 
