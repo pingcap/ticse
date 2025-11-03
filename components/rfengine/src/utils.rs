@@ -6,10 +6,12 @@ use std::{
 };
 
 use api_version::{ApiV2, KeyMode, KvFormat};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use kvproto::{metapb, raft_serverpb::RegionLocalState};
 use protobuf::Message as _;
+use quick_cache::unsync::Cache as QuickCache;
 use regex::Regex;
+use rfenginepb::RaftLogFile;
 use tikv_util::info;
 
 pub const RAFT_STATE_KEY_BYTE: u8 = 1;
@@ -335,6 +337,176 @@ pub fn get_keyspace_id_from_peer(peer_meta: &rfenginepb::PeerMeta) -> Option<u32
             ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
                 .unwrap_or_default()
         })
+}
+
+/// Magic Number of rlog files. It's picked by running
+///    echo rfengine.rlog | sha1sum
+/// and taking the leading 64 bits.
+const RLOG_MAGIC_NUMBER: u64 = 0x50ed2c1e89d6aa91;
+
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum RlogVersion {
+    V1 = 1,
+}
+
+pub(crate) struct RlogHeader {
+    version: RlogVersion,
+    pub(crate) count: u32,
+}
+
+impl RlogHeader {
+    pub(crate) fn new(count: u32) -> Self {
+        Self {
+            version: RlogVersion::V1,
+            count,
+        }
+    }
+
+    pub(crate) const fn len() -> usize {
+        20 // magic number + version + count
+    }
+
+    pub(crate) fn encode_to(&self, buf: &mut Vec<u8>) {
+        buf.put_u64_le(RLOG_MAGIC_NUMBER);
+        buf.put_u64_le(self.version as u64);
+        buf.put_u32_le(self.count);
+    }
+
+    pub(crate) fn decode(mut buf: &[u8]) -> crate::Result<Self> {
+        if buf.len() < Self::len() {
+            return Err(crate::Error::Corruption {
+                msg: format!("rlog header mismatch: len {}", buf.len()),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
+        }
+        let magic_number = buf.get_u64_le();
+        if magic_number != RLOG_MAGIC_NUMBER {
+            return Err(crate::Error::Corruption {
+                msg: format!(
+                    "rlog magic number mismatch: magic_number {:x}",
+                    magic_number
+                ),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
+        }
+        let version = buf.get_u64_le();
+        if version != RlogVersion::V1 as u64 {
+            return Err(crate::Error::Corruption {
+                msg: format!("rlog version mismatch: version {}", version),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
+        }
+        let count = buf.get_u32_le();
+        Ok(Self {
+            version: RlogVersion::V1,
+            count,
+        })
+    }
+}
+
+pub(crate) struct RlogCache {
+    size_threshold: usize,
+    inner: Option<QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>>,
+}
+
+#[derive(Clone)]
+struct RlogWeighter;
+
+impl quick_cache::Weighter<RlogCacheKey, RlogCacheValue> for RlogWeighter {
+    fn weight(&self, _: &RlogCacheKey, val: &RlogCacheValue) -> u64 {
+        val.data.len() as u64
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct RlogCacheKey {
+    peer_id: u64,
+    first_index: u64,
+}
+
+struct RlogCacheValue {
+    last_index: u64, // For verification.
+    data: Bytes,
+}
+
+impl RlogCache {
+    pub(crate) fn new(capacity: usize, size_threshold: usize) -> Self {
+        // Consider `size_threshold / 2` as average rlog size.
+        let inner =
+            QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
+        Self {
+            size_threshold,
+            inner: Some(inner),
+        }
+    }
+
+    pub(crate) fn none() -> Self {
+        Self {
+            size_threshold: 0,
+            inner: None,
+        }
+    }
+
+    pub(crate) fn cache_size(&self) -> u64 {
+        self.inner.as_ref().map(|x| x.weight()).unwrap_or_default()
+    }
+
+    pub(crate) fn add_rlog(&mut self, peer_id: u64, rlog: &RaftLogFile, rlog_data: &[u8]) -> bool /* is_cached */
+    {
+        if let Some(inner) = self.inner.as_mut() {
+            let k = RlogCacheKey {
+                peer_id,
+                first_index: rlog.first_index,
+            };
+
+            if rlog_data.len() > self.size_threshold {
+                // The rlog cache must always be overwritten, as the content may be changed.
+                // See https://github.com/tidbcloud/cloud-storage-engine/issues/2154.
+                inner.remove(&k);
+                return false;
+            }
+
+            let v = RlogCacheValue {
+                last_index: rlog.last_index,
+                data: Bytes::copy_from_slice(rlog_data),
+            };
+            inner.insert(k, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn get_rlog_size(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<usize> {
+        self.get_rlog_data(peer_id, rlog).map(|x| x.len())
+    }
+
+    pub fn get_rlog_data(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<&[u8]> {
+        let inner = self.inner.as_ref()?;
+        let k = RlogCacheKey {
+            peer_id,
+            first_index: rlog.first_index,
+        };
+        let v = inner.get(&k)?;
+        if v.last_index == rlog.last_index {
+            Some(&v.data)
+        } else {
+            debug_assert!(
+                false,
+                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
+                peer_id, rlog, v.last_index
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

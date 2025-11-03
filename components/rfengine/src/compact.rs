@@ -1,0 +1,373 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::{Display, Formatter},
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+
+use bytes::BufMut;
+use file_system::IoRateLimiter;
+use tikv_util::{
+    mpsc::Sender,
+    time::Instant,
+    warn,
+    worker::{Builder, Runnable, Scheduler, Worker},
+    yatp_pool::FuturePool,
+};
+
+use crate::{
+    bg_service_worker::Task as BgServiceTask, raft_log_file_name, write_batch::PeerBatch,
+    RaftLogOp, Result, RlogCache, RlogHeader,
+};
+
+pub(crate) enum SubCompactionTask {
+    Start {
+        epoch_id: u32,
+        sub_compactions: u64,
+    },
+    Compaction {
+        epoch_id: u32,
+        peer_batch: PeerBatch,
+    },
+}
+
+impl Display for SubCompactionTask {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SubCompactionTask::Start {
+                epoch_id,
+                sub_compactions,
+            } => {
+                write!(
+                    f,
+                    "Start Compaction, epoch {} sub_compactions {}",
+                    epoch_id, sub_compactions
+                )
+            }
+            SubCompactionTask::Compaction {
+                epoch_id,
+                ref peer_batch,
+                ..
+            } => {
+                write!(
+                    f,
+                    "Compaction epoch {} for peer {}",
+                    epoch_id, peer_batch.peer_id
+                )
+            }
+        }
+    }
+}
+
+pub(crate) struct SubCompactionPool {
+    // Notifier used for returning `CompactFinished` to BgServiceWorker.
+    notifier: Sender<BgServiceTask>,
+    worker: Worker,
+}
+
+impl SubCompactionPool {
+    pub(crate) fn new(notifier: Sender<BgServiceTask>, thread_count: usize) -> Self {
+        let worker = Builder::new("sub-compaction-worker")
+            .thread_count(thread_count)
+            .thread_count_limits(1, thread_count)
+            .create();
+        Self { notifier, worker }
+    }
+
+    pub(crate) fn create_scheduler(
+        &self,
+        // Configurations for flushing sub-compaction rlogs.
+        dir: PathBuf,          // target directory of compaction
+        target_file_size: u32, // Max size limited to 4GiB
+        rate_limiter: Arc<IoRateLimiter>,
+        rlog_cache: Arc<RwLock<RlogCache>>,
+    ) -> Scheduler<SubCompactionTask> {
+        let runner = SubCompactionRunner::new(
+            self.notifier.clone(),
+            self.worker.pool(),
+            dir,
+            target_file_size,
+            rate_limiter,
+            rlog_cache,
+        );
+        self.worker.start("sub-compaction-worker", runner)
+    }
+}
+
+struct SubCompactionRunner {
+    router: Sender<BgServiceTask>,
+    pool: FuturePool,
+
+    dir: PathBuf,
+    target_file_size: u32,
+    rate_limiter: Arc<IoRateLimiter>,
+    rlog_cache: Arc<RwLock<RlogCache>>,
+    pending_ctx: Arc<RwLock<PendingContext>>,
+}
+
+#[derive(Clone)]
+struct PendingContext {
+    /// Pending sub compaction tasks.
+    ///
+    /// Key => epoch_id
+    /// Value => (timestamp of the compaction start, sum of sub compaction
+    /// tasks)
+    pending_tasks: HashMap<u32, (Instant, u64)>,
+    pending_peer_metas: HashMap<u32, Vec<rfenginepb::PeerMeta>>,
+}
+
+impl SubCompactionRunner {
+    pub fn new(
+        router: Sender<BgServiceTask>,
+        pool: FuturePool,
+        dir: PathBuf,
+        target_file_size: u32,
+        rate_limiter: Arc<IoRateLimiter>,
+        rlog_cache: Arc<RwLock<RlogCache>>,
+    ) -> Self {
+        Self {
+            router,
+            pool,
+            dir,
+            target_file_size,
+            rate_limiter,
+            rlog_cache,
+            pending_ctx: Arc::new(RwLock::from(PendingContext {
+                pending_peer_metas: HashMap::new(),
+                pending_tasks: HashMap::new(),
+            })),
+        }
+    }
+
+    fn handle_sub_compaction(&mut self, epoch_id: u32, peer_batch: PeerBatch) {
+        let peer_id = peer_batch.peer_id;
+        let dir = self.dir.clone();
+        let rate_limiter = self.rate_limiter.clone();
+        let target_file_size = self.target_file_size;
+        let rlog_cache = self.rlog_cache.clone();
+        let pending_ctx = self.pending_ctx.clone();
+        let router = self.router.clone();
+        // Spawn a async task for handling sub compaction task.
+        self.pool
+            .spawn(async move {
+                // Validate the given task.
+                {
+                    let ctx = pending_ctx.read().unwrap();
+                    if !ctx.pending_tasks.contains_key(&epoch_id) {
+                        // Invalid epoch_id.
+                        return Err(crate::Error::WalEpochOverwritten { epoch_id });
+                    }
+                    assert!(ctx.pending_tasks[&epoch_id].1 > 0);
+                    assert!(ctx.pending_peer_metas.contains_key(&epoch_id));
+                }
+
+                // Execute compaction for the given peer.
+                let mut generated_files = 0;
+                let mut cached_files = 0;
+                let mut peer_meta_pb = rfenginepb::PeerMeta::default();
+                peer_meta_pb.set_peer_id(peer_batch.peer_id);
+                peer_meta_pb.set_region_id(peer_batch.meta.region_id);
+                peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
+                for (k, v) in &peer_batch.meta.states {
+                    let mut state_pb = rfenginepb::PeerState::new();
+                    state_pb.set_key(k.to_vec());
+                    state_pb.set_value(v.to_vec());
+                    peer_meta_pb.mut_states().push(state_pb);
+                }
+                if !peer_batch.raft_logs.is_empty() {
+                    let files = write_raft_log_files(
+                        dir.as_path(),
+                        rate_limiter.clone(),
+                        rlog_cache.clone(),
+                        target_file_size,
+                        peer_batch,
+                        epoch_id,
+                    )?;
+                    for (file, is_cached) in files {
+                        peer_meta_pb.mut_files().push(file);
+                        generated_files += 1;
+                        cached_files += is_cached as u64;
+                    }
+                }
+                // After finished flushing related .rlogs of this peer, add corresponding
+                // PeerMeta to the pending_peer_metas group.
+                let mut ctx = pending_ctx.write().unwrap();
+                let ref_count = ctx.pending_tasks.get_mut(&epoch_id).unwrap();
+                (*ref_count).1 -= 1;
+                let (ts, ref_count) = *ref_count;
+                ctx.pending_peer_metas
+                    .get_mut(&epoch_id)
+                    .unwrap()
+                    .push(peer_meta_pb);
+                // All pending tasks belonging to this epoch have been completed,
+                // returns a `SubCompactionFinish` message to BgServiceWorker.
+                if ref_count == 0 {
+                    let _ = file_system::sync_dir(dir.as_path());
+
+                    let _ = ctx.pending_tasks.remove(&epoch_id).unwrap();
+                    let metas = ctx.pending_peer_metas.remove(&epoch_id).unwrap();
+                    let _ = router.send(BgServiceTask::CompactFinished {
+                        ts,
+                        epoch_id,
+                        metas,
+                        generated_files,
+                        cached_files,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| {
+                warn!(
+                    "failed to handle sub compaction of epoch: {}, peer_id: {}, err: {:?}",
+                    epoch_id, peer_id, e
+                );
+            })
+    }
+}
+
+impl Runnable for SubCompactionRunner {
+    type Task = SubCompactionTask;
+
+    fn run(&mut self, task: Self::Task) {
+        match task {
+            SubCompactionTask::Start {
+                epoch_id,
+                sub_compactions,
+            } => {
+                {
+                    let ctx = self.pending_ctx.read().unwrap();
+                    if ctx.pending_tasks.contains_key(&epoch_id) {
+                        // Ignore existing epoch_id.
+                        return;
+                    }
+                    assert!(!ctx.pending_peer_metas.contains_key(&epoch_id));
+                }
+                let mut ctx = self.pending_ctx.write().unwrap();
+                ctx.pending_tasks
+                    .insert(epoch_id, (Instant::now(), sub_compactions));
+                ctx.pending_peer_metas.insert(epoch_id, vec![]);
+            }
+            SubCompactionTask::Compaction {
+                epoch_id,
+                peer_batch,
+            } => {
+                self.handle_sub_compaction(epoch_id, peer_batch);
+            }
+        }
+    }
+}
+
+const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
+
+fn write_raft_log_file(
+    dir: &Path,
+    rate_limiter: Arc<IoRateLimiter>,
+    rlog_cache: Arc<RwLock<RlogCache>>,
+    peer_id: u64,
+    epoch_id: u32,
+    raft_logs: &VecDeque<RaftLogOp>,
+    start_idx: usize,
+    count: usize,
+) -> Result<(rfenginepb::RaftLogFile, bool /* is_cached */)> {
+    let first = raft_logs[start_idx].index;
+    let last = raft_logs[start_idx + count - 1].index;
+    let last_term = raft_logs[start_idx + count - 1].term;
+    let filename = raft_log_file_name(dir, peer_id, first, last);
+
+    let mut buf: Vec<u8> = vec![];
+    let header = RlogHeader::new(count as u32);
+    header.encode_to(&mut buf);
+
+    // Write index first to make the file addressable.
+    let mut log_end_off = 0;
+    for idx in start_idx..(start_idx + count) {
+        let rlog = &raft_logs[idx];
+        log_end_off += rlog.encoded_len() as u32 + 4 /* checksum */;
+        buf.put_u32_le(log_end_off);
+    }
+
+    // Payload + checksums
+    for idx in start_idx..(start_idx + count) {
+        let rlog = &raft_logs[idx];
+        let origin_len = buf.len();
+        rlog.encode_to(&mut buf);
+        let checksum = crc32c::crc32c(&buf[origin_len..]);
+        buf.put_u32_le(checksum);
+    }
+    let mut file = File::create(filename)?;
+    // Flush the relvant rlog with given batch size.
+    file_system::write_all_with_rate_limiter(
+        &mut file,
+        &buf,
+        &rate_limiter,
+        WRITE_RLOG_BATCH_SIZE,
+    )?;
+    // Sync the last batch.
+    file.sync_data()?;
+    let mut file = rfenginepb::RaftLogFile::default();
+    file.first_index = first;
+    file.last_index = last;
+    file.last_term = last_term;
+    file.epoch_id = epoch_id;
+
+    let is_cached = rlog_cache.write().unwrap().add_rlog(peer_id, &file, &buf);
+    Ok((file, is_cached))
+}
+
+// rfenginepb::RaftLogFile format: RlogHeader + [endoffset] +
+// [RaftLogOp + checksum]
+pub(crate) fn write_raft_log_files(
+    dir: &Path,
+    rate_limiter: Arc<IoRateLimiter>,
+    rlog_cache: Arc<RwLock<RlogCache>>,
+    rlog_file_size: u32, // Max size is limited to 4GiB
+    peer_batch: PeerBatch,
+    epoch_id: u32,
+) -> Result<Vec<(rfenginepb::RaftLogFile, bool /* is_cached */)>> {
+    let PeerBatch {
+        peer_id, raft_logs, ..
+    } = peer_batch;
+    let mut res = Vec::new();
+    let mut i = 0;
+    // Split raft logs into multiple files if the raft log offset
+    // exceeds size limit.
+    while i < raft_logs.len() {
+        let mut count = 0;
+        let mut log_end_off: u32 = 0;
+        while i + count < raft_logs.len() {
+            let op = &raft_logs[i + count];
+            let size = (op.encoded_len() as u32) + 4 /* checksum */;
+            if let Some(new_off) = log_end_off.checked_add(size)
+                && new_off <= rlog_file_size
+            {
+                log_end_off = new_off;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        if count == 0 {
+            // If even one entry would exceeds `rlog_file_size`,
+            // allow at least one raft log. In practice this case
+            // should not occur, since a raft entry is capped by
+            // `raft_entry_max_size` (default 8MB) and the
+            // configured `rlog_file_size` should be >= 16MB.
+            count = 1;
+        }
+        let (meta, is_cached) = write_raft_log_file(
+            dir,
+            rate_limiter.clone(),
+            rlog_cache.clone(),
+            peer_id,
+            epoch_id,
+            &raft_logs,
+            i,
+            count,
+        )?;
+        res.push((meta, is_cached));
+        i += count;
+    }
+    Ok(res)
+}

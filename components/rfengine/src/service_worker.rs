@@ -29,6 +29,7 @@ use crate::{
         backup_callback, wal_file_name, BgServiceWorker, Task as BackgroundServiceTask,
         WorkerHandle,
     },
+    compact::SubCompactionPool,
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
@@ -131,6 +132,9 @@ impl ServiceWorker {
         let engine_id = manifest.engine_id.clone();
         let pending_compact_wb_count = Arc::new(AtomicUsize::default());
         let (bg_worker_tx, bg_worker_rx) = tikv_util::mpsc::unbounded();
+        // Create scheduler for scheduling SubCompactionTasks.
+        let sub_compaction_pool =
+            SubCompactionPool::new(bg_worker_tx.clone(), 4 /* by default */);
         let mut bg_service_worker = BgServiceWorker::new(
             dir.clone(),
             bg_worker_rx,
@@ -144,10 +148,11 @@ impl ServiceWorker {
             pending_compact_wb_count.clone(),
             rlog_file_size,
             peer_rlog_files,
+            sub_compaction_pool,
             statistic.clone(),
         );
         let handle = std::thread::Builder::new()
-            .name("compact-wal-worker".to_string())
+            .name("bg-service-worker".to_string())
             .spawn_wrapper(move || bg_service_worker.run())
             .unwrap();
         let bg_service_worker_handle = WorkerHandle {

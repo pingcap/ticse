@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     thread,
     thread::JoinHandle,
@@ -20,12 +20,11 @@ use std::{
 
 use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use file_system::IoRateLimiter;
 use kvengine::dfs::S3Fs;
 use protobuf::Message;
-use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
     WalChunk,
@@ -36,13 +35,14 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
+    worker::Scheduler,
     DFS_WORKER_THREAD_NAME,
 };
 
 use crate::{
+    compact::{SubCompactionPool, SubCompactionTask},
     manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
-    write_batch::PeerBatch,
     *,
 };
 
@@ -53,14 +53,13 @@ const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_SNAPSHOT_SIZE: u64 = 4500 * 1024 * 1024; // 4.5 GiB
 
 const COMPACT_RETRY_TIMES: usize = 30;
-const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
-const DELAY_SYNC_THRESHOLD: usize = 16 * 1024;
 
 pub(crate) struct WorkerHandle {
     pub(crate) task_sender: Sender<Task>,
     pub(crate) handle: Option<JoinHandle<()>>,
 }
 
+#[allow(unused)]
 pub(crate) struct BgServiceWorker {
     dir: PathBuf,
     manifest: Manifest,
@@ -73,13 +72,12 @@ pub(crate) struct BgServiceWorker {
             >,
         >,
     >,
-    buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     s3fs: Option<Arc<S3Fs>>,
     last_snap_epoch_id: u32,
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
-    rlog_cache: RlogCache,
+    rlog_cache: Arc<RwLock<RlogCache>>,
     rlog_compression_type: CompressionType,
     healthy: Healthy,
 
@@ -94,6 +92,9 @@ pub(crate) struct BgServiceWorker {
     rlog_file_size: u32,
     // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
     peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+    // Pool & Scheduler for scheduling SubCompactionTasks.
+    sub_compaction_pool: SubCompactionPool,
+    sub_compaction_scheduler: Scheduler<SubCompactionTask>,
 
     statistic: Arc<DfsStatistic>,
 }
@@ -112,24 +113,36 @@ impl BgServiceWorker {
         pending_compact_wb_count: Arc<AtomicUsize>,
         rlog_file_size: u32,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+        sub_compaction_pool: SubCompactionPool,
         statistic: Arc<DfsStatistic>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
             (
-                RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),
+                Arc::new(RwLock::from(RlogCache::new(
+                    config.rlog_cache_capacity,
+                    config.rlog_cache_size_threshold,
+                ))),
                 config.rlog_compression_type,
             )
         } else {
-            (RlogCache::none(), CompressionType::NoCompression)
+            (
+                Arc::new(RwLock::from(RlogCache::none())),
+                CompressionType::NoCompression,
+            )
         };
+        let sub_compaction_scheduler = sub_compaction_pool.create_scheduler(
+            dir.clone(),
+            rlog_file_size,
+            rate_limiter.clone(),
+            rlog_cache.clone(),
+        );
 
         Self {
             dir,
             manifest,
             task_rx,
             snap_task_handle: None,
-            buf: vec![],
             compacted_epoch,
             s3fs,
             last_snap_epoch_id: 0,
@@ -142,6 +155,8 @@ impl BgServiceWorker {
             pending_compact_wb_count,
             rlog_file_size,
             peer_rlog_files,
+            sub_compaction_pool,
+            sub_compaction_scheduler,
             statistic,
         }
     }
@@ -157,6 +172,21 @@ impl BgServiceWorker {
                     epoch_id,
                     compact_wb,
                 } => self.handle_compact(epoch_id, compact_wb),
+                Task::CompactFinished {
+                    epoch_id,
+                    metas,
+                    cached_files,
+                    generated_files,
+                    ts,
+                } => {
+                    self.handle_compact_finished(
+                        ts,
+                        epoch_id,
+                        metas,
+                        cached_files,
+                        generated_files,
+                    );
+                }
                 Task::HeavyBackup(task) => self.handle_heavy_backup(task),
                 Task::Snapshot => {
                     self.handle_snapshot();
@@ -233,6 +263,53 @@ impl BgServiceWorker {
         }
     }
 
+    fn handle_compact_finished(
+        &mut self,
+        ts: Instant,
+        epoch_id: u32,
+        mut metas: Vec<rfenginepb::PeerMeta>,
+        cached_files: u64,
+        generated_files: u64,
+    ) {
+        let _ = file_system::sync_dir(self.dir.as_path());
+
+        let mut change_set = rfenginepb::ChangeSet::default();
+        change_set.set_epoch_id(epoch_id);
+        for meta in metas.drain(..) {
+            change_set.mut_peers().push(meta);
+        }
+
+        if let Err(e) = self.manifest.handle_compaction(change_set) {
+            error!(
+                "{}: failed to apply compaction, epoch_id: {}, err: {:?}",
+                self.manifest.get_engine_id(),
+                epoch_id,
+                e
+            );
+            return;
+        }
+
+        // Update the peer_rlog_files that is shared with rfengine core.
+        self.peer_rlog_files
+            .store(Arc::new(self.manifest.peer_rlog_files()));
+
+        let duration = ts.saturating_elapsed();
+        info!(
+            "{}: compact wal finished", self.manifest.get_engine_id();
+            "generated_files" => generated_files,
+            "cached_files" => cached_files,
+            "cache_size" => self.rlog_cache.read().unwrap().cache_size(),
+            "takes" => ?duration,
+            "pending_tasks" => self.task_rx.len(),
+        );
+        ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+        self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
+
+        if self.manifest.should_snapshot() {
+            self.handle_snapshot();
+        }
+    }
+
     fn handle_snapshot(&mut self) {
         if !self.is_lightweight_enabled() {
             return;
@@ -290,6 +367,7 @@ impl BgServiceWorker {
 
     fn compact(&mut self, epoch_id: u32, compact_wb: Option<WriteBatch>) -> Result<()> {
         let timer = Instant::now_coarse();
+        let engine_id = self.manifest.get_engine_id();
         let batch = if let Some(wb) = compact_wb {
             // only verify in memory WriteBatch with disk file in test environment.
             #[cfg(test)]
@@ -299,159 +377,45 @@ impl BgServiceWorker {
             self.load_wal(epoch_id)?
         };
 
-        let mut change_set = rfenginepb::ChangeSet::default();
-        change_set.set_epoch_id(epoch_id);
-        let mut generated_files = 0;
-        let mut cached_files = 0;
-        for (_, mut peer_batch) in batch.peers {
-            let mut peer_meta_pb = rfenginepb::PeerMeta::default();
-            peer_meta_pb.set_peer_id(peer_batch.peer_id);
-            peer_meta_pb.set_region_id(peer_batch.meta.region_id);
-            peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
-            for (k, v) in &peer_batch.meta.states {
-                let mut state_pb = rfenginepb::PeerState::new();
-                state_pb.set_key(k.to_vec());
-                state_pb.set_value(v.to_vec());
-                peer_meta_pb.mut_states().push(state_pb);
-            }
-            peer_batch.truncate(peer_batch.truncated_idx);
-            if !peer_batch.raft_logs.is_empty() {
-                let files = self.write_raft_log_files(peer_batch, epoch_id)?;
-                for (file, is_cached) in files {
-                    peer_meta_pb.mut_files().push(file);
-                    generated_files += 1;
-                    cached_files += is_cached as usize;
-                }
-            }
-            change_set.mut_peers().push(peer_meta_pb);
+        let sub_compactions = batch.peers.len();
+        if let Err(e) = self
+            .sub_compaction_scheduler
+            .schedule(SubCompactionTask::Start {
+                epoch_id,
+                sub_compactions: sub_compactions as u64,
+            })
+        {
+            warn!(
+                "{}: failed to scheduler sub compaction tasks, epoch: {}, err: {:?}",
+                engine_id, epoch_id, e
+            );
+            return Err(Error::Other(format!("error: {:?}", e)));
         }
-        self.sync_files();
-        let _ = file_system::sync_dir(self.dir.as_path());
 
-        self.manifest.handle_compaction(change_set)?;
+        for (_, peer_batch) in batch.peers {
+            if let Err(e) = self
+                .sub_compaction_scheduler
+                .schedule(SubCompactionTask::Compaction {
+                    epoch_id,
+                    peer_batch,
+                })
+            {
+                warn!(
+                    "{}: failed to scheduler sub compaction tasks, epoch: {}, err: {:?}",
+                    self.manifest.get_engine_id(),
+                    epoch_id,
+                    e
+                );
+                return Err(Error::Other(format!("error: {:?}", e)));
+            }
+        }
 
-        // Update the peer_rlog_files that is shared with rfengine core.
-        self.peer_rlog_files
-            .store(Arc::new(self.manifest.peer_rlog_files()));
-
-        let engine_id = self.manifest.get_engine_id();
-        let duration = timer.saturating_elapsed();
-        let pending_tasks = self.task_rx.len();
-        let cache_size = self.rlog_cache.cache_size();
         info!(
-            "{}: compact wal", engine_id;
-            "generated_files" => generated_files,
-            "cached_files" => cached_files,
-            "cache_size" => cache_size,
-            "takes" => ?duration,
-            "pending_tasks" => pending_tasks,
+            "{}: start compact wal", engine_id;
+            "takes" => ?timer.saturating_elapsed(),
+            "sub compaction tasks" => sub_compactions,
         );
-        ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
-        self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
         Ok(())
-    }
-
-    // rfenginepb::RaftLogFile format: RlogHeader + [endoffset] +
-    // [RaftLogOp + checksum]
-    fn write_raft_log_files(
-        &mut self,
-        peer_batch: PeerBatch,
-        epoch_id: u32,
-    ) -> Result<Vec<(rfenginepb::RaftLogFile, bool /* is_cached */)>> {
-        let PeerBatch {
-            peer_id, raft_logs, ..
-        } = peer_batch;
-        let mut res = Vec::new();
-        let mut i = 0;
-        // Split raft logs into multiple files if the raft log offset
-        // exceeds size limit.
-        while i < raft_logs.len() {
-            let mut count = 0;
-            let mut log_end_off: u32 = 0;
-            while i + count < raft_logs.len() {
-                let op = &raft_logs[i + count];
-                let size = (op.encoded_len() as u32) + 4 /* checksum */;
-                if let Some(new_off) = log_end_off.checked_add(size)
-                    && new_off <= self.rlog_file_size
-                {
-                    log_end_off = new_off;
-                    count += 1;
-                } else {
-                    break;
-                }
-            }
-            if count == 0 {
-                // If even one entry would exceeds `rlog_file_size`,
-                // allow at least one raft log. In practice this case
-                // should not occur, since a raft entry is capped by
-                // `raft_entry_max_size` (default 8MB) and the
-                // configured `rlog_file_size` should be >= 16MB.
-                count = 1;
-            }
-            let (meta, is_cached) =
-                self.write_raft_log_file(peer_id, epoch_id, &raft_logs, i, count)?;
-            res.push((meta, is_cached));
-            i += count;
-        }
-        Ok(res)
-    }
-
-    fn write_raft_log_file(
-        &mut self,
-        peer_id: u64,
-        epoch_id: u32,
-        raft_logs: &VecDeque<RaftLogOp>,
-        start_idx: usize,
-        count: usize,
-    ) -> Result<(rfenginepb::RaftLogFile, bool /* is_cached */)> {
-        let first = raft_logs[start_idx].index;
-        let last = raft_logs[start_idx + count - 1].index;
-        let last_term = raft_logs[start_idx + count - 1].term;
-        let filename = raft_log_file_name(self.dir.as_path(), peer_id, first, last);
-
-        self.buf.truncate(0);
-        let header = RlogHeader::new(count as u32);
-        header.encode_to(&mut self.buf);
-
-        // Write index first to make the file addressable.
-        let mut log_end_off = 0;
-        for idx in start_idx..(start_idx + count) {
-            let rlog = &raft_logs[idx];
-            log_end_off += rlog.encoded_len() as u32 + 4 /* checksum */;
-            self.buf.put_u32_le(log_end_off);
-        }
-
-        // Payload + checksums
-        for idx in start_idx..(start_idx + count) {
-            let rlog = &raft_logs[idx];
-            let origin_len = self.buf.len();
-            rlog.encode_to(&mut self.buf);
-            let checksum = crc32c::crc32c(&self.buf[origin_len..]);
-            self.buf.put_u32_le(checksum);
-        }
-        let mut file = fs::File::create(filename)?;
-        let synced_size = file_system::write_all_with_rate_limiter(
-            &mut file,
-            &self.buf,
-            &self.rate_limiter,
-            WRITE_RLOG_BATCH_SIZE,
-        )?;
-        let remained_size = self.buf.len() - synced_size;
-        if remained_size > DELAY_SYNC_THRESHOLD {
-            // Sync the last batch if it is large.
-            file.sync_data()?;
-        } else if remained_size > 0 {
-            // delay the small files to sync in parallel.
-            self.files_to_sync.push(file);
-        }
-        let mut file = rfenginepb::RaftLogFile::default();
-        file.first_index = first;
-        file.last_index = last;
-        file.last_term = last_term;
-        file.epoch_id = epoch_id;
-
-        let is_cached = self.rlog_cache.add_rlog(peer_id, &file, &self.buf);
-        Ok((file, is_cached))
     }
 
     fn snapshot_backup(&mut self) {
@@ -642,7 +606,9 @@ impl BgServiceWorker {
             for f in peer_files {
                 files.push((peer_id, f));
 
-                let rlog_size = if let Some(rlog_size) = self.rlog_cache.get_rlog_size(peer_id, f) {
+                let rlog_size = if let Some(rlog_size) =
+                    self.rlog_cache.read().unwrap().get_rlog_size(peer_id, f)
+                {
                     rlog_size
                 } else {
                     let file_name =
@@ -683,7 +649,8 @@ impl BgServiceWorker {
             let mut keyspace_meta = KeySpaceBackupMeta::default();
             keyspace_meta.keyspace_id = keyspace_id;
             for (peer_id, file) in files {
-                let data = if let Some(data) = self.rlog_cache.get_rlog_data(peer_id, file) {
+                let rlog_cache = self.rlog_cache.read().unwrap();
+                let data = if let Some(data) = rlog_cache.get_rlog_data(peer_id, file) {
                     cached_file_cnt += 1;
                     cached_file_size += data.len();
                     Cow::from(data)
@@ -691,7 +658,10 @@ impl BgServiceWorker {
                     let file_name =
                         raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
                     let data = fs::read(file_name)?;
-                    self.rlog_cache.add_rlog(peer_id, file, &data);
+                    self.rlog_cache
+                        .write()
+                        .unwrap()
+                        .add_rlog(peer_id, file, &data);
                     Cow::from(data)
                 };
                 let compressed_data = match self.rlog_compression_type {
@@ -829,6 +799,8 @@ impl BgServiceWorker {
         });
     }
 
+    #[allow(dead_code)]
+    #[deprecated]
     fn sync_files(&mut self) {
         if self.files_to_sync.is_empty() {
             return;
@@ -856,78 +828,6 @@ impl BgServiceWorker {
         for handle in join_handles {
             handle.join().unwrap();
         }
-    }
-}
-
-/// Magic Number of rlog files. It's picked by running
-///    echo rfengine.rlog | sha1sum
-/// and taking the leading 64 bits.
-const RLOG_MAGIC_NUMBER: u64 = 0x50ed2c1e89d6aa91;
-
-#[derive(Clone, Copy)]
-#[repr(u64)]
-enum RlogVersion {
-    V1 = 1,
-}
-
-pub(crate) struct RlogHeader {
-    version: RlogVersion,
-    pub(crate) count: u32,
-}
-
-impl RlogHeader {
-    pub(crate) fn new(count: u32) -> Self {
-        Self {
-            version: RlogVersion::V1,
-            count,
-        }
-    }
-
-    pub(crate) const fn len() -> usize {
-        20 // magic number + version + count
-    }
-
-    fn encode_to(&self, buf: &mut Vec<u8>) {
-        buf.put_u64_le(RLOG_MAGIC_NUMBER);
-        buf.put_u64_le(self.version as u64);
-        buf.put_u32_le(self.count);
-    }
-
-    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
-        if buf.len() < Self::len() {
-            return Err(Error::Corruption {
-                msg: format!("rlog header mismatch: len {}", buf.len()),
-                epoch_id: 0,
-                offset: 0,
-                data: buf.to_vec(),
-            });
-        }
-        let magic_number = buf.get_u64_le();
-        if magic_number != RLOG_MAGIC_NUMBER {
-            return Err(Error::Corruption {
-                msg: format!(
-                    "rlog magic number mismatch: magic_number {:x}",
-                    magic_number
-                ),
-                epoch_id: 0,
-                offset: 0,
-                data: buf.to_vec(),
-            });
-        }
-        let version = buf.get_u64_le();
-        if version != RlogVersion::V1 as u64 {
-            return Err(Error::Corruption {
-                msg: format!("rlog version mismatch: version {}", version),
-                epoch_id: 0,
-                offset: 0,
-                data: buf.to_vec(),
-            });
-        }
-        let count = buf.get_u32_le();
-        Ok(Self {
-            version: RlogVersion::V1,
-            count,
-        })
     }
 }
 
@@ -1037,16 +937,24 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
-pub(crate) enum Task {
+pub enum Task {
     Compact {
         epoch_id: u32,
         // cache write batch for compact.
         compact_wb: Option<WriteBatch>,
     },
+    CompactFinished {
+        ts: Instant,
+        epoch_id: u32,
+        metas: Vec<rfenginepb::PeerMeta>,
+        cached_files: u64,
+        generated_files: u64,
+    },
     HeavyBackup(BackupTask),
     Close,
     Snapshot,
 }
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1125,104 +1033,6 @@ pub(crate) fn backup_callback(
     (task.callback)(ret);
 }
 
-struct RlogCache {
-    size_threshold: usize,
-    inner: Option<QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>>,
-}
-
-#[derive(Clone)]
-struct RlogWeighter;
-
-impl quick_cache::Weighter<RlogCacheKey, RlogCacheValue> for RlogWeighter {
-    fn weight(&self, _: &RlogCacheKey, val: &RlogCacheValue) -> u64 {
-        val.data.len() as u64
-    }
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct RlogCacheKey {
-    peer_id: u64,
-    first_index: u64,
-}
-
-struct RlogCacheValue {
-    last_index: u64, // For verification.
-    data: Bytes,
-}
-
-impl RlogCache {
-    fn new(capacity: usize, size_threshold: usize) -> Self {
-        // Consider `size_threshold / 2` as average rlog size.
-        let inner =
-            QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
-        Self {
-            size_threshold,
-            inner: Some(inner),
-        }
-    }
-
-    fn none() -> Self {
-        Self {
-            size_threshold: 0,
-            inner: None,
-        }
-    }
-
-    fn cache_size(&self) -> u64 {
-        self.inner.as_ref().map(|x| x.weight()).unwrap_or_default()
-    }
-
-    fn add_rlog(&mut self, peer_id: u64, rlog: &RaftLogFile, rlog_data: &[u8]) -> bool /* is_cached */
-    {
-        if let Some(inner) = self.inner.as_mut() {
-            let k = RlogCacheKey {
-                peer_id,
-                first_index: rlog.first_index,
-            };
-
-            if rlog_data.len() > self.size_threshold {
-                // The rlog cache must always be overwritten, as the content may be changed.
-                // See https://github.com/tidbcloud/cloud-storage-engine/issues/2154.
-                inner.remove(&k);
-                return false;
-            }
-
-            let v = RlogCacheValue {
-                last_index: rlog.last_index,
-                data: Bytes::copy_from_slice(rlog_data),
-            };
-            inner.insert(k, v);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    fn get_rlog_size(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<usize> {
-        self.get_rlog_data(peer_id, rlog).map(|x| x.len())
-    }
-
-    fn get_rlog_data(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<&[u8]> {
-        let inner = self.inner.as_ref()?;
-        let k = RlogCacheKey {
-            peer_id,
-            first_index: rlog.first_index,
-        };
-        let v = inner.get(&k)?;
-        if v.last_index == rlog.last_index {
-            Some(&v.data)
-        } else {
-            debug_assert!(
-                false,
-                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
-                peer_id, rlog, v.last_index
-            );
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1240,6 +1050,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        compact::write_raft_log_files,
         dfs_worker,
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
@@ -1287,7 +1098,7 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
@@ -1304,13 +1115,14 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(tx, 1),
             Arc::default(),
         );
-        worker.rlog_cache = if with_cache {
+        worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
         } else {
             RlogCache::none()
-        };
+        }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
         } else {
@@ -1343,9 +1155,12 @@ mod tests {
                 let file_name = raft_log_file_name(tmp_path, peer_id, first_index, last_index);
                 let content = generate_random_str();
                 fs::write(file_name, &content).unwrap();
-                let is_cached = worker
-                    .rlog_cache
-                    .add_rlog(peer_id, &raft_log_file, &content);
+                let is_cached =
+                    worker
+                        .rlog_cache
+                        .write()
+                        .unwrap()
+                        .add_rlog(peer_id, &raft_log_file, &content);
                 cached_file_cnt += is_cached as usize;
                 meta_pb.mut_files().push(raft_log_file);
                 files.push(content);
@@ -1428,7 +1243,15 @@ mod tests {
             raft_logs.append(op);
         }
         let rlog_epoch = 3;
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = write_raft_log_files(
+            worker.dir.as_path(),
+            worker.rate_limiter.clone(),
+            worker.rlog_cache.clone(),
+            worker.rlog_file_size,
+            peer_batch,
+            rlog_epoch,
+        )
+        .unwrap();
         assert!(files.len() == 1);
         let (file, is_cached) = files.into_iter().next().unwrap();
         assert!(file.last_term == last_index as u32);
@@ -1445,7 +1268,7 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
@@ -1462,13 +1285,14 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(tx, 1),
             Arc::default(),
         );
-        worker.rlog_cache = if with_cache {
+        worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
         } else {
             RlogCache::none()
-        };
+        }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
         } else {
@@ -1603,7 +1427,7 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
@@ -1620,6 +1444,7 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(tx, 1),
             Arc::default(),
         );
 
@@ -1680,10 +1505,10 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
-        let mut worker = BgServiceWorker::new(
+        let worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1696,6 +1521,7 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             10 * 1024, // rlog_file_size: 10KB
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(tx, 1),
             Arc::default(),
         );
 
@@ -1711,7 +1537,15 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
         }
         let rlog_epoch = 3;
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = write_raft_log_files(
+            worker.dir.as_path(),
+            worker.rate_limiter.clone(),
+            worker.rlog_cache.clone(),
+            worker.rlog_file_size,
+            peer_batch,
+            rlog_epoch,
+        )
+        .unwrap();
         // Check that there should be 3 rlog files, each with 10 entries.
         assert_eq!(files.len(), 3);
         for (i, (file, _)) in files.iter().enumerate() {
@@ -1731,7 +1565,15 @@ mod tests {
             context: 2,
             data: "a".repeat(20 * 1024).into(), // 20KB
         });
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = write_raft_log_files(
+            worker.dir.as_path(),
+            worker.rate_limiter.clone(),
+            worker.rlog_cache.clone(),
+            worker.rlog_file_size,
+            peer_batch,
+            rlog_epoch,
+        )
+        .unwrap();
         assert_eq!(files.len(), 1);
     }
 }
