@@ -456,7 +456,7 @@ impl WorkerScaler {
                 info!("svc {} has created", svc_name);
             }
             Err(e) => {
-                error!("failed to create sts {}, error {}", svc_name, e.to_string());
+                error!("failed to create svc {}, error {}", svc_name, e.to_string());
                 return Err(Error::K8sError(e.to_string()));
             }
         }
