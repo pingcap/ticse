@@ -748,8 +748,9 @@ impl RegionInfoAccessor {
     }
 
     /// If end_key_exclusive is true, it returns the regions covered by
-    /// [start_key, end_key) If end_key_exclusive is false, it returns the
-    /// regions covered by [start_key, end_key)
+    /// [start_key, end_key)
+    /// If end_key_exclusive is false, it returns the regions covered by
+    /// [start_key, end_key]
     pub fn get_regions_in_range_opt(
         &self,
         start_key: &[u8],
