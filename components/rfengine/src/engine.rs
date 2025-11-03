@@ -171,7 +171,9 @@ impl RfEngineCore {
     ) -> Result<Self> {
         let wal_size = cfg.target_file_size.0 as usize;
 
-        if cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64 {
+        if !cfg!(feature = "testexport")
+            && (cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64)
+        {
             return Err(Error::Other(
                 "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
             ));
