@@ -383,6 +383,7 @@ fn prepare_cluster(
     let dfs = dfs_config.clone();
     let enable_ia = switches.ia_table_ratio > 0.0;
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
+        let mut rng = rand::thread_rng();
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
