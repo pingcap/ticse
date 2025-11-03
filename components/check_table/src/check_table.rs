@@ -17,7 +17,7 @@ use futures::executor::block_on;
 use kvengine::{
     context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
     dfs::{DFSConfig, Dfs, S3Fs},
-    table::sstable::BlockCache,
+    table::{columnar::ColumnarMetaCache, sstable::BlockCache},
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
 };
@@ -137,6 +137,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         false,
         None,
         true,
+        None,
     )
     .unwrap();
     let check_table_ts = if config.timestamp > 0 {
@@ -523,6 +524,7 @@ impl BackupReader {
             prepare_type: PrepareType::All,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
         };
         Self {
             ts,

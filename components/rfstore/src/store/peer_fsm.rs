@@ -18,8 +18,8 @@ use fail::fail_point;
 use kvengine::{
     ia::ia_auto_file::report_transitions, table::schema_file::SchemaFile,
     table_id::is_table_boundary_key, CheckMergeResult, IdVer, Shard, DEL_PREFIXES_KEY,
-    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, TERM_KEY,
+    LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE, MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, TERM_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -1296,13 +1296,24 @@ impl<'a> PeerMsgHandler<'a> {
             raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
-            if estimated_size >= region_max_size || estimated_entries >= region_max_entries {
+
+            let table_count = shard.get_columnar_table_ids().len();
+            let max_tables_threshold = fail::eval("max_columnar_tables_threshold", |t| {
+                t.and_then(|s: String| s.parse::<usize>().ok())
+            })
+            .flatten()
+            .unwrap_or(LARGE_NUM_COLUMNAR_TABLES_IN_SHARD * 3);
+            if estimated_size >= region_max_size
+                || estimated_entries >= region_max_entries
+                || table_count > max_tables_threshold
+            {
                 if let Some(k) = shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0) {
                     info!(
-                        "region {} split, estimated size {}, estimated entries {}, max_size {}",
+                        "region {} split, estimated size {}, estimated entries {}, table count {}, max_size {}",
                         self.peer.tag(),
                         estimated_size,
                         estimated_entries,
+                        table_count,
                         region_max_size,
                     );
                     self.schedule_ask_split(vec![Key::from_raw(k.chunk()).into_encoded()]);
@@ -1725,7 +1736,12 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         // If the peer is not leader or not applied to current term, return not_leader
         // error. The client should sleep and retry.
-        if !self.peer.is_leader() || !self.peer.has_applied_to_current_term() {
+        let is_leader = fail::eval("check_leader_peer_is_leader", |t| {
+            t.and_then(|s: String| s.parse::<bool>().ok())
+        })
+        .flatten()
+        .unwrap_or(self.peer.is_leader());
+        if !is_leader || !self.peer.has_applied_to_current_term() {
             let header = resp.mut_header();
             let error = header.mut_error();
             let not_leader = error.mut_not_leader();
@@ -1736,7 +1752,7 @@ impl<'a> PeerMsgHandler<'a> {
                     not_leader.set_leader(p.clone());
                 }
             }
-        } else if self.region().get_region_epoch().version != shard_ver {
+        } else if shard_ver != 0 && self.region().get_region_epoch().version != shard_ver {
             let header = resp.mut_header();
             let error = header.mut_error();
             let epoch_not_match = error.mut_epoch_not_match();

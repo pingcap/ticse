@@ -473,25 +473,25 @@ impl GcWorker {
                         warn!("{} in-used but removed: {:?}", s3_obj.file_id, s3_obj);
                         stat.lock().await.in_used_and_removed += 1;
                         if let Err(e) = gc_worker.s3fs.retain_file(&s3_obj.key).await {
-                            return Err(Error::DfsError(e));
+                            Err(Error::DfsError(e))
+                        } else {
+                            info!("{} is retained", s3_obj.file_id);
+                            stat.lock().await.retained += 1;
+                            Ok(())
                         }
-                        info!("{} is retained", s3_obj.file_id);
-                        stat.lock().await.retained += 1;
                     }
-                    Ok(_) => {}
-                    Err(e) => return Err(e),
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e),
                 }
-                Ok(())
             };
-
             drop(permit);
             let _ = tx.send((s3_obj.file_id, exec_result)).await;
-            Ok(())
         });
     }
 
     fn is_storage_class_for_remove(storage_class: &str) -> bool {
         storage_class == dfs::STORAGE_CLASS_STANDARD_IA
+            || storage_class == dfs::OSS_STORAGE_CLASS_IA
     }
 
     async fn is_file_removed(&self, s3_obj: &S3Object) -> Result<bool> {

@@ -57,7 +57,10 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
-use resource_control::{CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType};
+use resource_control::{
+    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
+    TransferLeaderSubscriber,
+};
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
@@ -517,7 +520,14 @@ impl TikvServer {
                 if cur_port == port
                     && (cur_ip == ip || cur_ip.is_unspecified() || ip.is_unspecified())
                 {
-                    let _ = try_lock_conflict_addr(file_path);
+                    let f = try_lock_conflict_addr(&file_path);
+                    // The `unlock` is not necessary according to https://man7.org/linux/man-pages/man2/flock.2.html.
+                    // But actually, without the `unlock` here, the `try_lock_conflict_addr` after
+                    // the loop will occasionally fail.
+                    // And the reason is unknown yet.
+                    if let Err(e) = f.unlock() {
+                        warn!("unlock failed: {:?}", e; "path" => file_path.display())
+                    }
                 }
             }
         }
@@ -686,6 +696,7 @@ impl TikvServer {
             resource_tag_factory.clone(),
             Arc::clone(&self.quota_limiter),
             self.pd_client.feature_gate().clone(),
+            Some(self.router.clone()),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
@@ -803,6 +814,7 @@ impl TikvServer {
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             self.concurrency_manager.clone(),
+            self.resource_controller.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -995,7 +1007,9 @@ impl TikvServer {
         self.raw_engines.kv.close();
 
         for f in self.lock_files {
-            let _ = f.unlock();
+            if let Err(e) = f.unlock() {
+                warn!("unlock failed: {:?}", e);
+            }
         }
     }
 
@@ -1380,6 +1394,8 @@ impl TikvServer {
 
     fn init_resource_controller(config: &TikvConfig) -> ResourceController {
         let mut resource_controller = ResourceController::new(config.resource_control.clone());
+
+        // Read
         let read_limiter = ReadLimiter::new(config.resource_control.clone());
         resource_controller.set_read_limiter(read_limiter.clone());
         let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
@@ -1391,6 +1407,17 @@ impl TikvServer {
         );
         resource_controller
             .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+
+        // Transfer Leader
+        let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());
+        resource_controller.set_transfer_leader_limiter(transfer_leader_limiter.clone());
+        let transfer_leader_subscriber =
+            TransferLeaderSubscriber::new(transfer_leader_limiter, config.resource_control.clone());
+        resource_controller.register_subscriber(
+            ResourceType::TransferLeader,
+            Box::new(transfer_leader_subscriber.clone()),
+        );
+
         resource_controller
     }
 }

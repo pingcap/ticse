@@ -11,9 +11,14 @@ use raftstore::{
     coprocessor::dispatcher::CoprocessorHost,
     store::{initial_region, FlowStatsReporter},
 };
+use resource_control::ResourceController;
 use resource_metering::ResourceTagFactory;
-use rfstore::store::{
-    self, store_fsm::StoreMeta, Config as StoreConfig, Engines, PdTask, RaftBatchSystem, Transport,
+use rfstore::{
+    store::{
+        self, store_fsm::StoreMeta, Config as StoreConfig, Engines, PdTask, RaftBatchSystem,
+        Transport,
+    },
+    RaftRouter,
 };
 use tikv::{
     import::SstImporter,
@@ -49,6 +54,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     resource_tag_factory: ResourceTagFactory,
     quota_limiter: Arc<QuotaLimiter>,
     feature_gate: FeatureGate,
+    router: Option<RaftRouter>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
     let store = Storage::from_engine(
         engine,
@@ -63,6 +69,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         quota_limiter,
         feature_gate,
         None,
+        router,
     )?;
     Ok(store)
 }
@@ -167,6 +174,7 @@ impl Node {
         coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
+        resource_controller: ResourceController,
     ) -> Result<()> {
         let store_id = self.id();
         store_meta.store_id = Some(store_id);
@@ -195,6 +203,7 @@ impl Node {
             coprocessor_host,
             importer,
             concurrency_manager,
+            resource_controller,
         )?;
 
         Ok(())
@@ -361,6 +370,7 @@ impl Node {
         coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
+        resource_controller: ResourceController,
     ) -> Result<()> {
         let store_id = store_meta.store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -385,6 +395,7 @@ impl Node {
             coprocessor_host,
             importer,
             concurrency_manager,
+            resource_controller,
         )?;
         Ok(())
     }

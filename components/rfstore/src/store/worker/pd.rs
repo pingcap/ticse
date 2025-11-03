@@ -38,6 +38,7 @@ use pd_client::{merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat
 use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
+use resource_control::TransferLeaderLimiter;
 use tikv_util::{
     codec::bytes::decode_bytes,
     debug, error, info,
@@ -409,6 +410,8 @@ pub struct PdRunner {
     remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
+    transfer_leader_limiter: TransferLeaderLimiter,
+    skip_storage_size_metrics_threshold: u64,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -452,6 +455,8 @@ impl PdRunner {
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
         raft_cpu_collector: CpuUtilCollector,
+        transfer_leader_limiter: TransferLeaderLimiter,
+        skip_storage_size_metrics_threshold: u64,
     ) -> PdRunner {
         // TODO(x): support stats monitor.
         let cluster_id = pd_client.get_cluster_id().unwrap();
@@ -472,6 +477,8 @@ impl PdRunner {
             remote,
             kv,
             raft_cpu_collector,
+            transfer_leader_limiter,
+            skip_storage_size_metrics_threshold,
         }
     }
 
@@ -602,6 +609,7 @@ impl PdRunner {
         peer: metapb::Peer,
         region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
+        skip_storage_size_metric: bool,
     ) {
         self.store_stat
             .region_bytes_written
@@ -669,12 +677,16 @@ impl PdRunner {
             None
         };
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
-        PdRunner::set_storage_size_metric(
-            region.id,
-            keyspace_id,
-            Some(region_stat.approximate_kv_size),
-            columnar_kv_size,
-        );
+        if !skip_storage_size_metric {
+            PdRunner::set_storage_size_metric(
+                region.id,
+                keyspace_id,
+                Some(region_stat.approximate_kv_size),
+                columnar_kv_size,
+            );
+        } else {
+            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None);
+        }
 
         let changed = self
             .region_map
@@ -1063,6 +1075,7 @@ impl PdRunner {
     fn schedule_heartbeat_receiver(&mut self) {
         let router = self.router.clone();
         let store_id = self.store_id;
+        let transfer_leader_limiter = self.transfer_leader_limiter.clone();
 
         let fut = self.pd_client
             .handle_region_heartbeat_response(store_id, Box::new(move |mut resp: pdpb::RegionHeartbeatResponse| {
@@ -1103,11 +1116,22 @@ impl PdRunner {
                     let req = new_change_peer_v2_request(change_peer_v2.take_changes().into());
                     send_admin_request(&router, region_id, epoch, peer, req, Callback::None);
                 } else if resp.has_transfer_leader() {
+                    let mut transfer_leader = resp.take_transfer_leader();
+                    if !transfer_leader_limiter.allow(){
+                        let rate = transfer_leader_limiter.rate();
+                        info!(
+                            "reject transfer leader";
+                            "region" => tag,
+                            "from_peer" => ?peer,
+                            "to_peer" => ?transfer_leader.get_peer(),
+                            "rate" => rate,
+                        );
+                        return;
+                    }
                     PD_HEARTBEAT_COUNTER_VEC
                         .with_label_values(&["transfer leader"])
                         .inc();
 
-                    let mut transfer_leader = resp.take_transfer_leader();
                     info!(
                         "try to transfer leader";
                         "region" => tag,
@@ -1548,6 +1572,16 @@ impl Runnable for PdRunner {
                         query_stats.0,
                     )
                 };
+                let skip_storage_size_metric =
+                    if hb_task.approximate_kv_size < self.skip_storage_size_metrics_threshold {
+                        let raw_start = decode_bytes(&mut hb_task.region.get_start_key(), false)
+                            .unwrap_or_default();
+                        let raw_end = decode_bytes(&mut hb_task.region.get_end_key(), false)
+                            .unwrap_or_default();
+                        is_whole_keyspace_range(&raw_start, &raw_end)
+                    } else {
+                        false
+                    };
                 self.handle_heartbeat(
                     hb_task.term,
                     hb_task.region,
@@ -1569,6 +1603,7 @@ impl Runnable for PdRunner {
                         cpu_usage: 0,
                     },
                     hb_task.replication_status,
+                    skip_storage_size_metric,
                 );
                 if let Some(bucket_stat) = hb_task.bucket_stat {
                     self.handle_report_region_buckets(bucket_stat);

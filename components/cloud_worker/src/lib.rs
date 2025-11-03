@@ -35,6 +35,7 @@ use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
+        columnar::ColumnarMetaCache,
         sstable::{BlockCache, BlockCacheType},
         ChecksumType,
     },
@@ -198,6 +199,7 @@ fn start_server_impl(
         config.cop_block_cache_size.0,
         config.cop_block_size.0 as usize,
     );
+    let columnar_meta_cache = ColumnarMetaCache::default();
 
     let addr = config.addr.parse().expect("Unable to parse socket address");
 
@@ -322,6 +324,7 @@ fn start_server_impl(
         })
         .map_err(|e| {
             error!("failed to create replication worker"; "err" => ?e);
+            debug_assert!(false, "failed to create replication worker: {:?}", e);
         })
         .ok()
     } else {
@@ -350,6 +353,7 @@ fn start_server_impl(
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         block_cache,
+        columnar_meta_cache,
         schema_files: Some(Arc::new(DashMap::new())),
         worker_limiter,
         txn_chunk_manager,
@@ -908,9 +912,13 @@ impl Config {
             timeout_fetch_wal: self.native_br.restore_timeout_fetch_wal,
             timeout_pd_control: self.native_br.restore_timeout_pd_control,
             max_retry: self.native_br.restore_max_retry,
+            store_concurrency: self.native_br.restore_store_concurrency,
             tolerate_err,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
             lower_memory: self.native_br.lower_memory,
+            cache_for_decompressed_wal_chunks: self
+                .native_br
+                .restore_cache_for_decompressed_wal_chunks,
             ..Default::default()
         }
     }

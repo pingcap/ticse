@@ -8,8 +8,7 @@ lazy_static! {
         "tikv_worker_native_br_duration_seconds",
         "Bucketed histogram of native br duration",
         &["type"],
-        // Start from 10ms.
-        exponential_buckets(0.01, 2.0, 16).unwrap()
+        exponential_buckets(1.0, 1.5, 20).unwrap() // 1s ~ 0.9h
     )
     .unwrap();
 
@@ -97,5 +96,16 @@ lazy_static! {
     pub static ref WORKER_MEMORY_LIMITER_CURRENT_USED: IntGauge = register_int_gauge!(
         "tikv_worker_memory_limiter_current_used",
         "Current used memory reported by worker memory limiter",
+    ).unwrap();
+
+    pub static ref SCHEMA_MANAGER_SYNC_LOOP_COUNT: IntCounter = register_int_counter!(
+        "tikv_worker_schema_manager_sync_loop_count",
+        "Total count of schema manager sync loop",
+    ).unwrap();
+
+    pub static ref SCHEMA_MANAGER_SYNC_LOOP_ERROR_COUNT: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_schema_manager_sync_loop_error_count",
+        "Total count of schema manager sync loop errors",
+        &["type"],
     ).unwrap();
 }

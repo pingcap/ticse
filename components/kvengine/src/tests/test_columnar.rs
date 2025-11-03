@@ -29,8 +29,8 @@ use crate::{
                 build_table, i_to_common_handle, merge_refs, new_schema, new_schema_with_nullable,
                 verify_with_ref_rows,
             },
-            Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarReader,
-            ColumnarRowTableReader, MinMaxIndex,
+            Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarMetaCache,
+            ColumnarReader, ColumnarRowTableReader, MinMaxIndex,
         },
         file::{File, InMemFile},
         schema_file::{build_schema_file, SchemaFile},
@@ -52,12 +52,8 @@ fn test_columnar_l0_compaction() {
     let keyspace_id = 1;
     let table_id = 30;
     let table_id2 = 31;
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, true);
@@ -95,13 +91,32 @@ fn test_columnar_l0_compaction() {
             .unwrap()
     }
 
+    let columnar_meta_cache = ColumnarMetaCache::default();
     let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_3, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1, None).unwrap());
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_3, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
@@ -171,12 +186,8 @@ fn test_columnar_l1_compaction() {
     let keyspace_id = 1;
     let table_id = 30;
     let table_id2 = 31;
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, true);
@@ -214,15 +225,36 @@ fn test_columnar_l1_compaction() {
             .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
             .unwrap()
     }
-
+    let columnar_meta_cache = ColumnarMetaCache::default();
     let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_3, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_2, None).unwrap());
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_3, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
@@ -299,12 +331,8 @@ fn test_columnar_major_compaction() {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     engine.opts.set_build_columnar(true);
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
@@ -427,11 +455,14 @@ fn test_columnar_major_compaction() {
 
     let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
     assert!(ok, "wait other compaction failed");
+    assert!(shard.get_data().schema_file.is_some());
 
     // Remove columnar compaction.
     let data = shard.get_data();
-    shard.set_data(ShardDataBuilder::new(data).build());
-    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarClear);
+    let mut builder = ShardDataBuilder::new(data);
+    // Remove schema file to avoid columnar major compaction to be re-triggered.
+    builder.set_schema(0, 0, None);
+    shard.set_data(builder.build());
     engine.trigger_compact(id_ver);
     info!("trigger remove columnar compaction {}", shard.tag());
     let ok = try_wait(
@@ -449,7 +480,6 @@ fn test_columnar_major_compaction() {
     );
     assert!(ok);
     assert_eq!(shard.get_columnar_snap_version(), SnapVersion::zero());
-    assert!(shard.get_data().schema_file.is_some());
 }
 
 #[test]
@@ -486,12 +516,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         let schema = new_schema(table_id, false);
         schemas.push(schema);
     }
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
-
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let schema_version = 10;
     // Build schema file for the first 3 tables.
     let schemas_1 = schemas[0..3].to_vec();
@@ -763,12 +788,8 @@ fn test_columnar_destroy_range() {
     ::test_util::init_log_for_test();
     let keyspace_id = 1;
     let table_id = 30;
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, true);
@@ -807,15 +828,40 @@ fn test_columnar_destroy_range() {
             .unwrap()
     }
 
+    let columnar_meta_cache = ColumnarMetaCache::default();
     let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1, None).unwrap());
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
     builder.set_columnar_levels(col_levels);
@@ -850,12 +896,8 @@ fn test_columnar_truncate_ts() {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, false);
@@ -893,16 +935,40 @@ fn test_columnar_truncate_ts() {
             .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
             .unwrap()
     }
-
+    let columnar_meta_cache = ColumnarMetaCache::default();
     let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1, None).unwrap());
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
     builder.set_columnar_levels(col_levels);
@@ -941,12 +1007,8 @@ fn test_columnar_trim_over_bound() {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, false);
@@ -984,16 +1046,40 @@ fn test_columnar_trim_over_bound() {
             .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
             .unwrap()
     }
-
+    let columnar_meta_cache = ColumnarMetaCache::default();
     let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1, None).unwrap());
-    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0, None).unwrap());
-    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1, None).unwrap());
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        1,
+        ColumnarFile::open(l1_tbl_2, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        2,
+        ColumnarFile::open(l2_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
@@ -1185,12 +1271,9 @@ fn test_columnar_not_nullable_to_nullable() {
     let keyspace_id = 1;
     let table_id = 30;
     let table_id2 = 31;
-    let mut file_id = 100;
-    let mut allocate_id = || {
-        file_id += 1;
-        file_id
-    };
+
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema_with_nullable(table_id, true, false);
@@ -1220,10 +1303,16 @@ fn test_columnar_not_nullable_to_nullable() {
             .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
             .unwrap()
     }
-
+    let columnar_meta_cache = ColumnarMetaCache::default();
     let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0, None).unwrap());
-    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1, None).unwrap());
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_0, None, columnar_meta_cache.clone()).unwrap(),
+    );
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(l0_tbl_1, None, columnar_meta_cache.clone()).unwrap(),
+    );
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
