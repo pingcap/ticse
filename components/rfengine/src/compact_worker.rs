@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     cmp::min,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt, fs,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -255,7 +255,7 @@ impl CompactWorker {
             }
             peer_batch.truncate(peer_batch.truncated_idx);
             if !peer_batch.raft_logs.is_empty() {
-                let files = self.write_raft_log_files(peer_batch, epoch_id)?;
+                let files = self.write_raft_log_files(peer_batch)?;
                 for (file, is_cached) in files {
                     peer_meta_pb.mut_files().push(file);
                     generated_files += 1;
@@ -287,12 +287,11 @@ impl CompactWorker {
         Ok(())
     }
 
-    // rfenginepb::RaftLogFile format: RlogHeader + [endoffset] +
-    // [RaftLogOp + checksum]
+    // rfenginepb::RaftLogFile format:
+    // RlogHeader + [endoffset] + [RaftLogOp + checksum]
     fn write_raft_log_files(
         &mut self,
         peer_batch: PeerBatch,
-        epoch_id: u32,
     ) -> Result<Vec<(rfenginepb::RaftLogFile, bool /* is_cached */)>> {
         let PeerBatch {
             peer_id, raft_logs, ..
@@ -324,8 +323,7 @@ impl CompactWorker {
                 // configured `rlog_file_size` should be >= 16MB.
                 count = 1;
             }
-            let (meta, is_cached) =
-                self.write_raft_log_file(peer_id, epoch_id, &raft_logs, i, count)?;
+            let (meta, is_cached) = self.write_raft_log_file(peer_id, &raft_logs, i, count)?;
             res.push((meta, is_cached));
             i += count;
         }
@@ -335,20 +333,16 @@ impl CompactWorker {
     fn write_raft_log_file(
         &mut self,
         peer_id: u64,
-        epoch_id: u32,
         raft_logs: &VecDeque<RaftLogOp>,
         start_idx: usize,
         count: usize,
     ) -> Result<(rfenginepb::RaftLogFile, bool /* is_cached */)> {
         let first = raft_logs[start_idx].index;
         let last = raft_logs[start_idx + count - 1].index;
-        let last_term = raft_logs[start_idx + count - 1].term;
         let filename = raft_log_file_name(self.dir.as_path(), peer_id, first, last);
-
         self.buf.truncate(0);
         let header = RlogHeader::new(count as u32);
         header.encode_to(&mut self.buf);
-
         // Write index first to make the file addressable.
         let mut log_end_off = 0;
         for idx in start_idx..(start_idx + count) {
@@ -356,8 +350,6 @@ impl CompactWorker {
             log_end_off += rlog.encoded_len() as u32 + 4 /* checksum */;
             self.buf.put_u32_le(log_end_off);
         }
-
-        // Payload + checksums
         for idx in start_idx..(start_idx + count) {
             let rlog = &raft_logs[idx];
             let origin_len = self.buf.len();
@@ -1263,12 +1255,9 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
             raft_logs.append(peer_id, op);
         }
-        let rlog_epoch = 3;
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
-        assert!(files.len() == 1);
+        let files = worker.write_raft_log_files(peer_batch).unwrap();
+        assert_eq!(files.len(), 1);
         let (file, is_cached) = files.into_iter().next().unwrap();
-        assert!(file.last_term == last_index as u32);
-        assert!(file.epoch_id == rlog_epoch);
         (file, is_cached)
     }
 
@@ -1440,10 +1429,9 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
-            None,
             dfs_worker::Healthy::default(),
-            Arc::new(IoRateLimiter::new_for_test()),
             1,
+            None,
             10 * 1024, // rlog_file_size: 10KB
         );
 
@@ -1458,15 +1446,12 @@ mod tests {
             };
             peer_batch.append_raft_log(op.clone());
         }
-        let rlog_epoch = 3;
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = worker.write_raft_log_files(peer_batch).unwrap();
         // Check that there should be 3 rlog files, each with 10 entries.
         assert_eq!(files.len(), 3);
         for (i, (file, _)) in files.iter().enumerate() {
             assert_eq!(file.first_index, (i as u64) * 10 + 1);
             assert_eq!(file.last_index, (i as u64 + 1) * 10);
-            assert_eq!(file.last_term, file.last_index as u32);
-            assert_eq!(file.epoch_id, rlog_epoch);
         }
 
         // Test that if a single raft entry exceeds the size limit, an
@@ -1479,8 +1464,7 @@ mod tests {
             context: 2,
             data: "a".repeat(20 * 1024).into(), // 20KB
         });
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = worker.write_raft_log_files(peer_batch).unwrap();
         assert_eq!(files.len(), 1);
     }
-
 }
