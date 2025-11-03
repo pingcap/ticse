@@ -544,11 +544,11 @@ impl RegionCollector {
         self.regions.get(&region_id, &guard).cloned()
     }
 
-    // It returns the regions covered by [start_key, end_key]
     pub fn handle_get_regions_in_range(
         &self,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
+        end_key_exclusive: bool,
         reverse: bool,
         limit: usize,
     ) -> Vec<RegionInfo> {
@@ -560,7 +560,14 @@ impl RegionCollector {
             .range((Excluded(RangeKey::from_start_key(start_key)), Unbounded))
         {
             if let Some(region_info) = self.regions.get(e.value(), &guard) {
-                if RangeKey::from_start_key(region_info.region.get_start_key().to_vec()) > end_key {
+                let region_start_key =
+                    RangeKey::from_start_key(region_info.region.get_start_key().to_vec());
+                let should_break = if end_key_exclusive {
+                    region_start_key >= end_key
+                } else {
+                    region_start_key > end_key
+                };
+                if should_break {
                     break;
                 }
                 regions.push(region_info.clone());
@@ -575,8 +582,12 @@ impl RegionCollector {
         regions
     }
 
-    pub fn handle_get_region_ids_in_range(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Vec<u64> {
-        let end_key = RangeKey::from_end_key(end_key);
+    pub fn handle_get_region_ids_in_range(
+        &self,
+        start_key: Vec<u8>,
+        end_key_exclusive: Vec<u8>,
+    ) -> Vec<u64> {
+        let end_key_exclusive = RangeKey::from_end_key(end_key_exclusive);
         let mut region_ids = vec![];
         let guard = self.regions.guard();
         for e in self
@@ -584,7 +595,9 @@ impl RegionCollector {
             .range((Excluded(RangeKey::from_start_key(start_key)), Unbounded))
         {
             if let Some(region_info) = self.regions.get(e.value(), &guard) {
-                if RangeKey::from_start_key(region_info.region.get_start_key().to_vec()) > end_key {
+                if RangeKey::from_start_key(region_info.region.get_start_key().to_vec())
+                    >= end_key_exclusive
+                {
                     break;
                 }
                 region_ids.push(region_info.region.get_id());
@@ -734,24 +747,33 @@ impl RegionInfoAccessor {
         rx.recv().unwrap()
     }
 
+    /// If end_key_exclusive is true, it returns the regions covered by
+    /// [start_key, end_key) If end_key_exclusive is false, it returns the
+    /// regions covered by [start_key, end_key)
     pub fn get_regions_in_range_opt(
         &self,
         start_key: &[u8],
         end_key: &[u8],
+        end_key_exclusive: bool,
         reverse: bool,
         limit: usize,
     ) -> Vec<RegionInfo> {
         self.collector.handle_get_regions_in_range(
             start_key.to_vec(),
             end_key.to_vec(),
+            end_key_exclusive,
             reverse,
             limit,
         )
     }
 
-    pub fn get_region_ids_in_range(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Vec<u64> {
+    pub fn get_region_ids_in_range(
+        &self,
+        start_key: Vec<u8>,
+        end_key_exclusive: Vec<u8>,
+    ) -> Vec<u64> {
         self.collector
-            .handle_get_region_ids_in_range(start_key, end_key)
+            .handle_get_region_ids_in_range(start_key, end_key_exclusive)
     }
 
     pub fn map_len(&self) -> usize {
@@ -778,6 +800,7 @@ pub trait RegionInfoProvider: Send + Sync {
         unimplemented!()
     }
 
+    // start_key and end_key are both inclusive
     fn get_regions_in_range(&self, _start_key: &[u8], _end_key: &[u8]) -> Result<Vec<Region>> {
         unimplemented!()
     }
@@ -801,7 +824,7 @@ impl RegionInfoProvider for RegionInfoAccessor {
     }
 
     fn get_regions_in_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Region>> {
-        let region_infos = self.get_regions_in_range_opt(start_key, end_key, false, 0);
+        let region_infos = self.get_regions_in_range_opt(start_key, end_key, false, false, 0);
         Ok(region_infos.into_iter().map(|info| info.region).collect())
     }
 }
@@ -1450,6 +1473,20 @@ mod tests {
             new_region(3, b"k9", b"", 1),
         ];
         must_load_regions(&mut c, init_regions);
+        assert_eq!(
+            c.handle_get_regions_in_range(b"k1".to_vec(), b"k9".to_vec(), true, false, 0)
+                .len(),
+            1
+        );
+        assert_eq!(
+            c.handle_get_regions_in_range(b"k1".to_vec(), b"k9".to_vec(), false, false, 0)
+                .len(),
+            2
+        );
+        assert_eq!(
+            c.handle_get_region_ids_in_range(b"k1".to_vec(), b"k9".to_vec()),
+            vec![2]
+        );
 
         // While splitting, region 4 created but region 2 still has an `update` event
         // which haven't been handled.

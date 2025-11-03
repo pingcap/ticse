@@ -2390,7 +2390,7 @@ impl StatusServer {
         let end = encode_bytes(&end);
         let resp = ctx
             .region_info_accessor
-            .get_regions_in_range_opt(&start, &end, reverse, limit);
+            .get_regions_in_range_opt(&start, &end, true, reverse, limit);
         let body = if debug {
             format!("{:#?}", resp).into_bytes()
         } else {
