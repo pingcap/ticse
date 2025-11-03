@@ -556,7 +556,7 @@ impl StatusServer {
 
     // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
     // Collect the columnar replica status of the table
-    async fn collect_columnar_status(
+    fn collect_columnar_status(
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
@@ -2604,7 +2604,7 @@ impl StatusServer {
                                 let res = if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
-                                    Self::collect_columnar_status(req, &ctx).await
+                                    Self::collect_columnar_status(req, &ctx)
                                 } else if path.starts_with("/kvengine/columnar_index_stats") {
                                     Self::collect_columnar_index_stats(req, &ctx).await
                                 } else if path.starts_with("/kvengine/meta/") {
