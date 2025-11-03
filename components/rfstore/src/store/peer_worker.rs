@@ -231,22 +231,35 @@ impl RaftWorker {
                 .unwrap();
             self.aux_handles.push(aux_handle);
         }
+
+        let mut last_recv = tikv_util::time::Instant::now();
         loop {
+            let handle_store_start = tikv_util::time::Instant::now();
             self.handle_store_msg();
+            STORE_STORE_MSG_DURATION_HISTOGRAM.observe(duration_to_sec(handle_store_start.saturating_elapsed()));
+
             if self.store_fsm.stopped {
                 self.stop();
                 return;
             }
 
+            STORE_RECV_MSGS_INTERVAL_DURATION_HISTOGRAM.observe(duration_to_sec(last_recv.saturating_elapsed()));
+            last_recv = tikv_util::time::Instant::now();
             let loop_start = match self.receive_msgs(&mut inboxes) {
                 Ok(start_time) => start_time,
                 Err(_) => return,
             };
+            STORE_RECV_MSGS_DURATION_HISTOGRAM.observe(duration_to_sec(loop_start.saturating_elapsed()));
+
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
+
+            let send_start = tikv_util::time::Instant::now();
             let mut inboxes_vec: Vec<PeerInbox> =
                 inboxes.inboxes.drain().map(|(_, inbox)| inbox).collect();
             self.try_send_aux_task(&mut inboxes_vec);
+            STORE_SEND_AUX_TASK_DURATION_HISTOGRAM.observe(duration_to_sec(send_start.saturating_elapsed()));
+
             let process_start = tikv_util::time::Instant::now();
             inboxes_vec.into_iter().for_each(|mut inbox| {
                 inbox.process(
@@ -256,6 +269,8 @@ impl RaftWorker {
                 );
             });
             let process_inbox_duration = process_start.saturating_elapsed();
+            STORE_PROC_MSGS_DURATION_HISTOGRAM.observe(duration_to_sec(process_inbox_duration));
+
             if process_inbox_duration > Duration::from_millis(50) {
                 inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
                 warn!(
@@ -399,6 +414,9 @@ impl RaftWorker {
                         break;
                     }
                 }
+                // record batch size and batch count metrics
+                STORE_RECV_MSGS_COUNT_HISTOGRAM.observe(self.batch_msg_count as f64);
+                STORE_RECV_MSGS_SIZE_HISTOGRAM.observe(batch_size as f64);
             }
             Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(RecvTimeoutError::Timeout) => {}
@@ -576,6 +594,7 @@ impl RaftAuxWorker {
                 );
             }
             let process_inbox_duration = process_start.saturating_elapsed();
+            STORE_PROC_MSGS_AUX_WORKER_DURATION_HISTOGRAM.observe(duration_to_sec(process_inbox_duration));
             if process_inbox_duration > Duration::from_millis(50) {
                 inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
                 warn!(

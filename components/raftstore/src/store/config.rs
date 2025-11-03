@@ -343,6 +343,12 @@ pub struct Config {
     /// The minimum duration for IO worker to write data.
     /// This is used to avoid too frequent writes to avoid write amplification.
     pub io_worker_min_write_duration: ReadableDuration,
+
+    pub aux_worker_count: usize,
+
+    pub main_worker_max_util: usize,
+
+    pub aux_worker_max_util: usize,
 }
 
 impl Default for Config {
@@ -465,6 +471,9 @@ impl Default for Config {
             check_peers_availability_interval: ReadableDuration::secs(30),
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
+            aux_worker_count: 0,
+            main_worker_max_util: 80,
+            aux_worker_max_util: 60,
         }
     }
 }
@@ -711,10 +720,8 @@ impl Config {
             self.store_batch_system.low_priority_pool_size = 0;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
-                return Err(box_err!(
-                    "store-max-batch-size should be greater than 0 and less than or equal to 10240"
-                ));
+            if size == 0 {
+                return Err(box_err!("store-max-batch-size should be greater than 0"));
             }
         } else if self.hibernate_regions {
             self.store_batch_system.max_batch_size = Some(256);

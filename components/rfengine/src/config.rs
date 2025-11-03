@@ -26,6 +26,9 @@ pub struct Config {
     /// It's used to reduce the latency of writing wal.
     pub wal_sync_dir: String,
 
+    /// Threshold for triggering wal sync forcely.
+    pub wal_delay_sync_threshold: ReadableSize,
+
     /// The directory to support double write for low tail latency.
     pub wal_secondary_dir: String,
 
@@ -106,6 +109,7 @@ impl Default for Config {
             target_file_size: ReadableSize::mb(512),
             worker_rate_limit: ReadableSize::mb(125),
             wal_sync_dir: "".to_owned(),
+            wal_delay_sync_threshold: ReadableSize::kb(16),
             wal_secondary_dir: "".to_owned(),
             lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),

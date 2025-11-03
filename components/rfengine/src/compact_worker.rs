@@ -92,6 +92,8 @@ pub(crate) struct CompactWorker {
     // Size limit (bytes) for splitting rlog files during WAL
     // compaction.
     rlog_file_size: u32,
+    // Size limit (bytes) for delay sync wals.
+    delay_sync_threshold: usize,
     // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
     peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
 
@@ -111,6 +113,7 @@ impl CompactWorker {
         sync_concurrency: usize,
         pending_compact_wb_count: Arc<AtomicUsize>,
         rlog_file_size: u32,
+        delay_sync_threshold: usize,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
         statistic: Arc<DfsStatistic>,
     ) -> Self {
@@ -141,6 +144,7 @@ impl CompactWorker {
             files_to_sync: vec![],
             pending_compact_wb_count,
             rlog_file_size,
+            delay_sync_threshold,
             peer_rlog_files,
             statistic,
         }
@@ -437,7 +441,7 @@ impl CompactWorker {
             WRITE_RLOG_BATCH_SIZE,
         )?;
         let remained_size = self.buf.len() - synced_size;
-        if remained_size > DELAY_SYNC_THRESHOLD {
+        if remained_size > self.delay_sync_threshold {
             // Sync the last batch if it is large.
             file.sync_data()?;
         } else if remained_size > 0 {
@@ -1303,6 +1307,7 @@ mod tests {
             1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
+            DELAY_SYNC_THRESHOLD,
             Arc::new(ArcSwap::default()),
             Arc::default(),
         );
@@ -1461,6 +1466,7 @@ mod tests {
             1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
+            DELAY_SYNC_THRESHOLD,
             Arc::new(ArcSwap::default()),
             Arc::default(),
         );
@@ -1616,6 +1622,7 @@ mod tests {
             1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
+            DELAY_SYNC_THRESHOLD,
             Arc::new(ArcSwap::default()),
             Arc::default(),
         );
@@ -1692,6 +1699,7 @@ mod tests {
             1,
             Arc::new(AtomicUsize::default()),
             10 * 1024, // rlog_file_size: 10KB
+            DELAY_SYNC_THRESHOLD,
             Arc::new(ArcSwap::default()),
             Arc::default(),
         );

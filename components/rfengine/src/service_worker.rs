@@ -117,6 +117,7 @@ impl ServiceWorker {
         compact_rate_limiter: Arc<IoRateLimiter>,
         compact_wal_sync_concurrency: usize,
         rlog_file_size: u32,
+        delay_sync_threshold: usize,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
         // Create a shared statistic object for both compact worker and dfs worker.
@@ -140,6 +141,7 @@ impl ServiceWorker {
             compact_wal_sync_concurrency,
             pending_compact_wb_count.clone(),
             rlog_file_size,
+            delay_sync_threshold,
             peer_rlog_files,
             statistic.clone(),
         );
