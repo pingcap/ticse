@@ -5,7 +5,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-testexport = []
+testexport = ["rfengine/testexport"]
 debug-trace-txn-tasks = ["tikv/debug-trace-txn-tasks"]
 
 [dependencies]
@@ -41,6 +41,7 @@ parking_lot = "0.12"
 pd_client = { path = "../pd_client", default-features = false, features = ["testexport"] }
 protobuf = { version = "2.8", features = ["bytes"] }
 quick-xml = { version = "0.23.1", features = ["serialize"] }
+raftstore = { workspace = true }
 rand = "0.8"
 regex = "1.5"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "json"] }
@@ -75,3 +76,4 @@ zipf = "7.0"
 
 [dev-dependencies]
 collections = { path = "../collections" }
+rfengine = { path = "../rfengine", features = ["testexport"] }
