@@ -204,6 +204,25 @@ impl BgServiceWorker {
         if let Some(snap_handle) = self.snap_task_handle.take() {
             let _ = snap_handle.join().unwrap();
         }
+        // Close sub compaction pool.
+        {
+            let timeout = Duration::from_secs(30);
+            let (tx, rx) = tikv_util::mpsc::unbounded();
+            let _ = self
+                .sub_compaction_scheduler
+                .schedule_force(SubCompactionTask::Close { notifier: tx });
+            match rx.recv_timeout(timeout) {
+                Ok(flag) => {
+                    debug_assert!(flag == 0);
+                }
+                Err(e) => warn!(
+                    "failed to close sub compaction pool in time, timeout: {:?}, err: {:?}",
+                    timeout, e
+                ),
+            }
+        }
+        // TODO: make the interrupted outputs of subcompactions compatible to
+        // the restarting process.
     }
 
     fn handle_heavy_backup(&mut self, task: BackupTask) {

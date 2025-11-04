@@ -5,6 +5,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use bytes::BufMut;
@@ -30,6 +31,9 @@ pub(crate) enum SubCompactionTask {
     Compaction {
         epoch_id: u32,
         peer_batch: PeerBatch,
+    },
+    Close {
+        notifier: Sender<u64>,
     },
 }
 
@@ -57,6 +61,7 @@ impl Display for SubCompactionTask {
                     epoch_id, peer_batch.peer_id
                 )
             }
+            SubCompactionTask::Close { .. } => write!(f, "Close compaction pool"),
         }
     }
 }
@@ -141,7 +146,33 @@ impl SubCompactionRunner {
         }
     }
 
-    fn handle_sub_compaction(&mut self, epoch_id: u32, peer_batch: PeerBatch) {
+    fn handle_compaction_start(&self, epoch_id: u32, sub_compactions: u64) {
+        {
+            let ctx = self.pending_ctx.read().unwrap();
+            if ctx.pending_tasks.contains_key(&epoch_id) {
+                // Ignore existing epoch_id.
+                return;
+            }
+            assert!(!ctx.pending_peer_metas.contains_key(&epoch_id));
+        }
+        // As for empty compaction, no needs to trigger subsequential sub compactions.
+        if sub_compactions == 0 {
+            let _ = self.router.send(BgServiceTask::CompactFinished {
+                ts: Instant::now(),
+                epoch_id,
+                metas: vec![],
+                generated_files: 0,
+                cached_files: 0,
+            });
+            return;
+        }
+        let mut ctx = self.pending_ctx.write().unwrap();
+        ctx.pending_tasks
+            .insert(epoch_id, (Instant::now(), sub_compactions));
+        ctx.pending_peer_metas.insert(epoch_id, vec![]);
+    }
+
+    fn handle_sub_compaction(&self, epoch_id: u32, peer_batch: PeerBatch) {
         let peer_id = peer_batch.peer_id;
         let dir = self.dir.clone();
         let rate_limiter = self.rate_limiter.clone();
@@ -225,6 +256,25 @@ impl SubCompactionRunner {
                 );
             })
     }
+
+    fn handle_close(&self, notifier: Sender<u64>) {
+        // TODO: make the close compatible
+        #[cfg(not(any(test, feature = "testexport")))]
+        let check_interval = Duration::from_millis(500);
+        #[cfg(any(test, feature = "testexport"))]
+        let check_interval = Duration::from_millis(50);
+        loop {
+            std::thread::sleep(check_interval);
+            let ctx = self.pending_ctx.read().unwrap();
+            if !ctx.pending_tasks.is_empty() {
+                continue;
+            }
+            break;
+        }
+        // Return a flag to the receiver.
+        let _ = notifier.send(0);
+        self.pool.shutdown();
+    }
 }
 
 impl Runnable for SubCompactionRunner {
@@ -236,18 +286,7 @@ impl Runnable for SubCompactionRunner {
                 epoch_id,
                 sub_compactions,
             } => {
-                {
-                    let ctx = self.pending_ctx.read().unwrap();
-                    if ctx.pending_tasks.contains_key(&epoch_id) {
-                        // Ignore existing epoch_id.
-                        return;
-                    }
-                    assert!(!ctx.pending_peer_metas.contains_key(&epoch_id));
-                }
-                let mut ctx = self.pending_ctx.write().unwrap();
-                ctx.pending_tasks
-                    .insert(epoch_id, (Instant::now(), sub_compactions));
-                ctx.pending_peer_metas.insert(epoch_id, vec![]);
+                self.handle_compaction_start(epoch_id, sub_compactions);
             }
             SubCompactionTask::Compaction {
                 epoch_id,
@@ -255,6 +294,7 @@ impl Runnable for SubCompactionRunner {
             } => {
                 self.handle_sub_compaction(epoch_id, peer_batch);
             }
+            SubCompactionTask::Close { notifier } => self.handle_close(notifier),
         }
     }
 }

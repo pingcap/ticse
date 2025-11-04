@@ -1008,6 +1008,12 @@ impl RfEngineCore {
     }
 }
 
+impl Drop for RfEngineCore {
+    fn drop(&mut self) {
+        self.stop_worker(false);
+    }
+}
+
 /// Calculates the epoch up to which raft logs can be offloaded.
 ///
 /// Keeps `in_mem_rlog_epoch_count` most recent epochs in memory. Also,
