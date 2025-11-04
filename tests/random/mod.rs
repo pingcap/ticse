@@ -52,6 +52,7 @@ pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
+    must_wait_result,
     oss::ObjectStorageService,
     scheduler::Scheduler,
     tidb::TidbCluster,
@@ -711,31 +712,28 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
 }
 
 pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
-    thread::sleep(Duration::from_secs(5)); // Wait for stable.
     let nodes = cluster.get_nodes();
     for &node_id in &nodes {
         let accessor = cluster.get_region_info_accessor(node_id);
         let kvengine = cluster.get_kvengine(node_id);
-        let mut id_vers = kvengine.get_all_shard_id_vers();
-        id_vers.sort_by_key(|id_ver| id_ver.id);
-
-        let mut accessor_map_region_ids = accessor.dump_map_region_ids();
-        let mut accessor_skl_region_ids = accessor.dump_skl_region_ids();
-        accessor_map_region_ids.sort();
-        accessor_skl_region_ids.sort();
-        assert_eq!(
-            id_vers.len(),
-            accessor_map_region_ids.len(),
-            "id_vers: {:?}, accessor map: {:?}",
-            id_vers,
-            accessor_map_region_ids
-        );
-        assert_eq!(
-            id_vers.len(),
-            accessor_skl_region_ids.len(),
-            "id_vers: {:?}, accessor skl: {:?}",
-            id_vers,
-            accessor_skl_region_ids
+        let id_vers = must_wait_result(
+            || {
+                let id_vers = kvengine.get_all_shard_id_vers();
+                let accessor_map_region_ids = accessor.dump_map_region_ids();
+                let accessor_skl_region_ids = accessor.dump_skl_region_ids();
+                if id_vers.len() == accessor_map_region_ids.len()
+                    && id_vers.len() == accessor_skl_region_ids.len()
+                {
+                    Ok(id_vers)
+                } else {
+                    Err(format!(
+                        "region count not match: node: {}, id_vers: {:?}, accessor map: {:?}, accessor skl: {:?}",
+                        node_id, id_vers, accessor_map_region_ids, accessor_skl_region_ids
+                    ))
+                }
+            },
+            30,
+            || "regions count not match".into(),
         );
         for id_ver in id_vers {
             let shard = kvengine.get_shard(id_ver.id).unwrap();
