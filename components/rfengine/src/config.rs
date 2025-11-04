@@ -175,73 +175,77 @@ impl Config {
     }
 }
 
-#[test]
-fn test_config_validate() {
-    let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
-    let base_path = tmp_dir.path();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_config_validate() {
+        let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
+        let base_path = tmp_dir.path();
 
-    // Test 1: Valid default configuration
-    let mut cfg = Config::default();
-    assert!(cfg.validate(base_path.to_str().unwrap()).is_ok());
+        // Test 1: Valid default configuration
+        let mut cfg = Config::default();
+        cfg.validate(base_path.to_str().unwrap()).unwrap();
 
-    // Test 2: Invalid epoch_rotate_len - too low
-    let mut cfg = Config::default();
-    cfg.epoch_rotate_len = MIN_EPOCH_ROTATE_LEN - 1;
-    assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+        // Test 2: Invalid epoch_rotate_len - too low
+        let mut cfg = Config::default();
+        cfg.epoch_rotate_len = MIN_EPOCH_ROTATE_LEN - 1;
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
-    // Test 3: Invalid epoch_rotate_len - too high
-    let mut cfg = Config::default();
-    cfg.epoch_rotate_len = MAX_EPOCH_ROTATE_LEN + 1;
-    assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+        // Test 3: Invalid epoch_rotate_len - too high
+        let mut cfg = Config::default();
+        cfg.epoch_rotate_len = MAX_EPOCH_ROTATE_LEN + 1;
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
-    // Test 4: Existing WAL files - should adjust epoch_rotate_len
-    let existing_files_path = base_path.join("existing_files");
-    std::fs::create_dir(&existing_files_path).unwrap();
-    create_wal_files(&existing_files_path, 6);
+        // Test 4: Existing WAL files - should adjust epoch_rotate_len
+        let existing_files_path = base_path.join("existing_files");
+        std::fs::create_dir(&existing_files_path).unwrap();
+        create_wal_files(&existing_files_path, 6);
 
-    let mut cfg = Config::default();
-    cfg.epoch_rotate_len = 4; // Different from existing file count
-    assert!(cfg.validate(existing_files_path.to_str().unwrap()).is_ok());
-    assert_eq!(cfg.epoch_rotate_len, 6); // Should be adjusted to match existing files
+        let mut cfg = Config::default();
+        cfg.epoch_rotate_len = 4; // Different from existing file count
+        cfg.validate(existing_files_path.to_str().unwrap()).unwrap();
+        assert_eq!(cfg.epoch_rotate_len, 6); // Should be adjusted to match existing files
 
-    // Test interruption scenarios - WAL file count less than MIN_EPOCH_ROTATE_LEN
-    test_interruption_scenario(base_path, "interruption_0_files", 0, true);
-    test_interruption_scenario(base_path, "interruption_1_file", 1, false);
-    test_interruption_scenario(base_path, "interruption_3_files", 3, false);
-    test_interruption_scenario(base_path, "interruption_2_files", 2, false);
-}
-
-fn create_wal_files(dir: &Path, count: usize) {
-    for i in 0..count {
-        let wal_path = crate::engine::wal_file_path(dir, i);
-        std::fs::write(&wal_path, b"test data").unwrap();
+        // Test interruption scenarios - WAL file count less than MIN_EPOCH_ROTATE_LEN
+        test_interruption_scenario(base_path, "interruption_0_files", 0, true);
+        test_interruption_scenario(base_path, "interruption_1_file", 1, false);
+        test_interruption_scenario(base_path, "interruption_3_files", 3, false);
+        test_interruption_scenario(base_path, "interruption_2_files", 2, false);
     }
-}
 
-fn test_interruption_scenario(
-    base_path: &Path,
-    subdir_name: &str,
-    existing_files: usize,
-    should_pass: bool,
-) {
-    let test_path = base_path.join(subdir_name);
-    std::fs::create_dir(&test_path).unwrap();
-    create_wal_files(&test_path, existing_files);
+    fn create_wal_files(dir: &Path, count: usize) {
+        for i in 0..count {
+            let wal_path = crate::engine::wal_file_path(dir, i);
+            std::fs::write(&wal_path, b"test data").unwrap();
+        }
+    }
 
-    let mut cfg = Config::default();
-    let result = cfg.validate(test_path.to_str().unwrap());
+    fn test_interruption_scenario(
+        base_path: &Path,
+        subdir_name: &str,
+        existing_files: usize,
+        should_pass: bool,
+    ) {
+        let test_path = base_path.join(subdir_name);
+        std::fs::create_dir(&test_path).unwrap();
+        create_wal_files(&test_path, existing_files);
 
-    if should_pass {
-        assert!(
-            result.is_ok(),
-            "Expected validation to pass for {} files",
-            existing_files
-        );
-    } else {
-        assert!(
-            result.is_err(),
-            "Expected validation to fail for {} files (less than MIN_EPOCH_ROTATE_LEN)",
-            existing_files
-        );
+        let mut cfg = Config::default();
+        let result = cfg.validate(test_path.to_str().unwrap());
+
+        if should_pass {
+            assert!(
+                result.is_ok(),
+                "Expected validation to pass for {} files",
+                existing_files
+            );
+        } else {
+            assert!(
+                result.is_err(),
+                "Expected validation to fail for {} files (less than MIN_EPOCH_ROTATE_LEN)",
+                existing_files
+            );
+        }
     }
 }
