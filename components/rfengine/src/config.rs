@@ -92,7 +92,7 @@ pub struct Config {
     /// Enable rate limiter for compact WAL files.
     pub enable_compact_rate_limiter: bool,
 
-    /// WAL file will be rotated and overwritten on every `EPOCH_ROTATE_LEN`
+    /// WAL file will be rotated and overwritten on every `epoch_rotate_len`
     /// epoches.
     pub epoch_rotate_len: usize,
 }
@@ -117,7 +117,7 @@ impl Default for Config {
             compact_wal_sync_concurrency: 2,
             compact_bytes_per_sec: ReadableSize::mb(200),
             enable_compact_rate_limiter: false,
-            epoch_rotate_len: 4,
+            epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
         }
     }
 }

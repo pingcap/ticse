@@ -148,6 +148,8 @@ pub struct RfEngineCore {
 
     pub(crate) lightweight: bool,
 
+    pub(crate) epoch_rotate_len: usize,
+
     // Initializes current epoch id during loading engine and update it after wal rotation of sync
     // writer.
     pub(crate) current_epoch_id: Arc<AtomicU32>,
@@ -171,8 +173,6 @@ impl RfEngineCore {
         data_dir: Option<&Path>,
         dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
-        let wal_size = cfg.target_file_size.0 as usize;
-        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         let wal_secondary_dir =
             (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
@@ -200,25 +200,16 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
-        let writer = WalWriter::new(
-            wal_dir,
-            wal_size,
-            compression_threshold,
-            compacted_epoch.clone(),
-            writer_type,
-            cfg.write_throttle_duration.0,
-        );
+        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
             let wal_secondary_dir = PathBuf::from(&cfg.wal_secondary_dir);
             let secondary_writer = WalWriter::new(
                 &wal_secondary_dir,
-                wal_size,
-                compression_threshold,
+                cfg,
                 compacted_epoch.clone(),
                 writer_type,
-                cfg.write_throttle_duration.0,
             );
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
@@ -238,6 +229,7 @@ impl RfEngineCore {
             service_worker_handle: Mutex::new(None),
             engine_id,
             lightweight: cfg.lightweight_backup,
+            epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             _lock: lock,
@@ -248,14 +240,8 @@ impl RfEngineCore {
         }
         {
             let async_wal_writer = if en.is_async_wal_enabled() {
-                let mut async_wal_writer = WalWriter::new(
-                    dir,
-                    wal_size,
-                    compression_threshold,
-                    compacted_epoch.clone(),
-                    WriterType::Async,
-                    cfg.write_throttle_duration.0,
-                );
+                let mut async_wal_writer =
+                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
             } else {
@@ -305,6 +291,7 @@ impl RfEngineCore {
             let epoch_id = en.current_epoch_id.load(Ordering::SeqCst);
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
+                cfg,
                 epoch_id,
                 async_wal_writer,
                 service_rx,
@@ -312,7 +299,6 @@ impl RfEngineCore {
                 compacted_epoch.clone(),
                 lightweight_backup_args,
                 dfs_worker_healthy,
-                cfg.compact_wal_sync_concurrency,
                 compact_rate_limiter,
             );
             let join_handle = thread::spawn(move || service_worker.run());
@@ -808,7 +794,11 @@ pub fn restore(
             .collect();
         let mut objects = object_storage.get_objects(keys, None).unwrap();
         objects.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let wal_path = wal_file_name(dir, store_meta.get_manifest().epoch_id + 1);
+        let wal_path = wal_file_name(
+            dir,
+            store_meta.get_manifest().epoch_id + 1,
+            epoch_rotate_len,
+        );
         let file = OpenOptions::new().write(true).open(wal_path).unwrap();
         for (i, (_, data)) in objects.into_iter().enumerate() {
             file.write_all_at(&data, store_meta.get_wal_chunks()[i].start_off)
@@ -1523,7 +1513,8 @@ mod tests {
             writer.get_epoch_id()
         };
         {
-            let mut it = WalIterator::new(dir_path, current_epoch + 1).unwrap();
+            let mut it =
+                WalIterator::new(dir_path, current_epoch + 1, cfg.epoch_rotate_len).unwrap();
             let Error::Corruption {
                 msg: _,
                 epoch_id: _,
@@ -1537,8 +1528,8 @@ mod tests {
             assert_eq!(offset, 0);
         }
         for ep in compacted_epoch + 1..=current_epoch {
-            let filename = wal_file_name(dir_path, ep);
-            let mut it = WalIterator::new(dir_path, ep).unwrap();
+            let filename = wal_file_name(dir_path, ep, cfg.epoch_rotate_len);
+            let mut it = WalIterator::new(dir_path, ep, cfg.epoch_rotate_len).unwrap();
             it.check_wal_header().unwrap();
             let mut offsets = vec![it.offset];
             loop {
