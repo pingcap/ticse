@@ -658,10 +658,14 @@ impl BgServiceWorker {
                     let file_name =
                         raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
                     let data = fs::read(file_name)?;
-                    self.rlog_cache
-                        .write()
-                        .unwrap()
-                        .add_rlog(peer_id, file, &data);
+                    {
+                        // Free the lock to update the rlog_cache with new cache.
+                        drop(rlog_cache);
+                        self.rlog_cache
+                            .write()
+                            .unwrap()
+                            .add_rlog(peer_id, file, &data);
+                    }
                     Cow::from(data)
                 };
                 let compressed_data = match self.rlog_compression_type {
