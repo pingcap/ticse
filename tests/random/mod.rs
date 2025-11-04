@@ -43,7 +43,6 @@ use kvengine::{
     },
 };
 use kvproto::metapb::Store;
-use log_wrappers::Value as LogValue;
 use native_br::{common::send_request_to_store_with_retry, error::Error::HttpError};
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
@@ -726,60 +725,28 @@ pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
                     Err(())
                 }
             },
-            10,
+            30,
             || "region count not match".into(),
         );
         for id_ver in id_vers {
-            must_wait_result(
-                || {
-                    let shard_opt = kvengine.get_shard(id_ver.id);
-                    let region_opt = accessor.find_region_by_id(id_ver.id);
-                    let (shard, region) = match (shard_opt, region_opt) {
-                        (Some(shard), Some(region)) => (shard, region),
-                        (None, None) => return Ok(()),
-                        (shard_opt, region_opt) => {
-                            return Err(format!(
-                                "{}: existence not match, shard: {}, region: {:?}",
-                                id_ver,
-                                shard_opt.is_some(),
-                                region_opt
-                            ));
-                        }
-                    };
-                    let region_version = region.region.get_region_epoch().get_version();
-                    if shard.ver != region_version {
-                        return Err(format!(
-                            "{} version not match, shard: {}, region: {:?}",
-                            id_ver, shard.ver, region
-                        ));
-                    }
-                    if shard.is_active() != region.is_leader() {
-                        return Err(format!(
-                            "{} active state not match, shard: {}, region: {:?}",
-                            id_ver,
-                            shard.is_active(),
-                            region
-                        ));
-                    }
-                    let encoded_start_key = encode_bytes(&shard.outer_start);
-                    let Ok(region2) = accessor.find_region_by_key(&encoded_start_key) else {
-                        return Err(format!(
-                            "{} region by key not found, key {}",
-                            id_ver,
-                            LogValue::key(&encoded_start_key)
-                        ));
-                    };
-                    if shard.id != region2.id {
-                        return Err(format!(
-                            "{} region by key id not match, region2: {:?}",
-                            id_ver, region2
-                        ));
-                    }
-                    Ok(())
-                },
-                30,
-                || format!("{} region info accessor not match", id_ver),
-            );
+            let shard = kvengine.get_shard(id_ver.id).unwrap();
+            let region = accessor.find_region_by_id(id_ver.id).unwrap_or_else(|| {
+                panic!(
+                    "region {} not found in region info accessor on node {}",
+                    id_ver, node_id
+                )
+            });
+            let region_version = region.region.get_region_epoch().get_version();
+            assert_eq!(shard.ver, region_version, "shard {}", id_ver);
+            assert_eq!(shard.is_active(), region.is_leader(), "shard {}", id_ver);
+            let encoded_start_key = encode_bytes(&shard.outer_start);
+            let Ok(region2) = accessor.find_region_by_key(&encoded_start_key) else {
+                panic!(
+                    "region for start key {:?} not found in region info accessor on node {}",
+                    shard.outer_start, node_id
+                )
+            };
+            assert_eq!(shard.id, region2.id, "shard {}", id_ver);
         }
     }
 }
