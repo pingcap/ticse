@@ -390,9 +390,17 @@ impl<E: Engine> Endpoint<E> {
                 let remote_ctx = self.remote_ctx.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    if let Some(handler) =
-                        try_remote_dag_handler(snap.get_kvengine_snap(), &dag, req_ctx, remote_ctx)
-                    {
+                    let paging_size = match req.get_paging_size() {
+                        0 => None,
+                        i => Some(i),
+                    };
+                    if let Some(handler) = try_remote_dag_handler(
+                        snap.get_kvengine_snap(),
+                        &dag,
+                        req_ctx,
+                        remote_ctx,
+                        paging_size,
+                    ) {
                         with_tls_tracker(|tracker| {
                             tracker.req_info.is_remote = true;
                         });
