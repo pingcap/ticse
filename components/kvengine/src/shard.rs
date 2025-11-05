@@ -154,6 +154,20 @@ pub struct Shard {
     pub(crate) unapplied_pending_files: Mutex<BTreeMap<u64, PendingFileInfo>>,
 }
 
+impl Drop for Shard {
+    fn drop(&mut self) {
+        let pending_files = self.unapplied_pending_files.lock().unwrap();
+        if !pending_files.is_empty() {
+            let total_files: usize = pending_files.values().map(|info| info.file_ids.len()).sum();
+            info!(
+                "{} shard dropped with unapplied_pending_files",
+                self.tag();
+                "pending_files" => total_files,
+            );
+        }
+    }
+}
+
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
 // * `is_property_need_initial_flush`

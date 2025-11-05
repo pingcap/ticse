@@ -117,10 +117,50 @@ impl GcRunner {
     }
 
     fn gc_kv_files(&mut self) -> kvengine::Result<()> {
+        let store_id = self.kv.get_engine_id();
+        let start = std::time::Instant::now();
+
         // Take a snapshot of the filesystem at the beginning of GC process.
+        let collect_start = std::time::Instant::now();
         let collect_fs_files = self.collect_files_from_dir()?;
-        let collect_file_ids = self.collect_file_ids();
+        let collect_fs_duration = collect_start.elapsed();
+
+        let collect_ids_start = std::time::Instant::now();
+        let (collect_file_ids, blacklist_file_ids, pending_file_ids) = self.collect_file_ids();
+        let collect_ids_duration = collect_ids_start.elapsed();
+
+        // Log detailed GC statistics
+        let total_fs_files = collect_fs_files.normal_files.len() + collect_fs_files.txn_files.len();
+        let total_in_use = collect_file_ids.sst_file_ids.len()
+            + collect_file_ids.async_sst_file_ids.len()
+            + collect_file_ids.col_file_ids.len()
+            + collect_file_ids.schema_file_ids.len()
+            + collect_file_ids.vec_idx_file_ids.len()
+            + collect_file_ids.txn_chunk_ids.len();
+
+        info!("{} local file GC start", store_id;
+            "store_id" => store_id,
+            "total_fs_files" => total_fs_files,
+            "normal_files" => collect_fs_files.normal_files.len(),
+            "txn_files" => collect_fs_files.txn_files.len(),
+            "total_in_use" => total_in_use,
+            "sst_in_use" => collect_file_ids.sst_file_ids.len(),
+            "async_sst_in_use" => collect_file_ids.async_sst_file_ids.len(),
+            "col_in_use" => collect_file_ids.col_file_ids.len(),
+            "schema_in_use" => collect_file_ids.schema_file_ids.len(),
+            "vec_in_use" => collect_file_ids.vec_idx_file_ids.len(),
+            "txn_in_use" => collect_file_ids.txn_chunk_ids.len(),
+            "blacklist_files" => blacklist_file_ids.len(),
+            "blacklist_file_ids" => ?blacklist_file_ids,
+            "pending_files" => pending_file_ids.len(),
+            "pending_file_ids" => ?pending_file_ids,
+            "potential_garbage" => total_fs_files.saturating_sub(total_in_use),
+            "scan_fs_duration_ms" => collect_fs_duration.as_millis(),
+            "scan_meta_duration_ms" => collect_ids_duration.as_millis(),
+        );
+
         fail_point!("after_gc_collect_kvengine_files");
+
         self.remove_garbage_files_normal(&collect_fs_files.normal_files, &collect_file_ids)?;
         self.remove_kv_garbage_txn_files(
             &collect_fs_files.txn_files,
@@ -132,6 +172,13 @@ impl GcRunner {
             &collect_file_ids.async_sst_file_ids,
             &collect_file_ids.skip_gc_file_ids,
         )?;
+
+        let total_duration = start.elapsed();
+        info!("{} local file GC completed", store_id;
+            "store_id" => store_id,
+            "total_duration_ms" => total_duration.as_millis(),
+        );
+
         Ok(())
     }
 
@@ -159,19 +206,21 @@ impl GcRunner {
         Ok(collect_files)
     }
 
-    fn collect_file_ids(&self) -> CollectFileIds {
+    fn collect_file_ids(&self) -> (CollectFileIds, Vec<u64>, Vec<u64>) {
         loop {
-            if let Some(collect_file_ids) = self.try_collect_file_ids() {
-                return collect_file_ids;
+            if let Some(result) = self.try_collect_file_ids() {
+                return result;
             }
         }
     }
 
-    fn try_collect_file_ids(&self) -> Option<CollectFileIds> {
+    fn try_collect_file_ids(&self) -> Option<(CollectFileIds, Vec<u64>, Vec<u64>)> {
         let mut collect_file_ids = CollectFileIds::default();
         let shard_id_vers = self.kv.get_all_shard_id_vers();
         // Start with existing blacklist files
-        let mut skip_gc_files = (*self.kv.get_files_in_blacklist()).clone();
+        let blacklist_files = (*self.kv.get_files_in_blacklist()).clone();
+        let mut skip_gc_files = blacklist_files.clone();
+        let mut pending_file_ids = Vec::new();
 
         for &id_ver in &shard_id_vers {
             let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
@@ -193,11 +242,13 @@ impl GcRunner {
 
             // Add unapplied pending files to skip_gc_files to prevent them from being GC'd
             let unapplied_pending_files = shard.get_unapplied_pending_files();
+            pending_file_ids.extend(unapplied_pending_files.iter().cloned());
             skip_gc_files.extend(unapplied_pending_files);
         }
 
         collect_file_ids.skip_gc_file_ids = skip_gc_files;
-        Some(collect_file_ids)
+        let blacklist_file_ids: Vec<u64> = blacklist_files.iter().cloned().collect();
+        Some((collect_file_ids, blacklist_file_ids, pending_file_ids))
     }
 
     /// Parse file id from file name. filename is like

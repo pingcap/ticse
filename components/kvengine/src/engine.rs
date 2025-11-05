@@ -863,12 +863,20 @@ impl EngineCore {
             return;
         };
         let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
+        let file_id_vec: Vec<u64> = file_ids.keys().cloned().collect();
         pending_files.insert(
             seq,
             PendingFileInfo {
                 file_type,
-                file_ids: file_ids.keys().cloned().collect(),
+                file_ids: file_id_vec.clone(),
             },
+        );
+        info!(
+            "{} track_unapplied_pending_files",
+            shard.tag();
+            "sequence" => seq,
+            "file_type" => ?file_type,
+            "file_ids" => ?file_id_vec,
         );
     }
 
@@ -894,8 +902,15 @@ impl EngineCore {
             seq,
             PendingFileInfo {
                 file_type,
-                file_ids,
+                file_ids: file_ids.clone(),
             },
+        );
+        info!(
+            "{} track_unapplied_pending_files_txn",
+            shard.tag();
+            "sequence" => seq,
+            "file_type" => ?file_type,
+            "file_ids" => ?file_ids,
         );
     }
 
@@ -912,16 +927,22 @@ impl EngineCore {
         }
         fail_point!("before_cleanup_unapplied_pending_files", |_| {});
 
+        let mut cleaned_file_ids = Vec::new();
         pending_files.retain(|s, info| {
             let keep = *s > seq || info.file_type != file_type;
             if !keep {
-                debug!(
-                    "cleanup unapplied pending files: seq {} -> files: {:?}",
-                    s, info.file_ids
-                );
+                cleaned_file_ids.extend_from_slice(&info.file_ids);
             }
             keep
         });
+
+        info!(
+            "{} cleanup_unapplied_pending_files",
+            shard.tag();
+            "sequence" => seq,
+            "file_type" => ?file_type,
+            "cleaned_file_ids" => ?cleaned_file_ids
+        );
     }
 
     // meta_committed should be called when a change set is committed in the raft
