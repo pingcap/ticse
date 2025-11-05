@@ -1243,10 +1243,11 @@ mod tests {
         raft_logs: &mut RaftLogs,
         peer_id: u64,
         region_id: u64,
+        keyspace_id: u32,
         first_index: u64,
         last_index: u64,
     ) -> (rfenginepb::RaftLogFile, bool /* is_cached */) {
-        let mut peer_batch = PeerBatch::new(peer_id, region_id);
+        let mut peer_batch = PeerBatch::new(peer_id, region_id, keyspace_id);
         for index in first_index..=last_index {
             let op = RaftLogOp {
                 index,
@@ -1321,6 +1322,7 @@ mod tests {
                     &mut peer_raft_log,
                     peer_id,
                     region_id,
+                    1,
                     first_index,
                     last_index,
                 );
@@ -1437,7 +1439,7 @@ mod tests {
             None,
         );
 
-        let mut peer_batch = PeerBatch::new(1, 1000);
+        let mut peer_batch = PeerBatch::new(1, 1000, 1);
         for index in 1..=30 {
             let op = RaftLogOp {
                 index,
@@ -1458,7 +1460,7 @@ mod tests {
 
         // Test that if a single raft entry exceeds the size limit, an
         // error will be returned.
-        let mut peer_batch = PeerBatch::new(1, 1000);
+        let mut peer_batch = PeerBatch::new(1, 1000, 1);
         peer_batch.append_raft_log(RaftLogOp {
             index: 1,
             term: 1,

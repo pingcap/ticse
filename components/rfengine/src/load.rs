@@ -9,7 +9,7 @@ use std::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Buf;
-use tikv_util::{errors::Context as _, info, warn};
+use tikv_util::{errors::Context as _, info, warn, HandyRwLock};
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
 
@@ -17,7 +17,12 @@ impl RfEngineCore {
     pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<u64> {
         for (&peer_id, peer_meta) in &manifest.peers {
             let guard = self.peers.peers.guard();
-            let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id, &guard);
+            let peer_ref = self.get_or_init_peer_data(
+                peer_id,
+                peer_meta.region_id,
+                peer_meta.keyspace_id,
+                &guard,
+            );
             let mut peer_data = peer_ref.write().unwrap();
             peer_data.meta.merge(peer_meta, false);
             drop(peer_data);
@@ -26,6 +31,7 @@ impl RfEngineCore {
                 self.load_raft_log_file(
                     peer_id,
                     peer_meta.region_id,
+                    peer_meta.keyspace_id,
                     file.first_index,
                     file.last_index,
                 )?;
@@ -43,10 +49,23 @@ impl RfEngineCore {
             let (offset, _) = self.load_wal_file(epoch_id, false)?;
             wal_offset = offset;
         }
+        self.init_keyspace_ids();
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(epoch_id, wal_offset)?;
         self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
         Ok(async_offset)
+    }
+
+    // If the manifest is written by previous version, the keyspace_id may not be
+    // set.
+    pub(crate) fn init_keyspace_ids(&mut self) {
+        let guard = self.peers.peers.guard();
+        for (_, peer) in self.peers.peers.iter(&guard) {
+            let mut peer_guard = peer.wl();
+            if let Some(keyspace_id) = peer_guard.meta.load_keyspace_id() {
+                peer_guard.keyspace_id = keyspace_id;
+            }
+        }
     }
 
     pub(crate) fn load_wal_file(&mut self, epoch_id: u32, load_async: bool) -> Result<(u64, u64)> {
@@ -87,6 +106,7 @@ impl RfEngineCore {
                 let peer_ref = self.get_or_init_peer_data(
                     peer_batch.peer_id,
                     peer_batch.meta.region_id,
+                    peer_batch.keyspace_id,
                     &guard,
                 );
                 let mut peer_data = peer_ref.write().unwrap();
@@ -169,6 +189,7 @@ impl RfEngineCore {
         &mut self,
         peer_id: u64,
         region_id: u64,
+        keyspace_id: u32,
         first: u64,
         last: u64,
     ) -> Result<()> {
@@ -183,7 +204,7 @@ impl RfEngineCore {
             end_offs.push(data.get_u32_le());
         }
         let guard = self.peers.peers.guard();
-        let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id, &guard);
+        let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id, keyspace_id, &guard);
         let mut peer_data = peer_data_ref.write().unwrap();
         for i in 0..header.count as usize {
             if first + i as u64 <= peer_data.truncated_idx {
@@ -354,9 +375,9 @@ mod tests {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
                 let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                wb.append_raft_log(peer_id, region_id, 1, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+                wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
             }
             engine.write(wb).unwrap();
         }

@@ -441,16 +441,16 @@ pub mod test_util {
         for peer_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
             let region_id = peer_id + 1;
-            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            wb.set_state(peer_id, region_id, 1, key.chunk(), val.chunk());
         }
         engine.write(wb).unwrap();
         for idx in start_idx..=end_idx {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
                 let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                wb.append_raft_log(peer_id, region_id, 1, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+                wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
             }
             engine.write(wb).unwrap();
         }
