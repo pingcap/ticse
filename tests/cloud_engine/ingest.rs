@@ -308,11 +308,11 @@ fn ingest_sst(
 /// T3: Resume ingest
 ///
 /// Actual result:
-/// Due to peer_fsm's single-threaded nature, when ingest pauses at the failpoint,
-/// it's still occupying peer_fsm. Trigger compaction's raft log (setting
-/// MANUAL_MAJOR_COMPACTION property) cannot be proposed until ingest finishes.
-/// So compaction's trigger log, execution, and changeset all happen AFTER ingest
-/// completes, no overlap occurs.
+/// Due to peer_fsm's single-threaded nature, when ingest pauses at the
+/// failpoint, it's still occupying peer_fsm. Trigger compaction's raft log
+/// (setting MANUAL_MAJOR_COMPACTION property) cannot be proposed until ingest
+/// finishes. So compaction's trigger log, execution, and changeset all happen
+/// AFTER ingest completes, no overlap occurs.
 /// If peer_fsm becomes multi-threaded in future, this test could verify overlap
 /// detection for Scenario 1.
 /// In current implementation, this case reduces to the same scenario as
@@ -407,8 +407,8 @@ fn test_ingest_compaction_race_when_compaction_apply_first() {
 /// Setup: Create gap [50, 100) in L3 with files [0, 50) and [100, 150)
 ///
 /// Execution:
-/// 1. T1: Start major compaction, pause at major_compaction_after_input_determined
-///    (after input selection)
+/// 1. T1: Start major compaction, pause at
+///    major_compaction_after_input_determined (after input selection)
 /// 2. T2: While compaction is paused, ingest [50, 100) starts and completes
 /// 3. T3: Resume compaction, which proposes using outdated input selection
 ///
