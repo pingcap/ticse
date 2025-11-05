@@ -719,21 +719,14 @@ pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
         let id_vers = must_wait_result(
             || {
                 let id_vers = kvengine.get_all_shard_id_vers();
-                let accessor_map_region_ids = accessor.dump_map_region_ids();
-                let accessor_skl_region_ids = accessor.dump_skl_region_ids();
-                if id_vers.len() == accessor_map_region_ids.len()
-                    && id_vers.len() == accessor_skl_region_ids.len()
-                {
+                if id_vers.len() == accessor.map_len() && id_vers.len() == accessor.skl_len() {
                     Ok(id_vers)
                 } else {
-                    Err(format!(
-                        "region count not match: node: {}, id_vers: {:?}, accessor map: {:?}, accessor skl: {:?}",
-                        node_id, id_vers, accessor_map_region_ids, accessor_skl_region_ids
-                    ))
+                    Err(())
                 }
             },
             30,
-            || "regions count not match".into(),
+            || "region count not match".into(),
         );
         for id_ver in id_vers {
             let shard = kvengine.get_shard(id_ver.id).unwrap();
