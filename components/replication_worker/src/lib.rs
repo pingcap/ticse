@@ -194,8 +194,8 @@ pub enum CdcMsg {
         snap_access: SnapAccess,
     },
     ResumeRegister {
-        request: ChangeDataRequest,
         conn_id: ConnId,
+        request_id: RequestId,
         snap_access: SnapAccess,
         init_id: u64,
     },

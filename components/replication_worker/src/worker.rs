@@ -441,13 +441,13 @@ impl ReplicationWorker {
                 self.handle_result(res, "spawn_register_handler");
             }
             CdcMsg::ResumeRegister {
-                request,
                 conn_id,
+                request_id,
                 snap_access,
                 init_id,
             } => {
-                tikv_util::set_current_region(request.region_id);
-                self.handle_resume_register(request, conn_id, snap_access, init_id);
+                tikv_util::set_current_region(snap_access.get_id());
+                self.handle_resume_register(conn_id, request_id, snap_access, init_id);
             }
             CdcMsg::RegisterResult {
                 event,
@@ -629,6 +629,13 @@ impl ReplicationWorker {
         self.conn_regions.insert(conn_id, HashSet::default());
     }
 
+    // The process of register:
+    // 1. Check region existence and epoch.
+    // 2. Flush observer for region.
+    // 3. Get snap access.
+    // 4. Send message to spawn register handler.
+    // 5. In message handler, set state to Initializing.
+    // 6. Spawn register handler.
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
         let Some(shard) = self.merged_engine.get_kv().get_shard(request.region_id) else {
@@ -745,11 +752,11 @@ impl ReplicationWorker {
         let checkpoint_resolved = resolved_ts
             .is_some_and(|resolved_ts| request.checkpoint_ts <= resolved_ts.into_inner());
 
-        let init_id_opt = match delegate
+        let init_id = match delegate
             .requests
             .add(&request, conn_id, checkpoint_resolved)
         {
-            Ok(init_id_opt) => init_id_opt,
+            Ok(init_id) => init_id,
             Err(current_state) => {
                 info!("{} cdc register: ignore duplicate request", tag;
                     "conn" => ?conn_id, "request" => %request.request_id, "current" => current_state);
@@ -757,9 +764,7 @@ impl ReplicationWorker {
             }
         };
 
-        // `init_id_opt` is `Some` when the request is in `Initializing` state.
-        if let Some(init_id) = init_id_opt {
-            debug_assert!(checkpoint_resolved);
+        if checkpoint_resolved {
             let mut register_handler =
                 RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
             debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
@@ -774,23 +779,29 @@ impl ReplicationWorker {
 
     fn handle_resume_register(
         &mut self,
-        request: ChangeDataRequest,
         conn_id: ConnId,
+        request_id: RequestId,
         snap_access: SnapAccess,
         init_id: u64,
     ) {
         let tag = snap_access.get_tag();
         let region_id = snap_access.get_id();
-        let request_id: RequestId = request.request_id.into();
-        debug_assert_eq!(region_id, request.region_id);
-        if self
-            .mut_initializing_request_info(region_id, conn_id, request_id, init_id)
-            .is_none()
-        {
+        let Some(request_info) =
+            self.mut_blocked_request_info(region_id, conn_id, request_id, init_id)
+        else {
             info!("{} handle_resume_register: ignore stale resume", tag;
                 "conn" => ?conn_id, "request" => %request_id, "init_id" => init_id);
             return;
-        }
+        };
+
+        let (request, init_id_) = request_info.state.must_resume();
+        debug_assert_eq!(init_id, init_id_);
+        debug_assert_eq!(request.region_id, region_id);
+        // Version has been checked in `try_resume_register`.
+        debug_assert_eq!(
+            request.get_region_epoch().get_version(),
+            snap_access.get_version()
+        );
 
         let mut register_handler =
             RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
@@ -1146,60 +1157,61 @@ impl ReplicationWorker {
             }
         }
 
-        self.resume_registers(resume_registers);
+        self.try_resume_registers(resume_registers);
 
         self.resolved_ts_stats = Some(stats);
         Ok(())
     }
 
-    fn resume_registers(&mut self, registers: HashMap<u64, Vec<RequestKey>>) {
+    fn try_resume_registers(&mut self, registers: HashMap<u64, Vec<RequestKey>>) {
         for (region_id, req_keys) in registers {
-            self.resume_register(region_id, req_keys);
+            self.try_resume_register(region_id, req_keys);
         }
     }
 
-    fn resume_register(&mut self, region_id: u64, req_keys: Vec<RequestKey>) {
-        let kv = self.merged_engine.get_kv();
-        let Some(shard) = kv.get_shard(region_id) else {
-            // Region not found, the delegate will be removed later.
-            return;
-        };
+    fn try_resume_register(&mut self, region_id: u64, req_keys: Vec<RequestKey>) {
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
             debug_assert!(false);
             return;
         };
 
+        let kv = self.merged_engine.get_kv();
+        let Ok(shard) = kv.get_shard_with_ver(region_id, delegate.region_ver) else {
+            // Region not found / version not match, the delegate will be removed later.
+            return;
+        };
+        let tag = shard.tag();
+
         // Flush pending events in observer. Ref `handle_register`.
         self.apply_ctx.flush_observer_region(region_id);
 
         let snap_access = shard.new_snap_access();
-        let mut errors = vec![]; // Work around borrow checker.
         for req_key in req_keys {
             let Some(request_info) = delegate.requests.get_mut(&req_key) else {
                 debug_assert!(false);
                 continue;
             };
-            let (request, init_id) = request_info.state.must_resume();
-            let conn_id = req_key.conn_id;
-            if let Err(SendError(msg)) = self.tx.send(CdcMsg::ResumeRegister {
-                request,
-                conn_id,
-                snap_access: snap_access.clone(),
-                init_id,
-            }) {
-                let CdcMsg::ResumeRegister { request, .. } = msg else {
-                    unreachable!()
-                };
-                errors.push((req_key, request));
-            }
-        }
-
-        for (req_key, request) in errors {
-            self.send_server_is_busy(
-                req_key.conn_id,
-                &request,
-                "resume_register_region: spawn handler failed".to_string(),
+            let (request, init_id) = request_info.state.must_get_blocked();
+            debug_assert_eq!(
+                request.get_region_epoch().get_version(),
+                snap_access.get_version()
             );
+            let conn_id = req_key.conn_id;
+            let request_id = req_key.request_id;
+            if self
+                .tx
+                .send(CdcMsg::ResumeRegister {
+                    conn_id,
+                    request_id,
+                    snap_access: snap_access.clone(),
+                    init_id,
+                })
+                .is_err()
+            {
+                // Just warning. The resume will be triggered in next `send_resolved_ts`.
+                warn!("{} try_resume_register: send message failed", tag;
+                    "conn" => ?conn_id, "request" => %request_id);
+            }
         }
     }
 
@@ -2115,7 +2127,7 @@ impl ReplicationWorker {
 // Misc helper functions.
 // TODO: move to individual file.
 impl ReplicationWorker {
-    fn mut_initializing_request_info(
+    fn mut_blocked_request_info(
         &mut self,
         region_id: u64,
         conn_id: ConnId,
@@ -2123,7 +2135,7 @@ impl ReplicationWorker {
         init_id: u64,
     ) -> Option<&mut RequestInfo> {
         let delegate = self.region_delegates.get_mut(&region_id)?;
-        delegate.mut_initializing_request(conn_id, request_id, init_id)
+        delegate.mut_blocked_request(conn_id, request_id, init_id)
     }
 }
 
