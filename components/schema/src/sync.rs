@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use api_version::ApiV2;
 use async_trait::async_trait;
@@ -68,7 +68,7 @@ pub async fn sync_schema(
         if cur_version == schema_version {
             return Ok((schema_version, vec![]));
         }
-        let mut table_infos = vec![];
+        let mut table_infos = HashMap::new();
         if cur_version > schema_version {
             debug_assert!(false, "{} {} {}", keyspace_id, cur_version, schema_version);
             warn!("{}: sync_schema: current version > schema meta, need full sync", keyspace_id;
@@ -118,6 +118,10 @@ pub async fn sync_schema(
             }
 
             let table_id = diff.table_id;
+            // If the table info already fetched, skip to avoid useless repeating fetching.
+            if table_infos.contains_key(&table_id) {
+                continue;
+            }
             let schema_data_key = schema_data_key(keyspace_id, db_id, table_id);
             let schema_data = kv_getter
                 .get(&schema_data_key, start_ts)
@@ -138,7 +142,7 @@ pub async fn sync_schema(
                         keyspace_id, table_id, tbl
                     );
                     if tbl.state == STATE_PUBLIC {
-                        table_infos.push(tbl);
+                        table_infos.insert(table_id, tbl);
                     }
                 }
                 Err(err) => {
@@ -151,7 +155,7 @@ pub async fn sync_schema(
             }
         }
 
-        Ok((last_diff_ver, table_infos))
+        Ok((last_diff_ver, table_infos.into_values().collect()))
     } else {
         sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts).await
     }
