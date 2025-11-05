@@ -226,7 +226,7 @@ impl SubCompactionRunner {
                 // PeerMeta to the pending_peer_metas group.
                 let mut ctx = pending_ctx.write().unwrap();
                 let ref_count = ctx.pending_tasks.get_mut(&epoch_id).unwrap();
-                (*ref_count).1 -= 1;
+                ref_count.1 -= 1;
                 let (ts, ref_count) = *ref_count;
                 ctx.pending_peer_metas
                     .get_mut(&epoch_id)
