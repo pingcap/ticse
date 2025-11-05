@@ -244,12 +244,9 @@ impl RaftWorker {
                 return;
             }
 
-            let receive_time = match self.receive_msgs(&mut inboxes) {
-                Ok(start_time) => start_time,
-                Err(_) => return,
-            };
-            STORE_RECV_MSGS_DURATION_HISTOGRAM
-                .observe(duration_to_sec(receive_time.saturating_elapsed()));
+            if self.receive_msgs(&mut inboxes).is_err() {
+                return; // channel closed, exit loop
+            }
 
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
@@ -395,10 +392,7 @@ impl RaftWorker {
     }
 
     /// return true means channel is disconnected, return outer loop.
-    fn receive_msgs(
-        &mut self,
-        inboxes: &mut Inboxes,
-    ) -> std::result::Result<tikv_util::time::Instant, RecvTimeoutError> {
+    fn receive_msgs(&mut self, inboxes: &mut Inboxes) -> std::result::Result<(), RecvTimeoutError> {
         self.batch_msg_count = 0;
         let res = self.receiver.recv_timeout(Duration::from_millis(10));
         let receive_time = tikv_util::time::Instant::now_coarse();
@@ -453,7 +447,10 @@ impl RaftWorker {
         } else {
             self.tick_seg_idx = next_tick_seg_idx;
         }
-        Ok(receive_time)
+
+        STORE_RECV_MSGS_DURATION_HISTOGRAM
+            .observe(duration_to_sec(receive_time.saturating_elapsed()));
+        Ok(())
     }
 
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
