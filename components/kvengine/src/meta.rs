@@ -665,7 +665,7 @@ impl ShardMeta {
     }
 
     // Check if major compaction output files would overlap with existing files.
-    //  
+    //
     // Returns Some((existed_file_id, output_file_id)) if overlap detected,
     // None otherwise.
     fn check_overlap_for_major_compaction(
@@ -2283,7 +2283,9 @@ mod tests {
 
     #[test]
     fn test_check_overlap_for_compaction() {
-        use kvenginepb::{ChangeSet, Compaction, MajorCompaction, TableChange, TableCreate, TableDelete};
+        use kvenginepb::{
+            ChangeSet, Compaction, MajorCompaction, TableChange, TableCreate, TableDelete,
+        };
 
         // Helper to create a ChangeSet with MajorCompaction
         fn make_major_compaction_cs(
@@ -2347,7 +2349,7 @@ mod tests {
         }
 
         // ===== Major Compaction Tests =====
-        
+
         // Major Case 0: No sstable_change - should return None immediately
         let meta = make_meta_with_files(&[(1, 0, 3, b"key000", b"key049")]);
         let mut cs_no_change = ChangeSet::new();
@@ -2376,10 +2378,10 @@ mod tests {
             "Major Case 1: Should not report overlap when output only overlaps with deleted files"
         );
 
-        // Major Case 2: Detect overlap when output overlaps with a file NOT being deleted
-        // L3 has: File 1 [0,50), File 2 [100,150), File 3 [50,100) (newly ingested)
-        // Compaction: delete [1,2], create File 10 [0,150) on L3
-        // Expected: Overlap detected between File 10 and File 3
+        // Major Case 2: Detect overlap when output overlaps with a file NOT being
+        // deleted L3 has: File 1 [0,50), File 2 [100,150), File 3 [50,100)
+        // (newly ingested) Compaction: delete [1,2], create File 10 [0,150) on
+        // L3 Expected: Overlap detected between File 10 and File 3
         let meta = make_meta_with_files(&[
             (1, 0, 3, b"key000", b"key049"), // File 1: [0,50) on L3
             (2, 0, 3, b"key100", b"key149"), // File 2: [100,150) on L3
@@ -2456,9 +2458,9 @@ mod tests {
         );
 
         // ===== Non-Major Compaction (L0/L1Plus) Tests =====
-        
-        // Non-Major Case 1: No overlap when output only overlaps with files being deleted
-        // L1: File 1 [0,50), L2: File 2 [0,100), File 3 [100,150)
+
+        // Non-Major Case 1: No overlap when output only overlaps with files being
+        // deleted L1: File 1 [0,50), L2: File 2 [0,100), File 3 [100,150)
         // L1Plus (L1→L2): delete [1,2], create File 10 [0,100) on L2
         // Expected: No overlap (File 10 replaces File 1+2)
         let meta = make_meta_with_files(&[
@@ -2518,5 +2520,4 @@ mod tests {
             "Non-Major Case 4: Should detect overlap for L0 compaction"
         );
     }
-
 }
