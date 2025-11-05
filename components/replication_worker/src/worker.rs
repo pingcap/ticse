@@ -60,7 +60,7 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
-    delegate::{RegionDelegate, RegionResolver, RequestId, RequestKey},
+    delegate::{RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey},
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
@@ -440,6 +440,15 @@ impl ReplicationWorker {
                 let res = self.handler_spawn_register_handler(request, conn_id, snap_access);
                 self.handle_result(res, "spawn_register_handler");
             }
+            CdcMsg::ResumeRegister {
+                request,
+                conn_id,
+                snap_access,
+                init_id,
+            } => {
+                tikv_util::set_current_region(request.region_id);
+                self.handle_resume_register(request, conn_id, snap_access, init_id);
+            }
             CdcMsg::RegisterResult {
                 event,
                 conn_id,
@@ -730,20 +739,64 @@ impl ReplicationWorker {
             return Ok(());
         }
 
-        let init_id = match delegate.requests.add(&request, conn_id) {
-            Ok(init_id) => init_id,
+        // Check if all transactions with `start_ts <= checkpoint_ts` have been
+        // committed.
+        let resolved_ts = delegate.resolver.as_ref().and_then(|x| x.resolved_ts());
+        let checkpoint_resolved = resolved_ts
+            .is_some_and(|resolved_ts| request.checkpoint_ts <= resolved_ts.into_inner());
+
+        let init_id_opt = match delegate
+            .requests
+            .add(&request, conn_id, checkpoint_resolved)
+        {
+            Ok(init_id_opt) => init_id_opt,
             Err(current_state) => {
                 info!("{} cdc register: ignore duplicate request", tag;
                     "conn" => ?conn_id, "request" => %request.request_id, "current" => current_state);
                 return Ok(());
             }
         };
+
+        // `init_id_opt` is `Some` when the request is in `Initializing` state.
+        if let Some(init_id) = init_id_opt {
+            debug_assert!(checkpoint_resolved);
+            let mut register_handler =
+                RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
+            debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
+            self.runtime
+                .spawn(async move { register_handler.handle_register().await });
+        } else {
+            info!("{} cdc register: blocked", tag;
+                "req" => ?request, "conn" => ?conn_id, "resolved_ts" => ?resolved_ts);
+        }
+        Ok(())
+    }
+
+    fn handle_resume_register(
+        &mut self,
+        request: ChangeDataRequest,
+        conn_id: ConnId,
+        snap_access: SnapAccess,
+        init_id: u64,
+    ) {
+        let tag = snap_access.get_tag();
+        let region_id = snap_access.get_id();
+        let request_id: RequestId = request.request_id.into();
+        debug_assert_eq!(region_id, request.region_id);
+        if self
+            .mut_initializing_request_info(region_id, conn_id, request_id, init_id)
+            .is_none()
+        {
+            info!("{} handle_resume_register: ignore stale resume", tag;
+                "conn" => ?conn_id, "request" => %request_id, "init_id" => init_id);
+            return;
+        }
+
         let mut register_handler =
             RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
-        debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
+        debug!("{} cdc register: resume register spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
         self.runtime
             .spawn(async move { register_handler.handle_register().await });
-        Ok(())
     }
 
     fn handle_register_result(
@@ -757,22 +810,15 @@ impl ReplicationWorker {
         let region_id = event.get_region_id();
         let tag = self.get_region_tag(region_id, 0);
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            warn!("{} handle_register_result: region delegate not found", tag; "conn" => ?conn_id, "request" => %request_id);
+            info!("{} handle_register_result: ignore stale result", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
         };
-        let Some(request_info) = delegate
-            .requests
-            .get_mut(&RequestKey::new(conn_id, request_id))
+        let Some(request_info) = delegate.mut_initializing_request(conn_id, request_id, init_id)
         else {
-            warn!("{} handle_register_result: request not found", tag; "conn" => ?conn_id, "request" => %request_id);
+            info!("{} handle_register_result: ignore stale result", tag;
+                "conn" => ?conn_id, "request" => %request_id, "init_id" => init_id);
             return Ok(());
         };
-        if !request_info.state.is_initializing_with_id(init_id) {
-            info!("{} handle_register_result: ignore stale result", tag;
-                "conn" => ?conn_id, "request" => %request_id,
-                "init_id" => init_id, "current" => ?request_info.state);
-            return Ok(());
-        }
         let Some(conn) = self.conns.get(&conn_id) else {
             warn!("{} handle_register_result: conn not found", tag; "conn" => ?conn_id, "request" => %request_id);
             debug_assert!(false);
@@ -1015,8 +1061,12 @@ impl ReplicationWorker {
 
         let merged_store_id = self.merged_store_id();
         info!("send_resolved_ts"; "last_update_time" => self.last_update_ts, "store" => merged_store_id);
+
         self.resolved_regions.clear();
+        let mut resume_registers: HashMap<u64 /* region_id */, Vec<RequestKey>> =
+            HashMap::default();
         let mut stats = ResolvedTsStats::default();
+
         for (&region_id, delegate) in &mut self.region_delegates {
             try_force_stop_err!(self);
             tikv_util::set_current_region(region_id);
@@ -1054,13 +1104,20 @@ impl ReplicationWorker {
 
             debug!("{}:{} send_resolved_ts: {}", merged_store_id, region_id, ts);
             for (req_key, req_info) in delegate.requests.iter_mut() {
-                if req_info.resolved_ts != ts && req_info.state.is_initialized() {
-                    debug_assert!(req_info.resolved_ts < ts);
-                    self.resolved_regions
-                        .entry((ts, *req_key))
-                        .or_default()
-                        .push(region_id);
-                    req_info.resolved_ts = ts;
+                if req_info.resolved_ts != ts {
+                    if req_info.state.is_initialized() {
+                        debug_assert!(req_info.resolved_ts < ts);
+                        self.resolved_regions
+                            .entry((ts, *req_key))
+                            .or_default()
+                            .push(region_id);
+                        req_info.resolved_ts = ts;
+                    } else if req_info.state.can_resume_by_resolved_ts(ts) {
+                        resume_registers
+                            .entry(region_id)
+                            .or_default()
+                            .push(*req_key);
+                    }
                 }
             }
         }
@@ -1089,8 +1146,61 @@ impl ReplicationWorker {
             }
         }
 
+        self.resume_registers(resume_registers);
+
         self.resolved_ts_stats = Some(stats);
         Ok(())
+    }
+
+    fn resume_registers(&mut self, registers: HashMap<u64, Vec<RequestKey>>) {
+        for (region_id, req_keys) in registers {
+            self.resume_register(region_id, req_keys);
+        }
+    }
+
+    fn resume_register(&mut self, region_id: u64, req_keys: Vec<RequestKey>) {
+        let kv = self.merged_engine.get_kv();
+        let Some(shard) = kv.get_shard(region_id) else {
+            // Region not found, the delegate will be removed later.
+            return;
+        };
+        let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
+            debug_assert!(false);
+            return;
+        };
+
+        // Flush pending events in observer. Ref `handle_register`.
+        self.apply_ctx.flush_observer_region(region_id);
+
+        let snap_access = shard.new_snap_access();
+        let mut errors = vec![]; // Work around borrow checker.
+        for req_key in req_keys {
+            let Some(request_info) = delegate.requests.get_mut(&req_key) else {
+                debug_assert!(false);
+                continue;
+            };
+            let (request, init_id) = request_info.state.must_resume();
+            let conn_id = req_key.conn_id;
+            if let Err(SendError(msg)) = self.tx.send(CdcMsg::ResumeRegister {
+                request,
+                conn_id,
+                snap_access: snap_access.clone(),
+                init_id,
+            }) {
+                let CdcMsg::ResumeRegister { request, .. } = msg else {
+                    unreachable!()
+                };
+                errors.push((req_key, request));
+            }
+        }
+
+        for (req_key, request) in errors {
+            self.send_server_is_busy(
+                req_key.conn_id,
+                &request,
+                "resume_register_region: spawn handler failed".to_string(),
+            );
+        }
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
@@ -1852,7 +1962,7 @@ impl ReplicationWorker {
                         sink_err_requests.push((*req_key, cdc::Error::from(err)));
                         break 'EVENTS_LOOP;
                     }
-                } else {
+                } else if req_info.state.is_initializing() {
                     req_info.state.must_push_pending(event_to_send);
                 }
             }
@@ -1999,6 +2109,21 @@ impl ReplicationWorker {
         REP_SYNC_WAL_TS_LAG.set(lag as i64);
         let lag_in_secs = lag as f64 / 1000.0;
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
+    }
+}
+
+// Misc helper functions.
+// TODO: move to individual file.
+impl ReplicationWorker {
+    fn mut_initializing_request_info(
+        &mut self,
+        region_id: u64,
+        conn_id: ConnId,
+        request_id: RequestId,
+        init_id: u64,
+    ) -> Option<&mut RequestInfo> {
+        let delegate = self.region_delegates.get_mut(&region_id)?;
+        delegate.mut_initializing_request(conn_id, request_id, init_id)
     }
 }
 

@@ -81,6 +81,9 @@ impl fmt::Debug for RequestKey {
 }
 
 pub(crate) enum RequestState {
+    Blocked {
+        request: cdcpb::ChangeDataRequest,
+    },
     Initializing {
         events: Vec<cdcpb::Event>,
         bytes: u64,
@@ -98,6 +101,10 @@ pub(crate) enum RequestState {
 impl fmt::Debug for RequestState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RequestState::Blocked { request } => f
+                .debug_struct("Blocked")
+                .field("request", &request)
+                .finish(),
             RequestState::Initializing {
                 events,
                 bytes,
@@ -114,10 +121,33 @@ impl fmt::Debug for RequestState {
 }
 
 impl RequestState {
+    pub(crate) fn new_initializing() -> Self {
+        lazy_static::lazy_static! {
+            static ref INIT_ID_ALLOC: AtomicU64 = AtomicU64::new(1);
+        }
+        let init_id = INIT_ID_ALLOC.fetch_add(1, Ordering::Relaxed);
+        RequestState::Initializing {
+            events: vec![],
+            bytes: 0,
+            init_id,
+        }
+    }
+
+    pub(crate) fn is_initializing(&self) -> bool {
+        matches!(self, RequestState::Initializing { .. })
+    }
+
     pub(crate) fn is_initializing_with_id(&self, req_init_id: u64) -> bool {
         match self {
             RequestState::Initializing { init_id, .. } => *init_id == req_init_id,
             _ => false,
+        }
+    }
+
+    pub(crate) fn get_init_id(&self) -> Option<u64> {
+        match self {
+            RequestState::Initializing { init_id, .. } => Some(*init_id),
+            _ => None,
         }
     }
 
@@ -133,7 +163,7 @@ impl RequestState {
                 *bytes = bytes.saturating_add(event_size as u64);
                 events.push(event);
             }
-            Self::Initialized => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -144,7 +174,25 @@ impl RequestState {
                 bytes,
                 ..
             } => (mem::take(events), bytes),
-            RequestState::Initialized => unreachable!(),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn can_resume_by_resolved_ts(&self, resolved_ts: TimeStamp) -> bool {
+        match self {
+            RequestState::Blocked { request, .. } => {
+                request.checkpoint_ts <= resolved_ts.into_inner()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn must_resume(&mut self) -> (cdcpb::ChangeDataRequest, u64 /* init_id */) {
+        let state = RequestState::new_initializing();
+        let init_id = state.get_init_id().unwrap();
+        match mem::replace(self, state) {
+            RequestState::Blocked { ref mut request } => (mem::take(request), init_id),
+            _ => unreachable!(),
         }
     }
 }
@@ -195,11 +243,8 @@ impl RegionRequests {
         &mut self,
         request: &cdcpb::ChangeDataRequest,
         conn_id: ConnId,
-    ) -> StdResult<u64 /* init_id */, String /* current_state */> {
-        lazy_static::lazy_static! {
-            static ref INIT_ID_ALLOC: AtomicU64 = AtomicU64::new(1);
-        }
-
+        checkpoint_resolved: bool,
+    ) -> StdResult<Option<u64> /* init_id_opt */, String /* current_state */> {
         let request_id: RequestId = request.get_request_id().into();
         let request_key = RequestKey::new(conn_id, request_id);
         if let Some(request_info) = self.inner.get(&request_key) {
@@ -208,20 +253,24 @@ impl RegionRequests {
         }
 
         let (start_key, end_key) = build_request_range(request);
-        let init_id = INIT_ID_ALLOC.fetch_add(1, Ordering::Relaxed);
+
+        let state = if checkpoint_resolved {
+            RequestState::new_initializing()
+        } else {
+            RequestState::Blocked {
+                request: request.clone(),
+            }
+        };
+        let init_id_opt = state.get_init_id();
         let request_info = RequestInfo {
             start_key,
             end_key,
             resolved_ts: TimeStamp::zero(),
-            state: RequestState::Initializing {
-                events: vec![],
-                bytes: 0,
-                init_id,
-            },
+            state,
         };
         let old = self.inner.insert(request_key, request_info);
         debug_assert!(old.is_none());
-        Ok(init_id)
+        Ok(init_id_opt)
     }
 
     pub(crate) fn check_duplicated(
@@ -483,5 +532,20 @@ impl RegionDelegate {
             .values()
             .filter_map(|x| (!x.resolved_ts.is_zero()).then_some(x.resolved_ts))
             .next()
+    }
+
+    pub(crate) fn mut_initializing_request(
+        &mut self,
+        conn_id: ConnId,
+        request_id: RequestId,
+        init_id: u64,
+    ) -> Option<&mut RequestInfo> {
+        let req_info = self
+            .requests
+            .get_mut(&RequestKey::new(conn_id, request_id))?;
+        req_info
+            .state
+            .is_initializing_with_id(init_id)
+            .then_some(req_info)
     }
 }
