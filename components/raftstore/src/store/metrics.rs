@@ -203,6 +203,7 @@ make_static_metric! {
         conf_change,
         batch,
         dropped_read_index,
+        change_set,
     }
 
     pub label_enum RaftInvalidProposal {
