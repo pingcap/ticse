@@ -10,7 +10,7 @@ use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use raft_proto::eraftpb;
 
-use crate::{log_batch::RaftLogOp, PeerMeta, REGION_META_KEY_PREFIX};
+use crate::{log_batch::RaftLogOp, writer::FormatVersion, PeerMeta, REGION_META_KEY_PREFIX};
 
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
 #[derive(Default)]
@@ -25,34 +25,72 @@ impl WriteBatch {
         }
     }
 
-    pub(crate) fn get_peer_mut(&mut self, peer_id: u64, region_id: u64) -> &mut PeerBatch {
+    pub(crate) fn get_peer_mut(
+        &mut self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+    ) -> &mut PeerBatch {
         self.peers
             .entry(peer_id)
-            .or_insert_with(|| PeerBatch::new(peer_id, region_id))
+            .or_insert_with(|| PeerBatch::new(peer_id, region_id, keyspace_id))
     }
 
     pub(crate) fn get_peer(&self, peer_id: u64) -> Option<&PeerBatch> {
         self.peers.get(&peer_id)
     }
 
-    pub fn append_raft_log(&mut self, peer_id: u64, region_id: u64, entry: &eraftpb::Entry) -> i64 /* delta_encoded_len */
-    {
+    pub fn append_raft_log(
+        &mut self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+        entry: &eraftpb::Entry,
+    ) -> i64 /* delta_encoded_len */ {
         let op = RaftLogOp::new(entry);
-        self.get_peer_mut(peer_id, region_id).append_raft_log(op)
+        self.get_peer_mut(peer_id, region_id, keyspace_id)
+            .append_raft_log(op)
     }
 
-    pub fn truncate_raft_log(&mut self, peer_id: u64, region_id: u64, index: u64) -> i64 /* delta_encoded_len */
-    {
-        self.get_peer_mut(peer_id, region_id).truncate(index)
+    pub fn truncate_raft_log(
+        &mut self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+        index: u64,
+    ) -> i64 /* delta_encoded_len */ {
+        self.get_peer_mut(peer_id, region_id, keyspace_id)
+            .truncate(index)
     }
 
-    pub fn set_state(&mut self, peer_id: u64, region_id: u64, key: &[u8], val: &[u8]) {
-        self.get_peer_mut(peer_id, region_id).set_state(key, val);
+    pub fn set_state(
+        &mut self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+        key: &[u8],
+        val: &[u8],
+    ) {
+        self.set_state_bytes(
+            peer_id,
+            region_id,
+            keyspace_id,
+            Bytes::copy_from_slice(key),
+            Bytes::copy_from_slice(val),
+        );
     }
 
-    pub fn set_state_bytes(&mut self, peer_id: u64, region_id: u64, key: Bytes, val: Bytes) {
-        self.get_peer_mut(peer_id, region_id)
-            .set_state_bytes(key, val);
+    pub fn set_state_bytes(
+        &mut self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+        key: Bytes,
+        val: Bytes,
+    ) {
+        let peer_batch = self.get_peer_mut(peer_id, region_id, keyspace_id);
+        peer_batch.keyspace_id = keyspace_id;
+        peer_batch.set_state_bytes(key, val);
     }
 
     pub fn get_state(&self, peer_id: u64, key: &[u8]) -> Option<&[u8]> {
@@ -124,7 +162,11 @@ impl WriteBatch {
     }
 
     pub fn estimated_size(&self) -> usize {
-        self.peers.values().map(|b| b.encoded_len()).sum()
+        // The result doesn't need to be accurate, it's ok to just use V3 format.
+        self.peers
+            .values()
+            .map(|b| b.encoded_len(FormatVersion::V3))
+            .sum()
     }
 
     /// Convert `WriteBatch` into a vector of `PeerBatch` to make the iteration
@@ -134,7 +176,8 @@ impl WriteBatch {
     }
 }
 
-const PEER_BATCH_HEADER_LEN: usize = 8 /* peer_id */ + 8 /* region_id */ + 8 /* truncated_idx */ + 8 /* start_index */ + 8 /* end_index */ + 4 /* states_len */;
+const PEER_BATCH_HEADER_LEN_V2: usize = 8 /* peer_id */ + 8 /* region_id */ + 8 /* truncated_idx */ + 8 /* start_index */ + 8 /* end_index */ + 4 /* states_len */;
+const PEER_BATCH_HEADER_LEN_V3: usize = 8 /* peer_id */ + 8 /* region_id */ + 4 /* keyspace_id */ + 8 /* truncated_idx */ + 8 /* start_index */ + 8 /* end_index */ + 4 /* states_len */;
 
 /// `RegionBatch` is a batch of modifications in one region.
 pub(crate) struct PeerBatch {
@@ -158,10 +201,10 @@ impl DerefMut for PeerBatch {
 }
 
 impl PeerBatch {
-    pub(crate) fn new(peer_id: u64, region_id: u64) -> Self {
+    pub(crate) fn new(peer_id: u64, region_id: u64, keyspace_id: u32) -> Self {
         Self {
             peer_id,
-            meta: PeerMeta::new(region_id),
+            meta: PeerMeta::new(region_id, keyspace_id),
             raft_logs: Default::default(),
             raft_logs_encoded_len: 0,
         }
@@ -228,19 +271,33 @@ impl PeerBatch {
         self.truncate(truncated_idx);
     }
 
-    pub(crate) fn encoded_len(&self) -> usize {
-        PEER_BATCH_HEADER_LEN
+    pub(crate) fn encoded_len(&self, format_version: FormatVersion) -> usize {
+        let peer_batch_header_len = if format_version == FormatVersion::V3 {
+            PEER_BATCH_HEADER_LEN_V3
+        } else {
+            PEER_BATCH_HEADER_LEN_V2
+        };
+        peer_batch_header_len
         + self.states_encoded_len
         + self.raft_logs.len() * 4 /* log_end_offset */
         + self.raft_logs_encoded_len
     }
 
+    ///  V2 format:
     ///  +-----------+-------------+-----------------+---------------+--------------+--------------+-----------------+------------+-------------------+--------------+-----+------------------+-----+--------------+-----+
     ///  |peer_id(8B)|region_id(8B)|truncated_idx(8B)|first_index(8B)|last_index(8B)|states_len(4B)|state_key_len(2B)|state_key(n)|state_value_len(4B)|state_value(n)| ... |log_end_offset(4B)| ... |raft_log_op(n)| ... |
     ///  +-----------+-------------+-----------------+---------------+--------------+--------------+-----------------+------------+-------------------+--------------+-----+------------------+-----+--------------+-----+
-    pub(crate) fn encode_to(&self, buf: &mut impl BufMut) {
+    ///
+    ///  V3 format:
+    ///  +-----------+-------------+---------------+-----------------+---------------+--------------+--------------+-----------------+------------+-------------------+--------------+-----+------------------+-----+--------------+-----+
+    ///  |peer_id(8B)|region_id(8B)|keyspace_id(4B)|truncated_idx(8B)|first_index(8B)|last_index(8B)|states_len(4B)|state_key_len(2B)|state_key(n)|state_value_len(4B)|state_value(n)| ... |log_end_offset(4B)| ... |raft_log_op(n)| ... |
+    ///  +-----------+-------------+---------------+-----------------+---------------+--------------+--------------+-----------------+------------+-------------------+--------------+-----+------------------+-----+--------------+-----+
+    pub(crate) fn encode_to(&self, buf: &mut impl BufMut, format_version: FormatVersion) {
         buf.put_u64_le(self.peer_id);
         buf.put_u64_le(self.region_id);
+        if format_version == FormatVersion::V3 {
+            buf.put_u32_le(self.keyspace_id);
+        }
         buf.put_u64_le(self.truncated_idx);
         let first = self.raft_logs.front().map_or(0, |x| x.index);
         let end = self.raft_logs.back().map_or(0, |x| x.index + 1);
@@ -263,10 +320,13 @@ impl PeerBatch {
         }
     }
 
-    pub(crate) fn decode(mut buf: &[u8]) -> Self {
-        let mut batch = PeerBatch::new(0, 0);
+    pub(crate) fn decode(mut buf: &[u8], format_version: FormatVersion) -> Self {
+        let mut batch = PeerBatch::new(0, 0, 0);
         batch.peer_id = buf.get_u64_le();
         batch.region_id = buf.get_u64_le();
+        if format_version == FormatVersion::V3 {
+            batch.keyspace_id = buf.get_u32_le();
+        };
         batch.truncated_idx = buf.get_u64_le();
         let first = buf.get_u64_le();
         let end = buf.get_u64_le();
@@ -292,6 +352,11 @@ impl PeerBatch {
             batch.raft_logs_encoded_len += log_op.encoded_len();
             batch.raft_logs.push_back(log_op);
         }
+        buf = &buf[start_index..];
+        if buf.len() >= 4 {
+            let keyspace_id = buf.get_u32_le();
+            batch.keyspace_id = keyspace_id;
+        }
         batch
     }
 }
@@ -312,9 +377,11 @@ mod tests {
         entry
     }
 
-    #[test]
-    fn test_region_batch() {
-        let mut region_batch = PeerBatch::new(1, 2);
+    #[rstest::rstest]
+    #[case::format_version(FormatVersion::V2)]
+    #[case::format_version(FormatVersion::V3)]
+    fn test_region_batch(#[case] format_version: FormatVersion) {
+        let mut region_batch = PeerBatch::new(1, 2, 1);
 
         let mut logs = vec![];
         for i in 1..=10 {
@@ -331,9 +398,9 @@ mod tests {
         assert_eq!(region_batch.raft_logs, &logs[5..]);
 
         let mut buf = vec![];
-        region_batch.encode_to(&mut buf);
-        assert_eq!(buf.len(), region_batch.encoded_len());
-        let decoded = PeerBatch::decode(&buf);
+        region_batch.encode_to(&mut buf, FormatVersion::V2);
+        assert_eq!(buf.len(), region_batch.encoded_len(format_version));
+        let decoded = PeerBatch::decode(&buf, format_version);
         assert_eq!(decoded.region_id, region_batch.region_id);
         assert_eq!(decoded.states, region_batch.states);
         assert_eq!(decoded.raft_logs, region_batch.raft_logs);
@@ -344,7 +411,7 @@ mod tests {
         assert_eq!(region_batch.raft_logs.len(), 1);
         assert_eq!(region_batch.raft_logs[0], log);
 
-        let mut region_batch = PeerBatch::new(1, 2);
+        let mut region_batch = PeerBatch::new(1, 2, 1);
         for log in &logs[..5] {
             region_batch.append_raft_log(log.clone());
         }
@@ -353,8 +420,8 @@ mod tests {
         assert_eq!(region_batch.raft_logs, logs[5..].to_vec());
         assert_eq!(region_batch.states.len(), 3);
         let mut buf = vec![];
-        let encoded_len = region_batch.encoded_len();
-        region_batch.encode_to(&mut buf);
+        let encoded_len = region_batch.encoded_len(format_version);
+        region_batch.encode_to(&mut buf, format_version);
         assert_eq!(buf.len(), encoded_len);
     }
 }

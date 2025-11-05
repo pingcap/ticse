@@ -12,12 +12,13 @@ use tikv_util::error;
 use crate::{
     compact_worker::wal_file_name,
     write_batch::PeerBatch,
-    writer::{DmaBuffer, WalHeader, BATCH_HEADER_SIZE},
+    writer::{DmaBuffer, FormatVersion, WalHeader, BATCH_HEADER_SIZE},
     Error, Result, WriteBatch,
 };
 
 pub struct WalIterator<R: Read> {
     epoch_id: u32,
+    format_version: FormatVersion,
     buf: BytesMut,
     pub(crate) offset: u64,
     reader: R,
@@ -43,6 +44,7 @@ impl<R: Read> WalIterator<R> {
     pub fn new_from_reader(reader: R, epoch_id: u32, offset: u64) -> Self {
         Self {
             epoch_id,
+            format_version: FormatVersion::V2,
             buf: BytesMut::new(),
             offset,
             reader,
@@ -51,7 +53,7 @@ impl<R: Read> WalIterator<R> {
 
     pub(crate) fn iterate_batch<F>(&mut self, mut f: F) -> Result<()>
     where
-        F: FnMut(Bytes, u64),
+        F: FnMut(Bytes, u64, FormatVersion),
     {
         if self.offset == 0 {
             match self.check_wal_header() {
@@ -74,7 +76,7 @@ impl<R: Read> WalIterator<R> {
                     if data.is_empty() {
                         return Ok(());
                     }
-                    f(data, self.offset);
+                    f(data, self.offset, self.format_version);
                 }
             }
         }
@@ -84,11 +86,15 @@ impl<R: Read> WalIterator<R> {
     where
         F: FnMut(WriteBatch),
     {
-        self.iterate_batch(|data, _| {
+        self.iterate_batch(|data, _, format_version| {
             let mut wb = WriteBatch::new();
-            iterate_peer_batch(data, |peer_batch| {
-                wb.peers.insert(peer_batch.peer_id, peer_batch);
-            });
+            iterate_peer_batch(
+                data,
+                |peer_batch| {
+                    wb.peers.insert(peer_batch.peer_id, peer_batch);
+                },
+                format_version,
+            );
             f(wb);
         })
     }
@@ -110,6 +116,7 @@ impl<R: Read> WalIterator<R> {
                         data: buf.to_vec(),
                     });
                 }
+                self.format_version = header.version;
                 Ok(())
             }
             Err(err) => {
@@ -199,11 +206,15 @@ impl<R: Read> WalIterator<R> {
     }
 }
 
-pub(crate) fn iterate_peer_batch(data: Bytes, mut f: impl FnMut(PeerBatch)) {
+pub(crate) fn iterate_peer_batch(
+    data: Bytes,
+    mut f: impl FnMut(PeerBatch),
+    format_version: FormatVersion,
+) {
     let mut batch = data.chunk();
     while !batch.is_empty() {
-        let peer_data = PeerBatch::decode(batch);
-        batch = &batch[peer_data.encoded_len()..];
+        let peer_data = PeerBatch::decode(batch, format_version);
+        batch = &batch[peer_data.encoded_len(format_version)..];
         f(peer_data);
     }
 }

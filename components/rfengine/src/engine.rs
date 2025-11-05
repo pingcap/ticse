@@ -920,7 +920,7 @@ pub fn load_store_ident(rf: &RfEngine) -> Option<StoreIdent> {
 pub fn save_store_ident(rf: &RfEngine, store_ident: &StoreIdent) {
     let val = store_ident.write_to_bytes().unwrap();
     let mut wb = WriteBatch::new();
-    wb.set_state(0, 0, STORE_IDENT_KEY, &val);
+    wb.set_state(0, 0, 0, STORE_IDENT_KEY, &val);
     rf.write(wb).unwrap();
 }
 
@@ -928,6 +928,7 @@ pub fn save_store_ident(rf: &RfEngine, store_ident: &StoreIdent) {
 pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
+    pub(crate) keyspace_id: u32,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
     pub(crate) states_encoded_len: usize,
 }
@@ -935,9 +936,10 @@ pub(crate) struct PeerMeta {
 const ENTRY_BASE_LEN: usize = 2 /* key len */ + 4 /* value len */;
 
 impl PeerMeta {
-    pub(crate) fn new(region_id: u64) -> Self {
+    pub(crate) fn new(region_id: u64, keyspace_id: u32) -> Self {
         Self {
             region_id,
+            keyspace_id,
             ..Default::default()
         }
     }
@@ -978,6 +980,7 @@ impl PeerMeta {
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
+        self.keyspace_id = other.keyspace_id;
         for (key, val) in &other.states {
             let old = if keep_empty || !val.is_empty() {
                 self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
@@ -1015,10 +1018,10 @@ impl DerefMut for PeerData {
 }
 
 impl PeerData {
-    pub(crate) fn new(peer_id: u64, region_id: u64) -> Self {
+    pub(crate) fn new(peer_id: u64, region_id: u64, keyspace_id: u32) -> Self {
         Self {
             peer_id,
-            meta: PeerMeta::new(region_id),
+            meta: PeerMeta::new(region_id, keyspace_id),
             ..Default::default()
         }
     }
@@ -1075,6 +1078,7 @@ impl PeerData {
         PeerStats {
             peer_id: self.peer_id,
             region_id: self.meta.region_id,
+            keyspace_id: self.meta.keyspace_id,
             size,
             num_logs,
             num_states: self.meta.states.len(),
@@ -1103,6 +1107,7 @@ pub struct EngineStats {
 pub struct PeerStats {
     pub peer_id: u64,
     pub region_id: u64,
+    pub keyspace_id: u32,
     pub size: usize,
     pub num_logs: usize,
     pub num_states: usize,
@@ -1158,7 +1163,7 @@ mod tests {
         for peer_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
             let region_id = peer_id + 1;
-            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
         }
         engine.write(wb).unwrap();
 
@@ -1170,12 +1175,13 @@ mod tests {
                     continue;
                 }
                 let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                let keyspace_id = 1;
+                wb.append_raft_log(peer_id, region_id, keyspace_id, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+                wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), val.chunk());
                 if idx % 100 == 0 && peer_id != 1 {
-                    truncated_regions.push((peer_id, region_id, idx - 100));
-                    wb.truncate_raft_log(peer_id, region_id, idx - 100);
+                    truncated_regions.push((peer_id, region_id, keyspace_id, idx - 100));
+                    wb.truncate_raft_log(peer_id, region_id, keyspace_id, idx - 100);
                 }
             }
             engine.write(wb).unwrap();
@@ -1209,8 +1215,8 @@ mod tests {
         for _ in 0..2 {
             let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
             let mut wb = WriteBatch::new();
-            for &(peer_id, region_id, truncated_idx) in truncated_regions.iter() {
-                wb.truncate_raft_log(peer_id, region_id, truncated_idx);
+            for &(peer_id, region_id, keyspace_id, truncated_idx) in truncated_regions.iter() {
+                wb.truncate_raft_log(peer_id, region_id, keyspace_id, truncated_idx);
             }
             engine.apply(&wb);
             engine.iterate_all_states(false, |peer_id, _, key, _| {
@@ -1245,9 +1251,9 @@ mod tests {
     #[test]
     fn test_region_data() {
         init_logger();
-        let mut region_data = PeerData::new(1, 2);
+        let mut region_data = PeerData::new(1, 2, 1);
 
-        let mut region_batch = PeerBatch::new(1, 2);
+        let mut region_batch = PeerBatch::new(1, 2, 1);
         for i in 1..=5 {
             region_batch.append_raft_log(RaftLogOp::new(&new_raft_entry(
                 EntryType::EntryNormal,
@@ -1272,6 +1278,7 @@ mod tests {
             PeerStats {
                 peer_id: 1,
                 region_id: 2,
+                keyspace_id: 1,
                 size: 20,
                 num_logs: 5,
                 num_states: 0,
@@ -1281,7 +1288,7 @@ mod tests {
             }
         );
 
-        region_batch = PeerBatch::new(1, 2);
+        region_batch = PeerBatch::new(1, 2, 1);
         region_batch.truncate(5);
         region_batch.set_state(b"k1", b"v1");
         region_batch.set_state(b"k2", b"v2");
@@ -1300,6 +1307,7 @@ mod tests {
             PeerStats {
                 peer_id: 1,
                 region_id: 2,
+                keyspace_id: 1,
                 size: 0,
                 num_logs: 0,
                 num_states: 2,
@@ -1309,14 +1317,14 @@ mod tests {
             }
         );
 
-        region_batch = PeerBatch::new(1, 2);
+        region_batch = PeerBatch::new(1, 2, 1);
         region_batch.truncate(5);
         region_batch.set_state(b"k1", b"");
         assert!(region_data.apply(&region_batch).is_empty());
         assert!(region_data.get_state(b"k1").is_none());
         assert_eq!(region_data.get_state(b"k2"), Some(&b"v2".to_vec().into()));
 
-        region_batch = PeerBatch::new(1, 2);
+        region_batch = PeerBatch::new(1, 2, 1);
         region_batch.truncate(100);
         assert!(region_data.apply(&region_batch).is_empty());
         assert_eq!(region_data.truncated_idx, 100);
@@ -1336,11 +1344,12 @@ mod tests {
         let mut wb = WriteBatch::new();
         for peer_id in 1..=2 {
             let region_id = peer_id + 1;
+            let keyspace_id = 1;
             for i in 1..=10 {
                 let entry = new_raft_entry(EntryType::EntryNormal, peer_id, i, b"data", 0);
                 let (state_key, state_val) = (&[STATE_PREFIX, i as u8], &[i as u8]);
-                wb.append_raft_log(peer_id, region_id, &entry);
-                wb.set_state(peer_id, region_id, state_key, state_val);
+                wb.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+                wb.set_state(peer_id, region_id, 0, state_key, state_val);
 
                 let (entries, states) = data_map
                     .entry(peer_id)
@@ -1495,16 +1504,17 @@ mod tests {
         for peer_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
             let region_id = peer_id + 1;
-            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
         }
         engine.write(wb).unwrap();
         for idx in 1..=1050_u64 {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
                 let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                let keyspace_id = 1;
+                wb.append_raft_log(peer_id, region_id, keyspace_id, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+                wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), val.chunk());
             }
             engine.write(wb).unwrap();
         }
@@ -1595,30 +1605,30 @@ mod tests {
         {
             let mut wb = WriteBatch::new();
             let (key, val) = make_region_state(10, 42);
-            wb.set_state(1, 2, &key, &val);
+            wb.set_state(1, 2, 1, &key, &val);
             engine.write(wb).unwrap();
         }
         for i in 1..=50 {
             let mut wb = WriteBatch::new();
-            wb.append_raft_log(1, 2, &make_log_data(i, 128));
+            wb.append_raft_log(1, 2, 1, &make_log_data(i, 128));
             engine.write(wb).unwrap();
         }
 
         // Truncate all index.
         let mut wb = WriteBatch::new();
-        wb.truncate_raft_log(1, 2, TRUNCATE_ALL_INDEX);
+        wb.truncate_raft_log(1, 2, 1, TRUNCATE_ALL_INDEX);
         engine.write(wb).unwrap();
 
         // Write more batch to trigger WAL compaction.
         {
             let mut wb = WriteBatch::new();
             let (key, val) = make_region_state(11, 43);
-            wb.set_state(2, 3, &key, &val);
+            wb.set_state(2, 3, 0, &key, &val);
             engine.write(wb).unwrap();
         }
         for i in 1..=10 {
             let mut wb = WriteBatch::new();
-            wb.append_raft_log(2, 3, &make_log_data(i, wal_size));
+            wb.append_raft_log(2, 3, 1, &make_log_data(i, wal_size));
             engine.write(wb).unwrap();
         }
 

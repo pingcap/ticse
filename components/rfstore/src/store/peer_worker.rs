@@ -757,7 +757,6 @@ impl IoWorker {
         while let Ok(Some(task)) = self.receiver.recv() {
             let len = self.receiver.len();
             let mut tasks = Vec::with_capacity(len + 1);
-
             let mut total_estimated_size = task.raft_wb.estimated_size();
             tasks.push(task);
             for _ in 0..len {

@@ -103,6 +103,12 @@ pub struct Config {
     /// WAL file will be rotated and overwritten on every `epoch_rotate_len`
     /// epoches.
     pub epoch_rotate_len: usize,
+
+    /// Version of the WAL format.
+    ///
+    /// - 2: No keyspace_id.
+    /// - 3: Add keyspace_id to WAL.
+    pub wal_format_version: u64,
 }
 
 impl Default for Config {
@@ -127,6 +133,7 @@ impl Default for Config {
             compact_bytes_per_sec: ReadableSize::mb(200),
             enable_compact_rate_limiter: false,
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
+            wal_format_version: 2,
         }
     }
 }

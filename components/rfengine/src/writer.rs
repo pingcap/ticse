@@ -171,16 +171,19 @@ impl AsMut<[u8]> for DmaBuffer {
 /// and taking the leading 64 bits.
 const WAL_MAGIC_NUMBER: u64 = 0xf126b8135c90588e;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u64)]
-pub(crate) enum Version {
+pub(crate) enum FormatVersion {
+    #[default]
     V2 = 2,
+    V3 = 3,
 }
 
-impl Version {
-    fn from(version: u64) -> Result<Version> {
+impl FormatVersion {
+    fn from(version: u64) -> Result<FormatVersion> {
         match version {
-            2 => Ok(Version::V2),
+            2 => Ok(FormatVersion::V2),
+            3 => Ok(FormatVersion::V3),
             _ => Err(Error::Corruption {
                 msg: format!("WAL version mismatch: version {:x}", version),
                 epoch_id: 0,
@@ -193,12 +196,12 @@ impl Version {
 
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) struct WalHeader {
-    pub(crate) version: Version,
+    pub(crate) version: FormatVersion,
     pub(crate) epoch_id: u32,
 }
 
 impl WalHeader {
-    pub(crate) fn new(version: Version, epoch_id: u32) -> Self {
+    pub(crate) fn new(version: FormatVersion, epoch_id: u32) -> Self {
         Self { version, epoch_id }
     }
 }
@@ -233,7 +236,7 @@ impl WalHeader {
                 data: buf.to_vec(),
             });
         }
-        let version = Version::from(buf.get_u64_le())?;
+        let version = FormatVersion::from(buf.get_u64_le())?;
         let epoch_id = buf.get_u32_le();
         Ok(Self { version, epoch_id })
     }
@@ -286,7 +289,7 @@ pub(crate) fn check_wal_header(
 
 pub(crate) struct WalWriter {
     pub(crate) dir: PathBuf,
-    pub(crate) version: Version,
+    pub(crate) format_version: FormatVersion,
     pub(crate) epoch_id: u32,
     pub(crate) wal_size: usize,
     fd: Option<File>,
@@ -309,7 +312,7 @@ impl WalWriter {
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
     ) -> Self {
-        let version = Version::V2;
+        let format_version = FormatVersion::from(cfg.wal_format_version).unwrap();
         let mut buf = DmaBuffer::new(INITIAL_BUF_SIZE);
         buf.ensure_space(BATCH_HEADER_SIZE);
         // Safety: ensured enough space and `flush` will init the header.
@@ -322,7 +325,7 @@ impl WalWriter {
         let epoch_rotate_len = cfg.epoch_rotate_len;
         Self {
             dir: dir.to_path_buf(),
-            version,
+            format_version,
             epoch_id: 0,
             wal_size: DmaBuffer::aligned_len(wal_size),
             fd: None,
@@ -390,13 +393,13 @@ impl WalWriter {
     }
 
     pub(crate) fn append_region_data(&mut self, peer_batch: &PeerBatch) {
-        let data_len = peer_batch.encoded_len();
+        let data_len = peer_batch.encoded_len(self.format_version);
         ENGINE_REGION_WRITE_BATCH_SIZE_HISTOGRAM.observe(data_len as f64);
         self.batch_buf.ensure_space(data_len);
         // Safety: `data_len` is the length of data encoded by `encode_to` and
         // `ensure_space` ensures enough space.
         unsafe {
-            peer_batch.encode_to(&mut self.batch_buf.chunk_mut());
+            peer_batch.encode_to(&mut self.batch_buf.chunk_mut(), self.format_version);
             self.batch_buf.advance_mut(data_len);
         }
     }
@@ -537,7 +540,7 @@ impl WalWriter {
     fn write_header(&mut self) -> Result<()> {
         let mut buf = DmaBuffer::new(WalHeader::len());
         unsafe {
-            let header = WalHeader::new(self.version, self.epoch_id);
+            let header = WalHeader::new(self.format_version, self.epoch_id);
             header.encode_to(buf.chunk_mut());
             buf.advance_mut(WalHeader::len());
             buf.pad_to_align();
@@ -610,7 +613,7 @@ fn load_epoch_offset(
         epoch_id += 1;
     }
     let mut iter = WalIterator::new(wal_dir, epoch_id, epoch_rotate_len)?;
-    iter.iterate_batch(|_, _| {})?;
+    iter.iterate_batch(|_, _, _| {})?;
     Ok((epoch_id, iter.offset))
 }
 
@@ -621,6 +624,7 @@ pub(crate) struct DoubleWriter {
     pub(crate) epoch_id: u32,
     pub(crate) file_off: u64,
     pub(crate) total_size: Arc<AtomicUsize>,
+    pub(crate) format_version: FormatVersion,
 }
 
 impl DoubleWriter {
@@ -637,6 +641,7 @@ impl DoubleWriter {
             primary_writer.epoch_rotate_len,
         )?;
         let total_size = Arc::new(AtomicUsize::new(0));
+        let format_version = primary_writer.format_version;
         let (primary_sender, primary_handle) =
             DoubleWriterWorker::start(primary_writer, unhealthy_size, total_size.clone());
         let (secondary_sender, secondary_handle) =
@@ -648,6 +653,7 @@ impl DoubleWriter {
             epoch_id: 0, // will be set on open_file.
             file_off: 0, // will be set on open_file.
             total_size,
+            format_version,
         })
     }
 
@@ -715,7 +721,7 @@ impl DoubleWriter {
     pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         self.total_size
-            .fetch_add(write_batch_size(&wb), Ordering::SeqCst);
+            .fetch_add(write_batch_size(&wb, self.format_version), Ordering::SeqCst);
         for sender in &self.senders {
             sender
                 .send(DoubleWriterMessage::Write {
@@ -822,7 +828,7 @@ impl DoubleWriterWorker {
                         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(0);
                         continue;
                     }
-                    self.handled_size += write_batch_size(&wb);
+                    self.handled_size += write_batch_size(&wb, self.writer.format_version);
                     let _ = res_tx.send(self.writer.write_batch(&wb));
                 }
                 DoubleWriterMessage::OpenFile {
@@ -841,8 +847,8 @@ impl DoubleWriterWorker {
     }
 }
 
-fn write_batch_size(wb: &[PeerBatch]) -> usize {
-    wb.iter().map(|b| b.encoded_len()).sum()
+fn write_batch_size(wb: &[PeerBatch], format_version: FormatVersion) -> usize {
+    wb.iter().map(|b| b.encoded_len(format_version)).sum()
 }
 
 #[cfg(test)]
@@ -858,7 +864,7 @@ mod tests {
         config::Config,
         iterator::WalIterator,
         test_util::{get_epoch_file_off, init_logger, prepare_rfengine, prepare_rfengine_with_idx},
-        writer::Version::V2,
+        writer::FormatVersion::V2,
         RfEngine, WalHeader, BATCH_HEADER_SIZE,
     };
 
@@ -936,7 +942,7 @@ mod tests {
                 WalIterator::new(truncate_path, truncate_epoch_id, cfg.epoch_rotate_len).unwrap();
             let mut file_offs = vec![];
             wal_iter
-                .iterate_batch(|_, file_off| {
+                .iterate_batch(|_, file_off, _| {
                     file_offs.push(file_off);
                 })
                 .unwrap();
