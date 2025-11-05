@@ -3,7 +3,10 @@
 use std::{
     fmt, mem,
     result::Result as StdResult,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use cdc::{
@@ -80,6 +83,17 @@ impl fmt::Debug for RequestKey {
     }
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct InitAlive {
+    inner: Arc<()>,
+}
+
+impl InitAlive {
+    pub(crate) fn ok(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
+    }
+}
+
 pub(crate) enum RequestState {
     Blocked {
         request: cdcpb::ChangeDataRequest,
@@ -95,6 +109,7 @@ pub(crate) enum RequestState {
         events: Vec<cdcpb::Event>,
         bytes: u64,
         init_id: u64,
+        alive: InitAlive,
     },
     Initialized,
 }
@@ -111,6 +126,7 @@ impl fmt::Debug for RequestState {
                 events,
                 bytes,
                 init_id,
+                ..
             } => f
                 .debug_struct("Initializing")
                 .field("events", &events.len())
@@ -136,6 +152,7 @@ impl RequestState {
             events: vec![],
             bytes: 0,
             init_id: alloc_init_id(),
+            alive: InitAlive::default(),
         }
     }
 
@@ -154,6 +171,13 @@ impl RequestState {
         match self {
             RequestState::Blocked { init_id, .. } => Some(*init_id),
             RequestState::Initializing { init_id, .. } => Some(*init_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get_initializing_alive(&self) -> Option<InitAlive> {
+        match self {
+            RequestState::Initializing { alive, .. } => Some(alive.clone()),
             _ => None,
         }
     }
@@ -215,17 +239,21 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn must_resume(&mut self) -> (cdcpb::ChangeDataRequest, u64 /* init_id */) {
+    pub(crate) fn must_resume(
+        &mut self,
+    ) -> (cdcpb::ChangeDataRequest, u64 /* init_id */, InitAlive) {
         let init_id = self.get_init_id().unwrap();
+        let alive = InitAlive::default();
         let state = RequestState::Initializing {
             events: vec![],
             bytes: 0,
             init_id,
+            alive: alive.clone(),
         };
         match mem::replace(self, state) {
             RequestState::Blocked {
                 ref mut request, ..
-            } => (mem::take(request), init_id),
+            } => (mem::take(request), init_id, alive),
             _ => unreachable!(),
         }
     }
@@ -278,7 +306,7 @@ impl RegionRequests {
         request: &cdcpb::ChangeDataRequest,
         conn_id: ConnId,
         checkpoint_resolved: bool,
-    ) -> StdResult<u64 /* init_id */, String /* current_state */> {
+    ) -> StdResult<(u64 /* init_id */, Option<InitAlive>), String /* current_state */> {
         let request_id: RequestId = request.get_request_id().into();
         let request_key = RequestKey::new(conn_id, request_id);
         if let Some(request_info) = self.inner.get(&request_key) {
@@ -294,6 +322,7 @@ impl RegionRequests {
             RequestState::new_blocked(request.clone())
         };
         let init_id = state.get_init_id().unwrap();
+        let init_alive_opt = state.get_initializing_alive();
         let request_info = RequestInfo {
             start_key,
             end_key,
@@ -302,7 +331,7 @@ impl RegionRequests {
         };
         let old = self.inner.insert(request_key, request_info);
         debug_assert!(old.is_none());
-        Ok(init_id)
+        Ok((init_id, init_alive_opt))
     }
 
     pub(crate) fn check_duplicated(

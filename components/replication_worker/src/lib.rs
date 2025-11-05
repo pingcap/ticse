@@ -78,6 +78,7 @@ pub struct ReplicationWorkerConfig {
     /// WAL.
     pub tolerate_store_err: bool,
     pub update_stores_wal_size_limit: AbsoluteOrPercentSize,
+    pub incr_scan_memory_limit: AbsoluteOrPercentSize,
 
     /// The interval to sync changes from WAL.
     pub sync_interval: ReadableDuration,
@@ -97,6 +98,7 @@ impl Default for ReplicationWorkerConfig {
             namespace: "".to_string(),
             tolerate_store_err: false,
             update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
+            incr_scan_memory_limit: AbsoluteOrPercentSize::Percent(50.0),
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             merged_engine: Default::default(),

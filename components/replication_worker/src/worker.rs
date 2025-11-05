@@ -56,11 +56,12 @@ use tikv_util::{
     time::Instant,
     trace, warn,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
-    delegate::{RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey},
+    delegate::{InitAlive, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey},
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
@@ -132,6 +133,9 @@ pub struct ReplicationWorker {
     wal_progress_targets: WalProgressTargets,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
+
+    // Convert to KB. Semaphore only support `u32` value.
+    incr_scan_concurrency_kb: Arc<Semaphore>,
 
     working_dir: PathBuf,
     stop: bool,
@@ -238,6 +242,11 @@ impl ReplicationWorker {
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
+
+        let incr_scan_concurrency_kb = Arc::new(Semaphore::new(
+            (config.incr_scan_memory_limit.as_memory_size() >> 10) as usize,
+        ));
+
         let mut worker = Self {
             config,
             ctx,
@@ -261,6 +270,7 @@ impl ReplicationWorker {
             wal_progress_targets: WalProgressTargets::default(),
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
+            incr_scan_concurrency_kb,
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -752,10 +762,11 @@ impl ReplicationWorker {
         let checkpoint_resolved = resolved_ts
             .is_some_and(|resolved_ts| request.checkpoint_ts <= resolved_ts.into_inner());
 
-        let init_id = match delegate
-            .requests
-            .add(&request, conn_id, checkpoint_resolved)
-        {
+        let (init_id, init_alive_opt) = match delegate.requests.add(
+            &request,
+            conn_id,
+            checkpoint_resolved,
+        ) {
             Ok(init_id) => init_id,
             Err(current_state) => {
                 info!("{} cdc register: ignore duplicate request", tag;
@@ -764,9 +775,18 @@ impl ReplicationWorker {
             }
         };
 
-        if checkpoint_resolved {
-            let mut register_handler =
-                RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
+        // `init_alive_opt` is `Some` when state is `Initializing`.
+        if let Some(init_alive) = init_alive_opt {
+            debug_assert!(checkpoint_resolved);
+            let mut register_handler = RegisterHandler::new(
+                conn_id,
+                &request,
+                snap_access,
+                init_id,
+                init_alive,
+                self.incr_scan_concurrency_kb.clone(),
+                self.tx.clone(),
+            );
             debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
             self.runtime
                 .spawn(async move { register_handler.handle_register().await });
@@ -794,7 +814,7 @@ impl ReplicationWorker {
             return;
         };
 
-        let (request, init_id_) = request_info.state.must_resume();
+        let (request, init_id_, init_alive) = request_info.state.must_resume();
         debug_assert_eq!(init_id, init_id_);
         debug_assert_eq!(request.region_id, region_id);
         // Version has been checked in `try_resume_register`.
@@ -803,8 +823,15 @@ impl ReplicationWorker {
             snap_access.get_version()
         );
 
-        let mut register_handler =
-            RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
+        let mut register_handler = RegisterHandler::new(
+            conn_id,
+            &request,
+            snap_access,
+            init_id,
+            init_alive,
+            self.incr_scan_concurrency_kb.clone(),
+            self.tx.clone(),
+        );
         debug!("{} cdc register: resume register spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
         self.runtime
             .spawn(async move { register_handler.handle_register().await });
@@ -2150,6 +2177,8 @@ struct RegisterHandler {
     event_rows: Vec<EventRow>,
     initialized: bool,
     init_id: u64,
+    init_alive: InitAlive,
+    concurrency_kb: Arc<Semaphore>,
 }
 
 impl RegisterHandler {
@@ -2158,6 +2187,8 @@ impl RegisterHandler {
         request: &ChangeDataRequest,
         snap_access: SnapAccess,
         init_id: u64,
+        init_alive: InitAlive,
+        concurrency_kb: Arc<Semaphore>,
         sender: Sender<CdcMsg>,
     ) -> Self {
         let keyspace_id = snap_access.get_keyspace_id();
@@ -2175,21 +2206,37 @@ impl RegisterHandler {
             event_rows: vec![],
             initialized: false,
             init_id,
+            init_alive,
+            concurrency_kb,
         }
     }
 
     async fn handle_register(&mut self) {
+        let tag = self.snap_access.get_tag();
         CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
+
+        let estimated_kv_size = self
+            .snap_access
+            .get_delta_write_estimated_kv_size(self.checkpoint_ts);
+        let _permit = match self.acquire_permit(estimated_kv_size).await {
+            Ok(permit) => permit,
+            Err(e) => {
+                CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
+                info!("{} incremental scan cancelled: {:?}", tag, e);
+                return;
+            }
+        };
+
         CDC_SCAN_TASKS.with_label_values(&["ongoing"]).inc();
         tikv_util::defer!({
             CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec();
         });
 
-        let tag = self.snap_access.get_tag();
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         info!("{} start incremental scan", tag; "checkpoint_ts" => self.checkpoint_ts,
-            "request" => %self.request_id, "conn" => ?self.conn_id);
+            "request" => %self.request_id, "conn" => ?self.conn_id,
+            "estimated_size" => estimated_kv_size);
         // scan incremental write after checkpoint ts;
         let start_time = Instant::now_coarse();
         let mut write_iter = self
@@ -2236,6 +2283,11 @@ impl RegisterHandler {
             trace!("{} delta add event row {:?}", tag, event_row);
             self.event_rows.push(event_row);
             if entries_bytes > MAX_INITIALIZE_SCAN_BATCH_BYTES {
+                if !self.init_alive.ok() {
+                    debug!("{} incremental scan abort", tag);
+                    CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
+                    return;
+                }
                 self.send_rows();
                 CDC_SCAN_BYTES.inc_by(entries_bytes as u64);
                 entries_bytes = 0;
@@ -2252,6 +2304,9 @@ impl RegisterHandler {
         let takes = start_time.saturating_elapsed();
         CDC_SCAN_DURATION_HISTOGRAM.observe(takes.as_secs_f64());
         CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
+        info!("{} incremental scan finished", tag; "checkpoint_ts" => self.checkpoint_ts,
+            "request" => %self.request_id, "conn" => ?self.conn_id, "takes" => ?takes,
+            "estimated_size" => estimated_kv_size, "actual_size" => entries_bytes);
     }
 
     fn send_rows(&mut self) {
@@ -2268,6 +2323,27 @@ impl RegisterHandler {
             initialized: self.initialized,
             init_id: self.init_id,
         });
+    }
+
+    async fn acquire_permit(&self, estimated_kv_size: u64) -> Result<Option<OwnedSemaphorePermit>> {
+        let size_in_kb = (estimated_kv_size >> 10) as u32;
+        let permit_opt = if size_in_kb > 0 {
+            let permit = self
+                .concurrency_kb
+                .clone()
+                .acquire_many_owned(size_in_kb)
+                .await
+                .map_err(|e| -> Error { box_err!(e) })?;
+            Some(permit)
+        } else {
+            None
+        };
+
+        if !self.init_alive.ok() {
+            return Err(box_err!("incremental scan abort"));
+        }
+
+        Ok(permit_opt)
     }
 }
 
