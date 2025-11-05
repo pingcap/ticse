@@ -44,7 +44,7 @@ use schema::schema::{
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_client::{BoundRange, Key, KvPair, TransactionOptions, Value};
+use tikv_client::{BoundRange, Key, KvPair, TimestampExt, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
 use tokio::sync::Semaphore;
 
@@ -1489,13 +1489,6 @@ impl SchemaManagerCore {
 
 const SCAN_BATCH_SIZE: u32 = 4096;
 
-fn compose_txn_start_ts(start_ts: TimeStamp) -> tikv_client::Timestamp {
-    let mut txn_start_ts = tikv_client::Timestamp::default();
-    txn_start_ts.physical = start_ts.physical() as i64;
-    txn_start_ts.logical = start_ts.logical() as i64;
-    txn_start_ts
-}
-
 #[async_trait]
 impl schema::KvScanner for SchemaManager {
     async fn scan(
@@ -1504,7 +1497,7 @@ impl schema::KvScanner for SchemaManager {
         end: &[u8],
         start_ts: TimeStamp,
     ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-        let txn_start_ts = compose_txn_start_ts(start_ts);
+        let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
         let mut snapshot = self
             .txn_client
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
@@ -1547,7 +1540,7 @@ impl schema::KvGetter for SchemaManager {
         key: &[u8],
         start_ts: TimeStamp,
     ) -> std::result::Result<Option<Vec<u8>>, String> {
-        let txn_start_ts = compose_txn_start_ts(start_ts);
+        let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
         let mut snapshot = self
             .txn_client
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
@@ -1565,7 +1558,7 @@ impl schema::KvGetter for SchemaManager {
         keys: &[Vec<u8>],
         start_ts: TimeStamp,
     ) -> std::result::Result<Vec<Option<Vec<u8>>>, String> {
-        let txn_start_ts = compose_txn_start_ts(start_ts);
+        let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
         let mut snapshot = self
             .txn_client
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
