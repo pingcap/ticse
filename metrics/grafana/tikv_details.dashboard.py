@@ -6659,6 +6659,95 @@ def CloudWorkerService() -> RowPanel:
     return layout.row_panel
 
 
+def LocalFileGC() -> RowPanel:
+    layout = Layout(title="Local File GC")
+    layout.row(
+        [
+            graph_panel(
+                title="On Disk Files",
+                description="The number of files on disk",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_on_disk",
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Alive Files",
+                description="The number of alive files used by kvengine",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_alive",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="GC Files",
+                description="The number of files garbage collected",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "rfstore_local_file_gc_total",
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Skip GC Files",
+                description="The number of files skipped by GC",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_skip_gc",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Pending GC Files",
+                description="The number of files pending for garbage collection",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_pending_gc",
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="GC Errors",
+                description="The number of local file GC errors",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_error_total",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def PessimisticLocking() -> RowPanel:
     layout = Layout(title="Pessimistic Locking")
     layout.row(
@@ -8769,6 +8858,7 @@ dashboard = Dashboard(
         KvEngine(),
         InMemoryEngine(),
         CloudWorkerService(),
+        LocalFileGC(),
         # Scheduler and Read Pools
         FlowControl(),
         Scheduler(),
