@@ -29,6 +29,7 @@ mod delete_range;
 mod engine_basic;
 mod gc;
 mod ia_file;
+mod ingest;
 mod load_data;
 mod major_compaction;
 mod merge;

@@ -2127,6 +2127,25 @@ impl PreprocessRef<'_> {
                 check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
                 check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
             }
+        } else if cs.has_compaction() || cs.has_major_compaction() {
+            // Check if compaction output overlaps with existing files
+            // Handles both non-major (L0/L1Plus) and major compaction
+            if let Some((existed_file_id, output_file_id)) =
+                shard_meta.check_overlap_for_compaction(&cs)
+            {
+                rejected = true;
+                warn!(
+                    "compaction output overlaps with existing file";
+                    "region" => tag,
+                    "existed_file_id" => existed_file_id,
+                    "output_file_id" => output_file_id,
+                );
+                err = Some(Error::CompactionOverlap {
+                    region_id,
+                    existed_file_id,
+                    output_file_id,
+                });
+            }
         }
         if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
