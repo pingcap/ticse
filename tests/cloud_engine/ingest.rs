@@ -224,9 +224,6 @@ fn ingest_sst(
 
 // =============================================================================
 // Ingest-Compaction Race Tests
-// Includes:
-//   - test_ingest_compaction_race_when_compaction_apply_first
-//   - test_ingest_compaction_race_when_ingest_apply_first
 //
 // When ingest and compaction race on the same region, there are two
 // theoretical scenarios that could lead to same-level file overlap in the
@@ -281,15 +278,15 @@ fn ingest_sst(
 // Without message filter, we cannot reliably control the timing between Raft
 // propose and apply phases to create this race condition.
 
-/// Test simulating Scenario 2: Compaction picks inputs before ingest applies.
+/// Test  Scenario 2: Compaction picks inputs before ingest applies.
 ///
 /// Setup: Create gap [50, 100) in L3 with files [0, 50) and [100, 150)
 ///
 /// Execution:
-/// 1. T1: Start major compaction, pause at
-///    major_compaction_after_input_determined (after input selection)
-/// 2. T2: While compaction is paused, ingest [50, 100) starts and completes
-/// 3. T3: Resume compaction, which proposes using outdated input selection
+/// 1. Start major compaction, pause at major_compaction_after_input_determined
+///    (after input selection)
+/// 2. While compaction is paused, ingest [50, 100) starts and completes
+/// 3. Resume compaction, which proposes using outdated input selection
 ///
 /// Result:
 /// This scenario CAN happen. Overlap detection prevents the race.
