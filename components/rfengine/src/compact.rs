@@ -26,11 +26,11 @@ use crate::{
 pub(crate) enum SubCompactionTask {
     Start {
         epoch_id: u32,
-        sub_compactions: u64,
+        peer_count: u64,
     },
     Compaction {
         epoch_id: u32,
-        peer_batch: PeerBatch,
+        peer_batches: Vec<PeerBatch>,
     },
     Close {
         notifier: Sender<u64>,
@@ -42,23 +42,24 @@ impl Display for SubCompactionTask {
         match *self {
             SubCompactionTask::Start {
                 epoch_id,
-                sub_compactions,
+                peer_count,
             } => {
                 write!(
                     f,
-                    "Start Compaction, epoch {} sub_compactions {}",
-                    epoch_id, sub_compactions
+                    "Start Compaction, epoch {} peer count {}",
+                    epoch_id, peer_count
                 )
             }
             SubCompactionTask::Compaction {
                 epoch_id,
-                ref peer_batch,
+                ref peer_batches,
                 ..
             } => {
                 write!(
                     f,
-                    "Compaction epoch {} for peer {}",
-                    epoch_id, peer_batch.peer_id
+                    "Compaction epoch {} for peer_batches.len() {}",
+                    epoch_id,
+                    peer_batches.len()
                 )
             }
             SubCompactionTask::Close { .. } => write!(f, "Close compaction pool"),
@@ -172,8 +173,7 @@ impl SubCompactionRunner {
         ctx.pending_peer_metas.insert(epoch_id, vec![]);
     }
 
-    fn handle_sub_compaction(&self, epoch_id: u32, peer_batch: PeerBatch) {
-        let peer_id = peer_batch.peer_id;
+    fn handle_sub_compaction(&self, epoch_id: u32, peer_batches: Vec<PeerBatch>) {
         let dir = self.dir.clone();
         let rate_limiter = self.rate_limiter.clone();
         let target_file_size = self.target_file_size;
@@ -194,44 +194,50 @@ impl SubCompactionRunner {
                     assert!(ctx.pending_peer_metas.contains_key(&epoch_id));
                 }
 
-                // Execute compaction for the given peer.
                 let mut generated_files = 0;
                 let mut cached_files = 0;
-                let mut peer_meta_pb = rfenginepb::PeerMeta::default();
-                peer_meta_pb.set_peer_id(peer_batch.peer_id);
-                peer_meta_pb.set_region_id(peer_batch.meta.region_id);
-                peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
-                for (k, v) in &peer_batch.meta.states {
-                    let mut state_pb = rfenginepb::PeerState::new();
-                    state_pb.set_key(k.to_vec());
-                    state_pb.set_value(v.to_vec());
-                    peer_meta_pb.mut_states().push(state_pb);
-                }
-                if !peer_batch.raft_logs.is_empty() {
-                    let files = write_raft_log_files(
-                        dir.as_path(),
-                        rate_limiter.clone(),
-                        rlog_cache.clone(),
-                        target_file_size,
-                        peer_batch,
-                        epoch_id,
-                    )?;
-                    for (file, is_cached) in files {
-                        peer_meta_pb.mut_files().push(file);
-                        generated_files += 1;
-                        cached_files += is_cached as u64;
+                let batch_size = peer_batches.len();
+                let mut peer_meta_batch = vec![];
+                peer_meta_batch.reserve(batch_size);
+                // Execute compaction for the given peer.
+                for peer_batch in peer_batches {
+                    let mut peer_meta_pb = rfenginepb::PeerMeta::default();
+                    peer_meta_pb.set_peer_id(peer_batch.peer_id);
+                    peer_meta_pb.set_region_id(peer_batch.meta.region_id);
+                    peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
+                    for (k, v) in &peer_batch.meta.states {
+                        let mut state_pb = rfenginepb::PeerState::new();
+                        state_pb.set_key(k.to_vec());
+                        state_pb.set_value(v.to_vec());
+                        peer_meta_pb.mut_states().push(state_pb);
                     }
+                    if !peer_batch.raft_logs.is_empty() {
+                        let files = write_raft_log_files(
+                            dir.as_path(),
+                            rate_limiter.clone(),
+                            rlog_cache.clone(),
+                            target_file_size,
+                            peer_batch,
+                            epoch_id,
+                        )?;
+                        for (file, is_cached) in files {
+                            peer_meta_pb.mut_files().push(file);
+                            generated_files += 1;
+                            cached_files += is_cached as u64;
+                        }
+                    }
+                    peer_meta_batch.push(peer_meta_pb);
                 }
                 // After finished flushing related .rlogs of this peer, add corresponding
                 // PeerMeta to the pending_peer_metas group.
                 let mut ctx = pending_ctx.write().unwrap();
                 let ref_count = ctx.pending_tasks.get_mut(&epoch_id).unwrap();
-                ref_count.1 -= 1;
+                ref_count.1 -= batch_size as u64;
                 let (ts, ref_count) = *ref_count;
                 ctx.pending_peer_metas
                     .get_mut(&epoch_id)
                     .unwrap()
-                    .push(peer_meta_pb);
+                    .extend(peer_meta_batch);
                 // All pending tasks belonging to this epoch have been completed,
                 // returns a `SubCompactionFinish` message to BgServiceWorker.
                 if ref_count == 0 {
@@ -251,8 +257,8 @@ impl SubCompactionRunner {
             })
             .unwrap_or_else(|e| {
                 warn!(
-                    "failed to handle sub compaction of epoch: {}, peer_id: {}, err: {:?}",
-                    epoch_id, peer_id, e
+                    "failed to handle sub compaction of epoch: {}, err: {:?}",
+                    epoch_id, e
                 );
             })
     }
@@ -284,15 +290,15 @@ impl Runnable for SubCompactionRunner {
         match task {
             SubCompactionTask::Start {
                 epoch_id,
-                sub_compactions,
+                peer_count,
             } => {
-                self.handle_compaction_start(epoch_id, sub_compactions);
+                self.handle_compaction_start(epoch_id, peer_count);
             }
             SubCompactionTask::Compaction {
                 epoch_id,
-                peer_batch,
+                peer_batches,
             } => {
-                self.handle_sub_compaction(epoch_id, peer_batch);
+                self.handle_sub_compaction(epoch_id, peer_batches);
             }
             SubCompactionTask::Close { notifier } => self.handle_close(notifier),
         }

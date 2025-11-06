@@ -119,7 +119,8 @@ impl ServiceWorker {
         lightweight_backup_config: Option<LightweightBackupConfig>,
         healthy: Healthy,
         compact_rate_limiter: Arc<IoRateLimiter>,
-        compact_wal_sync_concurrency: usize,
+        comppaction_concurrency: usize,
+        compaction_batch_size: usize,
         rlog_file_size: u32,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
@@ -133,8 +134,10 @@ impl ServiceWorker {
         let pending_compact_wb_count = Arc::new(AtomicUsize::default());
         let (bg_worker_tx, bg_worker_rx) = tikv_util::mpsc::unbounded();
         // Create scheduler for scheduling SubCompactionTasks.
-        let sub_compaction_pool =
-            SubCompactionPool::new(bg_worker_tx.clone(), 4 /* by default */);
+        let sub_compaction_pool = SubCompactionPool::new(
+            bg_worker_tx.clone(),
+            comppaction_concurrency, // by default
+        );
         let mut bg_service_worker = BgServiceWorker::new(
             dir.clone(),
             bg_worker_rx,
@@ -144,11 +147,11 @@ impl ServiceWorker {
             s3fs.clone(),
             healthy.clone(),
             compact_rate_limiter,
-            compact_wal_sync_concurrency,
             pending_compact_wb_count.clone(),
             rlog_file_size,
             peer_rlog_files,
             sub_compaction_pool,
+            compaction_batch_size,
             statistic.clone(),
         );
         let handle = std::thread::Builder::new()

@@ -7,7 +7,6 @@ use std::{
     fs,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
-    mem,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
@@ -43,6 +42,7 @@ use crate::{
     compact::{SubCompactionPool, SubCompactionTask},
     manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
+    write_batch::PeerBatch,
     *,
 };
 
@@ -82,8 +82,6 @@ pub(crate) struct BgServiceWorker {
     healthy: Healthy,
 
     rate_limiter: Arc<IoRateLimiter>,
-    sync_concurrency: usize,
-    files_to_sync: Vec<File>,
     // track the number of pending compaction tasks with cached WriteBatch
     // to control the memory usage of cached WriteBatch.
     pending_compact_wb_count: Arc<AtomicUsize>,
@@ -95,6 +93,7 @@ pub(crate) struct BgServiceWorker {
     // Pool & Scheduler for scheduling SubCompactionTasks.
     sub_compaction_pool: SubCompactionPool,
     sub_compaction_scheduler: Scheduler<SubCompactionTask>,
+    compaction_batch_size: usize,
 
     statistic: Arc<DfsStatistic>,
 }
@@ -109,11 +108,11 @@ impl BgServiceWorker {
         s3fs: Option<Arc<S3Fs>>,
         healthy: Healthy,
         rate_limiter: Arc<IoRateLimiter>,
-        sync_concurrency: usize,
         pending_compact_wb_count: Arc<AtomicUsize>,
         rlog_file_size: u32,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
         sub_compaction_pool: SubCompactionPool,
+        compaction_batch_size: usize,
         statistic: Arc<DfsStatistic>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
@@ -150,13 +149,12 @@ impl BgServiceWorker {
             rlog_compression_type: compress_type,
             healthy,
             rate_limiter,
-            sync_concurrency,
-            files_to_sync: vec![],
             pending_compact_wb_count,
             rlog_file_size,
             peer_rlog_files,
             sub_compaction_pool,
             sub_compaction_scheduler,
+            compaction_batch_size,
             statistic,
         }
     }
@@ -396,12 +394,12 @@ impl BgServiceWorker {
             self.load_wal(epoch_id)?
         };
 
-        let sub_compactions = batch.peers.len();
+        let peer_count = batch.peers.len();
         if let Err(e) = self
             .sub_compaction_scheduler
             .schedule(SubCompactionTask::Start {
                 epoch_id,
-                sub_compactions: sub_compactions as u64,
+                peer_count: peer_count as u64,
             })
         {
             warn!(
@@ -411,28 +409,43 @@ impl BgServiceWorker {
             return Err(Error::Other(format!("error: {:?}", e)));
         }
 
+        // Lambda for scheduling SubCompactionTasks.
+        let spawn_batching_subcompaction_task =
+            |epoch_id: u32, peer_batches: Vec<PeerBatch>| -> Result<()> {
+                if let Err(e) =
+                    self.sub_compaction_scheduler
+                        .schedule(SubCompactionTask::Compaction {
+                            epoch_id,
+                            peer_batches,
+                        })
+                {
+                    warn!(
+                        "{}: failed to scheduler sub compaction tasks, epoch: {}, err: {:?}",
+                        self.manifest.get_engine_id(),
+                        epoch_id,
+                        e
+                    );
+                    return Err(Error::Other(format!("error: {:?}", e)));
+                }
+                Ok(())
+            };
+        let mut batching: Vec<PeerBatch> = vec![];
+        batching.reserve(self.compaction_batch_size);
         for (_, peer_batch) in batch.peers {
-            if let Err(e) = self
-                .sub_compaction_scheduler
-                .schedule(SubCompactionTask::Compaction {
-                    epoch_id,
-                    peer_batch,
-                })
-            {
-                warn!(
-                    "{}: failed to scheduler sub compaction tasks, epoch: {}, err: {:?}",
-                    self.manifest.get_engine_id(),
-                    epoch_id,
-                    e
-                );
-                return Err(Error::Other(format!("error: {:?}", e)));
+            batching.push(peer_batch);
+            if batching.len() >= self.compaction_batch_size {
+                spawn_batching_subcompaction_task(epoch_id, batching)?;
+                batching = vec![];
             }
+        }
+        if batching.len() > 0 {
+            spawn_batching_subcompaction_task(epoch_id, batching)?;
         }
 
         info!(
             "{}: start compact wal", engine_id;
             "takes" => ?timer.saturating_elapsed(),
-            "sub compaction tasks" => sub_compactions,
+            "sum of peer" => peer_count,
         );
         Ok(())
     }
@@ -821,37 +834,6 @@ impl BgServiceWorker {
             backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
     }
-
-    #[allow(dead_code)]
-    #[deprecated]
-    fn sync_files(&mut self) {
-        if self.files_to_sync.is_empty() {
-            return;
-        }
-        let group_size = (self.files_to_sync.len() / self.sync_concurrency) + 1;
-        let mut group_files = vec![];
-        let mut join_handles = vec![];
-        for file in self.files_to_sync.drain(..) {
-            group_files.push(file);
-            if group_files.len() == group_size {
-                let files = mem::take(&mut group_files);
-                let handle = thread::spawn(|| {
-                    for file in files {
-                        file.sync_data().unwrap()
-                    }
-                });
-                join_handles.push(handle);
-            }
-        }
-        if !group_files.is_empty() {
-            for file in group_files {
-                file.sync_data().unwrap()
-            }
-        }
-        for handle in join_handles {
-            handle.join().unwrap();
-        }
-    }
 }
 
 /// Returns raft logs within a target index range from a given rlog file.
@@ -1134,11 +1116,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             rate_limiter,
-            1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
             SubCompactionPool::new(tx, 1),
+            1,
             Arc::default(),
         );
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
@@ -1304,11 +1286,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             rate_limiter,
-            1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
             SubCompactionPool::new(tx, 1),
+            2,
             Arc::default(),
         );
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
@@ -1463,11 +1445,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             rate_limiter,
-            1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
             SubCompactionPool::new(tx, 1),
+            2,
             Arc::default(),
         );
 
@@ -1540,11 +1522,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             Arc::new(IoRateLimiter::new_for_test()),
-            1,
             Arc::new(AtomicUsize::default()),
             10 * 1024, // rlog_file_size: 10KB
             Arc::new(ArcSwap::default()),
             SubCompactionPool::new(tx, 1),
+            1,
             Arc::default(),
         );
 
