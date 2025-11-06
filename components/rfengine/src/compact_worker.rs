@@ -109,7 +109,6 @@ impl CompactWorker {
         lightweight_backup: Option<&(LightweightBackupConfig, Arc<S3Fs>)>,
         healthy: Healthy,
         rate_limiter: Option<Arc<IoRateLimiter>>,
-        rlog_file_size: u32,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let (rlog_cache, compress_type, s3fs) = if let Some((config, s3fs)) = lightweight_backup {
@@ -123,7 +122,7 @@ impl CompactWorker {
         };
         let epoch_rotate_len = cfg.epoch_rotate_len;
         let sync_concurrency = cfg.compact_wal_sync_concurrency;
-
+        let rlog_file_size = cfg.rlog_file_size.0 as u32;
         Self {
             dir,
             manifest,
@@ -1073,7 +1072,7 @@ mod tests {
     use protobuf::Message;
     use rand::{distributions::Alphanumeric, Rng};
     use rfenginepb::{ChangeSet, PeerState, StoreBackupMeta, StoreRaftLogBackupMeta};
-    use tikv_util::defer;
+    use tikv_util::{config::ReadableSize, defer};
 
     use super::*;
     use crate::{
@@ -1137,7 +1136,6 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             None,
-            u32::MAX,
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
@@ -1288,7 +1286,6 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             None,
-            u32::MAX,
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
@@ -1427,16 +1424,17 @@ mod tests {
         let (_, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut cfg = RfEngineConfig::default();
+        cfg.rlog_file_size = ReadableSize::kb(10);
         let mut worker = CompactWorker::new(
             tmp_path.to_path_buf(),
+            &cfg,
             rx,
             manifest,
             AtomicU32::new(0).into(),
             None,
             dfs_worker::Healthy::default(),
-            1,
             None,
-            10 * 1024, // rlog_file_size: 10KB
         );
 
         let mut peer_batch = PeerBatch::new(1, 1000);

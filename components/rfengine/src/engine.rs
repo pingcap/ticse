@@ -174,8 +174,6 @@ impl RfEngineCore {
         data_dir: Option<&Path>,
         dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
-        let wal_size = cfg.target_file_size.0 as usize;
-
         if !cfg!(feature = "testexport")
             && (cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64)
         {
@@ -183,9 +181,6 @@ impl RfEngineCore {
                 "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
             ));
         }
-        let rlog_file_size = cfg.rlog_file_size.0 as u32;
-
-        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         let wal_secondary_dir =
             (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
@@ -313,7 +308,6 @@ impl RfEngineCore {
                 lightweight_backup_args,
                 dfs_worker_healthy,
                 compact_rate_limiter,
-                rlog_file_size,
             );
             let join_handle = thread::spawn(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
