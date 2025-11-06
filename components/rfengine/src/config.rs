@@ -92,7 +92,7 @@ pub struct Config {
     pub rlog_file_size: ReadableSize,
 
     /// The number of threads to compact WAL concurrently.
-    pub comppaction_concurrency: usize,
+    pub compaction_concurrency: usize,
 
     /// The batch size of subcompaction tasks to compact WAL files.
     pub compaction_batch_size: usize,
@@ -119,7 +119,7 @@ impl Default for Config {
             write_throttle_duration: ReadableDuration::millis(10),
             rlog_soft_memory_limit: ReadableSize::gb(4),
             rlog_file_size: ReadableSize::mb(256),
-            comppaction_concurrency: 2,
+            compaction_concurrency: 2,
             compaction_batch_size: 8,
             compact_bytes_per_sec: ReadableSize::mb(200),
         }

@@ -197,8 +197,7 @@ impl SubCompactionRunner {
                 let mut generated_files = 0;
                 let mut cached_files = 0;
                 let batch_size = peer_batches.len();
-                let mut peer_meta_batch = vec![];
-                peer_meta_batch.reserve(batch_size);
+                let mut peer_meta_batch = Vec::with_capacity(batch_size);
                 // Execute compaction for the given peer.
                 for peer_batch in peer_batches {
                     let mut peer_meta_pb = rfenginepb::PeerMeta::default();

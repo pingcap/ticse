@@ -335,7 +335,7 @@ impl RfEngineCore {
                 lightweight_backup_config,
                 dfs_worker_healthy,
                 compact_rate_limiter,
-                cfg.comppaction_concurrency,
+                cfg.compaction_concurrency,
                 cfg.compaction_batch_size,
                 rlog_file_size,
                 peer_rlog_files,

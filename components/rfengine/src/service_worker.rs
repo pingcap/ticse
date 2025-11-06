@@ -119,7 +119,7 @@ impl ServiceWorker {
         lightweight_backup_config: Option<LightweightBackupConfig>,
         healthy: Healthy,
         compact_rate_limiter: Arc<IoRateLimiter>,
-        comppaction_concurrency: usize,
+        compaction_concurrency: usize,
         compaction_batch_size: usize,
         rlog_file_size: u32,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
@@ -136,7 +136,7 @@ impl ServiceWorker {
         // Create scheduler for scheduling SubCompactionTasks.
         let sub_compaction_pool = SubCompactionPool::new(
             bg_worker_tx.clone(),
-            comppaction_concurrency, // by default
+            compaction_concurrency.max(1), // by default >= 1
         );
         let mut bg_service_worker = BgServiceWorker::new(
             dir.clone(),
@@ -151,7 +151,7 @@ impl ServiceWorker {
             rlog_file_size,
             peer_rlog_files,
             sub_compaction_pool,
-            compaction_batch_size,
+            compaction_batch_size.max(1), // by default >= 1, 1 => disable batching
             statistic.clone(),
         );
         let handle = std::thread::Builder::new()

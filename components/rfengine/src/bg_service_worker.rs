@@ -429,8 +429,7 @@ impl BgServiceWorker {
                 }
                 Ok(())
             };
-        let mut batching: Vec<PeerBatch> = vec![];
-        batching.reserve(self.compaction_batch_size);
+        let mut batching: Vec<PeerBatch> = Vec::with_capacity(self.compaction_batch_size);
         for (_, peer_batch) in batch.peers {
             batching.push(peer_batch);
             if batching.len() >= self.compaction_batch_size {
@@ -438,7 +437,7 @@ impl BgServiceWorker {
                 batching = vec![];
             }
         }
-        if batching.len() > 0 {
+        if !batching.is_empty() {
             spawn_batching_subcompaction_task(epoch_id, batching)?;
         }
 
