@@ -1785,6 +1785,7 @@ mod tests {
 
     // Helper to create a ShardMeta with files for testing.
     // files: (id, cf, level, smallest, biggest)
+    #[cfg(any(test, feature = "testexport"))]
     fn make_meta_with_files(files: &[(u64, i32, u32, &[u8], &[u8])]) -> ShardMeta {
         let mut meta = ShardMeta::default();
         for &(id, cf, level, smallest, biggest) in files {
