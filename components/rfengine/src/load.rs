@@ -46,7 +46,7 @@ impl RfEngineCore {
             let (offset, _) = self.load_wal_file(epoch_id, false)?;
             wal_offset = offset;
         }
-        info!("rfengine loads peers and wal finished"; "dur" => ?timer.saturating_elapsed(), "peers" => manifest.peers.len());
+        info!("rfengine loads peers and wal finished"; "duration" => ?timer.saturating_elapsed(), "peers" => manifest.peers.len());
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(epoch_id, wal_offset)?;
         Ok(async_offset)
@@ -165,6 +165,7 @@ impl RfEngineCore {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn load_raft_log_file(
         &mut self,
         peer_id: u64,
@@ -205,6 +206,7 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
 /// compatibility, files without an epoch should also be loaded, unless they
 /// appear before a file that is definitively offloadable (i.e., with `epoch_id
 /// > 0 && epoch_id <= offload_epoch`).
+#[allow(dead_code)]
 pub(crate) fn rlog_files_to_load(
     rlog_files: &VecDeque<PeerFile>,
     offload_epoch: u32,
