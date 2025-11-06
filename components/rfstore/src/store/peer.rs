@@ -1948,6 +1948,7 @@ impl<'a> PreprocessRef<'a> {
             if let Some((existed_file_id, ingest_file_id)) =
                 shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
             {
+                // TODO(hhwyt): Add tests to cover this branch.
                 warn!(
                     "shard meta is overlapped ingest files";
                     "region" => tag,

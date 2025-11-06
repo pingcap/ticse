@@ -1284,9 +1284,6 @@ impl ShardMeta {
             }
         }
 
-        // Failpoint for testing race condition between ingest and compaction
-        fail_point!("ingest_after_level_chosen", |_| WRITE_CF_BOTTOM_LEVEL);
-
         // No overlap found at any level, ingest at the bottom level
         WRITE_CF_BOTTOM_LEVEL
     }
