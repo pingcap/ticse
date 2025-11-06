@@ -2197,6 +2197,19 @@ def RaftPropose() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Raft change_set apply",
+                description="The number of change_set apply",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kvengine_apply_change_set_total",
+                            by_labels=["type"],
+                        ),
+                    ),
+                ],
+            ),
         ]
     )
     layout.row(

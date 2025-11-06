@@ -8,27 +8,6 @@ use prometheus_static_metric::*;
 
 use crate::*;
 
-make_static_metric! {
-    pub label_enum SeekType {
-        seek,
-        next,
-        prev,
-    }
-
-    pub label_enum WriteFlowType {
-        keys,
-        bytes,
-    }
-
-    pub struct SeekDurationVec: Histogram {
-        "type" => SeekType,
-    }
-
-    pub struct WriteFlowVec: Histogram {
-        "type" => WriteFlowType,
-    }
-}
-
 pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
     let kv_all_shard_stats = kv_engine.get_all_shard_stats();
     Engine::update_region_huge_table_bytes_metrics(
@@ -138,7 +117,57 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
     ENGINE_IA_SST_TABLES.set(ia_num_tables as i64);
 }
 
+make_static_metric! {
+    pub label_enum SeekType {
+        seek,
+        next,
+        prev,
+    }
+
+    pub label_enum WriteFlowType {
+        keys,
+        bytes,
+    }
+
+    pub struct SeekDurationVec: Histogram {
+        "type" => SeekType,
+    }
+
+    pub struct WriteFlowVec: Histogram {
+        "type" => WriteFlowType,
+    }
+}
+
+make_auto_flush_static_metric! {
+    pub label_enum ChangeSetType {
+        columnar_compaction,
+        compaction,
+        destroy_range,
+        flush,
+        ingest_files,
+        initial_flush,
+        major_compaction,
+        restore_shard,
+        trim_over_bound,
+        truncate_ts,
+        update_schema_meta,
+        update_vector_index,
+        update_storage_class,
+    }
+    pub struct ChangeSetVec: LocalIntCounter {
+        "type" => ChangeSetType,
+    }
+}
+
 lazy_static! {
+    pub static ref ENGINE_APPLY_CHANGE_SET_VEC: IntCounterVec = register_int_counter_vec!(
+        "kvengine_apply_change_set_total",
+        "Total number of kvengine apply change set.",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_APPLY_CHANGE_SET_COUNTER: ChangeSetVec =
+        auto_flush_from!(ENGINE_APPLY_CHANGE_SET_VEC, ChangeSetVec);
     pub static ref ENGINE_SHARDS: IntGauge = register_int_gauge!(
         "kv_engine_shards_total",
         "Total number of shards in the engine",
