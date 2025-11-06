@@ -239,17 +239,6 @@ fn ingest_sst(
 //       5. Ingest applies in apply thread to L3 with outdated level choice
 //          - Result: Creates overlap if compaction's output overlaps ingest's
 //            range
-//     Why this CAN happen in CSE:
-//       - Compaction can propose to Raft before ingest enters peer_fsm
-//       - Ingest picks level and proposes while compaction is in Raft log but
-//         not yet applied
-//       - Compaction apply (in apply thread) completes after ingest proposes
-//         but before ingest applies
-//       - Ingest then applies with stale level choice, creating potential
-//         overlap
-//       - Overlap detection in ingest's apply will catch and reject this
-//     Note: peer_fsm single-threading does NOT prevent this because
-// compaction's     apply happens in the apply thread, not in peer_fsm
 //   - Scenario 2: Compaction picks inputs → Ingest propose + applies →
 //     Compaction applies. Timeline:
 //       1. Compaction picks input files based on current LSM state
@@ -259,31 +248,22 @@ fn ingest_sst(
 //          outputting to L3
 //          - Result: Compaction's output could overlap with the newly ingested
 //            file
-//     Why this CAN happen in CSE:
-//       - Compaction's pick happens in background worker (outside peer_fsm)
-//       - Before compaction proposes changeset, ingest can enter FSM and
-//         complete
-//       - Compaction then proposes with outdated input selection
-//       - Possible order: Compaction pick → Ingest (pick + propose + apply) →
-//         Compaction propose + apply
 // =============================================================================
 
 // TODO: Add test for Scenario 1 after Raft message filter is implemented.
-// Test Scenario 1: Compaction proposes → Ingest picks level → Compaction
-// applies → Ingest applies (detects overlap).
 //
 // This test requires Raft message filtering to control message delivery timing:
 // 1. Compaction proposes to Raft
-// 2. Filter blocks Raft commit/apply messages for compaction
-// 3. Ingest picks level L3 (sees old state with gap)
+// 2. Filter blocks Raft AppendEntries messages for compaction
+// 3. Ingest picks level L3 (sees old state with gap) + proposes to Raft
 // 4. Unblock compaction → compaction commit -> compaction applies, fills gap at
 //    L3
-// 5. Ingest proposes + applies with stale level → overlap detection triggers
+// 5. Ingest applies → overlap detection triggers
 //
-// Without message filter, we cannot reliably control the timing between Raft
-// propose and apply phases to create this race condition.
+// Without message filter, we cannot reliably control the timing to create this
+// race condition.
 
-/// Test  Scenario 2: Compaction picks inputs before ingest applies.
+/// Test Scenario 2: Compaction picks inputs before ingest applies.
 ///
 /// Setup: Create gap [50, 100) in L3 with files [0, 50) and [100, 150)
 ///
@@ -367,4 +347,15 @@ fn test_ingest_compaction_race_when_ingest_apply_first() {
     // 8. Assert no overlap exists - the detection mechanism should have prevented
     //    it
     check_and_assert_no_overlap(&engine, region_id);
+
+    // 9. Verify meta_committed was called by checking shard.compacting is false If
+    //    meta_committed was NOT called when overlap detected, shard.compacting
+    //    would remain true and block future compactions
+    let is_compacting = engine.is_shard_compacting(region_id);
+    assert_eq!(
+        is_compacting,
+        Some(false),
+        "shard.compacting should be false after rejected compaction, \
+         indicating meta_committed was properly called"
+    );
 }

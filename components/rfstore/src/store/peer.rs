@@ -1984,13 +1984,14 @@ impl<'a> PreprocessRef<'a> {
             if let Some((existed_file_id, output_file_id)) =
                 shard_meta.check_overlap_for_compaction(&cs)
             {
+                rejected = true;
                 warn!(
                     "compaction output overlaps with existing file";
                     "region" => tag,
                     "existed_file_id" => existed_file_id,
                     "output_file_id" => output_file_id,
                 );
-                return Err(Error::CompactionOverlap {
+                err = Some(Error::CompactionOverlap {
                     region_id,
                     existed_file_id,
                     output_file_id,

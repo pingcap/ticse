@@ -655,93 +655,60 @@ impl ShardMeta {
         u64, // existed file id
         u64, // output file id
     )> {
+        // Helper closure to check if output files overlap with existing files
+        let check_overlap = |output_files: &[pb::TableCreate],
+                             files_to_delete: &std::collections::HashSet<u64>|
+         -> Option<(u64, u64)> {
+            for output_file in output_files {
+                for (existed_file_id, existed_file) in self.files.iter().filter(|(id, file)| {
+                    // Skip files being deleted by this compaction
+                    !files_to_delete.contains(id)
+                        && file.get_cf() == output_file.get_cf()
+                        && file.get_level() == output_file.get_level()
+                }) {
+                    if existed_file
+                        .data_bound()
+                        .overlap_bound(output_file.data_bound())
+                    {
+                        return Some((*existed_file_id, output_file.id));
+                    }
+                }
+            }
+            None
+        };
+
         if cs.has_major_compaction() {
-            self.check_overlap_for_major_compaction(cs.get_major_compaction())
+            let major_compaction = cs.get_major_compaction();
+
+            // Empty MajorCompaction (no sstable_change) can happen when manual compaction
+            // is triggered but there are no tables to compact. In this case, the compaction
+            // is still sent through raft to remove the MANUAL_MAJOR_COMPACTION property.
+            // No overlap to check.
+            let Some(sstable_change) = major_compaction.sstable_change.as_ref() else {
+                return None;
+            };
+
+            // Filter out output files that replace input files (normal overlap).
+            // Only check for overlap with OTHER existing files (e.g., newly ingested).
+            let files_to_delete: std::collections::HashSet<u64> = sstable_change
+                .get_table_deletes()
+                .iter()
+                .map(|del| del.get_id())
+                .collect();
+
+            check_overlap(sstable_change.get_table_creates(), &files_to_delete)
         } else if cs.has_compaction() {
-            self.check_overlap_for_non_major_compaction(cs.get_compaction())
+            let compaction = cs.get_compaction();
+
+            // Only need to filter bottom_deletes (files at output level).
+            // top_deletes are at upper level and won't overlap with output files.
+            let files_to_delete: std::collections::HashSet<u64> =
+                compaction.get_bottom_deletes().iter().copied().collect();
+
+            check_overlap(compaction.get_table_creates(), &files_to_delete)
         } else {
             None
         }
-    }
-
-    // Check if major compaction output files would overlap with existing files.
-    //
-    // Returns Some((existed_file_id, output_file_id)) if overlap detected,
-    // None otherwise.
-    fn check_overlap_for_major_compaction(
-        &self,
-        major_compaction: &pb::MajorCompaction,
-    ) -> Option<(
-        u64, // existed file id
-        u64, // output file id
-    )> {
-        // Empty MajorCompaction (no sstable_change) can happen when manual compaction
-        // is triggered but there are no tables to compact. In this case, the compaction
-        // is still sent through raft to remove the MANUAL_MAJOR_COMPACTION property.
-        // No overlap to check.
-        let Some(sstable_change) = major_compaction.sstable_change.as_ref() else {
-            return None;
-        };
-
-        // Filter out output files that replace input files (normal overlap).
-        // Only check for overlap with OTHER existing files (e.g., newly ingested).
-        let files_to_delete: std::collections::HashSet<u64> = sstable_change
-            .get_table_deletes()
-            .iter()
-            .map(|del| del.get_id())
-            .collect();
-
-        for output_file in sstable_change.get_table_creates() {
-            for (existed_file_id, existed_file) in self.files.iter().filter(|(id, file)| {
-                // Skip files being deleted by this compaction
-                !files_to_delete.contains(id)
-                    && file.get_cf() == output_file.get_cf()
-                    && file.get_level() == output_file.get_level()
-            }) {
-                if existed_file
-                    .data_bound()
-                    .overlap_bound(output_file.data_bound())
-                {
-                    return Some((*existed_file_id, output_file.id));
-                }
-            }
-        }
-        None
-    }
-
-    // Check if non-major compaction (L0/L1Plus) output files would overlap with
-    // existing files.
-    //
-    // Returns Some((existed_file_id, output_file_id)) if overlap detected,
-    // None otherwise.
-    fn check_overlap_for_non_major_compaction(
-        &self,
-        compaction: &pb::Compaction,
-    ) -> Option<(
-        u64, // existed file id
-        u64, // output file id
-    )> {
-        // Only need to filter bottom_deletes (files at output level).
-        // top_deletes are at upper level and won't overlap with output files.
-        let files_to_delete: std::collections::HashSet<u64> =
-            compaction.get_bottom_deletes().iter().copied().collect();
-
-        for output_file in compaction.get_table_creates() {
-            for (existed_file_id, existed_file) in self.files.iter().filter(|(id, file)| {
-                // Skip files being deleted by this compaction
-                !files_to_delete.contains(id)
-                    && file.get_cf() == output_file.get_cf()
-                    && file.get_level() == output_file.get_level()
-            }) {
-                if existed_file
-                    .data_bound()
-                    .overlap_bound(output_file.data_bound())
-                {
-                    return Some((*existed_file_id, output_file.id));
-                }
-            }
-        }
-        None
     }
 
     fn apply_flush(&mut self, cs: &pb::ChangeSet) {

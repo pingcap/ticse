@@ -1027,6 +1027,14 @@ impl EngineCore {
         }
     }
 
+    /// Get the compacting status of a shard.
+    /// Returns None if shard not found, otherwise returns the compacting status.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
+        self.get_shard(shard_id)
+            .map(|shard| load_bool(&shard.compacting))
+    }
+
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
     }
