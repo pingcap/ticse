@@ -243,12 +243,13 @@ fn ingest_sst(
 //       - Compaction can propose to Raft before ingest enters peer_fsm
 //       - Ingest picks level and proposes while compaction is in Raft log but
 //         not yet applied
-//       - Compaction apply (in apply thread) completes after ingest proposes but
-//         before ingest applies
-//       - Ingest then applies with stale level choice, creating potential overlap
+//       - Compaction apply (in apply thread) completes after ingest proposes
+//         but before ingest applies
+//       - Ingest then applies with stale level choice, creating potential
+//         overlap
 //       - Overlap detection in ingest's apply will catch and reject this
-//     Note: peer_fsm single-threading does NOT prevent this because compaction's
-//     apply happens in the apply thread, not in peer_fsm
+//     Note: peer_fsm single-threading does NOT prevent this because
+// compaction's     apply happens in the apply thread, not in peer_fsm
 //   - Scenario 2: Compaction picks inputs → Ingest propose + applies →
 //     Compaction applies. Timeline:
 //       1. Compaction picks input files based on current LSM state
