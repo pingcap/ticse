@@ -2183,6 +2183,36 @@ def RaftPropose() -> RowPanel:
         ]
     )
     layout.row(
+        [
+            graph_panel(
+                title="Raft change set proposals per server",
+                description="The number of change set proposals which are made by each TiKV instance",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_proposal_total",
+                            label_selectors=['type=~"change_set"'],
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Raft change set apply per server",
+                description="The number of change set apply which are made by each TiKV instance",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_write_cmd_total",
+                            label_selectors=['type=~"change_set|shard_ingest"'],
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="Propose wait duration",
             heatmap_description="The wait time of each proposal",

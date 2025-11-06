@@ -21,6 +21,8 @@ make_auto_flush_static_metric! {
         delete,
         delete_range,
         ingest_sst,
+        ingest_shard,
+        change_set,
     }
 
     pub label_enum AdminCmdType {
