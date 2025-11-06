@@ -228,23 +228,27 @@ fn ingest_sst(
 // When ingest and compaction race on the same region, there are two
 // theoretical scenarios that could lead to same-level file overlap in the
 // KvEngine LSM-tree:
-//   - Scenario 1: Compaction proposes → Ingest picks level → Compaction applies
-//     → Ingest proposes + applies. Timeline:
+//   - Scenario 1: Compaction proposes → Ingest picks level and proposes →
+//     Compaction applies → Ingest applies. Timeline:
 //       1. Compaction proposes its changeset to Raft (enters Raft log)
-//       2. Before compaction applies, ingest picks target level L3 based on
-//          current LSM state
-//       3. Compaction applies its changeset, merging files and changing L3's
+//       2. Ingest picks target level L3 in peer_fsm based on current LSM state
+//          (compaction not yet applied)
+//       3. Ingest proposes its changeset to Raft (enters Raft log)
+//       4. Compaction applies in apply thread, merging files and changing L3's
 //          structure
-//       4. Ingest proposes + applies to L3 with outdated level choice
+//       5. Ingest applies in apply thread to L3 with outdated level choice
 //          - Result: Creates overlap if compaction's output overlaps ingest's
 //            range
 //     Why this CAN happen in CSE:
-//       - Compaction can propose to Raft before ingest picks its level
-//       - Ingest picks level in peer_fsm based on current metadata snapshot
-//       - Compaction's apply (in apply thread) can complete before ingest
-//         proposes
-//       - Ingest then proposes with stale level, creating potential overlap
+//       - Compaction can propose to Raft before ingest enters peer_fsm
+//       - Ingest picks level and proposes while compaction is in Raft log but
+//         not yet applied
+//       - Compaction apply (in apply thread) completes after ingest proposes but
+//         before ingest applies
+//       - Ingest then applies with stale level choice, creating potential overlap
 //       - Overlap detection in ingest's apply will catch and reject this
+//     Note: peer_fsm single-threading does NOT prevent this because compaction's
+//     apply happens in the apply thread, not in peer_fsm
 //   - Scenario 2: Compaction picks inputs → Ingest propose + applies →
 //     Compaction applies. Timeline:
 //       1. Compaction picks input files based on current LSM state
