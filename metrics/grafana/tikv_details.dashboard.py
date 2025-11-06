@@ -2185,6 +2185,23 @@ def RaftPropose() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Raft write apply",
+                description="The number of write apply",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_write_cmd_total",
+                            by_labels=["type"],
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Raft change set proposals per server",
                 description="The number of change set proposals which are made by each TiKV instance",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),

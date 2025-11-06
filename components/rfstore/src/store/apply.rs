@@ -770,6 +770,7 @@ impl Applier {
             wb.set_property(TERM_KEY, &ctx.exec_log_term.to_le_bytes());
             self.last_property_term = ctx.exec_log_term;
         }
+        inc_apply_custom_log_metric(cl.get_type());
         let timer = Instant::now();
         match cl.get_type() {
             CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
@@ -3031,6 +3032,44 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
     }
     let trimmed_key = &key[..PREFIX_LEN];
     trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+}
+
+fn inc_apply_custom_log_metric(tp: CustomRaftLogType) {
+    match tp {
+        CustomRaftLogType::Prewrite => {
+            PEER_WRITE_CMD_COUNTER.prewrite.inc();
+        }
+        CustomRaftLogType::Commit => {
+            PEER_WRITE_CMD_COUNTER.commit.inc();
+        }
+        CustomRaftLogType::Rollback => {
+            PEER_WRITE_CMD_COUNTER.rollback.inc();
+        }
+        CustomRaftLogType::PessimisticLock => {
+            PEER_WRITE_CMD_COUNTER.pessimistic_lock.inc();
+        }
+        CustomRaftLogType::PessimisticRollback => {
+            PEER_WRITE_CMD_COUNTER.pessimistic_rollback.inc();
+        }
+        CustomRaftLogType::OnePc => {
+            PEER_WRITE_CMD_COUNTER.one_pc.inc();
+        }
+        CustomRaftLogType::EngineMeta => {
+            PEER_WRITE_CMD_COUNTER.engine_meta.inc();
+        }
+        CustomRaftLogType::ResolveLock => {
+            PEER_WRITE_CMD_COUNTER.resolve_lock.inc();
+        }
+        CustomRaftLogType::SwitchMemTable => {
+            PEER_WRITE_CMD_COUNTER.switch_mem_table.inc();
+        }
+        CustomRaftLogType::TriggerTrimOverBound => {
+            PEER_WRITE_CMD_COUNTER.trigger_trim_over_bound.inc();
+        }
+        CustomRaftLogType::TxnFileRef => {
+            PEER_WRITE_CMD_COUNTER.txn_file_ref.inc();
+        }
+    }
 }
 
 #[cfg(test)]

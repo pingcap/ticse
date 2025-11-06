@@ -23,6 +23,17 @@ make_auto_flush_static_metric! {
         ingest_sst,
         ingest_shard,
         change_set,
+        prewrite,
+        commit,
+        rollback,
+        pessimistic_lock,
+        pessimistic_rollback,
+        one_pc,
+        resolve_lock,
+        engine_meta,
+        switch_mem_table,
+        trigger_trim_over_bound,
+        txn_file_ref,
     }
 
     pub label_enum AdminCmdType {
