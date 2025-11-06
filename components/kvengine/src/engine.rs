@@ -1028,7 +1028,8 @@ impl EngineCore {
     }
 
     /// Get the compacting status of a shard.
-    /// Returns None if shard not found, otherwise returns the compacting status.
+    /// Returns None if shard not found, otherwise returns the compacting
+    /// status.
     #[cfg(any(test, feature = "testexport"))]
     pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
         self.get_shard(shard_id)
