@@ -643,6 +643,74 @@ impl ShardMeta {
         None
     }
 
+    // Check if any compaction output files would overlap with existing files.
+    // Handles both major compaction and non-major compaction (L0/L1Plus).
+    //
+    // Returns Some((existed_file_id, output_file_id)) if overlap detected,
+    // None otherwise.
+    pub fn check_overlap_for_compaction(
+        &self,
+        cs: &pb::ChangeSet,
+    ) -> Option<(
+        u64, // existed file id
+        u64, // output file id
+    )> {
+        // Helper closure to check if output files overlap with existing files
+        let check_overlap = |output_files: &[pb::TableCreate],
+                             files_to_delete: &std::collections::HashSet<u64>|
+         -> Option<(u64, u64)> {
+            for output_file in output_files {
+                for (existed_file_id, existed_file) in self.files.iter().filter(|(id, file)| {
+                    // Skip files being deleted by this compaction
+                    !files_to_delete.contains(id)
+                        && file.get_cf() == output_file.get_cf()
+                        && file.get_level() == output_file.get_level()
+                }) {
+                    if existed_file
+                        .data_bound()
+                        .overlap_bound(output_file.data_bound())
+                    {
+                        return Some((*existed_file_id, output_file.id));
+                    }
+                }
+            }
+            None
+        };
+
+        if cs.has_major_compaction() {
+            let major_compaction = cs.get_major_compaction();
+
+            // Empty MajorCompaction (no sstable_change) can happen when manual compaction
+            // is triggered but there are no tables to compact. In this case, the compaction
+            // is still sent through raft to remove the MANUAL_MAJOR_COMPACTION property.
+            // No overlap to check.
+            let Some(sstable_change) = major_compaction.sstable_change.as_ref() else {
+                return None;
+            };
+
+            // Filter out output files that replace input files (normal overlap).
+            // Only check for overlap with OTHER existing files (e.g., newly ingested).
+            let files_to_delete: std::collections::HashSet<u64> = sstable_change
+                .get_table_deletes()
+                .iter()
+                .map(|del| del.get_id())
+                .collect();
+
+            check_overlap(sstable_change.get_table_creates(), &files_to_delete)
+        } else if cs.has_compaction() {
+            let compaction = cs.get_compaction();
+
+            // Only need to filter bottom_deletes (files at output level).
+            // top_deletes are at upper level and won't overlap with output files.
+            let files_to_delete: std::collections::HashSet<u64> =
+                compaction.get_bottom_deletes().iter().copied().collect();
+
+            check_overlap(compaction.get_table_creates(), &files_to_delete)
+        } else {
+            None
+        }
+    }
+
     fn apply_flush(&mut self, cs: &pb::ChangeSet) {
         let flush = cs.get_flush();
         self.apply_properties(flush.get_properties());
@@ -1715,6 +1783,25 @@ mod tests {
 
     use super::*;
 
+    // Helper to create a ShardMeta with files for testing.
+    // files: (id, cf, level, smallest, biggest)
+    #[cfg(any(test, feature = "testexport"))]
+    fn make_meta_with_files(files: &[(u64, i32, u32, &[u8], &[u8])]) -> ShardMeta {
+        let mut meta = ShardMeta::default();
+        for &(id, cf, level, smallest, biggest) in files {
+            let file_meta = FileMeta {
+                cf: cf as i8,
+                level: level as u8,
+                smallest: smallest.to_vec().into(),
+                biggest: biggest.to_vec().into(),
+                file_type: FileType::Sst,
+                ..Default::default()
+            };
+            meta.add_file(id, file_meta);
+        }
+        meta
+    }
+
     #[test]
     fn test_ingest_level() {
         // Test basic single-level scenarios
@@ -2157,5 +2244,245 @@ mod tests {
             let overlap = meta.check_overlap_for_load_data(&ingest_files);
             assert_eq!(overlap, expected, "case {}", idx);
         }
+    }
+
+    #[test]
+    fn test_check_overlap_for_compaction() {
+        use kvenginepb::{
+            ChangeSet, Compaction, MajorCompaction, TableChange, TableCreate, TableDelete,
+        };
+
+        // Helper to create a ChangeSet with MajorCompaction
+        fn make_major_compaction_cs(
+            deletes: &[(u64, u8, u32)],
+            creates: &[(u64, u8, u32, &[u8], &[u8])],
+        ) -> ChangeSet {
+            let mut cs = ChangeSet::new();
+            let mut comp = MajorCompaction::new();
+            let mut table_change = TableChange::new();
+
+            for &(id, cf, level) in deletes {
+                let mut del = TableDelete::new();
+                del.set_id(id);
+                del.set_cf(cf as i32);
+                del.set_level(level);
+                table_change.mut_table_deletes().push(del);
+            }
+
+            for &(id, cf, level, smallest, biggest) in creates {
+                let mut create = TableCreate::new();
+                create.set_id(id);
+                create.set_cf(cf as i32);
+                create.set_level(level);
+                create.set_smallest(smallest.to_vec());
+                create.set_biggest(biggest.to_vec());
+                table_change.mut_table_creates().push(create);
+            }
+
+            comp.set_sstable_change(table_change);
+            cs.set_major_compaction(comp);
+            cs
+        }
+
+        // Helper to create a ChangeSet with non-major Compaction (L0/L1Plus)
+        fn make_non_major_compaction_cs(
+            cf: i32,
+            level: u32,
+            top_deletes: &[u64],
+            bottom_deletes: &[u64],
+            creates: &[(u64, &[u8], &[u8])],
+        ) -> ChangeSet {
+            let mut cs = ChangeSet::new();
+            let mut comp = Compaction::new();
+            comp.set_cf(cf);
+            comp.set_level(level);
+            comp.mut_top_deletes().extend_from_slice(top_deletes);
+            comp.mut_bottom_deletes().extend_from_slice(bottom_deletes);
+
+            for &(id, smallest, biggest) in creates {
+                let mut create = TableCreate::new();
+                create.set_id(id);
+                create.set_cf(cf);
+                create.set_level(level);
+                create.set_smallest(smallest.to_vec());
+                create.set_biggest(biggest.to_vec());
+                comp.mut_table_creates().push(create);
+            }
+
+            cs.set_compaction(comp);
+            cs
+        }
+
+        // ===== Major Compaction Tests =====
+
+        // Major Case 0: No sstable_change - should return None immediately
+        let meta = make_meta_with_files(&[(1, 0, 3, b"key000", b"key049")]);
+        let mut cs_no_change = ChangeSet::new();
+        cs_no_change.set_major_compaction(MajorCompaction::new());
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs_no_change),
+            None,
+            "Major Case 0: Should return None when has_sstable_change is false"
+        );
+
+        // Major Case 1: No overlap when output only overlaps with files being deleted
+        // L3 has: File 1 [0,50), File 2 [100,150)
+        // Compaction: delete [1,2], create File 10 [0,150) on L3
+        // Expected: No overlap (File 10 replaces File 1 and 2, which is normal)
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"), // File 1: [0,50) on L3
+            (2, 0, 3, b"key100", b"key149"), // File 2: [100,150) on L3
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3), (2, 0, 3)],             // delete File 1, 2
+            &[(10, 0, 3, b"key000", b"key149")], // create File 10 [0,150)
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 1: Should not report overlap when output only overlaps with deleted files"
+        );
+
+        // Major Case 2: Detect overlap when output overlaps with a file NOT being
+        // deleted L3 has: File 1 [0,50), File 2 [100,150), File 3 [50,100)
+        // (newly ingested) Compaction: delete [1,2], create File 10 [0,150) on
+        // L3 Expected: Overlap detected between File 10 and File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"), // File 1: [0,50) on L3
+            (2, 0, 3, b"key100", b"key149"), // File 2: [100,150) on L3
+            (3, 0, 3, b"key050", b"key099"), // File 3: [50,100) on L3 (not deleted)
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3), (2, 0, 3)],             // delete File 1, 2 only
+            &[(10, 0, 3, b"key000", b"key149")], // create File 10 [0,150)
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 10)), // File 3 overlaps with File 10
+            "Major Case 2: Should detect overlap with files not being deleted"
+        );
+
+        // Major Case 3: No overlap when files are on different levels
+        // L2 has: File 1 [0,100)
+        // L3 has: File 2 [0,50)
+        // Compaction: delete File 2, create File 10 [0,100) on L3
+        // Expected: No overlap (File 1 is on L2, different from output level L3)
+        let meta = make_meta_with_files(&[
+            (1, 0, 2, b"key000", b"key099"), // File 1 on L2
+            (2, 0, 3, b"key000", b"key049"), // File 2 on L3
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(2, 0, 3)],                        // delete File 2
+            &[(10, 0, 3, b"key000", b"key099")], // create File 10 on L3
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 3: Should not report overlap with files on different levels"
+        );
+
+        // Major Case 4: No overlap when files are on different CFs
+        // CF 0, L3: File 1 [0,50)
+        // CF 1, L3: File 2 [0,100)
+        // Compaction: delete File 1, create File 10 [0,100) on CF 0, L3
+        // Expected: No overlap (File 2 is on different CF)
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"), // CF 0
+            (2, 1, 3, b"key000", b"key099"), // CF 1
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3)],                        // delete File 1 on CF 0
+            &[(10, 0, 3, b"key000", b"key099")], // create File 10 on CF 0
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 4: Should not report overlap with files on different CFs"
+        );
+
+        // Major Case 5: Multiple output files, one has overlap
+        // L3 has: File 1 [0,50), File 2 [100,150), File 3 [200,250)
+        // Compaction: delete [1,2], create File 10 [0,50), File 11 [100,250) on L3
+        // Expected: Overlap between File 11 and File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"),
+            (2, 0, 3, b"key100", b"key149"),
+            (3, 0, 3, b"key200", b"key249"), // Not deleted
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3), (2, 0, 3)],
+            &[
+                (10, 0, 3, b"key000", b"key049"),
+                (11, 0, 3, b"key100", b"key249"), // Overlaps with File 3
+            ],
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 11)),
+            "Major Case 5: Should detect overlap in one of multiple output files"
+        );
+
+        // ===== Non-Major Compaction (L0/L1Plus) Tests =====
+
+        // Non-Major Case 1: No overlap when output only overlaps with files being
+        // deleted L1: File 1 [0,50), L2: File 2 [0,100), File 3 [100,150)
+        // L1Plus (L1→L2): delete [1,2], create File 10 [0,100) on L2
+        // Expected: No overlap (File 10 replaces File 1+2)
+        let meta = make_meta_with_files(&[
+            (1, 0, 1, b"key000", b"key049"),
+            (2, 0, 2, b"key000", b"key099"),
+            (3, 0, 2, b"key100", b"key149"),
+        ]);
+        let cs = make_non_major_compaction_cs(0, 2, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Non-Major Case 1: No overlap when output only overlaps with deleted files"
+        );
+
+        // Non-Major Case 2: Detect overlap with newly ingested file
+        // L1: File 1 [0,50), L2: File 2 [0,50), File 3 [50,100) (ingested)
+        // L1Plus (L1→L2): delete [1,2], create File 10 [0,100) on L2
+        // Expected: Overlap File 10 ∩ File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 1, b"key000", b"key049"),
+            (2, 0, 2, b"key000", b"key049"),
+            (3, 0, 2, b"key050", b"key099"),
+        ]);
+        let cs = make_non_major_compaction_cs(0, 2, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 10)),
+            "Non-Major Case 2: Should detect overlap with ingested file"
+        );
+
+        // Non-Major Case 3: No overlap when files are on different levels
+        let meta = make_meta_with_files(&[
+            (1, 0, 1, b"key000", b"key099"),
+            (2, 0, 2, b"key000", b"key049"),
+            (3, 0, 3, b"key000", b"key099"),
+        ]);
+        let cs = make_non_major_compaction_cs(0, 2, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Non-Major Case 3: No overlap when existing file is on different level"
+        );
+
+        // Non-Major Case 4: L0 compaction with overlap
+        // L0: File 1 [0,100), L1: File 2 [0,50), File 3 [50,100) (ingested)
+        // L0 (L0→L1): delete L0 [1] and L1 [2], create File 10 [0,100) on L1
+        // Expected: Overlap with File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 0, b"key000", b"key099"), // L0
+            (2, 0, 1, b"key000", b"key049"), // L1
+            (3, 0, 1, b"key050", b"key099"), // L1 (ingested)
+        ]);
+        let cs = make_non_major_compaction_cs(0, 1, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 10)),
+            "Non-Major Case 4: Should detect overlap for L0 compaction"
+        );
     }
 }
