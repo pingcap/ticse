@@ -296,6 +296,7 @@ members = [
   "components/tikv_kv",
   "components/tikv_util",
   "components/tipb_helper",
+  "components/trace_event",
   "components/tracker",
   "components/txn_types",
   "fuzz",

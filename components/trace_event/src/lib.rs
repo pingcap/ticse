@@ -138,9 +138,9 @@ pub fn get_global_flight_recorder() -> Option<&'static FlightRecorder> {
 #[cfg(test)]
 mod tests {
     use byteorder::{BigEndian, ByteOrder};
+    use tikv_util::codec::number::NumberEncoder;
 
     use super::*;
-    use crate::codec::number::NumberEncoder;
 
     #[test]
     fn test_global_flight_recorder() {
