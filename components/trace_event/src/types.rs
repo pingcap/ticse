@@ -21,10 +21,25 @@ pub enum Category {
 #[derive(Clone)]
 pub struct EventField {
     name: &'static str,
-    value: Arc<LazyLock<String>>,
+    value: Arc<LazyLock<String, Box<dyn FnOnce() -> String>>>,
 }
 
 impl EventField {
+    pub fn new(name: &'static str, value_fn: impl FnOnce() -> String + 'static) -> Self
+    {
+        EventField {
+            name,
+            value: Arc::new(LazyLock::new(Box::new(value_fn))),
+        }
+    }
+
+    pub fn new_with_string(name: &'static str, value: String) -> Self {
+        EventField {
+            name,
+            value: Arc::new(LazyLock::new(Box::new(|| value))),
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         self.name
     }
@@ -77,7 +92,7 @@ pub struct Event {
 }
 
 impl Event {
-    fn new_no_fields(
+    pub fn new(
         trace_id: TraceId,
         control_flags: ControlFlags,
         category: Category,
