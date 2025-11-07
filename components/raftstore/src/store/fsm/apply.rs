@@ -53,3 +53,27 @@ impl ChangeObserver {
         }
     }
 }
+
+pub mod confchange_cmd_metric {
+    use raft::eraftpb::ConfChangeType;
+
+    use crate::store::metrics::PEER_ADMIN_CMD_COUNTER;
+
+    pub fn inc_all(cct: ConfChangeType) {
+        let metrics = match cct {
+            ConfChangeType::AddNode => &PEER_ADMIN_CMD_COUNTER.add_peer,
+            ConfChangeType::RemoveNode => &PEER_ADMIN_CMD_COUNTER.remove_peer,
+            ConfChangeType::AddLearnerNode => &PEER_ADMIN_CMD_COUNTER.add_learner,
+        };
+        metrics.all.inc();
+    }
+
+    pub fn inc_success(cct: ConfChangeType) {
+        let metrics = match cct {
+            ConfChangeType::AddNode => &PEER_ADMIN_CMD_COUNTER.add_peer,
+            ConfChangeType::RemoveNode => &PEER_ADMIN_CMD_COUNTER.remove_peer,
+            ConfChangeType::AddLearnerNode => &PEER_ADMIN_CMD_COUNTER.add_learner,
+        };
+        metrics.success.inc();
+    }
+}
