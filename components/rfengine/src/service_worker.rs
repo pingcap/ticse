@@ -268,7 +268,7 @@ impl ServiceWorker {
                 error!("{}", msg);
                 callback(Err(Error::Other(msg)));
                 return;
-            } else if epoch_id + 3 < writer.epoch_id {
+            } else if epoch_id + writer.epoch_rotate_len as u32 - 1 < writer.epoch_id {
                 // The epoch_id is too old and has been overwritten.
                 info!(
                     "{}: handle dump: epoch is overwritten: epoch {} writer epoch {}",

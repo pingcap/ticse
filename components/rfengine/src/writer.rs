@@ -507,7 +507,7 @@ impl WalWriter {
     // epoch 2 wal, so we need to make sure epoch 2 is compacted.
     fn safe_to_rotate(&self) -> bool {
         let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
-        compacted_epoch + 4 > self.epoch_id
+        compacted_epoch + self.epoch_rotate_len as u32 > self.epoch_id
     }
 
     // When WAL compact is slow, we should slow down to make the compaction catch
@@ -517,10 +517,10 @@ impl WalWriter {
     // sleep for write_throttle_duration * 4 when compacted_epoch is 1.
     fn need_throttle(&self) -> Option<Duration> {
         let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
-        if self.epoch_id < 4 {
+        if self.epoch_id < self.epoch_rotate_len as u32 {
             return None;
         }
-        match (compacted_epoch + 3).cmp(&self.epoch_id) {
+        match (compacted_epoch + self.epoch_rotate_len as u32 - 1).cmp(&self.epoch_id) {
             cmp::Ordering::Less => Some(self.write_throttle_duration * 4),
             cmp::Ordering::Equal => Some(self.write_throttle_duration),
             cmp::Ordering::Greater => None,
