@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -17,6 +18,7 @@ use engine_traits::ObjectStorage;
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use slog_global::*;
 use tikv_util::{
+    config::ReadableDuration,
     errors::{Context as _, IoError},
     mpsc::{Receiver, Sender},
 };
@@ -29,7 +31,7 @@ use crate::{
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
     wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
     writer::EPOCH_ROTATE_LEN,
-    Error, Result, WalChunkMeta,
+    Error, NotifyOnDrop, Result, WalChunkMeta,
 };
 
 #[derive(Default)]
@@ -65,6 +67,8 @@ pub(crate) struct LightweightBackupConfig {
     pub(crate) rlog_cache_capacity: usize,
     pub(crate) rlog_cache_size_threshold: usize,
     pub(crate) memory_limit: usize,
+
+    pub(crate) flush_chunk_interval: Option<ReadableDuration>,
 }
 
 impl LightweightBackupConfig {
@@ -77,6 +81,7 @@ impl LightweightBackupConfig {
         rlog_cache_capacity: usize,
         rlog_cache_size_threshold: usize,
         memory_limit: usize,
+        flush_chunk_interval: Option<ReadableDuration>,
     ) -> Self {
         Self {
             dir,
@@ -87,6 +92,7 @@ impl LightweightBackupConfig {
             rlog_cache_capacity,
             rlog_cache_size_threshold,
             memory_limit,
+            flush_chunk_interval,
         }
     }
 }
@@ -111,6 +117,7 @@ pub(crate) struct ObjectStorageWorker {
     s3fs: Arc<S3Fs>,
     healthy: Healthy,
     memory_limiter: MemoryLimiter,
+    last_chunk_upload_time: Instant,
 
     statistic: Arc<DfsStatistic>,
     background_uploads: Vec<BackgroundUpload>,
@@ -155,6 +162,7 @@ impl ObjectStorageWorker {
             healthy: dfs_worker_healthy,
             memory_limiter,
             statistic,
+            last_chunk_upload_time: Instant::now(),
             background_uploads: vec![],
         }
     }
@@ -301,13 +309,14 @@ impl ObjectStorageWorker {
                         self.healthy.set_unhealthy(epoch_id, "handle rotate");
                     }
                 }
-                ObjectStorageTask::Flush => {
+                ObjectStorageTask::Flush(notify) => {
                     // Send flush task before close in normal case. If close without flush, we can
                     // construct the case for wal chunk recovery in random test.
                     if !self.buf.is_empty() && self.next_chunk(false).is_err() {
                         self.healthy.set_unhealthy(self.epoch_id, "handle flush");
                     }
                     self.wait_uploads();
+                    drop(notify);
                 }
                 ObjectStorageTask::Close => unreachable!(),
             }
@@ -482,6 +491,12 @@ impl ObjectStorageWorker {
         {
             return true;
         }
+        if let Some(max_dur) = self.config.flush_chunk_interval
+            && !self.buf.is_empty()
+            && self.last_chunk_upload_time.elapsed() > max_dur.0
+        {
+            return true;
+        }
         false
     }
 
@@ -549,6 +564,11 @@ impl ObjectStorageWorker {
     }
 
     fn next_chunk(&mut self, rotate: bool) -> Result<()> {
+        self.last_chunk_upload_time = Instant::now();
+
+        if self.buf.is_empty() {
+            return Ok(());
+        }
         let store_id = self.get_engine_id();
         let file_key = if rotate {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
@@ -723,7 +743,7 @@ impl ChunkHeader {
 pub(crate) enum ObjectStorageTask {
     Sync { epoch_id: u32, file_off: u64 }, // Sync the `epoch_id` wal file to `file_off`.
     Rotate { epoch_id: u32, file_off: u64 }, // Rotate to next epoch.
-    Flush,                                 // Trigger flush the last chunk, mainly for test.
+    Flush(NotifyOnDrop),                   // Trigger flush the last chunk, mainly for test.
     Close,
 }
 
@@ -731,7 +751,7 @@ impl ObjectStorageTask {
     fn epoch_id(&self) -> Option<u32> {
         match self {
             Self::Sync { epoch_id, .. } | Self::Rotate { epoch_id, .. } => Some(*epoch_id),
-            Self::Flush | Self::Close => None,
+            Self::Flush(_) | Self::Close => None,
         }
     }
 }
@@ -850,6 +870,7 @@ mod tests {
                 1024 * 1024,
                 4096,
                 1 << 20,
+                None,
             ),
             1,
             Arc::new(AtomicU64::new(1)),
@@ -899,6 +920,7 @@ mod tests {
                 1024 * 1024,
                 4096,
                 1 << 20,
+                None,
             ),
             1,
             Arc::new(AtomicU64::new(1)),
@@ -936,5 +958,89 @@ mod tests {
         }
 
         random_bytes
+    }
+
+    use std::time::Duration;
+
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::no_interval(
+        None,
+        100,
+        100,
+        1024 * 1024,
+        Some(100),
+        false,
+        "Should not chunk without flush_chunk_interval set"
+    )]
+    #[case::with_interval_before_elapsed(
+        Some(Duration::from_millis(50)),
+        100,
+        100,
+        1024 * 1024,
+        None,
+        false,
+        "Should not chunk immediately after buffer set"
+    )]
+    #[case::with_interval_after_elapsed(
+        Some(Duration::from_millis(50)),
+        100,
+        100,
+        1024 * 1024,
+        Some(60),
+        true,
+        "Should chunk after flush_chunk_interval elapsed"
+    )]
+    fn test_flush_chunk_interval(
+        #[case] flush_interval: Option<Duration>,
+        #[case] buffer_size: usize,
+        #[case] to_read: usize,
+        #[case] target_file_size: usize,
+        #[case] sleep_ms: Option<u64>,
+        #[case] expected_should_chunk: bool,
+        #[case] assertion_msg: &str,
+    ) {
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
+        let dfs_config = kvengine::dfs::DFSConfig::default();
+        let service_worker_epoch = Arc::new(AtomicU32::new(0));
+
+        let mut worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                std::env::temp_dir(),
+                target_file_size,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                dfs_config,
+                1024 * 1024,
+                4096,
+                1 << 20,
+                flush_interval.map(ReadableDuration),
+            ),
+            1,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            rx,
+            tx,
+            service_worker_epoch,
+            Arc::new(DfsStatistic::default()),
+        );
+
+        // Set buffer
+        worker.set_buf(vec![0u8; buffer_size]);
+
+        // Sleep if specified
+        if let Some(ms) = sleep_ms {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+
+        // Assert the result
+        assert_eq!(
+            worker.should_chunk(to_read),
+            expected_should_chunk,
+            "{}",
+            assertion_msg
+        );
     }
 }
