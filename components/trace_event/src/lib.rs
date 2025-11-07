@@ -1,5 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+#![feature(lazy_cell)]
+
+mod types;
+
 use std::{
     collections::VecDeque,
     ptr::null_mut,
@@ -8,38 +12,7 @@ use std::{
 
 use lazy_static::lazy_static;
 use parking_lot::Mutex;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TraceId(Arc<[u8]>);
-
-impl TraceId {
-    /// Checks if the trace ID contains the flag indicating that the relevant
-    /// events need to be output immediately.
-    /// Returns `None` if the trace ID is in an unrecognizable version.
-    pub fn needs_immediately_output(&self) -> Option<bool> {
-        unimplemented!()
-    }
-
-    /// Checks if the trace ID contains the flag that indicates whether the
-    /// events of specific category need to be recorded.
-    pub fn needs_recording(&self, _category: Category) -> Option<bool> {
-        unimplemented!()
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Category {
-    // TODO: Fill the categories
-    Default,
-}
-
-#[derive(Debug, Clone)]
-pub struct Event {
-    trace_id: TraceId,
-    #[allow(dead_code)]
-    category: Category,
-    // TODO: Fill the fields
-}
+use types::*;
 
 /// A very simple ring buffer implemented with mutex and `VecDeque`. Its purpose
 /// is to quickly provide the necessary functionality, and we will need
@@ -72,8 +45,6 @@ impl<T> RingBuffer<T> {
     }
 }
 
-unsafe impl<T: Send> Send for RingBuffer<T> {}
-unsafe impl<T: Send> Sync for RingBuffer<T> {}
 pub struct FlightRecorder {
     buffer: RingBuffer<Event>,
 }
@@ -137,6 +108,8 @@ pub fn get_global_flight_recorder() -> Option<&'static FlightRecorder> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use byteorder::{BigEndian, ByteOrder};
     use tikv_util::codec::number::NumberEncoder;
 
@@ -213,18 +186,21 @@ mod tests {
     fn test_flight_recorder() {
         let r = FlightRecorder::new(5);
         // The actual format is still TBD. This only satisfies the test temporarily.
-        let make_id = |version: u8, ts: u64, rnd: u64, flags: u8| {
+        let make_id = |version: u8, ts: u64, rnd: u64| {
             let mut buffer = vec![];
             buffer.push(version);
             buffer.encode_u64(ts).unwrap();
             buffer.encode_u64(rnd).unwrap();
-            buffer.push(flags);
             TraceId(buffer.into())
         };
 
-        let make_event = |id, category| Event {
-            trace_id: id,
+        let make_event = |id, category, name, control_flags| Event {
             category,
+            name,
+            trace_id: id,
+            control_flags,
+            time: SystemTime::now(),
+            fields: vec![],
         };
 
         let extract_rnd =
@@ -236,6 +212,12 @@ mod tests {
             res
         };
 
+        let collect_names = || {
+            let mut res = vec![];
+            r.for_each_event(|e| res.push(e.name));
+            res
+        };
+
         let count_by_trace_id = |trace_id: &TraceId| {
             let mut count = 0;
             r.for_each_event_by_trace_id(trace_id, |_e| count += 1);
@@ -243,28 +225,52 @@ mod tests {
         };
 
         assert!(collect_rnds().is_empty());
-        assert_eq!(count_by_trace_id(&make_id(1, 100, 1000, 0)), 0);
+        assert_eq!(count_by_trace_id(&make_id(1, 100, 1000)), 0);
 
-        r.record(make_event(make_id(1, 100, 1000, 0), Category::Default));
+        r.record(make_event(
+            make_id(1, 100, 1000),
+            Category::Other,
+            "event1",
+            ControlFlags::default(),
+        ));
         assert_eq!(collect_rnds(), vec![1000]);
+        assert_eq!(collect_names(), vec!["event1"]);
 
-        r.record(make_event(make_id(1, 200, 1001, 0), Category::Default));
+        r.record(make_event(
+            make_id(1, 200, 1001),
+            Category::Other,
+            "event2",
+            ControlFlags::default(),
+        ));
         assert_eq!(collect_rnds(), vec![1000, 1001]);
+        assert_eq!(collect_names(), vec!["event1", "event2"]);
 
-        r.record(make_event(make_id(1, 100, 1000, 0), Category::Default));
+        r.record(make_event(
+            make_id(1, 100, 1000),
+            Category::Other,
+            "event3",
+            ControlFlags::default(),
+        ));
         assert_eq!(collect_rnds(), vec![1000, 1001, 1000]);
+        assert_eq!(collect_names(), vec!["event1", "event2", "event3"]);
 
-        assert_eq!(count_by_trace_id(&make_id(1, 100, 1000, 0)), 2);
-        assert_eq!(count_by_trace_id(&make_id(1, 200, 1001, 0)), 1);
-        assert_eq!(count_by_trace_id(&make_id(1, 100, 1002, 0)), 0);
+        assert_eq!(count_by_trace_id(&make_id(1, 100, 1000)), 2);
+        assert_eq!(count_by_trace_id(&make_id(1, 200, 1001)), 1);
+        assert_eq!(count_by_trace_id(&make_id(1, 100, 1002)), 0);
 
         for i in 0..4 {
             r.record(make_event(
-                make_id(1, 300, 1002 + i as u64, 0),
-                Category::Default,
+                make_id(1, 300, 1002 + i as u64),
+                Category::Other,
+                "event4",
+                ControlFlags::default(),
             ));
         }
 
         assert_eq!(collect_rnds(), vec![1000, 1002, 1003, 1004, 1005]);
+        assert_eq!(
+            collect_names(),
+            vec!["event3", "event4", "event4", "event4", "event4"]
+        );
     }
 }
