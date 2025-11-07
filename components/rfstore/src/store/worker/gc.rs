@@ -183,7 +183,7 @@ impl GcRunner {
             &collect_file_ids.async_sst_file_ids,
             &collect_file_ids.skip_gc_file_ids,
         )?;
-        LOCAL_PENDING_GC_FILES.set(pending_gc_count as i64);
+        LOCAL_PENDING_GC_FILES.set(pending_gc_count);
         Ok(())
     }
 
