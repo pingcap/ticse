@@ -47,7 +47,7 @@ message ChangeSet {
   bool clear_columnar = 26;
   // Used for shard meta persist by diff.
   Snapshot snapshot_diff = 27;
-  FtsL0Update fts_l0_update = 28;
+  FtsUpdate fts_update = 28;
 }
 
 // A set of small changesets of the same peer.
@@ -127,7 +127,9 @@ message Snapshot {
 
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;
-  repeated FtsL0File fts_l0_files = 41;
+  uint64 fts_l0_snap_version = 41;
+  repeated FtsL0Info fts_l0_files = 45;
+  repeated FtsL1Info fts_l1_files = 46;
 }
 
 message L0Create {
@@ -281,16 +283,37 @@ message TableIndexId {
   int64 index_id = 2;
 }
 
-message FtsL0Update {
-  repeated TableIndexId add_indexes = 1;    // Addition - add new indexes to existing configuration
-  repeated FtsL0File add_files = 2;         // Addition - add new FTS L0 files
-}
-
-message FtsL0File {
+message FtsL0Info {
   uint64 id = 1;
   uint32 meta_offset = 2;
 
   bytes smallest = 3;
   bytes biggest = 4;
   uint64 snap_version = 5;
+
+  // Logical partition range covered by this file.
+  bytes smallest_lp_key = 6;
+  bytes largest_lp_key = 7;
+}
+
+message FtsL1Info {
+  uint64 id = 1;
+  uint32 meta_offset = 2;
+
+  // Row key range covered by this file.
+  bytes smallest = 3;
+  bytes biggest = 4;
+
+  // Logical partition range covered by this file.
+  bytes smallest_lp_key = 5;
+  bytes largest_lp_key = 6;
+}
+
+message FtsUpdate {
+  uint64 set_snap_version = 1;                       // Optional watermark update
+  repeated TableIndexId add_tracked_indexes = 2;     // Addition - add new indexes to existing configuration
+  repeated FtsL0Info l0_add_files = 3;               // Addition - add new FTS L0 files
+  repeated uint64 l0_remove_files = 4;               // Removal - remove old FTS L0 files
+  repeated FtsL1Info l1_add_files = 5;               // Addition - add new FTS L1 files
+  repeated uint64 l1_remove_files = 6;               // Removal - remove old FTS L1 files
 }

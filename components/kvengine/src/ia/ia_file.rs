@@ -29,7 +29,7 @@ use crate::{
     new_vector_index_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
-        file::{File, InMemFile, MmapData},
+        file::{File, FileMmapGuard, InMemFile, MmapData},
         search, sstable,
         sstable::SsTable,
         vector_index::VectorIndexFileFooter,
@@ -583,6 +583,11 @@ impl File for IaFile {
 
         let file = segment_handle.into_inner();
         Ok(file.mmap()?.to_aligned())
+    }
+
+    async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, FileMmapGuard)> {
+        let (data, guard) = IaFile::mmap_range(self, offset, length).await?;
+        Ok((data, FileMmapGuard::Ia(guard)))
     }
 
     fn get_remote_segments(

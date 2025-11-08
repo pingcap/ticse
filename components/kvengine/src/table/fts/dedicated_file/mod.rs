@@ -619,11 +619,17 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
 pub struct HBlockAccessor<Pk: PkType> {
     data: Bytes,
     n_pk: u32,
-    // Following fields are slices of data, do not own the data
-    versions: &'static [u64],
-    #[allow(unused)]
-    delete_marks: &'static [u8],
-    pk_common_offsets: &'static [u64],
+
+    /// 'static because comes from `data`.
+    /// MUST NOT expose to outside.
+    unsafe_versions: &'static [u64],
+    /// 'static because comes from `data`.
+    /// MUST NOT expose to outside.
+    unsafe_delete_marks: &'static [u8],
+    /// 'static because comes from `data`.
+    /// MUST NOT expose to outside.
+    unsafe_pk_common_offsets: &'static [u64],
+
     pk_data: Bytes,
 
     _marker: std::marker::PhantomData<Pk>,
@@ -698,8 +704,7 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
 
             let pk_data_size = offsets[n_pk as usize] as usize;
 
-            // Use unsafe extend_lifetime to avoid lifetime issues
-            let offsets_static = unsafe { extend_lifetime(offsets) };
+            let offsets_static = unsafe { crate::util::extend_lifetime(offsets) };
             (offsets_static, pk_data_size)
         } else {
             // For integer PK, no offset array, directly calculate data size
@@ -708,19 +713,15 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
 
         // 8. Read Primary Key Data Bytes (mmap mapped)
         let pk_data = data.try_get_first(pk_data_size)?;
-
-        // Use unsafe extend_lifetime to avoid lifetime issues
-        // This is safe because versions and delete_marks have the same lifetime as
-        // original_data
-        let versions_static = unsafe { extend_lifetime(versions) };
-        let delete_marks_static = unsafe { extend_lifetime(delete_marks) };
+        let versions_static = unsafe { crate::util::extend_lifetime(versions) };
+        let delete_marks_static = unsafe { crate::util::extend_lifetime(delete_marks) };
 
         Ok(Self {
             data: original_data,
             n_pk,
-            versions: versions_static,
-            delete_marks: delete_marks_static,
-            pk_common_offsets,
+            unsafe_versions: versions_static,
+            unsafe_delete_marks: delete_marks_static,
+            unsafe_pk_common_offsets: pk_common_offsets,
             pk_data,
 
             _marker: std::marker::PhantomData,
@@ -752,11 +753,4 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
 
         Ok(())
     }
-}
-
-/// Unsafe function to extend lifetime
-/// This is the same as the implementation in PackedFile, used to handle
-/// lifetime issues
-unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {
-    std::mem::transmute::<&'b T, &'static T>(r)
 }

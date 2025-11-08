@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
+use bytes::Bytes;
 use xorf::Filter;
 
 use super::{DedicatedFile, HBlockAccessor};
@@ -44,32 +45,31 @@ where
             version,
             max_version,
             accessor.n_pk as usize,
-            |i| Ok(accessor.versions[i]),
+            |i| Ok(accessor.unsafe_versions[i]),
             |i| accessor.encoded_pk_at(i),
         )
     }
 }
 
 impl EncodedPkAt<IntPk> for HBlockAccessor<IntPk> {
-    fn encoded_pk_at(&self, i: usize) -> Result<&[u8]> {
+    fn encoded_pk_at(&self, i: usize) -> Result<Bytes> {
         if i >= self.n_pk as usize {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
         let start_offset = i * 8; // Each encoded i64 is exactly 8 bytes
         let end_offset = start_offset + 8;
-        Ok(&self.pk_data[start_offset..end_offset])
+        Ok(self.pk_data.slice(start_offset..end_offset))
     }
 }
 
 impl EncodedPkAt<CommonPk> for HBlockAccessor<CommonPk> {
-    fn encoded_pk_at(&self, i: usize) -> Result<&[u8]> {
+    fn encoded_pk_at(&self, i: usize) -> Result<Bytes> {
         if i >= self.n_pk as usize {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
         // Common PK: use offset array to extract data
-        let start_offset = self.pk_common_offsets[i] as usize;
-        let end_offset = self.pk_common_offsets[i + 1] as usize;
-
+        let start_offset = self.unsafe_pk_common_offsets[i] as usize;
+        let end_offset = self.unsafe_pk_common_offsets[i + 1] as usize;
         if start_offset > end_offset || end_offset > self.pk_data.len() {
             bail!(
                 "Invalid PK offsets: start={}, end={}, pk_data_len={}",
@@ -78,8 +78,7 @@ impl EncodedPkAt<CommonPk> for HBlockAccessor<CommonPk> {
                 self.pk_data.len()
             );
         }
-
-        Ok(&self.pk_data[start_offset..end_offset])
+        Ok(self.pk_data.slice(start_offset..end_offset))
     }
 }
 
@@ -112,7 +111,7 @@ impl<Info, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk>
 where
     HBlockAccessor<Pk>: EncodedPkAt<Pk>,
 {
-    async fn next(&mut self) -> Result<Option<(&[u8], u64, u8)>> {
+    async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>> {
         loop {
             // Check if we need to load a new block
             let need_new_hblock = match &self.current_hblock {
@@ -136,8 +135,8 @@ where
             } else {
                 // Get next item from current block
                 let handle_block = self.current_hblock.as_ref().unwrap();
-                let version = handle_block.versions[self.next_pk];
-                let is_deleted = handle_block.delete_marks[self.next_pk];
+                let version = handle_block.unsafe_versions[self.next_pk];
+                let is_deleted = handle_block.unsafe_delete_marks[self.next_pk];
                 let pk_bytes = handle_block.encoded_pk_at(self.next_pk)?;
 
                 self.next_pk += 1;
@@ -192,7 +191,7 @@ mod tests {
         assert_eq!(is_deleted, 0);
 
         // Decode the PK bytes to verify
-        let decoded_pk = NumberCodec::decode_i64(pk_bytes);
+        let decoded_pk = NumberCodec::decode_i64(pk_bytes.as_ref());
         assert_eq!(decoded_pk, 1);
 
         // Second entry: pk=1, version=50, deleted
@@ -200,7 +199,7 @@ mod tests {
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 50);
         assert_eq!(is_deleted, 1);
-        let decoded_pk = NumberCodec::decode_i64(pk_bytes);
+        let decoded_pk = NumberCodec::decode_i64(pk_bytes.as_ref());
         assert_eq!(decoded_pk, 1);
 
         // Third entry: pk=3, version=200, not deleted
@@ -208,7 +207,7 @@ mod tests {
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 200);
         assert_eq!(is_deleted, 0);
-        let decoded_pk = NumberCodec::decode_i64(pk_bytes);
+        let decoded_pk = NumberCodec::decode_i64(pk_bytes.as_ref());
         assert_eq!(decoded_pk, 3);
 
         // Fourth entry: pk=5, version=300, deleted
@@ -216,7 +215,7 @@ mod tests {
         assert_eq!(pk_bytes.len(), 8);
         assert_eq!(version, 300);
         assert_eq!(is_deleted, 1);
-        let decoded_pk = NumberCodec::decode_i64(pk_bytes);
+        let decoded_pk = NumberCodec::decode_i64(pk_bytes.as_ref());
         assert_eq!(decoded_pk, 5);
 
         // Iterator should be exhausted
@@ -256,25 +255,25 @@ mod tests {
 
         // First entry: pk="key_a", version=100, not deleted
         let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
-        assert_eq!(pk_bytes, b"key_a");
+        assert_eq!(pk_bytes.as_ref(), b"key_a");
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0);
 
         // Second entry: pk="key_a", version=50, deleted
         let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
-        assert_eq!(pk_bytes, b"key_a");
+        assert_eq!(pk_bytes.as_ref(), b"key_a");
         assert_eq!(version, 50);
         assert_eq!(is_deleted, 1);
 
         // Third entry: pk="key_b", version=200, not deleted
         let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
-        assert_eq!(pk_bytes, b"key_b");
+        assert_eq!(pk_bytes.as_ref(), b"key_b");
         assert_eq!(version, 200);
         assert_eq!(is_deleted, 0);
 
         // Fourth entry: pk="key_c", version=300, deleted
         let (pk_bytes, version, is_deleted) = iter.next().await?.unwrap();
-        assert_eq!(pk_bytes, b"key_c");
+        assert_eq!(pk_bytes.as_ref(), b"key_c");
         assert_eq!(version, 300);
         assert_eq!(is_deleted, 1);
 
@@ -316,7 +315,7 @@ mod tests {
 
         while let Some((pk_bytes, version, _is_deleted)) = iter.next().await? {
             // Decode the PK bytes
-            let decoded_pk = NumberCodec::decode_i64(pk_bytes);
+            let decoded_pk = NumberCodec::decode_i64(pk_bytes.as_ref());
 
             // Verify PKs are in ascending order
             assert!(decoded_pk >= last_decoded_pk);

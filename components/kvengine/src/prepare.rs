@@ -170,8 +170,11 @@ impl EngineCore {
                 );
             }
         }
-        for file in cs.get_fts_l0_update().get_add_files() {
+        for file in cs.get_fts_update().get_l0_add_files() {
             ids.insert(file.get_id(), FileMeta::from_fts_l0_file(file));
+        }
+        for file in cs.get_fts_update().get_l1_add_files() {
+            ids.insert(file.get_id(), FileMeta::from_fts_l1_file(file));
         }
 
         let mut encryption_key = encryption_key;
@@ -279,6 +282,9 @@ impl EngineCore {
         }
         for file in snap.get_fts_l0_files() {
             ids.insert(file.id, FileMeta::from_fts_l0_file(file));
+        }
+        for file in snap.get_fts_l1_files() {
+            ids.insert(file.id, FileMeta::from_fts_l1_file(file));
         }
     }
 
@@ -518,7 +524,8 @@ impl EngineCore {
         let mut new_vec_indexes = data.vector_indexes.clone();
         // fts
         let mut new_fts_levels = data.fts_levels.clone();
-        let mut new_fts_files = vec![];
+        let mut new_fts_l0_files = vec![];
+        let mut new_fts_l1_files = vec![];
 
         for (id, tbl) in load_tables.into_iter() {
             match tbl.file_type {
@@ -546,16 +553,24 @@ impl EngineCore {
                     new_vec_indexes.add_index_file(vec_idx_file);
                 }
                 FileType::FtsPackedFile => {
-                    new_fts_files.push(cs.fts_l0_files.get(&id).unwrap().clone());
+                    if let Some(l0_file) = cs.fts_l0_files.get(&id) {
+                        new_fts_l0_files.push(l0_file.clone());
+                    } else if let Some(l1_file) = cs.fts_l1_files.get(&id) {
+                        new_fts_l1_files.push(l1_file.clone());
+                    } else {
+                        panic!("unexpected FTS file id {}", id);
+                    }
                 }
                 FileType::FtsDedicatedFile => {
                     unimplemented!("FTS dedicated files are not handled in prepare yet");
                 }
             }
         }
-
-        if !new_fts_files.is_empty() {
-            new_fts_levels.mut_l0(move |l0| l0.extend(new_fts_files));
+        if !new_fts_l0_files.is_empty() {
+            new_fts_levels.mut_l0(move |l0| l0.extend(new_fts_l0_files));
+        }
+        if !new_fts_l1_files.is_empty() {
+            new_fts_levels.mut_l1(move |l1| l1.extend(new_fts_l1_files));
         }
 
         new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));

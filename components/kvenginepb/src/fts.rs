@@ -1018,6 +1018,257 @@ impl ::protobuf::reflect::ProtobufValue for PackedFilePropBlock {
 }
 
 #[derive(PartialEq,Clone,Default)]
+pub struct PackedFileLpProps {
+    // message fields
+    pub n_pk: u32,
+    pub is_int_handle: bool,
+    pub table_id: i64,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a PackedFileLpProps {
+    fn default() -> &'a PackedFileLpProps {
+        <PackedFileLpProps as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl PackedFileLpProps {
+    pub fn new() -> PackedFileLpProps {
+        ::std::default::Default::default()
+    }
+
+    // uint32 n_pk = 1;
+
+
+    pub fn get_n_pk(&self) -> u32 {
+        self.n_pk
+    }
+    pub fn clear_n_pk(&mut self) {
+        self.n_pk = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_n_pk(&mut self, v: u32) {
+        self.n_pk = v;
+    }
+
+    // bool is_int_handle = 2;
+
+
+    pub fn get_is_int_handle(&self) -> bool {
+        self.is_int_handle
+    }
+    pub fn clear_is_int_handle(&mut self) {
+        self.is_int_handle = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_is_int_handle(&mut self, v: bool) {
+        self.is_int_handle = v;
+    }
+
+    // int64 table_id = 3;
+
+
+    pub fn get_table_id(&self) -> i64 {
+        self.table_id
+    }
+    pub fn clear_table_id(&mut self) {
+        self.table_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_table_id(&mut self, v: i64) {
+        self.table_id = v;
+    }
+}
+
+impl ::protobuf::Message for PackedFileLpProps {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.n_pk = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.is_int_handle = tmp;
+                },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.table_id = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.n_pk != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.n_pk, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.is_int_handle != false {
+            my_size += 2;
+        }
+        if self.table_id != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.table_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.n_pk != 0 {
+            os.write_uint32(1, self.n_pk)?;
+        }
+        if self.is_int_handle != false {
+            os.write_bool(2, self.is_int_handle)?;
+        }
+        if self.table_id != 0 {
+            os.write_int64(3, self.table_id)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> PackedFileLpProps {
+        PackedFileLpProps::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "n_pk",
+                    |m: &PackedFileLpProps| { &m.n_pk },
+                    |m: &mut PackedFileLpProps| { &mut m.n_pk },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "is_int_handle",
+                    |m: &PackedFileLpProps| { &m.is_int_handle },
+                    |m: &mut PackedFileLpProps| { &mut m.is_int_handle },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "table_id",
+                    |m: &PackedFileLpProps| { &m.table_id },
+                    |m: &mut PackedFileLpProps| { &mut m.table_id },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<PackedFileLpProps>(
+                    "PackedFileLpProps",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static PackedFileLpProps {
+        static mut instance: ::protobuf::lazy::Lazy<PackedFileLpProps> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const PackedFileLpProps,
+        };
+        unsafe {
+            instance.get(PackedFileLpProps::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for PackedFileLpProps {
+    fn clear(&mut self) {
+        self.n_pk = 0;
+        self.is_int_handle = false;
+        self.table_id = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for PackedFileLpProps {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.n_pk, "n_pk", buf);
+        ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
+        ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for PackedFileLpProps {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.n_pk, "n_pk", &mut s);
+        ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
+        ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for PackedFileLpProps {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
 pub struct DedFileTFileRange {
     // message fields
     pub offset: u64,
@@ -2449,23 +2700,26 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x1b\n\x11total_index_bytes\x18\x05\x20\x01(\rB\0\x12\x1a\n\x10total_key\
     s_bytes\x18\x06\x20\x01(\rB\0\x12\x16\n\x0csmallest_key\x18\x07\x20\x01(\
     \x0cB\0\x12\x15\n\x0blargest_key\x18\x08\x20\x01(\x0cB\0\x12\x13\n\ttabl\
-    e_ids\x18\t\x20\x03(\x03B\0:\0\"7\n\x11DedFileTFileRange\x12\x10\n\x06of\
-    fset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\
-    \0\"\x80\x03\n\rDedFileTFiles\x12+\n\x04meta\x18\x01\x20\x01(\x0b2\x1b.e\
-    nginepb.DedFileTFileRangeB\0\x12.\n\x07managed\x18\x02\x20\x01(\x0b2\x1b\
-    .enginepb.DedFileTFileRangeB\0\x12+\n\x04term\x18\x03\x20\x01(\x0b2\x1b.\
-    enginepb.DedFileTFileRangeB\0\x12*\n\x03idx\x18\x04\x20\x01(\x0b2\x1b.en\
-    ginepb.DedFileTFileRangeB\0\x12*\n\x03pos\x18\x05\x20\x01(\x0b2\x1b.engi\
-    nepb.DedFileTFileRangeB\0\x12,\n\x05store\x18\x06\x20\x01(\x0b2\x1b.engi\
-    nepb.DedFileTFileRangeB\0\x12+\n\x04fast\x18\x07\x20\x01(\x0b2\x1b.engin\
-    epb.DedFileTFileRangeB\0\x120\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x1b.eng\
-    inepb.DedFileTFileRangeB\0:\0\"G\n\rDedFileIBlock\x12\x1a\n\x10hblock_st\
-    art_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\
-    \x03(\x04B\0:\0\"\xa0\x01\n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\
-    \x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\
-    \x120\n\rtantivy_files\x18\n\x20\x01(\x0b2\x17.enginepb.DedFileTFilesB\0\
-    \x12\x16\n\x0csmallest_key\x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0blargest_\
-    key\x18\x04\x20\x01(\x0cB\0:\0B\0b\x06proto3\
+    e_ids\x18\t\x20\x03(\x03B\0:\0\"R\n\x11PackedFileLpProps\x12\x0e\n\x04n_\
+    pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\
+    \0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0:\0\"7\n\x11DedFileTFile\
+    Range\x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\
+    \x02\x20\x01(\x04B\0:\0\"\x80\x03\n\rDedFileTFiles\x12+\n\x04meta\x18\
+    \x01\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12.\n\x07managed\
+    \x18\x02\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12+\n\x04term\
+    \x18\x03\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12*\n\x03idx\
+    \x18\x04\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12*\n\x03pos\
+    \x18\x05\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12,\n\x05store\
+    \x18\x06\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x12+\n\x04fast\
+    \x18\x07\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x120\n\tfieldno\
+    rm\x18\x08\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0:\0\"G\n\rDedF\
+    ileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\
+    \n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0:\0\"\xa0\x01\n\x10DedFilePr\
+    opBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_ha\
+    ndle\x18\x02\x20\x01(\x08B\0\x120\n\rtantivy_files\x18\n\x20\x01(\x0b2\
+    \x17.enginepb.DedFileTFilesB\0\x12\x16\n\x0csmallest_key\x18\x03\x20\x01\
+    (\x0cB\0\x12\x15\n\x0blargest_key\x18\x04\x20\x01(\x0cB\0:\0B\0b\x06prot\
+    o3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

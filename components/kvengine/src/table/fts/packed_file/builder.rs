@@ -8,7 +8,7 @@ use collections::HashSet;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
+use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use xorf::BinaryFuse8;
 
 use super::PackedFileFooter;
@@ -18,6 +18,7 @@ use crate::{codecutil::next_aligned_offset, table::ChecksumType};
 compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
 
 /// Options for building a `PackedFile`.
+#[derive(Copy, Clone)]
 pub struct PackedFileBuilderOptions {
     /// The target size of data blocks. A block can be larger if a single
     /// logical partition exceeds this size. Defaults to 64 KiB.
@@ -156,11 +157,25 @@ pub struct PackedFileBuilder<W: Write> {
     // For checking order of LP keys
     last_lp_key: Vec<u8>,
 
+    // The current row key for calculating smallest/biggest row keys for the file.
+    current_row_key: Vec<u8>,
+
     // State for the current data block being built
     this_data_block: CurrentDataBlock,
 
     // State for the current logical partition being built
     this_lp: CurrentLp,
+}
+
+/// Summary of the packed file written by [`PackedFileBuilder::finish`].
+#[derive(Debug)]
+pub struct PackedFileBuildSummary {
+    /// Total bytes written to the underlying writer (including footer).
+    pub written_bytes: u64,
+    /// Offset of the metadata section (index block) within the file.
+    pub meta_offset: u32,
+    /// Property block generated for the packed file.
+    pub props: ftspb::PackedFilePropBlock,
 }
 
 impl<W: Write> PackedFileBuilder<W> {
@@ -181,6 +196,7 @@ impl<W: Write> PackedFileBuilder<W> {
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
             last_lp_key: Vec::new(),
+            current_row_key: Vec::new(),
             this_data_block: CurrentDataBlock::default(),
             this_lp: CurrentLp::default(),
         }
@@ -215,16 +231,25 @@ impl<W: Write> PackedFileBuilder<W> {
         Ok(())
     }
 
+    fn update_row_key_bounds(
+        row_key: &[u8],
+        smallest_key: &mut Vec<u8>,
+        biggest_key: &mut Vec<u8>,
+    ) {
+        if smallest_key.is_empty() || row_key < smallest_key.as_slice() {
+            smallest_key.clear();
+            smallest_key.extend_from_slice(row_key);
+        }
+        if biggest_key.is_empty() || row_key > biggest_key.as_slice() {
+            biggest_key.clear();
+            biggest_key.extend_from_slice(row_key);
+        }
+    }
+
     /// Internal helper to add an encoded PK with common logic.
     /// This is called by both add_pk_int and add_pk_common after their
     /// type-specific checks.
-    fn add_pk_encoded(
-        &mut self,
-        pk_encoded: &[u8],
-        row_key: Vec<u8>,
-        version: u64,
-        is_delete: bool,
-    ) -> Result<()> {
+    fn add_pk_encoded_(&mut self, pk_encoded: &[u8], version: u64, is_delete: bool) -> Result<()> {
         // Check ordering constraints using encoded form (BEFORE any state
         // modifications)
         if self.this_lp.pk_count > 0 {
@@ -240,14 +265,6 @@ impl<W: Write> PackedFileBuilder<W> {
         // Update props
         self.props.total_keys += 1;
         self.props.total_keys_bytes += pk_encoded.len() as u32;
-
-        // Track smallest/biggest row keys
-        if self.smallest_key.is_empty() || row_key < self.smallest_key {
-            self.smallest_key = row_key.clone();
-        }
-        if self.biggest_key.is_empty() || row_key > self.biggest_key {
-            self.biggest_key = row_key;
-        }
 
         // Append PK data to the appropriate buffer
         self.this_lp.pk_data.extend_from_slice(pk_encoded);
@@ -286,9 +303,19 @@ impl<W: Write> PackedFileBuilder<W> {
         if !self.this_lp.is_int_pk {
             bail!("Expected int PK, but current LP is set for common PKs.");
         }
+
         let pk_encoded = crate::table::fts::iter::IntPk::encode(pk);
-        let row_key = encode_row_key(self.this_lp.table_id, pk);
-        self.add_pk_encoded(&pk_encoded, row_key, version, is_delete)
+        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
+
+        self.current_row_key.clear();
+        append_row_key(&mut self.current_row_key, self.this_lp.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+
+        Ok(())
     }
 
     /// Adds a primary key to the current logical partition (for common PK).
@@ -302,8 +329,18 @@ impl<W: Write> PackedFileBuilder<W> {
         if pk.is_empty() {
             bail!("Common PK cannot be empty.");
         }
-        let row_key = encode_common_handle_row_key(self.this_lp.table_id, pk);
-        self.add_pk_encoded(pk, row_key, version, is_delete)
+
+        self.add_pk_encoded_(pk, version, is_delete)?;
+
+        self.current_row_key.clear();
+        append_common_handle_row_key(&mut self.current_row_key, self.this_lp.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+
+        Ok(())
     }
 
     /// Sets the Tantivy index data for the current logical partition.
@@ -339,9 +376,14 @@ impl<W: Write> PackedFileBuilder<W> {
         buf.put_u16_le(u16::try_from(lp.lp_key.len())?);
         buf.put_slice(&lp.lp_key);
 
-        // --- PK count and type flag ---
-        buf.put_u32_le(lp.pk_count);
-        buf.put_u8(lp.is_int_pk as u8);
+        // --- Props Protobuf ---
+        let mut props = ftspb::PackedFileLpProps::new();
+        props.set_n_pk(lp.pk_count);
+        props.set_is_int_handle(lp.is_int_pk);
+        props.set_table_id(lp.table_id);
+        let props_data = props.write_to_bytes()?;
+        buf.put_u32_le(u32::try_from(props_data.len())?);
+        buf.put_slice(&props_data);
         Self::write_align_padding(buf, 8);
 
         // --- Versions and Delete Marks ---
@@ -549,10 +591,16 @@ impl<W: Write> PackedFileBuilder<W> {
         Ok(())
     }
 
+    /// Returns the current size of the file being built.
+    /// If there is a LP being built, its size is not included.
+    pub fn written_size(&self) -> u64 {
+        self.offset
+    }
+
     /// Finalizes the build process, writing all remaining buffered data,
     /// metadata blocks, and the footer to the writer. Returns the total
     /// size of the file and the final property.
-    pub fn finish(mut self) -> Result<(u64, ftspb::PackedFilePropBlock)> {
+    pub fn finish(mut self) -> Result<PackedFileBuildSummary> {
         if self.this_lp.is_touched {
             bail!("Must call finish_lp() before finishing the file.");
         }
@@ -627,7 +675,11 @@ impl<W: Write> PackedFileBuilder<W> {
         let n = self.footer.marshal(&mut self.writer)?;
         self.offset += n as u64;
 
-        Ok((self.offset, std::mem::take(&mut self.props)))
+        Ok(PackedFileBuildSummary {
+            written_bytes: self.offset,
+            meta_offset: self.footer.metadata_offset() as u32,
+            props: std::mem::take(&mut self.props),
+        })
     }
 
     /// Appends zero-padding to a buffer to meet an alignment requirement.
