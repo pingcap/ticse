@@ -5,17 +5,16 @@ use std::{
     io::Cursor,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use clara_fts::IndexWriterInMemory;
 use cloud_encryption::EncryptionKey;
-use kvenginepb::fts as ftspb;
 
 use crate::table::{
     columnar::{
         Block, ColumnBuffer, ColumnarFile, ColumnarMergeReader, ColumnarReader, ColumnarTableReader,
     },
-    fts::packed_file::{PackedFileBuilder, PackedFileBuilderOptions},
+    fts::packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
     schema_file::{Schema, SchemaFile},
 };
 
@@ -48,7 +47,7 @@ pub struct ColumnarToFtsL0Opts<'a> {
 /// 5. Returns the serialized FTS L0 file data
 pub async fn columnar_l0_to_fts_l0(
     opts: ColumnarToFtsL0Opts<'_>,
-) -> Result<Option<(Bytes, ftspb::PackedFilePropBlock)>> {
+) -> Result<Option<(Bytes, PackedFileBuildSummary)>> {
     if opts.index_pairs.is_empty() || opts.columnar_files.is_empty() {
         return Ok(None);
     }
@@ -180,11 +179,23 @@ pub async fn columnar_l0_to_fts_l0(
     }
 
     // Finish building the FTS L0 file
-    let (_, props) = builder
+    let summary = builder
         .finish()
         .context("Failed to finish building FTS L0 file")?;
 
-    Ok(Some((Bytes::from(target_buffer), props)))
+    // The builder is fine to build empty files but we should never inject those
+    // into levels. It will break overlap checks in other compactions.
+    if summary.props.total_keys == 0 {
+        return Ok(None);
+    }
+    if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
+        bail!("Unexpected empty smallest/largest row key in the props");
+    }
+    if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
+        bail!("Unexpected empty smallest/largest LP key in the props");
+    }
+
+    Ok(Some((Bytes::from(target_buffer), summary)))
 }
 
 /// Processes a table's data to extract text content from columns with fulltext

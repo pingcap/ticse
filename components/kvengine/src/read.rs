@@ -973,6 +973,8 @@ impl SnapAccessCore {
             vector_indexes.push(index.to_vector_index_pb());
         }
 
+        // TODO (wenxuan): Handle FTS indexes.
+
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
             self.get_tag(),

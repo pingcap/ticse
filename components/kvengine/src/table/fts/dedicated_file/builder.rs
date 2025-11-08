@@ -11,7 +11,7 @@ use bytes::BufMut;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
+use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use xorf::BinaryFuse8;
 
 use super::DedicatedFileFooter;
@@ -129,6 +129,9 @@ pub struct DedicatedFileBuilder<W: Write, Pk: PkType> {
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
 
+    // The current row key for calculating smallest/biggest row keys.
+    current_row_key: Vec<u8>,
+
     // State of the currently building Handle Block
     this_handle_block: CurrentHandleBlock,
 
@@ -166,20 +169,50 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             props,
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
+            current_row_key: Vec::new(),
             this_handle_block: CurrentHandleBlock::default(),
             _marker: std::marker::PhantomData,
         })
     }
 
-    /// Add an encoded PK with version and delete mark.
-    /// This is the common implementation for both IntPk and CommonPk.
-    fn add_encoded_pk(
+    fn update_row_key_bounds(
+        row_key: &[u8],
+        smallest_key: &mut Vec<u8>,
+        biggest_key: &mut Vec<u8>,
+    ) {
+        if smallest_key.is_empty() || row_key < smallest_key.as_slice() {
+            smallest_key.clear();
+            smallest_key.extend_from_slice(row_key);
+        }
+        if biggest_key.is_empty() || row_key > biggest_key.as_slice() {
+            biggest_key.clear();
+            biggest_key.extend_from_slice(row_key);
+        }
+    }
+
+    /// Adds an encoded primary key with the corresponding row key.
+    /// This is useful when the caller already has the encoded PK and row key.
+    pub fn add_pk_encoded(
         &mut self,
         pk_encoded: &[u8],
-        row_key: Vec<u8>,
+        row_key: &[u8],
         version: u64,
         is_delete: bool,
     ) -> Result<()> {
+        if pk_encoded.is_empty() {
+            bail!("PK cannot be empty.");
+        }
+
+        self.add_pk_encoded_(pk_encoded, version, is_delete)?;
+
+        Self::update_row_key_bounds(row_key, &mut self.smallest_key, &mut self.biggest_key);
+
+        Ok(())
+    }
+
+    /// Internal method to add an encoded PK with version and delete mark.
+    /// This is the common implementation for both IntPk and CommonPk.
+    fn add_pk_encoded_(&mut self, pk_encoded: &[u8], version: u64, is_delete: bool) -> Result<()> {
         if pk_encoded.is_empty() {
             bail!("PK cannot be empty.");
         }
@@ -201,14 +234,6 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             self.this_handle_block
                 .start_key
                 .extend_from_slice(pk_encoded);
-        }
-
-        // Track smallest/biggest row keys
-        if self.smallest_key.is_empty() || row_key < self.smallest_key {
-            self.smallest_key = row_key.clone();
-        }
-        if self.biggest_key.is_empty() || row_key > self.biggest_key {
-            self.biggest_key = row_key;
         }
 
         let block = &mut self.this_handle_block;
@@ -454,8 +479,15 @@ impl<W: Write> DedicatedFileBuilder<W, IntPk> {
     /// Add an integer primary key.
     pub fn add_pk(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
         let pk_encoded = IntPk::encode(pk);
-        let row_key = encode_row_key(self.table_id, pk);
-        self.add_encoded_pk(&pk_encoded, row_key, version, is_delete)
+        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
+        self.current_row_key.clear();
+        append_row_key(&mut self.current_row_key, self.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+        Ok(())
     }
 }
 
@@ -465,8 +497,15 @@ impl<W: Write> DedicatedFileBuilder<W, CommonPk> {
         if pk.is_empty() {
             bail!("Common PK cannot be empty.");
         }
-        let row_key = encode_common_handle_row_key(self.table_id, pk);
-        self.add_encoded_pk(pk, row_key, version, is_delete)
+        self.add_pk_encoded_(pk, version, is_delete)?;
+        self.current_row_key.clear();
+        append_common_handle_row_key(&mut self.current_row_key, self.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+        Ok(())
     }
 }
 

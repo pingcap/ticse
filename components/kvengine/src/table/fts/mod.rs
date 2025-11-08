@@ -4,7 +4,8 @@ mod cache;
 mod compact;
 mod dedicated_file;
 mod iter;
-mod layer;
+mod level;
+mod options;
 mod packed_file;
 
 #[cfg(any(test, feature = "testexport"))]
@@ -15,5 +16,6 @@ pub use cache::*;
 pub use compact::*;
 pub use dedicated_file::*;
 pub use iter::*;
-pub use layer::*;
+pub use level::*;
+pub use options::*;
 pub use packed_file::*;

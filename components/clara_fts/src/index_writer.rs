@@ -26,7 +26,7 @@ pub struct TantivyIndexWriter {
 }
 
 impl TantivyIndexWriter {
-    pub fn new(tokenizer_name: &str, dir: Box<dyn tantivy::Directory>) -> Result<Self> {
+    pub fn build_schema(tokenizer_name: &str) -> Result<Schema> {
         let mut schema_builder = Schema::builder();
         let field_body = schema_builder.add_text_field(
             "body",
@@ -44,7 +44,11 @@ impl TantivyIndexWriter {
         if field_body.field_id() != crate::FIELD_BODY.field_id() {
             bail!("Unexpected field id for body");
         }
-        let schema = schema_builder.build();
+        Ok(schema_builder.build())
+    }
+
+    pub fn new(tokenizer_name: &str, dir: Box<dyn tantivy::Directory>) -> Result<Self> {
+        let schema = Self::build_schema(tokenizer_name)?;
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(crate::tokenizer::TOKENIZERS.clone())
             .schema(schema)

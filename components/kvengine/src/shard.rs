@@ -355,6 +355,9 @@ impl Shard {
             for l0_file in snap.get_fts_l0_files() {
                 ids.insert(l0_file.id, FileMeta::from_fts_l0_file(l0_file));
             }
+            for l1_file in snap.get_fts_l1_files() {
+                ids.insert(l1_file.id, FileMeta::from_fts_l1_file(l1_file));
+            }
         }
         ids
     }
@@ -876,9 +879,10 @@ impl Shard {
         data.get_all_vec_idx_files()
     }
 
-    pub fn get_all_fts_files(&self) -> Vec<u64> {
+    #[cfg(feature = "testexport")]
+    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 2] {
         let data = self.get_data();
-        data.get_all_fts_files()
+        data.fts_levels.get_all_file_ids()
     }
 
     #[inline]
@@ -1381,12 +1385,14 @@ impl Shard {
         total_size >= self.opt.vector_index_build_options.delta_size
     }
 
-    /// Get FTS compaction priority for converting columnar L0 files to FTS
-    /// format. This handles both regular incremental updates and schema
-    /// change scenarios.
     fn get_fts_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        let schema_file = data.schema_file.as_ref()?;
+        self.get_fts_add_index_priority(data)
+            .or_else(|| self.get_fts_incremental_update_priority(data))
+            .or_else(|| self.get_fts_l0_compact_priority(data))
+    }
 
+    fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let schema_file = data.schema_file.as_ref()?;
         let mut new_indexes = Vec::new();
         for (&table_id, table_schema) in schema_file.iter_tables() {
             if table_schema.fulltext_indexes.is_empty() {
@@ -1402,12 +1408,17 @@ impl Shard {
 
         // Handle new index addition (highest priority)
         // FtsAddIndex doesn't need columnar files - it just tracks new indexes
-        if !new_indexes.is_empty() {
-            return Some(CompactionPriority::FtsAddIndex { new_indexes });
-        }
 
-        // ===== Below are for incremental updates =====
-        // FtsCreateL0 DOES need columnar files to exist
+        if new_indexes.is_empty() {
+            None
+        } else {
+            Some(CompactionPriority::FtsAddIndex { new_indexes })
+        }
+    }
+
+    fn get_fts_incremental_update_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let schema_file = data.schema_file.as_ref()?;
+
         if data.columnar_table_ids.is_empty() {
             return None;
         }
@@ -1477,6 +1488,20 @@ impl Shard {
             active_tracked_indexes: new_active_indexes,
             snap_version: max_columnar_l0_version,
         })
+    }
+
+    fn get_fts_l0_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let levels = &data.fts_levels;
+        if levels.l0().is_empty() {
+            return None;
+        }
+
+        let total_size: u64 = levels.l0().iter().map(|file| file.file().size()).sum();
+        let build_opts = &self.opt.fts_build_options;
+        if levels.l0().len() < build_opts.max_l0_files && total_size < build_opts.max_l0_sizes.0 {
+            return None;
+        }
+        Some(CompactionPriority::FtsCompactL0)
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -2250,10 +2275,6 @@ impl ShardDataCore {
             }
         }
         vec_idx_file_ids
-    }
-
-    pub(crate) fn get_all_fts_files(&self) -> Vec<u64> {
-        self.fts_levels.get_all_l0_file_ids()
     }
 
     #[inline]

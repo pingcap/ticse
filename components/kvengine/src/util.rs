@@ -410,6 +410,14 @@ impl TxnFileLocks {
     }
 }
 
+/// Unsafe function to extend lifetime
+/// # Safety
+/// Usually you should only use this for creating self-referencing structs, that
+/// bound the actual lifetime to self.
+pub unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {
+    std::mem::transmute::<&'b T, &'static T>(r)
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::sync::Mutex;

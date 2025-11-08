@@ -568,8 +568,7 @@ impl Engine {
                 );
             }
             let mut fts_levels = old_data.fts_levels.clone();
-            // TODO: Add FTS L0 file merging logic here similar to vector indexes when
-            // needed
+            // TODO (wenxuan): Handle FTS indexes.
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;
             let mut schema_file = old_data.schema_file.clone();

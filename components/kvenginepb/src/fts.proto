@@ -58,6 +58,16 @@ message PackedFilePropBlock {
   // Used for efficient table filtering - O(log n) lookup
   repeated int64 table_ids = 9;
 }
+
+// Properties for a single logical partition entry within a PackedFile
+message PackedFileLpProps {
+  // Number of primary keys (includes multi-version)
+  uint32 n_pk = 1;
+  // Whether the primary key is of integer type (int handle)
+  bool is_int_handle = 2;
+  // Table ID that this logical partition belongs to
+  int64 table_id = 3;
+}
 // ----------------- PackedFile -----------------
 
 // ----------------- DedicatedFile -----------------
