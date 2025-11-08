@@ -17,7 +17,17 @@ use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 
-use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
+use crate::{
+    error::IoContext,
+    ia::{ia_file::IaMmapSource, types::FileSegmentIdent},
+    table::table,
+};
+
+#[derive(Clone)]
+pub enum FileMmapGuard {
+    None,
+    Ia(IaMmapSource),
+}
 
 #[async_trait::async_trait]
 pub trait File: std::any::Any + Sync + Send {
@@ -87,6 +97,9 @@ pub trait File: std::any::Any + Sync + Send {
         unimplemented!()
     }
 
+    async fn mmap_range(&self, offset: u64, length: usize)
+    -> table::Result<(Bytes, FileMmapGuard)>;
+
     /// `get_remote_segments` returns the remote segments of the file. Used for
     /// prefetching. Available for IA files only.
     fn get_remote_segments(
@@ -150,7 +163,7 @@ pub struct LocalFile {
     id: u64,
     size: u64,
     path: PathBuf,
-    mmap: Mutex<Option<Arc<Mmap>>>,
+    mmap_bytes: Mutex<Option<Bytes>>,
     fd_cache: FdCache,
 }
 
@@ -180,7 +193,7 @@ impl LocalFile {
             id,
             size: meta.size(),
             path,
-            mmap: Mutex::new(None),
+            mmap_bytes: Mutex::new(None),
             fd_cache,
         };
         Ok(local_file)
@@ -194,7 +207,7 @@ impl LocalFile {
             id,
             size: meta.size(),
             path,
-            mmap: Mutex::new(None),
+            mmap_bytes: Mutex::new(None),
             fd_cache,
         };
         Ok(local_file)
@@ -203,8 +216,21 @@ impl LocalFile {
     fn get_file(&self) -> table::Result<Arc<std::fs::File>> {
         self.fd_cache.get(self.id, self.path.as_path())
     }
+
+    fn mmap_cached(&self) -> table::Result<Bytes> {
+        let mut guard = self.mmap_bytes.lock().unwrap();
+        if let Some(bytes) = guard.as_ref() {
+            return Ok(bytes.clone());
+        }
+        let fd = self.get_file()?;
+        let mmap = unsafe { Mmap::map(&fd).table_ctx(self.id(), "local.mmap")? };
+        let bytes = Bytes::from_owner(mmap);
+        *guard = Some(bytes.clone());
+        Ok(bytes)
+    }
 }
 
+#[async_trait::async_trait]
 impl File for LocalFile {
     fn id(&self) -> u64 {
         self.id
@@ -234,20 +260,34 @@ impl File for LocalFile {
     }
 
     fn mmap(&self) -> table::Result<MmapData> {
-        let mut guard = self.mmap.lock().unwrap();
-        if guard.is_none() {
-            let fd = self.get_file()?;
-            let mmap = unsafe { Mmap::map(&fd).table_ctx(self.id(), "local.mmap")? };
-            *guard = Some(Arc::new(mmap));
-        }
-        let mmap = guard.as_ref().unwrap().clone();
-        Ok(MmapData::Local(mmap))
+        let bytes = self.mmap_cached()?;
+        Ok(MmapData::InMem(bytes))
     }
 
     fn mmap2(&self) -> table::Result<Bytes> {
-        let fd = self.get_file()?;
-        let mmap = unsafe { Mmap::map(&fd).table_ctx(self.id(), "local.mmap2")? };
-        Ok(Bytes::from_owner(mmap))
+        self.mmap_cached()
+    }
+
+    async fn mmap_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> table::Result<(Bytes, FileMmapGuard)> {
+        if offset
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size)
+        {
+            return Err(table::Error::InvalidFileSize);
+        }
+
+        if length == 0 {
+            return Ok((Bytes::new(), FileMmapGuard::None));
+        }
+
+        let bytes = self.mmap_cached()?;
+        let slice = bytes.slice(offset as usize..offset as usize + length);
+
+        Ok((slice, FileMmapGuard::None))
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -362,6 +402,26 @@ impl File for InMemFile {
 
     fn mmap2(&self) -> table::Result<Bytes> {
         Ok(self.data.clone())
+    }
+
+    async fn mmap_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> table::Result<(Bytes, FileMmapGuard)> {
+        if offset
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size)
+        {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let data = if length == 0 {
+            Bytes::new()
+        } else {
+            let off_usize = offset as usize;
+            self.data.slice(off_usize..off_usize + length)
+        };
+        Ok((data, FileMmapGuard::None))
     }
 
     fn storage_class(&self) -> StorageClass {

@@ -17,7 +17,7 @@ use crate::table::{
         ColumnarFile,
     },
     file::InMemFile,
-    fts::{lp_key, EPackedFileLp, IntPk, PackedFile, PkReader},
+    fts::{lp_key, IntPk, PackedFile, PkReader},
     schema_file::{build_schema_file, Schema, SchemaBufBuilder, SchemaFile},
 };
 
@@ -80,7 +80,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     let file_data = columnar_l0_to_fts_l0(opts).await?;
     assert!(file_data.is_some(), "Should generate FTS data");
 
-    let (file_bytes, _props) = file_data.unwrap();
+    let (file_bytes, _summary) = file_data.unwrap();
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     // Test logical partition structure
@@ -105,11 +105,9 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 
     // Enhanced tests: Test IndexReader and search functionality
     // Extract the Int variant from the enum
-    let lp = match lp.unwrap() {
-        EPackedFileLp::Int(lp) => lp,
-        _ => panic!("Expected Int PK variant"),
-    };
-    assert!(lp.n_keys() > 0, "Should have documents");
+    let lp = lp.unwrap();
+    let lp = lp.as_int_lp().unwrap();
+    assert!(lp.props().get_n_pk() > 0, "Should have documents");
 
     // Test Tantivy index reading and searching
     let index_data = lp.tantivy_index_data();
@@ -263,7 +261,7 @@ async fn test_multiple_columnar_tables() -> Result<()> {
         "Should generate FTS data for multiple tables"
     );
 
-    let (file_bytes, _props) = file_data.unwrap();
+    let (file_bytes, _summary) = file_data.unwrap();
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     // Test both logical partitions exist
@@ -297,16 +295,18 @@ async fn test_multiple_columnar_tables() -> Result<()> {
 
     // Test documents exist in both partitions
     // Extract Int variants
-    let lp_1 = match lp_1.unwrap() {
-        EPackedFileLp::Int(lp) => lp,
-        _ => panic!("Expected Int PK variant for table 200"),
-    };
-    let lp_2 = match lp_2.unwrap() {
-        EPackedFileLp::Int(lp) => lp,
-        _ => panic!("Expected Int PK variant for table 300"),
-    };
-    assert!(lp_1.n_keys() > 0, "Table 200 should have documents");
-    assert!(lp_2.n_keys() > 0, "Table 300 should have documents");
+    let lp_1 = lp_1.unwrap();
+    let lp_1 = lp_1.as_int_lp().unwrap();
+    let lp_2 = lp_2.unwrap();
+    let lp_2 = lp_2.as_int_lp().unwrap();
+    assert!(
+        lp_1.props().get_n_pk() > 0,
+        "Table 200 should have documents"
+    );
+    assert!(
+        lp_2.props().get_n_pk() > 0,
+        "Table 300 should have documents"
+    );
 
     Ok(())
 }
@@ -358,7 +358,7 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
         "Should generate FTS data for multiple indexes"
     );
 
-    let (file_bytes, _props) = file_data.unwrap();
+    let (file_bytes, _summary) = file_data.unwrap();
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     // Test both logical partitions exist for the same table but different indexes
@@ -386,19 +386,21 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
     // Both indexes should have the same documents (since they index the same
     // column)
     // Extract Int variants
-    let lp_index_1 = match lp_index_1.unwrap() {
-        EPackedFileLp::Int(lp) => lp,
-        _ => panic!("Expected Int PK variant for index 1"),
-    };
-    let lp_index_3 = match lp_index_3.unwrap() {
-        EPackedFileLp::Int(lp) => lp,
-        _ => panic!("Expected Int PK variant for index 3"),
-    };
-    assert!(lp_index_1.n_keys() > 0, "Index 1 should have documents");
-    assert!(lp_index_3.n_keys() > 0, "Index 3 should have documents");
+    let lp_index_1 = lp_index_1.unwrap();
+    let lp_index_1 = lp_index_1.as_int_lp().unwrap();
+    let lp_index_3 = lp_index_3.unwrap();
+    let lp_index_3 = lp_index_3.as_int_lp().unwrap();
+    assert!(
+        lp_index_1.props().get_n_pk() > 0,
+        "Index 1 should have documents"
+    );
+    assert!(
+        lp_index_3.props().get_n_pk() > 0,
+        "Index 3 should have documents"
+    );
     assert_eq!(
-        lp_index_1.n_keys(),
-        lp_index_3.n_keys(),
+        lp_index_1.props().get_n_pk(),
+        lp_index_3.props().get_n_pk(),
         "Both indexes should have the same number of documents"
     );
 
@@ -463,22 +465,23 @@ async fn test_multiple_columnar_files() -> Result<()> {
         "Should generate FTS data from multiple files"
     );
 
-    let (file_bytes, _props) = file_data.unwrap();
+    let (file_bytes, _summary) = file_data.unwrap();
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     let lp = packed_file.get_logical_partition(&lp_key(500, 1)).await?;
     assert!(lp.is_some(), "Should find logical partition");
 
     // Extract Int variant
-    let lp = match lp.unwrap() {
-        EPackedFileLp::Int(lp) => lp,
-        _ => panic!("Expected Int PK variant"),
-    };
+    let lp = lp.unwrap();
+    let lp = lp.as_int_lp().unwrap();
 
     // Should have documents from all files, with proper MVCC handling
     // The exact number depends on how the merge handles overlapping handles with
     // different versions
-    assert!(lp.n_keys() > 0, "Should have documents from merged files");
+    assert!(
+        lp.props().get_n_pk() > 0,
+        "Should have documents from merged files"
+    );
 
     // Test MVCC with different versions
     let index_data = lp.tantivy_index_data();
@@ -623,7 +626,7 @@ async fn test_index_id_filtering() -> Result<()> {
     let file_data = columnar_l0_to_fts_l0(opts).await?;
     assert!(file_data.is_some(), "Should generate FTS data for index 2");
 
-    let (file_bytes, _props) = file_data.unwrap();
+    let (file_bytes, _summary) = file_data.unwrap();
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     // Verify: ONLY index_id=2 should exist, others should NOT
@@ -646,11 +649,9 @@ async fn test_index_id_filtering() -> Result<()> {
 
     // Verify the built index actually works
     // Extract Int variant
-    let lp_2 = match lp_index_2.unwrap() {
-        EPackedFileLp::Int(lp) => lp,
-        _ => panic!("Expected Int PK variant for index 2"),
-    };
-    assert!(lp_2.n_keys() > 0, "Index 2 should have documents");
+    let lp_2 = lp_index_2.unwrap();
+    let lp_2 = lp_2.as_int_lp().unwrap();
+    assert!(lp_2.props().get_n_pk() > 0, "Index 2 should have documents");
 
     // Verify search works on index 2
     let index_data = lp_2.tantivy_index_data();

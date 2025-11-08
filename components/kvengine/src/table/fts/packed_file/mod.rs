@@ -15,9 +15,8 @@ use xorf::{BinaryFuse8, Filter};
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::{next_aligned_offset, BytesExt},
-    ia::ia_file::{IaFile, IaMmapSource},
     table::{
-        file::{File, TtlCache},
+        file::{File, FileMmapGuard, TtlCache},
         ChecksumType,
     },
 };
@@ -200,7 +199,7 @@ pub struct PackedFile<Info>(Arc<PackedFileCore<Info>>);
 
 /// Core implementation of PackedFile
 struct PackedFileCore<Info> {
-    file: Arc<IaFile>,
+    file: Arc<dyn File>,
 
     index_block: TtlCache<ftspb::PackedFileIndexBlock>,
     lp_filter: TtlCache<BinaryFuse8>,
@@ -212,15 +211,16 @@ struct PackedFileCore<Info> {
 }
 
 impl PackedFile<()> {
-    /// Create a new PackedFile from a remote file.
-    pub fn new(file: Arc<IaFile>) -> Result<PackedFile<()>> {
+    /// Create a new PackedFile from a file handle.
+    pub fn new(file: Arc<dyn File>) -> Result<PackedFile<()>> {
         PackedFile::<()>::new_with_info(file, ())
     }
 
-    /// Calculate IA segment offsets for an FTS packed file based on data
-    /// blocks. This function reads the index block and calculates segment
-    /// boundaries based on the standard IA segment size
-    pub fn generate_ia_segment_boundaries(file: &IaFile, segment_size: u64) -> Result<Vec<u64>> {
+    /// Calculate segment offsets for an FTS packed file based on data blocks.
+    /// This function reads the index block and calculates segment boundaries
+    /// based on the standard segment size. It is primarily used when preparing
+    /// IA metadata.
+    pub fn generate_ia_segment_boundaries(file: &dyn File, segment_size: u64) -> Result<Vec<u64>> {
         let footer = Self::load_footer(file)?;
         let index_block = Self::load_index_block(file, &footer)?;
 
@@ -252,7 +252,7 @@ impl PackedFile<()> {
     }
 
     /// Load the footer from the packed file.
-    fn load_footer(file: &IaFile) -> Result<PackedFileFooter> {
+    fn load_footer(file: &dyn File) -> Result<PackedFileFooter> {
         let footer_data = file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?;
         let footer = PackedFileFooter::unmarshal(footer_data.as_ref())?;
         Self::verify_meta_checksum(file, &footer)?;
@@ -260,7 +260,10 @@ impl PackedFile<()> {
     }
 
     /// Load the properties block from the packed file.
-    fn load_props(file: &IaFile, footer: &PackedFileFooter) -> Result<ftspb::PackedFilePropBlock> {
+    fn load_props(
+        file: &dyn File,
+        footer: &PackedFileFooter,
+    ) -> Result<ftspb::PackedFilePropBlock> {
         let prop_offset = footer.prop_offset as u64;
         let prop_len = file
             .size()
@@ -281,13 +284,20 @@ impl PackedFile<()> {
     }
 
     /// Verify the metadata checksum for the packed file.
-    fn verify_meta_checksum(file: &IaFile, footer: &PackedFileFooter) -> Result<()> {
+    fn verify_meta_checksum(file: &dyn File, footer: &PackedFileFooter) -> Result<()> {
         let offset = footer.metadata_offset();
-        // The size should be the metadata size minus the footer size
-        // file.size() = table_meta_off + meta_size, so meta_size = file.size() -
-        // table_meta_off
-        let meta_size = file.size() - file.table_meta_off;
-        let size = meta_size as usize - FTS_PACKED_FILE_FOOTER_SIZE;
+        let file_size = file.size();
+        if file_size < offset + FTS_PACKED_FILE_FOOTER_SIZE as u64 {
+            bail!(
+                "PackedFile size {} smaller than metadata offset {}",
+                file_size,
+                offset
+            );
+        }
+        let meta_size = (file_size - offset) as usize;
+        let size = meta_size
+            .checked_sub(FTS_PACKED_FILE_FOOTER_SIZE)
+            .ok_or_else(|| anyhow!("metadata section too small for footer"))?;
         let rest_meta_data = file.read_table_meta(offset, size)?;
         let checksum_actual = footer.checksum_type.checksum(&rest_meta_data);
         if checksum_actual != footer.checksum_other_meta {
@@ -303,7 +313,7 @@ impl PackedFile<()> {
 
     /// Load the index block from the packed file.
     fn load_index_block(
-        file: &IaFile,
+        file: &dyn File,
         footer: &PackedFileFooter,
     ) -> Result<ftspb::PackedFileIndexBlock> {
         let offset = footer.index_block_offset as u64;
@@ -328,7 +338,7 @@ impl PackedFile<()> {
     }
 
     /// Load the LP filter block from the packed file.
-    fn load_lp_filter(file: &IaFile, footer: &PackedFileFooter) -> Result<BinaryFuse8> {
+    fn load_lp_filter(file: &dyn File, footer: &PackedFileFooter) -> Result<BinaryFuse8> {
         let offset = footer.lp_filter_block_offset as u64;
         let length = footer.prop_offset - footer.lp_filter_block_offset;
         let data = file.read_table_meta(offset, length as usize)?;
@@ -342,7 +352,7 @@ impl PackedFile<()> {
 impl<Info: Debug> Debug for PackedFile<Info> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackedFile")
-            .field("file", &self.0.file)
+            .field("file_id", &self.0.file.id())
             .field("props", &self.0.props)
             .field("info", &self.0.additional_info)
             .finish()
@@ -350,15 +360,7 @@ impl<Info: Debug> Debug for PackedFile<Info> {
 }
 
 impl<Info> PackedFile<Info> {
-    pub fn new_with_info(file: Arc<IaFile>, additional_info: Info) -> Result<PackedFile<Info>> {
-        if file.is_sync() {
-            // Currently local file is not supported.
-            bail!(
-                "FtsPackedFile can be only accessed via IaFile, got {:?}",
-                file.path()
-            );
-        }
-
+    pub fn new_with_info(file: Arc<dyn File>, additional_info: Info) -> Result<PackedFile<Info>> {
         let footer = PackedFile::load_footer(file.as_ref())?;
         let props = PackedFile::load_props(file.as_ref(), &footer)?;
         Ok(Self(Arc::new(PackedFileCore::<_> {
@@ -383,13 +385,18 @@ impl<Info> PackedFile<Info> {
         self.0.file.id()
     }
 
+    /// Access the underlying file handle.
+    pub fn file(&self) -> &Arc<dyn File> {
+        &self.0.file
+    }
+
     /// Get or load the index block.
     /// Index block can be used to quickly find which data block contains the
     /// given logical partition key.
     fn get_index_block(&self) -> Result<Arc<ftspb::PackedFileIndexBlock>> {
         self.0
             .index_block
-            .get(|| PackedFile::load_index_block(&self.0.file, &self.0.footer))
+            .get(|| PackedFile::load_index_block(self.0.file.as_ref(), &self.0.footer))
     }
 
     /// Get or load the LogicalPartition filter.
@@ -398,7 +405,7 @@ impl<Info> PackedFile<Info> {
     fn get_lp_filter(&self) -> Result<Arc<BinaryFuse8>> {
         self.0
             .lp_filter
-            .get(|| PackedFile::load_lp_filter(&self.0.file, &self.0.footer))
+            .get(|| PackedFile::load_lp_filter(self.0.file.as_ref(), &self.0.footer))
     }
 
     /// Returns the property block.
@@ -418,6 +425,45 @@ impl<Info> PackedFile<Info> {
         self.props().table_ids.binary_search(&table_id).is_ok()
     }
 
+    /// Loads a data block at the given index, with checksum verification.
+    /// The loaded block is mmap'd and checksummed on first access.
+    async fn load_data_block_at(
+        &self,
+        data_block_idx: usize,
+        index_block: &ftspb::PackedFileIndexBlock,
+    ) -> Result<PackedFileDataBlockAccessor> {
+        let data_block_offset = index_block.data_block_offsets[data_block_idx];
+        let data_block_len = index_block.data_block_offsets[data_block_idx + 1] - data_block_offset;
+
+        // TODO: Avoid repeat mmap when segment is already mapped.
+        let (data, guard) = self
+            .0
+            .file
+            .mmap_range(data_block_offset as u64, data_block_len as usize)
+            .await?;
+
+        let data_block = PackedFileDataBlockAccessor::new(data, guard)?;
+
+        // Verify checksum if not already checked
+        let need_checksum = {
+            let data_block_checked = self.0.data_block_checked.read().unwrap();
+            data_block_checked.is_empty() || !data_block_checked[data_block_idx]
+        };
+        if need_checksum {
+            let checksum_type = ChecksumType::from(self.0.footer.checksum_type as u8);
+            data_block.verify_checksum(checksum_type)?;
+            {
+                let mut data_block_checked = self.0.data_block_checked.write().unwrap();
+                if data_block_checked.is_empty() {
+                    data_block_checked.resize(index_block.data_block_offsets.len(), false);
+                }
+                data_block_checked[data_block_idx] = true;
+            }
+        }
+
+        Ok(data_block)
+    }
+
     /// Get a logical partition for future access.
     /// Note: This function will download the data block if it is not in IA.
     pub async fn get_logical_partition(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
@@ -435,35 +481,9 @@ impl<Info> PackedFile<Info> {
             None => return Ok(None),
         };
 
-        // Retrieve the data of data block.
-        let data_block_offset = index_block.data_block_offsets[data_block_idx];
-        let data_block_len = index_block.data_block_offsets[data_block_idx + 1] - data_block_offset;
-
-        // TODO: Avoid repeat mmap when segment is already mapped.
-        let (data, guard) = self
-            .0
-            .file
-            .mmap_range(data_block_offset as u64, data_block_len as usize)
+        let data_block = self
+            .load_data_block_at(data_block_idx, &index_block)
             .await?;
-
-        let data_block = PackedFileDataBlockAccessor::new(data, guard)?;
-
-        let need_checksum = {
-            let data_block_checked = self.0.data_block_checked.read().unwrap();
-            data_block_checked.is_empty() || !data_block_checked[data_block_idx]
-        };
-        if need_checksum {
-            let checksum_type = ChecksumType::from(self.0.footer.checksum_type as u8);
-            data_block.verify_checksum(checksum_type)?;
-            {
-                let mut data_block_checked = self.0.data_block_checked.write().unwrap();
-                if data_block_checked.is_empty() {
-                    data_block_checked.resize(index_block.data_block_offsets.len(), false);
-                }
-                data_block_checked[data_block_idx] = true;
-            }
-        }
-
         data_block.find_lp(lp_key)
     }
 
@@ -509,20 +529,20 @@ impl<Info> PackedFile<Info> {
 /// u32    Checksum (start from 0 byte including paddings)
 struct PackedFileDataBlockAccessor {
     data_block: Bytes,
-    source_guard: IaMmapSource,
+    source_guard: FileMmapGuard,
 
     /// It contains n_entries+1 elements, where the last element is the end
     /// offset.
     ///
-    /// 'static because comes from `entries_data`.
+    /// 'static because comes from `data_block`.
     /// MUST NOT expose to outside.
-    offsets: &'static [u32],
+    unsafe_offsets: &'static [u32],
     n_entries: u32,
     checksum: u32,
 }
 
 impl PackedFileDataBlockAccessor {
-    fn new(mut data_block: Bytes, source_guard: IaMmapSource) -> Result<Self> {
+    fn new(mut data_block: Bytes, source_guard: FileMmapGuard) -> Result<Self> {
         let data_block_clone = data_block.clone();
         let checksum = data_block.try_get_last_u32_le()?;
         let n_entries = data_block.try_get_last_u32_le()?;
@@ -532,7 +552,7 @@ impl PackedFileDataBlockAccessor {
             data_block: data_block_clone,
             source_guard,
 
-            offsets: unsafe { extend_lifetime(offsets) },
+            unsafe_offsets: unsafe { crate::util::extend_lifetime(offsets) },
             n_entries,
             checksum,
         })
@@ -553,8 +573,8 @@ impl PackedFileDataBlockAccessor {
     }
 
     fn entry_data_at(&self, i: usize) -> Result<Bytes> {
-        let offset = self.offsets[i] as usize;
-        let end_offset = self.offsets[i + 1] as usize;
+        let offset = self.unsafe_offsets[i] as usize;
+        let end_offset = self.unsafe_offsets[i + 1] as usize;
         let entry_data = self.data_block.try_slice(offset..end_offset)?;
         entry_data.check_aligned::<u64>()?;
         Ok(entry_data)
@@ -571,6 +591,12 @@ impl PackedFileDataBlockAccessor {
         entry_data.try_get_first(key_len as usize)
     }
 
+    /// Gets the logical partition at the given index within this data block.
+    fn lp_at(&self, i: usize) -> Result<EPackedFileLp> {
+        let entry_data = self.entry_data_at(i)?;
+        EPackedFileLp::new(entry_data, self.source_guard.clone())
+    }
+
     fn find_lp(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
         let n_entries = self.n_entries as usize;
         let pos = crate::table::try_search(n_entries, |i| {
@@ -585,10 +611,7 @@ impl PackedFileDataBlockAccessor {
         if lp_key_at_pos.as_ref() != lp_key {
             return Ok(None);
         }
-        Ok(Some(EPackedFileLp::new(
-            entry_data,
-            self.source_guard.clone(),
-        )?))
+        Ok(Some(self.lp_at(pos)?))
     }
 }
 
@@ -598,9 +621,9 @@ impl PackedFileDataBlockAccessor {
 /// Entry data layout:
 /// u16    LogicalPartitionKey Length
 /// ...    LogicalPartitionKey Bytes
-/// u32    Number of Primary Keys (n_pk)
-///        > Primary keys may duplicate, means there are multiple versions.
-/// u8     Flag - Primary Key is Int Handle (is_pk_int)
+/// u32    Props Length
+/// ...    Props Protobuf (PackedFileLpProps)
+///        > Contains: n_pk, is_int_handle, table_id
 /// ...    (Align to 8 bytes)
 /// [u64]  Versions (For the same PK, they are ordered from largest to smallest)
 /// [u8]   Delete Marks
@@ -624,6 +647,7 @@ impl PackedFileDataBlockAccessor {
 /// They will be stored in PackedFileLp in this way:
 /// PK:      [1, 1, 3,   7] (ascending order)
 /// Version: [3, 1, 100, 2] (newer version comes first for the same PK)
+#[derive(Clone)]
 pub enum EPackedFileLp {
     Int(PackedFileLp<IntPk>),
     Common(PackedFileLp<CommonPk>),
@@ -642,26 +666,24 @@ struct PackedFileLpCore<Pk: PkType> {
                          * fields' lifetime is valid */
 
     #[allow(unused)]
-    source_guard: IaMmapSource,
+    source_guard: FileMmapGuard,
 
     lp_key: Bytes,
 
-    n_pk: u32,
-    is_pk_int: bool,
+    props: ftspb::PackedFileLpProps,
 
     /// 'static because comes from `entry_data`.
     /// MUST NOT expose to outside.
-    versions: &'static [u64],
+    unsafe_versions: &'static [u64],
     /// 'static because comes from `entry_data`.
     /// MUST NOT expose to outside.
-    #[allow(unused)]
-    delete_marks: &'static [u8],
+    unsafe_delete_marks: &'static [u8],
 
     /// Only exists when pk is common PK (is_pk_int == false).
     /// It contains n_pk+1 elements, where the last element is the end offset.
     /// 'static because comes from `entry_data`.
     /// MUST NOT expose to outside.
-    pk_common_offsets: &'static [u32],
+    unsafe_pk_common_offsets: &'static [u32],
 
     /// for Int PK, size=n_pk*8, must be aligned by 8 bytes
     /// for Common PK, size varies.
@@ -675,9 +697,53 @@ struct PackedFileLpCore<Pk: PkType> {
 }
 
 impl EPackedFileLp {
+    /// Returns the PackedFileLp as IntPk type.
+    pub fn as_int_lp(&self) -> Result<&PackedFileLp<IntPk>> {
+        match self {
+            EPackedFileLp::Int(lp) => Ok(lp),
+            EPackedFileLp::Common(_) => Err(anyhow!("Unexpected LP type Common")),
+        }
+    }
+
+    /// Returns the PackedFileLp as CommonPk type.
+    pub fn as_common_lp(&self) -> Result<&PackedFileLp<CommonPk>> {
+        match self {
+            EPackedFileLp::Int(_) => Err(anyhow!("Unexpected LP type Int")),
+            EPackedFileLp::Common(lp) => Ok(lp),
+        }
+    }
+
+    /// Returns the Logical Partition Key.
+    ///
+    /// Returns `&Bytes` which can be:
+    /// - Used as `&[u8]` via automatic Deref coercion
+    /// - Cloned efficiently with `clone()` (just increments Arc refcount)
+    pub fn lp_key(&self) -> &Bytes {
+        match self {
+            EPackedFileLp::Int(lp) => lp.lp_key(),
+            EPackedFileLp::Common(lp) => lp.lp_key(),
+        }
+    }
+
+    /// Returns the properties.
+    pub fn props(&self) -> &ftspb::PackedFileLpProps {
+        match self {
+            EPackedFileLp::Int(lp) => lp.props(),
+            EPackedFileLp::Common(lp) => lp.props(),
+        }
+    }
+
+    /// Returns the Tantivy index data.
+    pub fn tantivy_index_data(&self) -> &Bytes {
+        match self {
+            EPackedFileLp::Int(lp) => lp.tantivy_index_data(),
+            EPackedFileLp::Common(lp) => lp.tantivy_index_data(),
+        }
+    }
+
     /// Creates a new PackedFileEntryDataAccessor from the given entry data.
     /// PackedFileEntryDataAccessor is too large so it is wrapped in a Box.
-    fn new(mut entry_data: Bytes, source_guard: IaMmapSource) -> Result<EPackedFileLp> {
+    fn new(mut entry_data: Bytes, source_guard: FileMmapGuard) -> Result<EPackedFileLp> {
         entry_data.check_aligned::<u64>()?;
 
         let mut current_offset = 0usize;
@@ -688,13 +754,17 @@ impl EPackedFileLp {
         let lp_key = entry_data.try_get_first(lp_key_len)?;
         current_offset += lp_key_len;
 
-        // Read Number of Primary Keys
-        let n_pk = entry_data.try_get_u32_le()?;
+        // Read Props Length and Props Protobuf
+        let props_len = entry_data.try_get_u32_le()? as usize;
         current_offset += 4;
+        let props_data = entry_data.try_get_first(props_len)?;
+        current_offset += props_len;
 
-        // Read Flag - Primary Key is Int Handle
-        let is_pk_int = entry_data.try_get_u8()? != 0;
-        current_offset += 1;
+        let mut props = ftspb::PackedFileLpProps::new();
+        props.merge_from_bytes(&props_data)?;
+
+        let n_pk = props.get_n_pk();
+        let is_pk_int = props.get_is_int_handle();
 
         // Align to 8 bytes
         let next_offset = next_aligned_offset(current_offset, 8);
@@ -776,11 +846,12 @@ impl EPackedFileLp {
                     _entry_data: entry_data,
                     source_guard,
                     lp_key,
-                    n_pk,
-                    is_pk_int,
-                    versions: unsafe { extend_lifetime(versions) },
-                    delete_marks: unsafe { extend_lifetime(delete_marks) },
-                    pk_common_offsets: unsafe { extend_lifetime(pk_common_offsets) },
+                    props,
+                    unsafe_versions: unsafe { crate::util::extend_lifetime(versions) },
+                    unsafe_delete_marks: unsafe { crate::util::extend_lifetime(delete_marks) },
+                    unsafe_pk_common_offsets: unsafe {
+                        crate::util::extend_lifetime(pk_common_offsets)
+                    },
                     pk_data,
                     pk_filter,
                     tantivy_index_data,
@@ -794,11 +865,12 @@ impl EPackedFileLp {
                     _entry_data: entry_data,
                     source_guard,
                     lp_key,
-                    n_pk,
-                    is_pk_int,
-                    versions: unsafe { extend_lifetime(versions) },
-                    delete_marks: unsafe { extend_lifetime(delete_marks) },
-                    pk_common_offsets: unsafe { extend_lifetime(pk_common_offsets) },
+                    props,
+                    unsafe_versions: unsafe { crate::util::extend_lifetime(versions) },
+                    unsafe_delete_marks: unsafe { crate::util::extend_lifetime(delete_marks) },
+                    unsafe_pk_common_offsets: unsafe {
+                        crate::util::extend_lifetime(pk_common_offsets)
+                    },
                     pk_data,
                     pk_filter,
                     tantivy_index_data,
@@ -812,33 +884,34 @@ impl EPackedFileLp {
 
 impl<Pk: PkType> PackedFileLp<Pk> {
     /// Returns the Logical Partition Key of this LogicalPartition.
-    pub fn lp_key(&self) -> &[u8] {
+    #[inline]
+    pub fn lp_key(&self) -> &Bytes {
         &self.0.lp_key
     }
 
-    /// Returns the number of primary keys (includes multi-version).
-    pub fn n_keys(&self) -> usize {
-        self.0.n_pk as usize
-    }
-
-    /// Returns whether the primary key is int.
-    pub fn is_pk_int(&self) -> bool {
-        self.0.is_pk_int
-    }
-
     /// Returns the Tantivy index data of this LogicalPartition.
+    #[inline]
     pub fn tantivy_index_data(&self) -> &Bytes {
         &self.0.tantivy_index_data
     }
 
-    /// Returns the approximate memory size of this LP.
-    /// Usually the approximate size is used for cache weight.
-    pub fn memory_size(&self) -> usize {
-        // Most data is mmapped so that they do not count towards the weight.
-        std::mem::size_of::<PackedFileLpCore<Pk>>()
+    /// Returns the properties of this LogicalPartition.
+    #[inline]
+    pub fn props(&self) -> &ftspb::PackedFileLpProps {
+        &self.0.props
     }
-}
 
-unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {
-    std::mem::transmute::<&'b T, &'static T>(r)
+    /// Returns the version at the given primary key index.
+    #[inline]
+    pub fn version_at(&self, i: usize) -> u64 {
+        // This is safe, because we copy the reference into a value
+        self.0.unsafe_versions[i]
+    }
+
+    /// Returns the delete mark at the given primary key index.
+    #[inline]
+    pub fn delete_mark_at(&self, i: usize) -> u8 {
+        // This is safe, because we copy the reference into a value
+        self.0.unsafe_delete_marks[i]
+    }
 }

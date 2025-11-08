@@ -465,6 +465,9 @@ impl kvengine::MetaIterator for RecoverHandler {
                                 self.files_in_blacklist.push(file.get_id());
                             }
                         });
+
+                        // TODO (wenxuan): Handle FTS indexes.
+
                         collect_snap_lock_txn_file_refs(snap)
                             .into_iter()
                             .flat_map(|r| r.chunk_ids)

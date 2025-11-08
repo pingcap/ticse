@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
+use bytes::Bytes;
 
 pub trait PkType: Send + Sync + 'static {
     const IS_INT: bool;
@@ -14,6 +15,17 @@ impl IntPk {
     pub fn encode(pk: i64) -> [u8; 8] {
         let u = codec::convert::encode_i64_to_comparable_u64(pk);
         u.to_be_bytes()
+    }
+
+    /// Decodes the pk from in memory comparable encoded form.
+    pub fn decode(encoded: &[u8]) -> Result<i64> {
+        if encoded.len() != 8 {
+            bail!(
+                "Invalid IntPk encoded length: expected 8, got {}",
+                encoded.len()
+            );
+        }
+        Ok(codec::number::NumberCodec::decode_i64(encoded))
     }
 }
 
@@ -33,7 +45,7 @@ impl PkType for CommonPk {
 /// only used by dedicated_file and packed_file modules. It should not be used
 /// by other modules.
 pub(super) trait EncodedPkAt<Pk: PkType> {
-    fn encoded_pk_at(&self, i: usize) -> Result<&[u8]>;
+    fn encoded_pk_at(&self, i: usize) -> Result<Bytes>;
 }
 
 #[allow(async_fn_in_trait)]
@@ -58,7 +70,7 @@ pub trait OrderedPkIterator {
     /// - For common PKs, pk in bytes is returned.
     /// None is returned when the iteration is finished.
     #[allow(async_fn_in_trait)]
-    async fn next(&mut self) -> Result<Option<(&[u8], u64, u8)>>;
+    async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>>;
 }
 
 /// Find whether there is a newer version of a specified PK.
@@ -81,21 +93,21 @@ pub trait OrderedPkIterator {
 /// (super) visibility to restrict the usage within this module. It should be
 /// only used by dedicated_file and packed_file modules. It should not be used
 /// by other modules.
-pub(super) fn has_newer_version<'a>(
+pub(super) fn has_newer_version(
     target_pk_encoded: &[u8],
     target_version: u64,
     target_max_version: u64,
 
     n: usize,
     version_at: impl Fn(usize) -> Result<u64>,
-    pk_encoded_at: impl Fn(usize) -> Result<&'a [u8]>,
+    pk_encoded_at: impl Fn(usize) -> Result<Bytes>,
 ) -> Result<bool> {
     use std::cmp::Ordering;
     // Find the first position `pos` such that:
     // `pk_encoded_at(pos) >= target_pk_encoded` AND `version_at(pos) <=
     // target_max_version`.
     let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
-        match pk_encoded_at(i)?.cmp(target_pk_encoded) {
+        match pk_encoded_at(i)?.as_ref().cmp(target_pk_encoded) {
             Ordering::Less => Ok(false),
             Ordering::Greater => Ok(true),
             Ordering::Equal => Ok(version_at(i)? <= target_max_version),
@@ -106,7 +118,7 @@ pub(super) fn has_newer_version<'a>(
     }
 
     let pk_encoded = pk_encoded_at(pos)?;
-    if pk_encoded == target_pk_encoded {
+    if pk_encoded.as_ref() == target_pk_encoded {
         let version = version_at(pos)?;
         // We already know version <= target_max_version from the search.
         // We just need to check if version > target_version.
@@ -120,6 +132,8 @@ pub(super) fn has_newer_version<'a>(
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
 
     #[test]
@@ -130,7 +144,7 @@ mod tests {
         let versions = [3u64, 1, 100, 2];
 
         let v_at = |i: usize| -> Result<u64> { Ok(versions[i]) };
-        let pk_at = |i: usize| -> Result<&[u8]> { Ok(pks[i]) };
+        let pk_at = |i: usize| -> Result<Bytes> { Ok(Bytes::copy_from_slice(pks[i])) };
 
         // PK=1, version=0, max_version=5 -> should find (1,v3) and (1,v1)
         assert!(has_newer_version(&[1], 0, 5, pks.len(), v_at, pk_at).unwrap());
