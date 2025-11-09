@@ -352,6 +352,8 @@ pub fn is_immediate_log_enabled(control_flags: u64) -> bool {
 pub fn is_category_enabled(control_flags: u64, category_flag: u64) -> bool {
     if control_flags == 0 {
         // Default: enable REQ_RESP category when no flags are set
+        // When flags is not set, we don't know its source is tidb or not.
+        // So Request level tracing is needed.
         category_flag == FLAG_CATEGORY_REQ_RESP
     } else {
         control_flags & category_flag != 0
