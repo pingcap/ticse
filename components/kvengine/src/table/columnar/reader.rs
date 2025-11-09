@@ -62,6 +62,7 @@ use crate::{
         schema_file::Schema,
         search, InnerKey,
     },
+    WRITE_CF,
 };
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
@@ -1794,7 +1795,13 @@ impl ColumnarReader for ColumnarRowTableReader {
         } else {
             encode_common_handle_row_key(self.schema.table_id, handle)
         };
-        self.iter.seek(InnerKey::from_inner_buf(&row_key));
+        if self.iter.is_cf_sync(WRITE_CF) {
+            self.iter.seek(InnerKey::from_inner_buf(&row_key));
+        } else {
+            self.iter
+                .seek_async(InnerKey::from_inner_buf(&row_key))
+                .await;
+        }
         Ok(())
     }
 
@@ -1846,7 +1853,11 @@ impl ColumnarReader for ColumnarRowTableReader {
                 handle_row_value(self, row_value)?
             };
             read_rows += 1;
-            self.iter.next_all_version();
+            if self.iter.is_cf_sync(WRITE_CF) {
+                self.iter.next_all_version();
+            } else {
+                self.iter.next_all_version_async().await;
+            }
         }
         Ok(read_rows)
     }
@@ -2019,6 +2030,7 @@ pub mod tests {
                 },
                 columnar::ColumnarFile,
                 reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
+                ColumnarMetaCache,
             },
             file::{File, InMemFile},
             memtable::{CfTable, WriteBatch},
@@ -2072,6 +2084,10 @@ pub mod tests {
     }
 
     pub fn new_schema(table_id: i64, common_handle: bool) -> Schema {
+        new_schema_with_nullable(table_id, common_handle, true)
+    }
+
+    pub fn new_schema_with_nullable(table_id: i64, common_handle: bool, nullable: bool) -> Schema {
         let handle_column = if common_handle {
             new_common_handle_column_info()
         } else {
@@ -2083,6 +2099,9 @@ pub mod tests {
         let mut col_2 = new_column_info(2);
         col_2.set_tp(FieldTypeTp::VarChar as i32);
         col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        if !nullable {
+            col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        }
         let columns = vec![col_1, col_2];
         Schema::new(SchemaBuf::new(
             table_id,
@@ -2162,7 +2181,7 @@ pub mod tests {
         let mut rng = rand::thread_rng();
         let mut file_builder = ColumnarFileBuilder::new(
             file_id,
-            Some(version), // use version as l0_version for test
+            Some(version.into()), // use version as snap_version for test
             encryption_key.clone(),
         );
         let cf_tbl = CfTable::new();
@@ -2292,9 +2311,11 @@ pub mod tests {
     fn test_columnar_builder() {
         init_log_for_test();
         for common_handle in [true, false] {
+            let columnar_meta_cache = ColumnarMetaCache::default();
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
-            let columnar_file = ColumnarFile::open(file).unwrap();
+            let columnar_file =
+                ColumnarFile::open(file, None, columnar_meta_cache.clone()).unwrap();
             let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
             block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
             let mut block = Block::new(&schema);
@@ -2310,8 +2331,10 @@ pub mod tests {
         encryption_key: Option<EncryptionKey>,
     ) -> ColumnarMvccReader {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let columnar_meta_cache = ColumnarMetaCache::default();
         for file in files {
-            let columnar_file = ColumnarFile::open(file.clone()).unwrap();
+            let columnar_file =
+                ColumnarFile::open(file.clone(), None, columnar_meta_cache.clone()).unwrap();
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 schema.clone(),
@@ -2330,9 +2353,11 @@ pub mod tests {
         files: &[Arc<dyn File>],
         safe_ts: u64,
     ) -> ColumnarCompactReader {
+        let columnar_meta_cache = ColumnarMetaCache::default();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
-            let columnar_file = ColumnarFile::open(file.clone()).unwrap();
+            let columnar_file =
+                ColumnarFile::open(file.clone(), None, columnar_meta_cache.clone()).unwrap();
             if !columnar_file.has_table(schema.table_id) {
                 continue;
             }
@@ -2497,12 +2522,13 @@ pub mod tests {
         ) {
             init_log_for_test();
             let schema = new_schema(1, common_handle);
+            let columnar_meta_cache = ColumnarMetaCache::default();
             let (file_1, ref_1) = build_table(1, &schema, 100, 150, 100);
             let (file_2, ref_2) = build_table(2, &schema, 160, 190, 100);
             let (file_3, ref_3) = build_table(3, &schema, 191, 240, 100);
             let files = vec![file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
-            let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone()).unwrap()).collect();
+            let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone(), None, columnar_meta_cache.clone()).unwrap()).collect();
             for _ in 0..50 {
                 let mut rng = rand::thread_rng();
                 let start_handle = rng.gen_range(90i64..170i64);

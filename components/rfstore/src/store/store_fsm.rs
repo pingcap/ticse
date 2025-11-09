@@ -38,6 +38,7 @@ use raftstore::{
         util::{is_initial_msg, is_region_initialized},
     },
 };
+use resource_control::ResourceController;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
@@ -112,6 +113,7 @@ impl RaftBatchSystem {
         mut coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
+        mut resource_controller: ResourceController,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         // TODO: we can get cluster meta regularly too later.
@@ -194,6 +196,8 @@ impl RaftBatchSystem {
             workers.pd_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
+            resource_controller.get_transfer_leader_limiter().unwrap(),
+            ctx.cfg.value().skip_storage_size_metrics_threshold.0,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -202,6 +206,8 @@ impl RaftBatchSystem {
             ctx.engines.raft.clone(),
             self.router.clone(),
             ctx.trans.clone(),
+            ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
+            ctx.cfg.value().io_worker_min_write_duration.0,
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
@@ -825,6 +831,12 @@ impl<'a> StoreMsgHandler<'a> {
                 callback,
             } => {
                 self.on_get_regions_in_range(start, end, callback);
+            }
+            StoreMsg::GetRegionById {
+                region_id,
+                callback,
+            } => {
+                self.on_get_region_by_id(region_id, callback);
             }
             StoreMsg::SyncRegion {
                 start,
@@ -1727,6 +1739,15 @@ impl<'a> StoreMsgHandler<'a> {
             .map(|r| RegionIdVer::from_region(r))
             .collect();
         callback(regions)
+    }
+
+    fn on_get_region_by_id(
+        &self,
+        region_id: u64,
+        callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
+    ) {
+        let region_opt = self.ctx.store_meta.region_map.get(region_id).cloned();
+        callback(region_opt);
     }
 
     fn on_sync_region(

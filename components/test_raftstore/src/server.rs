@@ -48,7 +48,7 @@ use tempfile::TempDir;
 use test_pd_client::TestPdClient;
 use tikv::{
     config::ConfigController,
-    coprocessor, coprocessor_v2,
+    coprocessor,
     import::{ImportSstService, SstImporter},
     read_pool::ReadPool,
     server::{
@@ -301,7 +301,7 @@ impl ServerCluster {
         let raft_engine = RaftKv::new(
             sim_router.clone(),
             engines.kv.clone(),
-            region_info_accessor.region_leaders(),
+            region_info_accessor.clone(),
         );
 
         if let Some(hooks) = self.coprocessor_hooks.get(&node_id) {
@@ -322,7 +322,7 @@ impl ServerCluster {
         let mut engine = RaftKv::new(
             sim_router.clone(),
             engines.kv.clone(),
-            region_info_accessor.region_leaders(),
+            region_info_accessor.clone(),
         );
         if let Some(scheduler) = self.txn_extra_schedulers.remove(&node_id) {
             engine.set_txn_extra_scheduler(scheduler);
@@ -470,7 +470,6 @@ impl ServerCluster {
             None,
             Arc::new(SecurityManager::default()),
         );
-        let copr_v2 = coprocessor_v2::Endpoint::new(&cfg.coprocessor_v2);
         let mut server = None;
         // Create Debug service.
         let debug_thread_pool = Arc::new(
@@ -522,7 +521,6 @@ impl ServerCluster {
                 &security_mgr,
                 store.clone(),
                 copr.clone(),
-                copr_v2.clone(),
                 resolver.clone(),
                 snap_mgr.clone(),
                 gc_worker.clone(),

@@ -36,9 +36,11 @@ OSS_CHAOS_RATIO=0.2
 
 UPGRADE_TEST_DURATION="60s"
 
-ENABLE_KV_ENGINE_META_DIFF=1
-ENABLE_VALUE_CACHE=0
+ENABLE_VALUE_CACHE=1
 ENABLE_TIFLASH_WRITE_NODE=0
+ENABLE_COLUMNAR_NORMAL_WORKLOAD=1
+ENABLE_COLUMNAR_DYNAMIC_WORKLOAD=1
+ENABLE_COLUMNAR_PARTITION_WORKLOAD=1
 
 TIDB_NEXT_GEN=0
 
@@ -112,14 +114,20 @@ while [ $# -gt 0 ]; do
         UPGRADE_TEST_DURATION="$2"
         shift
         ;;
-    --disable-kv-engine-meta-diff)
-        ENABLE_KV_ENGINE_META_DIFF=0
-        ;;
-    --enable-value-cache)
-        ENABLE_VALUE_CACHE=1
+    --disable-value-cache)
+        ENABLE_VALUE_CACHE=0
         ;;
     --enable-tiflash-write-node)
         ENABLE_TIFLASH_WRITE_NODE=1
+        ;;
+    --disable-columnar-normal-workload)
+        ENABLE_COLUMNAR_NORMAL_WORKLOAD=0
+        ;;
+    --disable-columnar-dynamic-workload)
+        ENABLE_COLUMNAR_DYNAMIC_WORKLOAD=0
+        ;;
+    --disable-columnar-partition-workload)
+        ENABLE_COLUMNAR_PARTITION_WORKLOAD=0
         ;;
     --tidb-next-gen)
         TIDB_NEXT_GEN=1
@@ -165,9 +173,12 @@ export TEST_DUR_BEFORE_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_DOWNGRADE="$UPGRADE_TEST_DURATION"
 
-export ENABLE_KV_ENGINE_META_DIFF
 export ENABLE_VALUE_CACHE
+export ENABLE_WAL_DOUBLE_WRITE
 export ENABLE_TIFLASH_WRITE_NODE
+export ENABLE_COLUMNAR_NORMAL_WORKLOAD
+export ENABLE_COLUMNAR_DYNAMIC_WORKLOAD
+export ENABLE_COLUMNAR_PARTITION_WORKLOAD
 
 export TIDB_NEXT_GEN
 
@@ -211,12 +222,14 @@ for i in $(seq -w 1 100000); do
 
         # For logs of TiDB cluster components
         if compgen -G "$TMPDIR/tc*" >/dev/null; then
-            chmod +r "$TMPDIR"/tc*/*.log
+            chmod +r "$TMPDIR"/tc*/*.log || true
             cp "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
         fi
         if compgen -G "$TMPDIR/rep*" >/dev/null; then
-            chmod +r "$TMPDIR"/rep*/*.log
+            chmod +r "$TMPDIR"/rep*/*.log || true
             cp "$TMPDIR"/rep*/*.log "$TMPDIR"/rep*/*.toml "$CLUSTER_LOGS" || true
+            chmod +r "$TMPDIR"/rep*/sync_diff/output/*.log || true
+            cp -r "$TMPDIR"/rep*/sync_diff "$CLUSTER_LOGS" || true
         fi
 
         mv "$LOG" "$LOG_PATH"/error-logs/

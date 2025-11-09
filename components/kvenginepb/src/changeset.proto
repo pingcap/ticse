@@ -44,10 +44,12 @@ message ChangeSet {
   SchemaMeta update_schema_meta = 23;
   ColumnarCompaction columnar_compaction = 24;
   UpdateVectorIndex update_vector_index = 25;
+  // Deprecated field. Replaced by clear_columnar_with_restore_version.
   bool clear_columnar = 26;
   // Used for shard meta persist by diff.
   Snapshot snapshot_diff = 27;
-  FtsUpdate fts_update = 28;
+  ClearColumnar clear_columnar_with_restore_version = 28;
+  FtsUpdate fts_update = 29;
 }
 
 // A set of small changesets of the same peer.
@@ -85,6 +87,7 @@ message ColumnarCompaction {
   uint32 target_level = 4;
   repeated int64 columnar_table_ids = 5;
   repeated int64 columnar_table_ids_to_clear = 6;
+  bool is_manual_major_compaction = 7;
 }
 
 message UpdateVectorIndex {
@@ -143,6 +146,7 @@ message BlobCreate {
   uint64 ID = 1;
   bytes smallest = 2;
   bytes biggest = 3;
+  uint32 meta_offset = 4;
 }
 
 message TableCreate {
@@ -317,3 +321,5 @@ message FtsUpdate {
   repeated FtsL1Info l1_add_files = 5;               // Addition - add new FTS L1 files
   repeated uint64 l1_remove_files = 6;               // Removal - remove old FTS L1 files
 }
+
+message ClearColumnar { uint64 restore_version = 1; }

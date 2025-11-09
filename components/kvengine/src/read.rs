@@ -7,19 +7,29 @@ use std::{
     iter::Iterator as _,
     marker::PhantomData,
     ops::Deref,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use tidb_query_datatype::{
+    codec::{
+        mysql::VectorFloat32Decoder,
+        table::{decode_common_handle, decode_int_handle},
+    },
+    FieldTypeFlag,
+};
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
     memory::{MemoryLimiter, MemoryLimiterGuard},
+    time::Instant,
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use txn_types::Lock;
@@ -29,11 +39,13 @@ use crate::{
     dfs::FileType,
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
+    metrics::{COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM, COLUMNAR_PREFETCH_HISTOGRAM},
     table::{
-        blobtable::blobtable::BlobPrefetcher,
+        blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
-            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
+            filter::TableScanCtx, Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader,
+            ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
+            ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
@@ -42,10 +54,10 @@ use crate::{
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
-        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator, Value,
+        Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
+        Value,
     },
     txn_chunk_manager::TxnChunkManager,
-    value_cache::ValidationTask,
     *,
 };
 
@@ -338,7 +350,6 @@ pub struct SnapAccessCore {
     base_version: u64,
     meta_seq: u64,
     write_sequence: u64,
-    cache_invalidate_sequence: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
@@ -350,19 +361,14 @@ pub struct SnapAccessCore {
 
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
-        Self::new_from_shard_data(shard, shard.get_data())
-    }
-
-    pub(crate) fn new_from_shard_data(shard: &Shard, data: ShardData) -> Self {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
-        let cache_invalidate_sequence = shard.get_cache_invalidate_sequence();
+        let data = shard.get_data();
         let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
             write_sequence,
-            cache_invalidate_sequence,
             meta_seq,
             base_version,
             managed_ts: 0,
@@ -482,7 +488,7 @@ impl SnapAccessCore {
         } else if CF_MANAGED[cf] && self.managed_ts != 0 {
             self.managed_ts
         } else if !CF_MANAGED[cf] {
-            self.get_mem_table_version()
+            self.get_mem_table_snap_version().into_inner()
         } else {
             u64::MAX
         }
@@ -774,12 +780,8 @@ impl SnapAccessCore {
         self.write_sequence
     }
 
-    pub fn get_cache_invalidate_sequence(&self) -> u64 {
-        self.cache_invalidate_sequence
-    }
-
-    pub fn get_mem_table_version(&self) -> u64 {
-        self.base_version + self.write_sequence
+    pub fn get_mem_table_snap_version(&self) -> SnapVersion {
+        SnapVersion::new(self.base_version, self.write_sequence)
     }
 
     pub fn get_start_key(&self) -> &[u8] {
@@ -800,6 +802,10 @@ impl SnapAccessCore {
 
     pub fn get_inner_end(&self) -> InnerKey<'_> {
         self.data.inner_end()
+    }
+
+    pub fn clone_start_key(&self) -> Bytes {
+        self.data.outer_start.clone()
     }
 
     pub fn clone_end_key(&self) -> Bytes {
@@ -824,6 +830,20 @@ impl SnapAccessCore {
 
     pub fn get_meta_seq(&self) -> u64 {
         self.meta_seq
+    }
+
+    pub fn get_columnar_levels(&self) -> Vec<(ColumnarFile, usize)> {
+        self.data
+            .col_levels
+            .levels
+            .iter()
+            .flat_map(|l| {
+                l.files
+                    .iter()
+                    .map(|f| (f.clone(), l.level))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     // Sync only.
@@ -967,7 +987,7 @@ impl SnapAccessCore {
             snap.set_schema_meta(schema_file.to_schema_meta());
         }
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
-        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version);
+        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version.into_inner());
         let vector_indexes = snap.mut_vector_indexes();
         for index in self.data.vector_indexes.get_all() {
             vector_indexes.push(index.to_vector_index_pb());
@@ -1279,7 +1299,7 @@ impl SnapAccessCore {
             while txn_file_iter.valid() {
                 let mut val = vec![];
                 let txn_file_key = txn_file_iter.key();
-                let version = self.get_mem_table_version();
+                let version = self.get_mem_table_snap_version().into_inner();
                 let lock_val = self.get_value(
                     LOCK_CF,
                     txn_file_key,
@@ -1431,6 +1451,69 @@ impl SnapAccessCore {
             None,
         );
         Some(Schema::new(schema_buf))
+    }
+
+    pub fn new_columnar_mvcc_reader_from_row(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        read_ts: u64,
+    ) -> Option<ColumnarMvccReader> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return None;
+        };
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for mem in &self.data.mem_tbls {
+            let skl = mem.get_cf(WRITE_CF);
+            if !skl.is_empty() {
+                let iter = skl.new_iterator(false);
+                let row_reader = ColumnarRowTableReader::new(
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                let iter = l0_write.new_iterator(false, false);
+                let row_reader = ColumnarRowTableReader::new(
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        self.data.for_each_level(|cf, lh| {
+            if cf != WRITE_CF {
+                return false;
+            }
+            for tbl in lh.tables.iter() {
+                let iter = tbl.new_iterator(false, false);
+                let row_reader = ColumnarRowTableReader::new(
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+            false
+        });
+
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        Some(ColumnarMvccReader::new(
+            Box::new(merge_reader),
+            &schema,
+            read_ts,
+        ))
     }
 
     /// `new_columnar_mvcc_reader` will try to construct a reader in columnar
@@ -1626,7 +1709,7 @@ impl SnapAccessCore {
         }
         if !self.data.col_levels.levels[2].files.is_empty() {
             // Make sure the l2_snap_version is set.
-            debug_assert!(self.data.col_levels.l2_snap_version > 0);
+            debug_assert!(self.data.col_levels.l2_snap_version.is_not_zero());
         }
 
         let Some(vector_index) = self.data.vector_indexes.get(table_id, index_id, col_id) else {
@@ -1759,16 +1842,24 @@ impl SnapAccessCore {
 
         let mut segments = vec![];
         let mut total_segments = 0;
-        let tables = self.get_overlap_async_tables(data_bound);
-        for t in tables {
+        let (sstables, blob_tables) = self.get_overlap_async_tables(data_bound);
+        for t in sstables {
             let (segs, total) = t.get_remote_segments(data_bound)?;
             segments.extend(segs.into_iter().map(|ident| (ident, FileType::Sst)));
+            total_segments += total;
+        }
+        for blob_table in blob_tables {
+            let (segs, total) = blob_table.get_remote_segments(data_bound)?;
+            segments.extend(segs.into_iter().map(|ident| (ident, FileType::Blob)));
             total_segments += total;
         }
         Ok((segments, total_segments))
     }
 
-    fn get_overlap_async_tables(&self, data_bound: DataBound<'_>) -> Vec<SsTable> {
+    fn get_overlap_async_tables(
+        &self,
+        data_bound: DataBound<'_>,
+    ) -> (Vec<SsTable>, Vec<BlobTable>) {
         let mut tables = vec![];
         for lh in &self.data.cfs[WRITE_CF].levels {
             let (left, right) = data_bound.get_overlap_data_sets(&lh.tables);
@@ -1778,41 +1869,47 @@ impl SnapAccessCore {
                 }
             }
         }
-        tables
+        let mut blob_tables = vec![];
+        for blob_table in self.data.blob_tbl_map.values() {
+            if !blob_table.is_sync() {
+                blob_tables.push(blob_table.clone());
+            }
+        }
+        (tables, blob_tables)
     }
 
-    pub(crate) fn validate_cached_value(&self, task: &ValidationTask, value_cache: &ValueCache) {
-        if self.get_write_sequence() == task.write_seq {
-            task.validated.store(true, Ordering::Relaxed);
-            return;
-        }
-        let target_version = task.write_seq + self.base_version;
-        let mut outer_buf = vec![];
-        for mem_tbl in &self.data.mem_tbls {
-            let mem_tbl_version = mem_tbl.get_version();
-            if mem_tbl_version > 0 && mem_tbl_version < target_version {
-                task.validated.store(true, Ordering::Relaxed);
-                return;
+    pub fn get_columnar_table_ids(&self) -> Vec<i64> {
+        self.data.columnar_table_ids.clone()
+    }
+
+    // validate_cached_value validate the cached value for the given inner_key and
+    // snap_version.
+    // By checking the mem tables with greater snap_version, we ensure the cached
+    // value is still valid.
+    // If there are newer values the newer values is returned.
+    // If there maybe newer values in the persisted tables, None is returned.
+    pub(crate) fn validate_cached_value(
+        &self,
+        inner_key: InnerKey<'_>,
+        snap_version: SnapVersion,
+        out_val_owner: &mut Vec<u8>,
+    ) -> Option<table::Value> {
+        for i in 0..self.data.mem_tbls.len() {
+            let cf_tbl = &self.data.mem_tbls[i];
+            let mem_tbl_snap_version = cf_tbl.get_snap_version();
+            if mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version < snap_version {
+                return Some(Value::new());
             }
-            let skl = mem_tbl.get_cf(WRITE_CF);
-            let new_val = skl.get(task.key.inner_key.as_ref(), u64::MAX, &mut outer_buf);
-            if new_val.version > 0 {
-                value_cache.remove(&task.key);
-                return;
+            let tbl = cf_tbl.get_cf(WRITE_CF);
+            let v = tbl.get(inner_key, u64::MAX, out_val_owner);
+            if v.is_valid() {
+                return Some(v);
             }
         }
-        let latest_l0_version = self
-            .data
-            .l0_tbls
-            .first()
-            .map(|l0| l0.version())
-            .unwrap_or_default();
-        if latest_l0_version > 0 && latest_l0_version < target_version {
-            task.validated.store(true, Ordering::Relaxed);
-        } else {
-            // We don't want to access L0 tables to validate it, so just remove it.
-            value_cache.remove(&task.key);
+        if self.data.persisted_version < snap_version {
+            return Some(Value::new());
         }
+        None
     }
 
     // To ensure that async `SnapAccess` must be called by async methods.
@@ -2049,6 +2146,411 @@ impl Iterator {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TableCtx {
+    pub table_id: i64,
+    pub ranges: Vec<tipb::KeyRange>,
+}
+
+/// CloudColumnarReaders is used to read columnar data from multiple tables
+/// sequentially in one shard.
+/// NOTE: This is used in columnar read node.
+pub struct CloudColumnarReaders {
+    snap_access: SnapAccess,
+    reader: Option<CloudColumnarReader>,
+    tables: Vec<TableCtx>,
+    columns: Vec<ColumnInfo>,
+    scan_ctx: TableScanCtx,
+    ann_query_info: Arc<tipb::AnnQueryInfo>,
+    ia_ctx: IaCtx,
+    start_ts: u64,
+}
+
+impl CloudColumnarReaders {
+    pub fn new(
+        snap_access: SnapAccess,
+        tables: Vec<TableCtx>,
+        columns: Vec<ColumnInfo>,
+        scan_ctx: TableScanCtx,
+        ann_query_info: tipb::AnnQueryInfo,
+        ia_ctx: IaCtx,
+        start_ts: u64,
+    ) -> Self {
+        Self {
+            snap_access,
+            reader: None,
+            tables,
+            columns,
+            scan_ctx,
+            ann_query_info: Arc::new(ann_query_info),
+            ia_ctx,
+            start_ts,
+        }
+    }
+
+    pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
+        if self.reader.is_none() {
+            let table_ctx = self.tables.remove(0);
+            self.reader = Some(
+                CloudColumnarReader::new(
+                    self.snap_access.clone(),
+                    self.ia_ctx.clone(),
+                    table_ctx.table_id,
+                    table_ctx.ranges.clone(),
+                    &self.columns,
+                    &self.scan_ctx,
+                    Arc::clone(&self.ann_query_info),
+                    self.start_ts,
+                )
+                .map_err(|e| crate::table::Error::Other(e.to_string()))?,
+            );
+        }
+        loop {
+            let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
+            if read_count == 0 {
+                if self.tables.is_empty() {
+                    return Ok(0);
+                }
+                let table_ctx = self.tables.remove(0);
+                self.reader = Some(
+                    CloudColumnarReader::new(
+                        self.snap_access.clone(),
+                        self.ia_ctx.clone(),
+                        table_ctx.table_id,
+                        table_ctx.ranges.clone(),
+                        &self.columns,
+                        &self.scan_ctx,
+                        self.ann_query_info.clone(),
+                        self.start_ts,
+                    )
+                    .map_err(|e| crate::table::Error::Other(e.to_string()))?,
+                );
+                continue;
+            }
+            return Ok(read_count);
+        }
+    }
+
+    pub fn ffi_read_handle(&mut self) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_handle();
+        }
+        vec![]
+    }
+
+    pub fn ffi_read_version(&mut self) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_version();
+        }
+        vec![]
+    }
+
+    pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_column(col_id);
+        }
+        vec![]
+    }
+
+    pub fn ffi_physical_table_id(&self) -> i64 {
+        self.reader
+            .as_ref()
+            .map(|reader| reader.physical_table_id())
+            .unwrap_or(-1)
+    }
+}
+
+pub struct CloudColumnarReader {
+    tag: String,
+    reader: Box<ColumnarMvccReader>,
+    ranges: Vec<tipb::KeyRange>,
+    block: Block,
+    schema: Schema,
+    keyspace_id: u32,
+    ia_ctx: IaCtx,
+    inited: bool,
+
+    read_block_cost: f64,
+    serialize_cost: f64,
+}
+
+impl CloudColumnarReader {
+    pub fn new(
+        snap_access: SnapAccess,
+        ia_ctx: IaCtx,
+        table_id: i64,
+        ranges: Vec<tipb::KeyRange>,
+        columns: &[ColumnInfo],
+        scan_ctx: &TableScanCtx,
+        ann_query: Arc<tipb::AnnQueryInfo>,
+        start_ts: u64,
+    ) -> Result<Self> {
+        let mvcc_reader = if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType {
+            let index_id = ann_query.get_index_id();
+            let target = ann_query
+                .get_ref_vec_f32()
+                .read_vector_float32()
+                .ok()
+                .ok_or(crate::Error::Other(
+                    "read vector float32 failed".to_string().into(),
+                ))?;
+            let col_id = get_ann_vec_col_id(&ann_query)?;
+            let top_k = ann_query.get_top_k();
+            let schema = snap_access
+                .new_schema_from_columns(table_id, columns)
+                .ok_or(crate::Error::Other(
+                    "construct schema from columns failed".to_string().into(),
+                ))?;
+
+            let vector_reader_result = snap_access.new_vector_index_reader(
+                table_id,
+                index_id,
+                col_id,
+                target.as_ref().data(),
+                top_k as usize,
+                schema,
+                start_ts,
+                None, // Pass None to disable filter by handle range.
+                None,
+                Arc::clone(&ann_query),
+            )?;
+            if let Some(reader) = vector_reader_result {
+                reader
+            } else {
+                warn!("no vector index reader available, use columnar reader instead");
+                snap_access
+                    .new_columnar_mvcc_reader(
+                        table_id,
+                        columns,
+                        Some(scan_ctx),
+                        start_ts,
+                        Some(Arc::clone(&ann_query)),
+                    )?
+                    .ok_or(crate::Error::Other(
+                        "no vector index reader available after fallback"
+                            .to_string()
+                            .into(),
+                    ))?
+            }
+        } else {
+            snap_access
+                .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
+                .ok_or(crate::Error::Other(
+                    "no columnar available".to_string().into(),
+                ))?
+        };
+        let schema_file = snap_access.get_schema_file().unwrap();
+        let table_schema = schema_file.get_table(table_id).unwrap();
+        let mut columns = columns.to_vec();
+        columns.retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        let schema_buf = SchemaBuf::new(
+            table_id,
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
+            table_schema.vector_indexes.clone(),
+            table_schema.fulltext_indexes.clone(),
+            table_schema.get_storage_class_spec().clone(),
+            table_schema.partitions.clone(),
+        );
+        let schema = Schema::new(schema_buf);
+        let block = Block::new(&schema);
+
+        let reader = Self {
+            tag: snap_access.get_tag().to_string(),
+            reader: Box::new(mvcc_reader),
+            ranges,
+            block,
+            schema: schema.clone(),
+            keyspace_id: snap_access.get_keyspace_id(),
+            read_block_cost: 0.0,
+            serialize_cost: 0.0,
+            ia_ctx,
+            inited: false,
+        };
+        // Do not call init here to avoid blocking the dispatch thread.
+        Ok(reader)
+    }
+
+    fn init(&mut self) -> Result<()> {
+        if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
+            let start = Instant::now_coarse();
+            let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
+                &self.tag,
+                ia_mgr,
+                self.keyspace_id,
+                Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
+            ))
+            .map_err(|e| {
+                crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e).into())
+            })?;
+            COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
+            COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
+        }
+        futures::executor::block_on(self.update_range_handle());
+        self.inited = true;
+        Ok(())
+    }
+
+    // Set next range handle.
+    // Return true if next range handle is set, false if no more range.
+    async fn update_range_handle(&mut self) -> bool {
+        if self.ranges.is_empty() {
+            return false;
+        }
+        let range = self.ranges.remove(0);
+        info!(
+            "{} update range handle, table_id: {}, range: {:?}",
+            self.tag, self.schema.table_id, range
+        );
+        let is_common_handle = self.reader.get_schema().is_common_handle();
+        if is_common_handle {
+            let start_handle =
+                decode_common_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(&[]);
+            let end_handle = decode_common_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                .unwrap_or(GLOBAL_COMMON_HANDLE_END);
+            self.reader
+                .set_handle_range(start_handle, end_handle)
+                .await
+                .unwrap();
+        } else {
+            let start_handle =
+                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
+            let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                .map(|h| Some(h))
+                .unwrap_or(None);
+            self.reader
+                .set_int_handle_range(start_handle, end_handle)
+                .await
+                .unwrap();
+        }
+        true
+    }
+
+    pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
+        if !self.inited {
+            // Postpone the initialization to here to use concurrent threads.
+            self.init()
+                .map_err(|e| crate::table::Error::Other(e.to_string()))?;
+        }
+        self.block.reset();
+        let start = Instant::now_coarse();
+        let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
+        self.read_block_cost += start.saturating_elapsed_secs();
+        ret
+    }
+
+    pub async fn read_block_with_range(&mut self, read_limit: usize) -> Result<usize> {
+        loop {
+            let read_count = self.reader.read_block(&mut self.block, read_limit).await?;
+            if read_count > 0 {
+                return Ok(read_count);
+            }
+            // Data may be read out and filtered out in previous range, we need to reset the
+            // reader here to continue reading.
+            self.reader.reset();
+            if !self.update_range_handle().await {
+                return Ok(0);
+            }
+        }
+    }
+
+    pub fn ffi_read_handle(&mut self) -> Vec<u8> {
+        let start = Instant::now_coarse();
+        let mut data = vec![];
+        let col_id = self.block.get_handle_buf().col_id();
+        let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
+        self.block.get_handle_buf().serialize_for_tiflash(
+            &mut data,
+            col_info.get_tp(),
+            Self::is_unsigned(col_info),
+            col_info.get_column_len() as usize,
+        );
+        self.serialize_cost += start.saturating_elapsed_secs();
+        data
+    }
+
+    pub fn ffi_read_version(&mut self) -> Vec<u8> {
+        let start = Instant::now_coarse();
+        let mut data = vec![];
+        let col_id = self.block.get_version_buf().col_id();
+        let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
+        self.block.get_version_buf().serialize_for_tiflash(
+            &mut data,
+            col_info.get_tp(),
+            Self::is_unsigned(col_info),
+            col_info.get_column_len() as usize,
+        );
+        self.serialize_cost += start.saturating_elapsed_secs();
+        data
+    }
+
+    fn is_unsigned(col_info: &ColumnInfo) -> bool {
+        match FieldTypeFlag::from_bits(col_info.get_flag() as u32) {
+            Some(flag) => flag.contains(FieldTypeFlag::UNSIGNED),
+            None => false,
+        }
+    }
+
+    pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        let start = Instant::now_coarse();
+        let mut data = vec![];
+        let col_info = self.schema.find_column_by_id(col_id).unwrap();
+        if col_info.get_pk_handle() {
+            self.block.get_handle_buf().serialize_for_tiflash(
+                &mut data,
+                col_info.get_tp(),
+                Self::is_unsigned(col_info),
+                col_info.get_column_len() as usize,
+            );
+        } else {
+            self.block.get_column(col_id).serialize_for_tiflash(
+                &mut data,
+                col_info.get_tp(),
+                Self::is_unsigned(col_info),
+                col_info.get_column_len() as usize,
+            );
+        }
+        self.serialize_cost += start.saturating_elapsed_secs();
+        data
+    }
+
+    pub fn physical_table_id(&self) -> i64 {
+        self.schema.table_id
+    }
+}
+
+impl Drop for CloudColumnarReader {
+    fn drop(&mut self) {
+        info!(
+            "{} CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, serialize_cost: {:.3}s",
+            self.tag, self.schema.table_id, self.read_block_cost, self.serialize_cost
+        );
+    }
+}
+
+// Due to the discarding of column_id in the vector index, the value assigned to
+// ann_query_info may be different in different versions of tidb. For
+// compatibility, use this function to get column_id.
+// For field changes, see: https://github.com/pingcap/tipb/pull/358
+fn get_ann_vec_col_id(ann_query: &AnnQueryInfo) -> Result<i64> {
+    // Check `has_deprecated_column_id` first, because `column` is marked as
+    // not null in TiDB side so that it will be always populated with some value.
+    if ann_query.has_deprecated_column_id() {
+        Ok(ann_query.get_deprecated_column_id())
+    } else if ann_query.has_column() {
+        Ok(ann_query.get_column().get_column_id())
+    } else {
+        Err(crate::Error::Other(
+            "unexpected empty vector column id in ANNQueryInfo"
+                .to_string()
+                .into(),
+        ))
+    }
+}
+
 /// To check that the key already exists or not.
 struct TxnFileConstraintChecker<'a> {
     already_exist_key: Option<Vec<u8>>,
@@ -2118,6 +2620,7 @@ mod tests {
         shard::ShardDataBuilder,
         table::{
             self,
+            columnar::ColumnarMetaCache,
             file::InMemFile,
             memtable::CfTable,
             sstable::{test_util::build_test_table_with_kvs, BlockCache},
@@ -2293,7 +2796,7 @@ mod tests {
 
             let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
             let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
-            let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), BlockCache::None, None, with_pool_size(2), TxnChunkManagerConfig::default());
+            let txn_chunk_manager = TxnChunkManager::new(vec![], dfs.clone(), BlockCache::None, None, with_pool_size(2), TxnChunkManagerConfig::default());
 
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
@@ -2348,12 +2851,14 @@ mod tests {
                 master_key,
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
+                columnar_file_cache: None,
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::All,
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
+                columnar_meta_cache: ColumnarMetaCache::default(),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);

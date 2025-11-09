@@ -30,7 +30,8 @@ const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // second, and it takes about 100ms to process the write requests
 // on average, in that situation the writing bytes estimated 10MB,
 // here we use 100MB as default value for tolerate 1s latency.
-const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 100;
+// NOTE: Enlarge the default value to 512MB to tolerate larger throughput.
+const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 512;
 
 const DEFAULT_RESERVED_SPACE_GB: u64 = 5;
 const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
@@ -218,10 +219,10 @@ pub struct FlowControlConfig {
     pub soft_region_mem_limit: ReadableSize,
     #[online_config(skip)]
     pub hard_region_mem_limit: ReadableSize,
-    // Region level flow controls for L0 table size, defaults to 4 x LSM base_size.
+    // Region level flow controls for L0 table size, defaults to the same as soft_region_mem_limit.
     #[online_config(skip)]
     pub soft_region_l0table_size_limit: Option<ReadableSize>,
-    // Region level flow controls for L0 table size, defaults to 16 x LSM base_size.
+    // Region level flow controls for L0 table size, defaults to the same as hard_region_mem_limit.
     #[online_config(skip)]
     pub hard_region_l0table_size_limit: Option<ReadableSize>,
     // Max speed limit of single region when size of memory usage reaches `soft_region_mem_limit`,
@@ -237,7 +238,7 @@ pub struct FlowControlConfig {
 impl Default for FlowControlConfig {
     fn default() -> FlowControlConfig {
         FlowControlConfig {
-            enable: false,
+            enable: true,
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
@@ -307,9 +308,10 @@ pub struct BlockCacheConfig {
 
 impl Default for BlockCacheConfig {
     fn default() -> BlockCacheConfig {
+        let total_mem = SysQuota::memory_limit_in_bytes();
         BlockCacheConfig {
             shared: true,
-            capacity: None,
+            capacity: Some(ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)),
             num_shard_bits: 6,
             strict_capacity_limit: false,
             high_pri_pool_ratio: 0.8,

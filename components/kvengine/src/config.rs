@@ -106,6 +106,8 @@ pub struct Config {
     pub build_columnar: bool,
     /// Enable columnar table read. Default is false.
     pub read_columnar: bool,
+    /// Enable gc lock and extra cf. Default is false.
+    pub gc_lock_extra_cf: bool,
 
     pub txn_file_worker_pool_size: Option<usize>,
 
@@ -120,6 +122,9 @@ pub struct Config {
     /// the capacity of value cache.
     pub value_cache_capacity: AbsoluteOrPercentSize,
 
+    /// the capacity of table meta cache.
+    pub columnar_meta_cache_capacity: AbsoluteOrPercentSize,
+
     /// The panic regions threshold of the table to auto blacklist.
     pub table_auto_blacklist_threshold: u64,
 
@@ -129,6 +134,10 @@ pub struct Config {
     pub checksum_type: ChecksumType,
 
     pub block_cache_type: BlockCacheType,
+
+    /// Support multiple disks. files will be distributed to different dirs by
+    /// hash.
+    pub extra_dirs: Vec<String>,
 
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
@@ -168,6 +177,7 @@ impl Default for Config {
             dfs_load_concurrency_per_request: 16,
             fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
             value_cache_capacity: 0.into(),
+            columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
@@ -178,12 +188,14 @@ impl Default for Config {
                 dynamic_capacity: true,
                 ..Default::default()
             },
+            extra_dirs: vec![],
             columnar_table_build_options: Default::default(),
             vector_index_build_options: Default::default(),
             fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
             read_columnar: false,
+            gc_lock_extra_cf: false,
         }
     }
 }

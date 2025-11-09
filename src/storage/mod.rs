@@ -86,7 +86,10 @@ use kvproto::{
     pdpb::QueryKind,
 };
 use pd_client::FeatureGate;
-use raftstore::store::{util::build_key_range, ReadStats, TxnExt, WriteStats};
+use raftstore::{
+    store::{util::build_key_range, ReadStats, TxnExt, WriteStats},
+    RegionInfoAccessor,
+};
 use rand::prelude::*;
 use resource_metering::{FutureExt, ResourceTagFactory};
 use tikv_kv::{OnAppliedCb, SnapshotExt};
@@ -269,6 +272,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+        region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Result<Self> {
         assert_eq!(config.api_version(), F::TAG, "Api version not match");
 
@@ -285,6 +289,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             Arc::clone(&quota_limiter),
             feature_gate,
             read_pool.clone(),
+            region_info_accessor,
         );
 
         info!("Storage started.");
@@ -3224,6 +3229,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             ts_provider,
+            None,
         )
     }
 
@@ -3253,6 +3259,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
+            None,
             None,
         )
     }
@@ -3771,6 +3778,7 @@ mod tests {
                     100.into(),
                     101.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 3),
@@ -4007,6 +4015,7 @@ mod tests {
                     ],
                     1.into(),
                     2.into(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -4348,6 +4357,7 @@ mod tests {
                     1.into(),
                     2.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 1),
@@ -4497,6 +4507,7 @@ mod tests {
                     1.into(),
                     2.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 1),
@@ -4583,6 +4594,7 @@ mod tests {
                     1.into(),
                     2.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 1),
@@ -4655,6 +4667,7 @@ mod tests {
                     100.into(),
                     110.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_value_callback(tx.clone(), 2, TxnStatus::committed(110.into())),
@@ -4666,6 +4679,7 @@ mod tests {
                     vec![Key::from_raw(b"y")],
                     101.into(),
                     111.into(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -4919,6 +4933,7 @@ mod tests {
                         start_ts,
                         commit_ts,
                         false,
+                        false,
                         Context::default(),
                     ),
                     expect_value_callback(tx.clone(), 1, TxnStatus::committed(commit_ts)),
@@ -5034,6 +5049,7 @@ mod tests {
                     vec![Key::from_raw(b"k")],
                     ts,
                     *ts.incr(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -5160,6 +5176,7 @@ mod tests {
                         start_ts,
                         commit_ts,
                         false,
+                        false,
                         Context::default(),
                     ),
                     expect_value_callback(tx.clone(), i as i32, TxnStatus::committed(commit_ts)),
@@ -5219,7 +5236,14 @@ mod tests {
         rx.recv().unwrap();
         storage
             .sched_txn_command(
-                commands::Commit::new(vec![k.clone()], ts, *ts.incr(), false, Context::default()),
+                commands::Commit::new(
+                    vec![k.clone()],
+                    ts,
+                    *ts.incr(),
+                    false,
+                    false,
+                    Context::default(),
+                ),
                 expect_value_callback(tx.clone(), 1, TxnStatus::committed(ts)),
             )
             .unwrap();
@@ -5244,7 +5268,14 @@ mod tests {
         rx.recv().unwrap();
         storage
             .sched_txn_command(
-                commands::Commit::new(vec![k.clone()], ts, *ts.incr(), false, Context::default()),
+                commands::Commit::new(
+                    vec![k.clone()],
+                    ts,
+                    *ts.incr(),
+                    false,
+                    false,
+                    Context::default(),
+                ),
                 expect_value_callback(tx, 3, TxnStatus::committed(ts)),
             )
             .unwrap();
@@ -5308,6 +5339,7 @@ mod tests {
                     100.into(),
                     101.into(),
                     false,
+                    false,
                     ctx,
                 ),
                 expect_ok_callback(tx, 2),
@@ -5364,6 +5396,7 @@ mod tests {
                     vec![Key::from_raw(b"x")],
                     100.into(),
                     101.into(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -5422,6 +5455,7 @@ mod tests {
                     ],
                     100.into(),
                     101.into(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -7882,6 +7916,7 @@ mod tests {
                     vec![k.clone()],
                     ts(10, 0),
                     ts(20, 0),
+                    true,
                     false,
                     Context::default(),
                 ),
@@ -7945,7 +7980,14 @@ mod tests {
 
         storage
             .sched_txn_command(
-                commands::Commit::new(vec![k], ts(25, 0), ts(28, 0), false, Context::default()),
+                commands::Commit::new(
+                    vec![k],
+                    ts(25, 0),
+                    ts(28, 0),
+                    false,
+                    false,
+                    Context::default(),
+                ),
                 expect_fail_callback(tx, 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
                         box mvcc::ErrorInner::TxnLockNotFound { .. },
@@ -8028,6 +8070,7 @@ mod tests {
                     vec![k1.clone()],
                     10.into(),
                     20.into(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -8242,6 +8285,7 @@ mod tests {
                     10.into(),
                     20.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -8364,6 +8408,7 @@ mod tests {
                         10.into(),
                         20.into(),
                         false,
+                        false,
                         Context::default(),
                     ),
                     expect_ok_callback(tx.clone(), 0),
@@ -8399,6 +8444,7 @@ mod tests {
                         vec![Key::from_raw(&key(2))],
                         30.into(),
                         40.into(),
+                        false,
                         false,
                         Context::default(),
                     ),
@@ -8658,6 +8704,7 @@ mod tests {
                         30.into(),
                         40.into(),
                         false,
+                        false,
                         Context::default(),
                     ),
                     expect_ok_callback(tx.clone(), 0),
@@ -8724,6 +8771,7 @@ mod tests {
                         vec![Key::from_raw(&key(6))],
                         10.into(),
                         20.into(),
+                        false,
                         false,
                         Context::default(),
                     ),
@@ -9147,6 +9195,7 @@ mod tests {
                     keys.clone(),
                     10.into(),
                     20.into(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -10035,6 +10084,7 @@ mod tests {
                     vec![Key::from_raw(b"k1")],
                     10.into(),
                     20.into(),
+                    false,
                     false,
                     Context::default(),
                 ),

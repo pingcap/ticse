@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_columnar;
+mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
 mod test_storage_class;
@@ -569,7 +570,13 @@ fn test_lock_cf_repeatable_read() {
     verify_locks(&snap, 120, 130, 3000, false);
     verify_locks(&snap, 130, 140, 4000, true);
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
-    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        150,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 
     // Write more mem table data.
     {
@@ -586,13 +593,25 @@ fn test_lock_cf_repeatable_read() {
 
     // Verify repeatable read.
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
-    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        150,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 
     // Check latest snapshot.
     let snap = shard.new_snap_access();
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
     verify_locks(&snap, 150, 160, txn_file_ver6, false);
-    verify_locks(&snap, 160, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        160,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 }
 
 #[rstest]
@@ -1182,7 +1201,13 @@ impl MetaIterator for EngineTester {
 }
 
 impl RecoverHandler for EngineTester {
-    fn recover(&self, _engine: &Engine, _shard: &Arc<Shard>, _info: &ShardMeta) -> Result<()> {
+    fn recover(
+        &self,
+        _engine: &Engine,
+        _shard: &Arc<Shard>,
+        _info: &ShardMeta,
+        _is_parent: bool,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -1416,7 +1441,7 @@ fn new_test_options(
     };
     info!("MIN_BLOB_SIZE={}", min_blob_size);
     let mut opts = Options::default();
-    opts.local_dir = path.as_ref().to_path_buf();
+    opts.local_dirs = vec![path.as_ref().to_path_buf()];
     opts.base_size = 64 << 10;
     opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 8 << 10;
@@ -1428,6 +1453,7 @@ fn new_test_options(
     opts.blob_table_build_options.min_blob_size = min_blob_size;
     opts.max_del_range_delay = Duration::from_secs(1);
     opts.read_columnar = true;
+    opts.gc_lock_extra_cf = true;
     opts
 }
 
@@ -1516,7 +1542,7 @@ fn new_l0table_file(
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
 
-    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32, None);
+    let mut builder = L0Builder::new(id, block_size, version.into(), ChecksumType::Crc32, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_inner_key(i);

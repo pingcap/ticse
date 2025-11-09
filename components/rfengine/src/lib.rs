@@ -1,8 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![feature(let_chains)]
 #![cfg_attr(test, feature(test))]
 // Bytes as map key
 #![allow(clippy::mutable_key_type)]
+#![feature(assert_matches)]
 
 #[cfg(test)]
 extern crate test;
@@ -27,6 +28,7 @@ mod metrics;
 pub use metrics::{
     RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
 };
+pub mod peers;
 pub mod service_worker;
 pub mod traits;
 pub mod utils;
@@ -80,6 +82,8 @@ pub enum Error {
     DfsWorkerUnhealthy { store_id: u64, epoch_id: u32 },
     #[error("Backup error: {0}")]
     Backup(String),
+    #[error("Async writer disabled")]
+    AsyncWriterDisabled,
     #[error("Other error: {0}")]
     Other(String),
 }

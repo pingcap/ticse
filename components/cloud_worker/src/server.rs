@@ -23,7 +23,10 @@ use kvengine::{
     dfs::{S3Fs, DFS_REMOTE_CACHE_ADDR_HEADER},
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
-    table::{schema_file::SchemaFile, sstable::BlockCache, ChecksumType},
+    table::{
+        columnar::ColumnarMetaCache, file::File, schema_file::SchemaFile, sstable::BlockCache,
+        ChecksumType,
+    },
     txn_chunk_manager::TxnChunkManager,
     CompactionCtx, CompactionRequest, CompactionType, IdAllocator, SnapAccess,
     CURRENT_COMPACTOR_VERSION, INCOMPATIBLE_COMPACTOR_ERROR_CODE,
@@ -61,28 +64,31 @@ use crate::{
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
+    Config,
 };
 
 pub(crate) struct Context {
+    pub config: Config,
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
     pub s3fs: Arc<S3Fs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
-    pub replication_scheduler: Option<ReplicationScheduler>,
+    pub rep_scheduler: Option<ReplicationScheduler>,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
+    pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub worker_limiter: WorkerLimiter,
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
-    pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Bytes, MetaFileCacheWeighter>>,
+    pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
 }
@@ -99,15 +105,22 @@ impl Context {
         } else {
             self.s3fs.clone()
         };
+        let prepare_type = if self.read_columnar {
+            PrepareType::All
+        } else {
+            PrepareType::SstOnly
+        };
         SnapCtx {
             dfs,
             master_key: self.master_key.clone(),
             block_cache: self.block_cache.clone(),
+            columnar_meta_cache: self.columnar_meta_cache.clone(),
             vector_index_cache: None,
+            columnar_file_cache: None,
             schema_files: self.schema_files.clone(),
             txn_chunk_manager: self.txn_chunk_manager.clone(),
             ia_ctx: self.ia_ctx.clone(),
-            prepare_type: PrepareType::All,
+            prepare_type,
             read_columnar: self.read_columnar,
             meta_file_cache: self.meta_file_cache.clone(),
         }
@@ -166,11 +179,8 @@ where
                             resp
                         }
                         path if path.starts_with("/cdc") => {
-                            replication_worker::handle_cdc_request(
-                                ctx.replication_scheduler.as_ref(),
-                                req,
-                            )
-                            .await
+                            replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
+                                .await
                         }
                         "/coprocessor" => handle_coprocessor(ctx, req).await,
                         "/load_data" => handle_load_data(ctx, req).await,
@@ -413,6 +423,7 @@ async fn handle_remote_coprocessor(
         cop_req,
         None,
         Duration::from_secs(60),
+        ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
         snap,
     )
@@ -633,9 +644,10 @@ async fn handle_remote_compaction(
         compression_lvl,
         id_allocator,
         encryption_key,
-        local_dir: None,
+        local_dirs: vec![],
         for_restore: false,
         checksum_type,
+        columnar_meta_cache: ctx.columnar_meta_cache.clone(),
     };
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(comp_ctx.req.shard_id);

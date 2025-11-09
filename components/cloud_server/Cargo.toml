@@ -17,10 +17,10 @@ failpoints = ["fail/failpoints"]
 cloud-aws = ["encryption_export/cloud-aws"]
 cloud-gcp = ["encryption_export/cloud-gcp"]
 test-engines-rocksdb = [
-  "tikv/test-engines-rocksdb",
+    "tikv/test-engines-rocksdb",
 ]
 test-engines-panic = [
-  "tikv/test-engines-panic",
+    "tikv/test-engines-panic",
 ]
 
 nortcheck = ["engine_rocks/nortcheck"]
@@ -54,6 +54,7 @@ grpcio = { version = "0.10", default-features = false, features = ["openssl-vend
 grpcio-health = { version = "0.10", default-features = false, features = ["protobuf-codec"] }
 hex = "0.4"
 hyper = { version = "0.14", features = ["full"] }
+hyper-rustls = "0.24.2"
 itertools = "0.10"
 keys = { path = "../keys", default-features = false }
 kvengine = { path = "../kvengine", default-features = false }
@@ -70,6 +71,7 @@ num_cpus = "1"
 online_config = { path = "../online_config" }
 openssl = "0.10"
 overload_protector = { workspace = true }
+papaya = "0.2.3"
 paste = "1.0"
 pd_client = { path = "../pd_client", default-features = false }
 pin-project = "1.0"
@@ -85,6 +87,7 @@ rand = "0.8"
 recovery = { workspace = true }
 regex = "1.5"
 resolved_ts = { path = "../resolved_ts", default-features = false }
+resource_control = { path = "../resource_control", default-features = false }
 resource_metering = { path = "../resource_metering" }
 rev_lines = "0.2.1"
 rfengine = { path = "../rfengine", default-features = false }
@@ -103,12 +106,12 @@ sysinfo = "0.26"
 tempfile = "3.0"
 thiserror = "1.0"
 tidb_query_common = { path = "../tidb_query_common" }
+tidb_query_datatype = { path = "../tidb_query_datatype" }
 tikv = { path = "../..", default-features = false }
 tikv_alloc = { path = "../tikv_alloc" }
 tikv_kv = { path = "../tikv_kv" }
 tikv_util = { path = "../tikv_util", default-features = false }
 tokio = { version = "1.12", features = ["full"] }
-tokio-openssl = "0.6"
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 tokio-util = "0.7"
 toml = "0.5"

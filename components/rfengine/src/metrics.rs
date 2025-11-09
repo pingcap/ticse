@@ -111,6 +111,17 @@ lazy_static! {
         "raft_engine_dfs_worker_healthy",
         "Status of healthy dfs worker",
     ).unwrap();
+    pub static ref RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE: IntGauge = register_int_gauge!(
+        "raft_engine_double_write_healthy",
+        "Status of healthy wal double write",
+    )
+    .unwrap();
+    pub static ref RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "raft_engine_write_throttle_duration_seconds",
+        "Bucketed histogram of rfengine write throttle duration",
+        exponential_buckets(0.01, 2.0, 15).unwrap() // start from 0.01s
+    )
+    .unwrap();
 }
 
 #[cfg(feature = "testexport")]

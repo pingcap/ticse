@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cmp,
     collections::HashMap,
     fmt, fs,
     io::Write,
@@ -25,17 +26,23 @@ use native_br::{
     backup_worker,
     backup_worker::BackupWorker,
     common::get_all_incremental_backups,
-    restore,
+    restore, restore_keyspace,
     restore_keyspace::{
-        restore_keyspace_with_cfg, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
+        restore_keyspace_with_cfg, ObjectCache, ReportRestoreStepTrait, RestoreStep,
+        RestoredKeyspace,
     },
 };
 use pd_client::PdClient;
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
-    config::ReadableDuration, debug, error, errors::Context as _, info, time::Instant, warn,
-    HandyRwLock,
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    debug, error,
+    errors::Context as _,
+    info,
+    sys::SysQuota,
+    time::Instant,
+    warn, HandyRwLock,
 };
 use tokio::runtime::Runtime;
 
@@ -47,7 +54,6 @@ use crate::{
 };
 
 const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
-pub(crate) const MAX_RESTORE_CONCURRENCY: usize = 128;
 const MAX_BACKUP_COUNT_PER_PAGE: usize = 1000; // Same with dfs list.
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
@@ -732,6 +738,8 @@ pub(crate) struct BrContext {
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
+    restore_concurrency: usize,
+    object_cache: Option<ObjectCache>,
 }
 
 impl BrContext {
@@ -882,6 +890,7 @@ impl BrContext {
             &self.runtime,
             truncate_ts,
             progress_reporter,
+            self.object_cache.clone(),
         )?)
     }
 
@@ -1063,6 +1072,8 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    /// Interval for gathering backup requests as a batch.
+    pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
     /// `backup_ts` to rfengine during backup.
     pub backup_delay: ReadableDuration,
@@ -1077,6 +1088,15 @@ pub struct NativeBrConfig {
     /// Whether to tolerate unavailability of no more than one store when
     /// restore.
     pub restore_tolerate_err: bool,
+
+    pub restore_store_concurrency: usize,
+    pub restore_concurrency_per_core: f64,
+    pub restore_object_cache_capacity: AbsoluteOrPercentSize,
+    pub restore_cache_for_decompressed_wal_chunks: bool,
+    pub wal_chunk_target_file_size: ReadableSize,
+
+    /// See `RestoreConfig::lower_memory`.
+    pub lower_memory: bool,
 }
 
 impl Default for NativeBrConfig {
@@ -1091,6 +1111,7 @@ impl Default for NativeBrConfig {
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            backup_batch_interval: ReadableDuration::secs(5),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
@@ -1098,6 +1119,22 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
+            restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
+            restore_concurrency_per_core: 1.0,
+            restore_object_cache_capacity: 0.into(),
+            restore_cache_for_decompressed_wal_chunks: false,
+            wal_chunk_target_file_size: ReadableSize::mb(64),
+            lower_memory: false,
+        }
+    }
+}
+
+impl NativeBrConfig {
+    fn object_cache_average_item_size(&self) -> u64 {
+        if self.restore_cache_for_decompressed_wal_chunks {
+            self.wal_chunk_target_file_size.0
+        } else {
+            self.wal_chunk_target_file_size.0 / 3
         }
     }
 }
@@ -1120,7 +1157,27 @@ impl NativeBrManager {
             backup_config,
             pd_client.clone(),
             config.native_br.backup_interval.0,
+            config.native_br.backup_batch_interval.0,
         );
+        let restore_concurrency = cmp::max(
+            (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
+            2,
+        );
+        info!(
+            "native_br: restore concurrency limit: {}",
+            restore_concurrency
+        );
+        let object_cache_capacity = config
+            .native_br
+            .restore_object_cache_capacity
+            .as_memory_size();
+        let object_cache = (object_cache_capacity > 0).then(|| {
+            info!("native_br: create object cache"; "capacity" => object_cache_capacity);
+            ObjectCache::new(
+                object_cache_capacity,
+                config.native_br.object_cache_average_item_size(),
+            )
+        });
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1129,6 +1186,8 @@ impl NativeBrManager {
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
+            restore_concurrency,
+            object_cache,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1181,8 +1240,15 @@ impl NativeBrManager {
         restore_source: RestoreSource,
         restore_type: RestoreType,
     ) -> Result<bool> {
-        if self.get_not_final_task_count() >= MAX_RESTORE_CONCURRENCY {
-            return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
+        let current_tasks = self.get_not_final_task_count();
+        let limit = self.context.restore_concurrency;
+        if current_tasks >= limit {
+            warn!("reach concurrency limit"; "current" => current_tasks, "limit" => limit);
+            // TODO: pending in a queue, other than return error directly.
+            return Err(Error::ReachConcurrencyLimit {
+                current: current_tasks,
+                limit,
+            });
         }
 
         let restore_params = RestoreParams::new(

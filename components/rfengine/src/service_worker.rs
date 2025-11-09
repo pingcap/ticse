@@ -12,6 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use file_system::IoRateLimiter;
 use kvengine::dfs::S3Fs;
 use rfenginepb::StoreBackupMeta;
 use slog_global::{error, info};
@@ -27,8 +28,9 @@ use crate::{
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::Manifest,
+    write_batch::PeerBatch,
     writer::WalWriter,
-    BackupTask, Error,
+    BackupTask, Error, Result, RfEngineConfig,
 };
 
 pub(crate) struct ObjectStorageWorkerHandle {
@@ -44,18 +46,28 @@ impl ObjectStorageWorkerHandle {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")] // Be uniform with status server interfaces.
+pub struct WalProgress {
+    pub epoch: u32,
+    pub offset: u64,
+}
+
 pub(crate) enum ServiceTask {
     Dump {
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        callback: Box<dyn FnOnce(crate::Result<(Bytes, bool)>) + Send>,
+        callback: Box<dyn FnOnce(Result<(Bytes, bool)>) + Send>,
+    },
+    GetProgress {
+        callback: Box<dyn FnOnce(Result<WalProgress>) + Send>,
     },
     Rotate {
         epoch_id: u32,
     },
     Write {
-        wb: crate::write_batch::WriteBatch,
+        wb: Arc<Vec<PeerBatch>>,
     },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
@@ -69,6 +81,7 @@ impl fmt::Debug for ServiceTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ServiceTask::Dump { .. } => write!(f, "ServiceTask::Dump"),
+            ServiceTask::GetProgress { .. } => write!(f, "ServiceTask::GetProgress"),
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
@@ -79,12 +92,15 @@ impl fmt::Debug for ServiceTask {
     }
 }
 
+const ASYNC_WRITER_SYNC_SIZE: u64 = 256 * 1024;
+
 /// Service worker maintains the async WAL files, provide read service for HTTP
 /// API, compaction and backup tasks.
 pub(crate) struct ServiceWorker {
     engine_id: Arc<AtomicU64>,
     epoch_id: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
+    bytes_since_last_sync: u64,
     rx: Receiver<ServiceTask>,
     compact_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
@@ -94,6 +110,7 @@ pub(crate) struct ServiceWorker {
 impl ServiceWorker {
     pub(crate) fn new(
         dir: PathBuf,
+        cfg: &RfEngineConfig,
         epoch_id: u32,
         async_wal_writer: Option<WalWriter>,
         rx: Receiver<ServiceTask>,
@@ -101,18 +118,19 @@ impl ServiceWorker {
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup: Option<(LightweightBackupConfig, Arc<S3Fs>)>,
         healthy: Healthy,
-        compact_wal_sync_concurrency: usize,
+        compact_rate_limiter: Option<Arc<IoRateLimiter>>,
     ) -> Self {
         let engine_id = manifest.engine_id.clone();
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
         let mut compact_worker = CompactWorker::new(
             dir.clone(),
+            cfg,
             compact_rx,
             manifest,
             compacted_epoch.clone(),
             lightweight_backup.as_ref(),
             healthy.clone(),
-            compact_wal_sync_concurrency,
+            compact_rate_limiter,
         );
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())
@@ -122,6 +140,7 @@ impl ServiceWorker {
             task_sender: compact_worker_tx.clone(),
             handle: Some(handle),
         };
+        let epoch_rotate_len = cfg.epoch_rotate_len;
 
         let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
         let dfs_worker_handle = if let Some((cfg, s3fs)) = lightweight_backup {
@@ -130,6 +149,7 @@ impl ServiceWorker {
                 cfg,
                 s3fs,
                 epoch_id,
+                epoch_rotate_len,
                 engine_id.clone(),
                 healthy.clone(),
                 dfs_worker_rx,
@@ -151,6 +171,7 @@ impl ServiceWorker {
             engine_id,
             epoch_id: service_worker_epoch,
             async_wal_writer,
+            bytes_since_last_sync: 0,
             dfs_worker_handle,
             rx,
             compact_worker_handle,
@@ -171,6 +192,9 @@ impl ServiceWorker {
                     callback,
                 } => {
                     self.handle_dump(epoch_id, start_off, end_off, callback);
+                }
+                ServiceTask::GetProgress { callback } => {
+                    self.handle_get_progress(callback);
                 }
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
@@ -198,11 +222,20 @@ impl ServiceWorker {
         self.engine_id.load(Ordering::SeqCst)
     }
 
-    fn handle_write(&mut self, wb: &crate::write_batch::WriteBatch) {
+    fn handle_write(&mut self, wb: &[PeerBatch]) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
-            wal_writer.write_batch(wb).unwrap();
-            let file_off = wal_writer.file_off;
-            let epoch_id = wal_writer.epoch_id;
+            let old_file_off = wal_writer.file_off;
+            let (epoch_id, file_off, rotated) = wal_writer.write_batch(wb).unwrap();
+            if rotated {
+                // When rotated, the old file is already synced.
+                self.bytes_since_last_sync = 0;
+            } else {
+                self.bytes_since_last_sync += file_off - old_file_off;
+            }
+            if self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
+                wal_writer.file().sync_data().unwrap();
+                self.bytes_since_last_sync = 0;
+            }
             if self.is_lightweight_enabled() {
                 // Send write task to object storage worker.
                 let task = crate::dfs_worker::ObjectStorageTask::Sync { epoch_id, file_off };
@@ -211,14 +244,19 @@ impl ServiceWorker {
         }
     }
 
+    /// `partial_content`:
+    /// - When `end_off == 0`, `partial_content` is true means that there is
+    ///   more epoches.
+    /// - When `end_off > 0`, `partial_content` is true means that the epoch (of
+    ///   `epoch_id`) has more content after `end_off`.
     fn handle_dump(
         &mut self,
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        callback: Box<dyn FnOnce(crate::Result<(Bytes, bool)>) + Send>,
+        callback: Box<dyn FnOnce(Result<(Bytes, bool /* partial_content */)>) + Send>,
     ) {
-        if let Some(writer) = self.async_wal_writer.as_ref() {
+        let res = if let Some(writer) = self.async_wal_writer.as_ref() {
             let mut partial_content = false;
             let store_id = self.get_engine_id();
             // Check the WAL chunk meta is valid.
@@ -228,36 +266,55 @@ impl ServiceWorker {
                     store_id, epoch_id, start_off, end_off, writer.epoch_id, writer.file_off
                 );
                 error!("{}", msg);
-                callback(Err(crate::Error::Other(msg)));
+                callback(Err(Error::Other(msg)));
                 return;
-            } else if epoch_id + 3 < writer.epoch_id {
+            } else if epoch_id + writer.epoch_rotate_len as u32 - 1 < writer.epoch_id {
                 // The epoch_id is too old and has been overwritten.
                 info!(
                     "{}: handle dump: epoch is overwritten: epoch {} writer epoch {}",
                     store_id, epoch_id, writer.epoch_id
                 );
-                callback(Err(crate::Error::WalEpochOverwritten { epoch_id }));
+                callback(Err(Error::WalEpochOverwritten { epoch_id }));
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.
+            #[allow(clippy::collapsible_else_if)]
             let effective_end_off = if end_off == 0 {
                 if writer.epoch_id == epoch_id {
                     writer.file_off
                 } else {
                     partial_content = true;
-                    let wal_file_name = wal_file_name(&writer.dir, epoch_id);
+                    let wal_file_name =
+                        wal_file_name(&writer.dir, epoch_id, writer.epoch_rotate_len);
                     let file_meta = fs::metadata(wal_file_name).unwrap();
                     file_meta.len()
                 }
             } else {
-                end_off
+                if writer.epoch_id == epoch_id {
+                    debug_assert!(end_off <= writer.file_off);
+                    partial_content = true;
+                    end_off.min(writer.file_off)
+                } else {
+                    let wal_file_name =
+                        wal_file_name(&writer.dir, epoch_id, writer.epoch_rotate_len);
+                    let file_len = fs::metadata(wal_file_name).unwrap().len();
+                    debug_assert!(end_off <= file_len);
+                    partial_content = end_off < file_len;
+                    end_off.min(file_len)
+                }
             };
             info!(
                 "{}: dump latest wal epoch {} start_off {} end_off {} effective_end_off {} writer epoch {}",
                 store_id, epoch_id, start_off, end_off, effective_end_off, writer.epoch_id,
             );
-            match dump_wal_chunk(&writer.dir, epoch_id, start_off, effective_end_off) {
-                Ok(chunk) => callback(Ok((chunk, partial_content))),
+            match dump_wal_chunk(
+                &writer.dir,
+                epoch_id,
+                writer.epoch_rotate_len,
+                start_off,
+                effective_end_off,
+            ) {
+                Ok(chunk) => Ok((chunk, partial_content)),
                 Err(err) => {
                     let msg = format!(
                         "{}: dump wal chunk epoch {} start_off {} end_off {} failed {:?}",
@@ -268,10 +325,26 @@ impl ServiceWorker {
                         err
                     );
                     error!("{}", msg);
-                    callback(Err(crate::Error::Other(msg)));
+                    Err(Error::Other(msg))
                 }
             }
-        }
+        } else {
+            Err(Error::AsyncWriterDisabled)
+        };
+        callback(res);
+    }
+
+    fn handle_get_progress(&mut self, callback: Box<dyn FnOnce(Result<WalProgress>) + Send>) {
+        let res = if let Some(writer) = &self.async_wal_writer {
+            let progress = WalProgress {
+                epoch: writer.epoch_id,
+                offset: writer.file_off,
+            };
+            Ok(progress)
+        } else {
+            Err(Error::AsyncWriterDisabled)
+        };
+        callback(res);
     }
 
     fn handle_flush(&mut self) {
@@ -359,9 +432,15 @@ impl ServiceWorker {
     }
 }
 
-fn dump_wal_chunk(dir: &Path, epoch_id: u32, start_off: u64, end_off: u64) -> crate::Result<Bytes> {
+fn dump_wal_chunk(
+    dir: &Path,
+    epoch_id: u32,
+    epoch_rotate_len: usize,
+    start_off: u64,
+    end_off: u64,
+) -> crate::Result<Bytes> {
     // `epoch_id` already checked in the caller.
-    let mut file = fs::File::open(wal_file_name(dir, epoch_id))?;
+    let mut file = fs::File::open(wal_file_name(dir, epoch_id, epoch_rotate_len))?;
     let file_len = file.metadata()?.len();
     if end_off > file_len {
         return Err(Error::Eof);

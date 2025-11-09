@@ -133,14 +133,20 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--upgrade-test-duration" "$2")
 		shift
 		;;
-	--disable-kv-engine-meta-diff)
-		RUN_ARGS+=("--disable-kv-engine-meta-diff")
-		;;
-	--enable-value-cache)
-		RUN_ARGS+=("--enable-value-cache")
+	--disable-value-cache)
+		RUN_ARGS+=("--disable-value-cache")
 		;;
 	--enable-tiflash-write-node)
 		RUN_ARGS+=("--enable-tiflash-write-node")
+		;;
+	--disable-columnar-normal-workload)
+		RUN_ARGS+=("--disable-columnar-normal-workload")
+		;;
+	--disable-columnar-dynamic-workload)
+		RUN_ARGS+=("--disable-columnar-dynamic-workload")
+		;;
+	--disable-columnar-partition-workload)
+		RUN_ARGS+=("--disable-columnar-partition-workload")
 		;;
 	--tidb-next-gen)
 		RUN_ARGS+=("--tidb-next-gen")

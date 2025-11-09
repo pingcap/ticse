@@ -32,6 +32,10 @@ use kvproto::{
 };
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
+use resource_control::{
+    KeyspaceReadLimiter, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent,
+    ResourcePublisher, Scope, Severity, REQUEST_WAIT_HISTOGRAM_VEC,
+};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
 use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
@@ -105,6 +109,8 @@ pub struct Endpoint<E: Engine> {
 
     _phantom: PhantomData<E>,
 
+    max_resp_size: u64,
+
     quota_limiter: Arc<QuotaLimiter>,
 
     remote_ctx: Option<RemoteContext>,
@@ -114,6 +120,10 @@ pub struct Endpoint<E: Engine> {
     pub overload_protector: Option<OverloadProtector>,
 
     security_mgr: Arc<SecurityManager>,
+
+    pub resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+    pub resource_controller: Option<ResourceController>,
+    pub read_limiter: Option<ReadLimiter>,
 
     status_addr: String,
 }
@@ -162,7 +172,11 @@ impl<E: Engine> Endpoint<E> {
             remote_pool: None,
             overload_protector,
             security_mgr,
+            resource_publisher: None,
+            resource_controller: None,
+            read_limiter: None,
             status_addr,
+            max_resp_size: cfg.cop_max_resp_size.0,
         }
     }
 
@@ -198,6 +212,12 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         );
         self.remote_pool = Some(pool);
+    }
+
+    pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
+        self.resource_publisher = Some(controller.publisher());
+        self.read_limiter = controller.get_read_limiter();
+        self.resource_controller = Some(controller);
     }
 
     fn check_memory_locks(
@@ -242,10 +262,16 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
         is_streaming: bool,
+        max_resp_size: u64,
     ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(api_version, {
-            self.parse_request_and_check_memory_locks_impl::<API>(req, peer, is_streaming)
+            self.parse_request_and_check_memory_locks_impl::<API>(
+                req,
+                peer,
+                is_streaming,
+                max_resp_size,
+            )
         })
     }
 
@@ -258,6 +284,7 @@ impl<E: Engine> Endpoint<E> {
         mut req: coppb::Request,
         peer: Option<String>,
         is_streaming: bool,
+        max_resp_size: u64,
     ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
@@ -336,9 +363,20 @@ impl<E: Engine> Endpoint<E> {
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    if let Some(handler) =
-                        try_remote_dag_handler(snap.get_kvengine_snap(), &dag, req_ctx, remote_ctx)
-                    {
+                    let paging_size = match req.get_paging_size() {
+                        0 => None,
+                        i => Some(i),
+                    };
+                    if let Some(handler) = try_remote_dag_handler(
+                        snap.get_kvengine_snap(),
+                        &dag,
+                        req_ctx,
+                        remote_ctx,
+                        paging_size,
+                    ) {
+                        with_tls_tracker(|tracker| {
+                            tracker.req_info.is_remote = true;
+                        });
                         return Ok(handler);
                     }
                     let data_version = snap.ext().get_data_version();
@@ -348,10 +386,6 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
                     );
-                    let paging_size = match req.get_paging_size() {
-                        0 => None,
-                        i => Some(i),
-                    };
                     dag::DagHandlerBuilder::new(
                         dag,
                         req_ctx.ranges.clone(),
@@ -360,6 +394,7 @@ impl<E: Engine> Endpoint<E> {
                         batch_row_limit,
                         req.get_is_cache_enabled(),
                         paging_size,
+                        max_resp_size,
                         quota_limiter,
                     )
                     .data_version(data_version)
@@ -523,6 +558,12 @@ impl<E: Engine> Endpoint<E> {
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_ctx: Option<RemoteContext>,
+        resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+        keyspace_read_limiter: Option<(
+            KeyspaceReadLimiter,
+            bool, // dry_run
+            bool, // debug
+        )>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
@@ -567,6 +608,36 @@ impl<E: Engine> Endpoint<E> {
         } else {
             handler_builder(snapshot, &tracker.req_ctx)?
         };
+
+        tracker.on_slow_down();
+
+        let (mut request_type, mut is_remote) = (RequestType::Unknown, false);
+        with_tls_tracker(|tracker| {
+            request_type = tracker.req_info.request_type;
+            is_remote = tracker.req_info.is_remote;
+        });
+        if let Some((keyspace_read_limiter, dry_run, debug)) = &keyspace_read_limiter
+            && !is_remote
+            && matches!(request_type, RequestType::CoprocessorDag)
+        {
+            let wait_time = if *dry_run {
+                keyspace_read_limiter.take_wait_time()
+            } else {
+                keyspace_read_limiter.wait().await
+            };
+            REQUEST_WAIT_HISTOGRAM_VEC
+                .with_label_values(&["read"])
+                .observe(wait_time.as_secs_f64());
+            if *debug && !wait_time.is_zero() {
+                let keyspace_id = tracker.req_ctx.context.keyspace_id;
+                let region_id = tracker.req_ctx.context.region_id;
+                let task_id = tracker.req_ctx.context.task_id;
+                info!(
+                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                    keyspace_id, region_id, task_id, *dry_run, wait_time
+                );
+            }
+        }
 
         tracker.on_begin_all_items();
 
@@ -615,6 +686,25 @@ impl<E: Engine> Endpoint<E> {
             resp.set_exec_details_v2(exec_details_v2);
         }
         resp.set_latest_buckets_version(buckets_version);
+        if let Some(resource_publisher) = &resource_publisher
+            && !is_remote
+            && matches!(request_type, RequestType::CoprocessorDag)
+            && processed_size > 0
+        {
+            resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Read {
+                    bytes: processed_size as u64,
+                },
+                scope: Scope::Region {
+                    keyspace_id: tracker.req_ctx.context.keyspace_id,
+                    region_id: tracker.req_ctx.context.region_id,
+                },
+                severity: Severity::Normal,
+            }));
+            if let Some((keyspace_read_limiter, ..)) = &keyspace_read_limiter {
+                keyspace_read_limiter.consume(processed_size)
+            }
+        }
         Ok(resp)
     }
 
@@ -628,6 +718,7 @@ impl<E: Engine> Endpoint<E> {
         handler_builder: RequestHandlerBuilder<E::Snap>,
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         let key_ranges = req_ctx
             .ranges
@@ -641,6 +732,27 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
 
         let remote_ctx = self.remote_ctx.clone();
+        let (resource_enabled, resource_dry_run, resource_debug) = self
+            .resource_controller
+            .as_ref()
+            .map(|controller| {
+                (
+                    controller.get_enabled(),
+                    controller.get_dry_run(),
+                    controller.get_debug(),
+                )
+            })
+            .unwrap_or_default();
+        let (resource_publisher, keyspace_read_limiter) = if resource_enabled {
+            let keyspace_read_limiter = self
+                .read_limiter
+                .as_ref()
+                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
+                .map(|limiter| (limiter, resource_dry_run, resource_debug));
+            (self.resource_publisher.clone(), keyspace_read_limiter)
+        } else {
+            (None, None)
+        };
         let res = self
             .read_pool
             .spawn_handle(
@@ -649,6 +761,8 @@ impl<E: Engine> Endpoint<E> {
                     tracker,
                     handler_builder,
                     remote_ctx,
+                    resource_publisher,
+                    keyspace_read_limiter,
                 )
                 .in_resource_metering_tag(resource_tag),
                 priority,
@@ -690,7 +804,7 @@ impl<E: Engine> Endpoint<E> {
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         let result_of_future = self
-            .parse_request_and_check_memory_locks(req, peer, false)
+            .parse_request_and_check_memory_locks(req, peer, false, self.max_resp_size)
             .map(|(handler_builder, req_ctx)| self.handle_unary_request(req_ctx, handler_builder));
         async move {
             let res = match result_of_future {
@@ -754,7 +868,12 @@ impl<E: Engine> Endpoint<E> {
             );
             let mut response = coppb::StoreBatchTaskResponse::new();
             response.set_task_id(task_id);
-            match self.parse_request_and_check_memory_locks(cur_req, peer.clone(), false) {
+            match self.parse_request_and_check_memory_locks(
+                cur_req,
+                peer.clone(),
+                false,
+                self.max_resp_size,
+            ) {
                 Ok((handler_builder, req_ctx)) => {
                     let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
                     set_tls_tracker_token(cur_tracker);
@@ -924,7 +1043,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
         let result_of_stream = self
-            .parse_request_and_check_memory_locks(req, peer, true)
+            .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
             .and_then(|(handler_builder, req_ctx)| {
                 self.handle_stream_request(req_ctx, handler_builder)
             }); // Result<Stream<Resp, Error>, Error>
@@ -1004,6 +1123,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
+    max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
@@ -1013,6 +1133,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             req,
             peer,
             max_handle_duration,
+            max_resp_size,
             quota_limiter,
             snap,
         )
@@ -1024,6 +1145,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     mut req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
+    max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
@@ -1095,6 +1217,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 64,
                 req.get_is_cache_enabled(),
                 paging_size,
+                max_resp_size,
                 quota_limiter,
             )
             .data_version(data_version)

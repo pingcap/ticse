@@ -52,10 +52,10 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref ENGINE_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_throttle_action_total",
-        "Total number of actions for flow control.",
-        &["limiter", "action"]
+    pub static ref ENGINE_LIMITER_THROTTLE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_limiter_throttle_counter",
+        "Counter when throttle happens.",
+        &["limiter"]
     )
     .unwrap();
     pub static ref ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM: Histogram = register_histogram!(
@@ -133,6 +133,14 @@ lazy_static! {
         "kv_engine_vector_index_cache_miss",
         "Total number of vector index cache miss",
     ).unwrap();
+    pub static ref ENGINE_COLUMNAR_FILE_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_columnar_file_cache_hit",
+        "Total number of columnar file cache hit",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_FILE_CACHE_MISS: IntCounter = register_int_counter!(
+        "kv_engine_columnar_file_cache_miss",
+        "Total number of columnar file cache miss",
+    ).unwrap();
     pub static ref ENGINE_VALUE_CACHE_CACHE_FILL: IntCounter = register_int_counter!(
         "kv_engine_value_cache_fill",
         "Total number of value cache fill",
@@ -141,6 +149,43 @@ lazy_static! {
         "kv_engine_value_cache_hit",
         "Total number of value cache hit",
     ).unwrap();
+    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_trigger_counter",
+        "Total number of kvengine compaction with a label of compaction type triggered",
+        &["type"]
+    ).unwrap();
+    pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_duplicated_changeset_counter",
+        "Total number of kvengine duplicated change set",
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_result_counter",
+        "Total number of kvengine compaction with a label of compaction result",
+        &["result"]
+    ).unwrap();
+    pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_columnar_prefetch_duration_seconds",
+        "Bucketed histogram of columnar prefetch segments duration",
+        exponential_buckets(0.1, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_columnar_prefetch_cache_hit",
+        "Bucketed histogram of columnar prefetch cache hit",
+        linear_buckets(50.0, 2.0, 25).unwrap()
+    )
+    .unwrap();
+    pub static ref COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_columnar_fetch_snapshot_duration_seconds",
+        "Bucketed histogram of columnar fetch snapshot duration",
+        exponential_buckets(0.1, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER: Counter = register_counter!(
+        "kv_engine_columnar_fetch_snapshot_retry_count",
+        "Count of columnar fetch snapshot retry",
+    )
+    .unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {
