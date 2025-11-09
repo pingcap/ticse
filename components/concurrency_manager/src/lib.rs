@@ -266,6 +266,7 @@ impl ConcurrencyManager {
         }
 
         txn_debug!(
+            tikv_util::logger::TraceCategory::ReqResp,
             "ConcurrencyManager::update_max_ts entry";
             "new_ts" => ?new_ts,
             "old_max_ts" => ?self.max_ts(),
