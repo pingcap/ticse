@@ -13,10 +13,9 @@ use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
 use cloud_server::{server::GRPC_THREAD_PREFIX, TikvServer};
-use cloud_worker::{
-    local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker, CloudWorkerLimiterConfig,
-};
+use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
+use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{http, Body, Request};
@@ -40,6 +39,8 @@ use kvproto::{
 };
 use log_wrappers::Value;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
+use raftstore::RegionInfoAccessor;
+use rand::prelude::*;
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
@@ -296,6 +297,18 @@ impl ServerCluster {
         &self.confs
     }
 
+    pub fn get_any_node_config(&self) -> Option<&TikvConfig> {
+        self.confs.values().next()
+    }
+
+    pub fn get_mem_table_size(&self) -> ReadableSize {
+        self.get_any_node_config()
+            .unwrap()
+            .rocksdb
+            .writecf
+            .write_buffer_size
+    }
+
     pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
         self.confs.insert(node_id, conf);
     }
@@ -355,6 +368,11 @@ impl ServerCluster {
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_raft_engine()
+    }
+
+    pub fn get_region_info_accessor(&self, node_id: u16) -> RegionInfoAccessor {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_region_info_accessor()
     }
 
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
@@ -907,7 +925,7 @@ impl ServerCluster {
                 Duration::ZERO
             };
 
-            let tikv_worker_conf = cloud_worker::Config {
+            let mut tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
@@ -922,6 +940,7 @@ impl ServerCluster {
                 txn_chunk_target_block_size: TXN_CHUNK_TARGET_BLOCK_SIZE,
                 cop_block_cache_size: opts.cop_block_cache_size,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
+                cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
                 native_br: NativeBrConfig {
                     backup_interval: ReadableDuration(backup_interval),
@@ -943,16 +962,17 @@ impl ServerCluster {
                     interval: ReadableDuration::secs(10),
                     ia: IaGcConfig::new_for_test(),
                 },
-                worker_limiter: CloudWorkerLimiterConfig {
-                    // Temporary configs to fix https://github.com/tidbcloud/cloud-storage-engine/issues/2934.
-                    // TODO: remove after upgrade.
-                    global_concurrency_factor: 10.0,
-                    keyspace_concurrency_factor: 8.0,
-                    vector_index_concurrency_factor: 1.0,
-                },
                 memory_upper_threshold,
                 ..Default::default()
             };
+
+            // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
+            // The value is not used as replication worker is disabled.
+            // TODO: remove after next upgrade.
+            tikv_worker_conf
+                .replication_worker
+                .merged_engine
+                .block_cache_size = (1024 * 1024).into();
 
             self.tikv_worker_configs.insert(idx, tikv_worker_conf);
         }
@@ -1198,6 +1218,25 @@ impl ServerCluster {
 
         keyspace_id
     }
+
+    pub fn create_object_cache_randomly(&self) -> Option<ObjectCache> {
+        use rand::prelude::*;
+        let factor = *[0, 4, 32, 128].choose(&mut thread_rng()).unwrap();
+        (factor > 0).then(|| {
+            // Ignore the "cache_for_decompressed_wal_chunks" for simplicity.
+            let compressed_wal_chunk_size = self
+                .get_any_node_config()
+                .unwrap()
+                .rfengine
+                .wal_chunk_target_file_size
+                .0
+                / 3;
+            ObjectCache::new(
+                compressed_wal_chunk_size * factor,
+                compressed_wal_chunk_size,
+            )
+        })
+    }
 }
 
 impl Drop for ServerCluster {
@@ -1321,6 +1360,7 @@ pub fn new_test_config(
     nodes_count: usize,
     memory_capacity_ratio: f64,
 ) -> TikvConfig {
+    let mut rng = thread_rng();
     let mut config = TikvConfig::default();
     config.security.master_key.vendor = "test".to_string();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
@@ -1335,6 +1375,7 @@ pub fn new_test_config(
     config.server.grpc_concurrency = 2;
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
+    config.server.cop_max_resp_size = ReadableSize::kb(256);
     config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
@@ -1345,6 +1386,7 @@ pub fn new_test_config(
     config.raft_store.raft_log_gc_no_kv_count = 1;
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.peer_long_check_interval = ReadableDuration::secs(2);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
     config.raft_store.store_batch_system.pool_size = 2;
     config.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
@@ -1353,10 +1395,19 @@ pub fn new_test_config(
     config.rocksdb.max_background_jobs = 2;
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
+    config.rfengine.rlog_file_size =
+        config.rfengine.target_file_size / *[2, 8, 32].choose(&mut rng).unwrap();
+    config.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+    config.rfengine.enable_compact_rate_limiter = rng.gen_bool(0.5);
+    config.rfengine.epoch_rotate_len = rng.gen_range(4..=8);
+    // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",
+    // base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
-    config.kvengine.value_cache_capacity = 0.into();
+    config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
+    config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
+    config.kvengine.gc_lock_extra_cf = true;
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1563,6 +1614,20 @@ impl TryWaiter {
             panic!("{}", fail_msg());
         }
     }
+
+    pub fn must_wait_result<T, E, F, FnMsg>(&self, f: F, fail_msg: FnMsg) -> T
+    where
+        E: std::fmt::Debug,
+        F: FnMut() -> Result<T, E>,
+        FnMsg: FnOnce() -> String,
+    {
+        match self.try_wait_result(f) {
+            Ok(t) => t,
+            Err(err) => {
+                panic!("{}: {:?}", fail_msg(), err);
+            }
+        }
+    }
 }
 
 #[track_caller]
@@ -1665,6 +1730,15 @@ where
     F: FnMut() -> std::result::Result<T, E>,
 {
     TryWaiter::timeout(seconds).try_wait_result(f)
+}
+
+pub fn must_wait_result<F, T, E, FnMsg>(f: F, seconds: usize, fail_msg: FnMsg) -> T
+where
+    E: std::fmt::Debug,
+    F: FnMut() -> Result<T, E>,
+    FnMsg: FnOnce() -> String,
+{
+    TryWaiter::timeout(seconds).must_wait_result(f, fail_msg)
 }
 
 #[derive(Default, Debug)]

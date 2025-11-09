@@ -35,6 +35,7 @@ use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
+        columnar::ColumnarMetaCache,
         sstable::{BlockCache, BlockCacheType},
         ChecksumType,
     },
@@ -50,7 +51,7 @@ use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
 #[cfg(feature = "testexport")]
 pub use schema_manager::get_keyspace_stats_from_store;
 pub use schema_manager::{
-    broadcast_schema_update_to_all_stores, SchemaManager, SchemaManagerConfig,
+    broadcast_schema_update_to_all_stores, SchemaManager, SchemaManagerConfig, SchemaMgrContext,
 };
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
@@ -63,10 +64,8 @@ use tikv_util::{
     sys::{record_global_memory_usage, SysQuota},
     time::Instant,
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::oneshot};
 pub use txn_chunk::CreateTxnChunkResp;
-#[cfg(feature = "testexport")]
-pub use worker_limiter::WorkerLimiterConfig as CloudWorkerLimiterConfig;
 
 use crate::{
     common::{Running, RunningController},
@@ -133,7 +132,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     );
 
     let running_ctl = RunningController::default();
-    let (server, _) = start_server(
+    let (server, ctx, svc_handles) = start_server(
         config,
         config_file_path,
         thread_pool.clone(),
@@ -156,6 +155,10 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             _ = close_rx => {}
         }
     });
+
+    drop(running_ctl);
+    let force = false;
+    stop_services(ctx, svc_handles, force);
 }
 
 // `config_file_path`: optional path to the config file which cloud_worker will
@@ -167,7 +170,27 @@ fn start_server(
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
-) -> (ServerFuture, Arc<server::Context>) {
+) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
+    tikv_util::init_task_local_sync(|| {
+        start_server_impl(
+            config,
+            config_file_path,
+            thread_pool,
+            hyper_runtime,
+            pd,
+            running_ctl,
+        )
+    })
+}
+
+fn start_server_impl(
+    config: Config,
+    config_file_path: Option<PathBuf>,
+    thread_pool: Arc<Runtime>,
+    hyper_runtime: Arc<Runtime>,
+    pd: Arc<dyn PdClient>,
+    running_ctl: &RunningController,
+) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
 
@@ -176,6 +199,7 @@ fn start_server(
         config.cop_block_cache_size.0,
         config.cop_block_size.0 as usize,
     );
+    let columnar_meta_cache = ColumnarMetaCache::default();
 
     let addr = config.addr.parse().expect("Unable to parse socket address");
 
@@ -276,15 +300,15 @@ fn start_server(
     // is hold in async context, we will meet the panic of dropping tokio
     // runtime in async context.
     let txn_chunk_manager = TxnChunkManager::new(
-        None,
+        vec![],
         s3fs.clone(),
         block_cache.clone(),
         None,
         thread_pool.handle().clone().into(),
-        config.txn_chunk_manager,
+        config.txn_chunk_manager.clone(),
     );
 
-    let replication_scheduler = if config.replication_worker.enabled {
+    let (rep_scheduler, rep_handle) = if config.replication_worker.enabled {
         ReplicationWorker::new(
             pd.clone(),
             s3fs.clone(),
@@ -294,16 +318,19 @@ fn start_server(
         )
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
-            thread::spawn(move || replication_worker.run());
-            scheduler
+            let handle =
+                thread::spawn(move || tikv_util::init_task_local_sync(|| replication_worker.run()));
+            (scheduler, handle)
         })
         .map_err(|e| {
             error!("failed to create replication worker"; "err" => ?e);
+            debug_assert!(false, "failed to create replication worker: {:?}", e);
         })
         .ok()
     } else {
         None
-    };
+    }
+    .unzip();
     let meta_file_cache_size = config.cop_block_cache_size.0 / 4;
     let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
     let http_client = Arc::new(
@@ -312,6 +339,7 @@ fn start_server(
             .expect("create http client failed"),
     );
     let ctx = Arc::new(server::Context {
+        config: config.clone(),
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
@@ -319,12 +347,13 @@ fn start_server(
         pd: pd.clone(),
         load_manager: load_manager.clone(),
         br_manager,
-        replication_scheduler,
+        rep_scheduler,
         txn_chunk_handler,
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         block_cache,
+        columnar_meta_cache,
         schema_files: Some(Arc::new(DashMap::new())),
         worker_limiter,
         txn_chunk_manager,
@@ -339,7 +368,7 @@ fn start_server(
 
     if config.schema_manager.enabled {
         let schema_manager = SchemaManager::new(
-            ctx.clone(),
+            Arc::new(ctx.clone().into()),
             security_mgr.clone(),
             config.security.clone(),
             config.schema_manager.clone(),
@@ -395,7 +424,20 @@ fn start_server(
         run_prometheus_push(config.push_metrics_addr, config.push_metrics_interval.0);
     }
 
-    (ServerFuture::new(server, cop_server_opt), ctx)
+    let svc_handles = ServiceHandles { rep_handle };
+    (ServerFuture::new(server, cop_server_opt), ctx, svc_handles)
+}
+
+fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    if let Some(rep_scheduler) = &ctx.rep_scheduler {
+        rep_scheduler.schedule(CdcMsg::Stop);
+        if force {
+            rep_scheduler.force_stop();
+        }
+    }
+    if let Some(rep_handle) = svc_handles.rep_handle {
+        rep_handle.join().expect("replication worker panic");
+    }
 }
 
 fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duration) {
@@ -438,7 +480,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("create segment path failed: {err:?}"))?;
         let mut opts = config
             .ia
-            .to_manager_options(segment_path)
+            .to_manager_options(vec![segment_path])
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
 
@@ -448,7 +490,7 @@ fn create_ia_ctx(
         let meta_path = ia_path.join("meta");
         fs::create_dir_all(&meta_path)
             .map_err(|err| format!("create meta path failed: {err:?}"))?;
-        Ok(IaCtx::Enabled(ia_mgr, Arc::new(meta_path)))
+        Ok(IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path])))
     } else {
         Ok(IaCtx::Disabled)
     }
@@ -456,11 +498,8 @@ fn create_ia_ctx(
 
 fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
     if let IaCtx::Enabled(ia_mgr, meta_path) = ia_ctx {
-        let mut local_gc_runner = LocalGcRunner::new(
-            config.local_gc.clone(),
-            ia_mgr.clone(),
-            meta_path.as_ref().clone(),
-        );
+        let mut local_gc_runner =
+            LocalGcRunner::new(config.local_gc.clone(), ia_mgr.clone(), meta_path.clone());
         thread::spawn(move || local_gc_runner.run(running));
     }
 }
@@ -472,9 +511,12 @@ pub struct CloudWorker {
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
 
-    svc_handle: Option<thread::JoinHandle<()>>,
+    server_handle: Option<thread::JoinHandle<()>>,
     ctx: Option<Arc<server::Context>>,
-    notify: Arc<tokio::sync::Notify>,
+    svc_handles: Option<ServiceHandles>,
+
+    close_tx: oneshot::Sender<()>,
+    close_rx: Option<oneshot::Receiver<()>>,
     running_ctl: RunningController,
 }
 
@@ -500,15 +542,18 @@ impl CloudWorker {
                 .build()
                 .unwrap(),
         );
+        let (close_tx, close_rx) = oneshot::channel();
         CloudWorker {
             config,
             config_file_path,
             thread_pool,
             hyper_runtime,
             pd,
-            svc_handle: None,
+            server_handle: None,
             ctx: None,
-            notify: Arc::new(tokio::sync::Notify::new()),
+            svc_handles: None,
+            close_tx,
+            close_rx: Some(close_rx),
             running_ctl: RunningController::default(),
         }
     }
@@ -518,7 +563,9 @@ impl CloudWorker {
     }
 
     pub fn start(&mut self) {
-        let (server, ctx) = start_server(
+        let close_rx = self.close_rx.take().expect("already started");
+
+        let (server, ctx, svc_handles) = start_server(
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
@@ -529,12 +576,11 @@ impl CloudWorker {
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
 
-        let notify = self.notify.clone();
         let handle = self.hyper_runtime.handle().clone();
-        let svc_handle = thread::spawn(move || {
+        let server_handle = thread::spawn(move || {
             handle.block_on(async move {
                 tokio::select! {
-                    _ = notify.notified() => {
+                    _ = close_rx => {
                         info!("{} cloud_worker server shutdown", addr);
                     }
                     res = server => {
@@ -547,20 +593,33 @@ impl CloudWorker {
                 }
             })
         });
-        self.svc_handle = Some(svc_handle);
+        self.server_handle = Some(server_handle);
         self.ctx = Some(ctx);
+        self.svc_handles = Some(svc_handles);
     }
 
-    pub fn shutdown(mut self) {
-        if let Some(ctx) = self.ctx.take() {
-            if let Some(rep_scheduler) = &ctx.replication_scheduler {
-                rep_scheduler.schedule(CdcMsg::Stop);
-            }
+    pub fn shutdown(self) {
+        self.shutdown_opt(false);
+    }
+
+    pub fn shutdown_opt(mut self, force: bool) {
+        self.running_ctl.stop();
+        if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
+            stop_services(ctx, svc_handles, force);
         }
-        if let Some(handle) = self.svc_handle.take() {
-            self.notify.notify_waiters();
+        if let Some(handle) = self.server_handle.take() {
+            if self.close_tx.send(()).is_err() {
+                warn!("notify shutdown failed");
+            }
             handle.join().unwrap();
         }
+    }
+
+    #[cfg(feature = "testexport")]
+    pub fn random_force_shutdown(self, ratio: f64) {
+        use rand::{thread_rng, Rng};
+        let force = thread_rng().gen_bool(ratio);
+        self.shutdown_opt(force);
     }
 }
 
@@ -743,6 +802,8 @@ pub struct Config {
     pub cop_block_size: ReadableSize,
     // Used to determine if the file is expired on the remote dfs cache.
     pub cop_remote_dfs_cache_ttl: ReadableDuration,
+    // When the coprocessor response reached this value, we update paging_size to return early.
+    pub cop_max_resp_size: ReadableSize,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,
     pub report_wru: bool,
@@ -801,7 +862,8 @@ impl Default for Config {
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
             cop_block_size: ReadableSize::kb(32),
-            cop_remote_dfs_cache_ttl: ReadableDuration::hours(1),
+            cop_remote_dfs_cache_ttl: ReadableDuration::minutes(10),
+            cop_max_resp_size: ReadableSize::mb(32),
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
@@ -850,8 +912,13 @@ impl Config {
             timeout_fetch_wal: self.native_br.restore_timeout_fetch_wal,
             timeout_pd_control: self.native_br.restore_timeout_pd_control,
             max_retry: self.native_br.restore_max_retry,
+            store_concurrency: self.native_br.restore_store_concurrency,
             tolerate_err,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
+            lower_memory: self.native_br.lower_memory,
+            cache_for_decompressed_wal_chunks: self
+                .native_br
+                .restore_cache_for_decompressed_wal_chunks,
             ..Default::default()
         }
     }
@@ -870,4 +937,8 @@ impl Config {
             && !self.data_dir.is_empty()
             && (!self.ia.mem_cap.is_zero() && !self.ia.disk_cap.is_zero())
     }
+}
+
+struct ServiceHandles {
+    rep_handle: Option<thread::JoinHandle<()>>,
 }

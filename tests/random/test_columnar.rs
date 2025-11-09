@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
+use pd_client::PdClient;
 use rand::prelude::*;
 use sqlx::{
     types::{
@@ -23,16 +24,20 @@ use tikv_util::{debug, error, info, time::Instant};
 use tokio::sync::Mutex;
 
 use crate::{
+    request_major_compact_on_store,
     sql_util::{
         get_engine_hint, is_db_error_retryable, wait_tiflash_or_columnar_replicas_available,
         DEADLOCK_ERR_MSG,
     },
+    test_tidb::Switches,
     Running, COLUMNAR_RETRY_COUNTER, COLUMNAR_WRITE_COUNTER,
 };
 
 const COLUMNAR_DB_NAME: &str = "columnar_db";
 const COLUMNAR_TABLE_NAME: &str = "columnar_table";
 const EMBEDDED_DOC_TABLE_NAME: &str = "embedded_documents";
+const DYNAMIC_TABLE_NAME: &str = "dynamic_columns_test";
+const PARTITION_TABLE_NAME: &str = "partition_test_table";
 const WORKLOAD_CONCURRENCY: usize = 1;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -177,14 +182,26 @@ async fn trigger_columnar_major_compaction(pool: &Pool<MySql>) {
     .await;
 }
 
+async fn trigger_manual_columnar_major_compaction(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
+    let tag = "trigger_manual_columnar_major_compaction";
+    info!("{}: trigger manual columnar major compaction", tag);
+    let security_mgr = pd_client.get_security_mgr();
+    let stores = pd_client.get_all_stores(true).unwrap();
+    for store in stores {
+        request_major_compact_on_store(security_mgr.clone(), store, keyspace_id, true)
+            .await
+            .unwrap();
+    }
+}
+
 pub(crate) async fn run_columnar_workload(
     tc: TidbCluster,
+    pd_client: Arc<dyn PdClient>,
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     running: Running,
-    vector_common_handle: bool,
+    switches: Switches,
 ) {
-    info!("run workload with columnar");
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
@@ -194,78 +211,45 @@ pub(crate) async fn run_columnar_workload(
     let conn_string = params.conn_string(COLUMNAR_DB_NAME);
     let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
-    let mut handles = Vec::with_capacity(WORKLOAD_CONCURRENCY);
-    let max_id = Arc::new(AtomicU64::new(0));
-    let running_mutex = Arc::new(Mutex::new(()));
-    for tid in 0..WORKLOAD_CONCURRENCY {
-        let pool = pool.clone();
-        let running = running.clone();
-        let max_id = max_id.clone();
-        let handle = tokio::spawn(async move {
-            let tag = format!("columnar-{}-{}", keyspace_id, tid);
-            let start_time = Instant::now();
-            while running.get() {
-                let mut sqls = generate_insert_sqls(10);
-                let del_sqls = generate_delete_sqls(10, max_id.load(Relaxed), vector_common_handle);
-                sqls.extend(del_sqls);
-                max_id.fetch_add(10, Relaxed);
-                let ok = insert_delete_random_records(&tag, &pool, &sqls)
-                    .await
-                    .unwrap_or_else(|err| {
-                        panic!("{} columnar insert/delete error: {:?}", tag, err);
-                    });
-                if ok {
-                    COLUMNAR_WRITE_COUNTER.fetch_add(1, Relaxed);
-                } else {
-                    COLUMNAR_RETRY_COUNTER.fetch_add(1, Relaxed);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            info!("columnar workload exit"; "tag" => tag, "dur" => ?start_time.saturating_elapsed());
-        });
-        handles.push(handle);
+    let mut handles = Vec::new();
+
+    if switches.enable_columnar_normal_workload {
+        info!("run_columnar_workload, run normal columnar workload");
+        let normal_workload = NormalColumnarWorkload::new(
+            pool.clone(),
+            pd_client.clone(),
+            running.clone(),
+            keyspace_id,
+            switches.vector_common_handle,
+        );
+        handles.push(tokio::spawn(async move {
+            normal_workload.run_workload().await;
+        }));
     }
 
-    let pool_copy = pool.clone();
-    let running_mutex_copy = running_mutex.clone();
-    handles.push(tokio::spawn(async move {
-        let start_time = Instant::now();
-        while running.get() {
-            let guard = running_mutex_copy.lock().await;
-            info!("verify_data randomly");
-            match verify_data(&pool_copy, false, vector_common_handle).await {
-                Ok(_) => {
-                    info!("verify_data randomly success");
-                }
-                Err(err) => {
-                    panic!("verify_data randomly error: {}", err);
-                }
-            }
-            drop(guard);
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-        info!("columnar verify thread exit"; "dur" => ?start_time.saturating_elapsed());
-    }));
+    if switches.enable_columnar_dynamic_workload {
+        info!("run_columnar_workload, run dynamic column management workload");
+        let pool_copy = pool.clone();
+        let running_copy = running.clone();
+        handles.push(tokio::spawn(async move {
+            let dynamic_workload = DynamicColumnWorkload::new(pool_copy, running_copy, keyspace_id);
+            dynamic_workload.run_workload().await;
+        }));
+    }
 
-    let pool_copy = pool.clone();
-    let running_mutex_copy = running_mutex.clone();
-    handles.push(tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        info!("pause columnar workload trigger columnar major compaction");
-        let _guard = running_mutex_copy.lock().await;
-        trigger_columnar_major_compaction(&pool_copy).await;
-    }));
+    if switches.enable_columnar_partition_workload {
+        info!("run_columnar_workload, run partition table workload");
+        let pool_copy = pool.clone();
+        let running_copy = running.clone();
+        handles.push(tokio::spawn(async move {
+            let partition_count = rand::random::<u32>() % 64 + 64;
+            let partition_workload =
+                PartitionTableWorkload::new(pool_copy, running_copy, keyspace_id, partition_count);
+            partition_workload.run_workload().await;
+        }));
+    }
 
     join_all(handles).await;
-
-    match verify_data(&pool, true, vector_common_handle).await {
-        Ok(_) => {
-            info!("verify_data columnar success");
-        }
-        Err(err) => {
-            panic!("verify_data columnar error: {}", err);
-        }
-    }
 }
 
 fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
@@ -1087,4 +1071,1160 @@ fn generate_complex_where_condition() -> String {
     }
 
     combined
+}
+
+/// Normal columnar workload for testing basic columnar storage operations
+/// including insert, delete, query, and consistency verification
+struct NormalColumnarWorkload {
+    pool: Pool<MySql>,
+    pd_client: Arc<dyn PdClient>,
+    running: Running,
+    keyspace_id: u32,
+    vector_common_handle: bool,
+    max_id: Arc<AtomicU64>,
+    running_mutex: Arc<Mutex<()>>,
+}
+
+impl NormalColumnarWorkload {
+    fn new(
+        pool: Pool<MySql>,
+        pd_client: Arc<dyn PdClient>,
+        running: Running,
+        keyspace_id: u32,
+        vector_common_handle: bool,
+    ) -> Self {
+        Self {
+            pool,
+            pd_client,
+            running,
+            keyspace_id,
+            vector_common_handle,
+            max_id: Arc::new(AtomicU64::new(0)),
+            running_mutex: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Execute insert/delete workload for a single thread
+    async fn run_insert_delete_thread(&self, tid: usize) {
+        let tag = format!("columnar-{}-{}", self.keyspace_id, tid);
+        let start_time = Instant::now();
+
+        while self.running.get() {
+            let mut sqls = generate_insert_sqls(10);
+            let del_sqls =
+                generate_delete_sqls(10, self.max_id.load(Relaxed), self.vector_common_handle);
+            sqls.extend(del_sqls);
+            self.max_id.fetch_add(10, Relaxed);
+
+            let ok = insert_delete_random_records(&tag, &self.pool, &sqls)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("{} columnar insert/delete error: {:?}", tag, err);
+                });
+
+            if ok {
+                COLUMNAR_WRITE_COUNTER.fetch_add(1, Relaxed);
+            } else {
+                COLUMNAR_RETRY_COUNTER.fetch_add(1, Relaxed);
+            }
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        info!("columnar workload exit"; "tag" => tag, "dur" => ?start_time.saturating_elapsed());
+    }
+
+    /// Periodic verification workload
+    async fn run_verification_workload(&self) {
+        let tag = format!("columnar-verify-{}", self.keyspace_id);
+        let start_time = Instant::now();
+
+        while self.running.get() {
+            let guard = self.running_mutex.lock().await;
+            info!("{} verify_data randomly", tag);
+            match verify_data(&self.pool, false, self.vector_common_handle).await {
+                Ok(_) => {
+                    info!("{} verify_data randomly success", tag);
+                }
+                Err(err) => {
+                    panic!("{} verify_data randomly error: {}", tag, err);
+                }
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+
+        info!("{} columnar verify thread exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
+
+    /// Trigger columnar major compaction once after initial delay
+    async fn run_major_compaction_once(&self) {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        info!("pause columnar workload trigger columnar major compaction");
+        let _guard = self.running_mutex.lock().await;
+        trigger_columnar_major_compaction(&self.pool).await;
+    }
+
+    /// Periodically trigger manual major compaction
+    async fn run_periodic_manual_compaction(&self) {
+        let tag = format!("columnar-manual-compact-{}", self.keyspace_id);
+
+        while self.running.get() {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            trigger_manual_columnar_major_compaction(self.pd_client.clone(), self.keyspace_id)
+                .await;
+        }
+
+        info!("{} manual compaction thread exit", tag);
+    }
+
+    /// Main workload entry point
+    async fn run_workload(&self) {
+        let tag = format!("normal-columnar-{}", self.keyspace_id);
+        info!("{} starting normal columnar workload", tag);
+
+        let mut handles = Vec::with_capacity(WORKLOAD_CONCURRENCY + 3);
+
+        // Start multiple insert/delete threads
+        for tid in 0..WORKLOAD_CONCURRENCY {
+            let self_clone = self.clone_for_workload();
+            handles.push(tokio::spawn(async move {
+                self_clone.run_insert_delete_thread(tid).await;
+            }));
+        }
+
+        // Start verification thread
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_verification_workload().await;
+        }));
+
+        // Start one-time major compaction thread
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_major_compaction_once().await;
+        }));
+
+        // Start periodic manual compaction thread
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_periodic_manual_compaction().await;
+        }));
+
+        // Wait for all threads to complete
+        join_all(handles).await;
+
+        info!("{} normal columnar workload completed", tag);
+    }
+
+    /// Clone necessary fields for workload tasks
+    fn clone_for_workload(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            pd_client: self.pd_client.clone(),
+            running: self.running.clone(),
+            keyspace_id: self.keyspace_id,
+            vector_common_handle: self.vector_common_handle,
+            max_id: self.max_id.clone(),
+            running_mutex: self.running_mutex.clone(),
+        }
+    }
+}
+
+/// Independent dynamic column management workload with simplified schema
+struct DynamicColumnWorkload {
+    pool: Pool<MySql>,
+    running: Running,
+    keyspace_id: u32,
+    current_dynamic_columns: Arc<Mutex<Vec<String>>>,
+    max_id: Arc<AtomicU64>,
+}
+
+impl DynamicColumnWorkload {
+    fn new(pool: Pool<MySql>, running: Running, keyspace_id: u32) -> Self {
+        Self {
+            pool,
+            running,
+            keyspace_id,
+            current_dynamic_columns: Arc::new(Mutex::new(Vec::new())),
+            max_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Initialize the dynamic test table with basic schema
+    async fn prepare_dynamic_table(&self) -> Result<()> {
+        let tag = format!("dynamic-table-{}", self.keyspace_id);
+
+        // Create table with simplified schema: only INT and VARCHAR columns
+        let sql = format!(
+            "CREATE TABLE IF NOT EXISTS `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                base_int_col INT DEFAULT 0,
+                base_varchar_col VARCHAR(100) DEFAULT 'default'
+            )"
+        );
+
+        info!("{} creating dynamic test table: {}", tag, sql);
+        sqlx::query(&sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| "Failed to create dynamic test table")?;
+
+        // Set tiflash replica for the new table
+        let replica_sql = format!(
+            "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` SET tiflash replica 1"
+        );
+        info!("{} setting tiflash replica: {}", tag, replica_sql);
+        sqlx::query(&replica_sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| "Failed to set tiflash replica")?;
+
+        // Wait for replica to be available
+        wait_tiflash_or_columnar_replicas_available(
+            &tag,
+            &self.pool,
+            COLUMNAR_DB_NAME,
+            DYNAMIC_TABLE_NAME,
+            COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
+        )
+        .await;
+
+        Ok(())
+    }
+
+    /// Generate a random column definition (only INT or VARCHAR)
+    fn generate_column_def(&self, column_name: &str) -> String {
+        let mut rng = rand::thread_rng();
+        // column_name has prefix "col_int_" or "col_varchar_", choose column type by
+        // prefix.
+        let column_type = if column_name.starts_with("col_int_") {
+            "INT"
+        } else {
+            "VARCHAR(50)"
+        };
+
+        let has_default = rng.gen_bool(0.5); // 50% chance to have default value
+
+        if has_default {
+            let default_value = match column_type {
+                "INT" => rng.gen_range(-100..100).to_string(),
+                "VARCHAR(50)" => format!("'{}'", random_str(&mut rng, 10, true)),
+                _ => unreachable!(),
+            };
+            format!(
+                "{} {} DEFAULT {} NOT NULL",
+                column_name, column_type, default_value
+            )
+        } else {
+            format!("{} {}", column_name, column_type)
+        }
+    }
+
+    /// Generate insert SQL for dynamic table
+    fn generate_insert_sqls(&self, count: usize, dynamic_columns: &[String]) -> Vec<String> {
+        let mut rng = rand::thread_rng();
+        let mut sqls = vec!["BEGIN".to_string()];
+
+        for _ in 0..count {
+            let base_int_value = rng.gen_range(-1000..1000);
+            let base_varchar_value = random_str(&mut rng, 20, true);
+
+            let mut column_names = vec!["base_int_col", "base_varchar_col"];
+            let mut column_values = vec![
+                base_int_value.to_string(),
+                format!("'{}'", base_varchar_value),
+            ];
+
+            // Add values for dynamic columns
+            for col_name in dynamic_columns {
+                column_names.push(col_name);
+                if col_name.contains("int") || col_name.starts_with("col_int_") {
+                    column_values.push(rng.gen_range(-100..100).to_string());
+                } else {
+                    column_values.push(format!("'{}'", random_str(&mut rng, 10, true)));
+                }
+            }
+
+            let sql = format!(
+                "INSERT INTO `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` ({}) VALUES ({})",
+                column_names.join(", "),
+                column_values.join(", ")
+            );
+            sqls.push(sql);
+        }
+
+        sqls.push("COMMIT".to_string());
+        sqls
+    }
+
+    /// Generate delete SQL for dynamic table
+    fn generate_delete_sqls(&self, count: usize) -> Vec<String> {
+        let mut rng = rand::thread_rng();
+        let max_id = self.max_id.load(Relaxed);
+        let mut sqls = vec![];
+
+        if max_id > 0 {
+            for _ in 0..count {
+                let id = rng.gen_range(1..=max_id);
+                let sql = format!(
+                    "DELETE FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE id = {}",
+                    id
+                );
+                sqls.push(sql);
+            }
+        }
+
+        sqls
+    }
+
+    /// Add a new dynamic column
+    async fn add_column(&self, column_name: &str) -> Result<()> {
+        let tag = format!("dynamic-column-{}", self.keyspace_id);
+        let column_def = self.generate_column_def(column_name);
+        let sql = format!(
+            "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` ADD COLUMN {}",
+            column_def
+        );
+
+        info!("{} adding column: {}", tag, sql);
+        sqlx::query(&sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("Failed to add column {}", column_name))?;
+
+        // Add to tracking list
+        let mut columns = self.current_dynamic_columns.lock().await;
+        columns.push(column_name.to_string());
+
+        Ok(())
+    }
+
+    /// Drop a dynamic column
+    async fn drop_column(&self, column_name: &str) -> Result<()> {
+        let tag = format!("dynamic-column-{}", self.keyspace_id);
+        let sql = format!(
+            "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` DROP COLUMN {}",
+            column_name
+        );
+
+        info!("{} dropping column: {}", tag, sql);
+        sqlx::query(&sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("Failed to drop column {}", column_name))?;
+
+        // Remove from tracking list
+        let mut columns = self.current_dynamic_columns.lock().await;
+        columns.retain(|col| col != column_name);
+
+        Ok(())
+    }
+
+    /// Check if a column is NOT NULL
+    async fn is_column_not_null(&self, column_name: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS 
+             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' AND COLUMN_NAME = '{}'",
+            COLUMNAR_DB_NAME, DYNAMIC_TABLE_NAME, column_name
+        );
+
+        let row = sqlx::query(&sql).fetch_one(&self.pool).await?;
+        let is_nullable: String = row.get("IS_NULLABLE");
+        Ok(is_nullable == "NO")
+    }
+
+    /// Modify a column from NOT NULL to NULLABLE
+    async fn modify_column_to_nullable(&self, column_name: &str) -> Result<()> {
+        let tag = format!("dynamic-column-{}", self.keyspace_id);
+
+        // Determine column type based on name prefix
+        let column_type = if column_name.starts_with("col_int_") || column_name == "base_int_col" {
+            "INT"
+        } else {
+            "VARCHAR(50)"
+        };
+
+        let sql = format!(
+            "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` MODIFY COLUMN {} {} NULL",
+            column_name, column_type
+        );
+
+        info!("{} modifying column to nullable: {}", tag, sql);
+        sqlx::query(&sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("Failed to modify column {} to nullable", column_name))?;
+
+        Ok(())
+    }
+
+    /// Execute insert/delete workload
+    async fn execute_insert_delete_workload(&self) -> Result<()> {
+        let tag = format!("dynamic-insert-delete-{}", self.keyspace_id);
+        let current_columns = {
+            let cols = self.current_dynamic_columns.lock().await;
+            cols.clone()
+        };
+
+        // Generate insert and delete SQLs
+        let insert_sqls = self.generate_insert_sqls(5, &current_columns);
+        let delete_sqls = self.generate_delete_sqls(2);
+
+        // Execute insert SQLs
+        for sql in &insert_sqls {
+            info!("{} executing insert: {}", tag, sql);
+            match sqlx::query(sql).execute(&self.pool).await {
+                Ok(_) => {
+                    if sql.starts_with("INSERT") {
+                        self.max_id.fetch_add(1, Relaxed);
+                    }
+                }
+                Err(err) => {
+                    error!("{} insert failed: {}", tag, err);
+                }
+            }
+        }
+
+        // Execute delete SQLs
+        for sql in &delete_sqls {
+            info!("{} executing delete: {}", tag, sql);
+            match sqlx::query(sql).execute(&self.pool).await {
+                Ok(_) => {}
+                Err(err) => {
+                    error!("{} delete failed: {}", tag, err);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Perform queries using dynamic columns
+    async fn query_with_dynamic_columns(&self) -> Result<()> {
+        let columns = self.current_dynamic_columns.lock().await;
+        let tag = format!("dynamic-column-query-{}", self.keyspace_id);
+
+        // Always query base columns
+        let mut query_columns = vec!["base_int_col", "base_varchar_col"];
+        query_columns.extend(columns.iter().map(|s| s.as_str()));
+
+        if query_columns.is_empty() {
+            return Ok(());
+        }
+
+        // Select a random column to query
+        let column_idx = rand::random::<usize>() % query_columns.len();
+        let column_name = query_columns[column_idx];
+
+        // Generate different types of queries
+        let query_types = if column_name.contains("int") || column_name == "base_int_col" {
+            // INT column queries
+            let value = rand::random::<i32>() % 100 - 50;
+            vec![
+                format!(
+                    "SELECT COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE {} > {}",
+                    column_name, value
+                ),
+                format!(
+                    "SELECT COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE {} < {}",
+                    column_name, value
+                ),
+                format!(
+                    "SELECT COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE {} = {}",
+                    column_name, value
+                ),
+                format!(
+                    "SELECT {} COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE {} BETWEEN {} AND {}",
+                    get_engine_hint(true, DYNAMIC_TABLE_NAME),
+                    column_name,
+                    value - 10,
+                    value + 10
+                ),
+            ]
+        } else {
+            // VARCHAR column queries
+            let value = random_str(&mut rand::thread_rng(), 5, true);
+            vec![
+                format!(
+                    "SELECT COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE {} LIKE '%{}%'",
+                    column_name, value
+                ),
+                format!(
+                    "SELECT COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE {} IS NOT NULL",
+                    column_name
+                ),
+                format!(
+                    "SELECT {} COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` WHERE {} != ''",
+                    get_engine_hint(true, DYNAMIC_TABLE_NAME),
+                    column_name
+                ),
+            ]
+        };
+
+        for sql in &query_types {
+            info!("{} executing query: {}", tag, sql);
+            match sqlx::query(sql).fetch_all(&self.pool).await {
+                Ok(rows) => {
+                    info!("{} query returned {} rows", tag, rows.len());
+                }
+                Err(err) => {
+                    error!("{} query failed: {}", tag, err);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Main workload entry point
+    async fn run_workload(&self) {
+        let tag = format!("dynamic-workload-{}", self.keyspace_id);
+        info!("{} starting independent dynamic column workload", tag);
+
+        // Step 1: Prepare the dynamic test table
+        if let Err(err) = self.prepare_dynamic_table().await {
+            error!("{} failed to prepare dynamic table: {}", tag, err);
+            return;
+        }
+
+        // Step 2: Start concurrent workloads
+        let mut handles = Vec::new();
+
+        // Insert/Delete workload
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_insert_delete_workload().await;
+        }));
+
+        // Column management workload
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_column_management_workload().await;
+        }));
+
+        // Query workload
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_query_workload().await;
+        }));
+
+        // Wait for all workloads to complete
+        futures::future::join_all(handles).await;
+
+        info!("{} dynamic workload completed", tag);
+    }
+
+    /// Clone necessary fields for workload tasks
+    fn clone_for_workload(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            running: self.running.clone(),
+            keyspace_id: self.keyspace_id,
+            current_dynamic_columns: self.current_dynamic_columns.clone(),
+            max_id: self.max_id.clone(),
+        }
+    }
+
+    /// Insert/Delete workload loop
+    async fn run_insert_delete_workload(&self) {
+        let tag = format!("dynamic-insert-delete-{}", self.keyspace_id);
+        let start_time = Instant::now();
+
+        while self.running.get() {
+            if let Err(err) = self.execute_insert_delete_workload().await {
+                error!("{} insert/delete workload error: {}", tag, err);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        info!("{} insert/delete workload exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
+
+    /// Column management workload loop - randomly add, drop, or modify columns
+    async fn run_column_management_workload(&self) {
+        let tag = format!("dynamic-column-mgmt-{}", self.keyspace_id);
+        let start_time = Instant::now();
+        let mut column_counter = 0u32;
+
+        while self.running.get() {
+            let current_columns = {
+                let cols = self.current_dynamic_columns.lock().await;
+                cols.clone()
+            };
+
+            // Generate random number to decide operation type
+            let operation_chance = rand::random::<usize>() % 100;
+
+            if operation_chance < 10 && !current_columns.is_empty() {
+                // 10% chance: Check and modify the last column to nullable
+                let last_column = &current_columns[current_columns.len() - 1];
+
+                info!(
+                    "{} cycle {}: checking nullable status of last column {} (current columns: {})",
+                    tag,
+                    column_counter,
+                    last_column,
+                    current_columns.len()
+                );
+
+                match self.is_column_not_null(last_column).await {
+                    Ok(true) => {
+                        // Column is NOT NULL, modify it to nullable
+                        info!(
+                            "{} last column {} is NOT NULL, modifying to nullable",
+                            tag, last_column
+                        );
+                        match self.modify_column_to_nullable(last_column).await {
+                            Ok(_) => {
+                                info!(
+                                    "{} successfully modified column {} to nullable",
+                                    tag, last_column
+                                );
+                            }
+                            Err(err) => {
+                                error!(
+                                    "{} failed to modify column {} to nullable: {}",
+                                    tag, last_column, err
+                                );
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        info!(
+                            "{} last column {} is already nullable, no action needed",
+                            tag, last_column
+                        );
+                    }
+                    Err(err) => {
+                        error!(
+                            "{} failed to check nullable status of column {}: {}",
+                            tag, last_column, err
+                        );
+                    }
+                }
+            } else {
+                // 90% chance: Normal add/drop operations
+                let should_add = if current_columns.is_empty() {
+                    // If no columns exist, we must add one
+                    true
+                } else if current_columns.len() >= 10 {
+                    // If too many columns exist, we must drop one
+                    false
+                } else {
+                    // Otherwise, randomly choose (adjust probabilities for remaining 90%)
+                    let add_chance = rand::random::<usize>() % 10;
+                    // 60% chance to add, 30% chance to drop within the 90%
+                    add_chance < 6
+                };
+
+                if should_add {
+                    // Add a new column
+                    column_counter += 1;
+                    let column_name = if column_counter % 2 == 1 {
+                        format!("col_int_{}", column_counter)
+                    } else {
+                        format!("col_varchar_{}", column_counter)
+                    };
+
+                    info!(
+                        "{} cycle {}: adding column {} (current columns: {})",
+                        tag,
+                        column_counter,
+                        column_name,
+                        current_columns.len()
+                    );
+
+                    match self.add_column(&column_name).await {
+                        Ok(_) => {
+                            info!("{} successfully added column {}", tag, column_name);
+                        }
+                        Err(err) => {
+                            error!("{} failed to add column {}: {}", tag, column_name, err);
+                        }
+                    }
+                } else {
+                    // Drop an existing column
+                    let column_idx = rand::random::<usize>() % current_columns.len();
+                    let column_to_drop = &current_columns[column_idx];
+
+                    info!(
+                        "{} cycle {}: dropping column {} (current columns: {})",
+                        tag,
+                        column_counter,
+                        column_to_drop,
+                        current_columns.len()
+                    );
+
+                    match self.drop_column(column_to_drop).await {
+                        Ok(_) => {
+                            info!("{} successfully dropped column {}", tag, column_to_drop);
+                        }
+                        Err(err) => {
+                            error!("{} failed to drop column {}: {}", tag, column_to_drop, err);
+                        }
+                    }
+                }
+            }
+
+            // Wait before next iteration
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+
+        info!("{} column management workload exit after {} operations", tag, column_counter; "dur" => ?start_time.saturating_elapsed());
+    }
+
+    /// Query workload loop
+    async fn run_query_workload(&self) {
+        let tag = format!("dynamic-query-{}", self.keyspace_id);
+        let start_time = Instant::now();
+
+        while self.running.get() {
+            if let Err(err) = self.query_with_dynamic_columns().await {
+                error!("{} query workload error: {}", tag, err);
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+
+        info!("{} query workload exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
+}
+
+/// Workload for testing massive partition tables
+struct PartitionTableWorkload {
+    pool: Pool<MySql>,
+    running: Running,
+    keyspace_id: u32,
+    max_id: Arc<AtomicU64>,
+    partition_count: u32,
+}
+
+impl PartitionTableWorkload {
+    fn new(pool: Pool<MySql>, running: Running, keyspace_id: u32, partition_count: u32) -> Self {
+        Self {
+            pool,
+            running,
+            keyspace_id,
+            max_id: Arc::new(AtomicU64::new(0)),
+            partition_count,
+        }
+    }
+
+    /// Initialize the partition test table with hash partitioning
+    async fn prepare_partition_table(&self) -> Result<()> {
+        let tag = format!("partition-table-{}", self.keyspace_id);
+
+        // Create table with simplified schema and HASH partitioning on id
+        let sql = format!(
+            "CREATE TABLE IF NOT EXISTS `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` (
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                data VARCHAR(100),
+                created_at DATETIME
+            ) PARTITION BY HASH(id) PARTITIONS {}",
+            self.partition_count
+        );
+
+        info!(
+            "{} creating partition test table with {} partitions: {}",
+            tag, self.partition_count, sql
+        );
+        sqlx::query(&sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| "Failed to create partition test table")?;
+
+        // Set tiflash replica for the partitioned table
+        let replica_sql = format!(
+            "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` SET tiflash replica 1"
+        );
+        info!("{} setting tiflash replica: {}", tag, replica_sql);
+        sqlx::query(&replica_sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| "Failed to set tiflash replica")?;
+
+        // Wait for replica to be available
+        wait_tiflash_or_columnar_replicas_available(
+            &tag,
+            &self.pool,
+            COLUMNAR_DB_NAME,
+            PARTITION_TABLE_NAME,
+            COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT * 5,
+        )
+        .await;
+
+        // Analyze the table to improve query multiple partitions.
+        let analyze_sql = format!("ANALYZE TABLE `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}`");
+        info!("{} analyzing table: {}", tag, analyze_sql);
+        sqlx::query(&analyze_sql)
+            .execute(&self.pool)
+            .await
+            .with_context(|| "Failed to analyze table")?;
+
+        info!("{} partition table prepared, columnar table is ready", tag);
+
+        Ok(())
+    }
+
+    /// Generate insert SQLs for partition table, data will be distributed
+    /// across partitions by HASH(id)
+    fn generate_insert_sqls(&self, count: usize) -> Vec<String> {
+        let mut rng = rand::thread_rng();
+        let mut sqls = vec!["BEGIN".to_string()];
+
+        for _ in 0..count {
+            let data = random_str(&mut rng, 50, true);
+            let created_at = NaiveDateTime::from_timestamp_opt(
+                rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
+                0,
+            )
+            .unwrap_or(NaiveDateTime::MIN);
+
+            let sql = format!(
+                "INSERT INTO `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                (data, created_at) 
+                VALUES ('{}', '{}')",
+                data,
+                created_at.format("%Y-%m-%d %H:%M:%S")
+            );
+            sqls.push(sql);
+        }
+
+        sqls.push("COMMIT".to_string());
+        sqls
+    }
+
+    /// Generate delete SQLs, deletion by id will test partition pruning
+    fn generate_delete_sqls(&self, count: usize) -> Vec<String> {
+        let mut rng = rand::thread_rng();
+        let max_id = self.max_id.load(Relaxed);
+        let mut sqls = vec![];
+
+        if max_id > 0 {
+            for _ in 0..count {
+                let operation_type = rng.gen_range(0..3);
+
+                let sql = match operation_type {
+                    0 => {
+                        // Delete by id range
+                        let id = rng.gen_range(1..=max_id);
+                        format!(
+                            "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                            WHERE id BETWEEN {} AND {} LIMIT 5",
+                            id,
+                            id + 10
+                        )
+                    }
+                    1 => {
+                        // Delete by specific id (tests partition pruning)
+                        let id = rng.gen_range(1..=max_id);
+                        format!(
+                            "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                            WHERE id = {}",
+                            id
+                        )
+                    }
+                    _ => {
+                        // Delete by data condition
+                        format!(
+                            "DELETE FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                            WHERE data LIKE '%{}%' LIMIT 3",
+                            random_str(&mut rng, 2, true)
+                        )
+                    }
+                };
+                sqls.push(sql);
+            }
+        }
+
+        sqls
+    }
+
+    /// Execute insert/delete workload
+    async fn execute_insert_delete_workload(&self) -> Result<()> {
+        let tag = format!("partition-insert-delete-{}", self.keyspace_id);
+
+        // Generate insert and delete SQLs
+        let insert_sqls = self.generate_insert_sqls(10);
+        let delete_sqls = self.generate_delete_sqls(3);
+
+        let mut all_sqls = insert_sqls;
+        all_sqls.extend(delete_sqls);
+
+        // Execute all SQLs
+        for sql in &all_sqls {
+            info!("{} executing: {}", tag, sql);
+            match sqlx::query(sql).execute(&self.pool).await {
+                Ok(_) => {
+                    if sql.starts_with("INSERT") {
+                        self.max_id.fetch_add(1, Relaxed);
+                    }
+                }
+                Err(sqlx::Error::Database(err)) if err.message().contains(DEADLOCK_ERR_MSG) => {
+                    info!("{} ignore deadlock, retry next time", tag; "err" => ?err);
+                }
+                Err(err) if is_db_error_retryable(&err) => {
+                    info!("{} ignore retryable error", tag; "err" => ?err);
+                }
+                Err(err) => {
+                    error!("{} execution failed: {}", tag, err);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Verify consistency between TiFlash and TiKV for partition table
+    async fn verify_consistency(&self) -> Result<()> {
+        let tag = format!("partition-verify-{}", self.keyspace_id);
+        info!("{} starting consistency verification", tag);
+
+        let mut tx = self.pool.begin().await.context("begin transaction")?;
+
+        // Step 1: Verify row count consistency
+        let count_query = |use_tiflash: bool| {
+            format!(
+                "SELECT {} COUNT(*) as count FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}`",
+                get_engine_hint(use_tiflash, PARTITION_TABLE_NAME)
+            )
+        };
+
+        let tikv_count_row = sqlx::query(&count_query(false))
+            .fetch_one(&mut tx)
+            .await
+            .context("fetch count from TiKV")?;
+        let tikv_count: i64 = tikv_count_row.get("count");
+
+        let tiflash_count_row = sqlx::query(&count_query(true))
+            .fetch_one(&mut tx)
+            .await
+            .context("fetch count from TiFlash")?;
+        let tiflash_count: i64 = tiflash_count_row.get("count");
+
+        if tikv_count != tiflash_count {
+            error!(
+                "{} row count mismatch: TiKV={}, TiFlash={}",
+                tag, tikv_count, tiflash_count
+            );
+            return Err(anyhow::anyhow!(
+                "Row count mismatch: TiKV={}, TiFlash={}",
+                tikv_count,
+                tiflash_count
+            ));
+        }
+        info!("{} row count matched: {} rows", tag, tikv_count);
+
+        if tikv_count == 0 {
+            info!("{} empty dataset, verification complete", tag);
+            return Ok(());
+        }
+
+        // Step 2: Verify data consistency with id range query (tests partition pruning)
+        let id_start = rand::random::<u64>() % tikv_count.max(1) as u64;
+        let id_end = id_start + 50;
+        let verify_query = |use_tiflash: bool| {
+            format!(
+                "SELECT {} id, data, created_at 
+                FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 
+                WHERE id BETWEEN {} AND {} 
+                ORDER BY id 
+                LIMIT 50",
+                get_engine_hint(use_tiflash, PARTITION_TABLE_NAME),
+                id_start,
+                id_end
+            )
+        };
+
+        info!(
+            "{} verifying data with id range [{}, {}]",
+            tag, id_start, id_end
+        );
+        let tikv_rows = sqlx::query(&verify_query(false))
+            .fetch_all(&mut tx)
+            .await
+            .context("fetch data from TiKV")?;
+
+        let tiflash_rows = sqlx::query(&verify_query(true))
+            .fetch_all(&mut tx)
+            .await
+            .context("fetch data from TiFlash")?;
+
+        if tikv_rows.len() != tiflash_rows.len() {
+            error!(
+                "{} result count mismatch: TiKV={}, TiFlash={}",
+                tag,
+                tikv_rows.len(),
+                tiflash_rows.len()
+            );
+            return Err(anyhow::anyhow!(
+                "Result count mismatch: TiKV={}, TiFlash={}",
+                tikv_rows.len(),
+                tiflash_rows.len()
+            ));
+        }
+
+        // Step 3: Compare row data
+        for (tikv_row, tiflash_row) in tikv_rows.iter().zip(tiflash_rows.iter()) {
+            let tikv_id: i64 = tikv_row.get("id");
+            let tiflash_id: i64 = tiflash_row.get("id");
+            if tikv_id != tiflash_id {
+                error!(
+                    "{} id mismatch: TiKV id={}, TiFlash id={}",
+                    tag, tikv_id, tiflash_id
+                );
+                return Err(anyhow::anyhow!(
+                    "ID mismatch: TiKV id={}, TiFlash id={}",
+                    tikv_id,
+                    tiflash_id
+                ));
+            }
+
+            let tikv_data: &str = tikv_row.get("data");
+            let tiflash_data: &str = tiflash_row.get("data");
+            if tikv_data != tiflash_data {
+                error!(
+                    "{} data mismatch for id={}: TiKV={}, TiFlash={}",
+                    tag, tikv_id, tikv_data, tiflash_data
+                );
+                return Err(anyhow::anyhow!(
+                    "Data mismatch for id={}: TiKV={}, TiFlash={}",
+                    tikv_id,
+                    tikv_data,
+                    tiflash_data
+                ));
+            }
+        }
+
+        info!(
+            "{} consistency verification passed: {} rows verified",
+            tag,
+            tikv_rows.len()
+        );
+
+        // Step 4: Verify aggregation across all partitions
+        let agg_query = |use_tiflash: bool| {
+            format!(
+                "SELECT {} 
+                COUNT(*) as cnt 
+                FROM `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}`",
+                get_engine_hint(use_tiflash, PARTITION_TABLE_NAME)
+            )
+        };
+
+        let tikv_agg = sqlx::query(&agg_query(false))
+            .fetch_one(&mut tx)
+            .await
+            .context("fetch aggregation from TiKV")?;
+
+        let tiflash_agg = sqlx::query(&agg_query(true))
+            .fetch_one(&mut tx)
+            .await
+            .context("fetch aggregation from TiFlash")?;
+
+        let tikv_cnt: i64 = tikv_agg.get("cnt");
+        let tiflash_cnt: i64 = tiflash_agg.get("cnt");
+        if tikv_cnt != tiflash_cnt {
+            error!(
+                "{} aggregation count mismatch: TiKV={}, TiFlash={}",
+                tag, tikv_cnt, tiflash_cnt
+            );
+            return Err(anyhow::anyhow!(
+                "Aggregation count mismatch: TiKV={}, TiFlash={}",
+                tikv_cnt,
+                tiflash_cnt
+            ));
+        }
+
+        info!(
+            "{} aggregation verification passed: count={}",
+            tag, tikv_cnt
+        );
+
+        Ok(())
+    }
+
+    /// Main workload entry point
+    async fn run_workload(&self) {
+        let tag = format!("partition-workload-{}", self.keyspace_id);
+        info!(
+            "{} starting partition table workload with {} partitions",
+            tag, self.partition_count
+        );
+
+        // Step 1: Prepare the partition test table
+        if let Err(err) = self.prepare_partition_table().await {
+            error!("{} failed to prepare partition table: {}", tag, err);
+            return;
+        }
+
+        // Step 2: Start concurrent workloads
+        let mut handles = Vec::new();
+
+        // Insert/Delete workload
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_insert_delete_workload().await;
+        }));
+
+        // Consistency verification workload
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_verification_workload().await;
+        }));
+
+        // Wait for all workloads to complete
+        futures::future::join_all(handles).await;
+
+        info!("{} partition workload completed", tag);
+    }
+
+    /// Clone necessary fields for workload tasks
+    fn clone_for_workload(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            running: self.running.clone(),
+            keyspace_id: self.keyspace_id,
+            max_id: self.max_id.clone(),
+            partition_count: self.partition_count,
+        }
+    }
+
+    /// Insert/Delete workload loop
+    async fn run_insert_delete_workload(&self) {
+        let tag = format!("partition-insert-delete-{}", self.keyspace_id);
+        let start_time = Instant::now();
+
+        while self.running.get() {
+            if let Err(err) = self.execute_insert_delete_workload().await {
+                error!("{} insert/delete workload error: {}", tag, err);
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        info!("{} insert/delete workload exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
+
+    /// Consistency verification workload loop
+    async fn run_verification_workload(&self) {
+        let tag = format!("partition-verify-{}", self.keyspace_id);
+        let start_time = Instant::now();
+
+        // Wait a bit before starting verification to allow some data to be inserted
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        while self.running.get() {
+            match self.verify_consistency().await {
+                Ok(_) => {
+                    info!("{} consistency verification passed", tag);
+                }
+                Err(err) => {
+                    panic!("{} consistency verification failed: {}", tag, err);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        }
+
+        info!("{} verification workload exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
 }

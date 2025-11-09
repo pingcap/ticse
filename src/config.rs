@@ -54,6 +54,7 @@ use raftstore::{
     coprocessor::{Config as CopConfig, RegionInfoAccessor},
     store::{CompactionGuardGeneratorFactory, Config as RaftstoreConfig, SplitConfig},
 };
+use resource_control::Config as ResourceControlConfig;
 use resource_metering::Config as ResourceMeteringConfig;
 use rfengine::RfEngineConfig;
 use security::SecurityConfig;
@@ -71,7 +72,6 @@ use tikv_util::{
 };
 
 use crate::{
-    coprocessor_v2::Config as CoprocessorV2Config,
     import::Config as ImportConfig,
     server::{
         gc_worker::{GcConfig, RawCompactionFilterFactory, WriteCompactionFilterFactory},
@@ -105,6 +105,7 @@ const RAFT_MAX_MEM: usize = 2 * GIB as usize;
 pub const LAST_CONFIG_FILE: &str = "last_tikv.toml";
 const TMP_CONFIG_FILE: &str = "tmp_tikv.toml";
 const MAX_BLOCK_SIZE: usize = 32 * MIB as usize;
+const ALIBABA_CLOUD_REGION_ID: &str = "ALIBABA_CLOUD_REGION_ID";
 
 fn memory_limit_for_cf(is_raft_db: bool, cf: &str, total_mem: u64) -> ReadableSize {
     let (ratio, min, max) = match (is_raft_db, cf) {
@@ -2998,9 +2999,6 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub coprocessor: CopConfig,
 
-    #[online_config(skip)]
-    pub coprocessor_v2: CoprocessorV2Config,
-
     #[online_config(submodule)]
     pub rocksdb: DbConfig,
 
@@ -3055,6 +3053,9 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub overload: OverloadConfig,
 
+    #[online_config(submodule)]
+    pub resource_control: ResourceControlConfig,
+
     #[online_config(skip)]
     pub causal_ts: CausalTsConfig,
 }
@@ -3085,7 +3086,6 @@ impl Default for TikvConfig {
             metric: MetricConfig::default(),
             raft_store: RaftstoreConfig::default(),
             coprocessor: CopConfig::default(),
-            coprocessor_v2: CoprocessorV2Config::default(),
             pd: PdConfig::default(),
             rocksdb: DbConfig::default(),
             raftdb: RaftDbConfig::default(),
@@ -3105,6 +3105,7 @@ impl Default for TikvConfig {
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
+            resource_control: ResourceControlConfig::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }
@@ -3158,6 +3159,21 @@ impl TikvConfig {
             .rfengine
             .wal_sync_dir
             .replace("${data-dir}", &self.storage.data_dir);
+        self.rfengine.wal_secondary_dir = self
+            .rfengine
+            .wal_secondary_dir
+            .replace("${data-dir}", &self.storage.data_dir);
+        if !self.rfengine.wal_secondary_dir.is_empty()
+            && self.rfengine.wal_secondary_dir == self.rfengine.wal_sync_dir
+        {
+            return Err("rfengine.wal_secondary_dir can't be same as rfengine.wal_sync_dir".into());
+        }
+        if !self.rfengine.enable_compact_rate_limiter {
+            // enable compact rate limiter in alibaba cloud environment
+            if std::env::var(ALIBABA_CLOUD_REGION_ID).is_ok() {
+                self.rfengine.enable_compact_rate_limiter = true;
+            }
+        }
 
         let kv_db_path = self.infer_kv_engine_path(None)?;
         if kv_db_path == self.raft_store.raftdb_path {
@@ -3224,6 +3240,7 @@ impl TikvConfig {
         self.rocksdb.validate()?;
         self.raftdb.validate()?;
         self.raft_engine.validate()?;
+        self.rfengine.validate(&self.raft_store.raftdb_path)?;
         self.server.validate()?;
         self.pd.validate()?;
         self.coprocessor.validate()?;
@@ -3516,18 +3533,6 @@ impl TikvConfig {
                 "rocksdb.auto_tuned", "rocksdb.rate_limiter_auto_tuned",
             );
             self.rocksdb.auto_tuned = None;
-        }
-        // When shared block cache is enabled, if its capacity is set, it overrides
-        // individual block cache sizes. Otherwise use the sum of block cache
-        // size of all column families as the shared cache size.
-        let cache_cfg = &mut self.storage.block_cache;
-        if cache_cfg.shared && cache_cfg.capacity.is_none() {
-            cache_cfg.capacity = Some(ReadableSize(
-                self.rocksdb.defaultcf.block_cache_size.0
-                    + self.rocksdb.writecf.block_cache_size.0
-                    + self.rocksdb.lockcf.block_cache_size.0
-                    + self.raftdb.defaultcf.block_cache_size.0,
-            ));
         }
         if self.backup.sst_max_size.0 < default_coprocessor.region_max_size().0 / 10 {
             warn!(
@@ -4029,6 +4034,7 @@ pub enum Module {
     ResolvedTs,
     ResourceMetering,
     Overload,
+    ResourceControl,
     BackupStream,
     Quota,
     Log,
@@ -4060,6 +4066,7 @@ impl From<&str> for Module {
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
             "overload" => Module::Overload,
+            "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
             "log" => Module::Log,
             "memory" => Module::Memory,
@@ -5535,7 +5542,6 @@ mod tests {
         cfg.storage.block_cache.capacity = None; // Either `None` and a value is computed or `Some(_)` fixed value.
         cfg.memory_usage_limit = None;
         cfg.raft_engine.mut_config().memory_limit = None;
-        cfg.coprocessor_v2.coprocessor_plugin_directory = None; // Default is `None`, which is represented by not setting the key.
         cfg.rocksdb.defaultcf.level0_slowdown_writes_trigger = None;
         cfg.rocksdb.defaultcf.level0_stop_writes_trigger = None;
         cfg.rocksdb.defaultcf.soft_pending_compaction_bytes_limit = None;

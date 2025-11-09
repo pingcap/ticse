@@ -102,6 +102,7 @@ fn test_serde_custom_tikv_config() {
         grpc_concurrency_factor: 0.75,
         grpc_keepalive_time: ReadableDuration::secs(3),
         grpc_keepalive_timeout: ReadableDuration::secs(60),
+        cop_max_resp_size: ReadableSize::mb(32),
         end_point_concurrency: None,
         end_point_max_tasks: None,
         end_point_stack_size: None,
@@ -194,6 +195,7 @@ fn test_serde_custom_tikv_config() {
         raft_entry_cache_life_time: ReadableDuration::secs(12),
         raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
         split_region_check_tick_interval: ReadableDuration::secs(12),
+        split_region_max_keys: 256,
         region_split_check_diff: Some(ReadableSize::mb(20)),
         region_compact_check_interval: ReadableDuration::secs(12),
         clean_stale_peer_delay: ReadableDuration::secs(0),
@@ -210,6 +212,7 @@ fn test_serde_custom_tikv_config() {
         max_leader_missing_duration: ReadableDuration::hours(12),
         abnormal_leader_missing_duration: ReadableDuration::hours(6),
         peer_stale_state_check_interval: ReadableDuration::hours(2),
+        peer_long_check_interval: ReadableDuration::hours(2),
         leader_transfer_max_log_lag: 123,
         snap_apply_batch_size: ReadableSize::mb(12),
         region_worker_tick_interval: ReadableDuration::millis(1000),
@@ -266,6 +269,9 @@ fn test_serde_custom_tikv_config() {
         idle_worker_tick_slow: true,
         enable_kv_engine_meta_diff: true,
         kv_engine_meta_diff_rewrite_percent: 20,
+        raft_worker_max_batch_size: ReadableSize::mb(1),
+        io_worker_min_write_duration: ReadableDuration::millis(1),
+        skip_store_size_metrics_threshold: ReadableSize::mb(50),
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {
@@ -754,6 +760,7 @@ fn test_serde_custom_tikv_config() {
         ca_path: "invalid path".to_owned(),
         cert_path: "invalid path".to_owned(),
         key_path: "invalid path".to_owned(),
+        cert_reload_interval: ReadableDuration::ZERO,
         override_ssl_target: "".to_owned(),
         cert_allowed_cn,
         redact_info_log: Some(true),

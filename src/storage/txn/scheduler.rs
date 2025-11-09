@@ -47,7 +47,11 @@ use kvproto::{
 };
 use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
-use raftstore::store::{FlowStatsReporter, TxnExt};
+use raftstore::{
+    coprocessor::RegionInfoProvider,
+    store::{FlowStatsReporter, TxnExt},
+    RegionInfoAccessor,
+};
 use resource_metering::{FutureExt, ResourceTagFactory};
 use smallvec::{smallvec, SmallVec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
@@ -295,6 +299,8 @@ struct SchedulerInner<L: LockManager> {
 
     quota_limiter: Arc<QuotaLimiter>,
     feature_gate: FeatureGate,
+
+    region_info_accessor: Option<RegionInfoAccessor>,
 }
 
 #[inline]
@@ -457,6 +463,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
         read_pool_handle: ReadPoolHandle,
+        region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Self {
         let t = Instant::now_coarse();
         let mut task_slots = Vec::with_capacity(TASKS_SLOTS_NUM);
@@ -506,6 +513,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_wait_queues,
             quota_limiter,
             feature_gate,
+            region_info_accessor,
         });
 
         slow_log!(
@@ -523,20 +531,59 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
+        let region_id = cmd.ctx().get_region_id();
         // write flow control
-        if cmd.need_flow_control() && self.inner.too_busy(cmd.ctx().region_id) {
+        if cmd.need_flow_control() && self.inner.too_busy(region_id) {
             SCHED_TOO_BUSY_COUNTER_VEC.get(cmd.tag()).inc();
             callback.execute(ProcessResult::Failed {
                 err: StorageError::from(StorageErrorInner::SchedTooBusy),
             });
             return;
         }
+
+        // Workaround for the issue that the pending command is keep increasing, when
+        // there is no leader in raft group.
+        if let Err(err) = self.check_leader(region_id) {
+            callback.execute(ProcessResult::Failed {
+                err: StorageError::from(StorageErrorInner::Kv(err)),
+            });
+            return;
+        }
+
         self.schedule_command(
             None,
             cmd,
             SchedulerTaskCallback::NormalRequestCallback(callback),
             None,
         );
+    }
+
+    fn check_leader(&self, region_id: u64) -> kv::Result<()> {
+        if let Some(region_info_accessor) = self.inner.region_info_accessor.as_ref() {
+            let region = region_info_accessor.find_region_by_id(region_id);
+            if let Some(region) = region {
+                let is_leader = fail::eval("check_leader_peer_is_leader", |t| {
+                    t.and_then(|s: String| s.parse::<bool>().ok())
+                })
+                .flatten()
+                .unwrap_or(region.is_leader());
+                if is_leader {
+                    return Ok(());
+                }
+                let mut not_leader_err = kvproto::errorpb::Error::default();
+                not_leader_err.mut_not_leader().set_region_id(region_id);
+                if let Some(leader) = region.leader_peer() {
+                    not_leader_err.mut_not_leader().set_leader(leader.clone());
+                }
+                return Err(kv::ErrorInner::Request(not_leader_err).into());
+            }
+            let mut not_found_err = kvproto::errorpb::Error::default();
+            not_found_err
+                .mut_region_not_found()
+                .set_region_id(region_id);
+            return Err(kv::ErrorInner::Request(not_found_err).into());
+        }
+        Ok(())
     }
 
     /// Releases all the latches held by a command.
@@ -2076,6 +2123,7 @@ mod tests {
                 Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
                 new_read_pool_handle(engine.clone()),
+                None,
             ),
             engine,
         )
@@ -2122,6 +2170,7 @@ mod tests {
                 vec![Key::from_raw(b"k")],
                 10.into(),
                 20.into(),
+                false,
                 false,
                 Context::default(),
             )
@@ -2246,6 +2295,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             read_pool,
+            None,
         );
 
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
@@ -2354,6 +2404,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             read_pool,
+            None,
         );
 
         // Spawn a task that sleeps for 500ms to occupy the pool. The next request
@@ -2420,6 +2471,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             read_pool,
+            None,
         );
 
         let mut req = CheckTxnStatusRequest::default();
@@ -2490,6 +2542,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             read_pool,
+            None,
         );
 
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
@@ -2555,6 +2608,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             feature_gate.clone(),
             read_pool,
+            None,
         );
         // Use sync mode if pipelined_pessimistic_lock is false.
         assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);

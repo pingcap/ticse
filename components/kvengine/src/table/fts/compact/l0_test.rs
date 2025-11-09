@@ -14,7 +14,7 @@ use super::{columnar_l0_to_fts_l0, ColumnarToFtsL0Opts};
 use crate::table::{
     columnar::{
         tests::{build_table, new_schema},
-        ColumnarFile,
+        ColumnarFile, ColumnarMetaCache,
     },
     file::InMemFile,
     fts::{lp_key, IntPk, PackedFile, PkReader},
@@ -67,7 +67,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 
     // Create test columnar files using build_table
     let (col_file1, _) = build_table(1, &schema, 0, 3, 1000);
-    let columnar_file = ColumnarFile::open(col_file1)?;
+    let columnar_file = ColumnarFile::open(col_file1, None, ColumnarMetaCache::default())?;
 
     // Convert to FTS L0
     let opts = ColumnarToFtsL0Opts {
@@ -185,7 +185,7 @@ async fn test_edge_cases() -> Result<()> {
 
     // Create test columnar file
     let (col_file, _) = build_table(1, &schema, 0, 2, 1000);
-    let columnar_file = ColumnarFile::open(col_file)?;
+    let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
 
     // Edge Case 1: Empty index pairs list (no indexes to process)
     let opts_empty = ColumnarToFtsL0Opts {
@@ -244,8 +244,8 @@ async fn test_multiple_columnar_tables() -> Result<()> {
     let (col_file_1, _) = build_table(1, &schema_1, 0, 2, 1000);
     let (col_file_2, _) = build_table(2, &schema_2, 10, 12, 2000);
 
-    let columnar_file_1 = ColumnarFile::open(col_file_1)?;
-    let columnar_file_2 = ColumnarFile::open(col_file_2)?;
+    let columnar_file_1 = ColumnarFile::open(col_file_1, None, ColumnarMetaCache::default())?;
+    let columnar_file_2 = ColumnarFile::open(col_file_2, None, ColumnarMetaCache::default())?;
 
     // Convert both tables to FTS L0
     let opts = ColumnarToFtsL0Opts {
@@ -342,7 +342,7 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
 
     // Create columnar file
     let (col_file, _) = build_table(1, &schema, 0, 3, 1000);
-    let columnar_file = ColumnarFile::open(col_file)?;
+    let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
 
     // Convert to FTS L0
     let opts = ColumnarToFtsL0Opts {
@@ -446,9 +446,9 @@ async fn test_multiple_columnar_files() -> Result<()> {
     let (col_file_3, _) = build_table(3, &schema, 1, 3, 1500); // version 1500, overlaps handles
 
     let columnar_files = vec![
-        ColumnarFile::open(col_file_1)?,
-        ColumnarFile::open(col_file_2)?,
-        ColumnarFile::open(col_file_3)?,
+        ColumnarFile::open(col_file_1, None, ColumnarMetaCache::default())?,
+        ColumnarFile::open(col_file_2, None, ColumnarMetaCache::default())?,
+        ColumnarFile::open(col_file_3, None, ColumnarMetaCache::default())?,
     ];
 
     // Convert to FTS L0
@@ -613,7 +613,7 @@ async fn test_index_id_filtering() -> Result<()> {
 
     // Create columnar file
     let (col_file, _) = build_table(1, &schema, 0, 3, 1000);
-    let columnar_file = ColumnarFile::open(col_file)?;
+    let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
 
     // KEY TEST: Only specify index_id=2, even though schema has indexes 1, 2, 3
     let opts = ColumnarToFtsL0Opts {

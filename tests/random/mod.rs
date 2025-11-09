@@ -45,12 +45,14 @@ use kvengine::{
 use kvproto::metapb::Store;
 use native_br::{common::send_request_to_store_with_retry, error::Error::HttpError};
 use pd_client::PdClient;
+use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
+    must_wait_result,
     oss::ObjectStorageService,
     scheduler::Scheduler,
     tidb::TidbCluster,
@@ -65,7 +67,7 @@ use tidb_query_datatype::{
 };
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt;
-use tikv_util::{box_err, error, info, time::Instant, warn};
+use tikv_util::{box_err, codec::bytes::encode_bytes, error, info, time::Instant, warn};
 use tokio::sync::{OwnedRwLockWriteGuard, Semaphore};
 use txn_types::Key;
 
@@ -290,6 +292,7 @@ pub(crate) fn spawn_major_compact(
                         security_mgr,
                         store.clone(),
                         keyspace_id,
+                        false,
                     )));
                 }
                 for handle in handles {
@@ -308,11 +311,12 @@ pub(crate) async fn request_major_compact_on_store(
     security_mgr: Arc<SecurityManager>,
     store: Store,
     keyspace_id: u32,
+    columnar: bool,
 ) -> Result<()> {
     let uri = security_mgr
         .build_uri(format!(
-            "{}/major-compact?major_compact=true&keyspace_id={}",
-            &store.status_address, keyspace_id
+            "{}/major-compact?major_compact=true&keyspace_id={}&columnar={}",
+            &store.status_address, keyspace_id, columnar
         ))
         .unwrap();
     let req = || Request::post(&uri).body(Body::empty()).unwrap();
@@ -420,10 +424,12 @@ pub(crate) fn spawn_keyspace_write(
     })
 }
 
+const OSS_CHAOS_INTERVAL: Duration = Duration::from_secs(10);
+
 pub(crate) fn spawn_oss_chaos(
     oss: &ObjectStorageService,
     interval: Duration,
-    timeout: Duration,
+    running: Running,
 ) -> JoinHandle<()> {
     let write_limiter = oss.write_limiter();
     let origin_rate = write_limiter.get_io_rate_limit();
@@ -436,8 +442,7 @@ pub(crate) fn spawn_oss_chaos(
     ];
     std::thread::spawn(move || {
         let mut rng = thread_rng();
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
+        while running.get() {
             let interval_secs = (1..=interval.as_secs()).choose(&mut rng).unwrap();
             thread::sleep(Duration::from_secs(interval_secs));
 
@@ -704,6 +709,46 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
         stats.log_all();
         panic!("check_buckets failed: {:?}", err);
     });
+}
+
+pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
+    let nodes = cluster.get_nodes();
+    for &node_id in &nodes {
+        let accessor = cluster.get_region_info_accessor(node_id);
+        let kvengine = cluster.get_kvengine(node_id);
+        let id_vers = must_wait_result(
+            || {
+                let id_vers = kvengine.get_all_shard_id_vers();
+                if id_vers.len() == accessor.map_len() && id_vers.len() == accessor.skl_len() {
+                    Ok(id_vers)
+                } else {
+                    Err(())
+                }
+            },
+            30,
+            || "region count not match".into(),
+        );
+        for id_ver in id_vers {
+            let shard = kvengine.get_shard(id_ver.id).unwrap();
+            let region = accessor.find_region_by_id(id_ver.id).unwrap_or_else(|| {
+                panic!(
+                    "region {} not found in region info accessor on node {}",
+                    id_ver, node_id
+                )
+            });
+            let region_version = region.region.get_region_epoch().get_version();
+            assert_eq!(shard.ver, region_version, "shard {}", id_ver);
+            assert_eq!(shard.is_active(), region.is_leader(), "shard {}", id_ver);
+            let encoded_start_key = encode_bytes(&shard.outer_start);
+            let Ok(region2) = accessor.find_region_by_key(&encoded_start_key) else {
+                panic!(
+                    "region for start key {:?} not found in region info accessor on node {}",
+                    shard.outer_start, node_id
+                )
+            };
+            assert_eq!(shard.id, region2.id, "shard {}", id_ver);
+        }
+    }
 }
 
 #[derive(Clone)]

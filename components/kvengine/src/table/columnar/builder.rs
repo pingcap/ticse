@@ -18,7 +18,7 @@ use crate::table::{
     },
     schema_file::Schema,
     sstable::PROP_KEY_ENCRYPTION_VER,
-    ChecksumType, LZ4_COMPRESSION,
+    ChecksumType, SnapVersion, LZ4_COMPRESSION,
 };
 
 pub const PACK_MAX_ROW_COUNT: usize = 8192;
@@ -60,7 +60,7 @@ pub fn new_common_handle_column_info() -> ColumnInfo {
 
 pub struct ColumnarFileBuilder {
     pub file_id: u64,
-    snap_version: Option<u64>,
+    snap_version: Option<SnapVersion>,
     tables: Vec<ColumnarTableBuilder>,
     pub(crate) estimated_size: usize,
     pub(crate) estimated_kv_size: usize,
@@ -150,7 +150,7 @@ impl Default for ColumnarTableBuildOptions {
 impl ColumnarFileBuilder {
     pub fn new(
         file_id: u64,
-        snap_version: Option<u64>,
+        snap_version: Option<SnapVersion>,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         ColumnarFileBuilder {
@@ -165,7 +165,9 @@ impl ColumnarFileBuilder {
         }
     }
 
-    pub fn add_table(&mut self, table: ColumnarTableBuilder) {
+    pub fn add_table(&mut self, mut table: ColumnarTableBuilder) {
+        // Finish the pack to get the data in buffer.
+        table.finish_pack();
         self.estimated_size += table.get_estimated_size();
         self.estimated_kv_size += table.get_estimated_kv_size();
         self.tables.push(table);
@@ -205,7 +207,7 @@ impl ColumnarFileBuilder {
             add_property(
                 &mut property_buf,
                 PROP_KEY_SNAP_VERSION,
-                &snap_version.to_le_bytes(),
+                &snap_version.into_inner().to_le_bytes(),
             );
         }
         if let Some(encryption_key) = &self.encryption_key {
@@ -261,7 +263,7 @@ impl ColumnarFileBuilder {
         let last_table = self.tables.last().unwrap();
         let biggest_table_id = last_table.schema.table_id;
         let biggest_is_int_handle = last_table.handle_builder.col_meta.fixed_size > 0;
-        let mut biggest_handle = first_table.handle_builder.max_handle.as_slice();
+        let mut biggest_handle = last_table.handle_builder.max_handle.as_slice();
         let biggest_key = if biggest_is_int_handle {
             let biggest_int_handle = biggest_handle.get_i64_le();
             encode_row_key(biggest_table_id, biggest_int_handle)
@@ -368,6 +370,14 @@ impl ColumnarTableBuilder {
             self.max_version = max(self.max_version, block.versions.get_version(i))
         }
         end_offset
+    }
+
+    fn finish_pack(&mut self) {
+        self.handle_builder.finish_pack(None);
+        self.version_builder.finish_pack(None);
+        for col_builder in &mut self.column_builders {
+            col_builder.finish_pack(Some(&self.del_marks));
+        }
     }
 
     fn finish_table(&mut self) {
@@ -492,6 +502,10 @@ impl ColumnarTableBuilder {
             estimated_kv_size += cb.get_estimated_kv_size();
         }
         estimated_kv_size
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.handle_builder.row_count == 0
     }
 }
 

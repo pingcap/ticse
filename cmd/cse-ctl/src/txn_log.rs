@@ -109,6 +109,7 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
         true,
         None,
         false,
+        None,
     )
     .unwrap();
     let mut txn_logs = vec![];
@@ -133,7 +134,7 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
                     &mut entries,
                 )
                 .unwrap();
-            txn_logs.extend_from_slice(&parse_txn_log(&peer_tag, filter.as_ref(), &entries));
+            txn_logs.extend_from_slice(&parse_txn_log(peer_tag, filter.as_ref(), &entries));
         }
     }
     for log in txn_logs {
@@ -166,7 +167,7 @@ impl LogFilter for KeyRangeFilter {
     }
 }
 
-fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec<String> {
+fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec<String> {
     let mut txn_logs = vec![];
     for e in entries {
         if e.data.is_empty() || e.entry_type != EntryType::EntryNormal {
@@ -176,7 +177,7 @@ fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Ve
         let req = rfstore::store::parse_raft_cmd(tag, e, None, &mut buf);
         if let Some(cl) = rlog::get_custom_log(&req) {
             match cl.get_type() {
-                rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                rlog::CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
                     let mut lock = Lock::parse(v).unwrap();
                     lock.short_value.take();
                     if filter.filter(k, lock.ts.into_inner()) {
@@ -189,7 +190,7 @@ fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Ve
                         ));
                     }
                 }),
-                rlog::TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+                rlog::CustomRaftLogType::PessimisticLock => cl.iterate_lock(|k, v| {
                     let lock = Lock::parse(v).unwrap();
                     if filter.filter(k, lock.ts.into_inner()) {
                         txn_logs.push(format!(
@@ -201,7 +202,7 @@ fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Ve
                         ));
                     }
                 }),
-                rlog::TYPE_COMMIT => cl.iterate_commit(|k, cm_ts| {
+                rlog::CustomRaftLogType::Commit => cl.iterate_commit(|k, cm_ts| {
                     if filter.filter(k, cm_ts) {
                         txn_logs.push(format!(
                             "{} commit log_idx:{} key:{} ts:{}",
@@ -212,7 +213,7 @@ fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Ve
                         ));
                     }
                 }),
-                rlog::TYPE_ROLLBACK => cl.iterate_rollback(|k, st_ts, del_lock| {
+                rlog::CustomRaftLogType::Rollback => cl.iterate_rollback(|k, st_ts, del_lock| {
                     if filter.filter(k, st_ts) {
                         txn_logs.push(format!(
                             "{} rollback log_idx:{} key:{} del_lock:{} ts:{}",
@@ -224,9 +225,9 @@ fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Ve
                         ));
                     }
                 }),
-                rlog::TYPE_RESOLVE_LOCK => {
+                rlog::CustomRaftLogType::ResolveLock => {
                     cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                        rlog::TYPE_COMMIT => {
+                        rlog::CustomRaftLogType::Commit => {
                             if filter.filter(k, ts) {
                                 txn_logs.push(format!(
                                     "{} resolve_lock commit log_idx:{} key:{} _del_lock:{}, ts:{}",
@@ -238,7 +239,7 @@ fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Ve
                                 ));
                             }
                         }
-                        rlog::TYPE_ROLLBACK => {
+                        rlog::CustomRaftLogType::Rollback => {
                             if filter.filter(k, ts) {
                                 txn_logs.push(format!(
                                     "{} resolve_lock rollback log_idx:{} key:{}, ts:{}",
@@ -252,7 +253,7 @@ fn parse_txn_log(tag: &PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Ve
                         _ => {}
                     })
                 }
-                rlog::TYPE_TXN_FILE_REF => {
+                rlog::CustomRaftLogType::TxnFileRef => {
                     let txn_file_ref = cl.get_txn_file_ref().unwrap();
                     if filter.filter(&[], txn_file_ref.start_ts) {
                         txn_logs.push(format!(

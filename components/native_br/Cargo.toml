@@ -8,11 +8,10 @@ publish = false
 
 [features]
 pprof-fp = ["tikv/pprof-fp"]
-testexport = []
+testexport = ["rand"]
 failpoints = ["fail/failpoints", "tikv/failpoints"]
 
 [dependencies]
-ahash = "0.8.11"
 api_version = { workspace = true }
 bstr = "0.2"
 byteorder = "1.2"
@@ -42,6 +41,7 @@ pd_client = { workspace = true }
 prometheus = { version = "0.13", features = ["nightly"] }
 protobuf = "2.8"
 raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
+rand = { version = "0.8", optional = true }
 regex = "1"
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
@@ -64,6 +64,8 @@ txn_types = { workspace = true }
 url = "2"
 
 [dev-dependencies]
+proptest = "1.4"
+rand = "0.8"
 tempfile = "3.0"
 test_cloud_server = { workspace = true }
 test_pd_client = { workspace = true }

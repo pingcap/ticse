@@ -22,6 +22,8 @@ use time::Duration as TimeDuration;
 use super::worker::{RaftStoreBatchComponent, RefreshConfigTask};
 use crate::Result;
 
+pub const SPLIT_REGION_MAX_KEYS_DEF: usize = 1024;
+
 lazy_static! {
     pub static ref CONFIG_RAFTSTORE_GAUGE: prometheus::GaugeVec = register_gauge_vec!(
         "tikv_config_raftstore",
@@ -94,6 +96,8 @@ pub struct Config {
 
     // Interval (ms) to check region whether need to be split or not.
     pub split_region_check_tick_interval: ReadableDuration,
+    // Maximum number of split_keys in a split region request.
+    pub split_region_max_keys: usize,
     /// When size change of region exceed the diff since last check, it
     /// will be checked again whether it should be split.
     pub region_split_check_diff: Option<ReadableSize>,
@@ -130,6 +134,9 @@ pub struct Config {
     /// and try to alert monitoring systems, if there is any.
     pub abnormal_leader_missing_duration: ReadableDuration,
     pub peer_stale_state_check_interval: ReadableDuration,
+
+    /// Interval to check peer states with very low frequency, defaults to 5min.
+    pub peer_long_check_interval: ReadableDuration,
 
     #[online_config(hidden)]
     pub leader_transfer_max_log_lag: u64,
@@ -339,6 +346,16 @@ pub struct Config {
 
     /// The percent of kv engine meta diff to rewrite. Default is 50.
     pub kv_engine_meta_diff_rewrite_percent: usize,
+
+    /// The maximum batch size for raft worker.
+    pub raft_worker_max_batch_size: ReadableSize,
+
+    /// The minimum duration for IO worker to write data.
+    /// This is used to avoid too frequent writes to avoid write amplification.
+    pub io_worker_min_write_duration: ReadableDuration,
+    /// When the storage size of a whole keyspace is smaller than this value,
+    /// skip reporting.
+    pub skip_store_size_metrics_threshold: ReadableSize,
 }
 
 impl Default for Config {
@@ -366,6 +383,7 @@ impl Default for Config {
             raft_entry_cache_life_time: ReadableDuration::secs(30),
             raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
             split_region_check_tick_interval: ReadableDuration::secs(10),
+            split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             region_split_check_diff: None,
             region_compact_check_interval: ReadableDuration::minutes(5),
             region_compact_check_step: 100,
@@ -381,6 +399,7 @@ impl Default for Config {
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
             peer_stale_state_check_interval: ReadableDuration::minutes(5),
+            peer_long_check_interval: ReadableDuration::minutes(5),
             leader_transfer_max_log_lag: 512,
             snap_apply_batch_size: ReadableSize::mb(10),
             region_worker_tick_interval: if cfg!(feature = "test") {
@@ -456,6 +475,9 @@ impl Default for Config {
             idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
+            raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_min_write_duration: ReadableDuration::millis(1),
+            skip_store_size_metrics_threshold: ReadableSize::mb(50),
         }
     }
 }

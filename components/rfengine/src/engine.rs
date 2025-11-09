@@ -2,10 +2,11 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fmt::{Display, Formatter},
     fs,
     fs::{create_dir_all, File, OpenOptions},
+    mem,
     ops::{Deref, DerefMut},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
@@ -18,11 +19,11 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ObjectStorage};
-use file_system::open_direct_file;
+use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
 use kvengine::dfs::{Dfs, S3Fs};
-use kvproto::raft_serverpb::{self, StoreIdent};
+use kvproto::raft_serverpb::StoreIdent;
 use protobuf::Message;
-use raft_proto::{eraftpb, eraftpb::Entry};
+use raft_proto::eraftpb;
 use rfenginepb::{ClusterBackupMeta, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
     error,
@@ -39,13 +40,18 @@ use crate::{
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{manifest_path, persist_change_set, Manifest},
     metrics::*,
-    service_worker::{ServiceTask, ServiceWorker},
+    peers::RaftPeers,
+    service_worker::{ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
 
+pub const MIN_EPOCH_ROTATE_LEN: usize = 4;
+pub const MAX_EPOCH_ROTATE_LEN: usize = 32;
+
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
+const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -129,9 +135,9 @@ pub struct RfEngineCore {
 
     pub wal_sync_dir: Option<PathBuf>,
 
-    pub(crate) writer: Mutex<WalWriter>,
+    pub(crate) writer: Mutex<WalWriterExt>,
 
-    pub(crate) peers: papaya::HashMap<u64, RwLock<PeerData>>,
+    pub(crate) peers: RaftPeers,
 
     pub(crate) dependants: papaya::HashMap<u64, RwLock<HashSet<u64>>>,
 
@@ -143,6 +149,8 @@ pub struct RfEngineCore {
 
     pub(crate) lightweight: bool,
 
+    pub(crate) epoch_rotate_len: usize,
+
     // Initializes current epoch id during loading engine and update it after wal rotation of sync
     // writer.
     pub(crate) current_epoch_id: Arc<AtomicU32>,
@@ -152,6 +160,13 @@ pub struct RfEngineCore {
     _lock: fslock::LockFile, // hold lock to avoid release
 }
 
+impl Deref for RfEngineCore {
+    type Target = RaftPeers;
+    fn deref(&self) -> &Self::Target {
+        &self.peers
+    }
+}
+
 impl RfEngineCore {
     fn open(
         dir: &Path,
@@ -159,10 +174,22 @@ impl RfEngineCore {
         data_dir: Option<&Path>,
         dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
-        let wal_size = cfg.target_file_size.0 as usize;
-        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
+        if !cfg!(feature = "testexport")
+            && (cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64)
+        {
+            return Err(Error::Other(
+                "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
+            ));
+        }
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
-        init_wal_files(dir, wal_sync_dir.as_ref())?;
+        let wal_secondary_dir =
+            (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
+        init_wal_files(
+            dir,
+            wal_sync_dir.as_ref(),
+            wal_secondary_dir.as_ref(),
+            cfg.epoch_rotate_len,
+        )?;
 
         // Lock the rfengine directory to prevent concurrent opening.
         let lock_path = dir.join("LOCK");
@@ -181,40 +208,48 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
-        let writer = WalWriter::new(
-            wal_dir,
-            wal_size,
-            compression_threshold,
-            compacted_epoch.clone(),
-            writer_type,
-            cfg.write_throttle_duration.0,
-        );
+        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
+        let writer_ext = if cfg.wal_secondary_dir.is_empty() {
+            WalWriterExt::SingleWriter(writer)
+        } else {
+            let wal_secondary_dir = PathBuf::from(&cfg.wal_secondary_dir);
+            let secondary_writer = WalWriter::new(
+                &wal_secondary_dir,
+                cfg,
+                compacted_epoch.clone(),
+                writer_type,
+            );
+            WalWriterExt::DoubleWriter(DoubleWriter::new(
+                writer,
+                secondary_writer,
+                manifest.epoch_id,
+                cfg.wal_double_write_unhealthy_size.0 as usize,
+            )?)
+        };
         let dfs_worker_healthy = dfs_worker::Healthy::default();
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
             peers: Default::default(),
             dependants: Default::default(),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(writer_ext),
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
             lightweight: cfg.lightweight_backup,
+            epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             _lock: lock,
         };
         let async_offset = en.load(&manifest)?;
+        if cfg.disable_compaction {
+            return Ok(en);
+        }
         {
             let async_wal_writer = if en.is_async_wal_enabled() {
-                let mut async_wal_writer = WalWriter::new(
-                    dir,
-                    wal_size,
-                    compression_threshold,
-                    compacted_epoch.clone(),
-                    WriterType::Async,
-                    cfg.write_throttle_duration.0,
-                );
+                let mut async_wal_writer =
+                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
             } else {
@@ -253,9 +288,18 @@ impl RfEngineCore {
             } else {
                 None
             };
+            let compact_rate_limiter = if cfg.enable_compact_rate_limiter {
+                let rate_limiter =
+                    Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, false));
+                rate_limiter.set_io_rate_limit(cfg.compact_bytes_per_sec.0 as usize);
+                Some(rate_limiter)
+            } else {
+                None
+            };
             let epoch_id = en.current_epoch_id.load(Ordering::SeqCst);
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
+                cfg,
                 epoch_id,
                 async_wal_writer,
                 service_rx,
@@ -263,7 +307,7 @@ impl RfEngineCore {
                 compacted_epoch.clone(),
                 lightweight_backup_args,
                 dfs_worker_healthy,
-                cfg.compact_wal_sync_concurrency,
+                compact_rate_limiter,
             );
             let join_handle = thread::spawn(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
@@ -277,183 +321,45 @@ impl RfEngineCore {
         self.wal_sync_dir.as_ref().unwrap_or(&self.dir)
     }
 
-    pub(crate) fn get_or_init_peer_data<'a>(
-        &self,
-        peer_id: u64,
-        region_id: u64,
-        guard: &'a papaya::LocalGuard<'a>,
-    ) -> &'a RwLock<PeerData> {
-        self.peers.get_or_insert_with(
-            peer_id,
-            || RwLock::new(PeerData::new(peer_id, region_id)),
-            guard,
-        )
-    }
-
     /// Applies and persists the write batch.
-    pub fn write(&self, mut wb: WriteBatch) -> Result<usize> {
-        self.apply(&mut wb);
+    pub fn write(&self, wb: WriteBatch) -> Result<usize> {
+        self.apply(&wb);
         self.persist(wb)
     }
 
     /// Applies the write batch to memory without persisting it to WAL.
-    pub fn apply(&self, wb: &mut WriteBatch) {
-        let timer = Instant::now_coarse();
-        let mut truncated_logs = vec![];
-        for (&peer_id, batch_data) in &wb.peers {
-            let region_id = batch_data.meta.region_id;
-            tikv_util::set_current_region_thread_local(region_id);
-            let guard = self.peers.guard();
-            let peer_data = self.get_or_init_peer_data(peer_id, region_id, &guard);
-            let mut peer_data = peer_data.write().unwrap();
-            let truncated = peer_data.apply(batch_data);
-            drop(peer_data);
-            if !truncated.is_empty() {
-                truncated_logs.push(truncated);
-            }
-        }
+    pub fn apply(&self, wb: &WriteBatch) {
+        let truncated_logs = self.peers.apply(wb);
         if !truncated_logs.is_empty() {
             self.try_send_task(ServiceTask::Truncates(truncated_logs));
         }
-        ENGINE_APPLY_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
     }
 
     /// Persists the write batch to WAL. It can be used in another thread to
     /// implement async I/O, i.e., call `apply` in the main thread and call
     /// `persist` in the I/O thread.
+    /// When the epoch is rotated, the return size would be 4096 which is not
+    /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
-        let timer = Instant::now_coarse();
+        let timer = Instant::now();
+        let wb = Arc::new(wb.into_vector());
         let mut writer = self.writer.lock().unwrap();
-        let epoch_id = writer.epoch_id;
-        let (size, rotated) = writer.write_batch(&wb)?;
+        let old_file_off = writer.get_file_off();
+        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
         if rotated {
-            self.current_epoch_id
-                .store(writer.epoch_id, Ordering::SeqCst);
-            self.try_send_task(ServiceTask::Rotate { epoch_id });
+            self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
+            self.try_send_task(ServiceTask::Rotate {
+                epoch_id: epoch_id - 1,
+            });
         }
         if self.is_async_wal_enabled() {
             self.try_send_task(ServiceTask::Write { wb });
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        Ok(size)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.peers.is_empty()
-    }
-
-    pub fn get_term(&self, peer_id: u64, index: u64) -> Option<u64> {
-        let peers = self.peers.pin();
-        peers
-            .get(&peer_id)
-            .and_then(|data| data.read().unwrap().term(index))
-    }
-
-    pub fn get_truncated_index(&self, peer_id: u64) -> Option<u64> {
-        let peers = self.peers.pin();
-        let peer_data_ref = peers.get(&peer_id)?;
-        let data = peer_data_ref.read().unwrap();
-        Some(data.truncated_idx)
-    }
-
-    pub fn get_last_index(&self, peer_id: u64) -> Option<u64> {
-        let peers = self.peers.pin();
-        peers
-            .get(&peer_id)
-            .map(|data| data.read().unwrap().raft_logs.last_index())
-            .and_then(|index| if index != 0 { Some(index) } else { None })
-    }
-
-    pub fn get_state(&self, peer_id: u64, key: &[u8]) -> Option<Bytes> {
-        let peers = self.peers.pin();
-        peers.get(&peer_id).and_then(|data| {
-            data.read().unwrap().get_state(key).and_then(|val| {
-                // TODO: seems it's impossible.
-                if !val.is_empty() {
-                    Some(val.clone())
-                } else {
-                    None
-                }
-            })
-        })
-    }
-
-    /// Get the value of the last state key with the `prefix`. `prefix` must be
-    /// non-empty.
-    pub fn get_last_state_with_prefix(&self, peer_id: u64, prefix: &[u8]) -> Option<Bytes> {
-        debug_assert!(!prefix.is_empty());
-        let peers = self.peers.pin();
-        let peer_data = peers.get(&peer_id)?;
-        let peer_data = peer_data.read().unwrap();
-
-        let mut end_prefix = prefix.to_vec();
-        end_prefix[prefix.len() - 1] += 1;
-        let range = Bytes::copy_from_slice(prefix)..Bytes::from(end_prefix);
-        peer_data
-            .meta
-            .states
-            .range(range)
-            .next_back()
-            .map(|(_, v)| v.clone())
-    }
-
-    /// Iterates states of the region in order or in desc order if `desc` is
-    /// true until `f` returns error. The ietrator will stop if the function
-    /// returns false.
-    pub fn iterate_peer_states<F>(&self, peer_id: u64, desc: bool, mut f: F)
-    where
-        F: FnMut(&[u8], &[u8]) -> bool,
-    {
-        let peers = self.peers.pin();
-        let peer_data = peers.get(&peer_id);
-        let peer_data = match &peer_data {
-            Some(data) => data.read().unwrap(),
-            None => return,
-        };
-
-        let states = &peer_data.meta.states;
-        if desc {
-            for (k, v) in states.iter().rev() {
-                if !f(k.chunk(), v.chunk()) {
-                    break;
-                }
-            }
-        } else {
-            for (k, v) in states.iter() {
-                if !f(k.chunk(), v.chunk()) {
-                    break;
-                }
-            }
+        if rotated {
+            return Ok(4096);
         }
-    }
-
-    /// Iterates stats of all regions in order or in desc order if `desc` is
-    /// true and breaks one regions iteration if `f` returns false.
-    pub fn iterate_all_states<F>(&self, desc: bool, mut f: F)
-    where
-        F: FnMut(u64, u64, &[u8], &[u8]) -> bool,
-    {
-        let peers = self.peers.pin();
-        peers.iter().for_each(|(_, data)| {
-            let data = data.read().unwrap();
-            if data.truncated_idx == TRUNCATE_ALL_INDEX {
-                return;
-            }
-            let peer_id = data.peer_id;
-            let region_id = data.region_id;
-            if desc {
-                data.states
-                    .iter()
-                    .rev()
-                    .take_while(|(k, v)| f(peer_id, region_id, k, v))
-                    .count();
-            } else {
-                data.states
-                    .iter()
-                    .take_while(|(k, v)| f(peer_id, region_id, k, v))
-                    .count();
-            }
-        });
+        Ok(file_off.saturating_sub(old_file_off) as usize)
     }
 
     pub fn stop_worker(&self, force: bool) {
@@ -461,6 +367,19 @@ impl RfEngineCore {
         if let Some(h) = handle.take() {
             self.try_send_task(ServiceTask::Close { force });
             h.join().unwrap();
+        }
+    }
+
+    pub fn close_writer(&self) {
+        let mut _double_writer = None;
+        {
+            let mut writer = self.writer.lock().unwrap();
+            match writer.deref_mut() {
+                WalWriterExt::SingleWriter(_) => {}
+                WalWriterExt::DoubleWriter(w) => {
+                    _double_writer = Some(mem::take(w));
+                }
+            }
         }
     }
 
@@ -531,7 +450,7 @@ impl RfEngineCore {
     pub fn get_engine_stats(&self) -> EngineStats {
         let mut total_mem_size = 0;
         let mut total_mem_entries = 0;
-        let peers = self.peers.pin();
+        let peers = self.peers.peers.pin();
         let mut peers_stats = peers
             .iter()
             .map(|(_, data)| {
@@ -566,105 +485,12 @@ impl RfEngineCore {
         }
     }
 
-    /// Dumps the state of the region.
-    pub fn get_peer_stats(&self, peer_id: u64) -> PeerStats {
-        let peers = self.peers.pin();
-        peers
-            .get(&peer_id)
-            .map(|data| data.read().unwrap().get_stats())
-            .unwrap_or_default()
-    }
-
-    /// Returns the index that truncating to the given index can limit the
-    /// memory usage to size.
-    pub fn index_to_truncate_to_size(&self, peer_id: u64, size: usize) -> u64 {
-        let peers = self.peers.pin();
-        peers
-            .get(&peer_id)
-            .map(|data| {
-                data.read()
-                    .unwrap()
-                    .raft_logs
-                    .index_to_truncate_to_size(size)
-            })
-            .unwrap_or_default()
-    }
-
     pub fn set_engine_id(&self, engine_id: u64) {
         self.engine_id.store(engine_id, Ordering::Release)
     }
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
-    }
-
-    pub fn get_region_peer_map(&self) -> HashMap<u64 /* region_id */, u64 /* peer_id */> {
-        let mut region_to_peer = HashMap::with_capacity(self.peers.len());
-        let mut id_pairs = Vec::with_capacity(self.peers.len());
-        let peers = self.peers.pin();
-        for (_, peer_ref) in peers.iter() {
-            let peer_data = peer_ref.read().unwrap();
-            let is_truncated = peer_data.truncated_idx == TRUNCATE_ALL_INDEX;
-            id_pairs.push((peer_data.peer_id, peer_data.region_id, is_truncated));
-        }
-        // ensure the newer peer_id appear after the older peer_id, so it can replace
-        // older.
-        id_pairs.sort_by(|(peer_a, ..), (peer_b, ..)| peer_a.cmp(peer_b));
-        for (peer_id, region_id, truncated) in id_pairs {
-            if truncated {
-                // The newer peer is already destroyed, the old peer is invalid too.
-                region_to_peer.remove(&region_id);
-            } else {
-                // new peer_id replaces the older peer_id.
-                region_to_peer.insert(region_id, peer_id);
-            }
-        }
-        region_to_peer
-    }
-
-    pub fn get_raft_entry(&self, peer_id: u64, index: u64) -> Option<Entry> {
-        let peers = self.peers.pin();
-        peers
-            .get(&peer_id)
-            .and_then(|data| data.read().unwrap().get(index))
-    }
-
-    pub fn fetch_raft_entries_to(
-        &self,
-        peer_id: u64,
-        low: u64,
-        high: u64,
-        max_size: Option<usize>, // size limit of fetched entries
-        buf: &mut Vec<Entry>,
-    ) -> engine_traits::Result<usize> /* entry count */ {
-        if high <= low {
-            return Ok(0);
-        }
-        let old_len = buf.len();
-        let peers = self.peers.pin();
-        let peer_data = peers
-            .get(&peer_id)
-            .ok_or(engine_traits::Error::EntriesCompacted)?;
-        let peer_data = peer_data.read().unwrap();
-        if low <= peer_data.meta.truncated_idx {
-            return Err(engine_traits::Error::EntriesCompacted);
-        }
-
-        let timer = Instant::now_coarse();
-        let mut total_size = 0;
-        for i in low..high {
-            let entry = peer_data
-                .get(i)
-                .ok_or(engine_traits::Error::EntriesUnavailable)?;
-            total_size += entry.compute_size() as usize;
-            buf.push(entry);
-            if max_size.map_or(false, |s| total_size >= s) {
-                // At least return one entry regardless of size limit.
-                break;
-            }
-        }
-        ENGINE_FETCH_ENTRIES_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        Ok(buf.len() - old_len)
     }
 
     // Upload latest wal chunk to object storage
@@ -687,19 +513,23 @@ impl RfEngineCore {
         });
     }
 
+    pub fn get_wal_progress(&self, callback: Box<dyn FnOnce(Result<WalProgress>) + Send>) {
+        self.try_send_task(ServiceTask::GetProgress { callback });
+    }
+
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
             // `async_wal_writer` in worker.
             let writer = self.writer.lock().unwrap();
-            task.file_off = writer.file_off;
+            task.file_off = writer.get_file_off();
         }
         self.try_send_task(ServiceTask::Backup(task));
     }
 
     pub fn get_epoch_offset(&self) -> (u32, u64) {
         let writer = self.writer.lock().unwrap();
-        (writer.epoch_id, writer.file_off)
+        (writer.get_epoch_id(), writer.get_file_off())
     }
 
     pub(crate) fn is_async_wal_enabled(&self) -> bool {
@@ -710,24 +540,13 @@ impl RfEngineCore {
         self.lightweight
     }
 
-    pub fn load_region_state(
-        &self,
-        peer_id: u64,
-        version: u64,
-    ) -> Option<raft_serverpb::RegionLocalState> {
-        let region_state_key = region_state_key(version);
-        let region_state_val = self.get_state(peer_id, &region_state_key)?;
-        let mut region_state = raft_serverpb::RegionLocalState::new();
-        region_state.merge_from_bytes(&region_state_val).unwrap();
-        Some(region_state)
-    }
-
     pub(crate) fn try_send_task(&self, task: ServiceTask) {
         if let Err(SendError(task)) = self.task_sender.send(task) {
             warn!("send service task failed: {:?}", task);
             let err_msg = "service worker is closed".to_string();
             match task {
                 ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
+                ServiceTask::GetProgress { callback } => callback(Err(Error::Other(err_msg))),
                 ServiceTask::Backup(task) => (task.callback)(Err(Error::Backup(err_msg))),
                 _ => {}
             }
@@ -745,7 +564,7 @@ fn restore_all_raft_logs(
     let raft_file_key = snapshot_rlog
         .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
     let raft_file = object_storage
-        .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
+        .get_objects(vec![(raft_file_key, GetObjectOptions::default())], None)
         .unwrap();
     let (_, rlog_data) = raft_file.first().unwrap();
     restore_all_raft_logs_with_snap_rlog_file(None, store_meta, dir, rlog_data)
@@ -815,7 +634,7 @@ fn restore_keyspace_raft_logs(
         end_off: None,
     };
     let raft_meta_data = object_storage
-        .get_objects(vec![(raft_file_key.clone(), option)])
+        .get_objects(vec![(raft_file_key.clone(), option)], None)
         .unwrap();
     let (_, rlog_meta_data) = raft_meta_data.first().unwrap();
     let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -839,7 +658,7 @@ fn restore_keyspace_raft_logs(
         end_off: Some(raft_files.last().unwrap().end_off),
     };
     let keyspace_raft_data = object_storage
-        .get_objects(vec![(raft_file_key, option)])
+        .get_objects(vec![(raft_file_key, option)], None)
         .unwrap();
     let (_, keyspace_raft_data) = keyspace_raft_data.first().unwrap();
     let mut cur_offset = 0;
@@ -907,10 +726,11 @@ pub fn lightweight_restore(
     snap_epoch: u32,
     snap_meta: Bytes,
     snap_rlog: Bytes,
+    epoch_rotate_len: usize,
 ) -> Result<u32> {
     let start_time = Instant::now_coarse();
 
-    init_wal_files(dir, None)?;
+    init_wal_files(dir, None, None, epoch_rotate_len)?;
 
     let mut snap_store_meta = StoreBackupMeta::default();
     if snap_epoch > 0 {
@@ -961,13 +781,14 @@ pub fn restore(
     store_id: u64,
     dir: &Path,
     keyspace: Option<u32>,
+    epoch_rotate_len: usize,
 ) {
     let store_meta = cluster_backup
         .get_stores()
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
-    init_wal_files(dir, None).unwrap();
+    init_wal_files(dir, None, None, epoch_rotate_len).unwrap();
     let wal_chunks = store_meta.get_wal_chunks();
     if !wal_chunks.is_empty() {
         let keys: Vec<(String, GetObjectOptions)> = wal_chunks
@@ -979,17 +800,21 @@ pub fn restore(
                 )
             })
             .collect();
-        let mut objects = object_storage.get_objects(keys).unwrap();
+        let mut objects = object_storage.get_objects(keys, None).unwrap();
         objects.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let wal_path = wal_file_name(dir, store_meta.get_manifest().epoch_id + 1);
+        let wal_path = wal_file_name(
+            dir,
+            store_meta.get_manifest().epoch_id + 1,
+            epoch_rotate_len,
+        );
         let file = OpenOptions::new().write(true).open(wal_path).unwrap();
         for (i, (_, data)) in objects.into_iter().enumerate() {
-            file.write_at(&data, store_meta.get_wal_chunks()[i].start_off)
+            file.write_all_at(&data, store_meta.get_wal_chunks()[i].start_off)
                 .unwrap();
         }
         let end_off = wal_chunks.last().unwrap().end_off;
         let eof = vec![0u8; 4096];
-        file.write_at(&eof, end_off).unwrap();
+        file.write_all_at(&eof, end_off).unwrap();
         file.sync_data().unwrap();
     }
     match keyspace {
@@ -1009,11 +834,21 @@ pub fn restore(
     }
 }
 
-pub(crate) fn init_wal_files(dir: &Path, wal_sync_dir: Option<&PathBuf>) -> Result<()> {
+pub(crate) fn init_wal_files(
+    dir: &Path,
+    wal_sync_dir: Option<&PathBuf>,
+    wal_secondary_dir: Option<&PathBuf>,
+    epoch_rotate_len: usize,
+) -> Result<()> {
     if !dir.exists() {
         create_dir_all(dir)?;
     }
-    open_wal_files(dir)?;
+    open_wal_files(dir, epoch_rotate_len)?;
+    if let Some(wal_secondary_dir) = wal_secondary_dir {
+        if !wal_secondary_dir.exists() {
+            create_dir_all(wal_secondary_dir)?;
+        }
+    }
     if wal_sync_dir.is_none() {
         return Ok(());
     }
@@ -1025,12 +860,12 @@ pub(crate) fn init_wal_files(dir: &Path, wal_sync_dir: Option<&PathBuf>) -> Resu
     // In case the upgrade process is interrupted, we can resume it later.
     let upgrade_mark_file = upgrade_mark_file_path(dir);
     if !upgrade_mark_file.exists() {
-        if all_wal_files_exists(wal_sync_dir.as_path()) {
+        if all_wal_files_exists(wal_sync_dir.as_path(), epoch_rotate_len) {
             return Ok(()); // already upgraded.
         }
         File::create(upgrade_mark_file.as_path())?;
     }
-    copy_wal_files(dir, wal_sync_dir.as_path())?;
+    copy_wal_files(dir, wal_sync_dir.as_path(), epoch_rotate_len)?;
     fs::remove_file(upgrade_mark_file.as_path())?;
     file_system::sync_dir(dir)?;
     Ok(())
@@ -1040,10 +875,10 @@ fn upgrade_mark_file_path(dir: &Path) -> PathBuf {
     dir.join("upgrade_mark")
 }
 
-fn open_wal_files(dir: &Path) -> Result<()> {
-    // create 4 wal files and always reuse them, so we never need to sync dir on
-    // writer thread.
-    for i in 0..4 {
+fn open_wal_files(dir: &Path, epoch_rotate_len: usize) -> Result<()> {
+    // create epoch_rotate_len wal files and always reuse them, so we never need to
+    // sync dir on writer thread.
+    for i in 0..epoch_rotate_len {
         let file_path = wal_file_path(dir, i);
         let _ = open_direct_file(&file_path, true)?;
     }
@@ -1051,12 +886,12 @@ fn open_wal_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wal_file_path(dir: &Path, idx: usize) -> PathBuf {
+pub(crate) fn wal_file_path(dir: &Path, idx: usize) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
-fn all_wal_files_exists(dir: &Path) -> bool {
-    for i in 0..4 {
+fn all_wal_files_exists(dir: &Path, epoch_rotate_len: usize) -> bool {
+    for i in 0..epoch_rotate_len {
         if !wal_file_path(dir, i).exists() {
             return false;
         }
@@ -1064,8 +899,8 @@ fn all_wal_files_exists(dir: &Path) -> bool {
     true
 }
 
-fn copy_wal_files(dir: &Path, wal_sync_dir: &Path) -> Result<()> {
-    for i in 0..4 {
+fn copy_wal_files(dir: &Path, wal_sync_dir: &Path, epoch_rotate_len: usize) -> Result<()> {
+    for i in 0..epoch_rotate_len {
         let src_file_path = wal_file_path(dir, i);
         let dst_file_path = wal_file_path(wal_sync_dir, i);
         fs::copy(src_file_path, dst_file_path)?;
@@ -1094,7 +929,10 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
+    pub(crate) states_encoded_len: usize,
 }
+
+const ENTRY_BASE_LEN: usize = 2 /* key len */ + 4 /* value len */;
 
 impl PeerMeta {
     pub(crate) fn new(region_id: u64) -> Self {
@@ -1104,16 +942,51 @@ impl PeerMeta {
         }
     }
 
+    pub fn set_state(&mut self, key: &[u8], val: &[u8]) {
+        self.set_state_bytes(Bytes::copy_from_slice(key), Bytes::copy_from_slice(val))
+    }
+
+    pub fn set_state_bytes(&mut self, key: Bytes, val: Bytes) {
+        let key_len = key.len();
+        self.states_encoded_len += key_len + val.len() + ENTRY_BASE_LEN;
+        let old = self.states.insert(key, val);
+        if let Some(old) = old {
+            self.states_encoded_len -= key_len + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn remove_state(&mut self, key: &[u8]) {
+        if let Some(old) = self.states.remove(key) {
+            self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+        }
+    }
+
+    pub fn get_state(&self, key: &[u8]) -> Option<&[u8]> {
+        self.states.get(key).map(|v| v.chunk())
+    }
+
+    pub fn get_latest_state(&self, key_prefix: &[u8]) -> Option<&[u8]> {
+        self.states
+            .iter()
+            .rev()
+            .find(|(k, _)| k.starts_with(key_prefix))
+            .map(|(_, v)| v.chunk())
+    }
+
     pub(crate) fn merge(&mut self, other: &PeerMeta, keep_empty: bool) {
         assert_eq!(self.region_id, other.region_id);
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
         for (key, val) in &other.states {
-            if keep_empty || !val.is_empty() {
-                self.states.insert(key.clone(), val.clone());
+            let old = if keep_empty || !val.is_empty() {
+                self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
+                self.states.insert(key.clone(), val.clone())
             } else {
-                self.states.remove(key);
+                self.states.remove(key)
+            };
+            if let Some(old) = old {
+                self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
             }
         }
     }
@@ -1166,7 +1039,7 @@ impl PeerData {
         debug_assert_eq!(self.peer_id, batch.peer_id);
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
-            let truncated = self.raft_logs.append(op.clone());
+            let truncated = self.raft_logs.append(self.peer_id, op.clone());
             if !truncated.is_empty() {
                 truncated_blocks.extend(truncated);
             }
@@ -1186,13 +1059,7 @@ impl PeerData {
             );
             self.truncated_idx = truncated_index;
         }
-        for (key, val) in &batch.states {
-            if val.is_empty() {
-                self.states.remove(key.chunk());
-            } else {
-                self.states.insert(key.clone(), val.clone());
-            }
-        }
+        self.meta.merge(&batch.meta, false);
         truncated_blocks
     }
 
@@ -1267,8 +1134,8 @@ impl Display for PeerTag {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap, fs::OpenOptions, io::BufReader, os::unix::prelude::FileExt,
-        time::Duration,
+        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions,
+        os::unix::prelude::FileExt, time::Duration,
     };
 
     use engine_traits::Error as TraitError;
@@ -1313,7 +1180,7 @@ mod tests {
             }
             engine.write(wb).unwrap();
         }
-        assert_eq!(engine.peers.len(), 10);
+        assert_eq!(engine.peers.peers.len(), 10);
         let wal_cnt = engine
             .dir
             .read_dir()
@@ -1329,7 +1196,7 @@ mod tests {
         assert_eq!(wal_cnt, 4);
 
         let mut old_entries_map = HashMap::new();
-        let peers = engine.peers.pin();
+        let peers = engine.peers.peers.pin();
         for (peer_id, peer_ref) in peers.iter() {
             let peer_data = peer_ref.read().unwrap();
             assert_eq!(*peer_id, peer_data.peer_id);
@@ -1345,14 +1212,14 @@ mod tests {
             for &(peer_id, region_id, truncated_idx) in truncated_regions.iter() {
                 wb.truncate_raft_log(peer_id, region_id, truncated_idx);
             }
-            engine.apply(&mut wb);
+            engine.apply(&wb);
             engine.iterate_all_states(false, |peer_id, _, key, _| {
                 let old_region_data = old_entries_map.get(&peer_id).unwrap();
                 assert!(old_region_data.get_state(key).is_some());
                 true
             });
-            assert_eq!(engine.peers.len(), 10);
-            let peers = engine.peers.pin();
+            assert_eq!(engine.peers.peers.len(), 10);
+            let peers = engine.peers.peers.pin();
             for (peer_id, new_data_ref) in peers.iter() {
                 let new_data = new_data_ref.read().unwrap();
                 let old_data = old_entries_map.get(peer_id).unwrap();
@@ -1533,10 +1400,10 @@ mod tests {
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
-        assert!(matches!(
+        assert_matches!(
             engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
             Err(TraitError::EntriesUnavailable),
-        ));
+        );
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;
         for (i, entry) in peer1_entries.iter().enumerate() {
@@ -1578,8 +1445,8 @@ mod tests {
         for desc in [false, true] {
             let mut expect_index = if desc { 10 } else { 1 };
             engine.iterate_peer_states(1, desc, |k, v| {
-                assert_eq!(k, &[STATE_PREFIX, expect_index]);
-                assert_eq!(v, &[expect_index]);
+                assert_eq!(k.chunk(), &[STATE_PREFIX, expect_index]);
+                assert_eq!(v.chunk(), &[expect_index]);
                 if desc {
                     expect_index -= 1;
                 } else {
@@ -1641,30 +1508,40 @@ mod tests {
             }
             engine.write(wb).unwrap();
         }
-        assert_eq!(engine.peers.len(), 10);
+        assert_eq!(engine.peers.peers.len(), 10);
         engine.stop_worker(true);
         for _ in 0..2 {
             let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
-            assert_eq!(engine.peers.len(), 10);
+            assert_eq!(engine.peers.peers.len(), 10);
             engine.stop_worker(true);
         }
-        let (compacted_epoch, current_epoch) = {
+        let compacted_epoch = engine.compacted_epoch.load(Ordering::Relaxed);
+        let current_epoch = {
             let writer = engine.writer.lock().unwrap();
-            (
-                writer.compacted_epoch.load(Ordering::SeqCst),
-                writer.epoch_id,
-            )
+            writer.get_epoch_id()
         };
-
+        {
+            let mut it =
+                WalIterator::new(dir_path, current_epoch + 1, cfg.epoch_rotate_len).unwrap();
+            let Error::Corruption {
+                msg: _,
+                epoch_id: _,
+                offset,
+                data: _,
+            } = it.check_wal_header().unwrap_err()
+            else {
+                panic!("expected corruption error");
+            };
+            // header epoch mismatch error offset should be 0
+            assert_eq!(offset, 0);
+        }
         for ep in compacted_epoch + 1..=current_epoch {
-            let filename = wal_file_name(dir_path, ep);
-            let mut it = WalIterator::new(dir_path.to_owned(), ep);
-            let fd = File::open(filename.clone()).unwrap();
-            let mut buf_reader: Box<dyn std::io::Read> = Box::new(BufReader::new(fd));
-            it.check_wal_header(&mut buf_reader).unwrap();
+            let filename = wal_file_name(dir_path, ep, cfg.epoch_rotate_len);
+            let mut it = WalIterator::new(dir_path, ep, cfg.epoch_rotate_len).unwrap();
+            it.check_wal_header().unwrap();
             let mut offsets = vec![it.offset];
             loop {
-                match it.read_batch(&mut buf_reader) {
+                match it.read_batch() {
                     Err(err) => {
                         if let Error::Eof = err {
                             break;
@@ -1753,17 +1630,20 @@ mod tests {
     fn test_init_wal_files() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        init_wal_files(tmp_dir.path(), None).unwrap();
+        let epoch_rotate_len = 4;
+        init_wal_files(tmp_dir.path(), None, None, epoch_rotate_len).unwrap();
         let check_file_exists = |path: &Path| {
-            for idx in 0..4 {
+            for idx in 0..epoch_rotate_len {
                 assert!(wal_file_path(path, idx).exists());
             }
         };
         check_file_exists(tmp_dir.path());
 
-        let file_contents: Vec<String> = (0..4).map(|i| format!("wal {}", i)).collect();
+        let file_contents: Vec<String> = (0..epoch_rotate_len)
+            .map(|i| format!("wal {}", i))
+            .collect();
         let write_files = |path: &Path| {
-            for idx in 0..4 {
+            for idx in 0..epoch_rotate_len {
                 let wal_file_path = wal_file_path(path, idx);
                 fs::write(wal_file_path.as_path(), file_contents[idx].as_bytes()).unwrap();
             }
@@ -1773,10 +1653,10 @@ mod tests {
 
         // upgrade to use wal_sync_dir
         let wal_sync_dir = tmp_dir.path().join("wal_sync_dir");
-        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir)).unwrap();
+        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None, epoch_rotate_len).unwrap();
         assert!(!upgrade_mark_file_path(tmp_dir.path()).exists());
         let check_files = || {
-            for idx in 0..4 {
+            for idx in 0..epoch_rotate_len {
                 let async_wal_file_path = wal_file_path(tmp_dir.path(), idx);
                 assert!(async_wal_file_path.exists());
                 let sync_wal_file_path = wal_file_path(&wal_sync_dir, idx);
@@ -1793,8 +1673,28 @@ mod tests {
         File::create(upgrade_mark_file_path(tmp_dir.path())).unwrap();
 
         // init_wal_files again should recover from the interrupted upgrade.
-        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir)).unwrap();
+        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None, epoch_rotate_len).unwrap();
         check_files();
+
+        // wal_secondary_dir is created no matter if wal_sync_dir is provided.
+        let wal_secondary_dir = tmp_dir.path().join("wal_secondary_dir");
+        init_wal_files(
+            tmp_dir.path(),
+            Some(&wal_sync_dir),
+            Some(&wal_secondary_dir),
+            epoch_rotate_len,
+        )
+        .unwrap();
+        assert!(wal_secondary_dir.exists());
+        fs::remove_dir(wal_secondary_dir.as_path()).unwrap();
+        init_wal_files(
+            tmp_dir.path(),
+            None,
+            Some(&wal_secondary_dir),
+            epoch_rotate_len,
+        )
+        .unwrap();
+        assert!(wal_secondary_dir.exists());
     }
 
     fn wait_for_rlogs_truncated(en: &RfEngine, peer_id: u64, seconds: usize) {

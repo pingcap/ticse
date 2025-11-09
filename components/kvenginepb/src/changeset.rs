@@ -53,6 +53,7 @@ pub struct ChangeSet {
     pub update_vector_index: ::protobuf::SingularPtrField<UpdateVectorIndex>,
     pub clear_columnar: bool,
     pub snapshot_diff: ::protobuf::SingularPtrField<Snapshot>,
+    pub clear_columnar_with_restore_version: ::protobuf::SingularPtrField<ClearColumnar>,
     pub fts_update: ::protobuf::SingularPtrField<FtsUpdate>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -740,7 +741,40 @@ impl ChangeSet {
         self.snapshot_diff.take().unwrap_or_else(|| Snapshot::new())
     }
 
-    // .enginepb.FtsUpdate fts_update = 28;
+    // .enginepb.ClearColumnar clear_columnar_with_restore_version = 28;
+
+
+    pub fn get_clear_columnar_with_restore_version(&self) -> &ClearColumnar {
+        self.clear_columnar_with_restore_version.as_ref().unwrap_or_else(|| ClearColumnar::default_instance())
+    }
+    pub fn clear_clear_columnar_with_restore_version(&mut self) {
+        self.clear_columnar_with_restore_version.clear();
+    }
+
+    pub fn has_clear_columnar_with_restore_version(&self) -> bool {
+        self.clear_columnar_with_restore_version.is_some()
+    }
+
+    // Param is passed by value, moved
+    pub fn set_clear_columnar_with_restore_version(&mut self, v: ClearColumnar) {
+        self.clear_columnar_with_restore_version = ::protobuf::SingularPtrField::some(v);
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_clear_columnar_with_restore_version(&mut self) -> &mut ClearColumnar {
+        if self.clear_columnar_with_restore_version.is_none() {
+            self.clear_columnar_with_restore_version.set_default();
+        }
+        self.clear_columnar_with_restore_version.as_mut().unwrap()
+    }
+
+    // Take field
+    pub fn take_clear_columnar_with_restore_version(&mut self) -> ClearColumnar {
+        self.clear_columnar_with_restore_version.take().unwrap_or_else(|| ClearColumnar::new())
+    }
+
+    // .enginepb.FtsUpdate fts_update = 29;
 
 
     pub fn get_fts_update(&self) -> &FtsUpdate {
@@ -856,6 +890,11 @@ impl ::protobuf::Message for ChangeSet {
                 return false;
             }
         };
+        for v in &self.clear_columnar_with_restore_version {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         for v in &self.fts_update {
             if !v.is_initialized() {
                 return false;
@@ -965,6 +1004,9 @@ impl ::protobuf::Message for ChangeSet {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.snapshot_diff)?;
                 },
                 28 => {
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.clear_columnar_with_restore_version)?;
+                },
+                29 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.fts_update)?;
                 },
                 _ => {
@@ -1064,6 +1106,10 @@ impl ::protobuf::Message for ChangeSet {
             my_size += 3;
         }
         if let Some(ref v) = self.snapshot_diff.as_ref() {
+            let len = v.compute_size();
+            my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        }
+        if let Some(ref v) = self.clear_columnar_with_restore_version.as_ref() {
             let len = v.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
@@ -1181,8 +1227,13 @@ impl ::protobuf::Message for ChangeSet {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.fts_update.as_ref() {
+        if let Some(ref v) = self.clear_columnar_with_restore_version.as_ref() {
             os.write_tag(28, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        }
+        if let Some(ref v) = self.fts_update.as_ref() {
+            os.write_tag(29, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
@@ -1348,6 +1399,11 @@ impl ::protobuf::Message for ChangeSet {
                     |m: &ChangeSet| { &m.snapshot_diff },
                     |m: &mut ChangeSet| { &mut m.snapshot_diff },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<ClearColumnar>>(
+                    "clear_columnar_with_restore_version",
+                    |m: &ChangeSet| { &m.clear_columnar_with_restore_version },
+                    |m: &mut ChangeSet| { &mut m.clear_columnar_with_restore_version },
+                ));
                 fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsUpdate>>(
                     "fts_update",
                     |m: &ChangeSet| { &m.fts_update },
@@ -1399,6 +1455,7 @@ impl ::protobuf::Clear for ChangeSet {
         self.update_vector_index.clear();
         self.clear_columnar = false;
         self.snapshot_diff.clear();
+        self.clear_columnar_with_restore_version.clear();
         self.fts_update.clear();
         self.unknown_fields.clear();
     }
@@ -1433,6 +1490,7 @@ impl ::protobuf::PbPrint for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.update_vector_index, "update_vector_index", buf);
         ::protobuf::PbPrint::fmt(&self.clear_columnar, "clear_columnar", buf);
         ::protobuf::PbPrint::fmt(&self.snapshot_diff, "snapshot_diff", buf);
+        ::protobuf::PbPrint::fmt(&self.clear_columnar_with_restore_version, "clear_columnar_with_restore_version", buf);
         ::protobuf::PbPrint::fmt(&self.fts_update, "fts_update", buf);
         if old_len < buf.len() {
           buf.push(' ');
@@ -1468,6 +1526,7 @@ impl ::std::fmt::Debug for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.update_vector_index, "update_vector_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.clear_columnar, "clear_columnar", &mut s);
         ::protobuf::PbPrint::fmt(&self.snapshot_diff, "snapshot_diff", &mut s);
+        ::protobuf::PbPrint::fmt(&self.clear_columnar_with_restore_version, "clear_columnar_with_restore_version", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_update, "fts_update", &mut s);
         write!(f, "{}", s)
     }
@@ -2773,6 +2832,7 @@ pub struct ColumnarCompaction {
     pub target_level: u32,
     pub columnar_table_ids: ::std::vec::Vec<i64>,
     pub columnar_table_ids_to_clear: ::std::vec::Vec<i64>,
+    pub is_manual_major_compaction: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2926,6 +2986,21 @@ impl ColumnarCompaction {
     pub fn take_columnar_table_ids_to_clear(&mut self) -> ::std::vec::Vec<i64> {
         ::std::mem::replace(&mut self.columnar_table_ids_to_clear, ::std::vec::Vec::new())
     }
+
+    // bool is_manual_major_compaction = 7;
+
+
+    pub fn get_is_manual_major_compaction(&self) -> bool {
+        self.is_manual_major_compaction
+    }
+    pub fn clear_is_manual_major_compaction(&mut self) {
+        self.is_manual_major_compaction = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_is_manual_major_compaction(&mut self, v: bool) {
+        self.is_manual_major_compaction = v;
+    }
 }
 
 impl ::protobuf::Message for ColumnarCompaction {
@@ -2968,6 +3043,13 @@ impl ::protobuf::Message for ColumnarCompaction {
                 6 => {
                     ::protobuf::rt::read_repeated_int64_into(wire_type, is, &mut self.columnar_table_ids_to_clear)?;
                 },
+                7 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.is_manual_major_compaction = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -2999,6 +3081,9 @@ impl ::protobuf::Message for ColumnarCompaction {
         for value in &self.columnar_table_ids_to_clear {
             my_size += ::protobuf::rt::value_size(6, *value, ::protobuf::wire_format::WireTypeVarint);
         };
+        if self.is_manual_major_compaction != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -3025,6 +3110,9 @@ impl ::protobuf::Message for ColumnarCompaction {
         for v in &self.columnar_table_ids_to_clear {
             os.write_int64(6, *v)?;
         };
+        if self.is_manual_major_compaction != false {
+            os.write_bool(7, self.is_manual_major_compaction)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -3097,6 +3185,11 @@ impl ::protobuf::Message for ColumnarCompaction {
                     |m: &ColumnarCompaction| { &m.columnar_table_ids_to_clear },
                     |m: &mut ColumnarCompaction| { &mut m.columnar_table_ids_to_clear },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "is_manual_major_compaction",
+                    |m: &ColumnarCompaction| { &m.is_manual_major_compaction },
+                    |m: &mut ColumnarCompaction| { &mut m.is_manual_major_compaction },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<ColumnarCompaction>(
                     "ColumnarCompaction",
                     fields,
@@ -3125,6 +3218,7 @@ impl ::protobuf::Clear for ColumnarCompaction {
         self.target_level = 0;
         self.columnar_table_ids.clear();
         self.columnar_table_ids_to_clear.clear();
+        self.is_manual_major_compaction = false;
         self.unknown_fields.clear();
     }
 }
@@ -3140,6 +3234,7 @@ impl ::protobuf::PbPrint for ColumnarCompaction {
         ::protobuf::PbPrint::fmt(&self.target_level, "target_level", buf);
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", buf);
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids_to_clear, "columnar_table_ids_to_clear", buf);
+        ::protobuf::PbPrint::fmt(&self.is_manual_major_compaction, "is_manual_major_compaction", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -3156,6 +3251,7 @@ impl ::std::fmt::Debug for ColumnarCompaction {
         ::protobuf::PbPrint::fmt(&self.target_level, "target_level", &mut s);
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", &mut s);
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids_to_clear, "columnar_table_ids_to_clear", &mut s);
+        ::protobuf::PbPrint::fmt(&self.is_manual_major_compaction, "is_manual_major_compaction", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5301,6 +5397,7 @@ pub struct BlobCreate {
     pub id: u64,
     pub smallest: ::std::vec::Vec<u8>,
     pub biggest: ::std::vec::Vec<u8>,
+    pub meta_offset: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -5383,6 +5480,21 @@ impl BlobCreate {
     pub fn take_biggest(&mut self) -> ::std::vec::Vec<u8> {
         ::std::mem::replace(&mut self.biggest, ::std::vec::Vec::new())
     }
+
+    // uint32 meta_offset = 4;
+
+
+    pub fn get_meta_offset(&self) -> u32 {
+        self.meta_offset
+    }
+    pub fn clear_meta_offset(&mut self) {
+        self.meta_offset = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_meta_offset(&mut self, v: u32) {
+        self.meta_offset = v;
+    }
 }
 
 impl ::protobuf::Message for BlobCreate {
@@ -5407,6 +5519,13 @@ impl ::protobuf::Message for BlobCreate {
                 3 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.biggest)?;
                 },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.meta_offset = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -5428,6 +5547,9 @@ impl ::protobuf::Message for BlobCreate {
         if !self.biggest.is_empty() {
             my_size += ::protobuf::rt::bytes_size(3, &self.biggest);
         }
+        if self.meta_offset != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.meta_offset, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -5442,6 +5564,9 @@ impl ::protobuf::Message for BlobCreate {
         }
         if !self.biggest.is_empty() {
             os.write_bytes(3, &self.biggest)?;
+        }
+        if self.meta_offset != 0 {
+            os.write_uint32(4, self.meta_offset)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -5500,6 +5625,11 @@ impl ::protobuf::Message for BlobCreate {
                     |m: &BlobCreate| { &m.biggest },
                     |m: &mut BlobCreate| { &mut m.biggest },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "meta_offset",
+                    |m: &BlobCreate| { &m.meta_offset },
+                    |m: &mut BlobCreate| { &mut m.meta_offset },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<BlobCreate>(
                     "BlobCreate",
                     fields,
@@ -5525,6 +5655,7 @@ impl ::protobuf::Clear for BlobCreate {
         self.id = 0;
         self.smallest.clear();
         self.biggest.clear();
+        self.meta_offset = 0;
         self.unknown_fields.clear();
     }
 }
@@ -5537,6 +5668,7 @@ impl ::protobuf::PbPrint for BlobCreate {
         ::protobuf::PbPrint::fmt(&self.id, "id", buf);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", buf);
         ::protobuf::PbPrint::fmt(&self.biggest, "biggest", buf);
+        ::protobuf::PbPrint::fmt(&self.meta_offset, "meta_offset", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -5550,6 +5682,7 @@ impl ::std::fmt::Debug for BlobCreate {
         ::protobuf::PbPrint::fmt(&self.id, "id", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", &mut s);
         ::protobuf::PbPrint::fmt(&self.biggest, "biggest", &mut s);
+        ::protobuf::PbPrint::fmt(&self.meta_offset, "meta_offset", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -11945,8 +12078,185 @@ impl ::protobuf::reflect::ProtobufValue for FtsUpdate {
     }
 }
 
+#[derive(PartialEq,Clone,Default)]
+pub struct ClearColumnar {
+    // message fields
+    pub restore_version: u64,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a ClearColumnar {
+    fn default() -> &'a ClearColumnar {
+        <ClearColumnar as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ClearColumnar {
+    pub fn new() -> ClearColumnar {
+        ::std::default::Default::default()
+    }
+
+    // uint64 restore_version = 1;
+
+
+    pub fn get_restore_version(&self) -> u64 {
+        self.restore_version
+    }
+    pub fn clear_restore_version(&mut self) {
+        self.restore_version = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_restore_version(&mut self, v: u64) {
+        self.restore_version = v;
+    }
+}
+
+impl ::protobuf::Message for ClearColumnar {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.restore_version = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.restore_version != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.restore_version, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.restore_version != 0 {
+            os.write_uint64(1, self.restore_version)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> ClearColumnar {
+        ClearColumnar::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "restore_version",
+                    |m: &ClearColumnar| { &m.restore_version },
+                    |m: &mut ClearColumnar| { &mut m.restore_version },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<ClearColumnar>(
+                    "ClearColumnar",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static ClearColumnar {
+        static mut instance: ::protobuf::lazy::Lazy<ClearColumnar> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ClearColumnar,
+        };
+        unsafe {
+            instance.get(ClearColumnar::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for ClearColumnar {
+    fn clear(&mut self) {
+        self.restore_version = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for ClearColumnar {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.restore_version, "restore_version", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for ClearColumnar {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.restore_version, "restore_version", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ClearColumnar {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\x0fchangeset.proto\x12\x08enginepb\"\xd9\x07\n\tChangeSet\x12\x11\n\
+    \n\x0fchangeset.proto\x12\x08enginepb\"\xa1\x08\n\tChangeSet\x12\x11\n\
     \x07shardID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08shardVer\x18\x02\x20\
     \x01(\x04B\0\x12*\n\ncompaction\x18\x04\x20\x01(\x0b2\x14.enginepb.Compa\
     ctionB\0\x12\x20\n\x05flush\x18\x05\x20\x01(\x0b2\x0f.enginepb.FlushB\0\
@@ -11968,59 +12278,62 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01(\x0b2\x1c.enginepb.ColumnarCompactionB\0\x12:\n\x13update_vector_in\
     dex\x18\x19\x20\x01(\x0b2\x1b.enginepb.UpdateVectorIndexB\0\x12\x18\n\
     \x0eclear_columnar\x18\x1a\x20\x01(\x08B\0\x12+\n\rsnapshot_diff\x18\x1b\
-    \x20\x01(\x0b2\x12.enginepb.SnapshotB\0\x12)\n\nfts_update\x18\x1c\x20\
-    \x01(\x0b2\x13.enginepb.FtsUpdateB\0:\0\":\n\nChangeSets\x12*\n\x0bchang\
-    e_sets\x18\x01\x20\x03(\x0b2\x13.enginepb.ChangeSetB\0:\0\"\xcd\x01\n\nC\
-    ompaction\x12\x0c\n\x02cf\x18\x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\
-    \x02\x20\x01(\rB\0\x12-\n\x0ctableCreates\x18\x03\x20\x03(\x0b2\x15.engi\
-    nepb.TableCreateB\0\x12\x14\n\ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\
-    \x17\n\rbottomDeletes\x18\x05\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\
-    \x06\x20\x01(\x08B\0\x12*\n\nblobTables\x18\x07\x20\x03(\x0b2\x14.engine\
-    pb.BlobCreateB\0:\0\"\xc4\x01\n\x0fMajorCompaction\x12.\n\rsstableChange\
-    \x18\x01\x20\x01(\x0b2\x15.enginepb.TableChangeB\0\x12-\n\rnewBlobTables\
-    \x18\x02\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x17\n\roldBlobTabl\
-    es\x18\x03\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0\
-    \x12!\n\x17update_inner_key_offset\x18\x05\x20\x01(\x08B\0:\0\"f\n\nSche\
-    maMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_\
-    id\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07version\x18\x03\x20\x01(\x03B\0\
-    \x12\x19\n\x0frestore_version\x18\x04\x20\x01(\x04B\0:\0\"\xd0\x01\n\x12\
-    ColumnarCompaction\x120\n\x0fcolumnar_change\x18\x01\x20\x01(\x0b2\x15.e\
-    nginepb.TableChangeB\0\x12\x16\n\x0csnap_version\x18\x02\x20\x01(\x04B\0\
-    \x12\x11\n\x07row_l0s\x18\x03\x20\x03(\x04B\0\x12\x16\n\x0ctarget_level\
-    \x18\x04\x20\x01(\rB\0\x12\x1c\n\x12columnar_table_ids\x18\x05\x20\x03(\
-    \x03B\0\x12%\n\x1bcolumnar_table_ids_to_clear\x18\x06\x20\x03(\x03B\0:\0\
-    \"\xa6\x01\n\x11UpdateVectorIndex\x12\x12\n\x08table_id\x18\x01\x20\x01(\
-    \x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06col_i\
-    d\x18\x03\x20\x01(\x03B\0\x12*\n\x05added\x18\x04\x20\x03(\x0b2\x19.engi\
-    nepb.VectorIndexFileB\0\x12\x11\n\x07removed\x18\x05\x20\x03(\x04B\0\x12\
-    \x16\n\x0csnap_version\x18\x06\x20\x01(\x04B\0:\0\"\xab\x01\n\x05Flush\
-    \x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\
-    \n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\
-    \n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06max_ts\x18\x05\x20\
-    \x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\x0b2\x12.enginepb.L0Crea\
-    teB\0:\0\"\xdc\x05\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\x01\x20\
-    \x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\x12*\n\nproper\
-    ties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0Creates\
-    \x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\
-    \x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\x0bbaseVers\
-    ion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\x20\x01(\
-    \x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.BlobCreat\
-    eB\0\x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\x17\n\rinner_key_off\
-    \x18\x0b\x20\x01(\rB\0\x123\n\x0fcolumnarCreates\x18\x0c\x20\x03(\x0b2\
-    \x18.enginepb.ColumnarCreateB\0\x12+\n\x0bschema_meta\x18\r\x20\x01(\x0b\
-    2\x14.enginepb.SchemaMetaB\0\x12\x19\n\x0funconverted_l0s\x18\x0f\x20\
-    \x03(\x04B\0\x12/\n\x0evector_indexes\x18\x10\x20\x03(\x0b2\x15.enginepb\
-    .VectorIndexB\0\x12\x1c\n\x12columnar_table_ids\x18\x11\x20\x03(\x03B\0\
-    \x12\"\n\x18columnar_l2_snap_version\x18\x12\x20\x01(\x04B\0\x12-\n\x0bf\
-    ts_indexes\x18(\x20\x03(\x0b2\x16.enginepb.TableIndexIdB\0\x12\x1d\n\x13\
-    fts_l0_snap_version\x18)\x20\x01(\x04B\0\x12+\n\x0cfts_l0_files\x18-\x20\
-    \x03(\x0b2\x13.enginepb.FtsL0InfoB\0\x12+\n\x0cfts_l1_files\x18.\x20\x03\
-    (\x0b2\x13.enginepb.FtsL1InfoB\0:\0\"Q\n\x08L0Create\x12\x0c\n\x02ID\x18\
+    \x20\x01(\x0b2\x12.enginepb.SnapshotB\0\x12F\n#clear_columnar_with_resto\
+    re_version\x18\x1c\x20\x01(\x0b2\x17.enginepb.ClearColumnarB\0\x12)\n\nf\
+    ts_update\x18\x1d\x20\x01(\x0b2\x13.enginepb.FtsUpdateB\0:\0\":\n\nChang\
+    eSets\x12*\n\x0bchange_sets\x18\x01\x20\x03(\x0b2\x13.enginepb.ChangeSet\
+    B\0:\0\"\xcd\x01\n\nCompaction\x12\x0c\n\x02cf\x18\x01\x20\x01(\x05B\0\
+    \x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12-\n\x0ctableCreates\x18\x03\
+    \x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x14\n\ntopDeletes\x18\x04\
+    \x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\x05\x20\x03(\x04B\0\x12\
+    \x14\n\nconflicted\x18\x06\x20\x01(\x08B\0\x12*\n\nblobTables\x18\x07\
+    \x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\0\"\xc4\x01\n\x0fMajorCompact\
+    ion\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\x15.enginepb.TableChange\
+    B\0\x12-\n\rnewBlobTables\x18\x02\x20\x03(\x0b2\x14.enginepb.BlobCreateB\
+    \0\x12\x17\n\roldBlobTables\x18\x03\x20\x03(\x04B\0\x12\x14\n\nconflicte\
+    d\x18\x04\x20\x01(\x08B\0\x12!\n\x17update_inner_key_offset\x18\x05\x20\
+    \x01(\x08B\0:\0\"f\n\nSchemaMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\
+    \x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07ver\
+    sion\x18\x03\x20\x01(\x03B\0\x12\x19\n\x0frestore_version\x18\x04\x20\
+    \x01(\x04B\0:\0\"\xf6\x01\n\x12ColumnarCompaction\x120\n\x0fcolumnar_cha\
+    nge\x18\x01\x20\x01(\x0b2\x15.enginepb.TableChangeB\0\x12\x16\n\x0csnap_\
+    version\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07row_l0s\x18\x03\x20\x03(\
+    \x04B\0\x12\x16\n\x0ctarget_level\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12col\
+    umnar_table_ids\x18\x05\x20\x03(\x03B\0\x12%\n\x1bcolumnar_table_ids_to_\
+    clear\x18\x06\x20\x03(\x03B\0\x12$\n\x1ais_manual_major_compaction\x18\
+    \x07\x20\x01(\x08B\0:\0\"\xa6\x01\n\x11UpdateVectorIndex\x12\x12\n\x08ta\
+    ble_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\
+    \x03B\0\x12\x10\n\x06col_id\x18\x03\x20\x01(\x03B\0\x12*\n\x05added\x18\
+    \x04\x20\x03(\x0b2\x19.enginepb.VectorIndexFileB\0\x12\x11\n\x07removed\
+    \x18\x05\x20\x03(\x04B\0\x12\x16\n\x0csnap_version\x18\x06\x20\x01(\x04B\
+    \0:\0\"\xab\x01\n\x05Flush\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.\
+    enginepb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.engine\
+    pb.PropertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\
+    \x06max_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\
+    \x0b2\x12.enginepb.L0CreateB\0:\0\"\xdc\x05\n\x08Snapshot\x12\x15\n\x0bo\
+    uter_start\x18\x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\
+    \x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.Properties\
+    B\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12\
+    -\n\x0ctableCreates\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\
+    \x12\x15\n\x0bbaseVersion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequen\
+    ce\x18\x08\x20\x01(\x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14\
+    .enginepb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\
+    \x17\n\rinner_key_off\x18\x0b\x20\x01(\rB\0\x123\n\x0fcolumnarCreates\
+    \x18\x0c\x20\x03(\x0b2\x18.enginepb.ColumnarCreateB\0\x12+\n\x0bschema_m\
+    eta\x18\r\x20\x01(\x0b2\x14.enginepb.SchemaMetaB\0\x12\x19\n\x0funconver\
+    ted_l0s\x18\x0f\x20\x03(\x04B\0\x12/\n\x0evector_indexes\x18\x10\x20\x03\
+    (\x0b2\x15.enginepb.VectorIndexB\0\x12\x1c\n\x12columnar_table_ids\x18\
+    \x11\x20\x03(\x03B\0\x12\"\n\x18columnar_l2_snap_version\x18\x12\x20\x01\
+    (\x04B\0\x12-\n\x0bfts_indexes\x18(\x20\x03(\x0b2\x16.enginepb.TableInde\
+    xIdB\0\x12\x1d\n\x13fts_l0_snap_version\x18)\x20\x01(\x04B\0\x12+\n\x0cf\
+    ts_l0_files\x18-\x20\x03(\x0b2\x13.enginepb.FtsL0InfoB\0\x12+\n\x0cfts_l\
+    1_files\x18.\x20\x03(\x0b2\x13.enginepb.FtsL1InfoB\0:\0\"Q\n\x08L0Create\
+    \x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\
+    \x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x0e\n\
+    \x04size\x18\x04\x20\x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\x02ID\x18\
     \x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\
-    \x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x0e\n\x04size\x18\x04\x20\
-    \x01(\rB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\
-    \x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\
-    \x03\x20\x01(\x0cB\0:\0\"z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\
+    \x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\
+    \x04\x20\x01(\rB\0:\0\"z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\
     \x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\
     \x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\
     \x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\
@@ -12089,8 +12402,9 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     .enginepb.TableIndexIdB\0\x12+\n\x0cl0_add_files\x18\x03\x20\x03(\x0b2\
     \x13.enginepb.FtsL0InfoB\0\x12\x19\n\x0fl0_remove_files\x18\x04\x20\x03(\
     \x04B\0\x12+\n\x0cl1_add_files\x18\x05\x20\x03(\x0b2\x13.enginepb.FtsL1I\
-    nfoB\0\x12\x19\n\x0fl1_remove_files\x18\x06\x20\x03(\x04B\0:\0B\0b\x06pr\
-    oto3\
+    nfoB\0\x12\x19\n\x0fl1_remove_files\x18\x06\x20\x03(\x04B\0:\0\",\n\rCle\
+    arColumnar\x12\x19\n\x0frestore_version\x18\x01\x20\x01(\x04B\0:\0B\0b\
+    \x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

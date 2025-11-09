@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryInto,
     fs,
     io::{Read, Seek, SeekFrom},
     os::unix::fs::FileExt,
@@ -21,10 +22,10 @@ use tikv_util::{
 };
 
 use crate::{
-    compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
-    last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
-    parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
-    writer::EPOCH_ROTATE_LEN, Error, Result,
+    compact_worker::CompactTask, compress_lz4, decompress_lz4, decompress_lz4_to_buffer,
+    get_integral_wal_chunks, get_lz4_decompressed_size, last_wal_chunk_file_key,
+    manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE, wal_chunk_file_key,
+    wal_chunk_file_prefix, wal_file_name, Error, Result, WalChunkMeta,
 };
 
 #[derive(Debug)]
@@ -72,6 +73,7 @@ pub(crate) struct ObjectStorageWorker {
     buf: Vec<u8>,
     async_wal_file: Option<fs::File>,
     epoch_id: u32,
+    epoch_rotate_len: usize,
     start_off: u64, // The start offset of the current chunk.
     sync_off: u64,  // The offset of the syncing of current wal.
     s3fs: Arc<S3Fs>,
@@ -92,6 +94,7 @@ impl ObjectStorageWorker {
         config: LightweightBackupConfig,
         s3fs: Arc<S3Fs>,
         epoch_id: u32,
+        epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
         dfs_worker_healthy: Healthy,
         task_rx: Receiver<ObjectStorageTask>,
@@ -110,6 +113,7 @@ impl ObjectStorageWorker {
             service_worker_epoch,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
             async_wal_file: None,
+            epoch_rotate_len,
             start_off: 0,
             sync_off: 0,
             s3fs,
@@ -131,7 +135,7 @@ impl ObjectStorageWorker {
         info!("{}: dfs worker start init.", store_id);
         let mut rebuild_epoch = self.epoch_id;
         let store_id = self.get_engine_id();
-        let mut last_chunk_key = None;
+        let mut last_chunk = None;
         loop {
             let scan_prefix = wal_chunk_file_prefix(store_id, rebuild_epoch);
             info!(
@@ -143,12 +147,20 @@ impl ObjectStorageWorker {
             let (chunks, has_more) = self.s3fs.list_objects("", Some(&scan_prefix), None)?;
             debug_assert_eq!(has_more, None);
             if !chunks.is_empty() {
-                let chunk_keys = chunks.into_iter().map(|x| x.key).collect::<Vec<_>>();
-                if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(&chunk_keys) {
-                    last_chunk_key = integral_chunks.pop();
-                    if last_chunk_key.is_some() {
+                let chunk_metas: Vec<WalChunkMeta> = chunks
+                    .into_iter()
+                    .filter_map(|x| {
+                        x.key
+                            .try_into()
+                            .map_err(|e| warn!("skip invalid WAL chunk: {:?}", e))
+                            .ok()
+                    })
+                    .collect();
+                if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(&chunk_metas) {
+                    last_chunk = integral_chunks.pop();
+                    if last_chunk.is_some() {
                         info!("{}: found integral wal chunks", store_id;
-                            "integral_chunks" => ?integral_chunks, "last_chunk" => ?last_chunk_key);
+                            "integral_chunks" => ?integral_chunks, "last_chunk" => ?last_chunk);
                         break;
                     }
                 }
@@ -160,7 +172,7 @@ impl ObjectStorageWorker {
             }
             rebuild_epoch -= 1;
         }
-        match last_chunk_key {
+        match last_chunk {
             None => {
                 // Rebuild from the earliest epoch.
                 self.epoch_id = rebuild_epoch;
@@ -171,18 +183,15 @@ impl ObjectStorageWorker {
                     store_id, rebuild_epoch
                 );
             }
-            Some(key) => match parse_wal_chunk_key(Some(&key)) {
-                Some((epoch_id, _, file_off, _)) => {
-                    self.epoch_id = epoch_id;
-                    self.start_off = file_off;
-                    self.sync_off = file_off;
-                    info!(
-                        "{}: found the last wal chunk {} rebuild from epoch {} offset {}",
-                        store_id, key, epoch_id, file_off
-                    );
-                }
-                None => return Err(Error::Other(format!("parse wal chunk key {} failed", key))),
-            },
+            Some(chunk) => {
+                self.epoch_id = chunk.epoch;
+                self.start_off = chunk.end_off;
+                self.sync_off = chunk.end_off;
+                info!(
+                    "{}: found the last wal chunk {} rebuild from epoch {} offset {}",
+                    store_id, chunk.key, chunk.epoch, chunk.end_off
+                );
+            }
         }
 
         Ok(need_snapshot)
@@ -270,7 +279,11 @@ impl ObjectStorageWorker {
     // Write wal chunk from `start_off` to end of current epoch in a single write.
     fn rebuild_wal_chunk(&mut self) -> Result<()> {
         let store_id = self.get_engine_id();
-        let mut fd = fs::File::open(wal_file_name(self.config.dir.as_path(), self.epoch_id))?;
+        let mut fd = fs::File::open(wal_file_name(
+            self.config.dir.as_path(),
+            self.epoch_id,
+            self.epoch_rotate_len,
+        ))?;
         if self.start_off > 0 {
             fd.seek(SeekFrom::Start(self.start_off))?;
         }
@@ -308,13 +321,16 @@ impl ObjectStorageWorker {
     fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         let store_id = self.get_engine_id();
 
-        if epoch_id < self.epoch_id {
-            error!("{}: handle_sync for smaller epoch id", store_id;
-                "epoch_id" => epoch_id, "file_off" => "file_off",
+        if (epoch_id, file_off) < (self.epoch_id, self.sync_off) {
+            // Happens when in-place restore TiKV store.
+            // It's not safe to overwrite the existed remote WAL chunks. Return error and
+            // set unhealthy, then wait for next snapshot to become healthy.
+            error!("{}: handle_sync for early data", store_id;
+                "epoch_id" => epoch_id, "file_off" => file_off,
                 "self.epoch_id" => self.epoch_id, "start_off" => self.start_off, "sync_off" => self.sync_off,
             );
             debug_assert!(false);
-            return Err(Error::Other("handle_sync for smaller epoch id".to_string()));
+            return Err(Error::Other("handle_sync for early data".to_string()));
         }
 
         if epoch_id != self.epoch_id {
@@ -328,7 +344,16 @@ impl ObjectStorageWorker {
                 self.reset(rebuild_epoch + 1);
             }
         }
-        debug_assert_eq!(epoch_id, self.epoch_id);
+        assert_eq!(epoch_id, self.epoch_id);
+        assert!(file_off >= self.sync_off);
+        if file_off == self.sync_off {
+            // Should not happen, but not a fatal error. Allow for safety.
+            warn!("{}: handle_sync: no new data", store_id;
+                "epoch_id" => epoch_id, "file_off" => file_off,
+                "self.epoch_id" => self.epoch_id, "start_off" => self.start_off, "sync_off" => self.sync_off,
+            );
+            debug_assert!(false);
+        }
 
         let sync_len = file_off - self.sync_off;
 
@@ -349,7 +374,8 @@ impl ObjectStorageWorker {
         let async_wal_file = match self.async_wal_file {
             Some(ref mut fd) => fd,
             None => {
-                let filename = wal_file_name(self.config.dir.as_path(), epoch_id);
+                let filename =
+                    wal_file_name(self.config.dir.as_path(), epoch_id, self.epoch_rotate_len);
                 let fd = fs::File::open(filename)?;
                 self.async_wal_file = Some(fd);
                 self.async_wal_file.as_mut().unwrap()
@@ -378,17 +404,17 @@ impl ObjectStorageWorker {
     fn overwritten_epoch(&self) -> u32 {
         self.service_worker_epoch
             .load(Ordering::SeqCst)
-            .saturating_sub(EPOCH_ROTATE_LEN)
+            .saturating_sub(self.epoch_rotate_len as u32)
     }
 
-    // `service_worker_epoch - 3` (`EPOCH_ROTATE_LEN - 1` == 3) is the cut-off value
-    // and would be overwritten soon.
+    // `service_worker_epoch - 3` (`self.epoch_rotate_len - 1` == 3) is the cut-off
+    // value and would be overwritten soon.
     // So `service_worker_epoch - 2` is used.
     #[inline]
     fn near_overwritten_epoch(&self) -> u32 {
         self.service_worker_epoch
             .load(Ordering::SeqCst)
-            .saturating_sub(EPOCH_ROTATE_LEN - 2)
+            .saturating_sub(self.epoch_rotate_len as u32 - 2)
     }
 
     fn check_overwritten_epoch(&self, ctx: &str) -> Result<()> {
@@ -500,18 +526,44 @@ impl ObjectStorageWorker {
 pub fn assemble_wal_chunks(chunks: Vec<Bytes>) -> Result<BytesMut> {
     let mut epoch_wal = BytesMut::new();
     for chunk in chunks.into_iter() {
-        // Read chunk header.
-        let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
-        let decompressed_data = match header.compression_type {
-            CompressionType::Lz4Compression => Bytes::from(
-                decompress_lz4(chunk.slice(ChunkHeader::len()..).chunk())
-                    .map_err(|err| Error::from(err))?,
-            ),
-            CompressionType::NoCompression => chunk.slice(ChunkHeader::len()..),
-        };
-        epoch_wal.put(decompressed_data);
+        epoch_wal.put(decompress_wal_chunk(&chunk)?);
     }
     Ok(epoch_wal)
+}
+
+pub fn decompress_wal_chunk(chunk: &Bytes) -> Result<Bytes> {
+    // Read chunk header.
+    let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
+    let decompressed_data = match header.compression_type {
+        CompressionType::Lz4Compression => {
+            Bytes::from(decompress_lz4(chunk.slice(ChunkHeader::len()..).chunk())?)
+        }
+        CompressionType::NoCompression => chunk.slice(ChunkHeader::len()..),
+    };
+    Ok(decompressed_data)
+}
+
+pub fn convert_to_decompressed_wal_chunk(chunk: Bytes) -> Result<Bytes> {
+    let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
+    match header.compression_type {
+        CompressionType::Lz4Compression => {
+            let src = chunk.slice(ChunkHeader::len()..);
+
+            let decompressed_size = get_lz4_decompressed_size(&src).ctx("get_decompressed_size")?;
+            let cap = ChunkHeader::len() + decompressed_size;
+            let mut buffer = Vec::with_capacity(cap);
+
+            let chunk_header = ChunkHeader::new(CompressionType::NoCompression);
+            chunk_header.encode_to(&mut buffer);
+            buffer.resize(cap, 0);
+            let size = decompress_lz4_to_buffer(&src, &mut buffer[ChunkHeader::len()..])
+                .ctx("decompress_to_buffer")?;
+            debug_assert_eq!(size, decompressed_size);
+
+            Ok(Bytes::from(buffer))
+        }
+        CompressionType::NoCompression => Ok(chunk),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -572,7 +624,7 @@ impl ChunkHeader {
         8
     }
 
-    pub(crate) fn encode_to(&self, buf: &mut Vec<u8>) {
+    pub fn encode_to(&self, buf: &mut Vec<u8>) {
         buf.put_u32_le(self.version as u32);
         buf.put_u32_le(self.compression_type as u32);
     }
@@ -712,7 +764,7 @@ impl Drop for MemoryLimiterGuard {
 mod tests {
     use bytes::Bytes;
     use kvengine::dfs::DFSConfig;
-    use rand::Rng;
+    use rand::prelude::*;
 
     use super::*;
 
@@ -723,6 +775,22 @@ mod tests {
         header.encode_to(&mut buf);
         let header2 = ChunkHeader::decode(&buf).unwrap();
         assert_eq!(header, header2);
+    }
+
+    #[test]
+    fn test_chunk() {
+        let mut data = vec![0u8; 1024];
+        thread_rng().fill_bytes(data.as_mut_slice());
+
+        let chunk_compressed = make_wal_chunk(&data, CompressionType::Lz4Compression);
+        assert_eq!(&decompress_wal_chunk(&chunk_compressed).unwrap(), &data);
+
+        let chunk_no_compress = make_wal_chunk(&data, CompressionType::NoCompression);
+        assert_eq!(&decompress_wal_chunk(&chunk_no_compress).unwrap(), &data);
+
+        let chunk_no_compress1 = convert_to_decompressed_wal_chunk(chunk_compressed).unwrap();
+        assert_eq!(chunk_no_compress1, chunk_no_compress);
+        assert_eq!(decompress_wal_chunk(&chunk_no_compress1).unwrap(), data);
     }
 
     #[test]
@@ -743,6 +811,7 @@ mod tests {
             ),
             s3fs,
             1,
+            4,
             Arc::new(AtomicU64::new(1)),
             Healthy::default(),
             rx,
@@ -791,6 +860,7 @@ mod tests {
             ),
             s3fs,
             1,
+            4,
             Arc::new(AtomicU64::new(1)),
             Healthy::default(),
             rx,
@@ -825,5 +895,18 @@ mod tests {
         }
 
         random_bytes
+    }
+
+    fn make_wal_chunk(buf: &[u8], compression_type: CompressionType) -> Bytes {
+        let chunk_header = ChunkHeader::new(compression_type);
+        let buf_len = buf.len();
+        let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
+        chunk_header.encode_to(&mut chunk);
+        if compression_type == CompressionType::Lz4Compression {
+            compress_lz4(buf, &mut chunk).unwrap();
+        } else {
+            chunk.extend_from_slice(buf);
+        };
+        chunk.into()
     }
 }

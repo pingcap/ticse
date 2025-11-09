@@ -13,7 +13,7 @@ use http::Request;
 use hyper::Body;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use kvproto::metapb::Store;
-use pd_client::PdClient;
+use pd_client::{util::get_all_stores_except_tiflash, PdClient};
 use protobuf::Message;
 use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
@@ -27,9 +27,8 @@ use tikv_util::{
 
 use crate::{
     common::{
-        create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
-        get_latest_backup_meta, send_request_to_store, INCREMENTAL_BACKUP_FILE_NAME_FORMAT,
-        INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        create_pd_client, generate_etcd_connect_opt, get_latest_backup_meta, send_request_to_store,
+        INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, SharedError},
     metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
@@ -44,14 +43,16 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 // 1. keyspace meta: "/pd/$cluster_id/keyspaces/"
 // 2. keyspace region label: "/pd/$cluster_id/region_label/keyspaces/"
 // 3. keyspace placement rules: "/pd/$cluster_id/rules/"
-// 4. keyspace group membership:
+// 4. rule group: "/pd/$cluster_id/rule_group/"
+// 5. keyspace group membership:
 //    "/pd/$cluster_id/tso/keyspace_groups/membership/"
-// 5. resource group information: "resource_group/" (Note: no leading slash)
-// 6. tidb worker keys: "/tidb/remote/worker/"
-const PD_KEY_SPACE_META_PATH: [(&str, bool); 6] = [
+// 6. resource group information: "resource_group/" (Note: no leading slash)
+// 7. tidb worker keys: "/tidb/remote/worker/"
+const PD_KEY_SPACE_META_PATH: [(&str, bool); 7] = [
     ("keyspaces/", true),
     ("region_label/keyspaces/", true),
     ("rules/", true),
+    ("rule_group/", true),
     ("tso/keyspace_groups/membership/", true),
     ("resource_group/", false),
     ("/tidb/remote/worker/", false),
@@ -224,7 +225,7 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
 }
 
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
-    match pd_client.get_min_tso() {
+    match block_on(pd_client.get_min_tso()) {
         Ok(ts) => Ok(ts.into_inner()),
         Err(e) => {
             if pd_client::grpc_error_is_unimplemented(&e) {
@@ -853,10 +854,10 @@ impl IncrementalBackupFile {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, NaiveDateTime, Utc};
-    use kvengine::dfs::{DFSConnOptions, Dfs};
+    use kvengine::dfs::Dfs;
     use kvproto::metapb::Store;
     use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
-    use test_cloud_server::oss::ObjectStorageService;
+    use test_cloud_server::oss::prepare_dfs;
     use test_pd_client::TestPdClient;
 
     use super::*;
@@ -992,23 +993,8 @@ mod tests {
     fn test_get_latest_backup_meta() {
         test_util::init_log_for_test();
 
-        let base_dir = tempfile::Builder::new()
-            .prefix("test_get_latest_backup_meta_")
-            .tempdir()
-            .unwrap();
-
-        let mut oss = ObjectStorageService::new(base_dir.path());
-        oss.start_server();
-
-        let s3fs = S3Fs::new(
-            "pfx".to_string(),
-            format!("http://127.0.0.1:{}", oss.port()),
-            "admin".to_string(),
-            "admin".to_string(),
-            "local".to_string(),
-            "bkt".to_string(),
-            DFSConnOptions::default(),
-        );
+        let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+        let s3fs = S3Fs::new_from_config(dfs_config);
         let pd_client = TestPdClient::new(1, false);
 
         // Use cluster_id to distinguish with different backup meta.

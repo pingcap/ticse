@@ -5,9 +5,10 @@ use std::{sync::Arc, time::Duration};
 use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderValue};
 use hyper::{Body, Method, Request, Response, Result, StatusCode, Uri};
+use merged_engine::ForceStop;
 use security::HttpClient;
 use serde::{Deserialize, Serialize};
-use tikv_util::{future::paired_future_callback, info};
+use tikv_util::{box_err, future::paired_future_callback, info};
 
 use crate::{CdcMsg, Error};
 
@@ -17,6 +18,8 @@ pub struct ReplicationScheduler {
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
     http_client: Arc<HttpClient>,
     scheme: String,
+    #[allow(dead_code)]
+    force_stop: ForceStop,
 }
 
 impl ReplicationScheduler {
@@ -24,6 +27,7 @@ impl ReplicationScheduler {
         sender: tikv_util::mpsc::Sender<CdcMsg>,
         cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
         http_client: Arc<HttpClient>,
+        force_stop: ForceStop,
     ) -> Self {
         let scheme = if matches!(http_client.as_ref(), HttpClient::Http(_)) {
             "http".to_string()
@@ -35,6 +39,7 @@ impl ReplicationScheduler {
             cdc_addrs,
             http_client,
             scheme,
+            force_stop,
         }
     }
 
@@ -46,6 +51,11 @@ impl ReplicationScheduler {
         self.cdc_addrs
             .get(&keyspace_id)
             .map(|addr| addr.value().clone())
+    }
+
+    pub fn force_stop(&self) {
+        #[cfg(feature = "testexport")]
+        self.force_stop.set();
     }
 }
 
@@ -59,6 +69,8 @@ struct ErrorResponse {
 pub struct ChangefeedRequest {
     pub changefeed_id: String,
     pub sink_uri: String,
+    #[serde(default)]
+    pub start_ts: u64, // `0`: use current time.
 }
 
 #[derive(Serialize)]
@@ -83,7 +95,7 @@ pub async fn handle_cdc_request(
     } else {
         Ok(Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
-            .body(Body::empty())
+            .body("replication worker is disabled".into())
             .unwrap())
     }
 }
@@ -167,7 +179,7 @@ impl ReplicationScheduler {
         keyspace_id: u32,
         path: &str,
     ) -> Result<Response<Body>> {
-        if let Some(change_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
+        if let Some(changefeed_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
             let cdc_addr = self.get_cdc_addr(keyspace_id);
             if cdc_addr.is_none() {
                 return Ok(Self::error_response(
@@ -179,7 +191,7 @@ impl ReplicationScheduler {
             let cdc_addr = cdc_addr.unwrap();
             let remove_cdc_task_uri = format!(
                 "{}://{}/api/v2/changefeeds/{}",
-                &self.scheme, &cdc_addr, change_id
+                &self.scheme, &cdc_addr, changefeed_id
             );
 
             let req = http::Request::delete(remove_cdc_task_uri)
@@ -189,7 +201,7 @@ impl ReplicationScheduler {
             let (cb, fut) = paired_future_callback();
             self.schedule(CdcMsg::RemoveTask {
                 keyspace_id,
-                change_feed_id: change_id.to_string(),
+                changefeed_id: changefeed_id.to_string(),
                 cb,
             });
             let res = fut.await.unwrap();
@@ -276,6 +288,7 @@ impl ReplicationScheduler {
                 self.schedule(CdcMsg::NewTask {
                     keyspace_id,
                     changefeed_id: request.changefeed_id,
+                    start_ts: request.start_ts,
                     body,
                     cb,
                 });
@@ -302,7 +315,7 @@ impl ReplicationScheduler {
     }
 
     async fn handle_add_keyspace(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
-        info!("handle add keyspace");
+        info!("handle add keyspace"; "keyspace" => keyspace_id);
         let (cb, fut) = paired_future_callback();
         let msg = match serde_json::from_slice::<crate::scheduler::ProvisionedKeyspace>(body_bytes)
         {
@@ -414,12 +427,12 @@ pub(crate) async fn get_cdc_status(
         };
         let resp_data = hyper::body::to_bytes(resp.into_body()).await?;
         let status = serde_json::from_slice::<CdcStatus>(&resp_data)
-            .map_err(|e| Error::OtherError(format!("Failed to parse CDC status: {}", e)))?;
+            .map_err(|e| -> Error { box_err!("Failed to parse CDC status: {}", e) })?;
         if status.liveness == 0 {
             return Ok(());
         }
     }
-    Err(Error::OtherError("CDC status check timed out".to_string()))
+    Err(box_err!("CDC status check timed out"))
 }
 
 #[cfg(test)]
@@ -437,6 +450,7 @@ mod tests {
                 sender,
                 cdc_addrs,
                 Arc::new(HttpClient::Http(hyper::Client::new())),
+                ForceStop::default(),
             )
         }
     }

@@ -2,6 +2,7 @@
 
 use std::{
     io::Write as _,
+    path::Path,
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
@@ -61,14 +62,13 @@ const TIKV_WORKERS_COUNT: usize = 2;
 
 const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
-const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(3);
+const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
+const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to make eviction more frequent.
-
-const OSS_CHAOS_INTERVAL: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_random_all() {
@@ -111,6 +111,7 @@ fn test_random_all() {
             backup_config.clone(),
             pd_client.clone(),
             PERIODIC_BACKUP_INTERVAL,
+            BACKUP_BATCH_INTERVAL,
         ))
     };
     let load_data_config = {
@@ -139,6 +140,7 @@ fn test_random_all() {
     let s3fs = S3Fs::new_from_config(dfs_conf);
 
     // Start workloads & schedulers.
+    let running = Running::new_start();
     let mut handles = vec![
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
@@ -164,8 +166,10 @@ fn test_random_all() {
         tolerate_err: 1,
         strict_tolerate: true,
         max_retry: 20,
+        lower_memory: switches.restore_lower_memory,
         ..Default::default()
     };
+    let object_cache = cluster.create_object_cache_randomly();
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
             cluster.get_pd_client(),
@@ -174,6 +178,7 @@ fn test_random_all() {
             keyspace_manager.clone(),
             &s3fs,
             switches.enable_oss_chaos,
+            object_cache.clone(),
             TIMEOUT,
         ));
     }
@@ -240,7 +245,7 @@ fn test_random_all() {
     }
 
     if switches.enable_oss_chaos {
-        handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, TIMEOUT))
+        handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
 
     // Main loop.
@@ -254,6 +259,7 @@ fn test_random_all() {
 
     // Finish.
     info!("test finished, stopping all workers");
+    running.stop();
     for handle in handles {
         handle.join().unwrap();
     }
@@ -377,6 +383,7 @@ fn prepare_cluster(
     let dfs = dfs_config.clone();
     let enable_ia = switches.ia_table_ratio > 0.0;
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
+        let mut rng = rand::thread_rng();
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
@@ -389,18 +396,22 @@ fn prepare_cluster(
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
-        conf.raft_store.enable_kv_engine_meta_diff = true;
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
 
         conf.rfengine.target_file_size = rfengine_target_file_size;
-        conf.rfengine.batch_compression_threshold =
-            ReadableSize::kb(rand::thread_rng().gen_range(0..2));
+        conf.rfengine.rlog_file_size =
+            rfengine_target_file_size / *[2, 8, 32].choose(&mut rng).unwrap();
+        conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 8;
         conf.rfengine.dfs_worker_memory_limit = dfs_worker_memory_limit.into();
+        conf.rfengine.wal_secondary_dir = Path::new(&conf.rfengine.wal_sync_dir)
+            .with_file_name("wal2")
+            .to_string_lossy()
+            .to_string();
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
@@ -581,6 +592,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
     verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(30));
+    verify_region_info_accessor(cluster);
 
     check_br();
     check_load_data();
@@ -599,6 +611,7 @@ pub(crate) struct Switches {
     pub enable_oss_chaos: bool,
     pub txn_check_backup_ts: bool,
     pub enable_value_cache: bool,
+    pub restore_lower_memory: bool,
 }
 
 impl Switches {
@@ -606,14 +619,16 @@ impl Switches {
         let mut rng = thread_rng();
         let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.5);
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
-        let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
-        let enable_value_cache = env_switch_opt("ENABLE_VALUE_CACHE", 0);
+        let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
+        let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
+        let lower_memory = rng.gen_bool(0.5);
 
         Self {
             ia_table_ratio,
             enable_oss_chaos,
             txn_check_backup_ts,
             enable_value_cache,
+            restore_lower_memory: lower_memory,
         }
     }
 }
