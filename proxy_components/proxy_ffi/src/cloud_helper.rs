@@ -343,6 +343,7 @@ impl CloudHelper {
                     e => panic!("failed to get regions state of {:?}: {:?}", region_id, e),
                 }
             });
+            let encryption_key = engine.get_encryption_key(region_id);
             let enc_outer_start = state.get_region().get_start_key().to_vec();
             let enc_outer_end = state.get_region().get_end_key().to_vec();
             let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
@@ -352,6 +353,11 @@ impl CloudHelper {
             } else {
                 0
             };
+            let mut properties = ingest_files.get_properties().clone();
+            if let Some(encryption_key) = encryption_key {
+                properties.keys.push(kvengine::ENCRYPTION_KEY.to_string());
+                properties.values.push(encryption_key.export());
+            }
             // Set to 4 when the region belongs to a keyspace, otherwise set to 0.
             let inner_key_off = if keyspace_id == 0 { 0 } else { 4 };
             snap.set_outer_start(outer_start);
@@ -359,7 +365,7 @@ impl CloudHelper {
             snap.set_inner_key_off(inner_key_off as u32);
             snap.set_l0_creates(ingest_files.get_l0_creates().into());
             snap.set_table_creates(ingest_files.get_table_creates().into());
-            snap.set_properties(ingest_files.get_properties().clone());
+            snap.set_properties(properties);
             cs.set_snapshot(snap);
             info!(
                 "transform ingest_files to snapshot";
