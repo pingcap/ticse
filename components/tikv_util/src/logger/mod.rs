@@ -317,13 +317,18 @@ pub const FLAG_CATEGORY_READ_DETAILS: u64 = 1 << 3;
 
 /// Trace categories for txn_debug! logs, matching kvproto trace_control_flags
 /// bits
+/// The names and definitions can be improved for clarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceCategory {
-    /// Request/response category (bit 1)
+    /// Request/response struct-unitategory (bit 1)
+    /// The input and output below RPC layer, which is most frequently needed.
     ReqResp,
     /// Write details category (bit 2)
+    /// The details inside write commands: details inside txn cmd, async_write
+    /// flow, etc.
     WriteDetails,
     /// Read details category (bit 3)
+    /// Detailed content and values read by read requests.
     ReadDetails,
 }
 
@@ -354,6 +359,7 @@ pub fn is_category_enabled(control_flags: u64, category_flag: u64) -> bool {
         // Default: enable REQ_RESP category when no flags are set
         // When flags is not set, we don't know its source is tidb or not.
         // So Request level tracing is needed.
+        // TODO: refine this logic. We should dinsinguish 0 and unknown flag
         category_flag == FLAG_CATEGORY_REQ_RESP
     } else {
         control_flags & category_flag != 0
