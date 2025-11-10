@@ -80,7 +80,7 @@ pub struct Config {
     /// until the corresponding rlog files are generated (i.e., after WAL
     /// compaction).
     ///
-    /// Default: "0MB" (disabled)
+    /// Default: "4GB" (8x WAL file size)
     pub rlog_soft_memory_limit: ReadableSize,
 
     /// Size limit for the rlog data section in a single rlog file.

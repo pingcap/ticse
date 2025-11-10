@@ -416,3 +416,119 @@ pub(crate) fn write_raft_log_files(
     }
     Ok(res)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use raft_proto::eraftpb::EntryType;
+    use tempfile::tempdir;
+    use tikv_util::{mpsc::unbounded, worker::Builder};
+
+    use super::*;
+    use crate::test_util::new_raft_entry;
+
+    #[test]
+    fn test_handle_compaction_start_with_zero_subcompactions() {
+        let (tx, rx) = unbounded();
+        let worker = Builder::new("test-subcompaction").thread_count(1).create();
+        let pool = worker.pool();
+        let dir = tempdir().unwrap();
+        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+
+        let runner = SubCompactionRunner::new(
+            tx.clone(),
+            pool,
+            dir.path().to_path_buf(),
+            1024 * 1024,
+            rate_limiter,
+            rlog_cache,
+        );
+
+        // Start compaction with 0 subcompactions should immediately emit
+        // CompactFinished
+        runner.handle_compaction_start(42, 0);
+        // receive the notification
+        let task = rx.recv().expect("should receive a BgServiceTask");
+        match task {
+            BgServiceTask::CompactFinished {
+                epoch_id,
+                metas,
+                generated_files,
+                cached_files,
+                ..
+            } => {
+                assert_eq!(epoch_id, 42);
+                assert!(metas.is_empty());
+                assert_eq!(generated_files, 0);
+                assert_eq!(cached_files, 0);
+            }
+            _ => panic!("unexpected bg task"),
+        }
+    }
+
+    #[test]
+    fn test_handle_sub_compaction_flow() {
+        let (tx, rx) = unbounded();
+        let worker = Builder::new("test-subcompaction-pool")
+            .thread_count(2)
+            .create();
+        let pool = worker.pool();
+        let dir = tempdir().unwrap();
+        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+
+        let runner = SubCompactionRunner::new(
+            tx.clone(),
+            pool,
+            dir.path().to_path_buf(),
+            1024 * 1024,
+            rate_limiter,
+            rlog_cache,
+        );
+
+        let epoch_id = 100;
+
+        // Prepare two simple peer batches without raft_logs to avoid IO.
+        let mut pb1 = PeerBatch::new(1, 11);
+        let mut pb2 = PeerBatch::new(2, 22);
+        let mut logs = vec![];
+        for i in 1..=10 {
+            let log = RaftLogOp::new(&new_raft_entry(EntryType::EntryNormal, 1, i, b"data", 0));
+            logs.push(log.clone());
+            pb1.append_raft_log(log.clone());
+            pb2.append_raft_log(log);
+        }
+        assert_eq!(pb1.raft_logs, logs);
+
+        // Start compaction with 2 subcompactions expected.
+        runner.handle_compaction_start(epoch_id, 2);
+
+        // Submit two subcompactions. They should be executed on pool threads.
+        runner.handle_sub_compaction(epoch_id, vec![pb1]);
+        runner.handle_sub_compaction(epoch_id, vec![pb2]);
+
+        // Wait for the CompactFinished message; allow some time for async tasks.
+        let task = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("should receive CompactFinished");
+        match task {
+            BgServiceTask::CompactFinished {
+                epoch_id: got_epoch,
+                metas,
+                generated_files,
+                cached_files,
+                ..
+            } => {
+                assert_eq!(got_epoch, epoch_id);
+                // Two peer metas should be merged from two subcompactions
+                assert_eq!(metas.len(), 2);
+                // A new raft log should be created.
+                assert_eq!(generated_files, 1);
+                assert_eq!(cached_files, 0);
+            }
+            _ => panic!("unexpected bg task"),
+        }
+    }
+}
