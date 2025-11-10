@@ -501,6 +501,10 @@ impl RfEngineCore {
         Some(data.truncated_idx)
     }
 
+    pub fn get_first_index(&self, peer_id: u64) -> Option<u64> {
+        self.get_truncated_index(peer_id).map(|idx| idx + 1)
+    }
+
     pub fn get_last_index(&self, peer_id: u64) -> Option<u64> {
         let peer_data_ref = self.peers.get(&peer_id)?;
         let data = peer_data_ref.read().unwrap();
@@ -1841,11 +1845,11 @@ mod tests {
                 let old_data = old_entries_map.get(new_data_ref.key()).unwrap();
                 assert_eq!(
                     old_data.raft_logs.first_index(),
-                    new_data.raft_logs.first_index()
+                    engine.get_first_index(*new_data_ref.key()).unwrap(),
                 );
                 assert_eq!(
                     old_data.raft_logs.last_index(),
-                    new_data.raft_logs.last_index()
+                    engine.get_last_index(*new_data_ref.key()).unwrap(),
                 );
                 for i in new_data.raft_logs.first_index()..=new_data.raft_logs.last_index() {
                     let entry = new_data.raft_logs.get(i).unwrap();
