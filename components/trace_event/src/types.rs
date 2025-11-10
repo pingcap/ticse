@@ -1,3 +1,5 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{
     fmt::Formatter,
     sync::{Arc, LazyLock},
@@ -25,8 +27,7 @@ pub struct EventField {
 }
 
 impl EventField {
-    pub fn new(name: &'static str, value_fn: impl FnOnce() -> String + 'static) -> Self
-    {
+    pub fn new(name: &'static str, value_fn: impl FnOnce() -> String + 'static) -> Self {
         EventField {
             name,
             value: Arc::new(LazyLock::new(Box::new(value_fn))),
