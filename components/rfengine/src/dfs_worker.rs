@@ -24,12 +24,11 @@ use tokio::task::JoinHandle;
 
 use crate::{
     compact_worker::CompactTask,
-    compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
+    compress_lz4, decompress_lz4, decompress_lz4_to_buffer, get_integral_wal_chunks,
+    get_lz4_decompressed_size, last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
-    wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
-    writer::EPOCH_ROTATE_LEN,
-    Error, Result, WalChunkMeta,
+    wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, Error, Result, WalChunkMeta,
 };
 
 #[derive(Debug)]
@@ -496,10 +495,10 @@ impl ObjectStorageWorker {
             Ok(()) => info!("noticed an upload has finished."; "tag" => upload.file_key),
             Err(err) => {
                 let msg = format!(
-                    "wait_a_upload: background task exits abnormally: {}",
+                    "wait_an_upload: background task exits abnormally: {}",
                     upload.file_key
                 );
-                error!("wait_a_upload failed"; "err" => ?err, "tag" => upload.file_key);
+                error!("wait_an_upload failed"; "err" => ?err, "tag" => upload.file_key);
                 self.healthy.set_unhealthy(upload.epoch_id, &msg);
             }
         }
@@ -543,31 +542,26 @@ impl ObjectStorageWorker {
         let healthy = self.healthy.clone();
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
-        let stat = Arc::clone(&self.statistic);
         metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
         let handle = {
             let file_key = file_key.clone();
             self.s3fs.get_runtime().spawn_blocking(move || {
-                let length = chunk.len();
                 if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
                     error!("{} put wal chunk failed", store_id, ; "err" => ?err);
                     healthy.set_unhealthy(epoch_id, "put wal chunk");
                 }
-                stat.request_count.fetch_add(1, Ordering::SeqCst);
-                stat.uploaded_bytes
-                    .fetch_add(length as u64, Ordering::SeqCst);
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
                 drop(acquired);
             })
         };
 
+        self.gc_finished_uploads();
         let bg_upload = BackgroundUpload {
             file_key,
             epoch_id,
             join_handle: handle,
         };
         self.background_uploads.push(bg_upload);
-        self.gc_finished_uploads();
         Ok(())
     }
 
