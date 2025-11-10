@@ -143,10 +143,16 @@ pub struct RegionProgress {
     pub entries: HashMap<u64 /* log_index */, RaftLogOpWithCounter>,
     pub synced_index: u64,
     pub commit_index: u64,
-    pub truncated_index: u64,
 
+    // When region has synced to `commit_index_for_truncated`, Raft logs can be truncated to
+    // `truncated_index`.
+    // Merged engine can not determine the truncated index when shard is not loaded (see
+    // `Shard::data_all_persisted`). So we record the truncated index along with the relevant
+    // commit index from upstream TiKV to know when the `truncated_index` can be used.
+    pub truncated_index: u64,
     pub commit_index_for_truncated: u64,
-    // The original commit index sync from upstream.
+    // The original commit index sync from upstream TiKV to associate with the truncated index. As
+    // these two may not be in the same write batch.
     pub origin_commit_indexes: HashMap<u64 /* store_id */, u64 /* commit_index */>,
 }
 
@@ -1060,14 +1066,17 @@ impl MergedEngine {
                         if progress.truncated_index < truncated_idx
                             && truncated_idx != TRUNCATE_ALL_INDEX
                         {
-                            progress.truncated_index = truncated_idx;
                             if let Some(origin_commit) =
                                 progress.origin_commit_indexes.get(&store_id)
                             {
+                                debug!("{} update_wal: set truncated index {}", tag, truncated_idx;
+                                    "origin" => %origin_tag, "commit_for_truncated" => progress.commit_index_for_truncated);
+                                progress.truncated_index = truncated_idx;
                                 progress.commit_index_for_truncated = *origin_commit;
+                            } else {
+                                debug!("{} update_wal: skip truncated index {}, no origin commit index", tag, truncated_idx;
+                                    "origin" => %origin_tag, "origin_commits" => ?progress.origin_commit_indexes);
                             }
-                            debug!("{} update_wal: set truncated index {}", tag, truncated_idx;
-                                "origin" => %origin_tag, "commit_for_truncated" => progress.commit_index_for_truncated);
                         }
                     }
                 }
@@ -1449,11 +1458,11 @@ impl MergedEngine {
         // Advance `data_sequence` only when region is synced for truncate.
         // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3793
         if is_synced_for_truncate && shard_meta.data_sequence < truncated_index {
-            shard_meta.data_sequence = truncated_index;
             debug!(
                 "{} truncate_region_raft_log: advance data_sequence: {}",
                 tag, shard_meta.data_sequence
             );
+            shard_meta.data_sequence = truncated_index;
             write_engine_meta(raft_wb, region_id, shard_meta);
         }
 
@@ -1870,7 +1879,7 @@ fn is_wb_for_restore_snapshot(
         let origin_tag = ShardTag::new(tag.engine_id, IdVer::new(cs.shard_id, cs.shard_ver));
         let ok = cs.sequence > commit_index;
         if ok {
-            debug!("{} is_wb_for_restore_snapshot: {}", tag, ok;
+            debug!("{} update_wal: restore snapshot", tag;
                 "origin" => %origin_tag, "seq" => cs.sequence, "commit" => commit_index);
         }
         return ok;
