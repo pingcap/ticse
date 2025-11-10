@@ -1261,16 +1261,14 @@ pub mod v1x {
         sync::Arc,
     };
 
-    use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+    use chrono::{DateTime, NaiveDateTime, Utc};
     use futures::{stream::FuturesUnordered, TryStreamExt};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, S3Fs};
     use native_br::{
         backup::IncrementalBackupFile,
-        common::{
-            get_all_incremental_backups, send_request_to_store, send_request_to_store_with_retry,
-        },
+        common::{get_all_incremental_backups, send_request_to_store},
         packing::{
             offline_pd::OfflinePd, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
             PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
