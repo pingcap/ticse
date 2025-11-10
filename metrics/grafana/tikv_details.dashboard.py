@@ -6290,12 +6290,70 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Remote Processing Requests",
+                description="Number of remote compaction or coprocessor requests are under processing",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_remote_compact_processing_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="compact-processing",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_remote_cop_processing_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-processing",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Requests Failures",
+                description="The number of remote requests that failed to acquire permit, by failure reason",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_compact_failed_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="compact-{{type}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_failed_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-{{type}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Concurrency Limiter Waiting Length",
                 description="Number of remote requests being waiting, limited by concurrency limiter",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
-                        expr=expr_sum_rate(
+                        expr=expr_sum(
                             "tikv_worker_limiter_waiting_requests_counter",
                             label_selectors=['instance=~"$worker_instance"'],
                             by_labels=["type"],
@@ -6326,64 +6384,6 @@ def CloudWorkerService() -> RowPanel:
         ]
     )
     layout.row(
-        [
-            graph_panel(
-                title="Remote Processing Requests",
-                description="Number of remote compaction or coprocessor requests are under processing",
-                yaxes=yaxes(left_format=UNITS.SHORT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_compact_processing_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="compact-processing",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_processing_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="copr-processing",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Remote Requests Failures",
-                description="The number of remote requests that failed to acquire permit, by failure reason",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_compact_failed_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=["type"],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="compact-failure",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_failed_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=["type"],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="copr-failure",
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="Snapshot Request duration",
             heatmap_description="The time consumed to handle remote copr snapshot duration",
@@ -6391,6 +6391,18 @@ def CloudWorkerService() -> RowPanel:
             graph_description="The time consumed to handle remote copr snapshot duration",
             yaxis_format=UNITS.SECONDS,
             metric="tikv_worker_remote_cop_snapshot_duration_seconds",
+            label_selectors=['instance=~"$worker_instance"'],
+            skip_default_instance=True,
+        ),
+    )
+    layout.row(
+        heatmap_panel_graph_panel_histogram_quantile_pairs(
+            heatmap_title="Copr Request Process duration",
+            heatmap_description="The time consumed to handle remote copr process duration",
+            graph_title="Copr Request Process duration",
+            graph_description="The time consumed to handle remote copr process duration",
+            yaxis_format=UNITS.SECONDS,
+            metric="tikv_worker_remote_cop_process_duration_seconds",
             label_selectors=['instance=~"$worker_instance"'],
             skip_default_instance=True,
         ),
@@ -6479,6 +6491,24 @@ def CloudWorkerService() -> RowPanel:
                             skip_default_instance=True,
                         ),
                         legend_format="checksum",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Memory Limiter Usage",
+                description="Number of bytes are currently being used by requests limited by memory limiter",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_memory_limiter_current_used",
+                            label_selectors=['instance=~"$worker_instance"'],
+                        ),
                         additional_groupby=True,
                     ),
                 ],
