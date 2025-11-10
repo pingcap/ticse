@@ -781,21 +781,8 @@ impl RegionInfoAccessor {
         self.collector.regions.len()
     }
 
-    pub fn dump_map_region_ids(&self) -> Vec<u64> {
-        let guard = self.collector.regions.guard();
-        self.collector.regions.keys(&guard).cloned().collect()
-    }
-
     pub fn skl_len(&self) -> usize {
         self.collector.region_ranges_skl.len()
-    }
-
-    pub fn dump_skl_region_ids(&self) -> Vec<u64> {
-        self.collector
-            .region_ranges_skl
-            .iter()
-            .map(|x| *x.value())
-            .collect()
     }
 }
 
