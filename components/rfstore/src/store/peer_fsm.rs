@@ -2451,17 +2451,17 @@ impl<'a> PeerMsgHandler<'a> {
                     ));
                 }
 
+                // If source region has unconverted l0s, wait for retry instead of returning
+                // error. These l0s may be compacted during merge, changing the
+                // state and allowing the merge to proceed. This avoids
+                // inconsistent rollback/commit decisions across peers.
                 if !source_meta.unconverted_l0s.is_empty() {
                     let tag = self.peer.tag();
-                    info!("{} fail to schedule merge: source region has unconverted l0s", tag;
+                    info!("{} fail to schedule merge: source region has unconverted l0s, retry", tag;
                         "target" => ?expect_region,
                         "unconverted_l0s" => ?source_meta.unconverted_l0s,
                     );
-                    return Err(box_err!(
-                        "{}: {}",
-                        tag,
-                        MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG
-                    ));
+                    return Ok(());
                 }
             }
 
