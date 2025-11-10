@@ -501,10 +501,6 @@ impl RfEngineCore {
         Some(data.truncated_idx)
     }
 
-    pub fn get_first_index(&self, peer_id: u64) -> Option<u64> {
-        self.get_truncated_index(peer_id).map(|idx| idx + 1)
-    }
-
     pub fn get_last_index(&self, peer_id: u64) -> Option<u64> {
         let peer_data_ref = self.peers.get(&peer_id)?;
         let data = peer_data_ref.read().unwrap();
@@ -694,10 +690,12 @@ impl RfEngineCore {
                 total_offloaded_entries += peer_stats.num_logs_offloaded;
                 // peer_stats.num_logs is the log number in memory, so we use
                 // first_index and last_index to calculate the real log count.
-                let first_index = self.get_truncated_index(*data.key());
+                let truncated_index = self.get_truncated_index(*data.key());
                 let last_index = self.get_last_index(*data.key());
-                let num_logs = match (first_index, last_index) {
-                    (Some(f), Some(l)) => l - f + 1,
+                let num_logs = match (truncated_index, last_index) {
+                    // trancated_index is inited with 0, but the min raft truncated index should be
+                    // `RAFT_INIT_LOG_INDEX`,
+                    (Some(t), Some(l)) => l - t.max(RAFT_INIT_LOG_INDEX),
                     // last_index is 0 means there is no raft logs,
                     _ => 0,
                 };
@@ -1767,10 +1765,14 @@ mod tests {
         for idx in 1..=1050_u64 {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
-                if peer_id == 1 && (idx > 100 && idx < 900) {
-                    continue;
-                }
                 let region_id = peer_id + 1;
+                if peer_id == 1 {
+                    if idx > 100 && idx < 900 {
+                        continue;
+                    } else if idx == 900 {
+                        wb.truncate_raft_log(peer_id, region_id, 899);
+                    }
+                }
                 wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
                 wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
@@ -1845,7 +1847,9 @@ mod tests {
                 let old_data = old_entries_map.get(new_data_ref.key()).unwrap();
                 assert_eq!(
                     old_data.raft_logs.first_index(),
-                    engine.get_first_index(*new_data_ref.key()).unwrap(),
+                    engine.get_truncated_index(*new_data_ref.key()).unwrap() + 1,
+                    "peer: {}",
+                    *new_data_ref.key(),
                 );
                 assert_eq!(
                     old_data.raft_logs.last_index(),

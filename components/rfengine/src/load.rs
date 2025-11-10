@@ -21,7 +21,10 @@ impl RfEngineCore {
         // NOTE: we do not load peer rlogs file into memory here anymore since
         // raft log read them from disk on demand.
         for (&peer_id, peer_meta) in &manifest.peers {
-            info!("load peer {}: {:?}", peer_id, peer_meta.files);
+            info!(
+                "load peer {}, truncated_idex: {}, files: {:?}",
+                peer_id, peer_meta.truncated_idx, peer_meta.files
+            );
             let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
             peer_data.meta.merge(peer_meta, false);
