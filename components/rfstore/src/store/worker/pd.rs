@@ -16,11 +16,11 @@ use std::{
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use cloud_encryption::{KeyspaceEncryptionConfig, MasterKeyConfig};
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::{CfNamesExt, MiscExt};
+use engine_traits::MiscExt;
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
-use kvengine::{context::IaCtx, Shard, GLOBAL_SHARD_END_KEY};
+use kvengine::{context::IaCtx, Shard, CF_NAMES, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
     metapb::Region,
@@ -609,7 +609,7 @@ impl PdRunner {
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
-        region_stat: RegionStat,
+        mut region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
     ) {
         self.store_stat
@@ -650,6 +650,16 @@ impl PdRunner {
                 .get(&store_id)
                 .map_or(false, |is_tiflash| *is_tiflash)
         });
+
+        // If a region has any TiFlash replicas, it is typically created according to a
+        // placement rule that ensures the region's key range contains only row data,
+        // not index data. Therefore, we can set `approximate_columnar_kv_size` equal to
+        // `approximate_kv_size` to accurately record the region’s uncompressed columnar
+        // KV size. Check whether `region_stat.approximate_columnar_kv_size` is zero to
+        // avoid any unexpected overwrites.
+        if has_tiflash_replicas && region_stat.approximate_columnar_kv_size == 0 {
+            region_stat.approximate_columnar_kv_size = region_stat.approximate_kv_size;
+        };
 
         let shard = self.kv.get_shard(region.get_id());
         PdRunner::set_storage_size_metric(
@@ -924,10 +934,10 @@ impl PdRunner {
             }
         }
 
-        for cf in 0..kv_engine_stats.cf_total_sizes.len() {
+        for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", store_info.kv_engine.cf_names()[cf]])
-                .set(kv_engine_stats.cf_total_sizes[cf] as i64);
+                .with_label_values(&["kv", CF_NAMES[cf]])
+                .set(level_size.iter().sum::<u64>() as i64);
         }
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
@@ -1625,6 +1635,7 @@ impl Runnable for PdRunner {
                         approximate_size: hb_task.approximate_size,
                         approximate_keys: hb_task.approximate_keys,
                         approximate_kv_size: hb_task.approximate_kv_size,
+                        approximate_columnar_kv_size: 0,
                         last_report_ts,
                         cpu_usage: 0,
                     },
