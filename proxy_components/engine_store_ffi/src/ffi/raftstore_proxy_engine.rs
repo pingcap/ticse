@@ -1,7 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 #![allow(clippy::type_complexity)]
 
+use cloud_encryption::EncryptionKey;
 use engine_traits::Peekable;
+use raftstore::store::peer_storage::get_region_encryption_key;
 
 use super::raftstore_proxy::*;
 use crate::TiFlashEngine;
@@ -37,6 +39,10 @@ impl RaftStoreProxyEngineTrait for RaftStoreProxyEngine {
                 cb(Err(format!("{}", e)));
             }
         }
+    }
+
+    fn get_encryption_key(&self, region_id: u64) -> Option<EncryptionKey> {
+        get_region_encryption_key(&self.kv_engine, region_id)
     }
 
     fn engine_store_server_helper(&self) -> isize {

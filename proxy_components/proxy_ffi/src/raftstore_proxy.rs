@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKey, MasterKey};
 use encryption::DataKeyManager;
 use kvengine::{
     ia::util::IaConfig,
@@ -110,6 +110,7 @@ impl RaftStoreProxy {
 
 pub trait RaftStoreProxyEngineTrait {
     fn get_value_cf(&self, cf: &str, key: &[u8], cb: &mut dyn FnMut(Result<Option<&[u8]>, String>));
+    fn get_encryption_key(&self, region_id: u64) -> Option<EncryptionKey>;
     // Only for tests
     fn engine_store_server_helper(&self) -> isize;
     // Only for tests
