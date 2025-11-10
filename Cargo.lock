@@ -10603,7 +10603,6 @@ dependencies = [
  "byteorder",
  "lazy_static",
  "parking_lot 0.12.5",
- "tikv_util",
 ]
 
 [[package]]

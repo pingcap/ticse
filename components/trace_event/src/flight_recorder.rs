@@ -108,7 +108,6 @@ mod tests {
     use std::time::SystemTime;
 
     use byteorder::{BigEndian, ByteOrder};
-    use tikv_util::codec::number::NumberEncoder;
 
     use super::*;
 
@@ -186,8 +185,9 @@ mod tests {
         let make_id = |version: u8, ts: u64, rnd: u64| {
             let mut buffer = vec![];
             buffer.push(version);
-            buffer.encode_u64(ts).unwrap();
-            buffer.encode_u64(rnd).unwrap();
+            buffer.resize(buffer.len() + 16, 0);
+            BigEndian::write_u64(&mut buffer[1..9], ts);
+            BigEndian::write_u64(&mut buffer[9..17], rnd);
             TraceId(buffer.into())
         };
 
