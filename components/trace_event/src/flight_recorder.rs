@@ -63,9 +63,9 @@ impl FlightRecorder {
         self.buffer.for_each(f);
     }
 
-    pub fn for_each_event_by_trace_id(&self, trace_id: &TraceId, mut f: impl FnMut(&Event)) {
+    pub fn for_each_event_by_trace_id(&self, trace_id: &TraceContext, mut f: impl FnMut(&Event)) {
         self.buffer.for_each(|e| {
-            if e.trace_id == *trace_id {
+            if e.trace_ctx.trace_id == trace_id.trace_id {
                 f(e);
             }
         });
@@ -188,24 +188,24 @@ mod tests {
             buffer.resize(buffer.len() + 16, 0);
             BigEndian::write_u64(&mut buffer[1..9], ts);
             BigEndian::write_u64(&mut buffer[9..17], rnd);
-            TraceId(buffer.into())
+            TraceContext::new(&buffer, 0)
         };
 
         let make_event = |id, category, name, control_flags| Event {
             category,
             name,
-            trace_id: id,
+            trace_ctx: id,
             control_flags,
             time: SystemTime::now(),
             fields: vec![],
         };
 
         let extract_rnd =
-            |trace_id: TraceId| BigEndian::read_u64(&trace_id.0.iter().as_slice()[9..17]);
+            |trace_ctx: TraceContext| BigEndian::read_u64(&trace_ctx.trace_id.as_ref().unwrap().0[9..17]);
 
         let collect_rnds = || {
             let mut res = vec![];
-            r.for_each_event(|e| res.push(extract_rnd(e.trace_id.clone())));
+            r.for_each_event(|e| res.push(extract_rnd(e.trace_ctx.clone())));
             res
         };
 
@@ -215,7 +215,7 @@ mod tests {
             res
         };
 
-        let count_by_trace_id = |trace_id: &TraceId| {
+        let count_by_trace_id = |trace_id: &TraceContext| {
             let mut count = 0;
             r.for_each_event_by_trace_id(trace_id, |_e| count += 1);
             count

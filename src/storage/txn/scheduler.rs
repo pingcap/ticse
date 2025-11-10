@@ -58,9 +58,9 @@ use tikv_util::{
     time::{duration_to_sec, Instant},
     timer::GLOBAL_TIMER_HANDLE,
 };
+use trace_event::types::TraceContext;
 use tracker::{
-    get_tls_trace_id, get_tls_tracker_token, set_tls_trace_id, set_tls_tracker_token, TraceId,
-    TrackerToken,
+    get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token, TrackerToken,
 };
 use txn_types::TimeStamp;
 
@@ -117,18 +117,18 @@ type SVec<T> = SmallVec<[T; 4]>;
 pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
-    pub(super) trace_id: TraceId,
+    pub(super) trace_ctx: TraceContext,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
 }
 
 impl Task {
     /// Creates a task for a running command.
-    pub(super) fn new(cid: u64, tracker: TrackerToken, trace_id: TraceId, cmd: Command) -> Task {
+    pub(super) fn new(cid: u64, tracker: TrackerToken, trace_ctx: TraceContext, cmd: Command) -> Task {
         Task {
             cid,
             tracker,
-            trace_id,
+            trace_ctx,
             cmd,
             extra_op: ExtraOp::Noop,
         }
@@ -620,7 +620,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
         let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
-        let trace_id = get_tls_trace_id();
+        let trace_id = get_tls_trace_ctx();
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner.new_task_context(
                 Task::new(cid, tracker, trace_id, cmd),
@@ -777,7 +777,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
         set_tls_tracker_token(task.tracker);
-        set_tls_trace_id(task.trace_id.clone());
+        set_tls_trace_ctx(task.trace_ctx.clone());
         txn_debug!(
             tikv_util::logger::TraceCategory::WriteDetails,
             "Scheduler::execute";

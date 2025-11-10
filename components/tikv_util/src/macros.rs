@@ -185,14 +185,14 @@ macro_rules! txn_debug {
     // slog-style: category, message; key-value pairs
     ($category:expr, $msg:expr; $($args:tt)*) => {
         {
-            let __trace_id = tracker::get_tls_trace_id();
-            let __control_flags = __trace_id.control_flags();
+            let __trace_ctx = tracker::get_tls_trace_ctx();
+            let __control_flags = __trace_ctx.control_flags();
             let __category_flag = $category.flag_bit();
             if $crate::logger::is_category_enabled(__control_flags, __category_flag) {
                 if $crate::logger::is_immediate_log_enabled(__control_flags) || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
-                    info!($msg; "trace_id" => __trace_id, $($args)*);
+                    info!($msg; "trace_id" => __trace_ctx.trace_id, $($args)*);
                 } else {
-                    debug!($msg; "trace_id" => __trace_id, $($args)*);
+                    debug!($msg; "trace_id" => __trace_ctx.trace_id, $($args)*);
                 }
             }
         }
@@ -200,8 +200,8 @@ macro_rules! txn_debug {
     // Standard format string style: category, message with format args
     ($category:expr, $($arg:tt)+) => {
         {
-            let __trace_id = tracker::get_tls_trace_id();
-            let __control_flags = __trace_id.control_flags();
+            let __trace_ctx = tracker::get_tls_trace_ctx();
+            let __control_flags = __trace_ctx.control_flags();
             let __category_flag = $category.flag_bit();
             if $crate::logger::is_category_enabled(__control_flags, __category_flag) {
                 if $crate::logger::is_immediate_log_enabled(__control_flags) || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {

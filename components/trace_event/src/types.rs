@@ -7,9 +7,53 @@ use std::{
 };
 
 use bitflags::bitflags;
+use slog::{Record, Serializer, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TraceId(pub Arc<[u8]>);
+
+impl From<&[u8]> for TraceId {
+    fn from(bytes: &[u8]) -> Self {
+        TraceId(Arc::from(bytes))
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct TraceContext {
+    pub trace_id: Option<TraceId>,
+    pub control_flags: u64,
+}
+
+impl TraceContext {
+    pub fn new(trace_id: &[u8], control_flags: u64) -> TraceContext {
+        if !trace_id.is_empty() {
+            TraceContext {
+                trace_id: Some(trace_id.into()),
+                control_flags,
+            }
+        } else {
+            TraceContext {
+                trace_id: None,
+                control_flags,
+            }
+        }
+    }
+
+    pub fn control_flags(&self) -> u64 {
+        self.control_flags
+    }
+}
+
+impl Value for TraceId {
+    fn serialize(
+        &self,
+        _record: &Record<'_>,
+        key: slog::Key,
+        serializer: &mut dyn Serializer,
+    ) -> slog::Result {
+        serializer.emit_str(key, &hex::encode(&self.0))
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Category {
@@ -84,7 +128,7 @@ impl Default for ControlFlags {
 
 #[derive(Debug, Clone)]
 pub struct Event {
-    pub trace_id: TraceId,
+    pub trace_ctx: TraceContext,
     pub control_flags: ControlFlags,
     pub category: Category,
     pub name: &'static str,
@@ -94,7 +138,7 @@ pub struct Event {
 
 impl Event {
     pub fn new(
-        trace_id: TraceId,
+        trace_ctx: TraceContext,
         control_flags: ControlFlags,
         category: Category,
         name: &'static str,
@@ -102,7 +146,7 @@ impl Event {
         fields: Vec<EventField>,
     ) -> Self {
         Event {
-            trace_id,
+            trace_ctx,
             control_flags,
             category,
             name,
@@ -142,7 +186,7 @@ mod tests {
     #[test]
     fn test_event_flags() {
         let create_mock_event = |category: Category, flags: u64| Event {
-            trace_id: TraceId(Arc::new([])),
+            trace_ctx: TraceContext::new(&[], 0),
             control_flags: ControlFlags::from_bits_truncate(flags),
             category,
             name: "event1",

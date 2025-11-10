@@ -106,7 +106,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             let released = if commit_ts.is_zero() {
                 info!(
                     "resolve_lock rolling back transaction";
-                    "trace_id" => tracker::get_tls_trace_id(),
+                    "trace_id" => tracker::get_tls_trace_ctx().trace_id,
                     "key" => %current_key,
                     "start_ts" => current_lock.ts,
                 );
@@ -124,7 +124,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 // pessimistic conflict retry happens during execution.
                 info!(
                     "resolve_lock committing transaction";
-                    "trace_id" => tracker::get_tls_trace_id(),
+                    "trace_id" => tracker::get_tls_trace_ctx().trace_id,
                     "key" => %current_key,
                     "start_ts" => current_lock.ts,
                     "commit_ts" => commit_ts,

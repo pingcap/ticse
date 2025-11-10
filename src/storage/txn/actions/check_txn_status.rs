@@ -57,7 +57,7 @@ pub async fn check_txn_status_lock_exists(
         return if resolving_pessimistic_lock && lock.lock_type == LockType::Pessimistic {
             info!(
                 "check_txn_status pessimistic rolling back expired lock";
-                "trace_id" => tracker::get_tls_trace_id(),
+                "trace_id" => tracker::get_tls_trace_ctx().trace_id,
                 "key" => %primary_key,
                 "start_ts" => lock.ts,
                 "lock_type" => ?lock.lock_type,
@@ -68,7 +68,7 @@ pub async fn check_txn_status_lock_exists(
         } else {
             info!(
                 "check_txn_status rolling back expired lock";
-                "trace_id" => tracker::get_tls_trace_id(),
+                "trace_id" => tracker::get_tls_trace_ctx().trace_id,
                 "key" => %primary_key,
                 "start_ts" => lock.ts,
                 "lock_type" => ?lock.lock_type,
@@ -162,7 +162,7 @@ pub async fn check_txn_status_missing_lock(
             if let Some(write) = action.construct_write(ts, overlapped_write) {
                 info!(
                     "check_txn_status rolling back missing lock";
-                    "trace_id" => tracker::get_tls_trace_id(),
+                    "trace_id" => tracker::get_tls_trace_ctx().trace_id,
                     "key" => %primary_key,
                     "start_ts" => ts,
                 );
