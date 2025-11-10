@@ -20,13 +20,13 @@ use crate::{util::send_request_to_store, Error, Result};
 pub(crate) type StoreWalProgresses = HashMap<u64 /* store_id */, Option<StoreProgress>>;
 
 #[derive(Debug)]
-pub(crate) struct StoreTargetAndLog {
+pub(crate) struct StoreTargetAndLag {
     pub(crate) target: Option<StoreProgress>,
     pub(crate) epoch_lag: u32,
     pub(crate) offset_lag: i64, // Can be negative.
 }
 
-impl StoreTargetAndLog {
+impl StoreTargetAndLag {
     pub(crate) fn compare(&self, other: &Self) -> cmp::Ordering {
         self.epoch_lag
             .cmp(&other.epoch_lag)
