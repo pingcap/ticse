@@ -1356,6 +1356,28 @@ def ThreadCPU() -> RowPanel:
                 ],
             ),
             graph_panel(
+                title="RfEngine worker CPU",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"sub-compaction-worker.*"'],
+                        ),
+                        legend_format="sub-compaction",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"bg-service-worker.*"'],
+                        ),
+                        legend_format="bg-service",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Unified read pool CPU",
                 description="The CPU utilization of the unified read pool",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
