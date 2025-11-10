@@ -23,6 +23,16 @@ use crate::{
     RaftLogOp, Result, RlogCache, RlogHeader,
 };
 
+/// Tasks submitted to the sub-compaction worker pool.
+///
+/// - `Start` informs the runner that a new compaction has started and how many
+///   sub-compaction units (peer groups) should be expected. The runner will
+///   keep internal counters and aggregate results until all sub-units finish.
+/// - `Compaction` carries the actual per-peer batches that should be compacted
+///   (flush .rlog files). Those are executed on the `FuturePool` provided by
+///   the `Worker` and produce `PeerMeta` entries that will be merged later.
+/// - `Close` requests a graceful shutdown; the provided `notifier` is used to
+///   signal completion to the caller.
 pub(crate) enum SubCompactionTask {
     Start {
         epoch_id: u32,
@@ -82,6 +92,17 @@ impl SubCompactionPool {
         Self { notifier, worker }
     }
 
+    /// Create a scheduler for `SubCompactionTask` that is bound to the
+    /// sub-compaction worker pool. The scheduler encapsulates a
+    /// `SubCompactionRunner` which receives `SubCompactionTask` items and
+    /// runs them on the worker pool.
+    ///
+    /// Parameters:
+    /// - `dir`: target directory where flushed .rlog files will be written.
+    /// - `target_file_size`: maximum size for individual rlog files created by
+    ///   sub-compaction.
+    /// - `rate_limiter`: IO rate limiter used when writing files.
+    /// - `rlog_cache`: shared cache to optionally keep small rlogs in memory.
     pub(crate) fn create_scheduler(
         &self,
         // Configurations for flushing sub-compaction rlogs.
@@ -148,15 +169,20 @@ impl SubCompactionRunner {
     }
 
     fn handle_compaction_start(&self, epoch_id: u32, sub_compactions: u64) {
+        // Fast-path checks under a read lock to avoid unnecessary write lock.
         {
             let ctx = self.pending_ctx.read().unwrap();
             if ctx.pending_tasks.contains_key(&epoch_id) {
-                // Ignore existing epoch_id.
+                // Ignore if an entry for this epoch already exists. This avoids
+                // reinitializing state when duplicate start messages arrive.
                 return;
             }
+            // Sanity: there must be no pending metas for a fresh epoch.
             assert!(!ctx.pending_peer_metas.contains_key(&epoch_id));
         }
-        // As for empty compaction, no needs to trigger subsequential sub compactions.
+
+        // If there are zero subcompactions expected, immediately notify the
+        // router that compaction is finished with empty results.
         if sub_compactions == 0 {
             let _ = self.router.send(BgServiceTask::CompactFinished {
                 ts: Instant::now(),
@@ -167,6 +193,10 @@ impl SubCompactionRunner {
             });
             return;
         }
+
+        // Otherwise initialize tracking state under a write lock. The
+        // `pending_tasks` counter tracks how many subcompactions are expected
+        // and `pending_peer_metas` accumulates PeerMeta results from subtasks.
         let mut ctx = self.pending_ctx.write().unwrap();
         ctx.pending_tasks
             .insert(epoch_id, (Instant::now(), sub_compactions));
@@ -227,8 +257,9 @@ impl SubCompactionRunner {
                     }
                     peer_meta_batch.push(peer_meta_pb);
                 }
-                // After finished flushing related .rlogs of this peer, add corresponding
-                // PeerMeta to the pending_peer_metas group.
+                // After finishing the flush for this batch, update the shared
+                // pending context under a write lock: decrement the remaining
+                // subtask counter and append the collected PeerMeta results.
                 let mut ctx = pending_ctx.write().unwrap();
                 let ref_count = ctx.pending_tasks.get_mut(&epoch_id).unwrap();
                 ref_count.1 -= batch_size as u64;
@@ -237,8 +268,11 @@ impl SubCompactionRunner {
                     .get_mut(&epoch_id)
                     .unwrap()
                     .extend(peer_meta_batch);
-                // All pending tasks belonging to this epoch have been completed,
-                // returns a `SubCompactionFinish` message to BgServiceWorker.
+
+                // If no subtask remains, finalize the compaction by persisting
+                // the directory (sync) and sending `CompactFinished` to the
+                // BgServiceWorker. The `pending_tasks` and `pending_peer_metas`
+                // entries are removed to free memory.
                 if ref_count == 0 {
                     let _ = file_system::sync_dir(dir.as_path());
 
@@ -263,7 +297,13 @@ impl SubCompactionRunner {
     }
 
     fn handle_close(&self, notifier: Sender<u64>) {
-        // TODO: make the close compatible
+        // Wait for all pending sub-compaction tasks to complete before
+        // shutting down. This loops with a short sleep to avoid busy waiting.
+        //
+        // NOTE: `check_interval` is shorter in test builds to reduce test time.
+        //
+        // TODO: make the close compatible to abnomal or unexpected interruppted
+        // of pending compactions, which generating temporary .rlogs in disk.
         #[cfg(not(any(test, feature = "testexport")))]
         let check_interval = Duration::from_millis(500);
         #[cfg(any(test, feature = "testexport"))]
