@@ -1451,8 +1451,6 @@ impl MergedEngine {
             // raft logs on recover.
             let truncated_index = cmp::min(progress.truncated_index(), synced_index);
             let truncate_raft_log = if progress.is_synced_for_truncate() {
-                // Advance `data_sequence` only when region is synced for truncate.
-                // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3793
                 self.truncate_region_raft_log(tag, region_id, truncated_index, raft_wb)
             } else {
                 None
@@ -1483,7 +1481,8 @@ impl MergedEngine {
 
         let shard_meta = self.preprocessors.get_mut(&region_id)?.mut_shard_meta()?;
         if shard_meta.data_sequence < truncated_index {
-            shard_meta.data_sequence = truncated_index;
+            // Advance `data_sequence` only when region is synced for truncate.
+            // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3793
             debug!(
                 "{} truncate_region_raft_log: advance data_sequence: {}",
                 tag, shard_meta.data_sequence
