@@ -694,8 +694,8 @@ impl RfEngineCore {
                 let last_index = self.get_last_index(*data.key());
                 let num_logs = match (first_index, last_index) {
                     (Some(f), Some(l)) => l - f + 1,
-                    (None, None) => 0,
-                    _ => unreachable!(),
+                    // last_index is 0 means there is no raft logs,
+                    _ => 0,
                 };
                 total_num_logs += num_logs;
                 peer_stats
