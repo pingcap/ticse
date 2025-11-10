@@ -1435,7 +1435,7 @@ impl MergedEngine {
         updated_region: u64,
         admin: &AdminRequest,
         log_index: u64,
-        preprocessor_ref: &PreprocessRef,
+        preprocessor_ref: &PreprocessRef<'_>,
         merge_source_regions: &mut HashMap<u64 /* region_id */, MergeState>,
     ) {
         if admin.has_prepare_merge() {

@@ -202,10 +202,11 @@ pub enum CdcMsg {
         init_id: u64,
     },
     RegisterResult {
-        event: cdcpb::Event,
+        region_id: u64,
         conn_id: ConnId,
-        initialized: bool,
+        request_id: RequestId,
         init_id: u64,
+        err_opt: Option<cdc::Error>,
     },
     SpawnScanLocks {
         snap_access: SnapAccess,
