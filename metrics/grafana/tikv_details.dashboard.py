@@ -1352,14 +1352,14 @@ def ThreadCPU() -> RowPanel:
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"txn_chunk_worker.*"'],
                         ),
-                        legend_format="txn_chunk",
+                        legend_format="txn_chunk-{{instance}}",
                     ),
                     target(
                         expr=expr_sum_rate(
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"compact_runner.*"'],
                         ),
-                        legend_format="compact",
+                        legend_format="compact-{{instance}}",
                     ),
                 ],
             ),
@@ -1372,14 +1372,14 @@ def ThreadCPU() -> RowPanel:
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"sub_compaction_worker.*"'],
                         ),
-                        legend_format="sub_compaction",
+                        legend_format="sub_compaction-{{instance}}",
                     ),
                     target(
                         expr=expr_sum_rate(
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"bg_service_worker.*"'],
                         ),
-                        legend_format="bg_service",
+                        legend_format="bg_service-{{instance}}",
                     ),
                 ],
             ),
