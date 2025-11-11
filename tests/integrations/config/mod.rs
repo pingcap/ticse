@@ -159,6 +159,8 @@ fn test_serde_custom_tikv_config() {
             max_tasks_per_worker_low: 3000,
             stack_size: ReadableSize::mb(12),
         },
+        use_separated_scheduler_pool: false,
+        scheduler_use_tokio: true,
     };
     value.metric = MetricConfig {
         interval: ReadableDuration::secs(15),

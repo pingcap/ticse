@@ -3,7 +3,10 @@
 use std::{
     cell::RefCell,
     mem,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use collections::HashMap;
@@ -13,7 +16,7 @@ use pd_client::{Feature, FeatureGate};
 use prometheus::local::*;
 use raftstore::store::WriteStats;
 use tikv_util::{
-    sys::SysQuota,
+    sys::{thread::ThreadBuildWrapper, SysQuota},
     yatp_pool::{FuturePool, PoolTicker, YatpPoolBuilder},
 };
 
@@ -42,8 +45,13 @@ thread_local! {
 }
 
 #[derive(Clone)]
-pub struct SchedPool {
-    pub pool: FuturePool,
+pub enum SchedPool {
+    Yatp {
+        pool: FuturePool,
+    },
+    Tokio {
+        runtime: Arc<tokio::runtime::Runtime>,
+    },
 }
 
 #[derive(Clone)]
@@ -58,7 +66,7 @@ impl<R: FlowStatsReporter> PoolTicker for SchedTicker<R> {
 }
 
 impl SchedPool {
-    pub fn new<E: Engine, R: FlowStatsReporter>(
+    pub fn new_yatp<E: Engine, R: FlowStatsReporter>(
         engine: E,
         pool_size: usize,
         reporter: R,
@@ -88,7 +96,55 @@ impl SchedPool {
                 tls_flush(&reporter);
             })
             .build_future_pool();
-        SchedPool { pool }
+        SchedPool::Yatp { pool }
+    }
+
+    pub fn new_tokio<E: Engine>(
+        engine: E,
+        pool_size: usize,
+        feature_gate: FeatureGate,
+        name_prefix: &str,
+    ) -> Self {
+        let engine = Arc::new(Mutex::new(engine));
+        let thread_name_prefix = name_prefix.to_string();
+        let props = tikv_util::thread_group::current_properties();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_name_fn(move || {
+                static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
+                let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
+                format!("{}-{}", thread_name_prefix, id)
+            })
+            .worker_threads(pool_size)
+            .after_start_wrapper(move || {
+                let engine = engine.lock().unwrap().clone();
+                set_tls_engine(engine);
+                set_io_type(IoType::ForegroundWrite);
+                TLS_FEATURE_GATE.with(|c| *c.borrow_mut() = feature_gate.clone());
+                tikv_util::thread_group::set_properties(props.clone());
+            })
+            .before_stop_wrapper(|| unsafe {
+                destroy_tls_engine::<E>();
+            })
+            .enable_all()
+            .build()
+            .unwrap();
+        SchedPool::Tokio {
+            runtime: Arc::new(runtime),
+        }
+    }
+
+    pub fn spawn<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        match self {
+            SchedPool::Yatp { pool } => {
+                pool.spawn(future).unwrap();
+            }
+            SchedPool::Tokio { runtime } => {
+                runtime.spawn(future);
+            }
+        }
     }
 }
 
