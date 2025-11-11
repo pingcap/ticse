@@ -2182,11 +2182,11 @@ impl Keyspace {
         let stop_report_loop = async {
             if let Some(report_loop) = report_loop {
                 report_loop.abort();
-                if let Err(e) = report_loop.await {
-                    if e.is_panic() {
-                        warn!("report loop panic: {:?}", e);
-                        debug_assert!(false);
-                    }
+                if let Err(e) = report_loop.await
+                    && e.is_panic()
+                {
+                    warn!("report loop panic: {:?}", e);
+                    debug_assert!(false);
                 }
             }
         };
