@@ -1454,6 +1454,7 @@ impl ReplicationWorker {
             fetch_wal_timeout: FETCH_WAL_TIMEOUT,
             cache_dir: Some(cache_dir),
             wal_chunks_cache: None,
+            retry_for_wal_chunk_integrity_error: false, /* Do not retry. Replication worker handle integrity error in other way. */
         };
         let tag = format!("{}:{}", store_id, epoch_id);
         // there is no online chunk for this epoch.
