@@ -147,16 +147,14 @@ impl CloudProvider {
     /// ref: https://www.alibabacloud.com/help/en/oss/developer-reference/compatibility-with-amazon-s3
     pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
         match self {
-            CloudProvider::Aliyun => {
-                match storage_class {
-                    StorageClass::Standard | StorageClass::IntelligentTiering => {
-                        OSS_STORAGE_CLASS_STANDARD
-                    }
-                    StorageClass::InfrequentAccess => OSS_STORAGE_CLASS_IA,
-                    StorageClass::GlacierInstantRetrieval => OSS_STORAGE_CLASS_ARCHIVE,
-                    StorageClass::Default => OSS_STORAGE_CLASS_DEFAULT,
+            CloudProvider::Aliyun => match storage_class {
+                StorageClass::Standard | StorageClass::IntelligentTiering => {
+                    OSS_STORAGE_CLASS_STANDARD
                 }
-            }
+                StorageClass::InfrequentAccess => OSS_STORAGE_CLASS_IA,
+                StorageClass::GlacierInstantRetrieval => OSS_STORAGE_CLASS_ARCHIVE,
+                StorageClass::Default => OSS_STORAGE_CLASS_DEFAULT,
+            },
             _ => match storage_class {
                 StorageClass::Standard => STORAGE_CLASS_STANDARD,
                 StorageClass::InfrequentAccess => STORAGE_CLASS_STANDARD_IA,
