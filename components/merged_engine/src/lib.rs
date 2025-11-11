@@ -1211,6 +1211,7 @@ impl MergedEngine {
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
         let mut finished_regions = HashSet::default();
+        let mut postponed_regions = HashSet::default();
         while let Some(updated_region) = update_queue.pop_front() {
             try_force_stop_err!(self);
             tikv_util::set_current_region(updated_region);
@@ -1225,7 +1226,16 @@ impl MergedEngine {
                     finished_regions.insert(updated_region);
                 }
                 SyncRegionResult::Postponed => {
-                    update_queue.push_back(updated_region);
+                    if !postponed_regions.contains(&updated_region) {
+                        postponed_regions.insert(updated_region);
+                        update_queue.push_back(updated_region);
+                    } else {
+                        debug!(
+                            "{}:{} sync_merged: region postponed to next round",
+                            merged_store_id, updated_region
+                        );
+                        self.updated_regions.insert(updated_region);
+                    }
                 }
                 SyncRegionResult::Resume => {
                     update_queue.push_front(updated_region);
