@@ -121,22 +121,23 @@ impl CloudProvider {
     /// Always set AWS headers, and for non-AWS providers, additionally set the
     /// corresponding cloud-specific headers.
     pub fn add_provider_header(&self, req: &mut SignedRequest, key: &str, value: &str) {
-        let key = key
-            .strip_prefix(CloudProvider::Aws.header_prefix())
-            .unwrap_or(key);
-        let value = if key != "storage-class" {
-            value
+        assert!(key.starts_with(CloudProvider::Aws.header_prefix()));
+        let value = if key.ends_with("storage-class") {
+            CloudProvider::Aws.storage_class_str(StorageClass::from_str(value))
         } else {
-            self.storage_class_str(StorageClass::from_str(value))
+            value
         };
-        req.add_header(self.build_header_key(key), value);
+        req.add_header(key, value);
         if *self != CloudProvider::Aws {
-            let value = if key != "storage-class" {
-                value
+            let value = if key.ends_with("storage-class") {
+                self.storage_class_str(StorageClass::from_str(value))
             } else {
-                CloudProvider::Aws.storage_class_str(StorageClass::from_str(value))
+                value
             };
-            req.add_header(CloudProvider::Aws.build_header_key(key), value);
+            let key_suffix = key
+                .strip_prefix(CloudProvider::Aws.header_prefix())
+                .unwrap_or(key);
+            req.add_header(self.build_header_key(key_suffix), value);
         }
     }
 
@@ -932,11 +933,7 @@ impl S3FsCore {
             let mut req = self.new_request("PUT", &key);
             req.add_header("Content-Length", &format!("{}", data.len()));
             if let Some(tagging) = tagging {
-                self.provider.add_provider_header(
-                    &mut req,
-                    "x-amz-tagging",
-                    &tagging.to_url_encoded(),
-                );
+                req.add_header("x-amz-tagging", &tagging.to_url_encoded());
             }
             if let Some(storage_class) = storage_class.as_ref() {
                 if self.is_on_aws() || self.is_on_aliyun() {
@@ -1089,18 +1086,11 @@ impl S3FsCore {
         loop {
             let mut req = self.new_request("PUT", target_key);
             // `x-oss-copy-source` not effective on Aliyun, but `x-amz-copy-source` works.
-            self.provider
-                .add_provider_header(&mut req, "x-amz-copy-source", &full_source_key);
-            self.provider
-                .add_provider_header(&mut req, "x-amz-metadata-directive", "REPLACE");
+            req.add_header("x-amz-copy-source", &full_source_key);
+            req.add_header("x-amz-metadata-directive", "REPLACE");
             if let Some(target_tagging) = target_tagging {
-                self.provider.add_provider_header(
-                    &mut req,
-                    "x-amz-tagging",
-                    &target_tagging.to_url_encoded(),
-                );
-                self.provider
-                    .add_provider_header(&mut req, "x-amz-tagging-directive", "REPLACE");
+                req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
+                req.add_header("x-amz-tagging-directive", "REPLACE");
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
                 if self.is_on_aws() || self.is_on_aliyun() {
