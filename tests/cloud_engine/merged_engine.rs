@@ -138,7 +138,13 @@ fn test_merged_engine_once() {
             if progress.truncated_index() != truncated_index {
                 if let Some(cs) = load_raft_engine_meta(&merged_raft, region_id) {
                     // When the shard is not initial flushed, the truncated index is not updated.
-                    assert!(cs.has_parent());
+                    assert!(
+                        cs.has_parent(),
+                        "has no parent: cs: {:?}, progress: {:?}, truncated_index: {}",
+                        cs,
+                        progress,
+                        truncated_index
+                    );
                 }
             }
         }
