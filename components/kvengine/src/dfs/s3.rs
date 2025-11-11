@@ -153,7 +153,7 @@ impl CloudProvider {
                         OSS_STORAGE_CLASS_STANDARD
                     }
                     StorageClass::InfrequentAccess => OSS_STORAGE_CLASS_IA,
-                    StorageClass::GlacierInstantRetrieval => OSS_STORAGE_CLASS_IA, /* Temporarily use IA instead of Archive on Aliyun to avoid restore operations */
+                    StorageClass::GlacierInstantRetrieval => OSS_STORAGE_CLASS_ARCHIVE,
                     StorageClass::Default => OSS_STORAGE_CLASS_DEFAULT,
                 }
             }
