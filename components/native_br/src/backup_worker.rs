@@ -6,6 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures::executor::block_on;
 use pd_client::PdClient;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
@@ -200,15 +201,6 @@ impl BackupRunner {
             pending_batches: vec![],
             stop: false,
         }
-    }
-
-    fn handle_periodic_backup(&mut self) {
-        debug_assert!(self.periodic_backup_enabled());
-        if self.last_backup_time.saturating_elapsed() < MIN_BACKUP_INTERVAL {
-            return;
-        }
-
-        self.do_lightweight_backup_inner(None);
     }
 
     fn init(&self) {

@@ -845,7 +845,6 @@ impl Drop for MemoryLimiterGuard {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use kvengine::dfs::DFSConfig;
     use rand::{prelude::*, Rng};
 
     use super::*;

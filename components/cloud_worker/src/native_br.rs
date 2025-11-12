@@ -684,6 +684,9 @@ pub(crate) struct BrContext {
     pub backup_worker: BackupWorker,
 
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
+    // This was used in cloud-engine.
+    // It may be useful in the future.
+    #[allow(dead_code)]
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
 }
@@ -1096,7 +1099,7 @@ impl NativeBrManager {
             config.native_br.backup_interval.0,
             config.native_br.backup_batch_interval.0,
         );
-        let restore_concurrency = cmp::max(
+        let restore_concurrency = std::cmp::max(
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
             2,
         );
@@ -1840,6 +1843,7 @@ pub mod v1x {
                         &br_cx.runtime,
                         None,
                         reporter,
+                        None,
                     )
                 })
                 .await

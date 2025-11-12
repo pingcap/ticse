@@ -39,7 +39,7 @@ use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, warn};
 use tikv_util::{
     box_err, box_try, codec::bytes::decode_bytes, debug, http::HeaderExt, info, time::Instant,
-    Either,
+    Either, box_try_join,
 };
 
 use crate::{

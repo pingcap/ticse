@@ -417,6 +417,7 @@ fn test_batch_backup() {
         s3fs.clone(),
         RestoreConfig::default(),
         pd_client,
+        None,
         &runtime,
         None,
         reporter,

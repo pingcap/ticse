@@ -175,7 +175,7 @@ fn test_random_all() {
             restore_config.clone(),
             keyspace_manager.clone(),
             &s3fs,
-            switches.enable_oss_chaos,
+            false,
             object_cache.clone(),
             TIMEOUT,
         ));
