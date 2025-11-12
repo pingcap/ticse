@@ -250,6 +250,7 @@ impl CompactWorker {
             peer_meta_pb.set_peer_id(peer_batch.peer_id);
             peer_meta_pb.set_region_id(peer_batch.meta.region_id);
             peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
+            peer_meta_pb.set_keyspace_id(peer_batch.keyspace_id);
             for (k, v) in &peer_batch.meta.states {
                 let mut state_pb = rfenginepb::PeerState::new();
                 state_pb.set_key(k.to_vec());
