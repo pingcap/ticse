@@ -566,9 +566,6 @@ impl ObjectStorageWorker {
     fn next_chunk(&mut self, rotate: bool) -> Result<()> {
         self.last_chunk_upload_time = Instant::now();
 
-        if self.buf.is_empty() {
-            return Ok(());
-        }
         let store_id = self.get_engine_id();
         let file_key = if rotate {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
