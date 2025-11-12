@@ -46,7 +46,7 @@ use native_br::{
 };
 use pd_client::{util::get_all_stores_except_tiflash, PdClient, RegionStat};
 use rfengine::{RfEngine, MIN_EPOCH_ROTATE_LEN, TRUNCATE_ALL_INDEX};
-use rfstore::store::ApplyContext;
+use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{json, Value};
 use tikv_util::{
@@ -56,7 +56,7 @@ use tikv_util::{
     mpsc::{Receiver, SendError, Sender},
     thd_name,
     time::Instant,
-    trace, warn,
+    trace, warn, worker,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
@@ -110,6 +110,7 @@ pub struct ReplicationWorker {
     http_client: Arc<HttpClient>,
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
+    gc_worker: Option<worker::Worker>,
     grpc_server: Option<grpcio::Server>,
     health_service: Option<HealthService>,
     kube_api: Option<Arc<KubeApi>>,
@@ -249,11 +250,21 @@ impl ReplicationWorker {
             (config.incr_scan_memory_limit.as_memory_size() >> 10) as usize,
         ));
 
+        let gc_runner = GcRunner::new(
+            merged_engine.get_kv(),
+            None,
+            config.local_file_gc_timeout.0,
+            config.local_file_gc_interval.0,
+        );
+        let gc_worker = worker::Builder::new("rep-gc-worker").create();
+        gc_worker.start_with_timer("rep-gc-worker", gc_runner);
+
         let mut worker = Self {
             config,
             ctx,
             http_client: Arc::new(http_client),
             merged_engine,
+            gc_worker: Some(gc_worker),
             runtime,
             grpc_server: None,
             health_service: None,
@@ -317,6 +328,9 @@ impl ReplicationWorker {
         let _ = self.grpc_server.take();
         if let Some(health_service) = self.health_service.take() {
             health_service.shutdown();
+        }
+        if let Some(gc_worker) = self.gc_worker.take() {
+            gc_worker.stop()
         }
     }
 
