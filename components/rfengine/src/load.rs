@@ -9,7 +9,7 @@ use std::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Buf;
-use tikv_util::{errors::Context as _, info, warn, HandyRwLock};
+use tikv_util::{errors::Context as _, info, warn};
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
 
@@ -49,23 +49,10 @@ impl RfEngineCore {
             let (offset, _) = self.load_wal_file(epoch_id, false)?;
             wal_offset = offset;
         }
-        self.init_keyspace_ids();
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(epoch_id, wal_offset)?;
         self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
         Ok(async_offset)
-    }
-
-    // If the manifest is written by previous version, the keyspace_id may not be
-    // set.
-    pub(crate) fn init_keyspace_ids(&mut self) {
-        let guard = self.peers.peers.guard();
-        for (_, peer) in self.peers.peers.iter(&guard) {
-            let mut peer_guard = peer.wl();
-            if let Some(keyspace_id) = peer_guard.meta.load_keyspace_id() {
-                peer_guard.keyspace_id = keyspace_id;
-            }
-        }
     }
 
     pub(crate) fn load_wal_file(&mut self, epoch_id: u32, load_async: bool) -> Result<(u64, u64)> {

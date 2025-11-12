@@ -930,6 +930,7 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) keyspace_id: u32,
+    pub(crate) load_from_wal: bool,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
     pub(crate) states_encoded_len: usize,
 }
@@ -988,9 +989,6 @@ impl PeerMeta {
     }
 
     pub fn load_keyspace_id(&self) -> Option<u32> {
-        if self.keyspace_id > 0 {
-            return Some(self.keyspace_id);
-        }
         self.get_latest_peer_state().map(|local_state| {
             ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
                 .unwrap_or_default()
@@ -1002,11 +1000,17 @@ impl PeerMeta {
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
-        if let Some(keyspace_id) = self.load_keyspace_id() {
-            // The other PeerMeta may be loaded from WAL. In that case the keyspace_id is
-            // not set, we only update keyspace_id if the other PeerMeta may change the
-            // keyspace_id.
-            self.keyspace_id = keyspace_id;
+        if !self.load_from_wal {
+            if other.load_from_wal {
+                if let Some(keyspace_id) = other.load_keyspace_id() {
+                    self.keyspace_id = keyspace_id;
+                }
+            } else {
+                // valid keyspace_id.
+                self.keyspace_id = other.keyspace_id;
+            }
+        } else {
+            // compact wal aggregate batch, do not need to load keyspace_id.
         }
         for (key, val) in &other.states {
             let old = if keep_empty || !val.is_empty() {

@@ -302,6 +302,7 @@ impl PeerBatch {
         batch.peer_id = buf.get_u64_le();
         batch.region_id = buf.get_u64_le();
         batch.truncated_idx = buf.get_u64_le();
+        batch.load_from_wal = true;
         let first = buf.get_u64_le();
         let end = buf.get_u64_le();
         let states_len = buf.get_u32_le();

@@ -252,6 +252,14 @@ impl CompactWorker {
             peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
             if let Some(keyspace_id) = peer_batch.load_keyspace_id() {
                 peer_meta_pb.set_keyspace_id(keyspace_id);
+            } else {
+                let keyspace_id = self
+                    .manifest
+                    .peers
+                    .get(&peer_batch.peer_id)
+                    .map(|peer| peer.keyspace_id)
+                    .unwrap_or_default();
+                peer_meta_pb.set_keyspace_id(keyspace_id);
             }
             for (k, v) in &peer_batch.meta.states {
                 let mut state_pb = rfenginepb::PeerState::new();

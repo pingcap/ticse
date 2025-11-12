@@ -762,7 +762,13 @@ pub(crate) fn verify_rfengine_keyspace_id(cluster: &ServerCluster) {
             let shard = kvengine.get_shard(id_ver.id).unwrap();
             let peer_id = region_peer_map.get(&id_ver.id).cloned().unwrap();
             let peer_stat = raft.get_peer_stats(peer_id);
-            assert_eq!(peer_stat.keyspace_id, shard.keyspace_id);
+            assert_eq!(
+                peer_stat.keyspace_id,
+                shard.keyspace_id,
+                "shard {}:{}",
+                raft.get_engine_id(),
+                id_ver
+            );
         }
     }
 }

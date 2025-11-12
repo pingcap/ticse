@@ -167,13 +167,18 @@ impl Manifest {
             if peer_meta.truncated_idx < peer_meta_pb.truncated_index {
                 peer_meta.truncated_idx = peer_meta_pb.truncated_index;
             }
-            peer_meta.keyspace_id = peer_meta_pb.get_keyspace_id();
             for state_pb in peer_meta_pb.get_states() {
                 if state_pb.value.is_empty() {
                     peer_meta.remove_state(state_pb.get_key());
                 } else {
                     peer_meta.set_state(state_pb.get_key(), state_pb.get_value());
                 }
+            }
+            let pb_keyspace_id = peer_meta_pb.get_keyspace_id();
+            if pb_keyspace_id > 0 {
+                peer_meta.keyspace_id = pb_keyspace_id;
+            } else if peer_meta.keyspace_id == 0 {
+                peer_meta.keyspace_id = peer_meta.load_keyspace_id().unwrap_or_default();
             }
             for file in peer_meta_pb.get_files() {
                 peer_meta.files.push_back(file.into());
