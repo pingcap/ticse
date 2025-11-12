@@ -439,7 +439,7 @@ pub mod test_util {
     pub fn prepare_rfengine_with_idx(engine: &RfEngine, start_idx: u64, end_idx: u64) {
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
-            let (key, val) = make_state_kv(2, 1);
+            let (key, val) = make_state_kv(3, 1);
             let region_id = peer_id + 1;
             wb.set_state(peer_id, region_id, 1, key.chunk(), val.chunk());
         }

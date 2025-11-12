@@ -1188,7 +1188,7 @@ mod tests {
         let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
-            let (key, val) = make_state_kv(2, 1);
+            let (key, val) = make_state_kv(3, 1);
             let region_id = peer_id + 1;
             wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
         }
@@ -1529,7 +1529,7 @@ mod tests {
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
-            let (key, val) = make_state_kv(2, 1);
+            let (key, val) = make_state_kv(3, 1);
             let region_id = peer_id + 1;
             wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
         }
