@@ -1921,6 +1921,7 @@ fn test_restore_packed_backup(
             restore_conf: Default::default(),
             _temp_dir: None,
             reporter: Arc::new(DummyStepReporter {}),
+            object_cache: None,
         },
         backup_meta,
         None,
