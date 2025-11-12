@@ -1830,6 +1830,7 @@ pub mod v1x {
                     .backup_worker
                     .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
                     .await?;
+                let object_cache = br_cx.object_cache.clone();
                 let restored = spawn_blocking(move || {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
@@ -1843,7 +1844,7 @@ pub mod v1x {
                         &br_cx.runtime,
                         None,
                         reporter,
-                        None,
+                        object_cache,
                     )
                 })
                 .await
@@ -1868,6 +1869,7 @@ pub mod v1x {
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
+            let obj_cache = br_cx.object_cache.clone();
             let mut pcfg = PackConfig::default();
             pcfg.offline = true;
             pcfg.dfs = cfg.dfs;
@@ -1887,10 +1889,11 @@ pub mod v1x {
                 // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
                 // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
                 // client...)
-                let mut ctx =
-                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
-                        .await
-                        .unwrap()?;
+                let mut ctx = tokio::task::spawn_blocking(move || {
+                    PackContext::create_from_config(&pcfg2, obj_cache)
+                })
+                .await
+                .unwrap()?;
                 ctx.set_reporter(Arc::new(reporter));
                 let (path, meta) = ctx
                     .execute(

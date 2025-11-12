@@ -9,6 +9,7 @@ use std::{
 };
 
 use chrono::Utc;
+use engine_traits::ObjectCache;
 use futures::{stream::FuturesUnordered, TryStreamExt};
 use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
@@ -101,7 +102,7 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
+    let mut ctx = PackContext::create_from_config(&cfg, None)?;
     ctx.set_reporter(reporter);
 
     let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
@@ -122,6 +123,7 @@ pub struct PackEnv {
 
     pub restore_conf: RestoreConfig,
     pub reporter: Arc<dyn ReportPackBackupStepTrait>,
+    pub object_cache: Option<ObjectCache>,
 }
 
 pub fn maybe_block_in_place<T>(f: impl FnOnce() -> T) -> T {
@@ -151,7 +153,10 @@ impl PackContext {
         )
     }
 
-    pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+    pub fn create_from_config(
+        config: &PackConfig,
+        object_cache: Option<ObjectCache>,
+    ) -> Result<Self> {
         let dfs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
         let hnd = dfs.get_runtime().handle();
 
@@ -213,6 +218,7 @@ impl PackContext {
             _temp_dir,
             restore_conf,
             reporter: Arc::new(NoopReporter),
+            object_cache,
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
     }
@@ -254,7 +260,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: env.offline,
-            object_cache: None,
+            object_cache: env.object_cache,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 
