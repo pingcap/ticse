@@ -712,7 +712,7 @@ fn delta_scanner_filter_pessimistic_locks() {
         .get_snap_access(region_id)
         .unwrap();
     // Scan the range covering all keys
-    let mut upper_raw = k3.clone();
+    let mut upper_raw = k2.clone();
     tidb_query_common::util::convert_to_prefix_next(&mut upper_raw);
 
     for filter_ts in [true, false] {
@@ -769,7 +769,7 @@ fn delta_scanner_filter_lock_type_locks() {
         .get_snap_access(region_id)
         .unwrap();
     // Scan the range covering all keys
-    let mut upper_raw = k4.clone();
+    let mut upper_raw = k3.clone();
     tidb_query_common::util::convert_to_prefix_next(&mut upper_raw);
 
     for filter_ts in [true, false] {
