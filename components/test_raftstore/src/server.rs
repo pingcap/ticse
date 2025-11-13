@@ -465,6 +465,7 @@ impl ServerCluster {
             &server_cfg.value().clone(),
             cop_read_pool.handle(),
             concurrency_manager.clone(),
+            None,
             res_tag_factory,
             quota_limiter,
             None,

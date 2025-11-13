@@ -912,6 +912,7 @@ where
                 &server_config.value(),
                 cop_read_pool_handle,
                 self.concurrency_manager.clone(),
+                Some(self.region_info_accessor.clone()),
                 resource_tag_factory,
                 Arc::clone(&self.quota_limiter),
                 None,

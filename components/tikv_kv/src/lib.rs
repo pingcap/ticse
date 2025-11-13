@@ -52,10 +52,7 @@ use kvproto::{
     raft_cmdpb,
 };
 use pd_client::BucketMeta;
-use raftstore::{
-    store::{PessimisticLockPair, TxnExt},
-    SeekRegionCallback,
-};
+use raftstore::store::{PessimisticLockPair, TxnExt};
 use thiserror::Error;
 use tikv_util::{deadline::Deadline, escape, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
 use tracker::with_tls_tracker;
@@ -484,12 +481,6 @@ pub trait Engine: Send + Clone + 'static {
 
     fn get_kvengine(&self) -> Option<kvengine::Engine> {
         None
-    }
-    /// seek the regions from the specified key
-    /// The argument `from` should be the comparable format, you should use
-    /// `Key::from_raw` encode the raw key.
-    fn seek_region(&self, _from: &[u8], _callback: SeekRegionCallback) -> Result<()> {
-        Err(box_err!("not supported"))
     }
 }
 

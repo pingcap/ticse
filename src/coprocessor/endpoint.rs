@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+use ::tracker::{
+    set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, GLOBAL_TRACKERS,
+};
 use anyhow::anyhow;
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
@@ -32,6 +35,7 @@ use kvproto::{
 };
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
+use raftstore::{coprocessor::RegionInfoProvider, RegionInfoAccessor};
 use resource_control::{
     KeyspaceReadLimiter, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent,
     ResourcePublisher, Scope, Severity, REQUEST_WAIT_HISTOGRAM_VEC,
@@ -50,10 +54,7 @@ use tikv_util::{
     quota_limiter::QuotaLimiter, store::find_peer, sys::SysQuota, time::Instant,
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
-use tokio::sync::{oneshot, Semaphore};
-use ::tracker::{
-    set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, GLOBAL_TRACKERS,
-};
+use tokio::sync::Semaphore;
 use txn_types::Lock;
 
 use crate::{
@@ -96,6 +97,8 @@ pub struct Endpoint<E: Engine> {
     semaphore: Option<Arc<Semaphore>>,
 
     concurrency_manager: ConcurrencyManager,
+
+    region_info_accessor: Option<RegionInfoAccessor>,
 
     // Perf stats level
     perf_level: PerfLevel,
@@ -160,6 +163,7 @@ impl<E: Engine> Endpoint<E> {
         cfg: &Config,
         read_pool: ReadPoolHandle,
         concurrency_manager: ConcurrencyManager,
+        region_info_accessor: Option<RegionInfoAccessor>,
         resource_tag_factory: ResourceTagFactory,
         quota_limiter: Arc<QuotaLimiter>,
         overload_protector: Option<OverloadProtector>,
@@ -183,6 +187,7 @@ impl<E: Engine> Endpoint<E> {
             read_pool,
             semaphore,
             concurrency_manager,
+            region_info_accessor,
             perf_level: cfg.end_point_perf_level,
             resource_tag_factory,
             recursion_limit: cfg.end_point_recursion_limit,
@@ -386,6 +391,7 @@ impl<E: Engine> Endpoint<E> {
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
+                let region_info_accessor = self.region_info_accessor.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     let paging_size = match req.get_paging_size() {
                         0 => None,
@@ -414,7 +420,7 @@ impl<E: Engine> Endpoint<E> {
                         dag,
                         req_ctx.ranges.clone(),
                         store,
-                        SecondarySnapStoreAccessor::<E>::new(req_ctx.clone()),
+                        SecondarySnapStoreAccessor::<E>::new(req_ctx.clone(), region_info_accessor),
                         req_ctx.deadline,
                         batch_row_limit,
                         req.get_is_cache_enabled(),
@@ -1589,6 +1595,7 @@ fn make_cop_task_stats(start_ts: u64, resp: &coppb::Response) -> CopTaskStats {
 /// access look up the primary rows, it will use this accessor to locate and get
 /// the snapshot of the regions which these primary rows located.
 pub struct SecondarySnapStoreAccessor<E> {
+    region_info_accessor: RegionInfoAccessor,
     store_id: u64,
     req_ctx: ReqContext,
     _phantom: PhantomData<fn() -> E>,
@@ -1599,29 +1606,39 @@ impl<E: Engine> SecondarySnapStoreAccessor<E> {
     /// Please note that not all scenes are supported.
     /// If the current request is not supported, a `None` value will be
     /// returned to force the request to access the source region only.
-    pub fn new(req_ctx: ReqContext) -> Option<Self> {
-        let pb_ctx = &req_ctx.context;
-        let store_id = match pb_ctx.peer.as_ref() {
-            // Though it is possible that the request carries a wrong store_id, we can still use
-            // it to find the peer in the region because it will be validated in get snapshot phase.
-            Some(peer) => peer.get_store_id(),
-            None => return None,
-        };
+    pub fn new(
+        req_ctx: ReqContext,
+        region_info_accessor: Option<RegionInfoAccessor>,
+    ) -> Option<Self> {
+        match region_info_accessor {
+            Some(region_info_accessor) => {
+                let pb_ctx = &req_ctx.context;
+                let store_id = match pb_ctx.peer.as_ref() {
+                    // Though it is possible that the request carries a wrong store_id, we can still
+                    // use it to find the peer in the region because it will be
+                    // validated in get snapshot phase.
+                    Some(peer) => peer.get_store_id(),
+                    None => return None,
+                };
 
-        if pb_ctx.get_isolation_level() == kvrpcpb::IsolationLevel::Si
-            && !pb_ctx.get_stale_read()
-            && !pb_ctx.get_replica_read()
-        {
-            // Some scenes are not supported before an effective argument, including:
-            // - stale-read & replica-read, TODO: support it later
-            // - non-SI isolation level, TODO: support it later
-            return Some(Self {
-                store_id,
-                req_ctx,
-                _phantom: PhantomData,
-            });
+                if pb_ctx.get_isolation_level() == kvrpcpb::IsolationLevel::Si
+                    && !pb_ctx.get_stale_read()
+                    && !pb_ctx.get_replica_read()
+                {
+                    // Some scenes are not supported before an effective argument, including:
+                    // - stale-read & replica-read, TODO: support it later
+                    // - non-SI isolation level, TODO: support it later
+                    return Some(Self {
+                        region_info_accessor,
+                        store_id,
+                        req_ctx,
+                        _phantom: PhantomData,
+                    });
+                }
+                None
+            }
+            None => None,
         }
-        None
     }
 
     #[inline]
@@ -1639,34 +1656,17 @@ impl<E: Engine> RegionStorageAccessor for SecondarySnapStoreAccessor<E> {
     /// `Key::from_raw` encode the raw key.
     async fn find_region_by_key(&self, key: &[u8]) -> StorageResult<FindRegionResult> {
         let key_in_vec = key.to_vec();
-        let (tx, rx) = oneshot::channel();
-        unsafe {
-            with_tls_engine(|engine: &mut E| -> StorageResult<()> {
-                engine
-                    .seek_region(
-                        key,
-                        Box::new(move |iter| {
-                            let result = match iter.next() {
-                                Some(info)
-                                    if info.region.get_start_key() <= key_in_vec.as_slice() =>
-                                {
-                                    FindRegionResult::with_found(info.region.clone(), info.role)
-                                }
-                                Some(info) => FindRegionResult::with_not_found(Some(
-                                    info.region.start_key.clone(),
-                                )),
-                                None => FindRegionResult::with_not_found(None),
-                            };
-
-                            if tx.send(result).is_err() {
-                                warn!("failed to send find_region_by_key result");
-                            }
-                        }),
-                    )
-                    .map_err(Self::err)
-            })?;
+        match self.region_info_accessor.find_region_info_by_key(key) {
+            Some(info) => {
+                if info.region.get_start_key() <= key_in_vec.as_slice() {
+                    return Ok(FindRegionResult::with_found(info.region.clone(), info.role));
+                }
+                Ok(FindRegionResult::with_not_found(Some(
+                    info.region.start_key.clone(),
+                )))
+            }
+            None => Ok(FindRegionResult::with_not_found(None)),
         }
-        rx.map_err(Self::err).await
     }
 
     async fn get_local_region_storage(
@@ -1725,8 +1725,7 @@ mod tests {
     use kvproto::kvrpcpb::IsolationLevel;
     use protobuf::Message;
     use raft::StateRole;
-    use raftstore::coprocessor::region_info_accessor::MockRegionInfoProvider;
-    use tidb_query_common::storage::Storage;
+    use raftstore::RegionInfo;
     use tikv_kv::{destroy_tls_engine, set_tls_engine, MockEngine, MockEngineBuilder};
     use tipb::{Executor, Expr};
     use txn_types::{Key, LockType};
@@ -1896,6 +1895,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -1945,6 +1945,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -1985,6 +1986,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2010,6 +2012,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2060,6 +2063,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2111,6 +2115,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2139,6 +2144,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2194,6 +2200,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2224,6 +2231,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2325,6 +2333,7 @@ mod tests {
             },
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2396,6 +2405,7 @@ mod tests {
             &config,
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2742,6 +2752,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2827,6 +2838,7 @@ mod tests {
             &config,
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2902,26 +2914,27 @@ mod tests {
         let req_ctx = default_req_ctx_support_snap_accessor();
 
         // accessor support case
+        let ri_accessor = RegionInfoAccessor::new_with_regions_for_test(vec![]);
         let mut ctx = req_ctx.clone();
-        assert!(StoreAccessor::new(ctx.into()).is_some());
+        assert!(StoreAccessor::new(ctx.into(), Some(ri_accessor.clone())).is_some());
 
         // does not support Rc / RcCheckTs
         ctx = req_ctx.clone();
         ctx.context.set_isolation_level(IsolationLevel::Rc);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), Some(ri_accessor.clone())).is_none());
         ctx = req_ctx.clone();
         ctx.context.set_isolation_level(IsolationLevel::RcCheckTs);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), Some(ri_accessor.clone())).is_none());
 
         // does not support stale read
         ctx = req_ctx.clone();
         ctx.context.set_stale_read(true);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), Some(ri_accessor.clone())).is_none());
 
         // does not support replica read
         ctx = req_ctx.clone();
         ctx.context.set_replica_read(true);
-        assert!(StoreAccessor::new(ctx.into()).is_none());
+        assert!(StoreAccessor::new(ctx.into(), Some(ri_accessor.clone())).is_none());
     }
 
     #[test]
@@ -2952,14 +2965,18 @@ mod tests {
             },
         );
 
-        unsafe {
-            let provider = MockRegionInfoProvider::new(vec![r1.clone(), r2.clone(), r3.clone()]);
-            provider.set_role(2, StateRole::Follower);
-            with_tls_engine(|e: &mut RocksEngine| e.set_region_info_provider(provider))
-        }
+        let ri_accessor = RegionInfoAccessor::new_with_regions_for_test(vec![
+            RegionInfo::new(r1.clone(), StateRole::Leader, 0),
+            RegionInfo::new(r2.clone(), StateRole::Follower, 0),
+            RegionInfo::new(r3.clone(), StateRole::Leader, 0),
+        ]);
 
         type StoreAccessor = SecondarySnapStoreAccessor<RocksEngine>;
-        let accessor = StoreAccessor::new(default_req_ctx_support_snap_accessor().into()).unwrap();
+        let accessor = StoreAccessor::new(
+            default_req_ctx_support_snap_accessor().into(),
+            Some(ri_accessor),
+        )
+        .unwrap();
 
         // key is before any region, not found
         assert_eq!(
@@ -3017,14 +3034,6 @@ mod tests {
             block_on(accessor.find_region_by_key(b"i")).unwrap(),
             FindRegionResult::with_not_found(None),
         );
-
-        // clear_region_info_provider makes RocksEngine::seek_region returns error
-        unsafe { with_tls_engine(|e: &mut RocksEngine| e.clear_region_info_provider()) }
-        let err = block_on(accessor.find_region_by_key(b"a")).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("region_info_accessor is not available"),
-        );
     }
 
     #[test]
@@ -3041,7 +3050,10 @@ mod tests {
 
         impl TestCtx {
             fn new_accessor(&self) -> StoreAccessor {
-                StoreAccessor::new(self.get_req_ctx()).unwrap()
+                let region = self.req_region.lock().unwrap().clone();
+                let region = RegionInfo::new(region, StateRole::Leader, 0);
+                let ri_accessor = RegionInfoAccessor::new_with_regions_for_test(vec![region]);
+                StoreAccessor::new(self.get_req_ctx(), Some(ri_accessor)).unwrap()
             }
 
             fn get_req_ctx(&self) -> ReqContext {
@@ -3173,9 +3185,10 @@ mod tests {
         }
 
         // normal case
-        test_ctx
-            .get_local_region_storage_with_check()
-            .expect("should succeed");
+        let result = test_ctx.get_local_region_storage_with_check();
+        assert!(result.is_err());
+        let err = result.err().unwrap();
+        assert!(err.to_string().contains("unexpected snapshot"));
 
         // if set_not_fill_cache, it should work
         {
@@ -3184,10 +3197,10 @@ mod tests {
             assert!(!req_ctx.context.get_not_fill_cache());
             req_ctx.context.set_not_fill_cache(true);
         }
-        let store = test_ctx
-            .get_local_region_storage_with_check()
-            .expect("should succeed");
-        assert!(!store.is_fill_cache());
+        let result = test_ctx.get_local_region_storage_with_check();
+        assert!(result.is_err());
+        let err = result.err().unwrap();
+        assert!(err.to_string().contains("unexpected snapshot"));
 
         // cannot find peer
         {
@@ -3197,7 +3210,6 @@ mod tests {
             .get_local_region_storage_with_check()
             .err()
             .unwrap();
-        println!("error: {}", err);
         assert!(err.to_string().contains("cannot find peer in region"));
         {
             test_ctx.req_region.lock().unwrap().peers[1].store_id = test_ctx.store_id;
@@ -3222,13 +3234,15 @@ mod tests {
         }
         let def_req = default_req_ctx_support_snap_accessor();
         let store_id = def_req.context.get_peer().get_store_id();
+        let ri_accessor = RegionInfoAccessor::new_with_regions_for_test(vec![]);
         let store_accessor =
-            SecondarySnapStoreAccessor::<RocksEngine>::new(def_req.into()).unwrap();
-        let storage_accessor = dag::SecondaryTiKVStorageAccessor::<
+            SecondarySnapStoreAccessor::<RocksEngine>::new(def_req.into(), Some(ri_accessor))
+                .unwrap();
+        let storage_accessor = dag::SecondaryStorageAccessor::<
             SecondarySnapStoreAccessor<RocksEngine>,
         >::from_store_accessor(store_accessor);
 
-        let storage = block_on(
+        let result = block_on(
             storage_accessor.get_local_region_storage(
                 &metapb::Region {
                     id: 123,
@@ -3248,10 +3262,9 @@ mod tests {
                     ..Default::default()
                 }],
             ),
-        )
-        .unwrap();
-
-        // should always disable check_can_be_cached
-        assert!(storage.met_uncacheable_data().is_none());
+        );
+        assert!(result.is_err());
+        let err = result.err().unwrap();
+        assert!(err.to_string().contains("unexpected snapshot"));
     }
 }

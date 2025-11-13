@@ -103,18 +103,18 @@ where
 
 /// Wraps the internal accessor to provide the accessor for the secondary
 /// TikvStorage.
-pub struct SecondaryTiKVStorageAccessor<R> {
+pub struct SecondaryStorageAccessor<R> {
     store_accessor: R,
 }
 
-impl<R> SecondaryTiKVStorageAccessor<R> {
+impl<R> SecondaryStorageAccessor<R> {
     pub fn from_store_accessor(store_accessor: R) -> Self {
-        SecondaryTiKVStorageAccessor { store_accessor }
+        Self { store_accessor }
     }
 }
 
 #[async_trait]
-impl<R> RegionStorageAccessor for SecondaryTiKVStorageAccessor<R>
+impl<R> RegionStorageAccessor for SecondaryStorageAccessor<R>
 where
     R: RegionStorageAccessor<Storage: Store>,
 {
@@ -162,7 +162,7 @@ impl BatchDagHandler {
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
         let secondary_storage_accessor =
-            secondary_storage_accessor.map(SecondaryTiKVStorageAccessor::from_store_accessor);
+            secondary_storage_accessor.map(SecondaryStorageAccessor::from_store_accessor);
         Ok(Self {
             runner: tidb_query_executors::runner::BatchExecutorsRunner::from_request::<_, F>(
                 req,

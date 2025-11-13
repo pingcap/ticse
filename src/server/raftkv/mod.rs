@@ -48,7 +48,7 @@ use raftstore::{
         self, Callback as StoreCallback, RaftCmdExtraOpts, ReadIndexContext, ReadResponse,
         RegionSnapshot, StoreMsg, WriteResponse,
     },
-    RegionInfoAccessor, SeekRegionCallback,
+    RegionInfoAccessor,
 };
 use thiserror::Error;
 use tikv_kv::{write_modifies, OnAppliedCb, SecondaryRegionOverride, WriteEvent};
@@ -691,12 +691,6 @@ where
                 // Warn and ignore it.
                 warn!("unsafe destroy range: failed sending ClearRegionSizeInRange"; "err" => ?e);
             });
-    }
-
-    fn seek_region(&self, from: &[u8], callback: SeekRegionCallback) -> kv::Result<()> {
-        self.region_info_accessor
-            .seek_region(from, callback)
-            .map_err(|e| kv::ErrorInner::Other(box_err!("{:?}", e)).into())
     }
 }
 
