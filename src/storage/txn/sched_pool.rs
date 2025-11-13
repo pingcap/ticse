@@ -51,6 +51,7 @@ pub enum SchedPool {
     },
     Tokio {
         runtime: Arc<tokio::runtime::Runtime>,
+        task_monitor: tokio_metrics::TaskMonitor,
     },
 }
 
@@ -128,8 +129,37 @@ impl SchedPool {
             .enable_all()
             .build()
             .unwrap();
+
+        // Create TaskMonitor for schedule wait time metrics
+        // TODO: Consider using separate TaskMonitors for different task types
+        // (e.g., Get, Scan, Prewrite, Commit) for finer-grained debugging.
+        // See tokio-metrics best practices: distinct monitors per task kind.
+        let task_monitor = tokio_metrics::TaskMonitor::new();
+
+        // Spawn background task to collect and export metrics
+        let metrics_task_monitor = task_monitor.clone();
+        runtime.spawn(async move {
+            use std::time::Duration;
+            let mut intervals = metrics_task_monitor.intervals();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(metrics) = intervals.next() {
+                    SCHED_TOKIO_POOL_MEAN_FIRST_POLL_DELAY
+                        .set(metrics.mean_first_poll_delay().as_secs_f64());
+                    SCHED_TOKIO_POOL_FIRST_POLL_COUNT.inc_by(metrics.first_poll_count);
+                    SCHED_TOKIO_POOL_MEAN_IDLE_DURATION
+                        .set(metrics.mean_idle_duration().as_secs_f64());
+                    SCHED_TOKIO_POOL_MEAN_SCHEDULED_DURATION
+                        .set(metrics.mean_scheduled_duration().as_secs_f64());
+                    SCHED_TOKIO_POOL_MEAN_POLL_DURATION
+                        .set(metrics.mean_poll_duration().as_secs_f64());
+                }
+            }
+        });
+
         SchedPool::Tokio {
             runtime: Arc::new(runtime),
+            task_monitor,
         }
     }
 
@@ -141,8 +171,13 @@ impl SchedPool {
             SchedPool::Yatp { pool } => {
                 pool.spawn(future).unwrap();
             }
-            SchedPool::Tokio { runtime } => {
-                runtime.spawn(future);
+            SchedPool::Tokio {
+                runtime,
+                task_monitor,
+            } => {
+                // Instrument with tokio-metrics to track schedule wait time
+                let instrumented = task_monitor.instrument(future);
+                runtime.spawn(instrumented);
             }
         }
     }
