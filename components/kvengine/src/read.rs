@@ -2159,28 +2159,26 @@ impl CloudColumnarReaders {
         let Some(rx) = self.result_rx.as_ref() else {
             return Ok(0);
         };
-        loop {
-            match rx.recv() {
-                Ok(ReadResult::Block(block)) => {
-                    let read_count = block.read_count;
-                    self.current_block = Some(block);
-                    return Ok(read_count);
-                }
-                Ok(ReadResult::Finished) => {
-                    self.finished = true;
-                    self.current_block = None;
-                    return Ok(0);
-                }
-                Ok(ReadResult::Error(err)) => {
-                    self.finished = true;
-                    self.current_block = None;
-                    return Err(err);
-                }
-                Err(_) => {
-                    self.finished = true;
-                    self.current_block = None;
-                    return Ok(0);
-                }
+        match rx.recv() {
+            Ok(ReadResult::Block(block)) => {
+                let read_count = block.read_count;
+                self.current_block = Some(block);
+                Ok(read_count)
+            }
+            Ok(ReadResult::Finished) => {
+                self.finished = true;
+                self.current_block = None;
+                Ok(0)
+            }
+            Ok(ReadResult::Error(err)) => {
+                self.finished = true;
+                self.current_block = None;
+                Err(err)
+            }
+            Err(_) => {
+                self.finished = true;
+                self.current_block = None;
+                Ok(0)
             }
         }
     }
