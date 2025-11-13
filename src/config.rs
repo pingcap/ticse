@@ -2214,35 +2214,30 @@ impl Default for CoprReadPoolConfig {
     }
 }
 
-fn default_scheduler_use_tokio() -> bool {
-    true
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ReadPoolConfig {
+    #[online_config(skip)]
+    pub use_separated_scheduler_pool: bool,
+    #[online_config(skip)]
+    pub scheduler_use_tokio: bool,
     #[online_config(submodule)]
     pub unified: UnifiedReadPoolConfig,
     #[online_config(skip)]
     pub storage: StorageReadPoolConfig,
     #[online_config(skip)]
     pub coprocessor: CoprReadPoolConfig,
-    #[online_config(skip)]
-    pub use_separated_scheduler_pool: bool,
-    #[online_config(skip)]
-    #[serde(default = "default_scheduler_use_tokio")]
-    pub scheduler_use_tokio: bool,
 }
 
 impl Default for ReadPoolConfig {
     fn default() -> Self {
         ReadPoolConfig {
+            use_separated_scheduler_pool: false,
+            scheduler_use_tokio: true,
             unified: UnifiedReadPoolConfig::default(),
             storage: StorageReadPoolConfig::default(),
             coprocessor: CoprReadPoolConfig::default(),
-            use_separated_scheduler_pool: false,
-            scheduler_use_tokio: true,
         }
     }
 }
