@@ -1,6 +1,6 @@
 name: Backport with GitHub Models
 on:
-  push:
+  pull_request:
     branches:
       - connor/pick
   contents: write
