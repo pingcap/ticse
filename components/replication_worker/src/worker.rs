@@ -2169,7 +2169,7 @@ impl ReplicationWorker {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
 
-        let last_update_ms = self.last_update_ts().physical();
+        let last_update_physical = self.last_update_ts().physical();
         if let Some(stats) = &self.resolved_ts_stats {
             CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
                 .with_label_values(&["resolved"])
@@ -2180,15 +2180,15 @@ impl ReplicationWorker {
             if !stats.min_ts.is_zero() {
                 CDC_MIN_RESOLVED_TS_REGION.set(stats.min_ts_region_id as i64);
                 CDC_MIN_RESOLVED_TS.set(stats.min_ts.physical() as i64);
-                let lag = last_update_ms.saturating_sub(stats.min_ts.physical());
+                let lag = last_update_physical.saturating_sub(stats.min_ts.physical());
                 CDC_MIN_RESOLVED_TS_LAG.set(lag as i64);
                 let lag_in_secs = lag as f64 / 1000.0;
                 CDC_RESOLVED_TS_GAP_HISTOGRAM.observe(lag_in_secs);
             }
         }
 
-        REP_SYNC_WAL_TS.set(last_update_ms as i64);
-        let lag = TimeStamp::physical_now().saturating_sub(last_update_ms);
+        REP_SYNC_WAL_TS.set(last_update_physical as i64);
+        let lag = TimeStamp::physical_now().saturating_sub(last_update_physical);
         REP_SYNC_WAL_TS_LAG.set(lag as i64);
         let lag_in_secs = lag as f64 / 1000.0;
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
