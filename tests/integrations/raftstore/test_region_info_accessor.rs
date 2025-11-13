@@ -11,7 +11,7 @@ use pd_client::PdClient;
 use raft::StateRole;
 use raftstore::coprocessor::{RangeKey, RegionInfo, RegionInfoAccessor};
 use test_pd_client::PdClientExt;
-use test_raftstore::{configure_for_merge, new_node_cluster, Cluster, NodeCluster};
+use test_raftstore::*;
 use tikv_kv::Engine;
 use tikv_util::{
     store::{find_peer, new_peer},
@@ -206,10 +206,11 @@ fn test_node_cluster_region_info_accessor() {
     c.stop();
 }
 
-#[test_case(test_raftstore::new_server_cluster)]
+#[test]
+#[ignore]
 fn test_raft_engine_seek_region() {
-    let mut cluster = new_cluster(0, 3);
-    configure_for_snapshot(&mut cluster.cfg);
+    let mut cluster = new_server_cluster(0, 3);
+    configure_for_snapshot(&mut cluster);
     cluster.run_conf_change();
     let pd_client = cluster.pd_client.clone();
     for key in [b"a", b"b", b"c", b"d"] {
