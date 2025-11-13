@@ -1262,7 +1262,7 @@ pub mod v1x {
         sync::Arc,
     };
 
-    use chrono::{DateTime, DurationRound, NaiveDateTime, SubsecRound, Utc};
+    use chrono::{DateTime, DurationRound, NaiveDateTime, Utc};
     use futures::{stream::FuturesUnordered, TryStreamExt};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
