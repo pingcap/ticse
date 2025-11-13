@@ -1,0 +1,46 @@
+name: Backport with GitHub Models
+on:
+  push:
+    branches:
+      - connor/pick
+  contents: write
+  pull-requests: write
+  models: read           # enable GitHub Models
+jobs:
+  decide_and_backport:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect PR info
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request
+            const files = await github.paginate(
+              github.rest.pulls.listFiles,
+              { owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100 }
+            )
+            core.setOutput('title', pr.title)
+            core.setOutput('body', pr.body || '')
+            core.setOutput('files', files.map(f => `${f.filename} (+${f.additions}/-${f.deletions})`).join('\n'))
+
+      - name: LLM decide targets
+        id: ai
+        uses: actions/ai-inference@v1
+        with:
+          model: openai/gpt-4o-mini
+          system-prompt: |
+            你是 cherry-pick 守门员：对于 bug 和小优化提升的 PR 来决定 pick
+            只输出一行： YES 或 NO
+          prompt: |
+            Title: ${{ steps.pr.outputs.title }}
+            Body:  ${{ steps.pr.outputs.body }}
+            Files:
+            ${{ steps.pr.outputs.files }}
+
+      - name: Backport
+        if: steps.ai.outputs.response == 'YES'
+        uses: korthout/backport-action@v3
+        with:
+          target_branches: connor/pick-test
