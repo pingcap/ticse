@@ -133,10 +133,8 @@ impl SchedulerPool {
         match self {
             SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
             SchedulerPool::Separated(pool) => {
-                // SchedPool doesn't have backpressure like ReadPoolHandle,
-                // so we just spawn and return Ok.
-                pool.spawn(future);
-                Ok(())
+                // Propagate spawn errors (e.g., pool queue full)
+                pool.spawn(future).map_err(ReadPoolError::from)
             }
         }
     }
