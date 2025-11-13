@@ -60,7 +60,9 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
-    delegate::{InitAlive, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey},
+    delegate::{
+        InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
+    },
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
@@ -790,23 +792,16 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request_id: RequestId,
         snap_access: SnapAccess,
-        init_id: u64,
+        init_id: InitId,
     ) {
         let tag = snap_access.get_tag();
         let region_id = snap_access.get_id();
-
-        let Some(conn) = self.conns.get(&conn_id) else {
-            info!("{} handle_resume_result: conn is closed, skip", tag;
-                "conn" => ?conn_id, "request" => %request_id);
-            return;
-        };
-        let sink = conn.get_sink().clone();
 
         let Some(request_info) =
             self.mut_blocked_request_info(region_id, conn_id, request_id, init_id)
         else {
             info!("{} handle_resume_register: ignore stale resume", tag;
-                "conn" => ?conn_id, "request" => %request_id, "init_id" => init_id);
+                "conn" => ?conn_id, "request" => %request_id, "init_id" => ?init_id);
             return;
         };
 
@@ -825,9 +820,7 @@ impl ReplicationWorker {
             snap_access,
             init_id,
             init_alive,
-            self.incr_scan_concurrency_kb.clone(),
             self.tx.clone(),
-            sink,
         );
         debug!("{} cdc register: resume register spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
         self.runtime
@@ -839,7 +832,7 @@ impl ReplicationWorker {
         event: Event,
         conn_id: ConnId,
         initialized: bool,
-        init_id: u64,
+        init_id: InitId,
     ) -> cdc::Result<()> {
         let request_id: RequestId = event.get_request_id().into();
         let region_id = event.get_region_id();
@@ -858,7 +851,7 @@ impl ReplicationWorker {
         if !request_info.state.is_initializing_with_id(init_id) {
             info!("{} handle_register_result: ignore stale result", tag;
                 "conn" => ?conn_id, "request" => %request_id,
-                "init_id" => init_id, "current" => ?request_info.state);
+                "init_id" => ?init_id, "current" => ?request_info.state);
             return Ok(());
         }
         let Some(conn) = self.conns.get(&conn_id) else {
@@ -1103,6 +1096,7 @@ impl ReplicationWorker {
 
         let merged_store_id = self.merged_store_id();
         info!("send_resolved_ts"; "last_update_time" => self.last_update_ts, "store" => merged_store_id);
+
         self.resolved_regions.clear();
         let mut resume_registers: HashMap<u64 /* region_id */, Vec<RequestKey>> =
             HashMap::default();
@@ -1190,7 +1184,6 @@ impl ReplicationWorker {
         }
 
         self.try_resume_registers(resume_registers);
-
         self.resolved_ts_stats = Some(stats);
         Ok(())
     }
@@ -2170,7 +2163,7 @@ impl ReplicationWorker {
         region_id: u64,
         conn_id: ConnId,
         request_id: RequestId,
-        init_id: u64,
+        init_id: InitId,
     ) -> Option<&mut RequestInfo> {
         let delegate = self.region_delegates.get_mut(&region_id)?;
         delegate.mut_blocked_request(conn_id, request_id, init_id)
@@ -2187,8 +2180,7 @@ struct RegisterHandler {
     checkpoint_ts: u64,
     event_rows: Vec<EventRow>,
     initialized: bool,
-    init_id: u64,
-    init_alive: InitAlive,
+    init_id: InitId,
 }
 
 impl RegisterHandler {
@@ -2196,8 +2188,8 @@ impl RegisterHandler {
         conn_id: ConnId,
         request: &ChangeDataRequest,
         snap_access: SnapAccess,
-        init_id: u64,
-        init_alive: InitAlive,
+        init_id: InitId,
+        _init_alive: InitAlive,
         sender: Sender<CdcMsg>,
     ) -> Self {
         let keyspace_id = snap_access.get_keyspace_id();
@@ -2215,7 +2207,6 @@ impl RegisterHandler {
             event_rows: vec![],
             initialized: false,
             init_id,
-            init_alive,
         }
     }
 
