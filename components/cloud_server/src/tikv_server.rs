@@ -772,9 +772,9 @@ impl TikvServer {
         let storage_read_pool_handle = unified_read_pool.handle();
 
         // Build scheduler pool based on configuration
-        let scheduler_pool = if self.config.readpool.use_separated_scheduler_pool {
+        let scheduler_pool = if self.config.storage.use_separated_scheduler_pool {
             // Separated mode: build dedicated scheduler pool
-            let pool = if self.config.readpool.scheduler_use_tokio {
+            let pool = if self.config.storage.scheduler_use_tokio {
                 tikv::storage::txn::sched_pool::SchedPool::new_tokio(
                     engines.engine.clone(),
                     self.config.storage.scheduler_worker_pool_size,
