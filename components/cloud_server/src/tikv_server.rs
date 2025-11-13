@@ -777,7 +777,7 @@ impl TikvServer {
                     engines.engine.clone(),
                     self.config.storage.scheduler_worker_pool_size,
                     self.pd_client.feature_gate().clone(),
-                    "scheduler-tokio-pool",
+                    "sched-tokio-pool",
                 )
             } else {
                 tikv::storage::txn::sched_pool::SchedPool::new_yatp(
@@ -785,7 +785,7 @@ impl TikvServer {
                     self.config.storage.scheduler_worker_pool_size,
                     flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
-                    "scheduler-yatp-pool",
+                    "sched-yatp-pool",
                 )
             };
             tikv::storage::txn::SchedulerPool::Separated(pool)
