@@ -17,7 +17,7 @@ use prometheus::local::*;
 use raftstore::store::WriteStats;
 use tikv_util::{
     sys::{thread::ThreadBuildWrapper, SysQuota},
-    yatp_pool::{FuturePool, PoolTicker, YatpPoolBuilder},
+    yatp_pool::{self, FuturePool, PoolTicker, YatpPoolBuilder},
 };
 
 use crate::storage::{
@@ -131,9 +131,6 @@ impl SchedPool {
             .unwrap();
 
         // Create TaskMonitor for schedule wait time metrics
-        // TODO: Consider using separate TaskMonitors for different task types
-        // (e.g., Get, Scan, Prewrite, Commit) for finer-grained debugging.
-        // See tokio-metrics best practices: distinct monitors per task kind.
         let task_monitor = tokio_metrics::TaskMonitor::new();
 
         // Spawn background task to collect and export metrics
@@ -163,14 +160,15 @@ impl SchedPool {
         }
     }
 
-    pub fn spawn<F>(&self, future: F)
+    pub fn spawn<F>(&self, future: F) -> Result<(), yatp_pool::Full>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        // TODO: queue depth based backpressure
+        // We want consistent behavior as the merged pool.
+        // We rely solely on the running_write_bytes based backpressure.
         match self {
-            SchedPool::Yatp { pool } => {
-                pool.spawn(future).unwrap();
-            }
+            SchedPool::Yatp { pool } => pool.spawn(future),
             SchedPool::Tokio {
                 runtime,
                 task_monitor,
@@ -178,6 +176,7 @@ impl SchedPool {
                 // Instrument with tokio-metrics to track schedule wait time
                 let instrumented = task_monitor.instrument(future);
                 runtime.spawn(instrumented);
+                Ok(())
             }
         }
     }
