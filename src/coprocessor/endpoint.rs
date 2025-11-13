@@ -3058,7 +3058,7 @@ mod tests {
 
             fn get_local_region_storage_with_check(
                 &self,
-            ) -> StorageResult<SnapshotStore<<MockEngine as Engine>::Snap>> {
+            ) -> StorageResult<CloudStore<<MockEngine as Engine>::Snap>> {
                 let accessor = &self.new_accessor();
                 assert!(!self.called.load(atomic::Ordering::SeqCst));
                 let result = block_on(
@@ -3071,11 +3071,9 @@ mod tests {
                     assert!(called);
                     let req_ctx = self.get_req_ctx();
                     let pb_ctx = &req_ctx.context;
-                    assert_eq!(store.get_start_ts(), req_ctx.txn_start_ts);
-                    assert_eq!(store.get_isolation_level(), pb_ctx.isolation_level);
+                    assert_eq!(store.get_start_ts(), req_ctx.txn_start_ts.into_inner());
                     assert_eq!(store.is_fill_cache(), !pb_ctx.get_not_fill_cache());
                     assert_eq!(store.get_by_pass_locks(), req_ctx.bypass_locks);
-                    assert_eq!(store.get_access_locks(), req_ctx.access_locks);
                     // check_has_newer_ts_data should always be false to avoid caching the cop
                     // response
                     assert!(!store.is_check_has_newer_ts_data());
@@ -3167,8 +3165,6 @@ mod tests {
                     // leader read because leader read does not need to check keys locks.
                     assert!(!test_ctx.get_req_ranges().is_empty());
                     assert_eq!(snap_ctx.key_ranges.len(), 0);
-                    // not allowed in flashback
-                    assert!(!snap_ctx.allowed_in_flashback);
                 })
                 .build(),
         );
@@ -3206,15 +3202,6 @@ mod tests {
         {
             test_ctx.req_region.lock().unwrap().peers[1].store_id = test_ctx.store_id;
         }
-
-        // always not allow in flashback
-        {
-            test_ctx.req_ctx.lock().unwrap().allowed_in_flashback = true;
-        }
-        test_ctx
-            // snap_ctx.allowed_in_flashback will be validated in pre_async_snapshot func
-            .get_local_region_storage_with_check()
-            .expect("should succeed");
 
         // should return error when engine returns error
         unsafe {

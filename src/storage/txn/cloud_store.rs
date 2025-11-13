@@ -254,6 +254,21 @@ impl<S: Snapshot> CloudStore<S> {
         )
         .await
     }
+
+    #[cfg(test)]
+    pub fn get_start_ts(&self) -> u64 {
+        self.start_ts
+    }
+
+    #[cfg(test)]
+    pub fn get_by_pass_locks(&self) -> TsSet {
+        self.bypass_locks.clone()
+    }
+
+    #[cfg(test)]
+    pub fn is_fill_cache(&self) -> bool {
+        self.fill_cache
+    }
 }
 
 pub fn check_locks(

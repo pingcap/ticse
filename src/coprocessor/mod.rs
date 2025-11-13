@@ -155,7 +155,7 @@ pub struct ReqContextInner {
 impl ReqContextInner {
     #[inline]
     pub fn new(
-        context: kvrpcpb::Context,
+        context: kvrpcpb::Context, // Must be immutable. It's also used by remote cop.
         ranges: Vec<coppb::KeyRange>,
         max_handle_duration: Duration,
         peer: Option<String>,
@@ -383,7 +383,6 @@ mod tests {
         let txn_start_ts = TimeStamp::new(9898);
         let cache_match_version = Some(42);
         let perf_level = PerfLevel::EnableCount;
-        let allow_in_flashback = true;
 
         let mut inner = ReqContextInner::new(
             pb_ctx.clone(),
