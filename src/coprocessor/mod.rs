@@ -155,7 +155,7 @@ pub struct ReqContextInner {
 impl ReqContextInner {
     #[inline]
     pub fn new(
-        mut context: kvrpcpb::Context,
+        context: kvrpcpb::Context,
         ranges: Vec<coppb::KeyRange>,
         max_handle_duration: Duration,
         peer: Option<String>,

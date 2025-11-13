@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    fmt::Display,
     future::Future,
     iter::FromIterator,
     marker::PhantomData,
@@ -13,9 +14,6 @@ use std::{
     time::Duration,
 };
 
-use ::tracker::{
-    set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, GLOBAL_TRACKERS,
-};
 use anyhow::anyhow;
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
@@ -52,7 +50,10 @@ use tikv_util::{
     quota_limiter::QuotaLimiter, store::find_peer, sys::SysQuota, time::Instant,
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
+use ::tracker::{
+    set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, GLOBAL_TRACKERS,
+};
 use txn_types::Lock;
 
 use crate::{
@@ -531,7 +532,7 @@ impl<E: Engine> Endpoint<E> {
         Ok(ParseCopRequestResult {
             req_tag,
             req_ctx,
-            handler_builder,
+            handler_builder: builder,
         })
     }
 
@@ -577,12 +578,12 @@ impl<E: Engine> Endpoint<E> {
     pub fn async_snapshot_for_extra(
         engine: &mut E,
         req_ctx: &ReqContext,
-        extra: ExtraRegionOverride,
+        extra: SecondaryRegionOverride,
     ) -> impl std::future::Future<Output = Result<E::Snap>> {
         let snap_ctx = SnapContext {
             pb_ctx: &req_ctx.context,
             start_ts: Some(req_ctx.txn_start_ts),
-            extra_region_override: Some(extra),
+            secondary_region_override: Some(extra),
             ..Default::default()
         };
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
@@ -703,7 +704,7 @@ impl<E: Engine> Endpoint<E> {
         let processed_size = storage_stats.processed_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
-        if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.take() {
+        if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
                     lazy_remote_pattern,
@@ -770,7 +771,7 @@ impl<E: Engine> Endpoint<E> {
             .resource_tag_factory
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
         // box the tracker so that moving it is cheap.
-        let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
+        let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
 
         let remote_ctx = self.remote_ctx.clone();
         let (resource_enabled, resource_dry_run, resource_debug) = self
@@ -800,7 +801,7 @@ impl<E: Engine> Endpoint<E> {
                 Self::handle_unary_request_impl(
                     self.semaphore.clone(),
                     tracker,
-                    handler_builder,
+                    r.handler_builder,
                     remote_ctx,
                     resource_publisher,
                     keyspace_read_limiter,
@@ -1111,7 +1112,6 @@ impl<E: Engine> Endpoint<E> {
             ranges.push(kv_range)
         }
         let req_ctx = ReqContext::new(
-            ReqTag::select,
             req.take_context(),
             key_ranges,
             self.max_handle_duration,
@@ -1203,12 +1203,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     } else {
         None
     };
-    let mut req_ctx: ReqContext;
+    let req_ctx: ReqContext;
     let mut handler = match req.get_tp() {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
             box_try!(dag.merge_from_bytes(&data));
-            let mut table_scan = false;
+            let table_scan;
             let mut is_desc_scan = false;
             if let Some(scan) = dag.get_executors().iter().next() {
                 table_scan = scan.get_tp() == ExecType::TypeTableScan;
@@ -1221,25 +1221,22 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = dag.get_start_ts_fallback();
             }
-            let tag = if table_scan {
-                ReqTag::select
-            } else {
-                ReqTag::index
+            req_ctx = {
+                let mut inner = ReqContextInner::new(
+                    context,
+                    ranges,
+                    max_handle_duration,
+                    peer,
+                    Some(is_desc_scan),
+                    start_ts.into(),
+                    cache_match_version,
+                    PerfLevel::Uninitialized,
+                    None,
+                );
+                // FIXME: Fix the `Locked` error of async commit.
+                inner.bypass_locks = TsSet::All;
+                inner.into()
             };
-            req_ctx = ReqContext::new(
-                tag,
-                context,
-                ranges,
-                max_handle_duration,
-                peer,
-                Some(is_desc_scan),
-                start_ts.into(),
-                cache_match_version,
-                PerfLevel::Uninitialized,
-                None,
-            );
-            // FIXME: Fix the `Locked` error of async commit.
-            req_ctx.bypass_locks = TsSet::All;
 
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
@@ -1256,6 +1253,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 dag,
                 req_ctx.ranges.clone(),
                 store,
+                tidb_query_common::storage::StubAccessor::none(),
                 req_ctx.deadline,
                 64,
                 req.get_is_cache_enabled(),
@@ -1280,14 +1278,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = analyze.get_start_ts_fallback();
             }
-            let tag = match analyze.get_tp() {
-                AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => ReqTag::analyze_index,
-                AnalyzeType::TypeColumn | AnalyzeType::TypeMixed => ReqTag::analyze_table,
-                AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
-                AnalyzeType::TypeSampleIndex => unimplemented!(),
-            };
             req_ctx = ReqContext::new(
-                tag,
                 context,
                 ranges,
                 max_handle_duration,
@@ -1320,17 +1311,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 box_try!(checksum.merge_from(&mut input));
                 checksum
             };
-            let table_scan = checksum.get_scan_on() == ChecksumScanOn::Table;
             if start_ts == 0 {
                 start_ts = checksum.get_start_ts_fallback();
             }
-            let tag = if table_scan {
-                ReqTag::checksum_table
-            } else {
-                ReqTag::checksum_index
-            };
             req_ctx = ReqContext::new(
-                tag,
                 context,
                 ranges,
                 max_handle_duration,
@@ -1701,9 +1685,8 @@ impl<E: Engine> RegionStorageAccessor for SecondarySnapStoreAccessor<E> {
             }
         };
 
-        let pb_ctx = &self.req_ctx.context;
         let start_ts = self.req_ctx.txn_start_ts;
-        let extra_region_override = ExtraRegionOverride {
+        let extra = SecondaryRegionOverride {
             region_id: region.get_id(),
             region_epoch: region.get_region_epoch().clone(),
             peer,
@@ -1713,7 +1696,7 @@ impl<E: Engine> RegionStorageAccessor for SecondarySnapStoreAccessor<E> {
         };
         let snapshot = unsafe {
             with_tls_engine(|engine: &mut E| {
-                Endpoint::async_snapshot_for_extra(engine, &self.req_ctx, extra_region_override)
+                Endpoint::async_snapshot_for_extra(engine, &self.req_ctx, extra)
             })
         }
         .await?;

@@ -44,7 +44,7 @@ where
     quota_limiter: Arc<QuotaLimiter>,
 }
 
-impl<R, S, F> DagHandlerBuilder<R, S>
+impl<R, S> DagHandlerBuilder<R, S>
 where
     R: RegionStorageAccessor<Storage = S>,
     S: Store + 'static,

@@ -574,7 +574,7 @@ where
         let begin_instant = Instant::now_coarse();
         let (cb, f) = paired_must_called_future_callback(drop_snapshot_callback);
 
-        let mut header = new_request_header(ctx.pb_ctx);
+        let mut header = new_request_header(ctx.pb_ctx, ctx.secondary_region_override.as_ref());
         let mut flags = 0;
         if ctx.pb_ctx.get_stale_read() && ctx.start_ts.map_or(true, |ts| !ts.is_zero()) {
             let mut data = [0u8; 8];
@@ -694,12 +694,9 @@ where
     }
 
     fn seek_region(&self, from: &[u8], callback: SeekRegionCallback) -> kv::Result<()> {
-        match self.region_info_accessor {
-            Some(ref accessor) => accessor
-                .seek_region(from, callback)
-                .map_err(|e| box_err!(e)),
-            None => Err(box_err!("region_info_accessor is not available")),
-        }
+        self.region_info_accessor
+            .seek_region(from, callback)
+            .map_err(|e| kv::ErrorInner::Other(box_err!("{:?}", e)).into())
     }
 }
 

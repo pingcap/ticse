@@ -117,6 +117,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     fn get_read_ts(&self) -> u64 {
         self.start_ts
     }
+
+    #[inline]
+    fn is_check_has_newer_ts_data(&self) -> bool {
+        false
+    }
 }
 
 impl<S: Snapshot> CloudStore<S> {
