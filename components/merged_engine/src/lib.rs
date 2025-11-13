@@ -321,7 +321,7 @@ pub struct MergedEngine {
     preprocessors: HashMap<u64, Preprocessor>,
     appliers: HashMap<u64, Applier>,
     delay_destroy_regions: HashSet<u64 /* region_id */>,
-    merge_source_regions: HashMap<u64 /* region_id */, MergeState>,
+    pending_merge_states: HashMap<u64 /* source_region_id */, MergeState>,
     peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
     router: RaftRouter,
@@ -368,7 +368,7 @@ impl MergedEngine {
                 &manifest.uncommitted_entries
             ))
         };
-        let mut merge_source_regions = HashMap::default();
+        let mut pending_merge_states = HashMap::default();
         let mut preprocessors = HashMap::default();
         for (region_id, _) in raft.get_region_peer_map() {
             if region_id == 0 || tombstone_regions.contains(&region_id) {
@@ -386,7 +386,7 @@ impl MergedEngine {
                 continue;
             };
             if let Some(merge_state) = processor.pending_merge_state() {
-                merge_source_regions.insert(region_id, merge_state.clone());
+                pending_merge_states.insert(region_id, merge_state.clone());
             }
             preprocessors.insert(region_id, processor);
         }
@@ -430,7 +430,7 @@ impl MergedEngine {
             preprocessors,
             appliers: HashMap::default(),
             delay_destroy_regions,
-            merge_source_regions,
+            pending_merge_states,
             _store_receiver: store_receiver,
             peer_receiver,
             router,
@@ -1319,7 +1319,7 @@ impl MergedEngine {
                     updated_region,
                     admin,
                     log_index,
-                    &mut self.merge_source_regions,
+                    &mut self.pending_merge_states,
                 ) {
                     SyncRegionResult::Finished => {}
                     SyncRegionResult::Postponed => {
@@ -1342,7 +1342,7 @@ impl MergedEngine {
                     admin,
                     log_index,
                     &preprocessor_ref,
-                    &mut self.merge_source_regions,
+                    &mut self.pending_merge_states,
                 );
             }
             preprocessor_ref
@@ -1445,13 +1445,13 @@ impl MergedEngine {
         updated_region: u64,
         admin: &AdminRequest,
         log_index: u64,
-        merge_source_regions: &mut HashMap<u64 /* region_id */, MergeState>,
+        pending_merge_states: &mut HashMap<u64 /* source_region_id */, MergeState>,
     ) -> SyncRegionResult {
         if admin.has_commit_merge() {
             let commit_merge = admin.get_commit_merge();
             let source = commit_merge.get_source();
             let source_ready = if let HashMapEntry::Occupied(e) =
-                merge_source_regions.entry(source.id)
+                pending_merge_states.entry(source.id)
             {
                 let merge_state = e.get();
                 let matched = merge_state.get_target().id == updated_region
@@ -1484,12 +1484,12 @@ impl MergedEngine {
         admin: &AdminRequest,
         log_index: u64,
         preprocessor_ref: &PreprocessRef<'_>,
-        merge_source_regions: &mut HashMap<u64 /* region_id */, MergeState>,
+        pending_merge_states: &mut HashMap<u64 /* source_region_id */, MergeState>,
     ) {
         if admin.has_prepare_merge() {
             if let Some(merge_state) = preprocessor_ref.pending_merge_state.as_ref() {
                 debug!("{} sync_region: prepare merge at {}", tag, log_index; "merge_state" => ?merge_state);
-                merge_source_regions.insert(updated_region, merge_state.clone());
+                pending_merge_states.insert(updated_region, merge_state.clone());
             } else {
                 // Prepare merge is denied. Ref: `preprocess_prepare_merge`.
                 debug!("{} sync_region: skip prepare merge at {}", tag, log_index);
@@ -1501,7 +1501,7 @@ impl MergedEngine {
                 warn!("{} sync_region: skip rollback merge at {}", tag, log_index; "merge_state" => ?merge_state);
                 debug_assert!(false);
             } else {
-                let origin = merge_source_regions.remove(&updated_region);
+                let origin = pending_merge_states.remove(&updated_region);
                 debug!("{} sync_region: rollback merge at {}", tag, log_index; "merge_state" => ?origin);
                 debug_assert!(origin.is_some());
             }
@@ -1619,7 +1619,7 @@ impl MergedEngine {
             self.appliers.remove(&region_id);
             self.kv.remove_shard(region_id);
             self.preprocessors.remove(&region_id);
-            self.merge_source_regions.remove(&region_id);
+            self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             progress.truncated_index = TruncatedIndex {
                 truncated_index: TRUNCATE_ALL_INDEX,
