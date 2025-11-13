@@ -333,6 +333,142 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
 }
 
 #[tokio::test]
+async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
+    let lp = lp_key(3, 2);
+
+    let (_guard, file) = build_packed_file(|builder| {
+        builder.start_lp(3, true, &lp)?;
+        builder.add_pk_int(10, 100, false)?;
+        builder.add_pk_int(10, 95, false)?;
+        builder.add_pk_int(10, 80, false)?;
+        builder.add_pk_int(10, 75, false)?;
+        builder.add_pk_int(10, 70, false)?;
+        builder.add_pk_int(20, 90, false)?;
+        builder.add_pk_int(20, 83, false)?;
+        builder.add_pk_int(20, 60, false)?;
+        let index = build_tantivy_index(&[
+            "pk10v100", "pk10v95", "pk10v80", "pk10v75", "pk10v70", "pk20v90", "pk20v83", "pk20v60",
+        ])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+        Ok(())
+    })
+    .await?;
+
+    let outputs = merge_fts_l0_l1(&[file], PackedFileMergeOpt::default(), 85).await?;
+    assert_eq!(outputs.len(), 1);
+
+    let (bytes, _props) = &outputs[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = lp.as_int_lp().unwrap();
+
+    assert_eq!(lp.props().get_n_pk(), 5);
+    assert_eq!(index_doc_count(lp.tantivy_index_data())?, 5);
+
+    let mut iter = lp.pk_iter()?;
+    let mut entries = Vec::new();
+    while let Some((pk, version, delete_mark)) = iter.next().await? {
+        entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
+    }
+    assert_eq!(
+        entries,
+        vec![
+            (10, 100, false),
+            (10, 95, false),
+            (10, 80, false),
+            (20, 90, false),
+            (20, 83, false),
+        ]
+    );
+
+    assert_eq!(
+        search_doc_ids(lp.tantivy_index_data(), "pk10v100")?,
+        vec![0]
+    );
+    assert_eq!(search_doc_ids(lp.tantivy_index_data(), "pk10v95")?, vec![1]);
+    assert_eq!(search_doc_ids(lp.tantivy_index_data(), "pk10v80")?, vec![2]);
+    assert!(search_doc_ids(lp.tantivy_index_data(), "pk10v75")?.is_empty());
+    assert!(search_doc_ids(lp.tantivy_index_data(), "pk10v70")?.is_empty());
+    assert_eq!(search_doc_ids(lp.tantivy_index_data(), "pk20v90")?, vec![3]);
+    assert_eq!(search_doc_ids(lp.tantivy_index_data(), "pk20v83")?, vec![4]);
+    assert!(search_doc_ids(lp.tantivy_index_data(), "pk20v60")?.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
+    let lp = lp_key(3, 3);
+
+    let (_guard, file) = build_packed_file(|builder| {
+        builder.start_lp(3, true, &lp)?;
+        builder.add_pk_int(10, 100, false)?;
+        builder.add_pk_int(10, 95, false)?;
+        builder.add_pk_int(10, 80, true)?;
+        builder.add_pk_int(10, 75, false)?;
+        builder.add_pk_int(10, 70, false)?;
+        builder.add_pk_int(20, 90, false)?;
+        builder.add_pk_int(20, 82, false)?;
+        builder.add_pk_int(20, 70, false)?;
+        let index = build_tantivy_index(&[
+            "pk10v100",
+            "pk10v95",
+            "pk10deleted80",
+            "pk10v75",
+            "pk10v70",
+            "pk20v90",
+            "pk20v82",
+            "pk20v70",
+        ])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+        Ok(())
+    })
+    .await?;
+
+    let outputs = merge_fts_l0_l1(&[file], PackedFileMergeOpt::default(), 85).await?;
+    assert_eq!(outputs.len(), 1);
+
+    let (bytes, _props) = &outputs[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = lp.as_int_lp().unwrap();
+
+    assert_eq!(lp.props().get_n_pk(), 4);
+    assert_eq!(index_doc_count(lp.tantivy_index_data())?, 4);
+
+    let mut iter = lp.pk_iter()?;
+    let mut entries = Vec::new();
+    while let Some((pk, version, delete_mark)) = iter.next().await? {
+        entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
+    }
+    assert_eq!(
+        entries,
+        vec![
+            (10, 100, false),
+            (10, 95, false),
+            (20, 90, false),
+            (20, 82, false),
+        ]
+    );
+
+    assert_eq!(
+        search_doc_ids(lp.tantivy_index_data(), "pk10v100")?,
+        vec![0]
+    );
+    assert_eq!(search_doc_ids(lp.tantivy_index_data(), "pk10v95")?, vec![1]);
+    assert!(search_doc_ids(lp.tantivy_index_data(), "pk10deleted80")?.is_empty());
+    assert!(search_doc_ids(lp.tantivy_index_data(), "pk10v75")?.is_empty());
+    assert!(search_doc_ids(lp.tantivy_index_data(), "pk10v70")?.is_empty());
+    assert_eq!(search_doc_ids(lp.tantivy_index_data(), "pk20v90")?, vec![2]);
+    assert_eq!(search_doc_ids(lp.tantivy_index_data(), "pk20v82")?, vec![3]);
+    assert!(search_doc_ids(lp.tantivy_index_data(), "pk20v70")?.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
     let lp = lp_key(4, 1);
 

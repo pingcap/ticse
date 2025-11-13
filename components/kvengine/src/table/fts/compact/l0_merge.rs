@@ -349,17 +349,30 @@ where
     // Note: Each LP only contains one Tantivy index, and each Tantivy index only
     // contains one Tantivy segment.
 
+    // safe_ts cleaning rule:
+    // For the first version < safe_ts, it should be kept if not deleted.
+    // For the remaining versions < safe_ts, they should be pruned.
+    // If the first version < safe_ts is deleted, all should be pruned.
+    enum TailState {
+        NeedLowerVersion,
+        PruneRemaining,
+    }
+
+    // The two fields below are used for pruning versions < safe_ts.
+    let mut current_pk: Option<Bytes> = None;
+    let mut tail_state = TailState::NeedLowerVersion;
+
     let mut doc_mapping = Vec::new();
     let mut alive_bitsets: Vec<Option<tantivy::common::BitSet>> = vec![None; lp_len];
     let mut heap: BinaryHeap<Reverse<PkHeapItem>> = BinaryHeap::new();
 
     // Initialize heap with first item from each iterator
     for (ord, iter) in lp_iters.iter_mut().enumerate() {
-        if let Some((pk_encoded, version, delete_mark)) = iter.next().await? {
+        if let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
             heap.push(Reverse(PkHeapItem {
                 pk_encoded,
                 version,
-                is_deleted: delete_mark != 0,
+                is_deleted: is_deleted != 0,
                 addr: tantivy::DocAddress {
                     segment_ord: ord as u32,
                     doc_id: 0,
@@ -371,11 +384,19 @@ where
     // K-way merge using BinaryHeap
     while let Some(item) = heap.pop() {
         let PkHeapItem {
+            pk_encoded,
             version,
             is_deleted,
             addr,
-            ..
         } = item.0;
+
+        if current_pk
+            .as_ref()
+            .map_or(true, |pk| pk.as_ref() != pk_encoded.as_ref())
+        {
+            current_pk = Some(pk_encoded.clone());
+            tail_state = TailState::NeedLowerVersion;
+        }
 
         let seg_idx = addr.segment_ord as usize;
         let max_doc = lp_n_docs[seg_idx];
@@ -388,21 +409,34 @@ where
             );
         }
 
-        if is_deleted && version < safe_ts {
+        let mut keep_doc = true;
+        if version < safe_ts {
+            match tail_state {
+                TailState::NeedLowerVersion => {
+                    tail_state = TailState::PruneRemaining;
+                    keep_doc = !is_deleted;
+                }
+                TailState::PruneRemaining => {
+                    keep_doc = false;
+                }
+            }
+        }
+
+        if keep_doc {
+            doc_mapping.push(addr);
+        } else {
             let bitset = alive_bitsets[seg_idx]
                 .get_or_insert_with(|| tantivy::common::BitSet::with_max_value_and_full(max_doc));
             bitset.remove(addr.doc_id);
-        } else {
-            doc_mapping.push(addr);
         }
 
-        if let Some((next_pk_encoded, next_version, delete_mark)) =
+        if let Some((next_pk_encoded, next_version, is_deleted)) =
             lp_iters[addr.segment_ord as usize].next().await?
         {
             let next_item = PkHeapItem {
                 pk_encoded: next_pk_encoded,
                 version: next_version,
-                is_deleted: delete_mark != 0,
+                is_deleted: is_deleted != 0,
                 addr: tantivy::DocAddress {
                     segment_ord: addr.segment_ord,
                     doc_id: addr.doc_id + 1,
