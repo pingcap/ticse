@@ -14,7 +14,7 @@ use crate::{slab::TrackerToken, Tracker, GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN}
 
 thread_local! {
     static TLS_TRACKER_TOKEN: Cell<TrackerToken> = Cell::new(INVALID_TRACKER_TOKEN);
-    static TLS_TRACE_CTX: Cell<TraceContext> = Cell::new(TraceContext::new(&[], 0));
+    static TLS_TRACE_CTX: Cell<TraceContext> = Cell::new(TraceContext::from_proto(&[], 0));
 }
 
 pub fn set_tls_tracker_token(token: TrackerToken) {
@@ -86,7 +86,7 @@ impl<F: Future> Future for TrackedFuture<F> {
         let res = this.future.poll(cx);
 
         TLS_TRACKER_TOKEN.with(|c| c.set(INVALID_TRACKER_TOKEN));
-        TLS_TRACE_CTX.with(|c| c.set(TraceContext::new(&[], 0)));
+        TLS_TRACE_CTX.with(|c| c.set(TraceContext::from_proto(&[], 0)));
 
         res
     }

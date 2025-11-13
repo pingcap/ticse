@@ -409,7 +409,7 @@ impl Engine for RaftKv {
             let txn_info_logs = logger::txn_info_logging_enabled();
             let proposed_cb = if WriteEvent::subscribed_proposed(subscribed) {
                 let trace_ctx =
-                    TraceContext::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
+                    TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
                 let tx = tx.clone();
                 Some(Box::new(move || {
                     set_tls_trace_ctx(trace_ctx);
@@ -425,7 +425,7 @@ impl Engine for RaftKv {
                     "region_id" => region_id, "tracker" => ?tracker
                 );
                 let trace_ctx =
-                    TraceContext::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
+                    TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
                 Some(Box::new(move || {
                     set_tls_trace_ctx(trace_ctx);
                     txn_debug!(trace_event::types::Category::WriteDetails,
@@ -438,7 +438,7 @@ impl Engine for RaftKv {
             };
             let committed_cb = if WriteEvent::subscribed_committed(subscribed) {
                 let trace_ctx =
-                    TraceContext::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
+                    TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
                 let tx = tx.clone();
                 Some(Box::new(move || {
                     set_tls_trace_ctx(trace_ctx);
@@ -450,7 +450,7 @@ impl Engine for RaftKv {
                 }) as store::ExtCallback)
             } else if txn_info_logs {
                 let trace_ctx =
-                    TraceContext::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
+                    TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
                 txn_debug!(trace_event::types::Category::WriteDetails,
                     "RaftKv::async_write committed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker
@@ -470,7 +470,7 @@ impl Engine for RaftKv {
                 "RaftKv::async_write applied_cb created";
                 "region_id" => region_id, "tracker" => ?tracker
             );
-            let trace_ctx = TraceContext::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
+            let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
             let applied_cb = must_call(
                 Box::new(move |resp: WriteResponse| {
                     set_tls_trace_ctx(trace_ctx);

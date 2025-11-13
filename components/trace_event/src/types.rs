@@ -25,7 +25,10 @@ pub struct TraceContext {
 }
 
 impl TraceContext {
-    pub fn new(trace_id: &[u8], control_flags: u64) -> TraceContext {
+    /// Creates a `TraceContext` from fields from protobuf.
+    /// An empty `trace_id` is considered as not set. In this case, `control_flags` will also be
+    /// considered not set, and will be set to default regardless of the given value.
+    pub fn from_proto(trace_id: &[u8], control_flags: u64) -> TraceContext {
         if !trace_id.is_empty() {
             TraceContext {
                 trace_id: Some(trace_id.into()),
@@ -44,13 +47,13 @@ impl TraceContext {
         self.control_flags
     }
 
-    /// Checks if the event contains the flag indicating that it needs to be
+    /// Checks if the trace context contains the flag indicating that it needs to be
     /// output immediately.
     pub fn immediate_log_enabled(&self) -> bool {
         self.control_flags.contains(ControlFlags::IMMEDIATE_LOG)
     }
 
-    /// Checks if the event contains the flag that indicates the event needs to
+    /// Checks if the trace context contains the flag that indicates the event needs to
     /// be recorded.
     pub fn category_enabled(&self, category: Category) -> bool {
         self.control_flags.contains(category.flag_bit())
@@ -68,6 +71,7 @@ impl Value for TraceId {
     }
 }
 
+/// Represents the category of an event.
 #[derive(Debug, Clone, Copy)]
 pub enum Category {
     ReqResp,
@@ -76,6 +80,7 @@ pub enum Category {
 }
 
 impl Category {
+    /// Get the control flag for enabling the category.
     pub fn flag_bit(self) -> ControlFlags {
         match self {
             Category::ReqResp => ControlFlags::ENABLE_CATEGORY_REQ_RESP,
@@ -85,6 +90,7 @@ impl Category {
     }
 }
 
+/// Represents a log field in an event. Lazy-evaluation is allowed.
 #[derive(Clone)]
 pub struct EventField {
     name: &'static str,
@@ -92,6 +98,8 @@ pub struct EventField {
 }
 
 impl EventField {
+    /// Create an `EventField` with the given name and a closure generating the string for the value.
+    /// The closure will be evaluated lazily when the value string is needed.
     pub fn new(name: &'static str, value_fn: impl FnOnce() -> String + 'static) -> Self {
         EventField {
             name,
@@ -99,6 +107,7 @@ impl EventField {
         }
     }
 
+    /// Create an `EventField` with the given name and value in string.
     pub fn new_with_string(name: &'static str, value: String) -> Self {
         EventField {
             name,
@@ -191,30 +200,30 @@ mod tests {
     #[test]
     fn test_trace_ctx_control_flags() {
         // Test default behavior: empty trace context enables only ReqResp
-        let t = TraceContext::new(b"", 0);
+        let t = TraceContext::from_proto(b"", 0);
         assert!(!t.immediate_log_enabled());
         assert!(t.category_enabled(Category::ReqResp));
         assert!(!t.category_enabled(Category::WriteDetails));
         assert!(!t.category_enabled(Category::ReadDetails));
 
         // Non-empty context with flag=0 disables all category.
-        let t = TraceContext::new(b"a", 0);
+        let t = TraceContext::from_proto(b"a", 0);
         assert!(!t.immediate_log_enabled());
         assert!(!t.category_enabled(Category::ReqResp));
         assert!(!t.category_enabled(Category::WriteDetails));
         assert!(!t.category_enabled(Category::ReadDetails));
 
         // Test immediate_log flag.
-        let t = TraceContext::new(b"a", ControlFlags::IMMEDIATE_LOG.bits());
+        let t = TraceContext::from_proto(b"a", ControlFlags::IMMEDIATE_LOG.bits());
         assert!(t.immediate_log_enabled());
-        let t = TraceContext::new(
+        let t = TraceContext::from_proto(
             b"a",
             (ControlFlags::IMMEDIATE_LOG | ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS).bits(),
         );
         assert!(t.immediate_log_enabled());
 
         // Test category flags.
-        let t = TraceContext::new(
+        let t = TraceContext::from_proto(
             b"a",
             (ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS
                 | ControlFlags::ENABLE_CATEGORY_READ_DETAILS)
@@ -242,7 +251,7 @@ mod tests {
     #[test]
     fn test_flags_in_event() {
         let create_mock_event = |category: Category, flags: u64| Event {
-            trace_ctx: TraceContext::new(b"a", flags),
+            trace_ctx: TraceContext::from_proto(b"a", flags),
             category,
             name: "event1",
             time: SystemTime::now(),

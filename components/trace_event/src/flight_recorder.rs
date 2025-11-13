@@ -188,7 +188,7 @@ mod tests {
             buffer.resize(buffer.len() + 16, 0);
             BigEndian::write_u64(&mut buffer[1..9], ts);
             BigEndian::write_u64(&mut buffer[9..17], rnd);
-            TraceContext::new(&buffer, 0)
+            TraceContext::from_proto(&buffer, 0)
         };
 
         let make_event = |trace_ctx, category, name| Event {
