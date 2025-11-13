@@ -741,6 +741,14 @@ impl EPackedFileLp {
         }
     }
 
+    /// Returns the serialized size of this LogicalPartition entry in bytes.
+    pub fn serialized_size(&self) -> usize {
+        match self {
+            EPackedFileLp::Int(lp) => lp.serialized_size(),
+            EPackedFileLp::Common(lp) => lp.serialized_size(),
+        }
+    }
+
     /// Creates a new PackedFileEntryDataAccessor from the given entry data.
     /// PackedFileEntryDataAccessor is too large so it is wrapped in a Box.
     fn new(mut entry_data: Bytes, source_guard: FileMmapGuard) -> Result<EPackedFileLp> {
@@ -901,6 +909,12 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         &self.0.props
     }
 
+    /// Returns the serialized size of this LogicalPartition entry in bytes.
+    #[inline]
+    pub fn serialized_size(&self) -> usize {
+        self.0._entry_data.len()
+    }
+
     /// Returns the version at the given primary key index.
     #[inline]
     pub fn version_at(&self, i: usize) -> u64 {
@@ -910,7 +924,7 @@ impl<Pk: PkType> PackedFileLp<Pk> {
 
     /// Returns the delete mark at the given primary key index.
     #[inline]
-    pub fn delete_mark_at(&self, i: usize) -> u8 {
+    pub fn is_deleted_at(&self, i: usize) -> u8 {
         // This is safe, because we copy the reference into a value
         self.0.unsafe_delete_marks[i]
     }

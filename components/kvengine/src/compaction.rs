@@ -5956,34 +5956,41 @@ async fn fts_l0_compact(
         packed_files.push(packed);
     }
 
+    let existing_l2_lp_keys = HashSet::new();
     let merge_outputs = merge_fts_l0_l1(
         packed_files.as_slice(),
         PackedFileMergeOpt::default(),
         ctx.req.safe_ts,
+        &existing_l2_lp_keys,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
 
-    if merge_outputs.is_empty() {
+    if merge_outputs.l1_files.is_empty() && merge_outputs.l2_files.is_empty() {
         return Ok(ret);
+    }
+    if !merge_outputs.l2_files.is_empty() {
+        return Err(box_err!(
+            "L0+L1 -> L2 promotion is not yet wired into compaction"
+        ));
     }
 
     let dfs_opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsPackedFile);
 
-    for (bytes, mut summary) in merge_outputs {
+    for mut f in merge_outputs.l1_files.into_iter() {
         let file_id = id_allocator.alloc_id().await;
 
-        ctx.dfs.create(file_id, bytes.clone(), dfs_opts).await?;
+        ctx.dfs.create(file_id, f.data.clone(), dfs_opts).await?;
 
         let mut file_pb = pb::FtsL1Info::new();
         file_pb.set_id(file_id);
-        file_pb.set_meta_offset(summary.meta_offset);
-        file_pb.set_smallest(summary.props.take_smallest_key());
-        file_pb.set_biggest(summary.props.take_largest_key());
-        file_pb.set_smallest_lp_key(summary.props.take_smallest_lp_key());
-        file_pb.set_largest_lp_key(summary.props.take_largest_lp_key());
+        file_pb.set_meta_offset(f.summary.meta_offset);
+        file_pb.set_smallest(f.summary.props.take_smallest_key());
+        file_pb.set_biggest(f.summary.props.take_largest_key());
+        file_pb.set_smallest_lp_key(f.summary.props.take_smallest_lp_key());
+        file_pb.set_largest_lp_key(f.summary.props.take_largest_lp_key());
         ret.mut_l1_add_files().push(file_pb);
     }
 

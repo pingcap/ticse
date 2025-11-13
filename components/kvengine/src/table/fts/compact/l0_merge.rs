@@ -2,15 +2,19 @@
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashSet},
     io::Cursor,
 };
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
+use clara_fts::MergedFileFromDirectory;
 
 use crate::table::fts::{
-    iter::{EncodedPkAt, OrderedPkIterator, PkReader},
+    dedicated_file::{
+        DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
+    },
+    iter::{CommonPk, EncodedPkAt, OrderedPkIterator, PkReader},
     packed_file::{
         EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
         PackedFileBuilderOptions, PackedFileLp,
@@ -23,33 +27,43 @@ pub struct PackedFileMergeOpt {
     /// Maximum size for a single output PackedFile.
     /// When an output file exceeds this size, a new file will be started
     /// (after completing the current logical partition).
-    pub max_packed_file_size: u64,
+    pub pack_file_max_size: u64,
 
     /// Options for building output PackedFiles.
     /// Controls compression, block size, and other file-level settings.
-    pub build_opt: PackedFileBuilderOptions,
+    pub pack_opt: PackedFileBuilderOptions,
+
+    /// Options for building DedicatedFiles when emitting L2 outputs.
+    pub ded_opt: DedicatedFileBuilderOptions,
+
+    /// The minimum size for a L2 logical partition.
+    /// When a logical partition's total size exceeds this threshold, it will be
+    /// promoted to L2 during the merge.
+    pub l2_lp_min_size: u64,
 }
 
 impl Default for PackedFileMergeOpt {
     fn default() -> Self {
         Self {
-            // Default to 96 MB as suggested in the design
-            max_packed_file_size: 96 * 1024 * 1024,
-            build_opt: PackedFileBuilderOptions::default(),
+            pack_file_max_size: 96 * 1024 * 1024,
+            pack_opt: PackedFileBuilderOptions::default(),
+            ded_opt: DedicatedFileBuilderOptions::default(),
+            l2_lp_min_size: 64 * 1024 * 1024,
         }
     }
 }
 
-/// Merges FTS L0 and L1 PackedFiles into new non-overlapping FTS L1
-/// PackedFiles.
-///
-/// Returns serialized PackedFile data together with their property blocks.
+/// Merges FTS L0 and L1 PackedFiles into new L1/L2 outputs.
 pub async fn merge_fts_l0_l1(
-    source_files: &[PackedFile<()>],
+    source_files: &[PackedFile<()>], // L0 and L1 PackedFiles
     options: PackedFileMergeOpt,
-    safe_ts: u64,
-) -> Result<Vec<(Bytes, PackedFileBuildSummary)>> {
-    /// Item for LP-level min-heap, ordered by LP key.
+    safe_ts: u64, // For removing tombstones
+    existing_l2_lp_keys: &HashSet<Vec<u8>>,
+) -> Result<MergeOutputs> {
+    if source_files.is_empty() {
+        return Ok(MergeOutputs::default());
+    }
+
     struct HeapItem {
         lp: EPackedFileLp,
         src_idx: usize, // Which PackedFile does this LP come from
@@ -71,13 +85,17 @@ pub async fn merge_fts_l0_l1(
         }
     }
 
-    if source_files.is_empty() {
-        return Ok(Vec::new());
+    #[derive(Clone, Copy)]
+    enum LpTargetLevel {
+        L1,
+        L2,
     }
 
     let PackedFileMergeOpt {
-        max_packed_file_size,
-        build_opt,
+        pack_file_max_size,
+        pack_opt,
+        ded_opt,
+        l2_lp_min_size,
     } = options;
 
     // Initialize LP iterators for all source files
@@ -94,13 +112,11 @@ pub async fn merge_fts_l0_l1(
         }
     }
 
-    // Output file tracking
-    let mut finished_files = Vec::new();
-    let mut current_buffer = Vec::new();
-    let mut current_builder = PackedFileBuilder::new(Cursor::new(&mut current_buffer), build_opt);
-    let mut lp_count = 0;
+    let mut outputs = MergeOutputs::default();
 
-    let mut lps_to_merge = Vec::with_capacity(10);
+    let mut l1_buffer = Vec::new();
+    let mut l1_builder = PackedFileBuilder::new(Cursor::new(&mut l1_buffer), pack_opt);
+    let mut lps_to_merge = Vec::with_capacity(8);
 
     // Main merge loop
     while let Some(Reverse(item)) = lp_heap.peek() {
@@ -124,164 +140,105 @@ pub async fn merge_fts_l0_l1(
             }
         }
 
-        // Merge PKs for this LP key
-        if !merge_lps(&mut current_builder, &lps_to_merge, safe_ts).await? {
+        if lps_to_merge.is_empty() {
             continue;
         }
-        lp_count += 1;
 
-        // Check if we should start a new file
-        // We check after finishing the LP to ensure we split at LP boundaries
-        if current_builder.written_size() > max_packed_file_size {
-            let summary = current_builder.finish()?;
-            if summary.props.total_keys == 0 {
-                bail!("Unexpected empty PackedFile generated during merge");
-            }
-            if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
-                bail!("Unexpected empty smallest/largest row key in the props");
-            }
-            if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
-                bail!("Unexpected empty smallest/largest LP key in the props");
-            }
-            let bytes = Bytes::from(std::mem::take(&mut current_buffer));
-            finished_files.push((bytes, summary));
+        check_lps_can_merge(&lps_to_merge)?;
 
-            current_builder = PackedFileBuilder::new(Cursor::new(&mut current_buffer), build_opt);
-            lp_count = 0;
+        let lp_total_size: usize = lps_to_merge.iter().map(|lp| lp.serialized_size()).sum();
+        let target_level = if existing_l2_lp_keys.contains(this_lp_key.as_ref())
+            || lp_total_size as u64 >= l2_lp_min_size
+        {
+            LpTargetLevel::L2
+        } else {
+            LpTargetLevel::L1
+        };
+
+        let lp_n_docs: Vec<u32> = lps_to_merge
+            .iter()
+            .map(|lp| lp.props().get_n_pk())
+            .collect();
+        let merge_mapping = match &lps_to_merge[0] {
+            EPackedFileLp::Int(_) => {
+                let mut iters = Vec::with_capacity(lps_to_merge.len());
+                for lp in &lps_to_merge {
+                    iters.push(lp.as_int_lp()?.pk_iter()?);
+                }
+                compute_merge_mapping(iters, &lp_n_docs, safe_ts).await?
+            }
+            EPackedFileLp::Common(_) => {
+                let mut iters = Vec::with_capacity(lps_to_merge.len());
+                for lp in &lps_to_merge {
+                    iters.push(lp.as_common_lp()?.pk_iter()?);
+                }
+                compute_merge_mapping(iters, &lp_n_docs, safe_ts).await?
+            }
+        };
+
+        if merge_mapping.doc_mapping.is_empty() {
+            // No live documents after safe_ts cleaning; skip this LP
+            continue;
+        }
+
+        match target_level {
+            LpTargetLevel::L1 => {
+                write_lp_to_packed(&mut l1_builder, &lps_to_merge, &merge_mapping)?;
+
+                // Check if we should start a new file
+                // We check after finishing the LP to ensure we split at LP boundaries
+                if l1_builder.written_size() > pack_file_max_size {
+                    let summary = l1_builder.finish()?;
+                    check_new_packed(&summary)?;
+                    let data = Bytes::from(std::mem::take(&mut l1_buffer));
+                    outputs.l1_files.push(L1FileOutput { data, summary });
+                    l1_builder = PackedFileBuilder::new(Cursor::new(&mut l1_buffer), pack_opt);
+                }
+            }
+            LpTargetLevel::L2 => {
+                let (data, summary) =
+                    write_lp_to_dedicated(&lps_to_merge, &merge_mapping, ded_opt)?;
+                outputs.l2_files.push(L2FileOutput {
+                    lp_key: this_lp_key.clone(),
+                    data,
+                    summary,
+                });
+            }
         }
     }
 
-    // Finish the last file if it has data
-    if lp_count > 0 {
-        let summary = current_builder.finish()?;
+    {
+        let summary = l1_builder.finish()?;
         if summary.props.total_keys > 0 {
-            // The builder is fine to build empty files but we should never inject those
-            // into levels. It will break overlap checks in other compactions.
-            if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
-                bail!("Unexpected empty smallest/largest row key in the props");
-            }
-            if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
-                bail!("Unexpected empty smallest/largest LP key in the props");
-            }
-            let bytes = Bytes::from(current_buffer);
-            finished_files.push((bytes, summary));
+            check_new_packed(&summary)?;
+            let data = Bytes::from(l1_buffer);
+            outputs.l1_files.push(L1FileOutput { data, summary });
         }
     }
 
-    Ok(finished_files)
+    Ok(outputs)
 }
 
-/// Merges one or more source LPs into the target builder.
-///
-/// Returns `true` if any rows were emitted for the LP, otherwise `false`
-/// (e.g. when all rows are tombstones filtered by `safe_ts`).
-async fn merge_lps<W: std::io::Write>(
-    builder: &mut PackedFileBuilder<W>,
-    lps: &[EPackedFileLp],
-    safe_ts: u64,
-) -> Result<bool> {
-    if lps.is_empty() {
-        bail!("Cannot merge empty LP list");
-    }
+/// Outputs produced by merging L0/L1 files.
+#[derive(Default, Debug)]
+pub struct MergeOutputs {
+    pub l1_files: Vec<L1FileOutput>,
+    pub l2_files: Vec<L2FileOutput>,
+}
 
-    // Verify all LPs have same LP key, PK type and Table ID
-    let first_lp = &lps[0];
-    for (idx, lp) in lps.iter().enumerate().skip(1) {
-        if lp.props().get_is_int_handle() != first_lp.props().get_is_int_handle() {
-            bail!(
-                "Expected is_int_handle={} for all LPs, but found is_int_handle={} at index {} (lp_key: {}, table_id: {})",
-                first_lp.props().get_is_int_handle(),
-                lp.props().get_is_int_handle(),
-                idx,
-                hexhex::hex(lp.lp_key().as_ref()),
-                lp.props().get_table_id()
-            );
-        }
-        if lp.props().get_table_id() != first_lp.props().get_table_id() {
-            bail!(
-                "Expected table_id={} for all LPs, but found table_id={} at index {} (lp_key: {})",
-                first_lp.props().get_table_id(),
-                lp.props().get_table_id(),
-                idx,
-                hexhex::hex(lp.lp_key().as_ref())
-            );
-        }
-        if lp.lp_key() != first_lp.lp_key() {
-            bail!(
-                "Expected lp_key={} for all LPs, but found lp_key={} at index {} (table_id: {})",
-                hexhex::hex(first_lp.lp_key().as_ref()),
-                hexhex::hex(lp.lp_key().as_ref()),
-                idx,
-                lp.props().get_table_id()
-            );
-        }
-    }
+/// Represents a newly built L1 PackedFile.
+#[derive(Debug)]
+pub struct L1FileOutput {
+    pub data: Bytes,
+    pub summary: PackedFileBuildSummary,
+}
 
-    // We merge in a two phase approach:
-    // 1. Compute the PK merge mapping (which PK comes from which LP at which index)
-    // 2. Merge the actual PK data and Tantivy index data using the mapping
-
-    // Phase1
-    let lp_n_docs: Vec<u32> = lps.iter().map(|lp| lp.props().get_n_pk()).collect();
-
-    let merge_mapping = match &lps[0] {
-        EPackedFileLp::Int(_) => {
-            let mut iters = Vec::with_capacity(lps.len());
-            for lp in lps {
-                iters.push(lp.as_int_lp()?.pk_iter()?);
-            }
-            compute_merge_mapping(iters, &lp_n_docs, safe_ts).await?
-        }
-        EPackedFileLp::Common(_) => {
-            let mut iters = Vec::with_capacity(lps.len());
-            for lp in lps {
-                iters.push(lp.as_common_lp()?.pk_iter()?);
-            }
-            compute_merge_mapping(iters, &lp_n_docs, safe_ts).await?
-        }
-    };
-
-    // All rows are tombstones filtered by safe_ts
-    if merge_mapping.doc_mapping.is_empty() {
-        return Ok(false);
-    }
-
-    // Phase2
-    builder.start_lp(
-        first_lp.props().get_table_id(),
-        first_lp.props().get_is_int_handle(),
-        first_lp.lp_key(),
-    )?;
-    match &lps[0] {
-        EPackedFileLp::Int(_) => {
-            for mapping in &merge_mapping.doc_mapping {
-                let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
-                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
-                let version = lp.version_at(mapping.doc_id as usize);
-                let delete_mark = lp.delete_mark_at(mapping.doc_id as usize);
-                let pk = IntPk::decode(pk_encoded.as_ref())?;
-                builder.add_pk_int(pk, version, delete_mark != 0)?;
-            }
-        }
-        EPackedFileLp::Common(_) => {
-            for mapping in &merge_mapping.doc_mapping {
-                let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
-                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
-                let version = lp.version_at(mapping.doc_id as usize);
-                let delete_mark = lp.delete_mark_at(mapping.doc_id as usize);
-                builder.add_pk_common(&pk_encoded, version, delete_mark != 0)?;
-            }
-        }
-    };
-    builder.set_tantivy_index(
-        merge_tantivy_indexes(
-            lps.iter().map(|lp| lp.tantivy_index_data().clone()),
-            &merge_mapping,
-        )?
-        .as_ref(),
-    )?;
-    builder.finish_lp()?;
-    Ok(true)
+/// Represents a newly built L2 DedicatedFile for a specific logical partition.
+#[derive(Debug)]
+pub struct L2FileOutput {
+    pub lp_key: Bytes,
+    pub data: Bytes,
+    pub summary: DedicatedFileBuildSummary,
 }
 
 /// Compute the merge mapping by determining the order of PKs across
@@ -477,7 +434,7 @@ fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) ->
 fn merge_tantivy_indexes(
     indexes: impl IntoIterator<Item = Bytes>,
     merge_mapping: &MergeMapping,
-) -> Result<Bytes> {
+) -> Result<clara_fts::MergedFileFromRamDirectory> {
     let tantivy_indexes_bytes = indexes.into_iter().collect::<Vec<_>>();
     if tantivy_indexes_bytes.is_empty() {
         bail!("No Tantivy indexes to merge");
@@ -549,16 +506,11 @@ fn merge_tantivy_indexes(
     let doc_id_mapping = tantivy::indexer::doc_id_mapping::SegmentDocIdMapping::new(
         merge_mapping.doc_mapping.clone(),
         tantivy::indexer::doc_id_mapping::MappingType::Shuffled,
-        vec![None; segment_count], // The docs after merge are all alive
+        vec![None; segment_count],
     );
 
-    // TODO: This duplicates some impl from clara_fts.
-    use clara_fts::MergedFileFromDirectory;
     let merging_dir = clara_fts::MergedFileFromRamDirectory::new();
     let dir = merging_dir.directory().box_clone();
-
-    // Referenced from:
-    // https://github.com/quickwit-oss/tantivy/blob/60225bdd459dd3fd68cd5b1f70abb77ef8f92d71/src/indexer/segment_updater.rs#L188
 
     let target_schema = tantivy_indexes[0].schema();
     let target_settings = tantivy_indexes[0].settings().clone();
@@ -589,6 +541,151 @@ fn merge_tantivy_indexes(
 
     save_metas(&index_meta, merged_index.directory_mut())?;
     drop(merged_index);
-    let merged_data = merging_dir.merge_files_to_buffer()?;
-    Ok(Bytes::from_owner(merged_data))
+    Ok(merging_dir)
+}
+
+/// Validates that all LPs have consistent properties so that they can be
+/// merged.
+fn check_lps_can_merge(lps: &[EPackedFileLp]) -> Result<()> {
+    if lps.is_empty() {
+        bail!("No LPs to merge");
+    }
+    let first_lp = &lps[0];
+    for (idx, lp) in lps.iter().enumerate().skip(1) {
+        if lp.props().get_is_int_handle() != first_lp.props().get_is_int_handle() {
+            bail!(
+                "Expected is_int_handle={} for all LPs, but found is_int_handle={} at index {} (lp_key: {}, table_id: {})",
+                first_lp.props().get_is_int_handle(),
+                lp.props().get_is_int_handle(),
+                idx,
+                hexhex::hex(lp.lp_key().as_ref()),
+                lp.props().get_table_id()
+            );
+        }
+        if lp.props().get_table_id() != first_lp.props().get_table_id() {
+            bail!(
+                "Expected table_id={} for all LPs, but found table_id={} at index {} (lp_key: {})",
+                first_lp.props().get_table_id(),
+                lp.props().get_table_id(),
+                idx,
+                hexhex::hex(lp.lp_key().as_ref())
+            );
+        }
+        if lp.lp_key() != first_lp.lp_key() {
+            bail!(
+                "Expected lp_key={} for all LPs, but found lp_key={} at index {} (table_id: {})",
+                hexhex::hex(first_lp.lp_key().as_ref()),
+                hexhex::hex(lp.lp_key().as_ref()),
+                idx,
+                lp.props().get_table_id()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validates a PackedFile is valid to be included in the level.
+fn check_new_packed(summary: &PackedFileBuildSummary) -> Result<()> {
+    if summary.props.total_keys == 0 {
+        bail!("Unexpected empty PackedFile generated during merge");
+    }
+    if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
+        bail!("Unexpected empty smallest/largest row key in the props");
+    }
+    if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
+        bail!("Unexpected empty smallest/largest LP key in the props");
+    }
+    Ok(())
+}
+
+/// Merge multiple LPs into a PackedFile.
+fn write_lp_to_packed<W: std::io::Write>(
+    builder: &mut PackedFileBuilder<W>,
+    lps: &[EPackedFileLp],
+    merge_mapping: &MergeMapping,
+) -> Result<()> {
+    let first_lp = &lps[0];
+    builder.start_lp(
+        first_lp.props().get_table_id(),
+        first_lp.props().get_is_int_handle(),
+        first_lp.lp_key(),
+    )?;
+
+    match first_lp {
+        EPackedFileLp::Int(_) => {
+            for mapping in &merge_mapping.doc_mapping {
+                let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
+                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+                let version = lp.version_at(mapping.doc_id as usize);
+                let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
+                let pk = IntPk::decode(pk_encoded.as_ref())?;
+                builder.add_pk_int(pk, version, is_deleted != 0)?;
+            }
+        }
+        EPackedFileLp::Common(_) => {
+            for mapping in &merge_mapping.doc_mapping {
+                let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
+                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+                let version = lp.version_at(mapping.doc_id as usize);
+                let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
+                builder.add_pk_common(&pk_encoded, version, is_deleted != 0)?;
+            }
+        }
+    }
+
+    let dir = merge_tantivy_indexes(
+        lps.iter().map(|lp| lp.tantivy_index_data().clone()),
+        merge_mapping,
+    )?;
+    let bytes = dir.merge_files_to_buffer()?;
+    builder.set_tantivy_index(bytes.as_ref())?;
+    builder.finish_lp()?;
+    Ok(())
+}
+
+/// Merge multiple LPs into a new DedicatedFile.
+fn write_lp_to_dedicated(
+    lps: &[EPackedFileLp],
+    merge_mapping: &MergeMapping,
+    opt: DedicatedFileBuilderOptions,
+) -> Result<(Bytes, DedicatedFileBuildSummary)> {
+    let first_lp = &lps[0];
+    let lp_key = first_lp.lp_key();
+    let table_id = first_lp.props().get_table_id();
+    let mut buffer = Vec::new();
+
+    if first_lp.props().get_is_int_handle() {
+        let mut builder: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(Cursor::new(&mut buffer), opt, table_id, lp_key.as_ref())?;
+        for mapping in &merge_mapping.doc_mapping {
+            let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
+            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+            let version = lp.version_at(mapping.doc_id as usize);
+            let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
+            let pk = IntPk::decode(pk_encoded.as_ref())?;
+            builder.add_pk(pk, version, is_deleted != 0)?;
+        }
+        let dir = merge_tantivy_indexes(
+            lps.iter().map(|lp| lp.tantivy_index_data().clone()),
+            merge_mapping,
+        )?;
+        let summary = builder.finish(dir.tracked_directory())?;
+        Ok((Bytes::from(buffer), summary))
+    } else {
+        let mut builder: DedicatedFileBuilder<_, CommonPk> =
+            DedicatedFileBuilder::new(Cursor::new(&mut buffer), opt, table_id, lp_key.as_ref())?;
+        for mapping in &merge_mapping.doc_mapping {
+            let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
+            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+            let version = lp.version_at(mapping.doc_id as usize);
+            let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
+            builder.add_pk(pk_encoded.as_ref(), version, is_deleted != 0)?;
+        }
+        let dir = merge_tantivy_indexes(
+            lps.iter().map(|lp| lp.tantivy_index_data().clone()),
+            merge_mapping,
+        )?;
+        let summary = builder.finish(dir.tracked_directory())?;
+        Ok((Bytes::from(buffer), summary))
+    }
 }

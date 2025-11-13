@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use tantivy::directory::{
     error::{DeleteError, LockError, OpenReadError, OpenWriteError},
@@ -14,17 +15,11 @@ use tantivy::directory::{
     WritePtr,
 };
 
-/// BytesDirectory - A custom Tantivy Directory implementation.
-///
-/// This directory holds pre-sliced `Bytes` references into a single
-/// mmap'd data block for each of Tantivy's fixed file types.
-/// This is far more efficient than a HashMap for a small, fixed set of files.
-#[derive(Debug, Clone)]
-pub struct BytesDirectory {
-    // Direct fields for each file type. This is far more efficient
-    // than a HashMap for a small, fixed set of files.
-    pub meta: Bytes,
-    pub managed: Bytes,
+/// A read-only Tantivy directory backed by Bytes.
+#[derive(Debug, Clone, Default)]
+pub struct BytesDirRO {
+    pub meta_json: Bytes,
+    pub managed_json: Bytes,
     pub term: Bytes,
     pub idx: Bytes,
     pub pos: Bytes,
@@ -33,12 +28,9 @@ pub struct BytesDirectory {
     pub fieldnorm: Bytes,
 }
 
-impl BytesDirectory {
+impl BytesDirRO {
     /// Gets the corresponding memory slice for a given file path.
-    /// Supports Tantivy-generated filenames with hash prefixes.
-    /// This method uses direct field access which is more efficient than
-    /// HashMap lookups.
-    fn get_file_bytes(&self, path: &Path) -> Option<&Bytes> {
+    fn get_file_data(&self, path: &Path) -> Option<&Bytes> {
         let file_name = path.file_name()?.to_str()?;
 
         let bytes = match file_name {
@@ -48,23 +40,65 @@ impl BytesDirectory {
             s if s.ends_with(".store") => &self.store,
             s if s.ends_with(".fast") => &self.fast,
             s if s.ends_with(".fieldnorm") => &self.fieldnorm,
-            "meta.json" => &self.meta,
-            ".managed.json" => &self.managed,
+            "meta.json" => &self.meta_json,
+            ".managed.json" => &self.managed_json,
             _ => return None,
         };
 
         if bytes.is_empty() { None } else { Some(bytes) }
     }
+
+    pub fn from_directory<D: tantivy::Directory + Clone>(
+        dir: &clara_fts::TrackedDirectory<D>,
+    ) -> Result<Self> {
+        let mut r = BytesDirRO::default();
+        for entry in dir.all_files() {
+            if entry.ends_with("meta.json") {
+                if !r.meta_json.is_empty() {
+                    bail!("duplicate meta.json file");
+                }
+                r.meta_json = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            } else if entry.ends_with(".managed.json") {
+                if !r.managed_json.is_empty() {
+                    bail!("duplicate .managed.json file");
+                }
+                r.managed_json = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            } else if entry.ends_with(".term") {
+                if !r.term.is_empty() {
+                    bail!("duplicate .term file {:?}", entry);
+                }
+                r.term = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            } else if entry.ends_with(".idx") {
+                if !r.idx.is_empty() {
+                    bail!("duplicate .idx file {:?}", entry);
+                }
+                r.idx = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            } else if entry.ends_with(".pos") {
+                if !r.pos.is_empty() {
+                    bail!("duplicate .pos file {:?}", entry);
+                }
+                r.pos = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            } else if entry.ends_with(".store") {
+                if !r.store.is_empty() {
+                    bail!("duplicate .store file {:?}", entry);
+                }
+                r.store = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            } else if entry.ends_with(".fast") {
+                if !r.fast.is_empty() {
+                    bail!("duplicate .fast file {:?}", entry);
+                }
+                r.fast = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            } else if entry.ends_with(".fieldnorm") {
+                if !r.fieldnorm.is_empty() {
+                    bail!("duplicate .fieldnorm file {:?}", entry);
+                }
+                r.fieldnorm = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+            }
+        }
+        Ok(r)
+    }
 }
 
-/// Wraps `bytes::Bytes` to implement `StableDeref`.
-///
-/// # Safety
-///
-/// This is safe because `bytes::Bytes` is an immutable, reference-counted byte
-/// slice. The underlying data it points to is on the heap and is never moved.
-/// Therefore, the pointer returned by `Deref` is stable for the lifetime of the
-/// object.
 #[derive(Clone)]
 struct BytesStableDeref(Bytes);
 
@@ -75,16 +109,14 @@ impl Deref for BytesStableDeref {
     }
 }
 
-/// See the safety comment on the struct definition.
 unsafe impl stable_deref_trait::StableDeref for BytesStableDeref {}
 
-/// MmapFileHandle - A FileHandle implementation based on a memory slice.
 #[derive(Debug)]
-struct MmapFileHandle {
+struct BytesDirROFileHandle {
     data: Bytes,
 }
 
-impl std::ops::Deref for MmapFileHandle {
+impl std::ops::Deref for BytesDirROFileHandle {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
@@ -92,7 +124,7 @@ impl std::ops::Deref for MmapFileHandle {
     }
 }
 
-impl FileHandle for MmapFileHandle {
+impl FileHandle for BytesDirROFileHandle {
     fn read_bytes(&self, range: Range<usize>) -> Result<OwnedBytes, io::Error> {
         if range.end > self.data.len() {
             return Err(io::Error::new(
@@ -100,22 +132,12 @@ impl FileHandle for MmapFileHandle {
                 "Read beyond file end",
             ));
         }
-
-        // Slice the underlying `Bytes` object. `slice` is a cheap, zero-copy operation.
         let sliced_bytes = self.data.slice(range);
-
-        // Wrap the sliced `Bytes` in our `BytesStableDeref` which implements
-        // `StableDeref`.
         let holder = BytesStableDeref(sliced_bytes);
-
-        // `OwnedBytes::new` can now accept our holder, creating the final object
-        // without any data duplication.
         Ok(OwnedBytes::new(holder))
     }
 }
 
-/// Dummy lock implementation - no real lock needed as DedicatedFile is
-/// immutable.
 struct DummyLock;
 
 impl Drop for DummyLock {
@@ -124,13 +146,13 @@ impl Drop for DummyLock {
     }
 }
 
-impl Directory for BytesDirectory {
+impl Directory for BytesDirRO {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
         let data = self
-            .get_file_bytes(path)
+            .get_file_data(path)
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?
             .clone();
-        Ok(Arc::new(MmapFileHandle { data }))
+        Ok(Arc::new(BytesDirROFileHandle { data }))
     }
 
     fn open_read(&self, path: &Path) -> Result<FileSlice, OpenReadError> {
@@ -139,49 +161,40 @@ impl Directory for BytesDirectory {
     }
 
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
-        // DedicatedFile is read-only, delete is not supported.
         Err(DeleteError::FileDoesNotExist(path.to_path_buf()))
     }
 
     fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
-        Ok(self.get_file_bytes(path).is_some())
+        Ok(self.get_file_data(path).is_some())
     }
 
     fn open_write(&self, _path: &Path) -> Result<WritePtr, OpenWriteError> {
-        // DedicatedFile is read-only, write is not supported.
         Err(OpenWriteError::FileAlreadyExists(_path.to_path_buf()))
     }
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
         let data = self
-            .get_file_bytes(path)
+            .get_file_data(path)
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?;
         Ok(data.to_vec())
     }
 
     fn atomic_write(&self, path: &Path, _data: &[u8]) -> io::Result<()> {
-        // DedicatedFile is read-only, write is not supported.
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "Cannot write to read-only DedicatedFile: {}",
-                path.display()
-            ),
+            format!("Cannot write to BytesDirRO for {}", path.display()),
         ))
     }
 
     fn watch(&self, _watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
-        // DedicatedFile is immutable, no need to watch.
         Ok(WatchHandle::empty())
     }
 
     fn sync_directory(&self) -> io::Result<()> {
-        // DedicatedFile is read-only, no need to sync.
         Ok(())
     }
 
     fn acquire_lock(&self, _lock: &Lock) -> Result<DirectoryLock, LockError> {
-        // Returns a dummy lock because DedicatedFile is immutable.
         Ok(DirectoryLock::from(Box::new(DummyLock)))
     }
 }
@@ -199,10 +212,10 @@ mod tests {
     use super::*;
 
     /// Helper function to create test data for different file types
-    fn create_test_data() -> BytesDirectory {
-        BytesDirectory {
-            meta: Bytes::from("meta.json content"),
-            managed: Bytes::from(".managed.json content"),
+    fn create_test_data() -> BytesDirRO {
+        BytesDirRO {
+            meta_json: Bytes::from("meta.json content"),
+            managed_json: Bytes::from(".managed.json content"),
             term: Bytes::from("segment.term content"),
             idx: Bytes::from("segment.idx content"),
             pos: Bytes::from("segment.pos content"),
@@ -210,71 +223,6 @@ mod tests {
             fast: Bytes::from("segment.fast content"),
             fieldnorm: Bytes::from("segment.fieldnorm content"),
         }
-    }
-
-    #[test]
-    fn test_mmap_directory_creation() {
-        let directory = create_test_data();
-
-        // Verify that all expected files are present
-        assert!(!directory.meta.is_empty());
-        assert!(!directory.managed.is_empty());
-        assert!(!directory.term.is_empty());
-        assert!(!directory.idx.is_empty());
-        assert!(!directory.pos.is_empty());
-        assert!(!directory.store.is_empty());
-        assert!(!directory.fast.is_empty());
-        assert!(!directory.fieldnorm.is_empty());
-    }
-
-    #[test]
-    fn test_mmap_directory_empty_files() {
-        // Test with empty files
-        let directory = BytesDirectory {
-            meta: Bytes::new(),
-            managed: Bytes::new(),
-            term: Bytes::new(),
-            idx: Bytes::new(),
-            pos: Bytes::new(),
-            store: Bytes::new(),
-            fast: Bytes::new(),
-            fieldnorm: Bytes::new(),
-        };
-
-        // All files should be absent (represented by empty Bytes)
-        assert!(directory.meta.is_empty());
-        assert!(directory.managed.is_empty());
-        assert!(directory.term.is_empty());
-        assert!(directory.idx.is_empty());
-        assert!(directory.pos.is_empty());
-        assert!(directory.store.is_empty());
-        assert!(directory.fast.is_empty());
-        assert!(directory.fieldnorm.is_empty());
-    }
-
-    #[test]
-    fn test_mmap_directory_partial_files() {
-        // Test with only some file types
-        let directory = BytesDirectory {
-            meta: Bytes::from("meta content"),
-            managed: Bytes::new(),
-            term: Bytes::new(),
-            idx: Bytes::new(),
-            pos: Bytes::new(),
-            store: Bytes::new(),
-            fast: Bytes::new(),
-            fieldnorm: Bytes::new(),
-        };
-
-        // Only meta should be present
-        assert!(!directory.meta.is_empty());
-        assert!(directory.managed.is_empty());
-        assert!(directory.term.is_empty());
-        assert!(directory.idx.is_empty());
-        assert!(directory.pos.is_empty());
-        assert!(directory.store.is_empty());
-        assert!(directory.fast.is_empty());
-        assert!(directory.fieldnorm.is_empty());
     }
 
     #[test]
@@ -299,9 +247,9 @@ mod tests {
     #[test]
     fn test_exists_with_hash_prefixes() {
         // Create test data with hash prefixes
-        let directory = BytesDirectory {
-            meta: Bytes::new(),
-            managed: Bytes::new(),
+        let directory = BytesDirRO {
+            meta_json: Bytes::new(),
+            managed_json: Bytes::new(),
             term: Bytes::from("term content"),
             idx: Bytes::from("idx content"),
             pos: Bytes::from("pos content"),
@@ -432,9 +380,9 @@ mod tests {
     #[test]
     fn test_bounds_checking() {
         // Test with valid files only
-        let directory = BytesDirectory {
-            meta: Bytes::from("sma"),
-            managed: Bytes::new(),
+        let directory = BytesDirRO {
+            meta_json: Bytes::from("sma"),
+            managed_json: Bytes::new(),
             term: Bytes::new(),
             idx: Bytes::new(),
             pos: Bytes::new(),
@@ -453,9 +401,9 @@ mod tests {
     #[test]
     fn test_zero_size_files() {
         // Test with empty and normal files
-        let directory = BytesDirectory {
-            meta: Bytes::new(),
-            managed: Bytes::new(),
+        let directory = BytesDirRO {
+            meta_json: Bytes::new(),
+            managed_json: Bytes::new(),
             term: Bytes::from("content"),
             idx: Bytes::new(),
             pos: Bytes::new(),
