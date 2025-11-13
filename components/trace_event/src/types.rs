@@ -21,7 +21,7 @@ impl From<&[u8]> for TraceId {
 #[derive(Clone, Default, Debug)]
 pub struct TraceContext {
     pub trace_id: Option<TraceId>,
-    pub control_flags: u64,
+    pub control_flags: ControlFlags,
 }
 
 impl TraceContext {
@@ -29,18 +29,31 @@ impl TraceContext {
         if !trace_id.is_empty() {
             TraceContext {
                 trace_id: Some(trace_id.into()),
-                control_flags,
+                control_flags: ControlFlags::from_bits_truncate(control_flags),
             }
         } else {
             TraceContext {
                 trace_id: None,
-                control_flags,
+                // Assuming when trace_id is not set, the client won't set control_flags either.
+                control_flags: ControlFlags::default(),
             }
         }
     }
 
-    pub fn control_flags(&self) -> u64 {
+    pub fn control_flags(&self) -> ControlFlags {
         self.control_flags
+    }
+
+    /// Checks if the event contains the flag indicating that it needs to be
+    /// output immediately.
+    pub fn immediate_log_enabled(&self) -> bool {
+        self.control_flags.contains(ControlFlags::IMMEDIATE_LOG)
+    }
+
+    /// Checks if the event contains the flag that indicates the event needs to
+    /// be recorded.
+    pub fn category_enabled(&self, category: Category) -> bool {
+        self.control_flags.contains(category.flag_bit())
     }
 }
 
@@ -57,11 +70,19 @@ impl Value for TraceId {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Category {
-    // TODO: Exhaust the categories and remove `Other`.
-    Other,
     ReqResp,
     WriteDetails,
     ReadDetails,
+}
+
+impl Category {
+    pub fn flag_bit(self) -> ControlFlags {
+        match self {
+            Category::ReqResp => ControlFlags::ENABLE_CATEGORY_REQ_RESP,
+            Category::WriteDetails => ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS,
+            Category::ReadDetails => ControlFlags::ENABLE_CATEGORY_READ_DETAILS,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -121,15 +142,12 @@ bitflags! {
 impl Default for ControlFlags {
     fn default() -> Self {
         ControlFlags::ENABLE_CATEGORY_REQ_RESP
-            | ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS
-            | ControlFlags::ENABLE_CATEGORY_READ_DETAILS
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Event {
     pub trace_ctx: TraceContext,
-    pub control_flags: ControlFlags,
     pub category: Category,
     pub name: &'static str,
     pub time: SystemTime,
@@ -139,7 +157,6 @@ pub struct Event {
 impl Event {
     pub fn new(
         trace_ctx: TraceContext,
-        control_flags: ControlFlags,
         category: Category,
         name: &'static str,
         time: SystemTime,
@@ -147,7 +164,6 @@ impl Event {
     ) -> Self {
         Event {
             trace_ctx,
-            control_flags,
             category,
             name,
             time,
@@ -157,25 +173,14 @@ impl Event {
 
     /// Checks if the event contains the flag indicating that it needs to be
     /// output immediately.
-    pub fn needs_immediately_output(&self) -> bool {
-        self.control_flags.contains(ControlFlags::IMMEDIATE_LOG)
+    pub fn needs_immediately_log(&self) -> bool {
+        self.trace_ctx.immediate_log_enabled()
     }
 
     /// Checks if the event contains the flag that indicates the event needs to
     /// be recorded.
     pub fn needs_recording(&self) -> bool {
-        match self.category {
-            Category::Other => true,
-            Category::ReqResp => self
-                .control_flags
-                .contains(ControlFlags::ENABLE_CATEGORY_REQ_RESP),
-            Category::WriteDetails => self
-                .control_flags
-                .contains(ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS),
-            Category::ReadDetails => self
-                .control_flags
-                .contains(ControlFlags::ENABLE_CATEGORY_READ_DETAILS),
-        }
+        self.trace_ctx.category_enabled(self.category)
     }
 }
 
@@ -184,10 +189,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_event_flags() {
+    fn test_trace_ctx_control_flags() {
+        // Test default behavior: empty trace context enables only ReqResp
+        let t = TraceContext::new(b"", 0);
+        assert!(!t.immediate_log_enabled());
+        assert!(t.category_enabled(Category::ReqResp));
+        assert!(!t.category_enabled(Category::WriteDetails));
+        assert!(!t.category_enabled(Category::ReadDetails));
+
+        // Non-empty context with flag=0 disables all category.
+        let t = TraceContext::new(b"a", 0);
+        assert!(!t.immediate_log_enabled());
+        assert!(!t.category_enabled(Category::ReqResp));
+        assert!(!t.category_enabled(Category::WriteDetails));
+        assert!(!t.category_enabled(Category::ReadDetails));
+
+        // Test immediate_log flag.
+        let t = TraceContext::new(b"a", ControlFlags::IMMEDIATE_LOG.bits());
+        assert!(t.immediate_log_enabled());
+        let t = TraceContext::new(
+            b"a",
+            (ControlFlags::IMMEDIATE_LOG | ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS).bits(),
+        );
+        assert!(t.immediate_log_enabled());
+
+        // Test category flags.
+        let t = TraceContext::new(
+            b"a",
+            (ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS
+                | ControlFlags::ENABLE_CATEGORY_READ_DETAILS)
+                .bits(),
+        );
+        assert!(!t.category_enabled(Category::ReqResp));
+        assert!(t.category_enabled(Category::WriteDetails));
+        assert!(t.category_enabled(Category::ReadDetails));
+
+        // Test TraceCategory mapping.
+        assert_eq!(
+            Category::ReqResp.flag_bit(),
+            ControlFlags::ENABLE_CATEGORY_REQ_RESP
+        );
+        assert_eq!(
+            Category::WriteDetails.flag_bit(),
+            ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS
+        );
+        assert_eq!(
+            Category::ReadDetails.flag_bit(),
+            ControlFlags::ENABLE_CATEGORY_READ_DETAILS
+        );
+    }
+
+    #[test]
+    fn test_flags_in_event() {
         let create_mock_event = |category: Category, flags: u64| Event {
-            trace_ctx: TraceContext::new(&[], 0),
-            control_flags: ControlFlags::from_bits_truncate(flags),
+            trace_ctx: TraceContext::new(b"a", flags),
             category,
             name: "event1",
             time: SystemTime::now(),
@@ -195,28 +250,28 @@ mod tests {
         };
 
         let e = create_mock_event(Category::ReqResp, 0);
-        assert!(!e.needs_immediately_output());
+        assert!(!e.needs_immediately_log());
         assert!(!e.needs_recording());
         let e = create_mock_event(Category::ReqResp, 1);
-        assert!(e.needs_immediately_output());
+        assert!(e.needs_immediately_log());
         assert!(!e.needs_recording());
         let e = create_mock_event(Category::ReqResp, 3);
-        assert!(e.needs_immediately_output());
+        assert!(e.needs_immediately_log());
         assert!(e.needs_recording());
         let e = create_mock_event(Category::ReqResp, 4);
-        assert!(!e.needs_immediately_output());
+        assert!(!e.needs_immediately_log());
         assert!(!e.needs_recording());
         let e = create_mock_event(Category::WriteDetails, 4);
-        assert!(!e.needs_immediately_output());
+        assert!(!e.needs_immediately_log());
         assert!(e.needs_recording());
         let e = create_mock_event(Category::ReadDetails, 8);
-        assert!(!e.needs_immediately_output());
+        assert!(!e.needs_immediately_log());
         assert!(e.needs_recording());
         let e = create_mock_event(Category::ReadDetails, 0xf);
-        assert!(e.needs_immediately_output());
+        assert!(e.needs_immediately_log());
         assert!(e.needs_recording());
         let e = create_mock_event(Category::WriteDetails, 0xa);
-        assert!(!e.needs_immediately_output());
+        assert!(!e.needs_immediately_log());
         assert!(!e.needs_recording());
     }
 }

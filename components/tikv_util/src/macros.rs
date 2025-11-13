@@ -176,9 +176,9 @@ macro_rules! impl_display_as_debug {
 /// This macro supports both slog-style structured logging and standard format
 /// strings:
 ///
-/// slog style: txn_debug!(tikv_util::logger::TraceCategory::ReqResp, "message";
+/// slog style: txn_debug!(trace_event::types::Category::ReqResp, "message";
 /// "key1" => value1, "key2" => ?value2) standard style:
-/// txn_debug!(tikv_util::logger::TraceCategory::WriteDetails, "message: {},
+/// txn_debug!(trace_event::types::Category::WriteDetails, "message: {},
 /// key2: {:?}", value1, value2)
 #[macro_export]
 macro_rules! txn_debug {
@@ -187,9 +187,8 @@ macro_rules! txn_debug {
         {
             let __trace_ctx = tracker::get_tls_trace_ctx();
             let __control_flags = __trace_ctx.control_flags();
-            let __category_flag = $category.flag_bit();
-            if $crate::logger::is_category_enabled(__control_flags, __category_flag) {
-                if $crate::logger::is_immediate_log_enabled(__control_flags) || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
+            if __trace_ctx.category_enabled($category) {
+                if __trace_ctx.immediate_log_enabled() || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
                     info!($msg; "trace_id" => __trace_ctx.trace_id, $($args)*);
                 } else {
                     debug!($msg; "trace_id" => __trace_ctx.trace_id, $($args)*);
@@ -202,9 +201,8 @@ macro_rules! txn_debug {
         {
             let __trace_ctx = tracker::get_tls_trace_ctx();
             let __control_flags = __trace_ctx.control_flags();
-            let __category_flag = $category.flag_bit();
-            if $crate::logger::is_category_enabled(__control_flags, __category_flag) {
-                if $crate::logger::is_immediate_log_enabled(__control_flags) || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
+            if __trace_ctx.category_enabled($category) {
+                if __trace_ctx.immediate_log_enabled() || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
                     log::info!($($arg)+);
                 } else {
                     log::debug!($($arg)+);

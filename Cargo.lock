@@ -2083,6 +2083,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tokio",
+ "trace_event",
  "tracker",
  "txn_types",
 ]

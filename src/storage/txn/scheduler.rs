@@ -60,7 +60,8 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 use tracker::{
-    get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token, TrackerToken,
+    get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
+    TrackerToken,
 };
 use txn_types::TimeStamp;
 
@@ -124,7 +125,12 @@ pub(super) struct Task {
 
 impl Task {
     /// Creates a task for a running command.
-    pub(super) fn new(cid: u64, tracker: TrackerToken, trace_ctx: TraceContext, cmd: Command) -> Task {
+    pub(super) fn new(
+        cid: u64,
+        tracker: TrackerToken,
+        trace_ctx: TraceContext,
+        cmd: Command,
+    ) -> Task {
         Task {
             cid,
             tracker,
@@ -412,7 +418,7 @@ impl<L: LockManager> SchedulerInner<L> {
                     .wakeup_deadline_exceeded
                     .inc();
                 txn_debug!(
-                    tikv_util::logger::TraceCategory::WriteDetails,
+                    trace_event::types::Category::WriteDetails,
                     "acquire_lock_on_wakeup: deadline exceeded";
                     "cid" => cid, "lock" => ?tctx.lock
                 );
@@ -554,7 +560,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if cmd.need_flow_control() && self.inner.too_busy(cmd.ctx().region_id) {
             SCHED_TOO_BUSY_COUNTER_VEC.get(cmd.tag()).inc();
             txn_debug!(
-                tikv_util::logger::TraceCategory::ReqResp,
+                trace_event::types::Category::ReqResp,
                 "Scheduler::run_cmd flow control rejected";
                 "cmd" => ?cmd, "region_id" => cmd.ctx().get_region_id()
             );
@@ -597,7 +603,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
         txn_debug!(
-            tikv_util::logger::TraceCategory::ReqResp,
+            trace_event::types::Category::ReqResp,
             "received new command";
             "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker,
             "source" => cmd.ctx().get_request_source()
@@ -758,7 +764,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         F: Future<Output = ()> + Send + 'static,
     {
         if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
-            txn_debug!(tikv_util::logger::TraceCategory::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
+            txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
@@ -779,7 +785,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         set_tls_tracker_token(task.tracker);
         set_tls_trace_ctx(task.trace_ctx.clone());
         txn_debug!(
-            tikv_util::logger::TraceCategory::WriteDetails,
+            trace_event::types::Category::WriteDetails,
             "Scheduler::execute";
             "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id(), "tracker" => ?task.tracker
         );
@@ -842,7 +848,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         task.extra_op = extra_op;
 
                         txn_debug!(
-                            tikv_util::logger::TraceCategory::WriteDetails,
+                            trace_event::types::Category::WriteDetails,
                             "process cmd with snapshot";
                             "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
                         );
@@ -851,7 +857,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                        txn_debug!(tikv_util::logger::TraceCategory::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
+                        txn_debug!(trace_event::types::Category::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
                         sched.finish_with_err(task.cid, Error::from(err));
                     }
                 }
@@ -874,7 +880,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let tctx = self.inner.dequeue_task_context(cid);
         let tracker = tctx.task.as_ref().map(|t| t.tracker);
         txn_debug!(
-            tikv_util::logger::TraceCategory::ReqResp,
+            trace_event::types::Category::ReqResp,
             "write command finished with error";
             "cid" => cid, "err" => ?err, "tracker" => ?tracker
         );
@@ -899,7 +905,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         SCHED_STAGE_COUNTER_VEC.get(tag).read_finish.inc();
 
         txn_debug!(
-            tikv_util::logger::TraceCategory::ReqResp,
+            trace_event::types::Category::ReqResp,
             "Scheduler::on_read_finished";
             "cid" => cid, "tag" => ?tag, "result" => ?pr
         );
@@ -942,7 +948,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         txn_debug!(
-            tikv_util::logger::TraceCategory::ReqResp,
+            trace_event::types::Category::ReqResp,
             "Scheduler::on_write_finished";
             "cid" => cid, "tag" => ?tag, "pipelined" => pipelined,
             "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
@@ -1040,7 +1046,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let is_first_lock = lock_info.parameters.is_first_lock;
         let wait_timeout = lock_info.parameters.wait_timeout;
 
-        txn_debug!(tikv_util::logger::TraceCategory::WriteDetails, "wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
+        txn_debug!(trace_event::types::Category::WriteDetails, "wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
 
         let diag_ctx = DiagnosticContext {
             key: lock_info.key.to_raw().unwrap(),
@@ -1198,7 +1204,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         tag: CommandKind,
         stage: CommandStageKind,
     ) {
-        txn_debug!(tikv_util::logger::TraceCategory::ReqResp, "early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage, "pr" => ?pr);
+        txn_debug!(trace_event::types::Category::ReqResp, "early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage, "pr" => ?pr);
         SCHED_STAGE_COUNTER_VEC.get(tag).get(stage).inc();
         cb.execute(pr);
         // It won't release locks here until write finished.
@@ -1261,7 +1267,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// `ReadFinished` message back to the `Scheduler`.
     async fn process_read(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_read");
-        txn_debug!(tikv_util::logger::TraceCategory::ReadDetails, "process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker);
+        txn_debug!(trace_event::types::Category::ReadDetails, "process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker);
 
         if let Some(snap_access) = snapshot.get_kvengine_snap() {
             tikv_util::set_current_region(snap_access.get_id());
@@ -1371,7 +1377,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // the error to the callback, and releases the latches.
             Err(err) => {
                 SCHED_STAGE_COUNTER_VEC.get(tag).prepare_write_err.inc();
-                txn_debug!(tikv_util::logger::TraceCategory::WriteDetails, "write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
+                txn_debug!(trace_event::types::Category::WriteDetails, "write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
                 scheduler.finish_with_err(cid, err);
                 return;
             }
@@ -2006,7 +2012,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
                         txn_debug!(
-                            tikv_util::logger::TraceCategory::WriteDetails,
+                            trace_event::types::Category::WriteDetails,
                             "txn file: get snapshot failed";
                             "cid" => cid, "cmd" => ?cmd, "err" => ?err
                         );

@@ -191,17 +191,17 @@ mod tests {
             TraceContext::new(&buffer, 0)
         };
 
-        let make_event = |id, category, name, control_flags| Event {
+        let make_event = |trace_ctx, category, name| Event {
             category,
             name,
-            trace_ctx: id,
-            control_flags,
+            trace_ctx,
             time: SystemTime::now(),
             fields: vec![],
         };
 
-        let extract_rnd =
-            |trace_ctx: TraceContext| BigEndian::read_u64(&trace_ctx.trace_id.as_ref().unwrap().0[9..17]);
+        let extract_rnd = |trace_ctx: TraceContext| {
+            BigEndian::read_u64(&trace_ctx.trace_id.as_ref().unwrap().0[9..17])
+        };
 
         let collect_rnds = || {
             let mut res = vec![];
@@ -226,27 +226,24 @@ mod tests {
 
         r.record(make_event(
             make_id(1, 100, 1000),
-            Category::Other,
+            Category::ReqResp,
             "event1",
-            ControlFlags::default(),
         ));
         assert_eq!(collect_rnds(), vec![1000]);
         assert_eq!(collect_names(), vec!["event1"]);
 
         r.record(make_event(
             make_id(1, 200, 1001),
-            Category::Other,
+            Category::ReqResp,
             "event2",
-            ControlFlags::default(),
         ));
         assert_eq!(collect_rnds(), vec![1000, 1001]);
         assert_eq!(collect_names(), vec!["event1", "event2"]);
 
         r.record(make_event(
             make_id(1, 100, 1000),
-            Category::Other,
+            Category::ReqResp,
             "event3",
-            ControlFlags::default(),
         ));
         assert_eq!(collect_rnds(), vec![1000, 1001, 1000]);
         assert_eq!(collect_names(), vec!["event1", "event2", "event3"]);
@@ -258,9 +255,8 @@ mod tests {
         for i in 0..4 {
             r.record(make_event(
                 make_id(1, 300, 1002 + i as u64),
-                Category::Other,
+                Category::ReqResp,
                 "event4",
-                ControlFlags::default(),
             ));
         }
 
