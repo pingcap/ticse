@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    env,
     ops::Deref,
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -186,6 +187,7 @@ pub struct CloudHelper {
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
+    read_concurrency: usize,
     ia_ctx: IaCtx,
     http_client: security::HttpClient,
 }
@@ -238,6 +240,7 @@ impl CloudHelper {
             meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
+            read_concurrency: thread_count,
             ia_ctx,
             http_client,
         }
@@ -445,6 +448,7 @@ impl CloudHelper {
                     start.saturating_elapsed_secs()
                 );
                 let reader = CloudColumnarReaders::new(
+                    self.runtime.handle().clone(),
                     snap,
                     tables,
                     columns.to_vec(),
@@ -452,6 +456,7 @@ impl CloudHelper {
                     ann_query_info,
                     self.ia_ctx.clone(),
                     start_ts,
+                    self.read_concurrency,
                 );
                 let elapsed = start.saturating_elapsed_secs();
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);
