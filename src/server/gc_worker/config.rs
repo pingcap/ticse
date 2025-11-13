@@ -22,6 +22,9 @@ pub struct GcConfig {
     /// greater than 5.0.0. Change `compaction_filter_skip_version_check`
     /// can enable it by force.
     pub compaction_filter_skip_version_check: bool,
+
+    // only following 2 fields are used in next-gne.
+    // But these two fields are deprecated in kvenigne already.
     pub enable_safe_point_v2: bool,
     pub disable_safe_point_fallback_v1: bool,
 }
