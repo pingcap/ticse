@@ -194,6 +194,12 @@ pub enum CdcMsg {
         conn_id: ConnId,
         snap_access: SnapAccess,
     },
+    ResumeRegister {
+        conn_id: ConnId,
+        request_id: RequestId,
+        snap_access: SnapAccess,
+        init_id: u64,
+    },
     RegisterResult {
         event: cdcpb::Event,
         conn_id: ConnId,
