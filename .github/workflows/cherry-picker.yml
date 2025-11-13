@@ -1,8 +1,8 @@
 name: Backport with GitHub Models
 on:
-  pull_request:
-    branches:
-      - connor/pick
+  pull_request_target:
+    types: [closed]
+permissions:
   contents: write
   pull-requests: write
   models: read           # enable GitHub Models
