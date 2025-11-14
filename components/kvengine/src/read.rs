@@ -1841,8 +1841,10 @@ impl SnapAccessCore {
                     delta_data_table_id = decode_table_id(key.deref()).unwrap_or(i64::MAX);
                     if key.starts_with(table_key_prefix.as_ref().deref()) {
                         filtered_table_ids.insert(table_id);
+                        continue;
                     }
-                    continue;
+                } else {
+                    delta_data_table_id = i64::MAX;
                 }
             }
 
