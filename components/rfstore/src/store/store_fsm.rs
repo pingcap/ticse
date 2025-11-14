@@ -128,7 +128,6 @@ impl RaftBatchSystem {
             engines.kv.clone(),
             Some(importer.clone()),
             cfg.value().local_file_gc_timeout.0,
-            Duration::ZERO, // not used.
         );
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();

@@ -54,7 +54,6 @@ pub struct GcRunner {
     ia_gc_runner: Option<IaGcRunner>,
     importer: Option<Arc<SstImporter>>,
     timeout: Duration,
-    interval: Duration,
 }
 
 impl Runnable for GcRunner {
@@ -111,7 +110,6 @@ impl GcRunner {
             ia_gc_runner,
             importer,
             timeout,
-            interval,
         }
     }
 
