@@ -84,7 +84,6 @@ pub struct ReplicationWorkerConfig {
     pub sync_interval: ReadableDuration,
     pub report_region_interval: ReadableDuration,
     pub local_file_gc_timeout: ReadableDuration,
-    pub local_file_gc_interval: ReadableDuration,
 
     pub merged_engine: MergedEngineConfig,
 }
@@ -103,7 +102,6 @@ impl Default for ReplicationWorkerConfig {
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             local_file_gc_timeout: ReadableDuration::secs(600), // 10m
-            local_file_gc_interval: ReadableDuration::secs(300), // 5m
             merged_engine: Default::default(),
         }
     }
