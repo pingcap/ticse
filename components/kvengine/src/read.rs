@@ -1813,9 +1813,9 @@ impl SnapAccessCore {
     // Returns the list of columnar table ids that are not empty. If the table_id is
     // not in the snapshot, it will be filtered out.
     // NOTE: The caller should guarantee that table_ids is sorted.
-    pub fn filter_columnar_table_ids_not_empty(&self, table_ids: &[i64]) -> Vec<i64> {
+    pub fn filter_columnar_table_ids_not_empty(&self, table_ids: &[i64]) -> HashSet<i64> {
         if table_ids.is_empty() {
-            return vec![];
+            return HashSet::new();
         }
         let columnar_table_ids = self
             .data
@@ -1823,7 +1823,7 @@ impl SnapAccessCore {
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
-        let mut filtered_table_ids = vec![];
+        let mut filtered_table_ids = HashSet::new();
         let mut iter = self.new_memtable_unconverted_l0_iterator();
         let mut delta_data_table_id = table_ids[0];
         for &table_id in table_ids {
@@ -1840,7 +1840,7 @@ impl SnapAccessCore {
                     let key = iter.key();
                     delta_data_table_id = decode_table_id(key.deref()).unwrap_or(i64::MAX);
                     if key.starts_with(table_key_prefix.as_ref().deref()) {
-                        filtered_table_ids.push(table_id);
+                        filtered_table_ids.insert(table_id);
                     }
                     continue;
                 }
@@ -1848,7 +1848,7 @@ impl SnapAccessCore {
 
             // Check data exists in the snapshot columnar files.
             if self.columnar_files_contains_table(table_id) {
-                filtered_table_ids.push(table_id);
+                filtered_table_ids.insert(table_id);
             }
         }
         filtered_table_ids
