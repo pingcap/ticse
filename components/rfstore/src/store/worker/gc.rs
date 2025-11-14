@@ -76,17 +76,17 @@ impl RunnableWithTimer for GcRunner {
     }
 
     fn get_interval(&self) -> Duration {
-        debug_assert!(!self.interval.is_zero());
-        self.interval
+        // Use `timeout / 2` for easier.
+        self.timeout / 2
     }
 }
 
 impl GcRunner {
+    // The GC interval is `timeout / 2` if run with timer.
     pub fn new(
         kv: kvengine::Engine,
         importer: Option<Arc<SstImporter>>,
         timeout: Duration,
-        interval: Duration,
     ) -> Self {
         let ia_gc_runner = match kv.ia_ctx() {
             IaCtx::Enabled(ia_mgr, meta_paths) => {

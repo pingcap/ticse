@@ -239,12 +239,7 @@ impl ReplicationWorker {
             .enable_all()
             .build()
             .unwrap();
-        let gc_runner = GcRunner::new(
-            merged_engine.get_kv(),
-            None,
-            config.local_file_gc_timeout.0,
-            config.local_file_gc_interval.0,
-        );
+        let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
         gc_worker.start_with_timer("rep-gc-worker", gc_runner);
 

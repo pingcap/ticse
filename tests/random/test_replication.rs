@@ -165,7 +165,6 @@ fn test_random_replication() {
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
     rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
-    rep_config.local_file_gc_interval = ReadableDuration::secs(15);
     // 0s: always fetch target from backup.
     rep_config.max_wal_target_time_span =
         ReadableDuration::secs(*[0, 10, 30].choose(&mut rng).unwrap());
