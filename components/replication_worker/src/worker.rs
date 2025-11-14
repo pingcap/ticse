@@ -112,11 +112,11 @@ pub struct ReplicationWorker {
     http_client: Arc<HttpClient>,
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
-    gc_worker: Option<worker::Worker>,
     grpc_server: Option<grpcio::Server>,
     health_service: Option<HealthService>,
     kube_api: Option<Arc<KubeApi>>,
     runtime: tokio::runtime::Runtime,
+    gc_worker: Option<worker::Worker>,
 
     keyspaces: HashMap<u32, Keyspace>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
@@ -239,8 +239,19 @@ impl ReplicationWorker {
             .enable_all()
             .build()
             .unwrap();
+        let gc_runner = GcRunner::new(
+            merged_engine.get_kv(),
+            None,
+            config.local_file_gc_timeout.0,
+            config.local_file_gc_interval.0,
+        );
+        let gc_worker = worker::Builder::new("rep-gc-worker").create();
+        gc_worker.start_with_timer("rep-gc-worker", gc_runner);
+
         let interval = config.report_region_interval.0;
         let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
+        let incr_scan_concurrency_limit =
+            Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
             let raft = merged_engine.get_raft();
             let kv = merged_engine.get_kv();
@@ -255,29 +266,16 @@ impl ReplicationWorker {
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
-
-        let incr_scan_concurrency_limit =
-            Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
-
-        let gc_runner = GcRunner::new(
-            merged_engine.get_kv(),
-            None,
-            config.local_file_gc_timeout.0,
-            config.local_file_gc_interval.0,
-        );
-        let gc_worker = worker::Builder::new("rep-gc-worker").create();
-        gc_worker.start_with_timer("rep-gc-worker", gc_runner);
-
         let mut worker = Self {
             config,
             ctx,
             http_client: Arc::new(http_client),
             merged_engine,
-            gc_worker: Some(gc_worker),
             runtime,
             grpc_server: None,
             health_service: None,
             kube_api,
+            gc_worker: Some(gc_worker),
             keyspaces,
             cdc_addrs,
             conns: Default::default(),
