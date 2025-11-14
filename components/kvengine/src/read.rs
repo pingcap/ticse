@@ -1846,19 +1846,9 @@ impl SnapAccessCore {
                 }
             }
 
-            // Check data exists in the snapshots columnar files.
-            let mut table_checked = false;
-            for columnar_level in &self.data.col_levels.levels {
-                for file in &columnar_level.files {
-                    if file.has_table(table_id) {
-                        filtered_table_ids.push(table_id);
-                        table_checked = true;
-                        break;
-                    }
-                }
-                if table_checked {
-                    break;
-                }
+            // Check data exists in the snapshot columnar files.
+            if self.columnar_files_contains_table(table_id) {
+                filtered_table_ids.push(table_id);
             }
         }
         filtered_table_ids
@@ -1876,6 +1866,17 @@ impl SnapAccessCore {
             iters.push(l0_write_cf.new_iterator(false, false));
         }
         table::new_merge_iterator(iters, false)
+    }
+
+    fn columnar_files_contains_table(&self, table_id: i64) -> bool {
+        for columnar_level in &self.data.col_levels.levels {
+            for file in &columnar_level.files {
+                if file.has_table(table_id) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     // validate_cached_value validate the cached value for the given inner_key and
