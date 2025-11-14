@@ -181,7 +181,7 @@ impl ResolvedTsStats {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub(crate) struct ArcTimeStamp(Arc<AtomicU64>);
 
 impl ArcTimeStamp {
@@ -191,5 +191,11 @@ impl ArcTimeStamp {
 
     pub(crate) fn set(&self, ts: TimeStamp) {
         self.0.store(ts.into_inner(), Ordering::Relaxed);
+    }
+}
+
+impl From<TimeStamp> for ArcTimeStamp {
+    fn from(ts: TimeStamp) -> Self {
+        ArcTimeStamp(Arc::new(AtomicU64::new(ts.into_inner())))
     }
 }

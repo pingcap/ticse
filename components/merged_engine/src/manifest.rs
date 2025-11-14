@@ -12,7 +12,8 @@ use collections::{HashMap, HashMapExt};
 use protobuf::Message;
 use raft_proto::eraftpb;
 use rfengine::RaftLogOp;
-use tikv_util::{box_err, info};
+use tikv_util::{box_err, codec::number::U64_SIZE, info};
+use txn_types::TimeStamp;
 
 use crate::{Error, RaftLogOpWithCounter, RegionProgress, Result, StoreProgress};
 
@@ -29,6 +30,11 @@ pub(crate) struct Manifest {
     pub(crate) store_progresses: HashMap<u64, StoreProgress>,
     pub(crate) keyspace_states: HashMap<u32, Bytes>,
     pub(crate) uncommitted_entries: UncommittedEntries,
+
+    /// The timestamp of synced target WAL progress.
+    ///
+    /// Used as the timestamp of WAL target for next startup.
+    pub(crate) synced_target_ts: TimeStamp,
 }
 
 impl Manifest {
@@ -46,6 +52,7 @@ impl Manifest {
                 store_progresses,
                 keyspace_states,
                 uncommitted_entries: Default::default(),
+                synced_target_ts: TimeStamp::zero(),
             });
         }
         let content_length = file_data_vec.len() - 4;
@@ -82,11 +89,17 @@ impl Manifest {
 
         let uncommitted_entries = UncommittedEntries::decode(&mut content)?;
 
+        let mut synced_target_ts = TimeStamp::zero();
+        if content.remaining() >= U64_SIZE {
+            synced_target_ts = TimeStamp::new(content.get_u64_le());
+        }
+
         Ok(Self {
             file_path,
             store_progresses,
             keyspace_states,
             uncommitted_entries,
+            synced_target_ts,
         })
     }
 
@@ -108,6 +121,8 @@ impl Manifest {
             progress.encode(&mut buf);
         }
         self.uncommitted_entries.encode(&mut buf);
+        buf.put_u64_le(self.synced_target_ts.into_inner());
+
         let checksum = crc32fast::hash(&buf);
         buf.put_u32_le(checksum);
 
@@ -141,6 +156,10 @@ impl Manifest {
     ) {
         let uncommited_entries = UncommittedEntries::from_region_progresses(region_progresses);
         self.uncommitted_entries = uncommited_entries;
+    }
+
+    pub(crate) fn update_synced_target_ts(&mut self, synced_target_ts: TimeStamp) {
+        self.synced_target_ts = synced_target_ts;
     }
 
     pub(crate) fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Option<Bytes> {

@@ -132,7 +132,15 @@ pub struct ReplicationWorker {
 
     resolved_regions: HashMap<(TimeStamp, RequestKey), Vec<u64 /* region_id */>>,
 
-    last_update_ts: ArcTimeStamp,
+    last_update_ts: TimeStamp,
+
+    /// `synced_target_ts` used for notify `WalProgressFetcher` to get next
+    /// target from rfengine or backup (for the constraint of
+    /// `max_wal_target_time_span`).
+    ///
+    /// `last_update_ts` is not used for the notification because the advance of
+    /// `last_update_ts` depends on WAL targets.
+    synced_target_ts: ArcTimeStamp,
     wal_progress_targets: WalProgressTargets,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
@@ -176,6 +184,7 @@ impl ReplicationWorker {
             security_config: Arc::new(security),
             config: config.merged_engine.clone(),
             master_key,
+            max_wal_target_time_span: config.max_wal_target_time_span.0,
             force_stop: force_stop.clone(),
         };
         let http_client = ctx
@@ -185,6 +194,7 @@ impl ReplicationWorker {
             .unwrap();
         let runtime = ctx.fs.get_runtime();
         let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
+        let synced_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::default();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
@@ -279,7 +289,8 @@ impl ReplicationWorker {
             conn_regions: Default::default(),
             region_to_keyspace: Default::default(),
             resolved_regions: Default::default(),
-            last_update_ts: Default::default(),
+            last_update_ts: TimeStamp::zero(),
+            synced_target_ts: ArcTimeStamp::from(synced_target_ts),
             wal_progress_targets: WalProgressTargets::default(),
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
@@ -344,11 +355,6 @@ impl ReplicationWorker {
     }
 
     #[inline]
-    fn last_update_ts(&self) -> TimeStamp {
-        self.last_update_ts.get()
-    }
-
-    #[inline]
     fn get_region_tag(&self, region_id: u64, region_version: u64) -> ShardTag {
         ShardTag::new(
             self.merged_store_id(),
@@ -371,7 +377,7 @@ impl ReplicationWorker {
 
         WalProgressFetcher::run(
             self.ctx.pd.clone(),
-            self.last_update_ts.clone(),
+            self.synced_target_ts.clone(),
             TRACK_WAL_PROGRESS_TIMEOUT,
             &self.config,
             self.runtime.handle().clone(),
@@ -565,7 +571,7 @@ impl ReplicationWorker {
             &tag,
             start_ts,
             origin_body,
-            self.last_update_ts().into_inner(),
+            self.last_update_ts.into_inner(),
         ) {
             Ok(body) => body,
             Err(err) => {
@@ -1129,14 +1135,13 @@ impl ReplicationWorker {
     }
 
     fn send_resolved_ts(&mut self) -> Result<()> {
-        let last_update_ts = self.last_update_ts();
-        if last_update_ts.is_zero() {
+        if self.last_update_ts.is_zero() {
             debug!("send_resolved_ts: not initialized yet");
             return Ok(());
         }
 
         let merged_store_id = self.merged_store_id();
-        info!("send_resolved_ts"; "last_update_ts" => last_update_ts, "store" => merged_store_id);
+        info!("send_resolved_ts"; "last_update_ts" => self.last_update_ts, "store" => merged_store_id);
 
         self.resolved_regions.clear();
         let mut resume_registers: HashMap<u64 /* region_id */, Vec<RequestKey>> =
@@ -1171,7 +1176,7 @@ impl ReplicationWorker {
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
-                .and_then(|r| r.resolve(last_update_ts))
+                .and_then(|r| r.resolve(self.last_update_ts))
             else {
                 stats.record_unresolved_region(region_id);
                 continue;
@@ -1290,27 +1295,31 @@ impl ReplicationWorker {
         let update_stores_res =
             self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
         debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
-        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-        self.apply_ctx.flush_observer();
-
-        match update_stores_res {
-            UpdateWalResult::Finished { .. } => {
-                let target = self.wal_progress_targets.pop_front();
-                debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
-                self.last_update_ts.set(target_ts);
-            }
+        let synced_target_ts = match update_stores_res {
+            UpdateWalResult::Finished { .. } => Some(target_ts),
             UpdateWalResult::NotFinished { wal_size } => {
-                // Skip update `self.last_update_ts`.
                 info!("maybe_update_merged_engine: update_stores not finished";
                     "store" => self.merged_store_id(), "wal_size" => wal_size,
-                    "last_update_ts" => self.last_update_ts.get(), "target_ts" => target_ts);
+                    "last_update_ts" => self.last_update_ts, "target_ts" => target_ts);
+                None
             }
+        };
+
+        self.merged_engine
+            .sync_merged(&mut self.apply_ctx, synced_target_ts)?;
+        self.apply_ctx.flush_observer();
+
+        if let Some(synced_target_ts) = synced_target_ts {
+            let target = self.wal_progress_targets.pop_front();
+            debug_assert!(target.is_some_and(|(ts, _)| ts == synced_target_ts));
+            self.last_update_ts = synced_target_ts;
+            self.synced_target_ts.set(synced_target_ts);
         }
         Ok(())
     }
 
     fn should_sync(&self) -> bool {
-        TimeStamp::physical_now().saturating_sub(self.last_update_ts().physical())
+        TimeStamp::physical_now().saturating_sub(self.last_update_ts.physical())
             >= self.config.sync_interval.as_millis()
     }
 
@@ -2169,7 +2178,7 @@ impl ReplicationWorker {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
 
-        let last_update_physical = self.last_update_ts().physical();
+        let last_update_physical = self.last_update_ts.physical();
         if let Some(stats) = &self.resolved_ts_stats {
             CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
                 .with_label_values(&["resolved"])

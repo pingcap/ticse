@@ -86,6 +86,7 @@ fn test_merged_engine_once() {
             raft_write_batch_size: ReadableSize::kb(256),
             ..Default::default()
         },
+        max_wal_target_time_span: Duration::from_secs(60),
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
         force_stop: Default::default(),
     };
@@ -206,7 +207,7 @@ fn update_merged_engine(
     }
     let router = merged_engine.get_router();
     let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router));
-    merged_engine.sync_merged(&mut apply_ctx).unwrap();
+    merged_engine.sync_merged(&mut apply_ctx, None).unwrap();
 }
 
 fn update_merged_engine_for_store(

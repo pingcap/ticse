@@ -76,7 +76,7 @@ impl WalProgressTargets {
 
 pub(crate) struct WalProgressFetcher {
     pd: Arc<dyn PdClient>,
-    last_update_ts: ArcTimeStamp,
+    synced_target_ts: ArcTimeStamp,
     timeout: Duration,
     tolerate_store_err: bool,
     thread_pool: tokio::runtime::Handle,
@@ -96,7 +96,7 @@ pub(crate) struct WalProgressFetcher {
 impl WalProgressFetcher {
     pub(crate) fn run(
         pd: Arc<dyn PdClient>,
-        last_update_ts: ArcTimeStamp,
+        synced_target_ts: ArcTimeStamp,
         timeout: Duration,
         config: &ReplicationWorkerConfig,
         thread_pool: tokio::runtime::Handle,
@@ -106,7 +106,7 @@ impl WalProgressFetcher {
         let interval = config.sync_interval.0;
         let fetcher = Arc::new(Self::new(
             pd,
-            last_update_ts,
+            synced_target_ts,
             timeout,
             config.tolerate_store_err,
             thread_pool.clone(),
@@ -127,10 +127,10 @@ impl WalProgressFetcher {
                             .inc();
                     }
                     Err(err) => {
+                        error!("fetch_target_ts_and_progress: failed: {:?}", err);
                         REP_FEATCH_WAL_TARGET_COUNTER
                             .with_label_values(&["error", ""])
                             .inc();
-                        error!("fetch_target_ts_and_progress: failed: {:?}", err);
                     }
                 }
 
@@ -142,7 +142,7 @@ impl WalProgressFetcher {
 
     fn new(
         pd: Arc<dyn PdClient>,
-        last_update_ts: ArcTimeStamp,
+        synced_target_ts: ArcTimeStamp,
         timeout: Duration,
         tolerate_store_err: bool,
         thread_pool: tokio::runtime::Handle,
@@ -155,7 +155,7 @@ impl WalProgressFetcher {
             .unwrap();
         Self {
             pd,
-            last_update_ts,
+            synced_target_ts,
             timeout,
             tolerate_store_err,
             http_client,
@@ -178,16 +178,24 @@ impl WalProgressFetcher {
                 "WalProgressFetcher: skip fetch, too many pending targets: {}",
                 targets.len()
             );
+            REP_FEATCH_WAL_TARGET_COUNTER
+                .with_label_values(&["warn", "too_many_pending"])
+                .inc();
             return Ok(None);
         }
 
         let last_target_ts = if let Some(last_target) = targets.back() {
             last_target.0
         } else {
-            self.last_update_ts.get()
+            self.synced_target_ts.get()
         };
         if last_target_ts.is_zero() {
-            debug!("WalProgressFetcher: skip fetch, replication working is initializing");
+            // Can not get target anymore. Should send an alarm.
+            warn!("WalProgressFetcher: skip fetch, last_target_ts is zero");
+            debug_assert!(false);
+            REP_FEATCH_WAL_TARGET_COUNTER
+                .with_label_values(&["fatal", "last_target_ts_zero"])
+                .inc();
             return Ok(None);
         }
 
