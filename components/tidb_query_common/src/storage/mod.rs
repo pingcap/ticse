@@ -5,11 +5,13 @@ pub mod ranges_iter;
 pub mod scanner;
 pub mod test_fixture;
 
+use anyhow::anyhow;
 use async_trait::async_trait;
 use kvproto::{coprocessor::KeyRange, metapb::Region};
 use raft::StateRole;
 
 pub use self::range::*;
+use crate::error::StorageError;
 
 pub type Result<T> = std::result::Result<T, crate::error::StorageError>;
 
@@ -133,7 +135,7 @@ pub trait RegionStorageAccessor: Sync {
     /// Otherwise, `FindRegionResult::NotFound` will be returned.
     /// The argument `key` should be the comparable format, you should use
     /// `Key::from_raw` encode the raw key.
-    async fn find_region_by_key(&self, key: &[u8]) -> Result<FindRegionResult>;
+    async fn find_region_by_key(&self, key: &[u8]) -> FindRegionResult;
     /// Get the local storage for the specified region.
     /// It receives a region and a list of key ranges which need to be scanned.
     async fn get_local_region_storage(
@@ -160,8 +162,8 @@ impl<S> StubAccessor<S> {
 impl<S> RegionStorageAccessor for StubAccessor<S> {
     type Storage = S;
 
-    async fn find_region_by_key(&self, _key: &[u8]) -> Result<FindRegionResult> {
-        unimplemented!()
+    async fn find_region_by_key(&self, _key: &[u8]) -> FindRegionResult {
+        FindRegionResult::with_not_found(None)
     }
 
     async fn get_local_region_storage(
@@ -169,6 +171,6 @@ impl<S> RegionStorageAccessor for StubAccessor<S> {
         _region: &Region,
         _key_ranges: &[KeyRange],
     ) -> Result<Self::Storage> {
-        unimplemented!()
+        Err(StorageError::from(anyhow!("unsupported")))
     }
 }

@@ -1654,18 +1654,16 @@ impl<E: Engine> RegionStorageAccessor for SecondarySnapStoreAccessor<E> {
     /// find the region by the specified key.
     /// The argument `key` should be the comparable format, you should use
     /// `Key::from_raw` encode the raw key.
-    async fn find_region_by_key(&self, key: &[u8]) -> StorageResult<FindRegionResult> {
+    async fn find_region_by_key(&self, key: &[u8]) -> FindRegionResult {
         let key_in_vec = key.to_vec();
         match self.region_info_accessor.find_region_info_by_key(key) {
             Some(info) => {
                 if info.region.get_start_key() <= key_in_vec.as_slice() {
-                    return Ok(FindRegionResult::with_found(info.region.clone(), info.role));
+                    return FindRegionResult::with_found(info.region.clone(), info.role);
                 }
-                Ok(FindRegionResult::with_not_found(Some(
-                    info.region.start_key.clone(),
-                )))
+                FindRegionResult::with_not_found(Some(info.region.start_key.clone()))
             }
-            None => Ok(FindRegionResult::with_not_found(None)),
+            None => FindRegionResult::with_not_found(None),
         }
     }
 
@@ -2980,58 +2978,58 @@ mod tests {
 
         // key is before any region, not found
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"a")).unwrap(),
+            block_on(accessor.find_region_by_key(b"a")),
             FindRegionResult::with_not_found(Some(b"b".to_vec())),
         );
         // key is region start, found
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"b")).unwrap(),
+            block_on(accessor.find_region_by_key(b"b")),
             FindRegionResult::with_found(r1.clone(), StateRole::Leader),
         );
         // key is in a region range, found
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"b1")).unwrap(),
+            block_on(accessor.find_region_by_key(b"b1")),
             FindRegionResult::with_found(r1.clone(), StateRole::Leader),
         );
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"c")).unwrap(),
+            block_on(accessor.find_region_by_key(b"c")),
             FindRegionResult::with_found(r1.clone(), StateRole::Leader),
         );
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"c1")).unwrap(),
+            block_on(accessor.find_region_by_key(b"c1")),
             FindRegionResult::with_found(r1.clone(), StateRole::Leader),
         );
         // key is a region's end, but not any region's end, not found
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"d")).unwrap(),
+            block_on(accessor.find_region_by_key(b"d")),
             FindRegionResult::with_not_found(Some(b"e".to_vec())),
         );
         // key is between a region's end and another region's start, not found
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"d1")).unwrap(),
+            block_on(accessor.find_region_by_key(b"d1")),
             FindRegionResult::with_not_found(Some(b"e".to_vec())),
         );
         // key is in a region, but the region is not a leader
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"e")).unwrap(),
+            block_on(accessor.find_region_by_key(b"e")),
             FindRegionResult::with_found(r2.clone(), StateRole::Follower),
         );
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"f")).unwrap(),
+            block_on(accessor.find_region_by_key(b"f")),
             FindRegionResult::with_found(r2.clone(), StateRole::Follower),
         );
         // key is a region's end, and another region's start found
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"g")).unwrap(),
+            block_on(accessor.find_region_by_key(b"g")),
             FindRegionResult::with_found(r3.clone(), StateRole::Leader),
         );
         // key is after all regions, not found without next_region_start
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"h")).unwrap(),
+            block_on(accessor.find_region_by_key(b"h")),
             FindRegionResult::with_not_found(None),
         );
         assert_eq!(
-            block_on(accessor.find_region_by_key(b"i")).unwrap(),
+            block_on(accessor.find_region_by_key(b"i")),
             FindRegionResult::with_not_found(None),
         );
     }
