@@ -2197,10 +2197,10 @@ impl RegisterHandler {
     }
 
     async fn handle_register(&mut self) {
-        let tag = self.snap_access.get_tag();
-        if let Err(e) = self.handle_register_impl().await {
+        if let Err(err) = self.handle_register_impl().await {
+            let tag = self.snap_access.get_tag();
             CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
-            match e {
+            match err {
                 Error::RegisterCancelled(msg) => {
                     info!("{} incremental scan cancelled: {}", tag, msg);
                 }
@@ -2226,7 +2226,6 @@ impl RegisterHandler {
     }
 
     async fn handle_register_impl(&mut self) -> Result<()> {
-        let tag = self.snap_access.get_tag();
         CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
 
         self.check_alive()?;
@@ -2236,6 +2235,7 @@ impl RegisterHandler {
             CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec();
         });
 
+        let tag = self.snap_access.get_tag();
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         info!("{} start incremental scan", tag; "checkpoint_ts" => self.checkpoint_ts,
@@ -2344,6 +2344,7 @@ impl RegisterHandler {
                 return Err(Error::RegisterCancelled("barrier cancelled".into()));
             }
 
+            // Send "initialized" event.
             if !self.send_register_result(None) {
                 // Should happen only when the sender/receiver is closed.
                 return Err(Error::RegisterCancelled(
