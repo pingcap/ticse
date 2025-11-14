@@ -87,6 +87,8 @@ pub enum Error {
     AsyncWriterDisabled,
     #[error("Other error: {0}")]
     Other(String),
+    #[error("dfs error: {0}")]
+    Dfs(String),
 }
 
 impl From<std::io::Error> for Error {

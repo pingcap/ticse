@@ -1,0 +1,141 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{fs, path::Path, sync::Arc, time::Duration};
+
+use kvengine::dfs::S3Fs;
+use kvproto::{metapb::Region, raft_serverpb::RegionLocalState};
+use protobuf::Message;
+use raft_proto::eraftpb::{Entry, EntryType};
+use rand::RngCore;
+use rfengine::{region_state_key, WriteBatch};
+use test_cloud_server::{must_wait, oss::prepare_dfs};
+use test_util::init_log_for_test;
+use tikv_util::config::{ReadableDuration, ReadableSize};
+
+#[test]
+fn test_rfengine_dfs_worker() {
+    init_log_for_test();
+    let (temp_dir, mut oss, mut dfs_conf) = prepare_dfs("rfengine_dfs_worker");
+    // By modifying the dispatch_timeout and write_timeout_per_mb, we can make
+    // dss_worker fail.
+    dfs_conf.conn_options.dispatch_timeout = ReadableDuration::millis(100);
+    dfs_conf.conn_options.write_timeout_per_mb = ReadableDuration::millis(100);
+
+    dfs_conf.conn_options.max_retry_count = 1;
+
+    let mut rf_cfg = rfengine::RfEngineConfig::default();
+    rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
+    rf_cfg.target_file_size = ReadableSize::kb(512);
+    rf_cfg.lightweight_backup = true;
+    rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
+    fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
+    let dir = temp_dir.path().join("raftdb");
+    let s3fs = Arc::new(S3Fs::new_from_config(dfs_conf));
+    let mut raft = open_engine(dir.as_path(), &rf_cfg, s3fs.clone());
+    init_raft_data(&raft);
+
+    // The dfs worker starts healthy after init.
+    wait_health(&raft, true, 15, "wait dfs worker init");
+
+    // Make DFS fail all so the worker becomes unhealthy.
+    oss.set_fail_all(true);
+    let mut entry_index = 1;
+    let entry_size = 64 * 1024;
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 6);
+    wait_health(&raft, false, 30, "wait dfs worker unhealthy");
+    raft.stop_worker(false);
+
+    // Restart the engine while the worker is unhealthy; it should remain unhealthy.
+    raft = open_engine(dir.as_path(), &rf_cfg, s3fs.clone());
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!raft.is_dfs_worker_healthy());
+
+    // Restore OSS so WAL uploads can succeed again, but the worker should
+    // recover healthy after a snapshot is persisted.
+    oss.set_fail_all(false);
+    oss.set_put_delay("snapshots", Duration::from_secs(1));
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 9);
+    assert!(
+        !raft.is_dfs_worker_healthy(),
+        "dfs worker should remain unhealthy until snapshot upload finishes"
+    );
+    oss.set_put_delay("snapshots", Duration::from_millis(0));
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 10);
+    wait_health(&raft, true, 15, "wait dfs worker recover after snapshot");
+    raft.stop_worker(false);
+
+    // Restart the engine while healthy; it should remain healthy after restart.
+    raft = open_engine(dir.as_path(), &rf_cfg, s3fs);
+    wait_health(
+        &raft,
+        true,
+        15,
+        "rfengine should stay healthy after restart",
+    );
+    oss.set_fail_all(true);
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 11);
+    wait_health(
+        &raft,
+        false,
+        15,
+        "rfengine should became unhealthy after oss fail",
+    );
+
+    raft.stop_worker(false);
+    oss.shutdown();
+}
+
+fn init_raft_data(raft: &rfengine::RfEngine) {
+    let mut wb = WriteBatch::new();
+    let key = region_state_key(1);
+    let mut region_local_state = RegionLocalState::new();
+    let mut region = Region::new();
+    region.set_id(1);
+    region_local_state.set_region(region);
+    let val = region_local_state.write_to_bytes().unwrap();
+    wb.set_state_bytes(1, 1, 0, key, val.into());
+    raft.write(wb).unwrap();
+}
+
+fn write_wal_to_epoch(
+    engine: &rfengine::RfEngine,
+    entry_index: &mut u64,
+    payload: usize,
+    target_epoch: u32,
+) {
+    while engine.get_epoch_offset().0 < target_epoch {
+        append_logs(engine, entry_index, payload, 1);
+    }
+}
+
+fn open_engine(dir: &Path, cfg: &rfengine::RfEngineConfig, s3fs: Arc<S3Fs>) -> rfengine::RfEngine {
+    let raft = rfengine::RfEngine::open(dir, cfg, None, Some(s3fs)).unwrap();
+    raft.set_engine_id(100);
+    raft
+}
+
+fn wait_health(raft: &rfengine::RfEngine, healthy: bool, seconds: usize, label: &str) {
+    must_wait(
+        || raft.is_dfs_worker_healthy() == healthy,
+        seconds,
+        || label.to_string(),
+    );
+}
+
+// Helper to append some raft logs to advance WAL progress.
+fn append_logs(engine: &rfengine::RfEngine, entry_index: &mut u64, payload: usize, count: usize) {
+    let mut rng = rand::thread_rng();
+    for _ in 0..count {
+        let mut entry = Entry::new();
+        entry.set_index(*entry_index);
+        entry.set_term(1);
+        entry.set_entry_type(EntryType::EntryNormal);
+        let mut data_buf = vec![0u8; payload];
+        rng.fill_bytes(&mut data_buf);
+        entry.set_data(data_buf.into());
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(1, 1, 0, &entry);
+        engine.write(wb).unwrap();
+        *entry_index += 1;
+    }
+}
