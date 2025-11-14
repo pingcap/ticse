@@ -173,6 +173,7 @@ impl SchedPool {
                 runtime,
                 task_monitor,
             } => {
+                let future = async move { tikv_util::init_task_local(future).await };
                 // Instrument with tokio-metrics to track schedule wait time
                 let instrumented = task_monitor.instrument(future);
                 runtime.spawn(instrumented);
