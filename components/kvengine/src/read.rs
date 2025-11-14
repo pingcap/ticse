@@ -24,7 +24,7 @@ use protobuf::Message;
 use tidb_query_datatype::{
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle},
+        table::{decode_common_handle, decode_int_handle, decode_table_id},
     },
     FieldTypeFlag,
 };
@@ -62,6 +62,7 @@ use crate::{
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
         Value,
     },
+    table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
     *,
 };
@@ -1884,6 +1885,77 @@ impl SnapAccessCore {
         self.data.columnar_table_ids.clone()
     }
 
+    // Filter the columnar table ids that are not empty.
+    // `table_ids` is the list of table ids to filter.
+    // Returns the list of columnar table ids that are not empty. If the table_id is
+    // not in the snapshot, it will be filtered out.
+    // NOTE: The caller should guarantee that table_ids is sorted.
+    pub fn filter_columnar_table_ids_not_empty(&self, table_ids: &[i64]) -> HashSet<i64> {
+        if table_ids.is_empty() {
+            return HashSet::new();
+        }
+        let columnar_table_ids = self
+            .data
+            .columnar_table_ids
+            .iter()
+            .cloned()
+            .collect::<HashSet<_>>();
+        let mut filtered_table_ids = HashSet::new();
+        let mut iter = self.new_memtable_unconverted_l0_iterator();
+        let mut delta_data_table_id = table_ids[0];
+        for &table_id in table_ids {
+            if !columnar_table_ids.contains(&table_id) {
+                continue;
+            }
+
+            // Optimize the seek if there are lots of tables are empty.
+            if table_id >= delta_data_table_id {
+                // Check data exists in the snapshot delta data.
+                let table_key_prefix = encode_table_prefix_key(table_id);
+                iter.seek(table_key_prefix.as_ref());
+                if iter.valid() {
+                    let key = iter.key();
+                    delta_data_table_id = decode_table_id(key.deref()).unwrap_or(i64::MAX);
+                    if key.starts_with(table_key_prefix.as_ref().deref()) {
+                        filtered_table_ids.insert(table_id);
+                    }
+                    continue;
+                }
+            }
+
+            // Check data exists in the snapshots columnar files.
+            if self.columnar_files_contains_table(table_id) {
+                filtered_table_ids.insert(table_id);
+            }
+        }
+        filtered_table_ids
+    }
+
+    fn new_memtable_unconverted_l0_iterator(&self) -> Box<dyn table::Iterator> {
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        for mem_tbl in &self.data.mem_tbls {
+            iters.push(mem_tbl.get_cf(WRITE_CF).new_iterator(false));
+        }
+        for l0 in &self.data.col_levels.unconverted_l0s {
+            let Some(l0_write_cf) = l0.get_cf(WRITE_CF) else {
+                continue;
+            };
+            iters.push(l0_write_cf.new_iterator(false, false));
+        }
+        table::new_merge_iterator(iters, false)
+    }
+
+    fn columnar_files_contains_table(&self, table_id: i64) -> bool {
+        for columnar_level in &self.data.col_levels.levels {
+            for file in &columnar_level.files {
+                if file.has_table(table_id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     // validate_cached_value validate the cached value for the given inner_key and
     // snap_version.
     // By checking the mem tables with greater snap_version, we ensure the cached
@@ -2185,6 +2257,16 @@ impl CloudColumnarReaders {
         start_ts: u64,
         concurrency: usize,
     ) -> Self {
+        let mut table_ids = tables
+            .iter()
+            .map(|table| table.table_id)
+            .collect::<Vec<_>>();
+        table_ids.sort_unstable();
+        let filtered_table_ids = snap_access.filter_columnar_table_ids_not_empty(&table_ids);
+        let tables = tables
+            .into_iter()
+            .filter(|table| filtered_table_ids.contains(&table.table_id))
+            .collect::<Vec<_>>();
         let concurrency = if tables.len() > 1 && concurrency > 1 {
             concurrency
         } else {
