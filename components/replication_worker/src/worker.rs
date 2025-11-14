@@ -1144,12 +1144,8 @@ impl ReplicationWorker {
 
         let merged_store_id = self.merged_store_id();
         info!("send_resolved_ts"; "last_update_ts" => self.last_update_ts, "store" => merged_store_id);
-
         self.resolved_regions.clear();
-        let mut resume_registers: HashMap<u64 /* region_id */, Vec<RequestKey>> =
-            HashMap::default();
         let mut stats = ResolvedTsStats::default();
-
         for (&region_id, delegate) in &mut self.region_delegates {
             try_force_stop_err!(self);
             tikv_util::set_current_region(region_id);
@@ -1186,6 +1182,7 @@ impl ReplicationWorker {
             stats.record_resolved_region(region_id, ts);
 
             debug!("{} send_resolved_ts: {}", tag, ts);
+            let mut resume_reqs = vec![];
             for (req_key, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts {
                     if req_info.state.is_initialized() {
@@ -1198,12 +1195,22 @@ impl ReplicationWorker {
                             .push(region_id);
                         req_info.resolved_ts = ts;
                     } else if req_info.state.can_resume_by_resolved_ts(ts) {
-                        resume_registers
-                            .entry(region_id)
-                            .or_default()
-                            .push(*req_key);
+                        resume_reqs.push(*req_key);
                     }
                 }
+            }
+
+            if !resume_reqs.is_empty() {
+                let kv = self.merged_engine.get_kv();
+                // If region not found / version not match, the delegate will be removed later.
+                if let Ok(shard) = kv.get_shard_with_ver(region_id, delegate.region_ver) {
+                    // Flush pending events in observer. Ref `handle_register`.
+                    self.apply_ctx.flush_observer_region(region_id);
+
+                    let snap_access = shard.new_snap_access();
+                    let tx = self.tx.clone();
+                    delegate.resume_registers(resume_reqs, snap_access, tx);
+                };
             }
         }
 
@@ -1231,62 +1238,8 @@ impl ReplicationWorker {
             }
         }
 
-        self.try_resume_registers(resume_registers);
-
         self.resolved_ts_stats = Some(stats);
         Ok(())
-    }
-
-    fn try_resume_registers(&mut self, registers: HashMap<u64, Vec<RequestKey>>) {
-        for (region_id, req_keys) in registers {
-            self.try_resume_register(region_id, req_keys);
-        }
-    }
-
-    fn try_resume_register(&mut self, region_id: u64, req_keys: Vec<RequestKey>) {
-        let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            debug_assert!(false);
-            return;
-        };
-
-        let kv = self.merged_engine.get_kv();
-        let Ok(shard) = kv.get_shard_with_ver(region_id, delegate.region_ver) else {
-            // Region not found / version not match, the delegate will be removed later.
-            return;
-        };
-        let tag = shard.tag();
-
-        // Flush pending events in observer. Ref `handle_register`.
-        self.apply_ctx.flush_observer_region(region_id);
-
-        let snap_access = shard.new_snap_access();
-        for req_key in req_keys {
-            let Some(request_info) = delegate.requests.get_mut(&req_key) else {
-                debug_assert!(false);
-                continue;
-            };
-            let (request, init_id) = request_info.state.must_get_blocked();
-            debug_assert_eq!(
-                request.get_region_epoch().get_version(),
-                snap_access.get_version()
-            );
-            let conn_id = req_key.conn_id;
-            let request_id = req_key.request_id;
-            if self
-                .tx
-                .send(CdcMsg::ResumeRegister {
-                    conn_id,
-                    request_id,
-                    snap_access: snap_access.clone(),
-                    init_id,
-                })
-                .is_err()
-            {
-                // Just warning. The resume will be triggered in next `send_resolved_ts`.
-                warn!("{} try_resume_register: send message failed", tag;
-                    "conn" => ?conn_id, "request" => %request_id);
-            }
-        }
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {

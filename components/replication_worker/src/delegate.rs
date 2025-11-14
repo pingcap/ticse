@@ -14,15 +14,15 @@ use cdc::{
     CdcEvent, Conn, ConnId, Sink,
 };
 use collections::HashMap;
-use kvengine::{table::SnapVersion, IdVer, ShardTag};
+use kvengine::{table::SnapVersion, IdVer, ShardTag, SnapAccess};
 use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use resolved_ts::Resolver;
-use tikv_util::{debug, error, info, warn};
+use tikv_util::{debug, error, info, mpsc::Sender, warn};
 use txn_types::TimeStamp;
 
-use crate::{error::Result, util::build_request_range, Error};
+use crate::{error::Result, util::build_request_range, CdcMsg, Error};
 
 /// An identifier of a ChangeDataRequest.
 ///
@@ -240,13 +240,6 @@ impl RequestState {
         match self {
             RequestState::Blocked { init_id, .. } => *init_id == req_init_id,
             _ => false,
-        }
-    }
-
-    pub(crate) fn must_get_blocked(&self) -> (&cdcpb::ChangeDataRequest, InitId) {
-        match self {
-            RequestState::Blocked { request, init_id } => (request, *init_id),
-            _ => unreachable!(),
         }
     }
 
@@ -633,5 +626,45 @@ impl RegionDelegate {
             .state
             .is_blocked_with_id(init_id)
             .then_some(req_info)
+    }
+
+    pub(crate) fn resume_registers(
+        &mut self,
+        req_keys: Vec<RequestKey>,
+        snap_access: SnapAccess,
+        tx: Sender<CdcMsg>,
+    ) {
+        for req_key in req_keys {
+            let Some(request_info) = self.requests.get(&req_key) else {
+                debug_assert!(false); // Checked in `send_resolved_ts`.
+                continue;
+            };
+            let (request, init_id) = match &request_info.state {
+                RequestState::Blocked { request, init_id } => (request, *init_id),
+                _ => {
+                    debug_assert!(false); // Checked in `send_resolved_ts`.
+                    continue;
+                }
+            };
+            debug_assert_eq!(
+                request.get_region_epoch().get_version(),
+                snap_access.get_version()
+            );
+            let conn_id = req_key.conn_id;
+            let request_id = req_key.request_id;
+            if tx
+                .send(CdcMsg::ResumeRegister {
+                    conn_id,
+                    request_id,
+                    snap_access: snap_access.clone(),
+                    init_id,
+                })
+                .is_err()
+            {
+                // Just warning. The resume will be triggered again in next `send_resolved_ts`.
+                warn!("{} try_resume_register: send message failed", snap_access.get_tag();
+                    "conn" => ?conn_id, "request" => %request_id);
+            }
+        }
     }
 }
