@@ -63,7 +63,9 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
-    delegate::{InitAlive, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey},
+    delegate::{
+        InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
+    },
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
@@ -837,7 +839,7 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request_id: RequestId,
         snap_access: SnapAccess,
-        init_id: u64,
+        init_id: InitId,
     ) {
         let tag = snap_access.get_tag();
         let region_id = snap_access.get_id();
@@ -853,7 +855,7 @@ impl ReplicationWorker {
             self.mut_blocked_request_info(region_id, conn_id, request_id, init_id)
         else {
             info!("{} handle_resume_register: ignore stale resume", tag;
-                "conn" => ?conn_id, "request" => %request_id, "init_id" => init_id);
+                "conn" => ?conn_id, "request" => %request_id, "init_id" => ?init_id);
             return;
         };
 
@@ -886,7 +888,7 @@ impl ReplicationWorker {
         region_id: u64,
         conn_id: ConnId,
         request_id: RequestId,
-        init_id: u64,
+        init_id: InitId,
         err_opt: Option<cdc::Error>,
     ) -> cdc::Result<()> {
         let tag = self.get_region_tag(region_id, 0);
@@ -897,7 +899,7 @@ impl ReplicationWorker {
         let Some(request_info) = delegate.mut_initializing_request(conn_id, request_id, init_id)
         else {
             info!("{} handle_register_result: ignore stale result", tag;
-                "conn" => ?conn_id, "request" => %request_id, "init_id" => init_id);
+                "conn" => ?conn_id, "request" => %request_id, "init_id" => ?init_id);
             return Ok(());
         };
 
@@ -2212,7 +2214,7 @@ impl ReplicationWorker {
         region_id: u64,
         conn_id: ConnId,
         request_id: RequestId,
-        init_id: u64,
+        init_id: InitId,
     ) -> Option<&mut RequestInfo> {
         let delegate = self.region_delegates.get_mut(&region_id)?;
         delegate.mut_blocked_request(conn_id, request_id, init_id)
@@ -2230,7 +2232,7 @@ struct RegisterHandler {
     checkpoint_ts: u64,
     event_rows: Vec<EventRow>,
     initialized: bool,
-    init_id: u64,
+    init_id: InitId,
     init_alive: InitAlive,
     concurrency_kb: Arc<Semaphore>,
 }
@@ -2240,7 +2242,7 @@ impl RegisterHandler {
         conn_id: ConnId,
         request: &ChangeDataRequest,
         snap_access: SnapAccess,
-        init_id: u64,
+        init_id: InitId,
         init_alive: InitAlive,
         concurrency_kb: Arc<Semaphore>,
         sender: Sender<CdcMsg>,
@@ -2433,7 +2435,7 @@ impl RegisterHandler {
 
     fn send_register_result(&self, err_opt: Option<cdc::Error>) -> bool /* ok */ {
         debug!("{} incremental scan: send register result", self.snap_access.get_tag();
-            "init_id" => self.init_id, "err" => ?err_opt,
+            "init_id" => ?self.init_id, "err" => ?err_opt,
             "request" => %self.request_id, "conn" => ?self.conn_id);
         self.sender
             .send(CdcMsg::RegisterResult {

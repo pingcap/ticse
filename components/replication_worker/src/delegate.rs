@@ -4,7 +4,7 @@ use std::{
     fmt, mem,
     result::Result as StdResult,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -83,32 +83,51 @@ impl fmt::Debug for RequestKey {
     }
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct InitAlive {
-    inner: Arc<()>,
+/// The unique ID to identify an initialization.
+///
+/// Other fields (e.g., snap_version + checkpoint_ts) is not safe enough
+/// when the sink is failed and the initialization is retried, and
+/// previous initialization is still running.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitId(u64);
+
+lazy_static::lazy_static! {
+    static ref INIT_ID_ALLOC: AtomicU64 = AtomicU64::new(1);
+}
+
+fn alloc_init_id() -> InitId {
+    InitId(INIT_ID_ALLOC.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Used to cancel register task when delegate is dropped.
+#[derive(Clone)]
+pub(crate) struct InitAlive(Arc<AtomicBool>);
+
+impl Default for InitAlive {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
 }
 
 impl InitAlive {
     pub(crate) fn ok(&self) -> bool {
-        Arc::strong_count(&self.inner) > 1
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn drop(&self) {
+        self.0.store(false, Ordering::Relaxed)
     }
 }
 
 pub(crate) enum RequestState {
     Blocked {
         request: cdcpb::ChangeDataRequest,
-
-        /// The unique ID to identify an initialization.
-        ///
-        /// Other fields (e.g., snap_version + checkpoint_ts) is not safe enough
-        /// when the sink is failed and the initialization is retried, and
-        /// previous initialization is still running.
-        init_id: u64,
+        init_id: InitId,
     },
     Initializing {
         events: Vec<cdcpb::Event>,
         bytes: u64,
-        init_id: u64,
+        init_id: InitId,
         alive: InitAlive,
     },
     Initialized,
@@ -138,14 +157,6 @@ impl fmt::Debug for RequestState {
     }
 }
 
-lazy_static::lazy_static! {
-    static ref INIT_ID_ALLOC: AtomicU64 = AtomicU64::new(1);
-}
-
-fn alloc_init_id() -> u64 {
-    INIT_ID_ALLOC.fetch_add(1, Ordering::Relaxed)
-}
-
 impl RequestState {
     pub(crate) fn new_initializing() -> Self {
         RequestState::Initializing {
@@ -160,14 +171,14 @@ impl RequestState {
         matches!(self, RequestState::Initializing { .. })
     }
 
-    pub(crate) fn is_initializing_with_id(&self, req_init_id: u64) -> bool {
+    pub(crate) fn is_initializing_with_id(&self, req_init_id: InitId) -> bool {
         match self {
             RequestState::Initializing { init_id, .. } => *init_id == req_init_id,
             _ => false,
         }
     }
 
-    pub(crate) fn get_init_id(&self) -> Option<u64> {
+    pub(crate) fn get_init_id(&self) -> Option<InitId> {
         match self {
             RequestState::Blocked { init_id, .. } => Some(*init_id),
             RequestState::Initializing { init_id, .. } => Some(*init_id),
@@ -225,32 +236,30 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn is_blocked_with_id(&self, req_init_id: u64) -> bool {
+    pub(crate) fn is_blocked_with_id(&self, req_init_id: InitId) -> bool {
         match self {
             RequestState::Blocked { init_id, .. } => *init_id == req_init_id,
             _ => false,
         }
     }
 
-    pub(crate) fn must_get_blocked(&self) -> (&cdcpb::ChangeDataRequest, u64 /* init_id */) {
+    pub(crate) fn must_get_blocked(&self) -> (&cdcpb::ChangeDataRequest, InitId) {
         match self {
             RequestState::Blocked { request, init_id } => (request, *init_id),
             _ => unreachable!(),
         }
     }
 
-    pub(crate) fn must_resume(
-        &mut self,
-    ) -> (cdcpb::ChangeDataRequest, u64 /* init_id */, InitAlive) {
+    pub(crate) fn must_resume(&mut self) -> (cdcpb::ChangeDataRequest, InitId, InitAlive) {
         let init_id = self.get_init_id().unwrap();
         let alive = InitAlive::default();
-        let state = RequestState::Initializing {
+        let new_state = RequestState::Initializing {
             events: vec![],
             bytes: 0,
             init_id,
             alive: alive.clone(),
         };
-        match mem::replace(self, state) {
+        match mem::replace(self, new_state) {
             RequestState::Blocked {
                 ref mut request, ..
             } => (mem::take(request), init_id, alive),
@@ -261,7 +270,8 @@ impl RequestState {
 
 impl Drop for RequestState {
     fn drop(&mut self) {
-        if let RequestState::Initializing { bytes, .. } = self {
+        if let RequestState::Initializing { bytes, alive, .. } = self {
+            alive.drop();
             CDC_PENDING_BYTES_GAUGE.sub(*bytes as i64);
         }
     }
@@ -306,7 +316,7 @@ impl RegionRequests {
         request: &cdcpb::ChangeDataRequest,
         conn_id: ConnId,
         checkpoint_resolved: bool,
-    ) -> StdResult<(u64 /* init_id */, Option<InitAlive>), String /* current_state */> {
+    ) -> StdResult<(InitId, Option<InitAlive>), String /* current_state */> {
         let request_id: RequestId = request.get_request_id().into();
         let request_key = RequestKey::new(conn_id, request_id);
         if let Some(request_info) = self.inner.get(&request_key) {
@@ -599,7 +609,7 @@ impl RegionDelegate {
         &mut self,
         conn_id: ConnId,
         request_id: RequestId,
-        init_id: u64,
+        init_id: InitId,
     ) -> Option<&mut RequestInfo> {
         let req_info = self
             .requests
@@ -614,7 +624,7 @@ impl RegionDelegate {
         &mut self,
         conn_id: ConnId,
         request_id: RequestId,
-        init_id: u64,
+        init_id: InitId,
     ) -> Option<&mut RequestInfo> {
         let req_info = self
             .requests
