@@ -2352,7 +2352,7 @@ impl RegisterHandler {
         CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
         info!("{} incremental scan finished", tag; "checkpoint_ts" => self.checkpoint_ts,
             "request" => %self.request_id, "conn" => ?self.conn_id, "takes" => ?takes,
-            "estimated_size" => estimated_kv_size, "actual_size" => entries_bytes);
+            "entries_bytes" => entries_bytes);
         Ok(())
     }
 
@@ -2393,6 +2393,7 @@ impl RegisterHandler {
                 return Err(Error::RegisterCancelled("barrier cancelled".into()));
             }
 
+            // Send "initialized" event.
             if !self.send_register_result(None) {
                 // Should happen only when the sender/receiver is closed.
                 return Err(Error::RegisterCancelled(
