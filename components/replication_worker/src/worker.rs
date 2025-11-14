@@ -808,7 +808,7 @@ impl ReplicationWorker {
         let (request, init_id_, init_alive) = request_info.state.must_resume();
         debug_assert_eq!(init_id, init_id_);
         debug_assert_eq!(request.region_id, region_id);
-        // Version has been checked in `try_resume_register`.
+        // Version has been checked in `send_resolved_ts`.
         debug_assert_eq!(
             request.get_region_epoch().get_version(),
             snap_access.get_version()
@@ -1146,12 +1146,13 @@ impl ReplicationWorker {
                             .or_default()
                             .push(region_id);
                         req_info.resolved_ts = ts;
-                    } else if req_info.state.can_resume_by_resolved_ts(ts) {
-                        resume_reqs.push(*req_key);
+                    } else if let Some(init_id) = req_info.state.can_resume_by_resolved_ts(ts) {
+                        resume_reqs.push((*req_key, init_id));
                     }
                 }
             }
 
+            // Resume blocked requests.
             if !resume_reqs.is_empty() {
                 let kv = self.merged_engine.get_kv();
                 // If region not found / version not match, the delegate will be removed later.
@@ -1160,8 +1161,25 @@ impl ReplicationWorker {
                     self.apply_ctx.flush_observer_region(region_id);
 
                     let snap_access = shard.new_snap_access();
-                    let tx = self.tx.clone();
-                    delegate.resume_registers(resume_reqs, snap_access, tx);
+                    for (req_key, init_id) in resume_reqs {
+                        let conn_id = req_key.conn_id;
+                        let request_id = req_key.request_id;
+                        if self
+                            .tx
+                            .send(CdcMsg::ResumeRegister {
+                                conn_id,
+                                request_id,
+                                snap_access: snap_access.clone(),
+                                init_id,
+                            })
+                            .is_err()
+                        {
+                            // Just warning. The resume will be triggered again in next
+                            // `send_resolved_ts`.
+                            warn!("{} send_resolved_ts: send resume_register message failed", snap_access.get_tag();
+                                "conn" => ?conn_id, "request" => %request_id);
+                        }
+                    }
                 };
             }
         }
