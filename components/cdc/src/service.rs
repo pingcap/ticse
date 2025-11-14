@@ -25,7 +25,7 @@ use kvproto::{
 use tikv_util::{error, info, warn, worker::*};
 
 use crate::{
-    channel::{channel, MemoryQuota, Sink, CDC_CHANNEL_CAPACITY},
+    channel::{channel, MemoryQuota, Sink, CDC_CHANNLE_CAPACITY},
     delegate::{Downstream, DownstreamId, DownstreamState},
     endpoint::{Deregister, Task},
 };
@@ -209,7 +209,7 @@ impl ChangeData for Service {
         mut sink: DuplexSink<ChangeDataEvent>,
     ) {
         let (event_sink, mut event_drain) =
-            channel(CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
+            channel(CDC_CHANNLE_CAPACITY, self.memory_quota.clone());
         let peer = ctx.peer();
         let conn = Conn::new(event_sink, peer);
         let conn_id = conn.get_id();
