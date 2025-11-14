@@ -19,7 +19,7 @@ use test_cloud_server::{
 use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
     codec::bytes::encode_bytes,
-    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize},
     info, logger,
     time::Instant,
 };
@@ -158,7 +158,7 @@ fn test_random_replication() {
     rep_config.enabled = true;
     rep_config.update_stores_wal_size_limit =
         (rfengine_wal_target_size * NODES_COUNT as u64).into();
-    rep_config.incr_scan_memory_limit = AbsoluteOrPercentSize::Percent(5.0);
+    rep_config.incr_scan_concurrency_limit = *[8, 32, 1024].choose(&mut rng).unwrap();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);

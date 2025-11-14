@@ -146,9 +146,7 @@ pub struct ReplicationWorker {
     wal_progress_targets: WalProgressTargets,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
-
-    // Convert to KB. Semaphore only support `u32` value.
-    incr_scan_concurrency_kb: Arc<Semaphore>,
+    incr_scan_concurrency_limit: Arc<Semaphore>,
 
     working_dir: PathBuf,
     stop: bool,
@@ -258,9 +256,8 @@ impl ReplicationWorker {
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
 
-        let incr_scan_concurrency_kb = Arc::new(Semaphore::new(
-            (config.incr_scan_memory_limit.as_memory_size() >> 10) as usize,
-        ));
+        let incr_scan_concurrency_limit =
+            Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
 
         let gc_runner = GcRunner::new(
             merged_engine.get_kv(),
@@ -296,7 +293,7 @@ impl ReplicationWorker {
             wal_progress_targets: WalProgressTargets::default(),
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
-            incr_scan_concurrency_kb,
+            incr_scan_concurrency_limit,
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -820,7 +817,7 @@ impl ReplicationWorker {
                 snap_access,
                 init_id,
                 init_alive,
-                self.incr_scan_concurrency_kb.clone(),
+                self.incr_scan_concurrency_limit.clone(),
                 self.tx.clone(),
                 sink,
             );
@@ -874,7 +871,7 @@ impl ReplicationWorker {
             snap_access,
             init_id,
             init_alive,
-            self.incr_scan_concurrency_kb.clone(),
+            self.incr_scan_concurrency_limit.clone(),
             self.tx.clone(),
             sink,
         );
@@ -2205,7 +2202,7 @@ struct RegisterHandler {
     initialized: bool,
     init_id: InitId,
     init_alive: InitAlive,
-    concurrency_kb: Arc<Semaphore>,
+    concurrency_limit: Arc<Semaphore>,
 }
 
 impl RegisterHandler {
@@ -2215,7 +2212,7 @@ impl RegisterHandler {
         snap_access: SnapAccess,
         init_id: InitId,
         init_alive: InitAlive,
-        concurrency_kb: Arc<Semaphore>,
+        concurrency_limit: Arc<Semaphore>,
         sender: Sender<CdcMsg>,
         sink: cdc::Sink,
     ) -> Self {
@@ -2236,15 +2233,15 @@ impl RegisterHandler {
             initialized: false,
             init_id,
             init_alive,
-            concurrency_kb,
+            concurrency_limit,
         }
     }
 
     async fn handle_register(&mut self) {
-        let tag = self.snap_access.get_tag();
-        if let Err(e) = self.handle_register_impl().await {
+        if let Err(err) = self.handle_register_impl().await {
+            let tag = self.snap_access.get_tag();
             CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
-            match e {
+            match err {
                 Error::RegisterCancelled(msg) => {
                     info!("{} incremental scan cancelled: {}", tag, msg);
                 }
@@ -2270,13 +2267,9 @@ impl RegisterHandler {
     }
 
     async fn handle_register_impl(&mut self) -> Result<()> {
-        let tag = self.snap_access.get_tag();
         CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
 
-        let estimated_kv_size = self
-            .snap_access
-            .get_delta_write_estimated_kv_size(self.checkpoint_ts);
-        let _permit = self.acquire_permit(estimated_kv_size).await?;
+        let _permit: OwnedSemaphorePermit = self.acquire_permit().await?;
         self.check_alive()?;
 
         CDC_SCAN_TASKS.with_label_values(&["ongoing"]).inc();
@@ -2284,11 +2277,11 @@ impl RegisterHandler {
             CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec();
         });
 
+        let tag = self.snap_access.get_tag();
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         info!("{} start incremental scan", tag; "checkpoint_ts" => self.checkpoint_ts,
-            "request" => %self.request_id, "conn" => ?self.conn_id,
-            "estimated_size" => estimated_kv_size);
+            "request" => %self.request_id, "conn" => ?self.conn_id);
         // scan incremental write after checkpoint ts;
         let start_time = Instant::now_coarse();
         let mut write_iter = self
@@ -2420,23 +2413,15 @@ impl RegisterHandler {
             .is_ok()
     }
 
-    async fn acquire_permit(&self, estimated_kv_size: u64) -> Result<Option<OwnedSemaphorePermit>> {
-        let size_in_kb = (estimated_kv_size >> 10) as u32;
-        let permit_opt = if size_in_kb > 0 {
-            let permit = self
-                .concurrency_kb
-                .clone()
-                .acquire_many_owned(size_in_kb)
-                .await
-                .map_err(|_| {
-                    // Semaphore closed, replication worker should be dropped.
-                    Error::RegisterCancelled("semaphore closed".into())
-                })?;
-            Some(permit)
-        } else {
-            None
-        };
-        Ok(permit_opt)
+    async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.concurrency_limit
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                // Semaphore closed, replication worker should be dropped.
+                Error::RegisterCancelled("semaphore closed".into())
+            })
     }
 
     fn check_alive(&self) -> Result<()> {

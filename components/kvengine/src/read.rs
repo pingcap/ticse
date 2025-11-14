@@ -787,34 +787,6 @@ impl SnapAccessCore {
         Box::new(AsyncMergeIterator::new(iters, false, false))
     }
 
-    pub fn get_delta_write_estimated_kv_size(&self, since_ts: u64) -> u64 {
-        let mut kv_size = 0u64;
-        for mem_tbl in &self.data.mem_tbls {
-            if mem_tbl.data_max_ts() > since_ts {
-                kv_size += mem_tbl.get_cf(WRITE_CF).size() as u64;
-            }
-        }
-        for l0 in &self.data.l0_tbls {
-            if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                if tbl.max_ts > since_ts {
-                    kv_size += tbl.kv_size;
-                }
-            }
-        }
-        let scf = self.data.get_cf(WRITE_CF);
-        for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 || lh.max_ts <= since_ts {
-                continue;
-            }
-            kv_size += lh
-                .tables
-                .iter()
-                .filter_map(|x| (x.max_ts > since_ts).then_some(x.kv_size))
-                .sum::<u64>();
-        }
-        kv_size
-    }
-
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence
     }
