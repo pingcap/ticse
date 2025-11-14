@@ -46,21 +46,26 @@ use native_br::{
 };
 use pd_client::{util::get_all_stores_except_tiflash, PdClient, RegionStat};
 use rfengine::{RfEngine, MIN_EPOCH_ROTATE_LEN, TRUNCATE_ALL_INDEX};
-use rfstore::store::ApplyContext;
+use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{json, Value};
 use tikv_util::{
-    box_err, box_try, codec, debug, error, info,
+    box_err, box_try, codec, debug, error,
+    future::paired_future_callback,
+    info,
     mpsc::{Receiver, SendError, Sender},
     thd_name,
     time::Instant,
-    trace, warn,
+    trace, warn, worker,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
-    delegate::{RegionDelegate, RegionResolver, RequestId, RequestKey},
+    delegate::{
+        InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
+    },
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
@@ -111,6 +116,7 @@ pub struct ReplicationWorker {
     health_service: Option<HealthService>,
     kube_api: Option<Arc<KubeApi>>,
     runtime: tokio::runtime::Runtime,
+    gc_worker: Option<worker::Worker>,
 
     keyspaces: HashMap<u32, Keyspace>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
@@ -132,6 +138,7 @@ pub struct ReplicationWorker {
     wal_progress_targets: WalProgressTargets,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
+    incr_scan_concurrency_limit: Arc<Semaphore>,
 
     working_dir: PathBuf,
     stop: bool,
@@ -222,8 +229,14 @@ impl ReplicationWorker {
             .enable_all()
             .build()
             .unwrap();
+        let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
+        let gc_worker = worker::Builder::new("rep-gc-worker").create();
+        gc_worker.start_with_timer("rep-gc-worker", gc_runner);
+
         let interval = config.report_region_interval.0;
         let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
+        let incr_scan_concurrency_limit =
+            Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
             let raft = merged_engine.get_raft();
             let kv = merged_engine.get_kv();
@@ -247,6 +260,7 @@ impl ReplicationWorker {
             grpc_server: None,
             health_service: None,
             kube_api,
+            gc_worker: Some(gc_worker),
             keyspaces,
             cdc_addrs,
             conns: Default::default(),
@@ -261,6 +275,7 @@ impl ReplicationWorker {
             wal_progress_targets: WalProgressTargets::default(),
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
+            incr_scan_concurrency_limit,
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -305,6 +320,9 @@ impl ReplicationWorker {
         let _ = self.grpc_server.take();
         if let Some(health_service) = self.health_service.take() {
             health_service.shutdown();
+        }
+        if let Some(gc_worker) = self.gc_worker.take() {
+            gc_worker.stop()
         }
     }
 
@@ -439,16 +457,25 @@ impl ReplicationWorker {
                 let res = self.handler_spawn_register_handler(request, conn_id, snap_access);
                 self.handle_result(res, "spawn_register_handler");
             }
-            CdcMsg::RegisterResult {
-                event,
+            CdcMsg::ResumeRegister {
                 conn_id,
-                initialized,
+                request_id,
+                snap_access,
                 init_id,
             } => {
-                tikv_util::set_current_region(event.region_id);
-                let region_id = event.region_id;
-                let request_id: RequestId = event.request_id.into();
-                let res = self.handle_register_result(event, conn_id, initialized, init_id);
+                tikv_util::set_current_region(snap_access.get_id());
+                self.handle_resume_register(conn_id, request_id, snap_access, init_id);
+            }
+            CdcMsg::RegisterResult {
+                region_id,
+                conn_id,
+                request_id,
+                init_id,
+                err_opt,
+            } => {
+                tikv_util::set_current_region(region_id);
+                let res =
+                    self.handle_register_result(region_id, conn_id, request_id, init_id, err_opt);
                 if let Err(err) = &res {
                     self.deregister_region_on_error(conn_id, request_id, region_id, err);
                 }
@@ -619,6 +646,13 @@ impl ReplicationWorker {
         self.conn_regions.insert(conn_id, HashSet::default());
     }
 
+    // The process of register:
+    // 1. Check region existence and epoch.
+    // 2. Flush observer for region.
+    // 3. Get snap access.
+    // 4. Send message to spawn register handler.
+    // 5. In message handler, set state to Initializing.
+    // 6. Spawn register handler.
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
         let Some(shard) = self.merged_engine.get_kv().get_shard(request.region_id) else {
@@ -718,6 +752,12 @@ impl ReplicationWorker {
             return Ok(());
         };
         conn_regions.insert(region_id);
+        let Some(conn) = self.conns.get(&conn_id) else {
+            warn!("{} cdc register: conn not found", tag; "conn" => ?conn_id);
+            debug_assert!(false);
+            return Ok(());
+        };
+        let sink = conn.get_sink().clone();
 
         let delegate = self.region_delegates.entry(region_id).or_insert_with(|| {
             RegionDelegate::new(merged_store_id, region_id, snap_access.get_version())
@@ -729,7 +769,17 @@ impl ReplicationWorker {
             return Ok(());
         }
 
-        let init_id = match delegate.requests.add(&request, conn_id) {
+        // Check if all transactions with `start_ts <= checkpoint_ts` have been
+        // committed.
+        let resolved_ts = delegate.resolver.as_ref().and_then(|x| x.resolved_ts());
+        let checkpoint_resolved = resolved_ts
+            .is_some_and(|resolved_ts| request.checkpoint_ts <= resolved_ts.into_inner());
+
+        let (init_id, init_alive_opt) = match delegate.requests.add(
+            &request,
+            conn_id,
+            checkpoint_resolved,
+        ) {
             Ok(init_id) => init_id,
             Err(current_state) => {
                 info!("{} cdc register: ignore duplicate request", tag;
@@ -737,67 +787,124 @@ impl ReplicationWorker {
                 return Ok(());
             }
         };
-        let mut register_handler =
-            RegisterHandler::new(conn_id, &request, snap_access, init_id, self.tx.clone());
-        debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
+
+        // `init_alive_opt` is `Some` when state is `Initializing`.
+        if let Some(init_alive) = init_alive_opt {
+            debug_assert!(checkpoint_resolved);
+            let mut register_handler = RegisterHandler::new(
+                conn_id,
+                &request,
+                snap_access,
+                init_id,
+                init_alive,
+                self.incr_scan_concurrency_limit.clone(),
+                self.tx.clone(),
+                sink,
+            );
+            debug!("{} cdc register: spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
+            self.runtime
+                .spawn(async move { register_handler.handle_register().await });
+        } else {
+            info!("{} cdc register: blocked", tag;
+                "req" => ?request, "conn" => ?conn_id, "resolved_ts" => ?resolved_ts);
+        }
+        Ok(())
+    }
+
+    fn handle_resume_register(
+        &mut self,
+        conn_id: ConnId,
+        request_id: RequestId,
+        snap_access: SnapAccess,
+        init_id: InitId,
+    ) {
+        let tag = snap_access.get_tag();
+        let region_id = snap_access.get_id();
+
+        let Some(conn) = self.conns.get(&conn_id) else {
+            info!("{} handle_resume_result: conn is closed, skip", tag;
+                "conn" => ?conn_id, "request" => %request_id);
+            return;
+        };
+        let sink = conn.get_sink().clone();
+
+        let Some(request_info) =
+            self.mut_blocked_request_info(region_id, conn_id, request_id, init_id)
+        else {
+            info!("{} handle_resume_register: ignore stale resume", tag;
+                "conn" => ?conn_id, "request" => %request_id, "init_id" => ?init_id);
+            return;
+        };
+
+        let (request, init_id_, init_alive) = request_info.state.must_resume();
+        debug_assert_eq!(init_id, init_id_);
+        debug_assert_eq!(request.region_id, region_id);
+        // Version has been checked in `send_resolved_ts`.
+        debug_assert_eq!(
+            request.get_region_epoch().get_version(),
+            snap_access.get_version()
+        );
+
+        let mut register_handler = RegisterHandler::new(
+            conn_id,
+            &request,
+            snap_access,
+            init_id,
+            init_alive,
+            self.incr_scan_concurrency_limit.clone(),
+            self.tx.clone(),
+            sink,
+        );
+        debug!("{} cdc register: resume register spawn handler", tag; "req" => ?request, "conn" => ?conn_id);
         self.runtime
             .spawn(async move { register_handler.handle_register().await });
-        Ok(())
     }
 
     fn handle_register_result(
         &mut self,
-        event: Event,
+        region_id: u64,
         conn_id: ConnId,
-        initialized: bool,
-        init_id: u64,
+        request_id: RequestId,
+        init_id: InitId,
+        err_opt: Option<cdc::Error>,
     ) -> cdc::Result<()> {
-        let request_id: RequestId = event.get_request_id().into();
-        let region_id = event.get_region_id();
         let tag = self.get_region_tag(region_id, 0);
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            warn!("{} handle_register_result: region delegate not found", tag; "conn" => ?conn_id, "request" => %request_id);
+            info!("{} handle_register_result: ignore stale result", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
         };
-        let Some(request_info) = delegate
-            .requests
-            .get_mut(&RequestKey::new(conn_id, request_id))
+        let Some(request_info) = delegate.mut_initializing_request(conn_id, request_id, init_id)
         else {
-            warn!("{} handle_register_result: request not found", tag; "conn" => ?conn_id, "request" => %request_id);
+            info!("{} handle_register_result: ignore stale result", tag;
+                "conn" => ?conn_id, "request" => %request_id, "init_id" => ?init_id);
             return Ok(());
         };
-        if !request_info.state.is_initializing_with_id(init_id) {
-            info!("{} handle_register_result: ignore stale result", tag;
-                "conn" => ?conn_id, "request" => %request_id,
-                "init_id" => init_id, "current" => ?request_info.state);
-            return Ok(());
+
+        if let Some(err) = err_opt {
+            return Err(err);
         }
+
         let Some(conn) = self.conns.get(&conn_id) else {
             warn!("{} handle_register_result: conn not found", tag; "conn" => ?conn_id, "request" => %request_id);
             debug_assert!(false);
             // Unexpected conn not found. Return error to deregister for safe.
             return Err(box_err!("conn not found: {:?}", conn_id));
         };
-        trace!("{} handle_register_result: send event {:?}", tag, event);
         let sink = conn.get_sink();
-        sink.unbounded_send(CdcEvent::Event(event), false)
-            .map_err(|e| cdc::Error::from(e))?;
-        if initialized {
-            let (pending_events, events_bytes) = request_info.state.must_finish_initialize();
-            let events_count = pending_events.len();
-            for pending_event in pending_events {
-                trace!(
-                    "{} handle_register_result: send pending event {:?}",
-                    tag,
-                    pending_event
-                );
-                sink.unbounded_send(CdcEvent::Event(pending_event), false)
-                    .map_err(|e| cdc::Error::from(e))?;
-            }
-            info!("{} handle_register_result: initialized", tag;
-                "count" => events_count, "bytes" => events_bytes,
-                "conn" => ?conn_id, "request" => %request_id);
+        let (pending_events, events_bytes) = request_info.state.must_finish_initialize();
+        let events_count = pending_events.len();
+        for pending_event in pending_events {
+            trace!(
+                "{} handle_register_result: send pending event {:?}",
+                tag,
+                pending_event
+            );
+            sink.unbounded_send(CdcEvent::Event(pending_event), false)
+                .map_err(|e| cdc::Error::from(e))?;
         }
+        info!("{} handle_register_result: initialized", tag;
+            "pending_count" => events_count, "pending_bytes" => events_bytes,
+            "conn" => ?conn_id, "request" => %request_id);
         Ok(())
     }
 
@@ -1052,15 +1159,53 @@ impl ReplicationWorker {
             stats.record_resolved_region(region_id, ts);
 
             debug!("{} send_resolved_ts: {}", tag, ts);
+            let mut resume_reqs = vec![];
             for (req_key, req_info) in delegate.requests.iter_mut() {
-                if req_info.resolved_ts != ts && req_info.state.is_initialized() {
-                    debug_assert!(req_info.resolved_ts < ts);
-                    self.resolved_regions
-                        .entry((ts, *req_key))
-                        .or_default()
-                        .push(region_id);
-                    req_info.resolved_ts = ts;
+                if req_info.resolved_ts != ts {
+                    if req_info.state.is_initialized() {
+                        debug!("{} send_resolved_ts: advance request resolved_ts: {} -> {}",
+                            tag, req_info.resolved_ts, ts; "req" => ?req_key);
+                        debug_assert!(req_info.resolved_ts < ts);
+                        self.resolved_regions
+                            .entry((ts, *req_key))
+                            .or_default()
+                            .push(region_id);
+                        req_info.resolved_ts = ts;
+                    } else if let Some(init_id) = req_info.state.can_resume_by_resolved_ts(ts) {
+                        resume_reqs.push((*req_key, init_id));
+                    }
                 }
+            }
+
+            // Resume blocked requests.
+            if !resume_reqs.is_empty() {
+                let kv = self.merged_engine.get_kv();
+                // If region not found / version not match, the delegate will be removed later.
+                if let Ok(shard) = kv.get_shard_with_ver(region_id, delegate.region_ver) {
+                    // Flush pending events in observer. Ref `handle_register`.
+                    self.apply_ctx.flush_observer_region(region_id);
+
+                    let snap_access = shard.new_snap_access();
+                    for (req_key, init_id) in resume_reqs {
+                        let conn_id = req_key.conn_id;
+                        let request_id = req_key.request_id;
+                        if self
+                            .tx
+                            .send(CdcMsg::ResumeRegister {
+                                conn_id,
+                                request_id,
+                                snap_access: snap_access.clone(),
+                                init_id,
+                            })
+                            .is_err()
+                        {
+                            // Just warning. The resume will be triggered again in next
+                            // `send_resolved_ts`.
+                            warn!("{} send_resolved_ts: send resume_register message failed", snap_access.get_tag();
+                                "conn" => ?conn_id, "request" => %request_id);
+                        }
+                    }
+                };
             }
         }
 
@@ -1857,7 +2002,7 @@ impl ReplicationWorker {
                         sink_err_requests.push((*req_key, cdc::Error::from(err)));
                         break 'EVENTS_LOOP;
                     }
-                } else {
+                } else if req_info.state.is_initializing() {
                     req_info.state.must_push_pending(event_to_send);
                 }
             }
@@ -2007,17 +2152,35 @@ impl ReplicationWorker {
     }
 }
 
+// Misc helper functions.
+// TODO: move to individual file.
+impl ReplicationWorker {
+    fn mut_blocked_request_info(
+        &mut self,
+        region_id: u64,
+        conn_id: ConnId,
+        request_id: RequestId,
+        init_id: InitId,
+    ) -> Option<&mut RequestInfo> {
+        let delegate = self.region_delegates.get_mut(&region_id)?;
+        delegate.mut_blocked_request(conn_id, request_id, init_id)
+    }
+}
+
 struct RegisterHandler {
     conn_id: ConnId,
     request_id: RequestId,
     snap_access: SnapAccess,
     sender: Sender<CdcMsg>,
+    sink: cdc::Sink,
     start_key: Bytes,
     end_key: Bytes,
     checkpoint_ts: u64,
     event_rows: Vec<EventRow>,
     initialized: bool,
-    init_id: u64,
+    init_id: InitId,
+    init_alive: InitAlive,
+    concurrency_limit: Arc<Semaphore>,
 }
 
 impl RegisterHandler {
@@ -2025,8 +2188,11 @@ impl RegisterHandler {
         conn_id: ConnId,
         request: &ChangeDataRequest,
         snap_access: SnapAccess,
-        init_id: u64,
+        init_id: InitId,
+        init_alive: InitAlive,
+        concurrency_limit: Arc<Semaphore>,
         sender: Sender<CdcMsg>,
+        sink: cdc::Sink,
     ) -> Self {
         let keyspace_id = snap_access.get_keyspace_id();
         let request_id = request.get_request_id().into();
@@ -2037,22 +2203,65 @@ impl RegisterHandler {
             request_id,
             snap_access,
             sender,
+            sink,
             start_key: start_key.into(),
             end_key: end_key.into(),
             checkpoint_ts,
             event_rows: vec![],
             initialized: false,
             init_id,
+            init_alive,
+            concurrency_limit,
         }
     }
 
     async fn handle_register(&mut self) {
+        if let Err(err) = self.handle_register_impl().await {
+            let tag = self.snap_access.get_tag();
+            CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
+            match err {
+                Error::RegisterCancelled(msg) => {
+                    info!("{} incremental scan cancelled: {}", tag, msg);
+                }
+                Error::CdcError(cdc_err) => {
+                    error!("{} incremental scan failed: {:?}", tag, cdc_err;
+                        "request" => %self.request_id, "conn" => ?self.conn_id);
+                    if !self.send_register_result(Some(cdc_err)) {
+                        warn!("{} incremental scan: send error result failed", tag);
+                    }
+                }
+                err => {
+                    // Should not reach here.
+                    error!("{} incremental scan failed: {:?}", tag, err;
+                        "request" => %self.request_id, "conn" => ?self.conn_id);
+                    debug_assert!(false);
+                    let cdc_err = cdc::Error::Other(box_err!(err));
+                    if !self.send_register_result(Some(cdc_err)) {
+                        warn!("{} incremental scan: send error result failed", tag);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_register_impl(&mut self) -> Result<()> {
+        CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
+
+        let _permit: OwnedSemaphorePermit = self.acquire_permit().await?;
+        self.check_alive()?;
+
+        CDC_SCAN_TASKS.with_label_values(&["ongoing"]).inc();
+        tikv_util::defer!({
+            CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec();
+        });
+
         let tag = self.snap_access.get_tag();
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         info!("{} start incremental scan", tag; "checkpoint_ts" => self.checkpoint_ts,
             "request" => %self.request_id, "conn" => ?self.conn_id);
         // scan incremental write after checkpoint ts;
+        let start_time = Instant::now_coarse();
         let mut write_iter = self
             .snap_access
             .new_delta_write_iterator_async(self.checkpoint_ts)
@@ -2094,10 +2303,10 @@ impl RegisterHandler {
             }
             event_row.set_type(EventLogType::Committed);
             entries_bytes += event_row.get_key().len() + event_row.get_value().len();
-            trace!("{} delta add event row {:?}", tag, event_row);
             self.event_rows.push(event_row);
             if entries_bytes > MAX_INITIALIZE_SCAN_BATCH_BYTES {
-                self.send_rows();
+                self.send_rows().await?;
+                CDC_SCAN_BYTES.inc_by(entries_bytes as u64);
                 entries_bytes = 0;
             }
             write_iter.next_all_version_async().await;
@@ -2106,23 +2315,99 @@ impl RegisterHandler {
         init_row.set_type(EventLogType::Initialized);
         self.event_rows.push(init_row);
         self.initialized = true;
-        self.send_rows();
+        self.send_rows().await?;
+        CDC_SCAN_BYTES.inc_by(entries_bytes as u64);
+
+        let takes = start_time.saturating_elapsed();
+        CDC_SCAN_DURATION_HISTOGRAM.observe(takes.as_secs_f64());
+        CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
+        info!("{} incremental scan finished", tag; "checkpoint_ts" => self.checkpoint_ts,
+            "request" => %self.request_id, "conn" => ?self.conn_id, "takes" => ?takes,
+            "entries_bytes" => entries_bytes);
+        Ok(())
     }
 
-    fn send_rows(&mut self) {
+    async fn send_rows(&mut self) -> Result<()> {
+        self.check_alive()?;
+
         let event_rows = mem::take(&mut self.event_rows);
         let mut new_event = Event::new();
         new_event.set_region_id(self.snap_access.get_id());
         new_event.set_request_id(self.request_id.into_inner());
         new_event.mut_entries().set_entries(event_rows.into());
 
-        trace!("{} send event {:?}", self.snap_access.get_tag(), new_event);
-        let _ = self.sender.send(CdcMsg::RegisterResult {
-            event: new_event,
-            conn_id: self.conn_id,
-            initialized: self.initialized,
-            init_id: self.init_id,
-        });
+        let tag = self.snap_access.get_tag();
+        trace!("{} incremental scan: send event {:?}", tag, new_event);
+        let mut events = vec![CdcEvent::Event(new_event)];
+
+        // CDC needs to make sure resolved ts events can only be sent after
+        // incremental scan is finished.
+        // Wait the barrier to ensure channel sends out all events.
+        // Ref: cdc::Initializer::sink_scan_events.
+        let barrier = if self.initialized {
+            let (cb, fut) = paired_future_callback();
+            events.push(CdcEvent::Barrier(Some(cb)));
+            Some(fut)
+        } else {
+            None
+        };
+
+        // Use `send_all` for back-pressure.
+        if let Err(e) = self.sink.send_all(events).await {
+            return Err(Error::CdcError(cdc::Error::Sink(e)));
+        }
+
+        if let Some(barrier) = barrier {
+            debug_assert!(self.initialized);
+            if barrier.await.is_err() {
+                // Should happen only when the sink is closed.
+                return Err(Error::RegisterCancelled("barrier cancelled".into()));
+            }
+
+            // Send "initialized" event.
+            if !self.send_register_result(None) {
+                // Should happen only when the sender/receiver is closed.
+                return Err(Error::RegisterCancelled(
+                    "send register result failed".into(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn send_register_result(&self, err_opt: Option<cdc::Error>) -> bool /* ok */ {
+        debug!("{} incremental scan: send register result", self.snap_access.get_tag();
+            "init_id" => ?self.init_id, "err" => ?err_opt,
+            "request" => %self.request_id, "conn" => ?self.conn_id);
+        self.sender
+            .send(CdcMsg::RegisterResult {
+                region_id: self.snap_access.get_id(),
+                conn_id: self.conn_id,
+                request_id: self.request_id,
+                init_id: self.init_id,
+                err_opt,
+            })
+            .is_ok()
+    }
+
+    async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.concurrency_limit
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                // Semaphore closed, replication worker should be dropped.
+                Error::RegisterCancelled("semaphore closed".into())
+            })
+    }
+
+    fn check_alive(&self) -> Result<()> {
+        if !self.init_alive.ok() {
+            Err(Error::RegisterCancelled("init not alive".into()))
+        } else {
+            Ok(())
+        }
     }
 }
 
