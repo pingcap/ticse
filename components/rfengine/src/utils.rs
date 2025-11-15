@@ -321,6 +321,9 @@ pub fn wal_chunk_file_suffix(start_off: u64, end_off: u64) -> String {
 }
 
 pub fn get_keyspace_id_from_peer(peer_meta: &rfenginepb::PeerMeta) -> Option<u32> {
+    if peer_meta.keyspace_id > 0 {
+        return Some(peer_meta.keyspace_id);
+    }
     peer_meta
         .get_states()
         .iter()

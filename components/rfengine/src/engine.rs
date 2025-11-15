@@ -930,7 +930,7 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) keyspace_id: u32,
-    pub(crate) load_from_wal: bool,
+    pub(crate) has_region_meta: bool,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
     pub(crate) states_encoded_len: usize,
 }
@@ -951,6 +951,9 @@ impl PeerMeta {
     }
 
     pub fn set_state_bytes(&mut self, key: Bytes, val: Bytes) {
+        if key[0] == REGION_META_KEY_BYTE {
+            self.has_region_meta = true;
+        }
         let key_len = key.len();
         self.states_encoded_len += key_len + val.len() + ENTRY_BASE_LEN;
         let old = self.states.insert(key, val);
@@ -962,6 +965,9 @@ impl PeerMeta {
     pub fn remove_state(&mut self, key: &[u8]) {
         if let Some(old) = self.states.remove(key) {
             self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+            if self.has_region_meta && key[0] == REGION_META_KEY_BYTE {
+                self.has_region_meta = self.get_latest_state(REGION_META_KEY_PREFIX).is_some()
+            }
         }
     }
 
@@ -988,7 +994,13 @@ impl PeerMeta {
         Some(region_local_state)
     }
 
-    pub fn load_keyspace_id(&self) -> Option<u32> {
+    pub fn get_keyspace_id(&self) -> Option<u32> {
+        if self.keyspace_id > 0 {
+            return Some(self.keyspace_id);
+        }
+        if !self.has_region_meta {
+            return None;
+        }
         self.get_latest_peer_state().map(|local_state| {
             ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
                 .unwrap_or_default()
@@ -1000,28 +1012,15 @@ impl PeerMeta {
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
-        if !self.load_from_wal {
-            if other.load_from_wal {
-                if let Some(keyspace_id) = other.load_keyspace_id() {
-                    self.keyspace_id = keyspace_id;
-                }
-            } else {
-                // valid keyspace_id.
-                self.keyspace_id = other.keyspace_id;
-            }
-        } else {
-            // compact wal aggregate batch, do not need to load keyspace_id.
+        if let Some(keyspace_id) = self.get_keyspace_id() {
+            self.keyspace_id = keyspace_id;
         }
         for (key, val) in &other.states {
-            let old = if keep_empty || !val.is_empty() {
-                self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
-                self.states.insert(key.clone(), val.clone())
+            if keep_empty || !val.is_empty() {
+                self.set_state_bytes(key.clone(), val.clone());
             } else {
-                self.states.remove(key)
+                self.remove_state(key)
             };
-            if let Some(old) = old {
-                self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
-            }
         }
     }
 }

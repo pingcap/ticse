@@ -250,7 +250,7 @@ impl CompactWorker {
             peer_meta_pb.set_peer_id(peer_batch.peer_id);
             peer_meta_pb.set_region_id(peer_batch.meta.region_id);
             peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
-            if let Some(keyspace_id) = peer_batch.load_keyspace_id() {
+            if let Some(keyspace_id) = peer_batch.get_keyspace_id() {
                 peer_meta_pb.set_keyspace_id(keyspace_id);
             } else {
                 let keyspace_id = self

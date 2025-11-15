@@ -178,7 +178,7 @@ impl Manifest {
             if pb_keyspace_id > 0 {
                 peer_meta.keyspace_id = pb_keyspace_id;
             } else if peer_meta.keyspace_id == 0 {
-                peer_meta.keyspace_id = peer_meta.load_keyspace_id().unwrap_or_default();
+                peer_meta.keyspace_id = peer_meta.get_keyspace_id().unwrap_or_default();
             }
             for file in peer_meta_pb.get_files() {
                 peer_meta.files.push_back(file.into());
