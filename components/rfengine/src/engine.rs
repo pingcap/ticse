@@ -951,7 +951,7 @@ impl PeerMeta {
     }
 
     pub fn set_state_bytes(&mut self, key: Bytes, val: Bytes) {
-        if key[0] == REGION_META_KEY_BYTE {
+        if key[0] == REGION_META_KEY_BYTE && !val.is_empty() {
             self.has_region_meta = true;
         }
         let key_len = key.len();
@@ -1012,7 +1012,7 @@ impl PeerMeta {
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
-        if let Some(keyspace_id) = self.get_keyspace_id() {
+        if let Some(keyspace_id) = other.get_keyspace_id() {
             self.keyspace_id = keyspace_id;
         }
         for (key, val) in &other.states {
