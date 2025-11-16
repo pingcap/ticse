@@ -1638,8 +1638,9 @@ impl Applier {
         }
     }
 
-    fn handle_check_switch_mem_table(&mut self, ctx: &mut ApplyContext, region_id: u64) {
+    fn handle_maintenance(&mut self, ctx: &mut ApplyContext, region_id: u64) {
         assert_eq!(self.region_id(), region_id);
+        self.lock_cache.shrink_to_fit();
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
     }
 
@@ -1863,8 +1864,8 @@ impl Applier {
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
             }
-            ApplyMsg::CheckSwitchMemTable { region_id } => {
-                self.handle_check_switch_mem_table(ctx, region_id);
+            ApplyMsg::Maintenance { region_id } => {
+                self.handle_maintenance(ctx, region_id);
             }
             ApplyMsg::PrepareMerge => {
                 self.maybe_pause_for_merge();
