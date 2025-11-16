@@ -316,7 +316,7 @@ impl File for IaFile {
 
         ENGINE_IA_SYNC_READ_COUNTER.inc();
         let bt = backtrace::Backtrace::new();
-        warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
+        warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length);
         res
     }
 
