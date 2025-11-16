@@ -764,7 +764,6 @@ impl MergedEngine {
                 for entry in entry_buf {
                     batch.append_raft_log(region_id, region_id, &entry);
                 }
-                batch.truncate_raft_log(region_id, region_id, region_progress.truncated_index());
                 box_try!(merged_raft.write(batch));
             }
         }
