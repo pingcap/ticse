@@ -253,7 +253,7 @@ impl CloudHelper {
                 block_cache: BlockCache::None,
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
-                ia_ctx: IaCtx::Disabled,
+                ia_ctx: self.ia_ctx.clone(),
                 prepare_type: PrepareType::SstOnly,
                 read_columnar: false,
             };
@@ -431,6 +431,10 @@ fn build_ia_mgr(
     data_dir: Arc<PathBuf>,
     ia: &IaConfig,
 ) -> IaManager {
+    // Create the data directory if it doesn't exist.
+    if !data_dir.exists() {
+        std::fs::create_dir_all(data_dir.as_path()).unwrap();
+    }
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let handle = runtime.handle().clone();
     let mgr = IaManager::new(options, dfs, handle.into()).unwrap();
