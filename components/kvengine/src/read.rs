@@ -1721,7 +1721,8 @@ impl Iterator {
         next!(self.inner).await;
         self.parse_item().await;
 
-        ENGINE_SEEK_DURATION_STATIC.next
+        ENGINE_SEEK_DURATION_STATIC
+            .next
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -1766,7 +1767,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        ENGINE_SEEK_DURATION_STATIC.seek
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -1793,7 +1795,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        ENGINE_SEEK_DURATION_STATIC.seek
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
