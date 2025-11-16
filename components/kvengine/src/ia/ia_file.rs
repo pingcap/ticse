@@ -23,6 +23,7 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
+    metrics::ENGINE_IA_SYNC_READ_COUNTER,
     new_columnar_filename, new_sst_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
@@ -296,7 +297,7 @@ impl File for IaFile {
         false
     }
 
-    fn read(&self, _off: u64, _length: usize) -> Result<Bytes> {
+    fn read(&self, off: u64, length: usize) -> Result<Bytes> {
         let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
         let this = self.clone();
         let res = tokio::task::block_in_place(move || {
@@ -319,7 +320,7 @@ impl File for IaFile {
         res
     }
 
-    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> Result<()> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         let data = self.read(offset, buf.len())?;
         buf.copy_from_slice(&data);
         Ok(())
