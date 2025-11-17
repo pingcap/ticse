@@ -1379,7 +1379,7 @@ mod tests {
                 let entry = new_raft_entry(EntryType::EntryNormal, peer_id, i, b"data", 0);
                 let (state_key, state_val) = (&[STATE_PREFIX, i as u8], &[i as u8]);
                 wb.append_raft_log(peer_id, region_id, keyspace_id, &entry);
-                wb.set_state(peer_id, region_id, 0, state_key, state_val);
+                wb.set_state(peer_id, region_id, keyspace_id, state_key, state_val);
 
                 let (entries, states) = data_map
                     .entry(peer_id)
@@ -1658,7 +1658,7 @@ mod tests {
         }
         for i in 1..=10 {
             let mut wb = WriteBatch::new();
-            wb.append_raft_log(2, 3, 1, &make_log_data(i, wal_size));
+            wb.append_raft_log(2, 3, 0, &make_log_data(i, wal_size));
             engine.write(wb).unwrap();
         }
 

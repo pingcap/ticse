@@ -301,12 +301,12 @@ impl RaftBatchSystem {
                 }
                 let mut local_state = RegionLocalState::default();
                 local_state.merge_from_bytes(val).unwrap();
-                let keyspace_id =
-                    ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
-                        .unwrap_or_default();
                 if local_state.state != PeerState::Tombstone {
                     local_states.push(local_state);
                 } else {
+                    let keyspace_id =
+                        ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
+                            .unwrap_or_default();
                     ctx.engines
                         .kv
                         .remove_shard(local_state.get_region().get_id());

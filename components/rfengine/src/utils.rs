@@ -453,7 +453,7 @@ pub mod test_util {
                 let region_id = peer_id + 1;
                 wb.append_raft_log(peer_id, region_id, 1, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
+                wb.set_state(peer_id, region_id, 1, key.chunk(), val.chunk());
             }
             engine.write(wb).unwrap();
         }
