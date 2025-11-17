@@ -91,6 +91,8 @@ pub(crate) struct WalProgressFetcher {
     /// As the targets fetched from rfengine are always of the current time, if
     /// the last target is too old, target will be fetched from backup.
     max_target_time_span: Duration,
+
+    skip_stores_addr_keyword: Vec<String>,
 }
 
 impl WalProgressFetcher {
@@ -112,6 +114,7 @@ impl WalProgressFetcher {
             thread_pool.clone(),
             fs.clone(),
             config.max_wal_target_time_span.0,
+            config.skip_stores_addr_keyword.clone(),
         ));
         thread_pool.spawn(async move {
             loop {
@@ -148,6 +151,7 @@ impl WalProgressFetcher {
         thread_pool: tokio::runtime::Handle,
         fs: Arc<S3Fs>,
         max_target_time_span: Duration,
+        skip_stores_addr_keyword: Vec<String>,
     ) -> Self {
         let http_client = pd
             .get_security_mgr()
@@ -162,6 +166,7 @@ impl WalProgressFetcher {
             thread_pool,
             fs,
             max_target_time_span,
+            skip_stores_addr_keyword,
         }
     }
 
@@ -214,7 +219,8 @@ impl WalProgressFetcher {
         self: &Arc<Self>,
         last_target_ts: TimeStamp,
     ) -> Result<(TimeStamp, StoreWalProgresses)> {
-        let stores = get_all_stores_except_tiflash_async(self.pd.as_ref()).await?;
+        let ori_stores = get_all_stores_except_tiflash_async(self.pd.as_ref()).await?;
+        let stores = filter_stores(&self.skip_stores_addr_keyword, ori_stores);
         let target_ts = self.pd.get_min_tso().await?;
 
         let mut errors = vec![];
@@ -474,5 +480,62 @@ impl UpdateWalResult {
             Self::Finished { .. } => "finished",
             Self::NotFinished { .. } => "not_finished",
         }
+    }
+}
+
+fn filter_stores(
+    skip_stores_addr_keyword: &[String],
+    stores: Vec<metapb::Store>,
+) -> Vec<metapb::Store> {
+    if skip_stores_addr_keyword.is_empty() {
+        return stores;
+    }
+    stores
+        .into_iter()
+        .filter(|store| {
+            // Store address NOT contains ANY keyword.
+            !skip_stores_addr_keyword
+                .iter()
+                .any(|keyword| store.get_address().contains(keyword))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_filter_stores() {
+        let store_addrs = vec![
+            "tikv-p0-tikv-0",
+            "tikv-p1-tikv-0",
+            "tikv-poc-p0-tikv-0",
+            "tikv-poc-p1-tikv-0",
+            "tikv-poc-p2-tikv-0",
+            "tikv-p2-tikv-0",
+            "tikv-hot-p0-tikv-0",
+            "tikv-hot-p1-tikv-0",
+            "tikv-hot-p2-tikv-0",
+        ];
+        let stores = store_addrs
+            .into_iter()
+            .enumerate()
+            .map(|(i, addr)| {
+                let mut store = metapb::Store::default();
+                store.set_id(i as u64);
+                store.set_address(addr.to_string());
+                store
+            })
+            .collect::<Vec<_>>();
+
+        let skip_keywords = vec!["poc".to_string(), "hot".to_string()];
+        let filtered_stores = filter_stores(&skip_keywords, stores);
+        let filtered_addrs: Vec<&str> = filtered_stores
+            .iter()
+            .map(|store| store.get_address())
+            .collect();
+        let expected_addrs = vec!["tikv-p0-tikv-0", "tikv-p1-tikv-0", "tikv-p2-tikv-0"];
+        assert_eq!(filtered_addrs, expected_addrs);
     }
 }

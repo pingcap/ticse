@@ -98,6 +98,9 @@ pub struct ReplicationWorkerConfig {
     pub max_wal_target_time_span: ReadableDuration,
 
     pub merged_engine: MergedEngineConfig,
+
+    /// The address keyword of stores to be skipped during replication.
+    pub skip_stores_addr_keyword: Vec<String>,
 }
 
 impl Default for ReplicationWorkerConfig {
@@ -117,6 +120,7 @@ impl Default for ReplicationWorkerConfig {
             local_file_gc_timeout: ReadableDuration::secs(600), // 10m
             max_wal_target_time_span: ReadableDuration::secs(600), // 10m
             merged_engine: Default::default(),
+            skip_stores_addr_keyword: vec![],
         }
     }
 }
