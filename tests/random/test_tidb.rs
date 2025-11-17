@@ -760,6 +760,16 @@ pub(crate) fn start_workloads(
 }
 
 pub(crate) async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
+    // Disable scheduler limit config.
+    for config in [
+        "merge-schedule-limit",
+        "region-schedule-limit",
+        "replica-schedule-limit",
+        "leader-schedule-limit",
+        "hot-region-schedule-limit",
+    ] {
+        pd_ctl.set_config(config, "0").await.unwrap();
+    }
     // Pause all schedulers to make stats stable.
     pd_ctl
         .pause_or_resume_scheduler("all", Duration::from_secs(3600))
