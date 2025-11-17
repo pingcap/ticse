@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(option_get_or_insert_default)]
+#![feature(let_chains)]
 
 mod apply_observer;
 mod delegate;
@@ -56,7 +57,7 @@ use tikv_util::{
 use txn_types::TimeStamp;
 pub use worker::ReplicationWorker;
 
-use crate::delegate::RequestId;
+use crate::delegate::{InitId, RequestId};
 
 pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
 
@@ -79,10 +80,19 @@ pub struct ReplicationWorkerConfig {
     pub tolerate_store_err: bool,
     pub update_stores_wal_size_limit: AbsoluteOrPercentSize,
 
+    /// The maximum concurrency for incremental scan.
+    ///
+    /// For default value 1024, the maximum memory usage of incremental scan is
+    /// about:
+    ///
+    /// 1152(MB) = 128 * 1MB (in channel) + 1024 * 1MB (waiting for channel).
+    pub incr_scan_concurrency_limit: usize,
+
     /// The interval to sync changes from WAL.
     pub sync_interval: ReadableDuration,
-
     pub report_region_interval: ReadableDuration,
+    pub local_file_gc_timeout: ReadableDuration,
+
     pub merged_engine: MergedEngineConfig,
 }
 
@@ -97,8 +107,10 @@ impl Default for ReplicationWorkerConfig {
             namespace: "".to_string(),
             tolerate_store_err: false,
             update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
+            incr_scan_concurrency_limit: 1024,
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
+            local_file_gc_timeout: ReadableDuration::secs(600), // 10m
             merged_engine: Default::default(),
         }
     }
@@ -193,11 +205,18 @@ pub enum CdcMsg {
         conn_id: ConnId,
         snap_access: SnapAccess,
     },
-    RegisterResult {
-        event: cdcpb::Event,
+    ResumeRegister {
         conn_id: ConnId,
-        initialized: bool,
-        init_id: u64,
+        request_id: RequestId,
+        snap_access: SnapAccess,
+        init_id: InitId,
+    },
+    RegisterResult {
+        region_id: u64,
+        conn_id: ConnId,
+        request_id: RequestId,
+        init_id: InitId,
+        err_opt: Option<cdc::Error>,
     },
     SpawnScanLocks {
         snap_access: SnapAccess,

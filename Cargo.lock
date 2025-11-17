@@ -7111,6 +7111,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
+ "tokio",
  "tracker",
 ]
 
@@ -9445,6 +9446,7 @@ dependencies = [
  "paste",
  "prometheus",
  "prometheus-static-metric",
+ "raft",
  "serde_json",
  "thiserror 1.0.44",
  "tikv_util",
