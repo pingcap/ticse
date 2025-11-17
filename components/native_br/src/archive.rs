@@ -18,8 +18,8 @@ use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
 use crate::{
     backup::{backup_file_full_path, packed_backup_prefixed, IncrementalBackupFile},
     common::{
-        collect_store_wal_rlog_files, create_pd_client, StoreRlog, StoreWalRlog, TableFile,
-        INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        collect_store_wal_rlog_files, create_pd_client, get_all_incremental_backups, StoreRlog,
+        StoreWalRlog, TableFile, INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, Result},
     restore::RestoreConfig,
