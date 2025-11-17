@@ -133,11 +133,12 @@ impl PdControl {
         self.client.get(PD_CONFIG_PATH).await.map_err(Into::into)
     }
 
-    pub async fn set_config(&self, item: &str, value: &str) -> Result<()> {
-        let json_value: serde_json::Value = serde_json::from_str(value)?;
-        let params = serde_json::json!({
-            item: json_value
-        });
+    pub async fn set_config(&self, configs: &[(&str, &str)]) -> Result<()> {
+        let mut params = serde_json::Map::new();
+        for &(item, value) in configs {
+            let json_value: serde_json::Value = serde_json::from_str(value)?;
+            params.insert(item.to_string(), json_value);
+        }
         let _: String = self.client.post(PD_CONFIG_PATH, &params).await?;
         Ok(())
     }
