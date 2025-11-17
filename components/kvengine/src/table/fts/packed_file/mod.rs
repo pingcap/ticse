@@ -914,4 +914,13 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         // This is safe, because we copy the reference into a value
         self.0.unsafe_delete_marks[i]
     }
+
+    pub fn get_handle_by_idx(&self, idx: usize) -> &[u8] {
+        if self.props().is_int_handle {
+            return &self.0.pk_data[idx * 8 .. idx * 8 + 8];
+        }
+        let start_offset = self.0.unsafe_pk_common_offsets[idx] as usize;
+        let end_offset = self.0.unsafe_pk_common_offsets[idx+1] as usize;
+        return &self.0.pk_data[start_offset .. end_offset];
+    }
 }

@@ -26,7 +26,7 @@ use crate::{
     columnar::{create_keyspace_and_split_tables, send_schema_file_request},
 };
 
-fn wait_for_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 2] {
+pub fn wait_for_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 2] {
     must_wait(
         || {
             let all_id_vers = kvengine.get_all_shard_id_vers();

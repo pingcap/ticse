@@ -368,11 +368,12 @@ fn build_columnar_scanner_internal(
 
     let fts_query_info = fts_query.map(|q| Arc::new(q.clone()));
     if fts_query_info.is_some() {
-        return match snap.new_fts_columnar_mvcc_reader(
+        return match snap.new_columnar_fts_index_reader(
             table_id,
             table_scan.get_columns(),
-            None,
             start_ts,
+            Some(&start_handle),
+            end_handle.as_deref(),
             fts_query_info.unwrap(),
         )? {
             Some(r) => Ok(Some(ColumnarScanner::new(

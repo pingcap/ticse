@@ -11,7 +11,7 @@ use tidb_query_datatype::{
 use tipb::{ColumnInfo, FtsQueryInfo};
 
 use crate::table::{
-    columnar::{Block, ColumnBuffer, ColumnarFilterReader},
+    columnar::{Block, ColumnBuffer, ColumnarReader},
     schema_file::{Schema, SchemaBuf},
     Error, Result,
 };
@@ -25,7 +25,7 @@ type StringifyFn = Box<dyn Fn(&[u8]) -> Result<Cow<'_, str>> + Send>;
 /// - TiDB-CSE currently supports two FTS query types from `tipb::FtsQueryType`:
 ///     - `FtsQueryTypeNoScore` (value = 1): Does not require a score column.
 ///     - `FtsQueryTypeWithScore` (value = 2): Requires a score column.
-const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
+pub const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
     tipb::FtsQueryType::FtsQueryTypeNoScore,
     tipb::FtsQueryType::FtsQueryTypeWithScore,
 ];
@@ -38,9 +38,10 @@ pub struct FtsBruteForceReader {
     // `fts_col_idx` is used to find the fts_col in the schema.
     // it may be `None` if schema does not contain fts_col.
     fts_col_idx: Option<usize>,
+    schema: Schema,
     // `inner_reader` is the reader that actually reads fts_col,
     // it always reads the fts_col column and then score_col is calculated based on the result.
-    inner_reader: Box<dyn ColumnarFilterReader>,
+    inner_reader: Box<dyn ColumnarReader>,
     // `string_fn` is used to convert the fts_col data to string.
     string_fn: StringifyFn,
     // `brute_searcher` is used to calculate the score for each row.
@@ -177,7 +178,7 @@ impl FtsBruteForceReader {
     }
 
     pub(crate) fn new(
-        inner_reader: Box<dyn ColumnarFilterReader>,
+        inner_reader: Box<dyn ColumnarReader>,
         schema: Schema,
         fts_query_info: Arc<FtsQueryInfo>,
     ) -> Result<Self> {
@@ -202,7 +203,7 @@ impl FtsBruteForceReader {
         // Set the stringify function for the text encoding.
         let collation = if fts_col_idx.is_none() {
             inner_reader
-                .get_schema()
+                .schema()
                 .columns
                 .last()
                 .unwrap()
@@ -261,6 +262,7 @@ impl FtsBruteForceReader {
 
         Ok(Self {
             fts_col_idx,
+            schema: schema.clone(),
             inner_reader,
             string_fn,
             brute_searcher,
@@ -275,7 +277,7 @@ impl FtsBruteForceReader {
         &mut self,
         block: &mut Block,
         limit: usize,
-    ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+    ) -> crate::table::Result<usize> {
         // don't need to read score column. we will fill back the score column later.
         let mut score_col =
             if block.columns.last().unwrap().col_id() as i64 == VIRTUAL_SCORE_COLUMN_ID {
@@ -293,11 +295,11 @@ impl FtsBruteForceReader {
         // fts column, it will be added to the last column.
         if self.fts_col_idx.is_none() {
             let fts_col_src = ColumnBuffer::new_from_col_info(
-                self.inner_reader.get_schema().columns.last().unwrap(),
+                self.inner_reader.schema().columns.last().unwrap(),
             );
             block.columns.push(fts_col_src);
         }
-        let (total_read_row, drained) = self.inner_reader.try_read_block(block, limit).await?;
+        let total_read_row = self.inner_reader.read(block, limit).await?;
 
         // get fts column
         let fts_col = if self.fts_col_idx.is_none() {
@@ -347,7 +349,7 @@ impl FtsBruteForceReader {
         // Use retain to keep only rows that have matching scores
         block.retain_rows(|row_idx| score_vec[row_idx].is_some());
 
-        Ok((block.length(), drained))
+        Ok(block.length())
     }
 
     /// `read_no_score` handles the case where fts_type is
@@ -358,8 +360,8 @@ impl FtsBruteForceReader {
         &mut self,
         block: &mut Block,
         limit: usize,
-    ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
-        let (total_read_row, drained) = self.inner_reader.try_read_block(block, limit).await?;
+    ) -> crate::table::Result<usize> {
+        let total_read_row = self.inner_reader.read(block, limit).await?;
 
         let fts_col = &block.columns[self.fts_col_idx.unwrap()];
 
@@ -389,42 +391,25 @@ impl FtsBruteForceReader {
         // Use retain to keep only rows that have matching scores
         block.retain_rows(|row_idx| matched[row_idx]);
 
-        Ok((block.length(), drained))
+        Ok(block.length())
     }
 }
 
 #[async_trait]
-impl ColumnarFilterReader for FtsBruteForceReader {
-    async fn set_handle_range(
-        &mut self,
-        start_handle: &[u8],
-        end_handle: &[u8],
-    ) -> crate::table::Result<()> {
-        self.inner_reader
-            .set_handle_range(start_handle, end_handle)
-            .await
+impl ColumnarReader for FtsBruteForceReader {
+    fn schema(&self) -> &Schema {
+        &self.schema
     }
 
-    async fn set_int_handle_range(
-        &mut self,
-        start_handle: i64,
-        end_handle: Option<i64>,
-    ) -> crate::table::Result<()> {
-        self.inner_reader
-            .set_int_handle_range(start_handle, end_handle)
-            .await
+    async fn seek(&mut self, mut handle: &[u8]) -> crate::table::Result<()> {
+        self.inner_reader.seek(handle).await
     }
 
-    // get schema of inner_reader
-    fn get_schema(&self) -> &Schema {
-        self.inner_reader.get_schema()
-    }
-
-    async fn try_read_block(
+    async fn read(
         &mut self,
         block: &mut Block,
         limit: usize,
-    ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+    ) -> crate::table::Result<usize> {
         if self.fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             self.read_with_score(block, limit).await
         } else {

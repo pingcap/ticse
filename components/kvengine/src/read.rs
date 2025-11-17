@@ -47,7 +47,7 @@ use crate::{
             ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
-        fts_index::FtsBruteForceReader,
+        fts_index::{FtsBruteForceReader, FtsIndexReader, FtsOtherColumnReader},
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
@@ -1594,63 +1594,79 @@ impl SnapAccessCore {
     /// be used.
     /// In `FtsBruteForceReader`, the matching fts_col may be filtered to return
     /// only the matching rows.
-    pub fn new_fts_columnar_mvcc_reader(
+    pub fn new_columnar_fts_index_reader(
         &self,
         table_id: i64,
         columns: &[ColumnInfo],
-        scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
+        start_handle: Option<&[u8]>,
+        end_handle: Option<&[u8]>,
         fts_query: Arc<FtsQueryInfo>,
-    ) -> Result<Option<FtsBruteForceReader>> {
+    ) -> Result<Option<FtsOtherColumnReader>> {
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
         };
 
-        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+        // create fts index reader
+        let fts_levels = Arc::new(self.data.fts_levels.clone());
+        let col_levels = Arc::new(self.data.col_levels.clone());
+        let has_fts_l0 = !fts_levels.l0().is_empty();
+        let fts_index_reader = if has_fts_l0 {
+            match FtsIndexReader::new(
+                fts_levels.clone(),
+                schema.clone(),
+                read_ts,
+                start_handle,
+                end_handle,
+                fts_query.clone(),
+            ) {
+                Ok(reader) => Some(reader),
+                Err(e) => {
+                    warn!("{} failed to search fts index {:?}", self.tag, e);
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
 
-        // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
-        // FtsQueryTypeWithScore, we need to read the fts_col column to
+        // FtsBruteForceReader need to read the fts_col column to
         // perform fts matching or calculate scores. Therefore, we need to
         // insert fts_col at the end of the schema if fts_col does not exist.
         let schema_to_read = FtsBruteForceReader::generate_inner_schema(&schema, &fts_query)?;
 
-        let mut readers = self.collect_column_row_readers(&schema_to_read);
-
-        for columnar_level in &self.data.col_levels.levels {
-            if columnar_level.level == 2 {
-                let concat_reader = ColumnarConcatReader::new(
-                    &columnar_level.files,
-                    schema_to_read.clone(),
-                    filter_op.clone(),
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(concat_reader));
-            } else {
-                for col_file in &columnar_level.files {
-                    if !col_file.has_table(schema_to_read.table_id) {
-                        continue;
-                    }
-                    let col_reader = ColumnarTableReader::new(
-                        col_file,
-                        schema_to_read.clone(),
-                        filter_op.clone(),
-                        self.encryption_key.clone(),
-                    );
-                    readers.push(Box::new(col_reader));
-                }
-            }
-        }
+        let readers = self.collect_column_row_readers(&schema_to_read);
 
         let merged_reader: Box<dyn ColumnarReader> =
             Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
 
-        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema_to_read, read_ts);
-        let fts_mvcc_reader = FtsBruteForceReader::new(
-            Box::new(inner_mvcc_reader),
+        let fts_brute_reader = FtsBruteForceReader::new(
+            merged_reader,
             schema.clone(),
             fts_query.clone(),
         )?;
-        Ok(Some(fts_mvcc_reader))
+
+        let mut fts_reader: Vec<Box<dyn ColumnarReader>> = Vec::new();
+        fts_reader.push(Box::new(fts_brute_reader));
+        if let Some(reader) = fts_index_reader {
+            fts_reader.push(Box::new(reader));
+        }
+
+        let merged_reader2: Box<dyn ColumnarReader> =
+            Box::new(ColumnarMergeReader::new(schema.clone(), fts_reader));
+        let mvcc_reader = ColumnarMvccReader::new(merged_reader2, &schema, read_ts);
+
+        let other_col_reader = FtsOtherColumnReader::new(
+            Box::new(mvcc_reader),
+            schema.clone(),
+            fts_query.clone(),
+            fts_levels.clone(),
+            col_levels.clone(),
+            self.encryption_key.clone(),
+            !has_fts_l0,
+        )?;
+
+        Ok(Some(other_col_reader))
     }
 
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
