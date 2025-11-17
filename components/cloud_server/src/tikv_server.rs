@@ -35,6 +35,7 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
+use health_controller::HealthController;
 use kvengine::{
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
@@ -767,6 +768,7 @@ impl TikvServer {
             Box::new(overload_cfg_manager),
         );
 
+        let health_controller = HealthController::new();
         let storage_read_pool_handle = unified_read_pool.handle();
         let reporter = rfstore::store::FlowStatsReporter::new(pd_sender);
         let storage = create_raft_storage::<_, F>(
@@ -861,6 +863,7 @@ impl TikvServer {
             self.env.clone(),
             unified_read_pool,
             debug_thread_pool,
+            health_controller.clone(),
             check_leader_scheduler,
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
@@ -915,9 +918,11 @@ impl TikvServer {
             self.raw_engines.clone(),
             transport,
             pd_worker,
+            self.background_worker.clone(),
             engines.store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
+            health_controller,
             self.concurrency_manager.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));

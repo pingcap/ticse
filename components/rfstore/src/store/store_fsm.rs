@@ -21,6 +21,7 @@ use std::{
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
+use health_controller::{types::InspectFactor, HealthController};
 use kvproto::{
     metapb::{self, Region, RegionEpoch},
     pdpb,
@@ -53,17 +54,21 @@ use tikv_util::{
     mpsc::Receiver,
     slow_log,
     store::{find_peer, is_learner},
-    sys::thread::StdThreadBuildWrapper,
+    sys::{path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::{duration_to_sec, Instant as TiInstant, SlowTimer},
     warn,
-    worker::{Builder, LazyWorker, Scheduler},
+    worker::{Builder, LazyWorker, Scheduler, Worker},
     RingQueue, GLOBAL_SERVER_READINESS,
 };
 use time::Timespec;
 
 use super::{Config, *};
 use crate::{
-    store::{metrics::*, peer_worker::ApplyWorker, worker::ReadRunner},
+    store::{
+        metrics::*,
+        peer_worker::ApplyWorker,
+        worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
+    },
     RaftRouter, RaftStoreRouter, Result,
 };
 
@@ -126,9 +131,11 @@ impl RaftBatchSystem {
         trans: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
+        background_worker: Worker,
         store_meta: Arc<Mutex<StoreMeta>>,
         mut coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
+        health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
     ) -> Result<()> {
         assert!(self.workers.is_none());
@@ -163,6 +170,43 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let mut disk_check_schedulers = HashMap::new();
+        {
+            // Inspect disks of rfengine.
+            let (rfdb_dir, rf_wal_dir) = (engines.raft.db_dir(), engines.raft.wal_dir());
+            assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
+            let disk_check_runner = if path_in_diff_mount_point(
+                &rfdb_dir.unwrap().to_str().unwrap(),
+                &rf_wal_dir.unwrap().to_str().unwrap(),
+            ) {
+                DiskCheckRunner::new_multi(vec![
+                    rfdb_dir.unwrap().to_path_buf(),
+                    rf_wal_dir.unwrap().to_path_buf(),
+                ])
+            } else {
+                DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
+            };
+            let disk_check_scheduler =
+                background_worker.start("raft-disk-check-worker", disk_check_runner);
+            disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
+            // Inspect disk of kvengine if necessary.
+            let (kvdb_dir, kvdb_wal_dir) = (engines.kv.db_dir(), engines.kv.wal_dir());
+            assert!(kvdb_dir.is_some() && kvdb_wal_dir.is_none());
+            let kvengine_independent_with_rfengine = path_in_diff_mount_point(
+                &rfdb_dir.unwrap().to_str().unwrap(),
+                &kvdb_dir.unwrap().to_str().unwrap(),
+            ) && path_in_diff_mount_point(
+                &rf_wal_dir.unwrap().to_str().unwrap(),
+                &kvdb_dir.unwrap().to_str().unwrap(),
+            );
+            if kvengine_independent_with_rfengine {
+                let disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
+                let disk_check_scheduler =
+                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
+                disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
+            }
+        }
+
         let mut workers = Workers {
             pd_worker,
             gc_worker,
@@ -184,6 +228,7 @@ impl RaftBatchSystem {
             read_scheduler,
             coprocessor_host,
             importer,
+            disk_check_schedulers: Arc::new(disk_check_schedulers),
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
@@ -210,15 +255,16 @@ impl RaftBatchSystem {
         let raft_cpu_util_collector = CpuUtilCollector::new("rfstore".to_string());
         let cpu_util_ref = raft_cpu_util_collector.get_cpu_util_ref();
         let pd_runner = PdRunner::new(
+            &ctx.cfg.value(),
             store_id,
             pd_client,
             self.router.clone(),
             workers.pd_worker.scheduler(),
-            ctx.cfg.value().pd_store_heartbeat_tick_interval.into(),
             concurrency_manager,
             workers.pd_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
+            health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -670,6 +716,7 @@ pub(crate) struct GlobalContext {
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) coprocessor_host: CoprocessorHost<kvengine::Engine>,
     pub(crate) importer: Arc<SstImporter>,
+    pub(crate) disk_check_schedulers: Arc<HashMap<u8, Scheduler<DiskCheckTask>>>, /* key is InspectFacor. */
     /// Saves destroying regions in one loop. It's used to solve the race
     /// between peer gc and split, i.e., split won't create a destroying
     /// region if they are in the same loop with checking it.
@@ -943,6 +990,29 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::CheckMerge(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_check_merge(region_id);
+            }
+            StoreMsg::LatencyInspect {
+                factor,
+                send_time,
+                mut inspector,
+            } => {
+                if factor == InspectFactor::Network {
+                    panic!("invalid inspect factor for network")
+                }
+                inspector.record_wait_duration(send_time.saturating_elapsed());
+                // Send LatencyInspector to disk_check_scheduler to inspect latency.
+                if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
+                {
+                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
+                    {
+                        warn!(
+                            "Failed to schedule disk check task";
+                            "error" => ?e,
+                            "factor" => ?factor,
+                            "store_id" => self.store.id
+                        );
+                    }
+                }
             }
             StoreMsg::Stop => {
                 self.store.stopped = true;
