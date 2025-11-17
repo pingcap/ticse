@@ -961,7 +961,12 @@ mod tests {
         fn expect_find_region_error(&self, key: Vec<u8>) {
             self.with_expect(|expect| {
                 assert!(expect.find_region.is_none());
-                expect.find_region = Some((key.clone(), None));
+                expect.find_region = Some((
+                    key.clone(),
+                    Some(FindRegionResult::NotFound {
+                        next_region_start: Some(key.clone()),
+                    }),
+                ));
             });
         }
 
