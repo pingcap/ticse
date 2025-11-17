@@ -83,6 +83,8 @@ pub(crate) struct WalProgressFetcher {
     fs: Arc<S3Fs>,
     http_client: HttpClient,
 
+    skip_store_addr_keywords: Vec<String>,
+
     /// The maximum time span of a target since the last one.
     ///
     /// Time span exceed this limit will not be safe. We would miss the
@@ -91,8 +93,6 @@ pub(crate) struct WalProgressFetcher {
     /// As the targets fetched from rfengine are always of the current time, if
     /// the last target is too old, target will be fetched from backup.
     max_target_time_span: Duration,
-
-    skip_stores_addr_keyword: Vec<String>,
 }
 
 impl WalProgressFetcher {
@@ -113,8 +113,8 @@ impl WalProgressFetcher {
             config.tolerate_store_err,
             thread_pool.clone(),
             fs.clone(),
+            config.skip_store_addr_keywords.clone(),
             config.max_wal_target_time_span.0,
-            config.skip_stores_addr_keyword.clone(),
         ));
         thread_pool.spawn(async move {
             loop {
@@ -150,8 +150,8 @@ impl WalProgressFetcher {
         tolerate_store_err: bool,
         thread_pool: tokio::runtime::Handle,
         fs: Arc<S3Fs>,
+        skip_store_addr_keywords: Vec<String>,
         max_target_time_span: Duration,
-        skip_stores_addr_keyword: Vec<String>,
     ) -> Self {
         let http_client = pd
             .get_security_mgr()
@@ -165,8 +165,8 @@ impl WalProgressFetcher {
             http_client,
             thread_pool,
             fs,
+            skip_store_addr_keywords,
             max_target_time_span,
-            skip_stores_addr_keyword,
         }
     }
 
@@ -220,7 +220,7 @@ impl WalProgressFetcher {
         last_target_ts: TimeStamp,
     ) -> Result<(TimeStamp, StoreWalProgresses)> {
         let ori_stores = get_all_stores_except_tiflash_async(self.pd.as_ref()).await?;
-        let stores = filter_stores(&self.skip_stores_addr_keyword, ori_stores);
+        let stores = filter_stores(&self.skip_store_addr_keywords, ori_stores);
         let target_ts = self.pd.get_min_tso().await?;
 
         let mut errors = vec![];

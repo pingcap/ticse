@@ -97,10 +97,10 @@ pub struct ReplicationWorkerConfig {
     /// WalProgressFetcher.
     pub max_wal_target_time_span: ReadableDuration,
 
-    pub merged_engine: MergedEngineConfig,
+    /// The address keywords of stores to be skipped during replication.
+    pub skip_store_addr_keywords: Vec<String>,
 
-    /// The address keyword of stores to be skipped during replication.
-    pub skip_stores_addr_keyword: Vec<String>,
+    pub merged_engine: MergedEngineConfig,
 }
 
 impl Default for ReplicationWorkerConfig {
@@ -119,8 +119,8 @@ impl Default for ReplicationWorkerConfig {
             report_region_interval: ReadableDuration::secs(60),
             local_file_gc_timeout: ReadableDuration::secs(600), // 10m
             max_wal_target_time_span: ReadableDuration::secs(600), // 10m
+            skip_store_addr_keywords: vec![],
             merged_engine: Default::default(),
-            skip_stores_addr_keyword: vec![],
         }
     }
 }
