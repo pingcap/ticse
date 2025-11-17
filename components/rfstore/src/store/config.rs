@@ -223,6 +223,12 @@ pub struct Config {
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
 
+    // Deprecated.
+    /// Maximum size of every local read task batch.
+    pub local_read_batch_size: u64,
+    // Deprecated.
+    pub cmd_batch: bool,
+
     // =====================================================================
     // Valid configurations
     // ---------------------------------------------------------------------
@@ -301,9 +307,6 @@ pub struct Config {
     /// change. Keep the configuration only for convenient test.
     pub allow_remove_leader: bool,
 
-    /// Maximum size of every local read task batch.
-    pub local_read_batch_size: u64,
-
     #[online_config(submodule)]
     #[serde(flatten, with = "prefix_apply")]
     pub apply_batch_system: BatchSystemConfig,
@@ -311,8 +314,6 @@ pub struct Config {
     #[online_config(submodule)]
     #[serde(flatten, with = "prefix_store")]
     pub store_batch_system: BatchSystemConfig,
-
-    pub cmd_batch: bool,
 
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
@@ -856,6 +857,14 @@ impl Config {
             self.aux_worker_max_util = 12;
 
             self.schema_worker_count = self.schema_worker_count.max(2);
+        }
+
+        let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
+        if self.aux_worker_count > cpu_cores_quota {
+            return Err(box_err!(
+                "aux_worker_count must be smaller or equal to {}",
+                cpu_cores_quota
+            ));
         }
 
         (|| {

@@ -48,7 +48,7 @@ use sst_importer::SstImporter;
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
-    config::VersionTrack,
+    config::{Tracker, VersionTrack},
     debug, error, info,
     mpsc::Receiver,
     slow_log,
@@ -140,6 +140,7 @@ impl RaftBatchSystem {
             engines.kv.clone(),
             importer.clone(),
             cfg.value().local_file_gc_timeout.0,
+            cfg.clone().tracker("gc-runner".into()),
         );
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
@@ -699,6 +700,7 @@ pub(crate) struct RaftContext {
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
+    pub(crate) cfg_tracker: Tracker<Config>,
 }
 
 // There is only one StoreContext owned by the main raft worker.
@@ -762,6 +764,7 @@ impl DerefMut for StoreContext {
 impl RaftContext {
     pub(crate) fn new(global: GlobalContext) -> Self {
         let cfg = global.cfg.value().clone();
+        let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
         Self {
             global,
             apply_msgs: ApplyMsgs { msgs: vec![] },
@@ -771,6 +774,13 @@ impl RaftContext {
             current_time: None,
             raft_metrics: RaftMetrics::new(false),
             cfg,
+            cfg_tracker,
+        }
+    }
+
+    pub fn maybe_refresh_raft_config(&mut self) {
+        if let Some(cfg) = self.cfg_tracker.any_new() {
+            self.cfg = cfg.clone();
         }
     }
 
