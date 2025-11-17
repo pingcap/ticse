@@ -350,7 +350,22 @@ pub fn archive_cluster_backup(
                 begin_archive_date,
                 e.to_string()
             );
-            begin_archive_date
+            let runtime = s3fs.get_runtime();
+            let (backups, _) = runtime.block_on(get_all_incremental_backups(
+                &s3fs,
+                &begin_archive_date,
+                None,
+                1,
+            ))?;
+            if backups.is_empty() {
+                return Err(Error::ArchiveError(format!(
+                    "failed to get first backup meta from {}",
+                    begin_archive_date,
+                )));
+            }
+            let backup_file = backups.first().unwrap();
+            let first_backup_date = backup_file.created_at().date_naive();
+            begin_archive_date.max(first_backup_date)
         }
     };
 
