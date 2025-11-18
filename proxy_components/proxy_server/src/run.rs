@@ -711,6 +711,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 dfs_s3_region,
                 dfs_s3_bucket,
                 DFSConnOptions::default(),
+                true,
             ))
         } else {
             Arc::new(kvengine::dfs::S3Fs::new(
@@ -721,6 +722,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 dfs_conf.s3_region.clone(),
                 dfs_conf.s3_bucket.clone(),
                 DFSConnOptions::default(),
+                true,
             ))
         };
 
