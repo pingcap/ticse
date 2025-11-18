@@ -205,6 +205,7 @@ impl DedicatedFileFooter {
 }
 
 /// Enum wrapper for DedicatedFile that determines PK type at runtime.
+#[derive(Debug)]
 pub enum EDedicatedFile<Info> {
     Int(DedicatedFile<Info, IntPk>),
     Common(DedicatedFile<Info, CommonPk>),
@@ -443,7 +444,7 @@ impl DedicatedFile<(), ()> {
 
 impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DedicateddFile")
+        f.debug_struct("DedicatedFile")
             .field("file", &self.0.file)
             .field("props", &self.0.props)
             .field("info", &self.0.additional_info)

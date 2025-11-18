@@ -258,7 +258,7 @@ impl ChangeSet {
                     info,
                 )
                 .map_err(|e| Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e)))?;
-                self.fts_l2_files.insert(id, L2File::from(dedicated));
+                self.fts_l2_files.insert(id, L2File::new(dedicated));
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }

@@ -46,52 +46,20 @@ impl std::ops::Deref for L1File {
 }
 
 /// The in-memory representation of a single FTS L2 dedicated file.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct L2File(EDedicatedFile<FtsL2Info>);
 
 impl L2File {
     pub fn new(file: EDedicatedFile<FtsL2Info>) -> Self {
         Self(file)
     }
+}
 
-    #[inline]
-    pub fn info(&self) -> &FtsL2Info {
-        self.0.info()
-    }
+impl std::ops::Deref for L2File {
+    type Target = EDedicatedFile<FtsL2Info>;
 
-    #[inline]
-    pub fn id(&self) -> u64 {
-        self.0.id()
-    }
-
-    #[inline]
-    pub fn lp_key(&self) -> &[u8] {
-        self.info().get_lp_key()
-    }
-
-    #[inline]
-    pub fn table_id(&self) -> i64 {
-        self.info().get_table_id()
-    }
-
-    #[inline]
-    pub fn file(&self) -> &EDedicatedFile<FtsL2Info> {
+    fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl From<EDedicatedFile<FtsL2Info>> for L2File {
-    fn from(file: EDedicatedFile<FtsL2Info>) -> Self {
-        Self::new(file)
-    }
-}
-
-impl std::fmt::Debug for L2File {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("L2File")
-            .field("id", &self.id())
-            .field("lp_key", &hexhex::hex(self.lp_key()))
-            .finish()
     }
 }
 
@@ -217,7 +185,7 @@ impl FtsLevels {
 
     /// Inserts a new L2 file into the levels structure.
     pub fn insert_l2_file(&mut self, file: L2File) {
-        let lp_key = file.lp_key().to_vec();
+        let lp_key = file.info().get_lp_key().to_vec();
         let files = self.l2.entry(lp_key).or_default();
         files.push(file);
         files.sort_by_key(|f| f.id()); // FIXME: Improve performance
@@ -308,7 +276,7 @@ impl FtsLevels {
         });
 
         self.l2.retain(|_, files| {
-            files.retain(|file| active_table_ids.contains(&file.table_id()));
+            files.retain(|file| active_table_ids.contains(&file.info().get_table_id()));
             !files.is_empty()
         });
     }
