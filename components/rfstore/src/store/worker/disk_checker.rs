@@ -87,7 +87,7 @@ impl Runner {
         // uses to return the measurement result.
         let mut cmd_senders = Vec::with_capacity(targets.len());
         let mut handles = Vec::with_capacity(targets.len());
-        for target in targets.iter().cloned() {
+        for target in targets.clone() {
             let (cmd_tx, cmd_rx): (
                 StdSender<StdSender<Option<Duration>>>,
                 StdReceiver<StdSender<Option<Duration>>>,
@@ -102,7 +102,7 @@ impl Runner {
                             .create(true)
                             .write(true)
                             .truncate(true)
-                            .open(&target)
+                            .open(target.clone())
                             .ok()?;
                         let start = Instant::now();
                         file.write_all(Self::DISK_IO_LATENCY_INSPECT_FLUSH_STR)
@@ -192,13 +192,11 @@ impl Runner {
 
         let mut max: Option<Duration> = None;
         for rx in recvers {
-            if let Ok(res) = rx.recv() {
-                if let Some(dur) = res {
-                    max = Some(match max {
-                        Some(prev) if prev > dur => prev,
-                        _ => dur,
-                    });
-                }
+            if let Ok(Some(dur)) = rx.recv() {
+                max = Some(match max {
+                    Some(prev) if prev > dur => prev,
+                    _ => dur,
+                });
             }
         }
         max

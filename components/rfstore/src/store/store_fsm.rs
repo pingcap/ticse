@@ -173,8 +173,8 @@ impl RaftBatchSystem {
             let (rfdb_dir, rf_wal_dir) = (engines.raft.db_dir(), engines.raft.wal_dir());
             assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
             let mut disk_check_runner = if path_in_diff_mount_point(
-                &rfdb_dir.unwrap().to_str().unwrap(),
-                &rf_wal_dir.unwrap().to_str().unwrap(),
+                rfdb_dir.unwrap().to_str().unwrap(),
+                rf_wal_dir.unwrap().to_str().unwrap(),
             ) {
                 DiskCheckRunner::new_multi(vec![
                     rfdb_dir.unwrap().to_path_buf(),
@@ -191,11 +191,11 @@ impl RaftBatchSystem {
             let (kvdb_dir, kvdb_wal_dir) = (engines.kv.db_dir(), engines.kv.wal_dir());
             assert!(kvdb_dir.is_some() && kvdb_wal_dir.is_none());
             let kvengine_independent_with_rfengine = path_in_diff_mount_point(
-                &rfdb_dir.unwrap().to_str().unwrap(),
-                &kvdb_dir.unwrap().to_str().unwrap(),
+                rfdb_dir.unwrap().to_str().unwrap(),
+                kvdb_dir.unwrap().to_str().unwrap(),
             ) && path_in_diff_mount_point(
-                &rf_wal_dir.unwrap().to_str().unwrap(),
-                &kvdb_dir.unwrap().to_str().unwrap(),
+                rf_wal_dir.unwrap().to_str().unwrap(),
+                kvdb_dir.unwrap().to_str().unwrap(),
             );
             if kvengine_independent_with_rfengine {
                 let mut disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());

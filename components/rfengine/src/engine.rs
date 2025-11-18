@@ -132,7 +132,7 @@ impl RfEngine {
 
     #[inline]
     pub fn wal_dir(&self) -> Option<&Path> {
-        Some(&self.core.wal_dir())
+        Some(self.core.wal_dir())
     }
 }
 
