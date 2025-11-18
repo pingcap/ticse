@@ -15,6 +15,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::{mapref::entry::Entry, DashMap};
+use fail::fail_point;
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{
@@ -237,6 +238,8 @@ impl TxnChunkManagerCore {
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
             let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
+
+            fail_point!("before_rename_tmp_to_txn");
             fs::rename(&txn_file_tmp_path, &local_file_path)
                 .table_ctx(txn_chunk_id, "txn_chunk.prepare.rename")?;
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
@@ -320,6 +323,8 @@ impl TxnChunkManagerCore {
                 let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
                 fs::write(&txn_file_tmp_path, file_data.chunk())
                     .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
+
+                fail_point!("before_rename_tmp_to_txn");
                 fs::rename(&txn_file_tmp_path, &local_file_path)
                     .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.rename")?;
             }
@@ -353,6 +358,8 @@ impl TxnChunkManagerCore {
             let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(chunk_id, "write_local_chunk")?;
+
+            fail_point!("before_rename_tmp_to_txn");
             fs::rename(&txn_file_tmp_path, &local_file_path)
                 .table_ctx(chunk_id, "rename_local_chunk")?;
         }

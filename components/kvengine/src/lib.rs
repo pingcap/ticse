@@ -89,3 +89,11 @@ const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
 pub const COLUMNAR_LEVELS: usize = 3;
 
 pub const WRITE_CF_BOTTOM_LEVEL: u32 = 3;
+
+pub const TEMP_FILE_SUFFIX: &str = ".tmp";
+pub const SST_FILE_SUFFIX: &str = ".sst";
+pub const TXN_FILE_SUFFIX: &str = ".txn";
+pub const COLUMNAR_FILE_SUFFIX: &str = ".col";
+pub const SCHEMA_FILE_SUFFIX: &str = ".schema";
+pub const VECTOR_INDEX_FILE_SUFFIX: &str = ".vec";
+pub const LOCK_FILE_SUFFIX: &str = "LOCK";
