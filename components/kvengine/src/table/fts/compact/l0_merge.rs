@@ -27,7 +27,12 @@ pub struct PackedFileMergeOpt {
     /// Maximum size for a single output PackedFile.
     /// When an output file exceeds this size, a new file will be started
     /// (after completing the current logical partition).
-    pub pack_file_max_size: u64,
+    pub max_pack_file_size: u64,
+
+    /// The minimum size for a L2 logical partition.
+    /// When a logical partition's total size exceeds this threshold, it will be
+    /// promoted to L2 during the merge.
+    pub min_l2_lp_size: u64,
 
     /// Options for building output PackedFiles.
     /// Controls compression, block size, and other file-level settings.
@@ -35,22 +40,6 @@ pub struct PackedFileMergeOpt {
 
     /// Options for building DedicatedFiles when emitting L2 outputs.
     pub ded_opt: DedicatedFileBuilderOptions,
-
-    /// The minimum size for a L2 logical partition.
-    /// When a logical partition's total size exceeds this threshold, it will be
-    /// promoted to L2 during the merge.
-    pub l2_lp_min_size: u64,
-}
-
-impl Default for PackedFileMergeOpt {
-    fn default() -> Self {
-        Self {
-            pack_file_max_size: 96 * 1024 * 1024,
-            pack_opt: PackedFileBuilderOptions::default(),
-            ded_opt: DedicatedFileBuilderOptions::default(),
-            l2_lp_min_size: 64 * 1024 * 1024,
-        }
-    }
 }
 
 /// Merges FTS L0 and L1 PackedFiles into new L1/L2 outputs.
@@ -85,17 +74,17 @@ pub async fn merge_fts_l0_l1(
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum LpTargetLevel {
         L1,
         L2,
     }
 
     let PackedFileMergeOpt {
-        pack_file_max_size,
+        max_pack_file_size,
+        min_l2_lp_size,
         pack_opt,
         ded_opt,
-        l2_lp_min_size,
     } = options;
 
     // Initialize LP iterators for all source files
@@ -147,9 +136,9 @@ pub async fn merge_fts_l0_l1(
         check_lps_can_merge(&lps_to_merge)?;
 
         let lp_total_size: usize = lps_to_merge.iter().map(|lp| lp.serialized_size()).sum();
-        let target_level = if existing_l2_lp_keys.contains(this_lp_key.as_ref())
-            || lp_total_size as u64 >= l2_lp_min_size
-        {
+        let already_in_l2 = existing_l2_lp_keys.contains(this_lp_key.as_ref());
+        let promote_by_size = lp_total_size as u64 >= min_l2_lp_size;
+        let target_level = if already_in_l2 || promote_by_size {
             LpTargetLevel::L2
         } else {
             LpTargetLevel::L1
@@ -187,7 +176,7 @@ pub async fn merge_fts_l0_l1(
 
                 // Check if we should start a new file
                 // We check after finishing the LP to ensure we split at LP boundaries
-                if l1_builder.written_size() > pack_file_max_size {
+                if l1_builder.written_size() > max_pack_file_size {
                     let summary = l1_builder.finish()?;
                     check_new_packed(&summary)?;
                     let data = Bytes::from(std::mem::take(&mut l1_buffer));

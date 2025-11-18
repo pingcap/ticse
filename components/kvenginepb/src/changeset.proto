@@ -133,6 +133,7 @@ message Snapshot {
   uint64 fts_l0_snap_version = 41;
   repeated FtsL0Info fts_l0_files = 45;
   repeated FtsL1Info fts_l1_files = 46;
+  repeated FtsL2Info fts_l2_files = 47;
 }
 
 message L0Create {
@@ -313,6 +314,23 @@ message FtsL1Info {
   bytes largest_lp_key = 6;
 }
 
+message FtsL2Info {
+  uint64 id = 1;
+  uint32 meta_offset = 2;
+
+  // The logical partition key served by this dedicated file.
+  bytes lp_key = 3;
+  // Table ID that this dedicated file belongs to.
+  int64 table_id = 4;
+
+  // Whether the primary key is integer handle.
+  bool is_int_handle = 10;
+
+  // Row key range covered by this file.
+  bytes smallest = 11;
+  bytes largest = 12;
+}
+
 message FtsUpdate {
   uint64 set_snap_version = 1;                       // Optional watermark update
   repeated TableIndexId add_tracked_indexes = 2;     // Addition - add new indexes to existing configuration
@@ -320,6 +338,8 @@ message FtsUpdate {
   repeated uint64 l0_remove_files = 4;               // Removal - remove old FTS L0 files
   repeated FtsL1Info l1_add_files = 5;               // Addition - add new FTS L1 files
   repeated uint64 l1_remove_files = 6;               // Removal - remove old FTS L1 files
+  repeated FtsL2Info l2_add_files = 7;               // Addition - add new FTS L2 dedicated files
+  repeated uint64 l2_remove_files = 8;               // Removal - remove old FTS L2 dedicated files
 }
 
 message ClearColumnar { uint64 restore_version = 1; }

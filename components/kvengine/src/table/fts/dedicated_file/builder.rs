@@ -165,6 +165,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         let mut props = ftspb::DedFilePropBlock::new();
         props.set_is_int_handle(Pk::IS_INT);
         props.set_lp_key(lp_key.to_vec());
+        props.set_table_id(table_id);
 
         Ok(Self {
             writer,

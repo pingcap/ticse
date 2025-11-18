@@ -662,8 +662,8 @@ impl<Pk: PkType> Clone for PackedFileLp<Pk> {
 }
 
 struct PackedFileLpCore<Pk: PkType> {
-    _entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
-                         * fields' lifetime is valid */
+    entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
+                        * fields' lifetime is valid */
 
     #[allow(unused)]
     source_guard: FileMmapGuard,
@@ -851,7 +851,7 @@ impl EPackedFileLp {
         if is_pk_int {
             Ok(EPackedFileLp::Int(PackedFileLp::<IntPk>(Arc::new(
                 PackedFileLpCore {
-                    _entry_data: entry_data,
+                    entry_data,
                     source_guard,
                     lp_key,
                     props,
@@ -870,7 +870,7 @@ impl EPackedFileLp {
         } else {
             Ok(EPackedFileLp::Common(PackedFileLp::<CommonPk>(Arc::new(
                 PackedFileLpCore {
-                    _entry_data: entry_data,
+                    entry_data,
                     source_guard,
                     lp_key,
                     props,
@@ -912,7 +912,7 @@ impl<Pk: PkType> PackedFileLp<Pk> {
     /// Returns the serialized size of this LogicalPartition entry in bytes.
     #[inline]
     pub fn serialized_size(&self) -> usize {
-        self.0._entry_data.len()
+        self.0.entry_data.len()
     }
 
     /// Returns the version at the given primary key index.

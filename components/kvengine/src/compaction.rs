@@ -61,7 +61,8 @@ use crate::{
         },
         file::{File, InMemFile, LocalFile},
         fts::{
-            columnar_l0_to_fts_l0, merge_fts_l0_l1, ColumnarToFtsL0Opts, PackedFile,
+            columnar_l0_to_fts_l0, merge_fts_l0_l1, ColumnarToFtsL0Opts,
+            DedicatedFileBuilderOptions, FtsBuildOptions, PackedFile, PackedFileBuilderOptions,
             PackedFileMergeOpt,
         },
         get_local_dir,
@@ -545,10 +546,14 @@ pub struct FtsAddIndexUpdate {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FtsCompactL0Update {
+    build_options: FtsBuildOptions,
+
     /// L0 file ids to compact
     l0_file_ids: Vec<u64>,
     /// L1 file ids to compact (who are overlapped with L0 files)
     l1_file_ids: Vec<u64>,
+    /// Existing L2 logical partition keys (so we keep them in L2).
+    l2_lp_keys: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -2148,8 +2153,10 @@ impl Engine {
         }
 
         let plan = FtsCompactL0Update {
+            build_options: self.opts.fts_build_options.clone(),
             l0_file_ids: levels.l0().iter().map(|file| file.id()).collect(),
             l1_file_ids: l1_file_ids.into_iter().collect(),
+            l2_lp_keys: levels.l2().keys().cloned().collect(),
         };
 
         let mut total_size: u64 = levels.l0().iter().map(|file| file.file().size()).sum();
@@ -5956,10 +5963,17 @@ async fn fts_l0_compact(
         packed_files.push(packed);
     }
 
-    let existing_l2_lp_keys = HashSet::new();
+    let existing_l2_lp_keys: HashSet<Vec<u8>> = req.l2_lp_keys.iter().cloned().collect();
+    let build_opts = &req.build_options;
+    let merge_opt = PackedFileMergeOpt {
+        max_pack_file_size: build_opts.l1_file_max_size.0,
+        min_l2_lp_size: build_opts.min_l2_lp_size.0,
+        pack_opt: PackedFileBuilderOptions::default(),
+        ded_opt: DedicatedFileBuilderOptions::default(),
+    };
     let merge_outputs = merge_fts_l0_l1(
         packed_files.as_slice(),
-        PackedFileMergeOpt::default(),
+        merge_opt,
         ctx.req.safe_ts,
         &existing_l2_lp_keys,
     )
@@ -5969,15 +5983,13 @@ async fn fts_l0_compact(
     if merge_outputs.l1_files.is_empty() && merge_outputs.l2_files.is_empty() {
         return Ok(ret);
     }
-    if !merge_outputs.l2_files.is_empty() {
-        return Err(box_err!(
-            "L0+L1 -> L2 promotion is not yet wired into compaction"
-        ));
-    }
 
     let dfs_opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsPackedFile);
+    let dfs_opts_ded = dfs::Options::default()
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+        .with_type(FileType::FtsDedicatedFile);
 
     for mut f in merge_outputs.l1_files.into_iter() {
         let file_id = id_allocator.alloc_id().await;
@@ -5992,6 +6004,23 @@ async fn fts_l0_compact(
         file_pb.set_smallest_lp_key(f.summary.props.take_smallest_lp_key());
         file_pb.set_largest_lp_key(f.summary.props.take_largest_lp_key());
         ret.mut_l1_add_files().push(file_pb);
+    }
+
+    for mut f in merge_outputs.l2_files.into_iter() {
+        let file_id = id_allocator.alloc_id().await;
+        ctx.dfs
+            .create(file_id, f.data.clone(), dfs_opts_ded)
+            .await?;
+
+        let mut file_pb = pb::FtsL2Info::new();
+        file_pb.set_id(file_id);
+        file_pb.set_meta_offset(f.summary.meta_offset);
+        file_pb.set_lp_key(f.lp_key.to_vec());
+        file_pb.set_table_id(f.summary.props.get_table_id());
+        file_pb.set_smallest(f.summary.props.take_smallest_key());
+        file_pb.set_largest(f.summary.props.take_largest_key());
+        file_pb.set_is_int_handle(f.summary.props.get_is_int_handle());
+        ret.mut_l2_add_files().push(file_pb);
     }
 
     Ok(ret)

@@ -26,7 +26,7 @@ use crate::{
     columnar::{create_keyspace_and_split_tables, send_schema_file_request},
 };
 
-fn wait_for_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 2] {
+fn wait_for_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 3] {
     must_wait(
         || {
             let all_id_vers = kvengine.get_all_shard_id_vers();
@@ -50,19 +50,21 @@ fn wait_for_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 2] {
     collect_fts_files(kvengine)
 }
 
-fn collect_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 2] {
+fn collect_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 3] {
     let all_id_vers = kvengine.get_all_shard_id_vers();
     let mut l0_ids = Vec::new();
     let mut l1_ids = Vec::new();
+    let mut l2_ids = Vec::new();
     for id_ver in all_id_vers {
         if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-            let [level_l0, level_l1] = shard.export_fts_level_file_ids();
+            let [level_l0, level_l1, level_l2] = shard.export_fts_level_file_ids();
             l0_ids.extend(level_l0);
             l1_ids.extend(level_l1);
+            l2_ids.extend(level_l2);
         }
     }
 
-    [l0_ids, l1_ids]
+    [l0_ids, l1_ids, l2_ids]
 }
 
 /// Search in a specific FTS packed file and return the matching document IDs.
@@ -289,7 +291,7 @@ fn test_fts_l0_to_l1_compaction() {
         let kvengine_for_wait = kvengine.clone();
         must_wait(
             move || {
-                let [l0_ids, l1_ids] = collect_fts_files(&kvengine_for_wait);
+                let [l0_ids, l1_ids, _] = collect_fts_files(&kvengine_for_wait);
                 if !l1_ids.is_empty() {
                     return true;
                 }
@@ -302,7 +304,7 @@ fn test_fts_l0_to_l1_compaction() {
 
     must_wait(
         || {
-            let [l0_ids, l1_ids] = collect_fts_files(&kvengine);
+            let [l0_ids, l1_ids, _] = collect_fts_files(&kvengine);
             l0_ids.is_empty() && !l1_ids.is_empty()
         },
         90,
@@ -313,7 +315,7 @@ fn test_fts_l0_to_l1_compaction() {
         .iter()
         .find_map(|id_ver| {
             let shard = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
-            let [_, l1_ids] = shard.export_fts_level_file_ids();
+            let [_, l1_ids, _] = shard.export_fts_level_file_ids();
             l1_ids.first().copied()
         })
         .unwrap();
@@ -374,7 +376,7 @@ fn test_fts_l0_to_l1_compaction() {
 //         query: term.to_string(),
 //         ..Default::default()
 //     });
-//     let [l0_ids, l1_ids] = shard.export_fts_level_file_ids();
+//     let [l0_ids, l1_ids, l2_ids] = shard.export_fts_level_file_ids();
 //     let mut doc_ids = Vec::new();
 //     for file_id in l0_ids.into_iter().chain(l1_ids.into_iter()) {
 //         if let Some(mut ids) = dfs
@@ -581,8 +583,8 @@ fn test_fts_l0_to_l1_compaction() {
 //         .get_shard_with_ver(new_id_ver.id, new_id_ver.ver)
 //         .expect("new shard not available");
 
-//     let [new_l0_ids, new_l1_ids] = new_shard.export_fts_level_file_ids();
-//     assert!(
+//     let [new_l0_ids, new_l1_ids, new_l2_ids] =
+// new_shard.export_fts_level_file_ids();     assert!(
 //         !new_l0_ids.is_empty() || !new_l1_ids.is_empty(),
 //         "new shard should have FTS files, got l0={:?}, l1={:?}",
 //         new_l0_ids,

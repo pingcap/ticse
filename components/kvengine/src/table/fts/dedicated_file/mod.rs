@@ -209,6 +209,15 @@ pub enum EDedicatedFile<Info> {
     Common(DedicatedFile<Info, CommonPk>),
 }
 
+impl<Info: Clone> Clone for EDedicatedFile<Info> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Int(file) => Self::Int(file.clone()),
+            Self::Common(file) => Self::Common(file.clone()),
+        }
+    }
+}
+
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
 /// Main data is accessed through mmap, accelerated data is cached through
 /// TtlCache.
@@ -492,9 +501,61 @@ impl<Info> EDedicatedFile<Info> {
             ))))
         }
     }
+
+    /// Returns the metadata attached to this dedicated file.
+    pub fn info(&self) -> &Info {
+        match self {
+            EDedicatedFile::Int(file) => file.info(),
+            EDedicatedFile::Common(file) => file.info(),
+        }
+    }
+
+    /// Returns the file ID.
+    pub fn id(&self) -> u64 {
+        match self {
+            EDedicatedFile::Int(file) => file.id(),
+            EDedicatedFile::Common(file) => file.id(),
+        }
+    }
+
+    pub fn is_int_handle(&self) -> bool {
+        matches!(self, EDedicatedFile::Int(_))
+    }
+
+    pub fn as_int(&self) -> Option<&DedicatedFile<Info, IntPk>> {
+        match self {
+            EDedicatedFile::Int(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    pub fn as_common(&self) -> Option<&DedicatedFile<Info, CommonPk>> {
+        match self {
+            EDedicatedFile::Common(file) => Some(file),
+            _ => None,
+        }
+    }
 }
 
 impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
+    /// Returns the additional info stored with this DedicatedFile.
+    #[inline]
+    pub fn info(&self) -> &Info {
+        &self.0.additional_info
+    }
+
+    /// Returns the file ID of the underlying IA file.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.0.file.id()
+    }
+
+    /// Access the underlying IA file.
+    #[inline]
+    pub fn file(&self) -> &Arc<IaFile> {
+        &self.0.file
+    }
+
     /// Returns whether the primary key is int.
     pub fn is_pk_int(&self) -> bool {
         Pk::IS_INT

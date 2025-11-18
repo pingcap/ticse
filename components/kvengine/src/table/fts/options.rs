@@ -9,6 +9,9 @@ use tikv_util::config::ReadableSize;
 pub struct FtsBuildOptions {
     pub max_l0_files: usize,
     pub max_l0_sizes: ReadableSize,
+    pub l0_file_max_size: ReadableSize,
+    pub l1_file_max_size: ReadableSize,
+    pub min_l2_lp_size: ReadableSize,
 }
 
 impl Default for FtsBuildOptions {
@@ -16,6 +19,9 @@ impl Default for FtsBuildOptions {
         Self {
             max_l0_files: 4,
             max_l0_sizes: ReadableSize::mb(192),
+            l0_file_max_size: ReadableSize::mb(96),
+            l1_file_max_size: ReadableSize::mb(96),
+            min_l2_lp_size: ReadableSize::mb(64),
         }
     }
 }

@@ -1159,6 +1159,7 @@ impl TikvServer {
         kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
+        kv_opts.fts_build_options = conf.kvengine.fts_build_options;
 
         kv_opts.low_space_threshold = conf
             .storage
