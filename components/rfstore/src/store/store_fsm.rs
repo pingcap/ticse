@@ -50,7 +50,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::{Tracker, VersionTrack},
     debug, error, info,
-    mpsc::{Sender, Receiver},
+    mpsc::{Receiver, Sender},
     slow_log,
     store::{find_peer, is_learner},
     sys::thread::StdThreadBuildWrapper,
@@ -63,7 +63,10 @@ use time::Timespec;
 
 use super::{Config, *};
 use crate::{
-    store::{config_manager::RfstoreConfigManager, metrics::*, peer_worker::ApplyWorker, worker::ReadRunner},
+    store::{
+        config_manager::RfstoreConfigManager, metrics::*, peer_worker::ApplyWorker,
+        worker::ReadRunner,
+    },
     RaftRouter, RaftStoreRouter, Result,
 };
 

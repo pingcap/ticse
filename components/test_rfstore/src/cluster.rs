@@ -48,8 +48,9 @@ use test_raftstore::{
 };
 use tikv::config::TikvConfig;
 use tikv_util::{
+    config::VersionTrack,
     debug, error, safe_panic,
-    store::new_peer, config::VersionTrack,
+    store::new_peer,
     thread_group::GroupProperties,
     time::{Instant, ThreadReadId},
     warn, HandyRwLock,
@@ -259,7 +260,8 @@ impl<T: Simulator> Cluster<T> {
 
         // copy coprocessor config to workaround borrow-checker.
         let copr_cfg = self.cfg.coprocessor.clone();
-        self.cfg.raft_store
+        self.cfg
+            .raft_store
             .validate(
                 copr_cfg.region_split_size,
                 copr_cfg.region_split_keys,

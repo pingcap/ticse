@@ -108,13 +108,7 @@ impl Simulator for NodeCluster {
         let simulate_trans = SimulateTransport::new(self.trans.clone());
         let bg_worker = WorkerBuilder::new("background").thread_count(2).create();
 
-        let mut node = Node::new(
-            system,
-            &cfg.server,
-            self.pd_client.clone(),
-            bg_worker,
-            "",
-        );
+        let mut node = Node::new(system, &cfg.server, self.pd_client.clone(), bg_worker, "");
         node.try_bootstrap_store(engines.clone())
             .unwrap_or_else(|e| panic!("failed to bootstrap node id: {}", e));
 

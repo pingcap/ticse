@@ -761,11 +761,13 @@ impl IoWorker {
                                 total_estimated_size += task.raft_wb.estimated_size();
                                 tasks.push(task);
                             }
-                            IoWorkerTask::UpdateConfg { max_batch_size, min_write_duration } => {
-                                self.update_config(max_batch_size, min_write_duration);   
+                            IoWorkerTask::UpdateConfg {
+                                max_batch_size,
+                                min_write_duration,
+                            } => {
+                                self.update_config(max_batch_size, min_write_duration);
                             }
                         }
-                        
                     }
                     for task in &mut tasks {
                         if !task.raft_wb.is_empty() {
@@ -775,14 +777,21 @@ impl IoWorker {
                     }
                     self.handle_tasks(tasks);
                 }
-                IoWorkerTask::UpdateConfg { max_batch_size, min_write_duration } => {
-                    self.update_config(max_batch_size, min_write_duration);   
+                IoWorkerTask::UpdateConfg {
+                    max_batch_size,
+                    min_write_duration,
+                } => {
+                    self.update_config(max_batch_size, min_write_duration);
                 }
             }
         }
     }
 
-    fn update_config(&mut self, max_batch_size: Option<usize>, min_write_duration: Option<Duration>) {
+    fn update_config(
+        &mut self,
+        max_batch_size: Option<usize>,
+        min_write_duration: Option<Duration>,
+    ) {
         if let Some(batch_size) = max_batch_size {
             self.max_batch_size = batch_size;
         }

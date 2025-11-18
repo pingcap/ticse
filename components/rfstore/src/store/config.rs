@@ -225,9 +225,16 @@ pub struct Config {
 
     // Deprecated.
     /// Maximum size of every local read task batch.
+    #[online_config(hidden)]
     pub local_read_batch_size: u64,
     // Deprecated.
+    #[online_config(hidden)]
     pub cmd_batch: bool,
+    // Deprecated. 
+    /// Capacity of the internal channel for raftstore batch processing.
+    /// Larger values allow more concurrent requests but increase memory usage.
+    #[online_config(hidden)]
+    pub channel_capacity: usize,
 
     // =====================================================================
     // Valid configurations
@@ -372,9 +379,6 @@ pub struct Config {
     /// next-gen engine.
     pub io_worker_min_write_duration: ReadableDuration,
 
-    /// Capacity of the internal channel for raftstore batch processing.
-    /// Larger values allow more concurrent requests but increase memory usage.
-    pub channel_capacity: usize,
 
     /// Enable inner key offset optimization for next-gen engine.
     /// Used for advanced key encoding and fast lookups.

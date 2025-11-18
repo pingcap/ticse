@@ -16,9 +16,13 @@ pub struct RfstoreConfigManager {
 }
 
 impl RfstoreConfigManager {
-    pub(crate) fn new(config: Arc<VersionTrack<Config>>, io_worker_sender: Sender<Option<IoWorkerTask>>) -> Self {
+    pub(crate) fn new(
+        config: Arc<VersionTrack<Config>>,
+        io_worker_sender: Sender<Option<IoWorkerTask>>,
+    ) -> Self {
         Self {
-            config, io_worker_sender,
+            config,
+            io_worker_sender,
         }
     }
 }
@@ -34,10 +38,12 @@ impl ConfigManager for RfstoreConfigManager {
             let min_write_duration = change
                 .get("io_worker_min_write_duration")
                 .map(|v| ReadableDuration::from(v.clone()).0);
-            self.io_worker_sender.send(Some(IoWorkerTask::UpdateConfg {
-                max_batch_size,
-                min_write_duration,
-            })).unwrap();
+            self.io_worker_sender
+                .send(Some(IoWorkerTask::UpdateConfg {
+                    max_batch_size,
+                    min_write_duration,
+                }))
+                .unwrap();
         }
 
         self.config.update(|c| c.update(change))
