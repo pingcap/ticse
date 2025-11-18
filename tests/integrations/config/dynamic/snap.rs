@@ -52,6 +52,7 @@ fn start_server(
     // let snap_worker_scheduler = snap_worker.scheduler();
     let server_config = Arc::new(VersionTrack::new(cfg.server.clone()));
     let cfg_controller = ConfigController::new(cfg);
+    // TODO: register ServerConfigManager once we want to test this module.
     // cfg_controller.register(
     //     tikv::config::Module::Server,
     //     Box::new(tikv::server::config::ServerConfigManager::new(

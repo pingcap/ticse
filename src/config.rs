@@ -4768,6 +4768,7 @@ mod tests {
             )),
         );
         let (_scheduler, receiver) = dummy_scheduler();
+        // TODO: fix the registeration of StorageConfigManger.
         // cfg_controller.register(
         //     Module::Storage,
         //     Box::new(StorageConfigManger::new(
