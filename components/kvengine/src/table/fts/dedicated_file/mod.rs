@@ -12,6 +12,7 @@ use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
+use self::bytes_directory::BytesDirRO;
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
@@ -27,11 +28,11 @@ mod builder;
 mod bytes_directory;
 mod iter;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
 mod test;
 
 pub use builder::*;
-pub use bytes_directory::*;
 pub use iter::*;
 
 /// Magic number for FTS DedicatedFile format
@@ -510,6 +511,14 @@ impl<Info> EDedicatedFile<Info> {
         }
     }
 
+    /// Build a Tantivy reader from the embedded index data.
+    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        match self {
+            EDedicatedFile::Int(f) => f.read_tantivy_index().await,
+            EDedicatedFile::Common(f) => f.read_tantivy_index().await,
+        }
+    }
+
     /// Returns the file ID.
     pub fn id(&self) -> u64 {
         match self {
@@ -585,6 +594,66 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     /// Get property block.
     pub fn props(&self) -> &ftspb::DedFilePropBlock {
         &self.0.props
+    }
+
+    /// Build a Tantivy reader from the embedded index data.
+    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        let props = self.props();
+        let footer = self.footer();
+        let data_off = footer.data_block_offset;
+        let t_files = props.get_tantivy_files();
+
+        let load_range = |off: u64, size: u64| async move {
+            if size == 0 {
+                return Ok(Bytes::new());
+            }
+            self.file()
+                .mmap_range(data_off + off, size as usize)
+                .await
+                .map(|(b, _)| b)
+        };
+
+        let (meta_json, managed_json, term, idx, pos, store, fast, fieldnorm) = tokio::try_join!(
+            load_range(
+                t_files.get_meta().get_offset(),
+                t_files.get_meta().get_size()
+            ),
+            load_range(
+                t_files.get_managed().get_offset(),
+                t_files.get_managed().get_size()
+            ),
+            load_range(
+                t_files.get_term().get_offset(),
+                t_files.get_term().get_size()
+            ),
+            load_range(t_files.get_idx().get_offset(), t_files.get_idx().get_size()),
+            load_range(t_files.get_pos().get_offset(), t_files.get_pos().get_size()),
+            load_range(
+                t_files.get_store().get_offset(),
+                t_files.get_store().get_size()
+            ),
+            load_range(
+                t_files.get_fast().get_offset(),
+                t_files.get_fast().get_size()
+            ),
+            load_range(
+                t_files.get_fieldnorm().get_offset(),
+                t_files.get_fieldnorm().get_size()
+            ),
+        )?;
+
+        let bytes_dir = BytesDirRO {
+            meta_json,
+            managed_json,
+            term,
+            idx,
+            pos,
+            store,
+            fast,
+            fieldnorm,
+        };
+
+        clara_fts::IndexReader::new(bytes_dir)
     }
 
     /// Load handle block from disk with checksum verification

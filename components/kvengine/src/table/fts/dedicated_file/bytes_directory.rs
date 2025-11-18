@@ -17,6 +17,7 @@ use tantivy::directory::{
 
 /// A read-only Tantivy directory backed by Bytes.
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::upper_case_acronyms)]
 pub struct BytesDirRO {
     pub meta_json: Bytes,
     pub managed_json: Bytes,
@@ -52,49 +53,66 @@ impl BytesDirRO {
         dir: &clara_fts::TrackedDirectory<D>,
     ) -> Result<Self> {
         let mut r = BytesDirRO::default();
-        for entry in dir.all_files() {
-            if entry.ends_with("meta.json") {
+        let files_snapshot = dir.all_files();
+        for entry in &files_snapshot {
+            let path = Path::new(&entry);
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if file_name == "meta.json" {
                 if !r.meta_json.is_empty() {
                     bail!("duplicate meta.json file");
                 }
-                r.meta_json = Bytes::from(dir.atomic_read(Path::new(&entry))?);
-            } else if entry.ends_with(".managed.json") {
+                r.meta_json = Bytes::from(dir.atomic_read(path)?);
+            } else if file_name == ".managed.json" {
                 if !r.managed_json.is_empty() {
                     bail!("duplicate .managed.json file");
                 }
-                r.managed_json = Bytes::from(dir.atomic_read(Path::new(&entry))?);
-            } else if entry.ends_with(".term") {
+                r.managed_json = Bytes::from(dir.atomic_read(path)?);
+            } else if file_name.ends_with(".term") {
                 if !r.term.is_empty() {
                     bail!("duplicate .term file {:?}", entry);
                 }
-                r.term = Bytes::from(dir.atomic_read(Path::new(&entry))?);
-            } else if entry.ends_with(".idx") {
+                r.term = Bytes::from(dir.atomic_read(path)?);
+            } else if file_name.ends_with(".idx") {
                 if !r.idx.is_empty() {
                     bail!("duplicate .idx file {:?}", entry);
                 }
-                r.idx = Bytes::from(dir.atomic_read(Path::new(&entry))?);
-            } else if entry.ends_with(".pos") {
+                r.idx = Bytes::from(dir.atomic_read(path)?);
+            } else if file_name.ends_with(".pos") {
                 if !r.pos.is_empty() {
                     bail!("duplicate .pos file {:?}", entry);
                 }
-                r.pos = Bytes::from(dir.atomic_read(Path::new(&entry))?);
-            } else if entry.ends_with(".store") {
+                r.pos = Bytes::from(dir.atomic_read(path)?);
+            } else if file_name.ends_with(".store") {
                 if !r.store.is_empty() {
                     bail!("duplicate .store file {:?}", entry);
                 }
-                r.store = Bytes::from(dir.atomic_read(Path::new(&entry))?);
-            } else if entry.ends_with(".fast") {
+                r.store = Bytes::from(dir.atomic_read(path)?);
+            } else if file_name.ends_with(".fast") {
                 if !r.fast.is_empty() {
                     bail!("duplicate .fast file {:?}", entry);
                 }
-                r.fast = Bytes::from(dir.atomic_read(Path::new(&entry))?);
-            } else if entry.ends_with(".fieldnorm") {
+                r.fast = Bytes::from(dir.atomic_read(path)?);
+            } else if file_name.ends_with(".fieldnorm") {
                 if !r.fieldnorm.is_empty() {
                     bail!("duplicate .fieldnorm file {:?}", entry);
                 }
-                r.fieldnorm = Bytes::from(dir.atomic_read(Path::new(&entry))?);
+                r.fieldnorm = Bytes::from(dir.atomic_read(path)?);
             }
         }
+
+        if r.meta_json.is_empty()
+            || r.managed_json.is_empty()
+            || r.term.is_empty()
+            || r.idx.is_empty()
+        {
+            bail!(
+                "missing tantivy files in tracked directory: {:?}",
+                files_snapshot
+            );
+        }
+
         Ok(r)
     }
 }
@@ -112,6 +130,7 @@ impl Deref for BytesStableDeref {
 unsafe impl stable_deref_trait::StableDeref for BytesStableDeref {}
 
 #[derive(Debug)]
+#[allow(clippy::upper_case_acronyms)]
 struct BytesDirROFileHandle {
     data: Bytes,
 }
@@ -204,12 +223,54 @@ mod tests {
     use std::path::Path;
 
     use bytes::Bytes;
+    use clara_fts::TrackedDirectory;
     use tantivy::{
         directory::{error::OpenReadError, Directory, WatchCallback},
         HasLen,
     };
 
     use super::*;
+
+    #[test]
+    fn test_from_directory_with_nested_tantivy_paths() {
+        // Build a minimal tantivy index in a tracked RAM directory where files live
+        // under segment subdirectories (e.g., seg_1/xxx.term). This mirrors the
+        // real layout that previously failed to load.
+        let dir = tantivy::directory::RamDirectory::default();
+        let tracked = TrackedDirectory::wrap(dir.clone());
+
+        let schema = {
+            let mut builder = tantivy::schema::SchemaBuilder::new();
+            builder.add_text_field("body", tantivy::schema::TEXT);
+            builder.build()
+        };
+
+        let settings = tantivy::IndexSettings::default();
+        let index = tantivy::Index::create(tracked.clone(), schema.clone(), settings).unwrap();
+        // Tantivy enforces a 15MB minimum arena. Use the minimum to avoid
+        // InvalidArgument.
+        let mut writer = index.writer(15_000_000).unwrap();
+        writer
+            .add_document(tantivy::doc!(schema.get_field("body").unwrap() => "hello world"))
+            .unwrap();
+        writer.commit().unwrap();
+        index.load_metas().unwrap();
+
+        let bytes_dir = BytesDirRO::from_directory(&tracked).expect("should load tantivy files");
+
+        // All core files must be populated; previously they were empty because
+        // PathBuf::ends_with on a multi-component path never matched.
+        assert!(!bytes_dir.term.is_empty());
+        assert!(!bytes_dir.idx.is_empty());
+        assert!(!bytes_dir.pos.is_empty());
+        assert!(!bytes_dir.store.is_empty());
+
+        // Ensure we can reopen an Index from the collected bytes to verify integrity.
+        let reopened = bytes_dir.clone();
+        let index = tantivy::Index::open(reopened).unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(searcher.num_docs(), 1);
+    }
 
     /// Helper function to create test data for different file types
     fn create_test_data() -> BytesDirRO {

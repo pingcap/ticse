@@ -2153,7 +2153,7 @@ impl Engine {
         }
 
         let plan = FtsCompactL0Update {
-            build_options: self.opts.fts_build_options.clone(),
+            build_options: self.opts.fts_build_options,
             l0_file_ids: levels.l0().iter().map(|file| file.id()).collect(),
             l1_file_ids: l1_file_ids.into_iter().collect(),
             l2_lp_keys: levels.l2().keys().cloned().collect(),
