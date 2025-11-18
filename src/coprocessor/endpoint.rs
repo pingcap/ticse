@@ -9,7 +9,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -33,6 +33,7 @@ use kvproto::{
     kvrpcpb::{ScanDetailV2, TimeDetail, TimeDetailV2},
     metapb,
 };
+use online_config::ConfigManager;
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
@@ -61,6 +62,7 @@ use crate::{
     coprocessor::{
         Error,
         cache::CachedRequestHandler,
+        config_manager::CopConfigManager,
         interceptors::*,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
@@ -117,7 +119,7 @@ pub struct Endpoint<E: Engine> {
 
     _phantom: PhantomData<E>,
 
-    max_resp_size: u64,
+    max_resp_size: Arc<AtomicU64>,
 
     quota_limiter: Arc<QuotaLimiter>,
 
@@ -203,8 +205,12 @@ impl<E: Engine> Endpoint<E> {
             resource_controller: None,
             read_limiter: None,
             status_addr,
-            max_resp_size: cfg.cop_max_resp_size.0,
+            max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
         }
+    }
+
+    pub fn config_manager(&self) -> Box<dyn ConfigManager> {
+        Box::new(CopConfigManager::new(self.max_resp_size.clone()))
     }
 
     pub fn set_remote_url(
@@ -841,7 +847,12 @@ impl<E: Engine> Endpoint<E> {
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         let result_of_future = self
-            .parse_request_and_check_memory_locks(req, peer, false, self.max_resp_size)
+            .parse_request_and_check_memory_locks(
+                req,
+                peer,
+                false,
+                self.max_resp_size.load(Ordering::Relaxed),
+            )
             .map(|r| self.handle_unary_request(r));
         async move {
             let res = match result_of_future {
@@ -909,7 +920,7 @@ impl<E: Engine> Endpoint<E> {
                 cur_req,
                 peer.clone(),
                 false,
-                self.max_resp_size,
+                self.max_resp_size.load(Ordering::Relaxed),
             ) {
                 Ok(r) => {
                     let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));

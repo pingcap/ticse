@@ -43,11 +43,14 @@ pub struct Config {
     // They may be ignored or have no effect in next-gen implementations.
     // =====================================================================
     // Interval to compact unnecessary raft log.
+    #[online_config(skip)]
     pub raft_log_compact_sync_interval: ReadableDuration,
     // A threshold to gc stale raft log, must >= 1.
+    #[online_config(skip)]
     pub raft_log_gc_threshold: u64,
     // Deprecated in next-gen.
     // When entry count exceed this value, gc will be forced trigger.
+    #[online_config(skip)]
     pub raft_log_gc_count_limit: Option<u64>,
     // Old Raft logs could be reserved if `raft_log_gc_threshold` is not reached.
     // GC them after ticks `raft_log_reserve_max_ticks` times.
@@ -55,8 +58,10 @@ pub struct Config {
     #[online_config(hidden)]
     pub raft_log_reserve_max_ticks: usize,
     // Old logs in Raft engine needs to be purged periodically.
+    #[online_config(skip)]
     pub raft_engine_purge_interval: ReadableDuration,
     // When a peer is not responding for this time, leader will not keep entry cache for it.
+    #[online_config(skip)]
     pub raft_entry_cache_life_time: ReadableDuration,
     // Deprecated! The configuration has no effect.
     // They are preserved for compatibility check.
@@ -67,14 +72,19 @@ pub struct Config {
     pub raft_reject_transfer_leader_duration: ReadableDuration,
     /// When size change of region exceed the diff since last check, it
     /// will be checked again whether it should be split.
+    #[online_config(skip)]
     pub region_split_check_diff: Option<ReadableSize>,
     /// Interval (ms) to check whether start compaction for a region.
+    #[online_config(skip)]
     pub region_compact_check_interval: ReadableDuration,
     /// Number of regions for each time checking.
+    #[online_config(skip)]
     pub region_compact_check_step: u64,
     /// Minimum number of tombstones to trigger manual compaction.
+    #[online_config(skip)]
     pub region_compact_min_tombstones: u64,
     /// Minimum percentage of tombstones to trigger manual compaction.
+    #[online_config(skip)]
     /// Should between 1 and 100.
     #[online_config(hidden)]
     pub region_compact_tombstones_percent: u64,
@@ -92,6 +102,7 @@ pub struct Config {
     pub snap_apply_batch_size: ReadableSize,
     #[online_config(skip)]
     pub snap_gc_timeout: ReadableDuration,
+    #[online_config(skip)]
     #[online_config(skip)]
     pub snap_generator_pool_size: usize,
     #[online_config(skip)]
@@ -244,18 +255,9 @@ pub struct Config {
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
 
-    // Deprecated.
+    #[online_config(skip)]
     /// Maximum size of every local read task batch.
-    #[online_config(hidden)]
     pub local_read_batch_size: u64,
-    // Deprecated.
-    #[online_config(hidden)]
-    pub cmd_batch: bool,
-    // Deprecated.
-    /// Capacity of the internal channel for raftstore batch processing.
-    /// Larger values allow more concurrent requests but increase memory usage.
-    #[online_config(hidden)]
-    pub channel_capacity: usize,
 
     // =====================================================================
     // Valid configurations
@@ -427,6 +429,15 @@ pub struct Config {
     /// Used to avoid too frequent writes and reduce write amplification in
     /// next-gen engine.
     pub io_worker_min_write_duration: ReadableDuration,
+
+    // Deprecated.
+    #[online_config(hidden)]
+    pub cmd_batch: bool,
+    // Deprecated. This config is not used anymore.
+    /// Capacity of the internal channel for raftstore batch processing.
+    /// Larger values allow more concurrent requests but increase memory usage.
+    #[online_config(skip)]
+    pub channel_capacity: usize,
 
     /// Enable inner key offset optimization for next-gen engine.
     /// Used for advanced key encoding and fast lookups.

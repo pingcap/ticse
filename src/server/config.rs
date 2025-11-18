@@ -165,8 +165,12 @@ pub struct Config {
     pub grpc_connection_idle_time: ReadableDuration,
     // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
+    // Deprecated for nextgen.
+    #[online_config(skip)]
     /// How many snapshots can be sent concurrently.
     pub concurrent_send_snap_limit: usize,
+    // Deprecated for nextgen.
+    #[online_config(skip)]
     /// How many snapshots can be recv concurrently.
     pub concurrent_recv_snap_limit: usize,
     #[online_config(skip)]
@@ -183,7 +187,9 @@ pub struct Config {
     pub end_point_request_max_handle_duration: ReadableDuration,
     #[online_config(skip)]
     pub end_point_max_concurrency: usize,
+    // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
+    // Deprecated for next-gen
     pub snap_max_total_size: ReadableSize,
     #[online_config(skip)]
     pub stats_concurrency: usize,
@@ -459,6 +465,8 @@ impl Config {
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
+    // for handling `cop_max_resp_size`
+    copr_config_manager: Box<dyn ConfigManager>,
 }
 
 unsafe impl Send for ServerConfigManager {}
@@ -468,10 +476,12 @@ impl ServerConfigManager {
     pub fn new(
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
+        copr_config_manager: Box<dyn ConfigManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
             config,
             grpc_mem_quota,
+            copr_config_manager,
         }
     }
 }
@@ -488,6 +498,11 @@ impl ConfigManager for ServerConfigManager {
                 self.grpc_mem_quota
                     .clone()
                     .resize_memory(mem_quota.0 as usize);
+            }
+
+            // Dispatch coprocessor config.
+            if let Err(e) = self.copr_config_manager.dispatch(c.clone()) {
+                error!("server configuration manager fails to update coprocessor config"; "err"=> ?e);
             }
         }
         info!("server configuration changed"; "change" => ?c);
