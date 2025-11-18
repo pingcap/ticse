@@ -349,7 +349,8 @@ pub mod root {
                     arg6: root::DB::BaseBuffView,
                     arg7: root::DB::BaseBuffView,
                     arg8: root::DB::BaseBuffView,
-                    arg9: root::DB::RaftStoreProxyPtr,
+                    arg9: root::DB::BaseBuffView,
+                    arg10: root::DB::RaftStoreProxyPtr,
                 ) -> root::DB::ColumnarReaderPtr,
             >,
             pub fn_read_block: ::std::option::Option<

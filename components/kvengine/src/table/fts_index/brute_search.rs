@@ -15,6 +15,7 @@ use crate::table::{
     schema_file::{Schema, SchemaBuf},
     Error, Result,
 };
+use tikv_util::info;
 
 pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;
 
@@ -349,6 +350,8 @@ impl FtsBruteForceReader {
         // Use retain to keep only rows that have matching scores
         block.retain_rows(|row_idx| score_vec[row_idx].is_some());
 
+        info!("FtsBruteForceReader read {} rows with FtsQueryTypeWithScore", block.length());
+
         Ok(block.length())
     }
 
@@ -390,6 +393,8 @@ impl FtsBruteForceReader {
 
         // Use retain to keep only rows that have matching scores
         block.retain_rows(|row_idx| matched[row_idx]);
+
+        info!("FtsBruteForceReader read {} rows with FtsQueryTypeNoScore", block.length());
 
         Ok(block.length())
     }

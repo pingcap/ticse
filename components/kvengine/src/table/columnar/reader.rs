@@ -642,6 +642,17 @@ impl PackLoader {
 
 #[async_trait]
 pub trait ColumnarFilterReader: Send {
+    /// only used by `ColumnarMvccReader`
+    fn reset(&mut self);
+    /// only used by `ColumnarMvccReader`
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> crate::table::Result<Option<f64>>;
+
     async fn set_handle_range(
         &mut self,
         start_handle: &[u8],
@@ -776,12 +787,15 @@ impl ColumnarMvccReader {
             prev_common_handle: vec![],
         }
     }
+}
 
-    pub fn reset(&mut self) {
+#[async_trait]
+impl ColumnarFilterReader for ColumnarMvccReader {
+    fn reset(&mut self) {
         self.src.reset().unwrap();
     }
 
-    pub async fn prefetch_ia_remote_segments(
+    async fn prefetch_ia_remote_segments(
         &mut self,
         tag: &str,
         ia_mgr: &IaManager,
@@ -827,10 +841,7 @@ impl ColumnarMvccReader {
             ))),
         }
     }
-}
 
-#[async_trait]
-impl ColumnarFilterReader for ColumnarMvccReader {
     async fn set_handle_range(
         &mut self,
         start_handle: &[u8],
@@ -954,6 +965,20 @@ impl ColumnarCompactReader {
 
 #[async_trait]
 impl ColumnarFilterReader for ColumnarCompactReader {
+    fn reset(&mut self) {
+        unimplemented!("reset is not implemented for ColumnarCompactReader");
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> crate::table::Result<Option<f64>>{
+        unimplemented!("prefetch_ia_remote_segments is not implemented for ColumnarCompactReader");
+    }
+
     async fn set_handle_range(
         &mut self,
         start_handle: &[u8],
@@ -1069,6 +1094,20 @@ impl ColumnarTruncateTsReader {
 
 #[async_trait]
 impl ColumnarFilterReader for ColumnarTruncateTsReader {
+    fn reset(&mut self) {
+        unimplemented!("reset is not implemented for ColumnarCompactReader");
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> crate::table::Result<Option<f64>>{
+        unimplemented!("prefetch_ia_remote_segments is not implemented for ColumnarCompactReader");
+    }
+    
     async fn set_handle_range(
         &mut self,
         start_handle: &[u8],

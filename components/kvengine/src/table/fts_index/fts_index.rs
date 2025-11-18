@@ -25,6 +25,9 @@ use crate::table::columnar::{Block, ColumnBuffer};
 use crate::table::fts::lp_key;
 use crate::table::fts::PackedFileLp;
 use crate::table::fts::PkReader;
+use crate::ia::manager::IaManager;
+use core::time::Duration;
+use tikv_util::info;
 
 struct L0FileHelper {
     index_reader: Arc<clara_fts::IndexReader>,
@@ -393,6 +396,7 @@ impl ColumnarReader for FtsIndexReader {
                 .columns
                 .insert(self.score_col_idx.unwrap(), score_col.unwrap());
         }
+        info!("FtsIndexReader read {} rows", self.idx - old_idx);
         
         Ok(self.idx - old_idx)
     }
@@ -537,6 +541,20 @@ impl FtsOtherColumnReader {
 
 #[async_trait]
 impl ColumnarFilterReader for FtsOtherColumnReader {
+    fn reset(&mut self) {
+        self.inner_reader.reset();
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> crate::table::Result<Option<f64>>{
+        self.inner_reader.prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout).await
+    }
+
     async fn set_handle_range(
         &mut self,
         start_handle: &[u8],
@@ -567,6 +585,7 @@ impl ColumnarFilterReader for FtsOtherColumnReader {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        info!("FtsOtherColumnReader is filling the other column within fts search columns");
         if self.pass_through {
             return self.inner_reader.try_read_block(block, limit).await;
         }
