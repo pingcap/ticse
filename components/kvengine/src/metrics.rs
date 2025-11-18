@@ -52,10 +52,10 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref ENGINE_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_throttle_action_total",
-        "Total number of actions for flow control.",
-        &["limiter", "action"]
+    pub static ref ENGINE_LIMITER_THROTTLE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_limiter_throttle_counter",
+        "Counter when throttle happens.",
+        &["limiter"]
     )
     .unwrap();
     pub static ref ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM: Histogram = register_histogram!(
@@ -148,6 +148,20 @@ lazy_static! {
     pub static ref ENGINE_VALUE_CACHE_CACHE_HIT: IntCounter = register_int_counter!(
         "kv_engine_value_cache_hit",
         "Total number of value cache hit",
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_trigger_counter",
+        "Total number of kvengine compaction with a label of compaction type triggered",
+        &["type"]
+    ).unwrap();
+    pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_duplicated_changeset_counter",
+        "Total number of kvengine duplicated change set",
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_result_counter",
+        "Total number of kvengine compaction with a label of compaction result",
+        &["result"]
     ).unwrap();
     pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_columnar_prefetch_duration_seconds",

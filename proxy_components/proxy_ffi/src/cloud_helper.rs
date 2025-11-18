@@ -19,7 +19,9 @@ use kvengine::{
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
-        columnar::{filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig},
+        columnar::{
+            filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
+        },
         file::{FdCache, File},
         is_deleted,
         schema_file::SchemaFile,
@@ -290,6 +292,7 @@ impl CloudHelper {
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::SstOnly,
                 read_columnar: false,
+                columnar_meta_cache: ColumnarMetaCache::default(),
             };
             let shard = self
                 .runtime
@@ -640,6 +643,7 @@ async fn request_snapshot_from_leader(
                     ia_ctx,
                     prepare_type: PrepareType::ColumnarOnly,
                     read_columnar: true,
+                    columnar_meta_cache: ColumnarMetaCache::default(),
                 };
                 let memory_limiter = MemoryLimiter::new(u64::MAX, None);
                 let (snap, _) = SnapAccess::construct_snapshot(

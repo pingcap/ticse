@@ -20,7 +20,7 @@ use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
-use dashmap::{mapref::entry::Entry, DashMap};
+use dashmap::{DashMap, DashSet};
 use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
@@ -37,6 +37,7 @@ use crate::{
     meta::ShardMeta,
     metrics::ENGINE_FREE_MEM_BYTES_HISTOGRAM,
     table::{
+        columnar::ColumnarMetaCache,
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
@@ -117,6 +118,8 @@ impl Engine {
         } else {
             None
         };
+        let columnar_meta_cache =
+            ColumnarMetaCache::new(config.columnar_meta_cache_capacity.as_memory_size());
         let (flush_tx, flush_rx) = mpsc::unbounded();
         let (compact_tx, compact_rx) = mpsc::unbounded();
         let (free_tx, free_rx) = mpsc::unbounded();
@@ -149,6 +152,7 @@ impl Engine {
             cache,
             fd_cache,
             value_cache,
+            columnar_meta_cache: columnar_meta_cache.clone(),
             comp_client: CompactionClient::new(
                 fs.clone(),
                 opts.remote_compactor_addr.clone(),
@@ -160,6 +164,7 @@ impl Engine {
                 security_mgr,
                 opts.local_dirs.clone(),
                 opts.for_restore,
+                columnar_meta_cache,
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
@@ -241,7 +246,7 @@ impl Engine {
                     // Ingest the parent shard before recovery, as recoverer depends on the shard
                     // existing in kvengine.
                     let normal_shard = self.insert_shard(parent_shard.clone());
-                    recoverer.recover(self, &parent_shard, parent)?;
+                    recoverer.recover(self, &parent_shard, parent, true)?;
                     parents.insert(IdVer::new(parent.id, parent.ver), parent_shard);
                     // Do not keep the parent in the engine as we only use the parent's mem-table
                     // for children.
@@ -282,7 +287,7 @@ impl Engine {
                 if let Some(parent) = parent_shard {
                     shard.add_parent_data(parent)
                 }
-                recoverer.recover(&engine, &shard, &meta).unwrap();
+                recoverer.recover(&engine, &shard, &meta, false).unwrap();
                 token_tx.send(true).unwrap();
             });
         }
@@ -367,7 +372,8 @@ impl Engine {
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
-    pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, HashSet<u64 /* shard id */>>,
+    pub(crate) keyspace_shards:
+        DashMap<u32 /* keyspace id */, Arc<DashSet<u64 /* shard_id */>>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
@@ -376,6 +382,7 @@ pub struct EngineCore {
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
     pub(crate) value_cache: Option<ValueCache>,
+    pub(crate) columnar_meta_cache: ColumnarMetaCache,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) managed_safe_ts: AtomicU64,
@@ -590,13 +597,12 @@ impl EngineCore {
         drop(shards);
         if let Some(shard) = x {
             let keyspace_id = shard.keyspace_id;
-            let shards_entry = self.keyspace_shards.entry(keyspace_id);
-            if let Entry::Occupied(mut entry) = shards_entry {
-                let keyspace_shards = entry.get_mut();
-                keyspace_shards.remove(&shard_id);
-                if keyspace_shards.is_empty() {
-                    entry.remove();
-                }
+            let shards_entry = self
+                .keyspace_shards
+                .get(&keyspace_id)
+                .map(|r| r.value().clone());
+            if let Some(shards) = shards_entry {
+                shards.remove(&shard_id);
             }
             return true;
         }
@@ -620,16 +626,22 @@ impl EngineCore {
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
     // shard in `split` and `ingest`.
     pub fn insert_keyspace_shard(&self, keyspace_id: u32, shard_id: u64) {
-        self.keyspace_shards
+        if let Some(shards) = self.get_keyspace_shards(keyspace_id) {
+            shards.insert(shard_id);
+            return;
+        }
+        let shards_entry = self
+            .keyspace_shards
             .entry(keyspace_id)
-            .or_insert_with(HashSet::default)
-            .insert(shard_id);
+            .or_insert_with(|| Arc::new(DashSet::default()))
+            .clone();
+        shards_entry.insert(shard_id);
     }
 
-    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
+    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Arc<DashSet<u64>>> {
         self.keyspace_shards
             .get(&keyspace_id)
-            .map(|x| x.iter().cloned().collect())
+            .map(|r| r.value().clone())
     }
 
     pub fn get_files_in_blacklist(&self) -> Arc<HashSet<u64>> {
@@ -1037,6 +1049,10 @@ impl EngineCore {
         self.fd_cache.remove(file_id);
     }
 
+    pub fn remove_schema_file(&self, file_id: u64) {
+        self.schema_files.remove(&file_id);
+    }
+
     pub fn get_value_cache(&self) -> Option<&ValueCache> {
         self.value_cache.as_ref()
     }
@@ -1076,6 +1092,21 @@ impl ShardTag {
             engine_id: req.engine_id,
             id_ver: IdVer::new(req.shard_id, req.shard_ver),
         }
+    }
+
+    // Get `engine_id` from first peer when it is None.
+    pub fn from_region(engine_id: Option<u64>, region: &kvproto::metapb::Region) -> Self {
+        let engine_id = engine_id.unwrap_or_else(|| {
+            region
+                .get_peers()
+                .first()
+                .map(|p| p.store_id)
+                .unwrap_or_default()
+        });
+        Self::new(
+            engine_id,
+            IdVer::new(region.id, region.get_region_epoch().version),
+        )
     }
 
     pub fn with_region_version(mut self, region_ver: u64) -> Self {
