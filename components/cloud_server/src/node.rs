@@ -18,7 +18,7 @@ use raftstore::{
 use resource_metering::ResourceTagFactory;
 use rfstore::{
     store::{
-        self, store_fsm::StoreMeta, Config as StoreConfig, Engines, PdTask, RaftBatchSystem,
+        self, store_fsm::StoreMeta, Engines, PdTask, RaftBatchSystem,
         Transport,
     },
     RaftRouter,
@@ -33,7 +33,6 @@ use tikv::{
     },
 };
 use tikv_util::{
-    config::VersionTrack,
     quota_limiter::QuotaLimiter,
     worker::{LazyWorker, Worker},
 };
