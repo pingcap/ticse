@@ -12,6 +12,7 @@ use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
+use self::bytes_directory::BytesDirRO;
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
@@ -27,11 +28,11 @@ mod builder;
 mod bytes_directory;
 mod iter;
 
-#[cfg(test)]
-mod test;
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
+pub mod test;
 
 pub use builder::*;
-pub use bytes_directory::*;
 pub use iter::*;
 
 /// Magic number for FTS DedicatedFile format
@@ -204,9 +205,19 @@ impl DedicatedFileFooter {
 }
 
 /// Enum wrapper for DedicatedFile that determines PK type at runtime.
+#[derive(Debug)]
 pub enum EDedicatedFile<Info> {
     Int(DedicatedFile<Info, IntPk>),
     Common(DedicatedFile<Info, CommonPk>),
+}
+
+impl<Info: Clone> Clone for EDedicatedFile<Info> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Int(file) => Self::Int(file.clone()),
+            Self::Common(file) => Self::Common(file.clone()),
+        }
+    }
 }
 
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
@@ -433,7 +444,7 @@ impl DedicatedFile<(), ()> {
 
 impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DedicateddFile")
+        f.debug_struct("DedicatedFile")
             .field("file", &self.0.file)
             .field("props", &self.0.props)
             .field("info", &self.0.additional_info)
@@ -492,9 +503,69 @@ impl<Info> EDedicatedFile<Info> {
             ))))
         }
     }
+
+    /// Returns the metadata attached to this dedicated file.
+    pub fn info(&self) -> &Info {
+        match self {
+            EDedicatedFile::Int(file) => file.info(),
+            EDedicatedFile::Common(file) => file.info(),
+        }
+    }
+
+    /// Build a Tantivy reader from the embedded index data.
+    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        match self {
+            EDedicatedFile::Int(f) => f.read_tantivy_index().await,
+            EDedicatedFile::Common(f) => f.read_tantivy_index().await,
+        }
+    }
+
+    /// Returns the file ID.
+    pub fn id(&self) -> u64 {
+        match self {
+            EDedicatedFile::Int(file) => file.id(),
+            EDedicatedFile::Common(file) => file.id(),
+        }
+    }
+
+    pub fn is_int_handle(&self) -> bool {
+        matches!(self, EDedicatedFile::Int(_))
+    }
+
+    pub fn as_int(&self) -> Option<&DedicatedFile<Info, IntPk>> {
+        match self {
+            EDedicatedFile::Int(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    pub fn as_common(&self) -> Option<&DedicatedFile<Info, CommonPk>> {
+        match self {
+            EDedicatedFile::Common(file) => Some(file),
+            _ => None,
+        }
+    }
 }
 
 impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
+    /// Returns the additional info stored with this DedicatedFile.
+    #[inline]
+    pub fn info(&self) -> &Info {
+        &self.0.additional_info
+    }
+
+    /// Returns the file ID of the underlying IA file.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.0.file.id()
+    }
+
+    /// Access the underlying IA file.
+    #[inline]
+    pub fn file(&self) -> &Arc<IaFile> {
+        &self.0.file
+    }
+
     /// Returns whether the primary key is int.
     pub fn is_pk_int(&self) -> bool {
         Pk::IS_INT
@@ -524,6 +595,66 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     /// Get property block.
     pub fn props(&self) -> &ftspb::DedFilePropBlock {
         &self.0.props
+    }
+
+    /// Build a Tantivy reader from the embedded index data.
+    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        let props = self.props();
+        let footer = self.footer();
+        let data_off = footer.data_block_offset;
+        let t_files = props.get_tantivy_files();
+
+        let load_range = |off: u64, size: u64| async move {
+            if size == 0 {
+                return Ok(Bytes::new());
+            }
+            self.file()
+                .mmap_range(data_off + off, size as usize)
+                .await
+                .map(|(b, _)| b)
+        };
+
+        let (meta_json, managed_json, term, idx, pos, store, fast, fieldnorm) = tokio::try_join!(
+            load_range(
+                t_files.get_meta().get_offset(),
+                t_files.get_meta().get_size()
+            ),
+            load_range(
+                t_files.get_managed().get_offset(),
+                t_files.get_managed().get_size()
+            ),
+            load_range(
+                t_files.get_term().get_offset(),
+                t_files.get_term().get_size()
+            ),
+            load_range(t_files.get_idx().get_offset(), t_files.get_idx().get_size()),
+            load_range(t_files.get_pos().get_offset(), t_files.get_pos().get_size()),
+            load_range(
+                t_files.get_store().get_offset(),
+                t_files.get_store().get_size()
+            ),
+            load_range(
+                t_files.get_fast().get_offset(),
+                t_files.get_fast().get_size()
+            ),
+            load_range(
+                t_files.get_fieldnorm().get_offset(),
+                t_files.get_fieldnorm().get_size()
+            ),
+        )?;
+
+        let bytes_dir = BytesDirRO {
+            meta_json,
+            managed_json,
+            term,
+            idx,
+            pos,
+            store,
+            fast,
+            fieldnorm,
+        };
+
+        clara_fts::IndexReader::new(bytes_dir)
     }
 
     /// Load handle block from disk with checksum verification

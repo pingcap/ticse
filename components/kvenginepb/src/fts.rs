@@ -2325,9 +2325,10 @@ pub struct DedFilePropBlock {
     // message fields
     pub lp_key: ::std::vec::Vec<u8>,
     pub is_int_handle: bool,
-    pub tantivy_files: ::protobuf::SingularPtrField<DedFileTFiles>,
+    pub table_id: i64,
     pub smallest_key: ::std::vec::Vec<u8>,
     pub largest_key: ::std::vec::Vec<u8>,
+    pub tantivy_files: ::protobuf::SingularPtrField<DedFileTFiles>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2385,7 +2386,74 @@ impl DedFilePropBlock {
         self.is_int_handle = v;
     }
 
-    // .enginepb.DedFileTFiles tantivy_files = 10;
+    // int64 table_id = 3;
+
+
+    pub fn get_table_id(&self) -> i64 {
+        self.table_id
+    }
+    pub fn clear_table_id(&mut self) {
+        self.table_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_table_id(&mut self, v: i64) {
+        self.table_id = v;
+    }
+
+    // bytes smallest_key = 10;
+
+
+    pub fn get_smallest_key(&self) -> &[u8] {
+        &self.smallest_key
+    }
+    pub fn clear_smallest_key(&mut self) {
+        self.smallest_key.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_smallest_key(&mut self, v: ::std::vec::Vec<u8>) {
+        self.smallest_key = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_smallest_key(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.smallest_key
+    }
+
+    // Take field
+    pub fn take_smallest_key(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.smallest_key, ::std::vec::Vec::new())
+    }
+
+    // bytes largest_key = 11;
+
+
+    pub fn get_largest_key(&self) -> &[u8] {
+        &self.largest_key
+    }
+    pub fn clear_largest_key(&mut self) {
+        self.largest_key.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_largest_key(&mut self, v: ::std::vec::Vec<u8>) {
+        self.largest_key = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_largest_key(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.largest_key
+    }
+
+    // Take field
+    pub fn take_largest_key(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.largest_key, ::std::vec::Vec::new())
+    }
+
+    // .enginepb.DedFileTFiles tantivy_files = 20;
 
 
     pub fn get_tantivy_files(&self) -> &DedFileTFiles {
@@ -2417,58 +2485,6 @@ impl DedFilePropBlock {
     pub fn take_tantivy_files(&mut self) -> DedFileTFiles {
         self.tantivy_files.take().unwrap_or_else(|| DedFileTFiles::new())
     }
-
-    // bytes smallest_key = 3;
-
-
-    pub fn get_smallest_key(&self) -> &[u8] {
-        &self.smallest_key
-    }
-    pub fn clear_smallest_key(&mut self) {
-        self.smallest_key.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_smallest_key(&mut self, v: ::std::vec::Vec<u8>) {
-        self.smallest_key = v;
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_smallest_key(&mut self) -> &mut ::std::vec::Vec<u8> {
-        &mut self.smallest_key
-    }
-
-    // Take field
-    pub fn take_smallest_key(&mut self) -> ::std::vec::Vec<u8> {
-        ::std::mem::replace(&mut self.smallest_key, ::std::vec::Vec::new())
-    }
-
-    // bytes largest_key = 4;
-
-
-    pub fn get_largest_key(&self) -> &[u8] {
-        &self.largest_key
-    }
-    pub fn clear_largest_key(&mut self) {
-        self.largest_key.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_largest_key(&mut self, v: ::std::vec::Vec<u8>) {
-        self.largest_key = v;
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_largest_key(&mut self) -> &mut ::std::vec::Vec<u8> {
-        &mut self.largest_key
-    }
-
-    // Take field
-    pub fn take_largest_key(&mut self) -> ::std::vec::Vec<u8> {
-        ::std::mem::replace(&mut self.largest_key, ::std::vec::Vec::new())
-    }
 }
 
 impl ::protobuf::Message for DedFilePropBlock {
@@ -2495,14 +2511,21 @@ impl ::protobuf::Message for DedFilePropBlock {
                     let tmp = is.read_bool()?;
                     self.is_int_handle = tmp;
                 },
-                10 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_files)?;
-                },
                 3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.table_id = tmp;
+                },
+                10 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.smallest_key)?;
                 },
-                4 => {
+                11 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.largest_key)?;
+                },
+                20 => {
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_files)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -2522,15 +2545,18 @@ impl ::protobuf::Message for DedFilePropBlock {
         if self.is_int_handle != false {
             my_size += 2;
         }
-        if let Some(ref v) = self.tantivy_files.as_ref() {
-            let len = v.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        if self.table_id != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.table_id, ::protobuf::wire_format::WireTypeVarint);
         }
         if !self.smallest_key.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(3, &self.smallest_key);
+            my_size += ::protobuf::rt::bytes_size(10, &self.smallest_key);
         }
         if !self.largest_key.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(4, &self.largest_key);
+            my_size += ::protobuf::rt::bytes_size(11, &self.largest_key);
+        }
+        if let Some(ref v) = self.tantivy_files.as_ref() {
+            let len = v.compute_size();
+            my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -2544,16 +2570,19 @@ impl ::protobuf::Message for DedFilePropBlock {
         if self.is_int_handle != false {
             os.write_bool(2, self.is_int_handle)?;
         }
-        if let Some(ref v) = self.tantivy_files.as_ref() {
-            os.write_tag(10, ::protobuf::wire_format::WireTypeLengthDelimited)?;
-            os.write_raw_varint32(v.get_cached_size())?;
-            v.write_to_with_cached_sizes(os)?;
+        if self.table_id != 0 {
+            os.write_int64(3, self.table_id)?;
         }
         if !self.smallest_key.is_empty() {
-            os.write_bytes(3, &self.smallest_key)?;
+            os.write_bytes(10, &self.smallest_key)?;
         }
         if !self.largest_key.is_empty() {
-            os.write_bytes(4, &self.largest_key)?;
+            os.write_bytes(11, &self.largest_key)?;
+        }
+        if let Some(ref v) = self.tantivy_files.as_ref() {
+            os.write_tag(20, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -2607,10 +2636,10 @@ impl ::protobuf::Message for DedFilePropBlock {
                     |m: &DedFilePropBlock| { &m.is_int_handle },
                     |m: &mut DedFilePropBlock| { &mut m.is_int_handle },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFiles>>(
-                    "tantivy_files",
-                    |m: &DedFilePropBlock| { &m.tantivy_files },
-                    |m: &mut DedFilePropBlock| { &mut m.tantivy_files },
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "table_id",
+                    |m: &DedFilePropBlock| { &m.table_id },
+                    |m: &mut DedFilePropBlock| { &mut m.table_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "smallest_key",
@@ -2621,6 +2650,11 @@ impl ::protobuf::Message for DedFilePropBlock {
                     "largest_key",
                     |m: &DedFilePropBlock| { &m.largest_key },
                     |m: &mut DedFilePropBlock| { &mut m.largest_key },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFiles>>(
+                    "tantivy_files",
+                    |m: &DedFilePropBlock| { &m.tantivy_files },
+                    |m: &mut DedFilePropBlock| { &mut m.tantivy_files },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<DedFilePropBlock>(
                     "DedFilePropBlock",
@@ -2646,9 +2680,10 @@ impl ::protobuf::Clear for DedFilePropBlock {
     fn clear(&mut self) {
         self.lp_key.clear();
         self.is_int_handle = false;
-        self.tantivy_files.clear();
+        self.table_id = 0;
         self.smallest_key.clear();
         self.largest_key.clear();
+        self.tantivy_files.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2660,9 +2695,10 @@ impl ::protobuf::PbPrint for DedFilePropBlock {
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", buf);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
-        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", buf);
+        ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", buf);
         ::protobuf::PbPrint::fmt(&self.largest_key, "largest_key", buf);
+        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2675,9 +2711,10 @@ impl ::std::fmt::Debug for DedFilePropBlock {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
-        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", &mut s);
+        ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.largest_key, "largest_key", &mut s);
+        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -2714,12 +2751,12 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x18\x07\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\x120\n\tfieldno\
     rm\x18\x08\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0:\0\"G\n\rDedF\
     ileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\
-    \n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0:\0\"\xa0\x01\n\x10DedFilePr\
+    \n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0:\0\"\xb4\x01\n\x10DedFilePr\
     opBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_ha\
-    ndle\x18\x02\x20\x01(\x08B\0\x120\n\rtantivy_files\x18\n\x20\x01(\x0b2\
-    \x17.enginepb.DedFileTFilesB\0\x12\x16\n\x0csmallest_key\x18\x03\x20\x01\
-    (\x0cB\0\x12\x15\n\x0blargest_key\x18\x04\x20\x01(\x0cB\0:\0B\0b\x06prot\
-    o3\
+    ndle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\
+    \0\x12\x16\n\x0csmallest_key\x18\n\x20\x01(\x0cB\0\x12\x15\n\x0blargest_\
+    key\x18\x0b\x20\x01(\x0cB\0\x120\n\rtantivy_files\x18\x14\x20\x01(\x0b2\
+    \x17.enginepb.DedFileTFilesB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

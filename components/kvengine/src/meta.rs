@@ -71,6 +71,8 @@ pub struct ShardMeta {
     pub fts_l0_files: Vec<kvenginepb::FtsL0Info>,
     /// FTS Level 1 packed partitions (order is not guaranteed).
     pub fts_l1_files: Vec<kvenginepb::FtsL1Info>,
+    /// FTS Level 2 dedicated partitions grouped by logical partition.
+    pub fts_l2_files: Vec<kvenginepb::FtsL2Info>,
 
     /// The following are memory-based field(s).
     ///
@@ -179,6 +181,9 @@ impl ShardMeta {
         }
         for fts_l1_file in snap.get_fts_l1_files() {
             meta.fts_l1_files.push(fts_l1_file.clone());
+        }
+        for fts_l2_file in snap.get_fts_l2_files() {
+            meta.fts_l2_files.push(fts_l2_file.clone());
         }
         meta.fts_l0_snap_version = snap.get_fts_l0_snap_version();
         meta
@@ -1151,6 +1156,9 @@ impl ShardMeta {
         for file in update.get_l1_add_files() {
             self.fts_l1_files.push(file.clone());
         }
+        for file in update.get_l2_add_files() {
+            self.fts_l2_files.push(file.clone());
+        }
         if !update.get_l0_remove_files().is_empty() {
             let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
             self.fts_l0_files
@@ -1159,6 +1167,11 @@ impl ShardMeta {
         if !update.get_l1_remove_files().is_empty() {
             let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();
             self.fts_l1_files
+                .retain(|file| !remove.contains(&file.get_id()));
+        }
+        if !update.get_l2_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l2_remove_files().iter().copied().collect();
+            self.fts_l2_files
                 .retain(|file| !remove.contains(&file.get_id()));
         }
         if update.get_set_snap_version() > 0 {
@@ -1204,6 +1217,7 @@ impl ShardMeta {
         self.fts_indexes.clear();
         self.fts_l0_files.clear();
         self.fts_l1_files.clear();
+        self.fts_l2_files.clear();
         self.fts_l0_snap_version = 0;
         self.files.retain(|_, fm| {
             fm.file_type != FileType::Columnar
@@ -1263,6 +1277,7 @@ impl ShardMeta {
         snap.set_fts_l0_snap_version(self.fts_l0_snap_version);
         snap.set_fts_l0_files(self.fts_l0_files.clone().into());
         snap.set_fts_l1_files(self.fts_l1_files.clone().into());
+        snap.set_fts_l2_files(self.fts_l2_files.clone().into());
         snap
     }
 
@@ -1531,6 +1546,11 @@ impl ShardMeta {
             columnar_table_ids
                 .iter()
                 .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.fts_l2_files.retain(|fts_l2_file| {
+            columnar_table_ids
+                .iter()
+                .any(|&id| id == fts_l2_file.get_table_id())
         });
     }
 
@@ -1817,6 +1837,18 @@ impl FileMeta {
             FileType::FtsPackedFile,
             fts_file.get_smallest(),
             fts_file.get_biggest(),
+            0,
+            fts_file.get_meta_offset(),
+        )
+    }
+
+    pub fn from_fts_l2_file(fts_file: &kvenginepb::FtsL2Info) -> Self {
+        Self::new(
+            0,
+            0,
+            FileType::FtsDedicatedFile,
+            fts_file.get_smallest(),
+            fts_file.get_largest(),
             0,
             fts_file.get_meta_offset(),
         )

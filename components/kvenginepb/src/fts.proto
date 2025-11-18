@@ -108,14 +108,16 @@ message DedFilePropBlock {
   bytes lp_key = 1;
   // Whether the primary key is of integer type (int handle).
   bool is_int_handle = 2;
-  // Location information of all Tantivy index files within the Data Block.
-  DedFileTFiles tantivy_files = 10;
+  // Table ID that this logical partition belongs to
+  int64 table_id = 3;
   // Smallest row key in the file
   // Used for key range filtering similar to vector index
-  bytes smallest_key = 3;
+  bytes smallest_key = 10;
   // Largest row key in the file
   // Used for key range filtering similar to vector index
-  bytes largest_key = 4;
+  bytes largest_key = 11;
+  // Location information of all Tantivy index files within the Data Block.
+  DedFileTFiles tantivy_files = 20;
 }
 // ----------------- DedicatedFile -----------------
 

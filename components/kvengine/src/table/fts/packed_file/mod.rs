@@ -662,8 +662,8 @@ impl<Pk: PkType> Clone for PackedFileLp<Pk> {
 }
 
 struct PackedFileLpCore<Pk: PkType> {
-    _entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
-                         * fields' lifetime is valid */
+    entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
+                        * fields' lifetime is valid */
 
     #[allow(unused)]
     source_guard: FileMmapGuard,
@@ -738,6 +738,14 @@ impl EPackedFileLp {
         match self {
             EPackedFileLp::Int(lp) => lp.tantivy_index_data(),
             EPackedFileLp::Common(lp) => lp.tantivy_index_data(),
+        }
+    }
+
+    /// Returns the serialized size of this LogicalPartition entry in bytes.
+    pub fn serialized_size(&self) -> usize {
+        match self {
+            EPackedFileLp::Int(lp) => lp.serialized_size(),
+            EPackedFileLp::Common(lp) => lp.serialized_size(),
         }
     }
 
@@ -843,7 +851,7 @@ impl EPackedFileLp {
         if is_pk_int {
             Ok(EPackedFileLp::Int(PackedFileLp::<IntPk>(Arc::new(
                 PackedFileLpCore {
-                    _entry_data: entry_data,
+                    entry_data,
                     source_guard,
                     lp_key,
                     props,
@@ -862,7 +870,7 @@ impl EPackedFileLp {
         } else {
             Ok(EPackedFileLp::Common(PackedFileLp::<CommonPk>(Arc::new(
                 PackedFileLpCore {
-                    _entry_data: entry_data,
+                    entry_data,
                     source_guard,
                     lp_key,
                     props,
@@ -901,6 +909,12 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         &self.0.props
     }
 
+    /// Returns the serialized size of this LogicalPartition entry in bytes.
+    #[inline]
+    pub fn serialized_size(&self) -> usize {
+        self.0.entry_data.len()
+    }
+
     /// Returns the version at the given primary key index.
     #[inline]
     pub fn version_at(&self, i: usize) -> u64 {
@@ -910,7 +924,7 @@ impl<Pk: PkType> PackedFileLp<Pk> {
 
     /// Returns the delete mark at the given primary key index.
     #[inline]
-    pub fn delete_mark_at(&self, i: usize) -> u8 {
+    pub fn is_deleted_at(&self, i: usize) -> u8 {
         // This is safe, because we copy the reference into a value
         self.0.unsafe_delete_marks[i]
     }
