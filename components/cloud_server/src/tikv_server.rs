@@ -73,14 +73,17 @@ use rfstore::{
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tikv::{
-    config::{ConfigController, LogConfigManager, TikvConfig},
+    config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor, coprocessor_v2,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
-        config::Config as ServerConfig, lock_manager::LockManager, raftkv::ReplicaReadLockChecker,
-        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX,
+        config::{Config as ServerConfig, ServerConfigManager},
+        lock_manager::LockManager,
+        raftkv::ReplicaReadLockChecker,
+        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX, MEMORY_LIMIT_GAUGE,
     },
     storage::{
+        config_manager::StorageConfigManger,
         mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
         SCHED_WRITE_FLOW_GAUGE,
@@ -125,6 +128,7 @@ use crate::{
 const RESERVED_OPEN_FDS: u64 = 1000;
 
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
+const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
@@ -462,6 +466,7 @@ impl TikvServer {
         self.register_services();
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
+        self.init_cgroup_monitor();
         self.run_server(server_config);
         self.run_status_server();
         if !self.config.server.push_metrics_addr.is_empty()
@@ -676,8 +681,13 @@ impl TikvServer {
             ))),
         );
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
+        cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
+        cfg_controller.register(
+            tikv::config::Module::PessimisticTxn,
+            Box::new(lock_mgr.config_manager()),
+        );
         lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
 
         let engines = self.engines.as_mut().unwrap();
@@ -696,6 +706,8 @@ impl TikvServer {
         let pd_worker = LazyWorker::new("pd-worker");
         let pd_sender = pd_worker.scheduler();
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
+        let flow_reporter_for_scheduler =
+            rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
 
         let unified_pool_cfg = &self.config.readpool.unified;
         let unified_read_pool = if unified_pool_cfg.use_tokio {
@@ -766,11 +778,38 @@ impl TikvServer {
         );
 
         let storage_read_pool_handle = unified_read_pool.handle();
+
+        // Build scheduler pool based on configuration
+        let scheduler_pool = if self.config.storage.use_separated_scheduler_pool {
+            // Separated mode: build dedicated scheduler pool
+            let pool = if self.config.storage.scheduler_use_tokio {
+                tikv::storage::txn::sched_pool::SchedPool::new_tokio(
+                    engines.engine.clone(),
+                    self.config.storage.scheduler_worker_pool_size,
+                    self.pd_client.feature_gate().clone(),
+                    "sched-tokio-pool",
+                )
+            } else {
+                tikv::storage::txn::sched_pool::SchedPool::new_yatp(
+                    engines.engine.clone(),
+                    self.config.storage.scheduler_worker_pool_size,
+                    flow_reporter_for_scheduler,
+                    self.pd_client.feature_gate().clone(),
+                    "sched-yatp-pool",
+                )
+            };
+            tikv::storage::txn::SchedulerPool::Separated(pool)
+        } else {
+            // Merged mode: reuse unified read pool
+            tikv::storage::txn::SchedulerPool::Merged(unified_read_pool.handle())
+        };
+
         let reporter = rfstore::store::FlowStatsReporter::new(pd_sender);
         let storage = create_raft_storage::<_, F>(
             engines.engine.clone(),
             &self.config.storage,
             storage_read_pool_handle,
+            scheduler_pool,
             lock_mgr.clone(),
             self.concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
@@ -781,6 +820,13 @@ impl TikvServer {
             self.pd_client.feature_gate().clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
+        cfg_controller.register(
+            tikv::config::Module::Storage,
+            Box::new(StorageConfigManger::new(
+                storage.get_concurrency_manager(),
+                self.io_rate_limiter.clone(),
+            )),
+        );
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
@@ -844,7 +890,10 @@ impl TikvServer {
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
             self.config.kvengine.remote_coprocessor_min_blocks_size,
+            self.config.kvengine.remote_coprocessor_num_ranges,
         );
+        let copr_config_manager = copr.config_manager();
+
         // Create server
         let server = Server::new(
             node.id(),
@@ -861,6 +910,14 @@ impl TikvServer {
             check_leader_scheduler,
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
+        cfg_controller.register(
+            tikv::config::Module::Server,
+            Box::new(ServerConfigManager::new(
+                server_config.clone(),
+                server.get_grpc_mem_quota().clone(),
+                copr_config_manager,
+            )),
+        );
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -1095,6 +1152,26 @@ impl TikvServer {
                 RaftEngine::flush_metrics(&raft, "raft");
                 io_metrics.flush(now);
                 mem_trace_metrics.flush(now);
+            });
+    }
+
+    fn init_cgroup_monitor(&mut self) {
+        let mut last_cpu_quota: f64 = 0.0;
+        let mut last_memory_limit: u64 = 0;
+        self.background_worker
+            .spawn_interval_task(DEFAULT_CGROUP_MONITOR_INTERVAL, move || {
+                let cpu_quota = SysQuota::cpu_cores_quota_current();
+                if cpu_quota != last_cpu_quota {
+                    info!("cpu quota set to {:?}", cpu_quota);
+                    CPU_CORES_QUOTA_GAUGE.set(cpu_quota);
+                    last_cpu_quota = cpu_quota;
+                }
+                let memory_limit = SysQuota::memory_limit_in_bytes_current();
+                if memory_limit != last_memory_limit {
+                    info!("memory limit set to {:?}", memory_limit);
+                    MEMORY_LIMIT_GAUGE.set(memory_limit as f64);
+                    last_memory_limit = memory_limit;
+                }
             });
     }
 

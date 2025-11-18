@@ -211,12 +211,57 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         TxnHeartBeatRequest,
         TxnHeartBeatResponse
     );
-    handle_request!(
-        kv_check_txn_status,
-        future_check_txn_status,
-        CheckTxnStatusRequest,
-        CheckTxnStatusResponse
-    );
+    fn kv_check_txn_status(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: CheckTxnStatusRequest,
+        sink: UnarySink<CheckTxnStatusResponse>,
+    ) {
+        forward_unary!(self.proxy, kv_check_txn_status, ctx, req, sink);
+        let begin_instant = Instant::now_coarse();
+
+        let peer = ctx.peer();
+        let resp = future_check_txn_status(&self.storage, req.clone());
+        let task = async move {
+            let resp = resp.await?;
+            if resp.region_error.is_none() {
+                info!("execution of check_txn_status";
+                    "req_peer" => %peer,
+                    "lock_ts" => req.lock_ts,
+                    "req_caller_start_ts" => req.caller_start_ts,
+                    "req_primary" => &log_wrappers::Value::key(&req.primary_key),
+                    "req_current_ts" => req.current_ts,
+                    "req_rollback_if_not_exist" => req.rollback_if_not_exist,
+                    "req_force_sync_commit" => req.force_sync_commit,
+                    "req_resolving_pessimistic_lock" => req.resolving_pessimistic_lock,
+                    "req_verify_is_primary" => req.verify_is_primary,
+                    "req_is_txn_file" => req.is_txn_file,
+                    "resp_region_error" => ?resp.region_error,
+                    "resp_error" => ?resp.error,
+                    "resp_lock_ttl" => resp.lock_ttl,
+                    "resp_commit_version" => resp.commit_version,
+                    "resp_action" => ?resp.action,
+                    "resp_lock_info" => ?resp.lock_info,
+                );
+            }
+            sink.success(resp).await?;
+            GRPC_MSG_HISTOGRAM_STATIC
+                .kv_check_txn_status
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
+            ServerResult::Ok(())
+        }
+        .map_err(|e| {
+            debug!( "kv rpc failed" ;
+                "request" => stringify ! ( kv_check_txn_status ) ,
+                "err" => ? e
+            );
+            GRPC_MSG_FAIL_COUNTER.kv_check_txn_status.inc();
+        })
+        .map(|_| ());
+
+        ctx.spawn(task);
+    }
+
     handle_request!(
         kv_check_secondary_locks,
         future_check_secondary_locks,
@@ -1503,8 +1548,11 @@ fn future_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_id(TraceId::new(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1565,8 +1613,11 @@ fn future_scan<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_id(TraceId::new(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1630,8 +1681,11 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_id(TraceId::new(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
@@ -1674,8 +1728,11 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_id(TraceId::new(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -1716,8 +1773,11 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_id(TraceId::new(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let (cb, f) = paired_future_callback();
     let res = storage.delete_range(
         req.take_context(),
@@ -1751,8 +1811,11 @@ fn future_copr<E: Engine>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_id(TraceId::new(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let ret = copr.parse_and_handle_unary_request(req, peer);
     async move { Ok(ret.await) }.boxed()
 }
@@ -1764,8 +1827,8 @@ macro_rules! txn_command_future {
             $req: $req_ty,
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
             $prelude
-            let trace_id = $req.get_context().get_trace_id();
-            set_tls_trace_id(TraceId::new(trace_id));
+            let ctx = $req.get_context();
+            set_tls_trace_id(TraceId::new(ctx.get_trace_id(), ctx.get_trace_control_flags()));
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 
