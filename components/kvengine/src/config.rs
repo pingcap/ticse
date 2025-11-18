@@ -5,13 +5,15 @@ use std::{
     error::Error,
 };
 
+use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
 use crate::{
     ia::util::IaConfig,
     table::{
         blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions,
-        sstable::BlockCacheType, vector_index::VectorIndexBuildOptions, ChecksumType,
+        fts::FtsBuildOptions, sstable::BlockCacheType, vector_index::VectorIndexBuildOptions,
+        ChecksumType,
     },
 };
 
@@ -147,6 +149,8 @@ pub struct Config {
     pub columnar_table_build_options: ColumnarTableBuildOptions,
 
     pub vector_index_build_options: VectorIndexBuildOptions,
+
+    pub fts_build_options: FtsBuildOptions,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -187,6 +191,7 @@ impl Default for Config {
             extra_dirs: vec![],
             columnar_table_build_options: Default::default(),
             vector_index_build_options: Default::default(),
+            fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
             read_columnar: false,

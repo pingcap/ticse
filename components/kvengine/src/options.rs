@@ -22,7 +22,9 @@ use crate::{
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
     ia::util::IaConfig,
-    table::{blobtable, columnar, sstable, vector_index::VectorIndexBuildOptions},
+    table::{
+        blobtable, columnar, fts::FtsBuildOptions, sstable, vector_index::VectorIndexBuildOptions,
+    },
     *,
 };
 
@@ -50,6 +52,8 @@ pub struct Options {
     pub columnar_build_options: columnar::ColumnarTableBuildOptions,
 
     pub vector_index_build_options: VectorIndexBuildOptions,
+
+    pub fts_build_options: FtsBuildOptions,
 
     pub remote_compactor_addr: String,
 
@@ -118,6 +122,7 @@ impl Default for Options {
             blob_table_build_options: Default::default(),
             columnar_build_options: Default::default(),
             vector_index_build_options: Default::default(),
+            fts_build_options: Default::default(),
             remote_compactor_addr: Default::default(),
             recovery_concurrency: Default::default(),
             preparation_concurrency: Default::default(),

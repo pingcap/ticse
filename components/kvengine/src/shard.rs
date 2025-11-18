@@ -36,6 +36,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarLevel, ColumnarLevels, VectorIndexDef},
         file::InMemFile,
+        fts::FtsLevels,
         get_local_dir,
         memtable::{self, CfTable},
         schema_file::SchemaFile,
@@ -366,6 +367,12 @@ impl Shard {
                 for f in vec_index.files.iter() {
                     ids.insert(f.id, FileMeta::from_vector_index_file(f));
                 }
+            }
+            for l0_file in snap.get_fts_l0_files() {
+                ids.insert(l0_file.id, FileMeta::from_fts_l0_file(l0_file));
+            }
+            for l1_file in snap.get_fts_l1_files() {
+                ids.insert(l1_file.id, FileMeta::from_fts_l1_file(l1_file));
             }
         }
         ids
@@ -891,6 +898,12 @@ impl Shard {
         data.get_all_vec_idx_files()
     }
 
+    #[cfg(feature = "testexport")]
+    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 2] {
+        let data = self.get_data();
+        data.fts_levels.get_all_file_ids()
+    }
+
     #[inline]
     pub fn has_txn_file_locks(&self) -> bool {
         self.get_data().has_txn_file_locks()
@@ -1150,6 +1163,7 @@ impl Shard {
             // to avoid sst compaction being blocked by columnar major compaction.
             self.get_columnar_compaction_priority(&data)
                 .or_else(|| self.get_vector_index_priority(&data))
+                .or_else(|| self.get_fts_compaction_priority(&data))
         };
 
         // Trigger L0 compaction for test purpose.
@@ -1347,6 +1361,8 @@ impl Shard {
         None
     }
 
+    // TODO: Implement maybe_override_by_fts_index
+
     fn get_vector_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         if data.columnar_table_ids.is_empty() {
             return None;
@@ -1442,6 +1458,129 @@ impl Shard {
         let total_size = total_row_count * vec_idx.dimension * 4;
         // We don't need to build vector index for small number of vectors.
         total_size >= self.opt.vector_index_build_options.delta_size
+    }
+
+    fn get_fts_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        self.get_fts_add_index_priority(data)
+            .or_else(|| self.get_fts_incremental_update_priority(data))
+            .or_else(|| self.get_fts_l0_compact_priority(data))
+    }
+
+    fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let schema_file = data.schema_file.as_ref()?;
+        let mut new_indexes = Vec::new();
+        for (&table_id, table_schema) in schema_file.iter_tables() {
+            if table_schema.fulltext_indexes.is_empty() {
+                continue;
+            }
+            for fts_index in &table_schema.fulltext_indexes {
+                let index_id = fts_index.index_id;
+                if !data.fts_levels.has_tracked_index(table_id, index_id) {
+                    new_indexes.push((table_id, index_id));
+                }
+            }
+        }
+
+        // Handle new index addition (highest priority)
+        // FtsAddIndex doesn't need columnar files - it just tracks new indexes
+
+        if new_indexes.is_empty() {
+            None
+        } else {
+            Some(CompactionPriority::FtsAddIndex { new_indexes })
+        }
+    }
+
+    fn get_fts_incremental_update_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let schema_file = data.schema_file.as_ref()?;
+
+        if data.columnar_table_ids.is_empty() {
+            return None;
+        }
+
+        // Handle incremental updates for existing tracked indexes
+        // Check if there are actual new columnar L0 files to process
+
+        let max_columnar_l0_version = data.col_levels.levels[0].files.iter().fold(0, |v, f| {
+            std::cmp::max(
+                v,
+                f.get_snap_version()
+                    .map(|ver| ver.into_inner())
+                    .unwrap_or(0),
+            )
+        });
+
+        if !data
+            .fts_levels
+            .needs_delta_indexing(max_columnar_l0_version)
+        {
+            return None;
+        }
+
+        // It could be possible that tracked indexes are dropped. In this case we will
+        // not consider them for incremental updates.
+        let new_active_indexes = {
+            let mut new_active_indexes = vec![];
+            for (table_id, index_ids) in data.fts_levels.iter_tracked_indexes() {
+                let full_schema = schema_file.get_table(*table_id).unwrap();
+                for fts_index in &full_schema.fulltext_indexes {
+                    if index_ids.contains(&fts_index.index_id) {
+                        new_active_indexes.push((*table_id, fts_index.index_id));
+                    }
+                }
+            }
+            new_active_indexes
+        };
+
+        if new_active_indexes.is_empty() {
+            return None;
+        }
+
+        // Collect columnar L0 files newer than the FTS watermark for incremental
+        // indexing
+        let l0_watermark = data.fts_levels.l0_snap_version;
+        let mut col_file_ids = vec![];
+        let mut total_size = 0;
+
+        // Filter columnar L0 files >= current snap_version
+        // Columnar l0 files are sorted by version descendingly, so we can stop once
+        // we see a file <= l0_watermark.
+        for col_file in &data.col_levels.levels[0].files {
+            if let Some(l0_version) = col_file.get_snap_version().map(|ver| ver.into_inner()) {
+                if l0_version > l0_watermark {
+                    col_file_ids.push(col_file.id());
+                    total_size += col_file.size();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if col_file_ids.is_empty() {
+            // No new columnar L0 files beyond the L0 snap_version watermark
+            return None;
+        }
+
+        Some(CompactionPriority::FtsCreateL0 {
+            col_file_ids,
+            total_size,
+            active_tracked_indexes: new_active_indexes,
+            snap_version: max_columnar_l0_version,
+        })
+    }
+
+    fn get_fts_l0_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let levels = &data.fts_levels;
+        if levels.l0().is_empty() {
+            return None;
+        }
+
+        let total_size: u64 = levels.l0().iter().map(|file| file.file().size()).sum();
+        let build_opts = &self.opt.fts_build_options;
+        if levels.l0().len() < build_opts.max_l0_files && total_size < build_opts.max_l0_sizes.0 {
+            return None;
+        }
+        Some(CompactionPriority::FtsCompactL0)
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -1853,6 +1992,7 @@ pub(crate) struct ShardDataBuilder {
     columnar_levels: Option<ColumnarLevels>,
     vector_indexes: Option<VectorIndexes>,
     columnar_table_ids: Option<Vec<i64>>,
+    fts_levels: Option<FtsLevels>,
     persisted_version: Option<SnapVersion>,
 }
 
@@ -1873,6 +2013,7 @@ impl ShardDataBuilder {
             columnar_levels: None,
             vector_indexes: None,
             columnar_table_ids: None,
+            fts_levels: None,
             persisted_version: None,
         }
     }
@@ -1944,6 +2085,10 @@ impl ShardDataBuilder {
         self.columnar_table_ids = Some(columnar_table_ids);
     }
 
+    pub(crate) fn set_fts_levels(&mut self, fts_levels: FtsLevels) {
+        self.fts_levels = Some(fts_levels);
+    }
+
     pub(crate) fn set_persisted_version(&mut self, persisted_version: SnapVersion) {
         self.persisted_version = Some(persisted_version);
     }
@@ -2002,6 +2147,9 @@ impl ShardDataBuilder {
             self.columnar_table_ids
                 .take()
                 .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
+            self.fts_levels
+                .take()
+                .unwrap_or_else(|| self.old.fts_levels.clone()),
             self.persisted_version
                 .take()
                 .unwrap_or(self.old.persisted_version),
@@ -2073,6 +2221,7 @@ impl ShardData {
             ColumnarLevels::new(),
             VectorIndexes::default(),
             vec![],
+            FtsLevels::default(),
             SnapVersion::zero(),
         )
     }
@@ -2094,6 +2243,7 @@ impl ShardData {
         col_levels: ColumnarLevels,
         vector_indexes: VectorIndexes,
         columnar_table_ids: Vec<i64>,
+        fts_levels: FtsLevels,
         persisted_version: SnapVersion,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
@@ -2116,6 +2266,7 @@ impl ShardData {
                 col_levels,
                 vector_indexes,
                 columnar_table_ids,
+                fts_levels,
                 persisted_version,
             }),
         }
@@ -2151,6 +2302,7 @@ pub(crate) struct ShardDataCore {
     // columnar_table_ids is the list of columnar table ids that have been columnar major
     // compacted.
     pub(crate) columnar_table_ids: Vec<i64>,
+    pub(crate) fts_levels: FtsLevels,
     pub(crate) persisted_version: SnapVersion,
 }
 

@@ -242,6 +242,7 @@ impl BruteScoredSearcher {
 mod tests {
 
     use super::*;
+    use crate::query::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
 
     fn is_index_match(src: &str, query: &str) -> Result<bool> {
         let mut index_writer = crate::IndexWriterInMemory::new("STANDARD_V1")?;
@@ -249,7 +250,14 @@ mod tests {
         let buffer = index_writer.finalize()?;
         let index_reader = crate::IndexReader::new_memory(buffer)?;
         let mut results = Vec::new();
-        index_reader.search_no_score(query, &crate::BitmapFilter::all_match(), &mut results)?;
+        index_reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: query.to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
         Ok(!results.is_empty())
     }
 
@@ -328,7 +336,14 @@ mod tests {
         let buffer = index_writer.finalize()?;
         let index_reader = crate::IndexReader::new_memory(buffer)?;
         let mut results_index = Vec::new();
-        index_reader.search_scored(query, &crate::BitmapFilter::all_match(), &mut results_index)?;
+        index_reader.search(
+            &make_scored_query(&PlainFtsQueryInfo {
+                query: query.to_string(),
+                tokenizer: "STANDARD_V1".to_string(),
+                ..Default::default()
+            }),
+            &mut results_index,
+        )?;
 
         let mut searcher = BruteScoredSearcher::new("STANDARD_V1", query)?;
         for doc in SCORE_SAMPLE_DOCS {
@@ -394,6 +409,7 @@ mod benches {
     use tantivy::directory::DirectoryClone;
 
     use super::*;
+    use crate::query::test_util::{make_scored_query, PlainFtsQueryInfo};
 
     fn prepare_bench_data() -> Vec<String> {
         use io::BufRead;
@@ -454,14 +470,14 @@ mod benches {
         let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
 
         let mut results = Vec::new();
+        let query_obj = make_scored_query(&PlainFtsQueryInfo {
+            query: "sewing machine".to_string(),
+            tokenizer: "STANDARD_V1".to_string(),
+            ..Default::default()
+        });
+
         b.iter(|| {
-            idx_reader
-                .search_scored(
-                    "sewing machine",
-                    &crate::BitmapFilter::all_match(),
-                    &mut results,
-                )
-                .unwrap();
+            idx_reader.search(&query_obj, &mut results).unwrap();
             let matches = results.len();
             black_box(matches);
             assert_eq!(4, matches);
@@ -474,6 +490,12 @@ mod benches {
         let data = prepare_bench_data();
 
         let mut results = Vec::new();
+        let query_obj = make_scored_query(&PlainFtsQueryInfo {
+            query: "sewing machine".to_string(),
+            tokenizer: "STANDARD_V1".to_string(),
+            ..Default::default()
+        });
+
         b.iter(|| {
             let mut idx_writer = crate::index_writer::TantivyIndexWriter::new(
                 "STANDARD_V1",
@@ -485,13 +507,7 @@ mod benches {
             }
             let idx = idx_writer.finalize().unwrap();
             let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
-            idx_reader
-                .search_scored(
-                    "sewing machine",
-                    &crate::BitmapFilter::all_match(),
-                    &mut results,
-                )
-                .unwrap();
+            idx_reader.search(&query_obj, &mut results).unwrap();
             let matches = results.len();
             black_box(matches);
             assert_eq!(4, matches);

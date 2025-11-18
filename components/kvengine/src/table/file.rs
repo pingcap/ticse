@@ -17,7 +17,17 @@ use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 
-use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
+use crate::{
+    error::IoContext,
+    ia::{ia_file::IaMmapSource, types::FileSegmentIdent},
+    table::table,
+};
+
+#[derive(Clone)]
+pub enum FileMmapGuard {
+    None,
+    Ia(IaMmapSource),
+}
 
 #[async_trait::async_trait]
 pub trait File: std::any::Any + Sync + Send {
@@ -75,11 +85,20 @@ pub trait File: std::any::Any + Sync + Send {
         self.read_at(buf, offset)
     }
 
+    /// Deprecated. Recommend to use mmap2 instead.
     fn mmap(&self) -> table::Result<MmapData>;
 
+    /// Create a memory-map of the whole file.
+    /// The memory-map is valid even if the file is dropped, closed or removed.
+    fn mmap2(&self) -> table::Result<Bytes>;
+
+    /// TODO: Remove. We should provide this method on `IaFile` only.
     async fn mmap_async(&self) -> table::Result<MmapData> {
         unimplemented!()
     }
+
+    async fn mmap_range(&self, offset: u64, length: usize)
+    -> table::Result<(Bytes, FileMmapGuard)>;
 
     /// `get_remote_segments` returns the remote segments of the file. Used for
     /// prefetching. Available for IA files only.
@@ -150,7 +169,7 @@ pub struct LocalFile {
     id: u64,
     size: u64,
     path: PathBuf,
-    mmap: Mutex<Option<Arc<Mmap>>>,
+    mmap_bytes: Mutex<Option<Bytes>>,
     fd_cache: FdCache,
 }
 
@@ -180,7 +199,7 @@ impl LocalFile {
             id,
             size: meta.size(),
             path,
-            mmap: Mutex::new(None),
+            mmap_bytes: Mutex::new(None),
             fd_cache,
         };
         Ok(local_file)
@@ -194,7 +213,7 @@ impl LocalFile {
             id,
             size: meta.size(),
             path,
-            mmap: Mutex::new(None),
+            mmap_bytes: Mutex::new(None),
             fd_cache,
         };
         Ok(local_file)
@@ -203,8 +222,21 @@ impl LocalFile {
     fn get_file(&self) -> table::Result<Arc<std::fs::File>> {
         self.fd_cache.get(self.id, self.path.as_path())
     }
+
+    fn mmap_cached(&self) -> table::Result<Bytes> {
+        let mut guard = self.mmap_bytes.lock().unwrap();
+        if let Some(bytes) = guard.as_ref() {
+            return Ok(bytes.clone());
+        }
+        let fd = self.get_file()?;
+        let mmap = unsafe { Mmap::map(&fd).table_ctx(self.id(), "local.mmap")? };
+        let bytes = Bytes::from_owner(mmap);
+        *guard = Some(bytes.clone());
+        Ok(bytes)
+    }
 }
 
+#[async_trait::async_trait]
 impl File for LocalFile {
     fn id(&self) -> u64 {
         self.id
@@ -234,14 +266,34 @@ impl File for LocalFile {
     }
 
     fn mmap(&self) -> table::Result<MmapData> {
-        let mut guard = self.mmap.lock().unwrap();
-        if guard.is_none() {
-            let fd = self.get_file()?;
-            let mmap = unsafe { Mmap::map(&fd).table_ctx(self.id(), "local.mmap")? };
-            *guard = Some(Arc::new(mmap));
+        let bytes = self.mmap_cached()?;
+        Ok(MmapData::InMem(bytes))
+    }
+
+    fn mmap2(&self) -> table::Result<Bytes> {
+        self.mmap_cached()
+    }
+
+    async fn mmap_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> table::Result<(Bytes, FileMmapGuard)> {
+        if offset
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size)
+        {
+            return Err(table::Error::InvalidFileSize);
         }
-        let mmap = guard.as_ref().unwrap().clone();
-        Ok(MmapData::Local(mmap))
+
+        if length == 0 {
+            return Ok((Bytes::new(), FileMmapGuard::None));
+        }
+
+        let bytes = self.mmap_cached()?;
+        let slice = bytes.slice(offset as usize..offset as usize + length);
+
+        Ok((slice, FileMmapGuard::None))
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -281,7 +333,7 @@ impl InMemFile {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     pub async fn new_async(id: u64, data: Bytes) -> Self {
         let size = data.len() as u64;
         Self {
@@ -354,6 +406,30 @@ impl File for InMemFile {
         Ok(MmapData::InMem(self.data.clone()))
     }
 
+    fn mmap2(&self) -> table::Result<Bytes> {
+        Ok(self.data.clone())
+    }
+
+    async fn mmap_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> table::Result<(Bytes, FileMmapGuard)> {
+        if offset
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size)
+        {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let data = if length == 0 {
+            Bytes::new()
+        } else {
+            let off_usize = offset as usize;
+            self.data.slice(off_usize..off_usize + length)
+        };
+        Ok((data, FileMmapGuard::None))
+    }
+
     fn storage_class(&self) -> StorageClass {
         StorageClass::Unspecified
     }
@@ -386,7 +462,10 @@ impl<T> TtlCache<T> {
         }
     }
 
-    pub fn get(&self, init: impl FnOnce() -> table::Result<T>) -> table::Result<Arc<T>> {
+    pub fn get<E>(
+        &self,
+        init: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Arc<T>, E> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
         let mut guard = self.data.lock().unwrap();
@@ -539,7 +618,7 @@ mod tests {
     fn test_ttl_cache() {
         let cache: TtlCache<Vec<u8>> = TtlCache::default();
         assert!(!cache.is_loaded());
-        let data = cache.get(|| Ok(vec![1, 2, 3, 4])).unwrap();
+        let data = cache.get(|| Ok::<_, ()>(vec![1, 2, 3, 4])).unwrap();
         assert_eq!(data.deref(), &[1, 2, 3, 4]);
         assert!(cache.is_loaded());
         cache.expire(1);
@@ -554,7 +633,7 @@ mod tests {
         let cache: TtlCache<u64> = TtlCache::default();
         b.iter(|| {
             for _ in 0..1000 {
-                black_box(cache.get(|| Ok(1)).unwrap());
+                black_box(cache.get(|| Ok::<_, ()>(1)).unwrap());
             }
         });
     }

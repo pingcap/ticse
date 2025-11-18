@@ -313,9 +313,12 @@ impl Engine {
                             .mut_vector_indexes()
                             .push(vec_idx.to_vector_index_pb());
                     }
+
+                    // TODO (wenxuan): Handle FTS indexes.
                 }
             }
         }
+
         // If the shard is restored, we need to retain the restore version.
         if flush.shard_data.restore_version > 0 {
             let schema_meta = initial_flush.mut_schema_meta();

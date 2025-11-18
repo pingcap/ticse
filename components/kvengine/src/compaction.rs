@@ -60,6 +60,10 @@ use crate::{
             ColumnarTruncateTsReader, GLOBAL_COMMON_HANDLE_END,
         },
         file::{File, InMemFile, LocalFile},
+        fts::{
+            columnar_l0_to_fts_l0, merge_fts_l0_l1, ColumnarToFtsL0Opts, PackedFile,
+            PackedFileMergeOpt,
+        },
         get_local_dir,
         schema_file::SchemaFile,
         sstable::{self, builder::TableBuilderOptions, BlockCache, L0Builder, SsTable},
@@ -514,6 +518,40 @@ impl VectorIndexUpdate {
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
+pub struct FtsCreateL0Update {
+    /// The effective indexes we should care about
+    fts_indexes: Vec<(i64 /* table_id */, i64 /* index_id */)>,
+    /// The schema file
+    schema_file_id: u64,
+    /// The source columnar L0 files to create FTS L0
+    col_l0_file_ids: Vec<u64>,
+    /// The target snap_version of the FTS L0 file, it should be the max
+    /// snap_version of the source columnar files, means all data <= this
+    /// snap_version is included in the FTS L0 file.
+    snap_version: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct FtsAddIndexUpdate {
+    /// New FTS indexes to build from historical data
+    fts_indexes_to_add: Vec<(i64 /* table_id */, i64 /* index_id */)>,
+    /// The schema file
+    schema_file_id: u64,
+    /// Columnar files to process: { L0 <= current_snap_version, L1, L2 }
+    col_file_ids: Vec<(u64, u32)>, // (file_id, level)
+    /// Current FTS snap_version (not updated by this operation)
+    current_snap_version: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FtsCompactL0Update {
+    /// L0 file ids to compact
+    l0_file_ids: Vec<u64>,
+    /// L1 file ids to compact (who are overlapped with L0 files)
+    l1_file_ids: Vec<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub enum CompactionType {
     #[default]
     Unknown,
@@ -524,6 +562,9 @@ pub enum CompactionType {
     Columnar(ColumnarCompaction),
     ColumnarMajor(ColumnarMajorCompaction),
     VectorIndex(VectorIndexUpdate),
+    FtsCreateL0(FtsCreateL0Update),
+    FtsAddIndex(FtsAddIndexUpdate),
+    FtsCompactL0(FtsCompactL0Update),
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
@@ -715,6 +756,25 @@ impl Engine {
                     .inc();
                 self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild)
                     .await
+            }
+            Some(CompactionPriority::FtsCreateL0 {
+                col_file_ids,
+                total_size,
+                active_tracked_indexes,
+                snap_version,
+            }) => {
+                self.trigger_fts_create_l0(
+                    &shard,
+                    col_file_ids,
+                    total_size,
+                    active_tracked_indexes,
+                    snap_version,
+                )
+                .await
+            }
+            Some(CompactionPriority::FtsCompactL0) => self.trigger_fts_l0_compact(&shard).await,
+            Some(CompactionPriority::FtsAddIndex { new_indexes }) => {
+                self.trigger_fts_add_index(&shard, new_indexes).await
             }
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
@@ -1863,6 +1923,262 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
+    pub(crate) async fn trigger_fts_create_l0(
+        &self,
+        shard: &Shard,
+        col_file_ids: Vec<u64>,
+        total_size: u64,
+        active_tracked_indexes: Vec<(i64, i64)>,
+        snap_version: u64,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+
+        let schema_file = match shard.get_schema_file() {
+            Some(sf) => sf,
+            None => {
+                info!("{} no schema file for FTSCreateL0", tag);
+                return None;
+            }
+        };
+
+        if col_file_ids.is_empty() {
+            // This should not happen
+            info!("{} no columnar files to process for FTSCreateL0", tag);
+            return None;
+        }
+
+        // Collect columnar L0 files newer than the FTS watermark for incremental
+        // processing
+        let l0_watermark = data.fts_levels.l0_snap_version;
+        let n_col_files = col_file_ids.len();
+        let n_fts_indexes = active_tracked_indexes.len();
+
+        // Create compaction request
+        let mut req = self.new_compact_request_with_shard(shard);
+        req.input_size = total_size;
+        req.compaction_tp = CompactionType::FtsCreateL0(FtsCreateL0Update {
+            fts_indexes: active_tracked_indexes,
+            schema_file_id: schema_file.get_file_id(),
+            col_l0_file_ids: col_file_ids,
+            snap_version,
+        });
+
+        info!(
+            "{} trigger incremental FTS L0 indexing: {} indexes, {} L0 files, snap_version watermark: {} -> {}",
+            tag,
+            n_fts_indexes,
+            n_col_files,
+            l0_watermark,
+            snap_version;
+            "total_size" => total_size
+        );
+
+        Some(self.comp_client.compact(req).await)
+    }
+
+    pub(crate) async fn trigger_fts_add_index(
+        &self,
+        shard: &Shard,
+        new_indexes: Vec<(i64, i64)>,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        let current_fts_snap_version = data.fts_levels.l0_snap_version;
+
+        let schema_file = match shard.get_schema_file() {
+            Some(sf) => sf,
+            None => {
+                info!("{} no schema file for FTSAddIndex", tag);
+                return None;
+            }
+        };
+
+        if new_indexes.is_empty() {
+            // This should not happen
+            info!("{} no new FTS indexes to add", tag);
+            return None;
+        }
+
+        // Collect historical columnar files: { L0 <= current_snap_version, L1, L2 }
+        let mut col_file_ids = Vec::new();
+        let mut total_size = 0;
+
+        for col_level in &data.col_levels.levels {
+            for col_file in &col_level.files {
+                let should_process = match col_level.level {
+                    0 => {
+                        // L0: Only files <= current FTS snap_version
+                        let l0_version = col_file
+                            .get_snap_version()
+                            .map(|ver| ver.into_inner())
+                            .unwrap_or(0);
+                        l0_version <= current_fts_snap_version
+                    }
+                    1 | 2 => {
+                        // L1, L2: Process all files (historical data)
+                        true
+                    }
+                    _ => false,
+                };
+
+                if should_process {
+                    // Check if file contains any table that has new FTS indexes
+                    let has_relevant_table = new_indexes
+                        .iter()
+                        .any(|(table_id, _)| col_file.has_table(*table_id));
+
+                    if has_relevant_table {
+                        col_file_ids.push((col_file.get_file().id(), col_level.level as u32));
+                        total_size += col_file.get_file().size();
+                    }
+                }
+            }
+        }
+
+        if col_file_ids.is_empty() {
+            info!("{} no historical data to process for FTS add index", tag);
+
+            // Even though there's no historical data, we should still mark these indexes as
+            // tracked, otherwise trigger_fts_add_index will be called repeatedly due to
+            // the presence of new indexes.
+
+            let mut fts_update = pb::FtsUpdate::new();
+
+            // Mark all new indexes as tracked without creating actual FTS files
+            for (table_id, index_id) in new_indexes {
+                let mut index_id_msg = pb::TableIndexId::new();
+                index_id_msg.set_table_id(table_id);
+                index_id_msg.set_index_id(index_id);
+                fts_update.mut_add_tracked_indexes().push(index_id_msg);
+            }
+
+            let num_indexes = fts_update.get_add_tracked_indexes().len();
+
+            // Updating tracked index is a small metadata update, so no need to go through
+            // the full remote compaction path.
+            let mut ret = pb::ChangeSet::new();
+            ret.set_shard_id(shard.id);
+            ret.set_shard_ver(shard.ver);
+            ret.set_fts_update(fts_update);
+
+            info!(
+                "{} tracking {} new FTS indexes (no historical data)",
+                tag, num_indexes
+            );
+
+            return Some(Ok(ret));
+        }
+
+        // Store count before moving col_file_ids
+        let n_col_files = col_file_ids.len();
+        let n_fts_indexes = new_indexes.len();
+
+        // Create compaction request
+        let mut req = self.new_compact_request_with_shard(shard);
+        req.input_size = total_size;
+        req.compaction_tp = CompactionType::FtsAddIndex(FtsAddIndexUpdate {
+            fts_indexes_to_add: new_indexes,
+            schema_file_id: schema_file.get_file_id(),
+            col_file_ids,
+            current_snap_version: current_fts_snap_version,
+        });
+
+        info!(
+            "{} trigger FTS add index: {} new indexes, {} columnar files, current_snap_version: {}",
+            tag,
+            n_fts_indexes,
+            n_col_files,
+            current_fts_snap_version;
+            "total_size" => total_size
+        );
+
+        Some(self.comp_client.compact(req).await)
+    }
+
+    pub(crate) async fn trigger_fts_l0_compact(
+        &self,
+        shard: &Shard,
+    ) -> Option<Result<pb::ChangeSet>> {
+        fn ranges_overlap(a_start: &[u8], a_end: &[u8], b_start: &[u8], b_end: &[u8]) -> bool {
+            !(a_end < b_start || b_end < a_start)
+        }
+
+        let data = shard.get_data();
+        let levels = &data.fts_levels;
+        if levels.l0().is_empty() {
+            return None;
+        }
+
+        // We first collect the min/max lp keys from all L0 files,
+        // Then, all L1 files overlapped with [min_lp, max_lp] will be compacted
+        // together with L0 files to form new L1 files.
+
+        let tag = shard.tag();
+
+        let mut min_lp = levels.l0()[0].info().get_smallest_lp_key().to_vec();
+        let mut max_lp = levels.l0()[0].info().get_largest_lp_key().to_vec();
+        for l0_file in levels.l0() {
+            let l0_begin = l0_file.info().get_smallest_lp_key();
+            let l0_end = l0_file.info().get_largest_lp_key();
+            if l0_begin < min_lp.as_slice() {
+                min_lp.clear();
+                min_lp.extend_from_slice(l0_begin);
+            }
+            if l0_end > max_lp.as_slice() {
+                max_lp.clear();
+                max_lp.extend_from_slice(l0_end);
+            }
+        }
+
+        assert!(!min_lp.is_empty());
+        assert!(!max_lp.is_empty());
+        assert!(min_lp <= max_lp);
+
+        let mut l1_file_ids: HashSet<u64> = HashSet::new();
+        for l1_file in levels.l1() {
+            if l1_file_ids.contains(&l1_file.id()) {
+                continue;
+            }
+            let l1_begin = l1_file.info().get_smallest_lp_key();
+            let l1_end = l1_file.info().get_largest_lp_key();
+            if ranges_overlap(&min_lp, &max_lp, l1_begin, l1_end) {
+                l1_file_ids.insert(l1_file.id());
+            }
+        }
+
+        let plan = FtsCompactL0Update {
+            l0_file_ids: levels.l0().iter().map(|file| file.id()).collect(),
+            l1_file_ids: l1_file_ids.into_iter().collect(),
+        };
+
+        let mut total_size: u64 = levels.l0().iter().map(|file| file.file().size()).sum();
+        if !plan.l1_file_ids.is_empty() {
+            let l1_set: HashSet<u64> = plan.l1_file_ids.iter().copied().collect();
+            total_size += levels
+                .l1()
+                .iter()
+                .filter(|file| l1_set.contains(&file.id()))
+                .map(|file| file.file().size())
+                .sum::<u64>();
+        }
+
+        let mut req = self.new_compact_request_with_shard(shard);
+        req.input_size = total_size;
+        req.compaction_tp = CompactionType::FtsCompactL0(plan.clone());
+
+        info!(
+            "{} trigger FTS L0 compact", tag;
+            "lp_min" => ?hexhex::hex(min_lp),
+            "lp_max" => ?hexhex::hex(max_lp),
+            "l0_inputs" => ?plan.l0_file_ids,
+            "l1_inputs" => ?plan.l1_file_ids,
+            "total_size" => total_size,
+        );
+
+        Some(self.comp_client.compact(req).await)
+    }
+
     pub(crate) async fn trigger_columnar_major_compaction_from_sst(
         &self,
         shard: &Shard,
@@ -2415,6 +2731,17 @@ pub(crate) enum CompactionPriority {
         col_id: i64,
         rebuild: bool,
     },
+    FtsCreateL0 {
+        col_file_ids: Vec<u64>,
+        total_size: u64,
+        active_tracked_indexes: Vec<(i64, i64)>, /* Only these indexes within tracked index will
+                                                  * be built */
+        snap_version: u64,
+    },
+    FtsAddIndex {
+        new_indexes: Vec<(i64, i64)>,
+    },
+    FtsCompactL0,
 }
 
 impl CompactionPriority {
@@ -2434,6 +2761,9 @@ impl CompactionPriority {
             CompactionPriority::ColumnarMajor { .. } => 1.5,
             CompactionPriority::ColumnarClear => f64::MAX,
             CompactionPriority::UpdateVectorIndex { score, .. } => *score,
+            CompactionPriority::FtsCreateL0 { .. } => 2.1,
+            CompactionPriority::FtsAddIndex { .. } => 2.2,
+            CompactionPriority::FtsCompactL0 => 1.9,
         }
     }
 
@@ -2453,6 +2783,9 @@ impl CompactionPriority {
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
+            CompactionPriority::FtsCreateL0 { .. } => 0,
+            CompactionPriority::FtsAddIndex { .. } => 0,
+            CompactionPriority::FtsCompactL0 => 0,
         }
     }
 
@@ -2472,6 +2805,9 @@ impl CompactionPriority {
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
+            CompactionPriority::FtsCreateL0 { .. } => -1,
+            CompactionPriority::FtsAddIndex { .. } => -1,
+            CompactionPriority::FtsCompactL0 => -1,
         }
     }
 }
@@ -2572,6 +2908,8 @@ fn load_table_files_from_local(
             FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
             FileType::VectorIndex => new_vector_index_filename(id),
             FileType::Blob => new_blob_filename(id),
+            FileType::FtsPackedFile => new_fts_packed_filename(id),
+            FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
         };
         let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);
@@ -2862,6 +3200,19 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             cs.set_update_vector_index(
                 update_vector_index(ctx, update_vec_idx, &mut id_allocator).await?,
             );
+        }
+        CompactionType::FtsCreateL0(fts_create_l0_req) => {
+            cs.set_fts_update(
+                fts_create_l0_update(ctx, fts_create_l0_req, &mut id_allocator).await?,
+            );
+        }
+        CompactionType::FtsAddIndex(fts_add_index_req) => {
+            cs.set_fts_update(
+                fts_add_index_update(ctx, fts_add_index_req, &mut id_allocator).await?,
+            );
+        }
+        CompactionType::FtsCompactL0(fts_l0_compact_req) => {
+            cs.set_fts_update(fts_l0_compact(ctx, fts_l0_compact_req, &mut id_allocator).await?);
         }
         CompactionType::Unknown => unreachable!(),
     }
@@ -5358,6 +5709,284 @@ async fn update_vector_index(
     }
     ret.set_added(vector_index_files.into());
     info!("update vector index result {:?}", ret);
+    Ok(ret)
+}
+
+/// The Compaction Workload: Create FTS L0 from Columnar L0 files.
+async fn fts_create_l0_update(
+    ctx: &CompactionCtx,
+    req: &FtsCreateL0Update,
+    id_allocator: &mut LocalIdAllocator,
+) -> Result<pb::FtsUpdate> {
+    let fs = &ctx.dfs;
+
+    // Load schema file
+    let schema_file_data = load_table_files(
+        &[req.schema_file_id],
+        fs.clone(),
+        dfs::Options::default().with_type(FileType::Schema),
+        ctx.local_dirs.as_ref(),
+        false,
+    )
+    .await?
+    .pop()
+    .unwrap();
+    let schema_file = SchemaFile::open(schema_file_data)?;
+
+    // Load columnar files
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
+    let files = load_table_files(
+        &req.col_l0_file_ids,
+        fs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        false,
+    )
+    .await?;
+    let mut columnar_files = Vec::with_capacity(files.len());
+    for file in files {
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
+        columnar_files.push(columnar_file);
+    }
+
+    // Convert columnar L0 files to FTS L0
+    // Pass the specific (table_id, index_id) pairs to ensure only tracked indexes
+    // are processed for incremental updates.
+    let conversion_opts = ColumnarToFtsL0Opts {
+        columnar_files: &columnar_files,
+        schema_file,
+        index_pairs: &req.fts_indexes,
+        encryption_key: ctx.encryption_key.clone(),
+    };
+
+    let convert_result = columnar_l0_to_fts_l0(conversion_opts)
+        .await
+        .map_err(|e| -> Error { box_err!("Failed to convert columnar L0 to FTS: {:?}", e) })?;
+
+    // Create result protobuf message
+    let mut ret = pb::FtsUpdate::default();
+
+    if convert_result.is_none() {
+        info!("FTS L0 update result: no data generated");
+        return Ok(ret);
+    }
+
+    let (fts_data, summary) = convert_result.unwrap();
+    let meta_offset = summary.meta_offset;
+    let mut fts_props = summary.props;
+
+    // Allocate file ID for the new FTS L0 file
+    let file_id = id_allocator.alloc_id().await;
+
+    // Create FTS L0 file in DFS
+    let dfs_opts = dfs::Options::default()
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+        .with_type(dfs::FileType::FtsPackedFile);
+
+    fs.create(file_id, fts_data, dfs_opts).await?;
+
+    // Create FtsL0Info for the new FTS file
+    ret.mut_l0_add_files().push(pb::FtsL0Info {
+        id: file_id,
+        meta_offset,
+        smallest: fts_props.take_smallest_key(),
+        biggest: fts_props.take_largest_key(),
+        snap_version: req.snap_version,
+        smallest_lp_key: fts_props.take_smallest_lp_key(),
+        largest_lp_key: fts_props.take_largest_lp_key(),
+        ..Default::default()
+    });
+
+    ret.set_set_snap_version(req.snap_version);
+
+    info!("FTS L0 update result: created file {}", file_id);
+    Ok(ret)
+}
+
+/// The Compaction Workload: Create FTS L0 for new indexes from historical
+/// columnar files.
+async fn fts_add_index_update(
+    ctx: &CompactionCtx,
+    req: &FtsAddIndexUpdate,
+    id_allocator: &mut LocalIdAllocator,
+) -> Result<pb::FtsUpdate> {
+    let fs = &ctx.dfs;
+
+    // Load schema file
+    let schema_file_data = load_table_files(
+        &[req.schema_file_id],
+        fs.clone(),
+        dfs::Options::default().with_type(FileType::Schema),
+        ctx.local_dirs.as_ref(),
+        false,
+    )
+    .await?
+    .pop()
+    .unwrap();
+    let schema_file = SchemaFile::open(schema_file_data)?;
+
+    // Load columnar files
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
+
+    let col_file_ids: Vec<u64> = req.col_file_ids.iter().map(|(id, _)| *id).collect();
+    let files = load_table_files(
+        &col_file_ids,
+        fs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        false,
+    )
+    .await?;
+
+    let mut columnar_files = Vec::with_capacity(files.len());
+    for file in files {
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
+        columnar_files.push(columnar_file);
+    }
+
+    // Convert historical columnar files to FTS L0 for new indexes
+    // Process each new index separately to ensure proper partitioning
+    let conversion_opts = ColumnarToFtsL0Opts {
+        columnar_files: &columnar_files,
+        schema_file,
+        index_pairs: &req.fts_indexes_to_add,
+        encryption_key: ctx.encryption_key.clone(),
+    };
+
+    let convert_result = columnar_l0_to_fts_l0(conversion_opts)
+        .await
+        .map_err(|e| -> Error {
+            box_err!("Failed to convert historical columnar to FTS: {:?}", e)
+        })?;
+
+    // Create result protobuf message
+    // FtsAddIndex sets add_tracked_indexes with the new indexes being added
+    let mut ret = pb::FtsUpdate::default();
+    for info in &req.fts_indexes_to_add {
+        let mut index_id = pb::TableIndexId::new();
+        index_id.set_table_id(info.0);
+        index_id.set_index_id(info.1);
+        ret.mut_add_tracked_indexes().push(index_id);
+    }
+
+    if convert_result.is_none() {
+        info!("FTS add index result: no data generated");
+        return Ok(ret);
+    }
+
+    let (fts_data, mut summary) = convert_result.unwrap();
+
+    // Allocate file ID for the new FTS L0 file
+    let file_id = id_allocator.alloc_id().await;
+
+    // Create FTS L0 file in DFS
+    let dfs_opts = dfs::Options::default()
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+        .with_type(dfs::FileType::FtsPackedFile);
+
+    fs.create(file_id, fts_data, dfs_opts).await?;
+
+    // Create FtsL0Info for the new FTS file
+    // Use current_snap_version since this is historical data
+    ret.mut_l0_add_files().push(pb::FtsL0Info {
+        id: file_id,
+        meta_offset: summary.meta_offset,
+        smallest: summary.props.take_smallest_key(),
+        biggest: summary.props.take_largest_key(),
+        snap_version: req.current_snap_version,
+        smallest_lp_key: summary.props.take_smallest_lp_key(),
+        largest_lp_key: summary.props.take_largest_lp_key(),
+        ..Default::default()
+    });
+
+    info!(
+        "FTS add index result: created file {} for {} new indexes",
+        file_id,
+        req.fts_indexes_to_add.len()
+    );
+    Ok(ret)
+}
+
+async fn fts_l0_compact(
+    ctx: &CompactionCtx,
+    req: &FtsCompactL0Update,
+    id_allocator: &mut LocalIdAllocator,
+) -> Result<pb::FtsUpdate> {
+    let fs = &ctx.dfs;
+
+    let mut ret = pb::FtsUpdate::default();
+
+    if req.l0_file_ids.is_empty() && req.l1_file_ids.is_empty() {
+        return Ok(ret);
+    }
+
+    ret.mut_l0_remove_files()
+        .extend_from_slice(&req.l0_file_ids);
+    ret.mut_l1_remove_files()
+        .extend_from_slice(&req.l1_file_ids);
+
+    let mut source_ids = Vec::with_capacity(req.l0_file_ids.len() + req.l1_file_ids.len());
+    source_ids.extend(req.l0_file_ids.iter().copied());
+    source_ids.extend(req.l1_file_ids.iter().copied());
+
+    let opts = dfs::Options::default()
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+        .with_type(FileType::FtsPackedFile);
+
+    let files = load_table_files(
+        &source_ids,
+        fs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        false,
+    )
+    .await?;
+
+    let mut packed_files = Vec::with_capacity(files.len());
+    for file in files {
+        // Important: We load a PackedFile without any additional info, to be compatible
+        // with merge_fts_l0_l1 function. Actually additional info is only a memory
+        // data so it doesn't matter.
+        let packed = PackedFile::new_with_info(file, ())
+            .map_err(|e| -> Error { box_err!("Failed to open FTS packed file: {}", e) })?;
+        packed_files.push(packed);
+    }
+
+    let merge_outputs = merge_fts_l0_l1(
+        packed_files.as_slice(),
+        PackedFileMergeOpt::default(),
+        ctx.req.safe_ts,
+    )
+    .await
+    .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
+
+    if merge_outputs.is_empty() {
+        return Ok(ret);
+    }
+
+    let dfs_opts = dfs::Options::default()
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+        .with_type(FileType::FtsPackedFile);
+
+    for (bytes, mut summary) in merge_outputs {
+        let file_id = id_allocator.alloc_id().await;
+
+        ctx.dfs.create(file_id, bytes.clone(), dfs_opts).await?;
+
+        let mut file_pb = pb::FtsL1Info::new();
+        file_pb.set_id(file_id);
+        file_pb.set_meta_offset(summary.meta_offset);
+        file_pb.set_smallest(summary.props.take_smallest_key());
+        file_pb.set_biggest(summary.props.take_largest_key());
+        file_pb.set_smallest_lp_key(summary.props.take_smallest_lp_key());
+        file_pb.set_largest_lp_key(summary.props.take_largest_lp_key());
+        ret.mut_l1_add_files().push(file_pb);
+    }
+
     Ok(ret)
 }
 

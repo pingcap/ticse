@@ -22,8 +22,8 @@ use slog_global::info;
 
 use crate::{
     table::{
-        columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
-        SnapVersion,
+        columnar::ColumnarLevels, fts::FtsLevels, vector_index::VectorIndexes, BoundedDataSet,
+        DataBound, InnerKey, SnapVersion,
     },
     table_id::{get_table_id_from_data_bound, keys_belong_to_same_table, merge_columnar_table_ids},
     *,
@@ -567,6 +567,8 @@ impl Engine {
                     std::cmp::max(old_snap_version, source_vec_index.snap_version.into()),
                 );
             }
+            let mut fts_levels = old_data.fts_levels.clone();
+            // TODO (wenxuan): Handle FTS indexes.
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;
             let mut schema_file = old_data.schema_file.clone();
@@ -592,6 +594,7 @@ impl Engine {
                 &columnar_table_ids,
                 &mut columnar_levels,
                 &mut vector_indexes,
+                &mut fts_levels,
             );
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
@@ -608,6 +611,7 @@ impl Engine {
             builder.set_columnar_levels(columnar_levels);
             builder.set_schema(schema_version, restore_version, schema_file);
             builder.set_vector_indexes(vector_indexes);
+            builder.set_fts_levels(fts_levels);
             builder.set_columnar_table_ids(columnar_table_ids);
             builder.set_persisted_version(new_snap_version);
             builder.build()
@@ -681,6 +685,7 @@ fn retain_columnar_and_vector(
     columnar_table_ids: &[i64],
     col_levels: &mut ColumnarLevels,
     vector_indexes: &mut VectorIndexes,
+    fts_levels: &mut FtsLevels,
 ) {
     col_levels.retain(|col| {
         let data_bound = col.data_bound();
@@ -693,6 +698,7 @@ fn retain_columnar_and_vector(
         col_levels.unconverted_l0s.clear();
     }
     vector_indexes.retain(|idx| columnar_table_ids.contains(&idx.table_id));
+    fts_levels.retain_for_tables(columnar_table_ids);
 }
 
 pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {

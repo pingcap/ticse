@@ -21,6 +21,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
+        fts::{FtsLevels, L0File, L1File, PackedFile},
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
@@ -41,6 +42,21 @@ pub struct ChangeSet {
     pub schema_file: Option<SchemaFile>,
     pub col_files: HashMap<u64, ColumnarFile>,
     pub vec_index_files: HashMap<u64, VectorIndexFile>,
+
+    /// This field is set before loading files, so that when we meet a
+    /// PackedFile after loading the file we can know which level to put into.
+    unsafe_fts_packed_file_info_l0: HashMap<u64, &'static kvenginepb::FtsL0Info>, /* file id
+                                                                                   * ->
+                                                                                   * info in self.
+                                                                                   * change_set */
+    unsafe_fts_packed_file_info_l1: HashMap<u64, &'static kvenginepb::FtsL1Info>, /* file id
+                                                                                   * ->
+                                                                                   * info in self.
+                                                                                   * change_set */
+
+    /// This field is set after loading files.
+    pub fts_l0_files: HashMap<u64, L0File>,
+    pub fts_l1_files: HashMap<u64, L1File>,
 }
 
 impl Deref for ChangeSet {
@@ -82,12 +98,49 @@ impl Debug for ChangeSet {
         if !self.vec_index_files.is_empty() {
             de.field("vec_index_files", &self.vec_index_files.keys());
         }
+        if !self.fts_l0_files.is_empty() {
+            de.field("fts_l0_files", &self.fts_l0_files.keys());
+        }
+        if !self.fts_l1_files.is_empty() {
+            de.field("fts_l1_files", &self.fts_l1_files.keys());
+        }
         de.finish()
     }
 }
 
 impl ChangeSet {
     pub fn new(change_set: kvenginepb::ChangeSet) -> Self {
+        // FTSPackedFile will be load into FTS L0 or FTS L1. Here we precompute a state
+        // for the file preparation.
+        let mut packed_file_info_l0 = HashMap::new();
+        let mut packed_file_info_l1 = HashMap::new();
+        let mut fill_fts_l0 = |files: &[kvenginepb::FtsL0Info]| {
+            for info in files.iter() {
+                packed_file_info_l0.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
+            }
+        };
+        let mut fill_fts_l1 = |files: &[kvenginepb::FtsL1Info]| {
+            for info in files.iter() {
+                packed_file_info_l1.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
+            }
+        };
+        if change_set.has_fts_update() {
+            let update = change_set.get_fts_update();
+            fill_fts_l0(update.get_l0_add_files());
+            fill_fts_l1(update.get_l1_add_files());
+        }
+        // TODO (wenxuan): Handle FTS indexes for initial flush and snapshot.
+        // if change_set.has_initial_flush() {
+        //     let snap = change_set.get_initial_flush();
+        //     fill_fts_l0(snap.get_fts_l0_files());
+        //     fill_fts_l1(snap.get_fts_l1_files());
+        // }
+        // if change_set.has_snapshot() {
+        //     let snap = change_set.get_snapshot();
+        //     fill_fts_l0(snap.get_fts_l0_files());
+        //     fill_fts_l1(snap.get_fts_l1_files());
+        // }
+
         Self {
             change_set,
             l0_tables: HashMap::new(),
@@ -98,6 +151,11 @@ impl ChangeSet {
             schema_file: None,
             col_files: HashMap::new(),
             vec_index_files: HashMap::new(),
+
+            unsafe_fts_packed_file_info_l0: packed_file_info_l0,
+            unsafe_fts_packed_file_info_l1: packed_file_info_l1,
+            fts_l0_files: HashMap::new(),
+            fts_l1_files: HashMap::new(),
         }
     }
 
@@ -138,6 +196,40 @@ impl ChangeSet {
             FileType::VectorIndex => {
                 let file = VectorIndexFile::new(file, meta.table_meta_off, vector_index_cache)?;
                 self.vec_index_files.insert(id, file);
+            }
+            FileType::FtsPackedFile => {
+                if self.unsafe_fts_packed_file_info_l0.contains_key(&id) {
+                    self.fts_l0_files.insert(
+                        id,
+                        L0File::new(
+                            PackedFile::new_with_info(
+                                file,
+                                self.unsafe_fts_packed_file_info_l0[&id].clone(),
+                            )
+                            .map_err(|e| {
+                                Error::ErrOpen(format!("Failed to open FTS L0 file {}: {}", id, e))
+                            })?,
+                        ),
+                    );
+                } else if self.unsafe_fts_packed_file_info_l1.contains_key(&id) {
+                    self.fts_l1_files.insert(
+                        id,
+                        L1File::new(
+                            PackedFile::new_with_info(
+                                file,
+                                self.unsafe_fts_packed_file_info_l1[&id].clone(),
+                            )
+                            .map_err(|e| {
+                                Error::ErrOpen(format!("Failed to open FTS L1 file {}: {}", id, e))
+                            })?,
+                        ),
+                    );
+                } else {
+                    return Err(Error::ErrOpen(format!("Unknown FTSPackedFile id {}", id)));
+                }
+            }
+            FileType::FtsDedicatedFile => {
+                return Err(Error::ErrOpen("not implemented".to_string()));
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }
@@ -271,6 +363,8 @@ pub(crate) fn create_snapshot_tables(
     }
     let mut col_levels = ColumnarLevels::new();
     let mut vector_indexes = VectorIndexes::default();
+    let mut fts_levels = FtsLevels::default();
+
     if prepare_columnar {
         for col_create in snap.get_columnar_creates() {
             if let Some(col_file) = tables.col_files.get(&col_create.id) {
@@ -313,6 +407,36 @@ pub(crate) fn create_snapshot_tables(
             );
         }
         vector_indexes.sort();
+
+        // Restore FTS levels
+        fts_levels.mut_l0(|l0_files| {
+            for l0_meta in snap.get_fts_l0_files() {
+                if let Some(l0_segment) = tables.fts_l0_files.get(&l0_meta.get_id()).cloned() {
+                    l0_files.push(l0_segment);
+                } else {
+                    assert!(
+                        not_all_tables_loaded,
+                        "fts_l0_files: {:?}, tables: {:?}",
+                        l0_meta, tables,
+                    );
+                }
+            }
+        });
+        fts_levels.mut_l1(|l1_files| {
+            for l1_meta in snap.get_fts_l1_files() {
+                if let Some(partition) = tables.fts_l1_files.get(&l1_meta.get_id()).cloned() {
+                    l1_files.push(partition);
+                } else {
+                    assert!(
+                        not_all_tables_loaded,
+                        "fts_l1_files: {:?}, tables: {:?}",
+                        l1_meta, tables,
+                    );
+                }
+            }
+        });
+        fts_levels.l0_snap_version = snap.get_fts_l0_snap_version();
+
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
     }
     builder.set_l0_tbls(l0_tbls);
@@ -321,6 +445,7 @@ pub(crate) fn create_snapshot_tables(
     builder.set_lock_txn_files(tables.lock_txn_files.clone());
     builder.set_columnar_levels(col_levels);
     builder.set_vector_indexes(vector_indexes);
+    builder.set_fts_levels(fts_levels);
     builder.set_persisted_version(SnapVersion::new(snap.base_version, snap.data_sequence));
 }
 
@@ -359,6 +484,16 @@ pub(crate) fn estimate_tables_size_from_snapshot(
             .get_vector_indexes()
             .iter()
             .flat_map(|vec_idx| vec_idx.get_files().iter().map(|f| f.meta_offset as usize))
+            .sum::<usize>();
+        tables_size += snap
+            .get_fts_l0_files()
+            .iter()
+            .map(|info| info.meta_offset as usize)
+            .sum::<usize>();
+        tables_size += snap
+            .get_fts_l1_files()
+            .iter()
+            .map(|info| info.meta_offset as usize)
             .sum::<usize>();
     }
     tables_size
@@ -405,6 +540,7 @@ impl EngineCore {
             || cs.has_major_compaction()
             || cs.has_columnar_compaction()
             || cs.has_update_vector_index()
+            || cs.has_fts_update()
         {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, cs);
@@ -420,6 +556,8 @@ impl EngineCore {
                 self.apply_columnar_compaction(&shard, cs);
             } else if cs.has_update_vector_index() {
                 self.apply_update_vector_index(&shard, cs);
+            } else if cs.has_fts_update() {
+                self.apply_fts_update(&shard, cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
@@ -1163,6 +1301,7 @@ impl EngineCore {
         builder.clear_schema(restore_version);
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
+        builder.set_fts_levels(FtsLevels::default());
         builder.set_columnar_table_ids(vec![]);
         shard.set_data(builder.build());
     }
@@ -1230,6 +1369,10 @@ impl EngineCore {
         }
         let mut vector_indexes = old_data.vector_indexes.clone();
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
+
+        let mut fts_levels = old_data.fts_levels.clone();
+        fts_levels.retain_for_tables(&columnar_table_ids);
+
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
         if clear_schema {
@@ -1238,6 +1381,7 @@ impl EngineCore {
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);
         builder.set_vector_indexes(vector_indexes);
+        builder.set_fts_levels(fts_levels);
         shard.set_data(builder.build());
         if is_manual_major_compaction {
             shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
@@ -1269,6 +1413,65 @@ impl EngineCore {
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
+    }
+
+    fn apply_fts_update(&self, shard: &Shard, cs: &ChangeSet) {
+        let data = shard.get_data();
+        let update = cs.get_fts_update();
+
+        let mut new_levels = data.fts_levels.clone();
+
+        for table_index_id in update.get_add_tracked_indexes() {
+            new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
+        }
+        new_levels.mut_l0(|l0_files| {
+            for fts_l0_file_ref in update.get_l0_add_files() {
+                let fts_l0_file = cs
+                    .fts_l0_files
+                    .get(&fts_l0_file_ref.get_id())
+                    .unwrap()
+                    .clone();
+                l0_files.push(fts_l0_file);
+            }
+        });
+        new_levels.mut_l1(|l1| {
+            for file_ref in update.get_l1_add_files() {
+                let file = cs
+                    .fts_l1_files
+                    .get(&file_ref.get_id())
+                    .cloned()
+                    .expect("missing FTS L1 file in changeset");
+                l1.push(file);
+            }
+        });
+        if !update.get_l0_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
+            new_levels.mut_l0(|l0| l0.retain(|file| !remove.contains(&file.id())));
+        }
+        if !update.get_l1_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();
+            new_levels.mut_l1(|l1| l1.retain(|file| !remove.contains(&file.id())));
+        }
+        if update.get_set_snap_version() > 0 {
+            new_levels.l0_snap_version = update.get_set_snap_version();
+        }
+
+        let new_l0_snap_version = new_levels.l0_snap_version;
+
+        let mut builder = ShardDataBuilder::new(data);
+        builder.set_fts_levels(new_levels);
+        shard.set_data(builder.build());
+
+        info!(
+            "{} applied FTS update: tracked {} indexes, L0 +{} / -{} files, L1 +{} / -{} files, new_l0_snap_version: {}",
+            shard.tag(),
+            update.get_add_tracked_indexes().len(),
+            update.get_l0_add_files().len(),
+            update.get_l0_remove_files().len(),
+            update.get_l1_add_files().len(),
+            update.get_l1_remove_files().len(),
+            new_l0_snap_version,
+        );
     }
 }
 
