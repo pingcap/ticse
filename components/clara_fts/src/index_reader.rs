@@ -22,7 +22,9 @@ pub struct IndexReader {
 }
 
 impl IndexReader {
-    fn new(directory: impl tantivy::Directory) -> Result<Self> {
+    /// Create an IndexReader from any Tantivy Directory.
+    /// Tokenizers are wired automatically to match the writer side.
+    pub fn new(directory: impl tantivy::Directory + Clone) -> Result<Self> {
         let mut index = tantivy::Index::open(directory)?;
         index.set_tokenizers(crate::tokenizer::TOKENIZERS.clone());
         Self::from_tantivy_index(index)

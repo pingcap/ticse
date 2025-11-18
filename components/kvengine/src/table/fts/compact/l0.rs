@@ -195,6 +195,8 @@ pub async fn columnar_l0_to_fts_l0(
         bail!("Unexpected empty smallest/largest LP key in the props");
     }
 
+    // TODO (wenxuan): Split if too large
+
     Ok(Some((Bytes::from(target_buffer), summary)))
 }
 

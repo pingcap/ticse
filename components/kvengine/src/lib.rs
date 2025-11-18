@@ -9,6 +9,7 @@
 #![feature(cell_update)]
 #![feature(let_chains)]
 #![feature(async_fn_track_caller)]
+#![feature(debug_closure_helpers)]
 #![allow(clippy::diverging_sub_expression)]
 #![allow(internal_features)]
 #![cfg_attr(test, feature(test))]

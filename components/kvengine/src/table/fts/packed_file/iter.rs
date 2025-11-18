@@ -88,7 +88,7 @@ where
             return Ok(None);
         }
         let version = self.lp.version_at(self.current_index);
-        let is_deleted = self.lp.delete_mark_at(self.current_index);
+        let is_deleted = self.lp.is_deleted_at(self.current_index);
         let pk_bytes = self.lp.encoded_pk_at(self.current_index)?;
         self.current_index += 1;
         Ok(Some((pk_bytes, version, is_deleted)))

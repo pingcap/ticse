@@ -429,6 +429,18 @@ async fn test_empty_file() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_empty_lp_not_allowed() -> Result<()> {
+    let options = PackedFileBuilderOptions::default();
+
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
+    builder.start_lp(1, true, b"lp1")?;
+    assert!(builder.finish_lp().is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     let options = PackedFileBuilderOptions {
         block_size: 512, // Smaller block size to test multiple blocks

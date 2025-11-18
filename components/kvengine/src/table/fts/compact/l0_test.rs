@@ -120,6 +120,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     // build_table
     let query = make_unscored_query(&PlainFtsQueryInfo {
         query: "abc".to_string(),
+        // FIXME: This sometimes will fail, because build_table generates NULL data randomly.
         ..Default::default()
     });
     reader.search(&query, &mut results)?;
