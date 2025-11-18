@@ -1,11 +1,8 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::VecDeque,
-    ptr::null_mut,
-    sync::{atomic::AtomicPtr, Arc},
-};
+use std::{collections::VecDeque, ops::Deref, sync::Arc};
 
+use arc_swap::ArcSwapOption;
 use lazy_static::lazy_static;
 use parking_lot::Mutex;
 
@@ -77,8 +74,7 @@ impl FlightRecorder {
 }
 
 lazy_static! {
-    static ref GLOBAL_FLIGHT_RECORDER: Arc<AtomicPtr<FlightRecorder>> =
-        Arc::new(AtomicPtr::new(null_mut()));
+    static ref GLOBAL_FLIGHT_RECORDER: ArcSwapOption<FlightRecorder> = ArcSwapOption::from(None);
 }
 
 pub const DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY: usize = 1024;
@@ -86,25 +82,16 @@ pub const DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY: usize = 1024;
 pub fn set_global_flight_recorder(capacity: usize) {
     // TODO: Maybe needs to keep the already-collected content when dynamically
     // changing the capacity.
-    let ptr = if capacity > 0 {
-        let recorder = Box::new(FlightRecorder::new(capacity));
-        Box::into_raw(recorder)
+    let new_recorder = if capacity > 0 {
+        Some(Arc::new(FlightRecorder::new(capacity)))
     } else {
-        null_mut()
+        None
     };
-    let previous = GLOBAL_FLIGHT_RECORDER.swap(ptr, std::sync::atomic::Ordering::SeqCst);
-    if !previous.is_null() {
-        drop(unsafe { Box::from_raw(previous) });
-    }
+    GLOBAL_FLIGHT_RECORDER.store(new_recorder);
 }
 
-pub fn get_global_flight_recorder() -> Option<&'static FlightRecorder> {
-    let ptr = GLOBAL_FLIGHT_RECORDER.load(std::sync::atomic::Ordering::SeqCst);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { &*ptr })
-    }
+pub fn get_global_flight_recorder() -> impl Deref<Target = Option<Arc<FlightRecorder>>> {
+    GLOBAL_FLIGHT_RECORDER.load()
 }
 
 #[cfg(test)]
@@ -120,17 +107,20 @@ mod tests {
         set_global_flight_recorder(0);
         assert!(get_global_flight_recorder().is_none());
         set_global_flight_recorder(10);
-        assert_eq!(
-            get_global_flight_recorder().unwrap().buffer.max_capacity,
-            10
-        );
+        {
+            let r = get_global_flight_recorder();
+            assert_eq!(r.as_ref().unwrap().buffer.max_capacity, 10);
+        }
         set_global_flight_recorder(0);
         assert!(get_global_flight_recorder().is_none());
         set_global_flight_recorder(DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY);
-        assert_eq!(
-            get_global_flight_recorder().unwrap().buffer.max_capacity,
-            DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY
-        );
+        {
+            let r = get_global_flight_recorder();
+            assert_eq!(
+                r.as_ref().unwrap().buffer.max_capacity,
+                DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY
+            );
+        }
     }
 
     #[test]

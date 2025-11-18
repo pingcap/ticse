@@ -193,7 +193,8 @@ macro_rules! txn_debug {
                 if __trace_ctx.category_enabled($category) {
                     let mut __events = Vec::with_capacity(txn_debug!(imp_count_fields $($args)*,));
                     txn_debug!(imp_push_events __events; $($args)*,);
-                    if let Some(__r) = trace_event::flight_recorder::get_global_flight_recorder() {
+                    let __r = trace_event::flight_recorder::get_global_flight_recorder();
+                    if let Some(__r) = __r.as_ref() {
                         __r.record(trace_event::types::Event {
                             category: $category,
                             name: $msg,
@@ -290,11 +291,15 @@ mod tests {
         );
 
         let mut collected_event = None;
-        get_global_flight_recorder()
-            .unwrap()
-            .for_each_event_by_trace_id(&Some(TraceId::from(b"id1".as_slice())), |e| {
-                collected_event = Some(e.clone());
-            });
+        {
+            let r = get_global_flight_recorder();
+            r.as_ref().unwrap().for_each_event_by_trace_id(
+                &Some(TraceId::from(b"id1".as_slice())),
+                |e| {
+                    collected_event = Some(e.clone());
+                },
+            );
+        }
         let collected_event = collected_event.unwrap();
         assert_eq!(
             collected_event
