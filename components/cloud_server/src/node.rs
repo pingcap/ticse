@@ -17,10 +17,7 @@ use raftstore::{
 };
 use resource_metering::ResourceTagFactory;
 use rfstore::{
-    store::{
-        self, store_fsm::StoreMeta, Engines, PdTask, RaftBatchSystem,
-        Transport,
-    },
+    store::{self, store_fsm::StoreMeta, Engines, PdTask, RaftBatchSystem, Transport},
     RaftRouter,
 };
 use tikv::{
