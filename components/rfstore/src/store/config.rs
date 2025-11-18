@@ -261,7 +261,7 @@ pub struct Config {
     // Deprecated.
     #[online_config(hidden)]
     pub cmd_batch: bool,
-    // Deprecated. 
+    // Deprecated.
     /// Capacity of the internal channel for raftstore batch processing.
     /// Larger values allow more concurrent requests but increase memory usage.
     #[online_config(hidden)]
