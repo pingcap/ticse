@@ -151,7 +151,10 @@ mod tests {
     use codec::number::NumberCodec;
 
     use super::*;
-    use crate::table::fts::{DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile};
+    use crate::table::fts::{
+        dedicated_file::test::dummy_tantivy_dir, DedicatedFileBuilder, DedicatedFileBuilderOptions,
+        EDedicatedFile,
+    };
 
     #[tokio::test]
     async fn test_int_pk_iterator() -> Result<()> {
@@ -170,9 +173,7 @@ mod tests {
         builder.add_pk(3, 200, false)?; // pk=3, version=200, not deleted
         builder.add_pk(5, 300, true)?; // pk=5, version=300, deleted
 
-        let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-            tantivy::directory::RamDirectory::default(),
-        ))?;
+        let _summary = builder.finish(&dummy_tantivy_dir())?;
 
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -240,9 +241,7 @@ mod tests {
         builder.add_pk(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
         builder.add_pk(b"key_c", 300, true)?; // pk="key_c", version=300, deleted
 
-        let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-            tantivy::directory::RamDirectory::default(),
-        ))?;
+        let _summary = builder.finish(&dummy_tantivy_dir())?;
 
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -299,9 +298,7 @@ mod tests {
             builder.add_pk(i * 10, (i * 50) as u64, true)?; // pk=10,20,30..., version=50,100,150... (older versions)
         }
 
-        let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-            tantivy::directory::RamDirectory::default(),
-        ))?;
+        let _summary = builder.finish(&dummy_tantivy_dir())?;
 
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 

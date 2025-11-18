@@ -1,8 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io::Cursor, sync::Arc};
+use std::{io::Cursor, path::Path, sync::Arc};
 
 use anyhow::Result;
+use tantivy::Directory;
 use tikv_util::codec::number::NumberEncoder;
 
 use super::*;
@@ -53,6 +54,24 @@ impl DedicatedFile<(), ()> {
     }
 }
 
+pub fn dummy_tantivy_dir() -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
+    let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
+    let files = [
+        ("meta.json", b"{}" as &[u8]),
+        (".managed.json", b"{}"),
+        ("seg_1.term", b"term"),
+        ("seg_1.idx", b"idx"),
+        ("seg_1.pos", b"pos"),
+        ("seg_1.store", b"store"),
+        ("seg_1.fast", b"fast"),
+        ("seg_1.fieldnorm", b"fieldnorm"),
+    ];
+    for (name, data) in files {
+        dir.atomic_write(Path::new(name), data).unwrap();
+    }
+    dir
+}
+
 #[tokio::test]
 // Insert multiple handles so that DedicatedFile has multiple handle blocks,
 // verify the count of handle_index_block_offset.
@@ -71,9 +90,7 @@ async fn test_finish_handle_block() -> Result<()> {
         builder.add_pk(i, 1000, false)?;
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -167,9 +184,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
         builder.add_pk(100, 50 - i as u64, false)?;
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -200,9 +215,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
         builder.add_pk(handle.as_bytes(), 50 - i as u64, false)?; // version=100, delete_mark=false
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -234,9 +247,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         builder.add_pk(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -299,9 +310,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         builder.add_pk(i, 10000 - i as u64, i % 50 == 0)?;
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Test Case 1: Handle Block Corruption
     {
@@ -388,9 +397,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         builder.add_pk(i, 200, false)?;
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -466,9 +473,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         builder.add_pk(pk_str.as_bytes(), 200, false)?;
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -528,9 +533,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder.add_pk(i, 200, false)?;
     }
 
-    let _summary = builder.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let tester = IaFileTester::default();
     let ia_file = tester
@@ -576,9 +579,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder2.add_pk(i, 200, false)?;
     }
 
-    let _summary = builder2.finish(&clara_fts::TrackedDirectory::wrap(
-        tantivy::directory::RamDirectory::default(),
-    ))?;
+    let _summary = builder2.finish(&dummy_tantivy_dir())?;
 
     let ia_file = tester
         .new_ia_file(

@@ -30,7 +30,7 @@ mod iter;
 
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
-mod test;
+pub mod test;
 
 pub use builder::*;
 pub use iter::*;
