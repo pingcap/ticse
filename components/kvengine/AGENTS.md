@@ -51,17 +51,17 @@ If you want to learn more about `kvengine`, please refer to `../../doc/architect
 IMPORTANT: When you want to run tests, you should always run tests like this to effectively only test for the changes you made, as there are too many tests if you do not specify a filter:
 
 ```bash
-cargo test --package kvengine --lib -- table::fts:: --nocapture
+cargo test --package kvengine --lib -- table::vector_index --nocapture
 ```
 
 ### Integration Tests
 
 IMPORTANT: Most integration tests of this module are placed in `../../tests/cloud_engine`. You should only run relevant integration tests that are affected by your changes as well.
 
-For example, to run all integration tests whose names contain "fts":
+For example, to run all integration tests whose names contain "vector_index":
 
 ```bash
-cargo test --package tests --test cloud_engine --features testexport fts -- --nocapture
+cargo test --package tests --test cloud_engine --features testexport vector_index -- --nocapture
 ```
 
 Notice the `--features testexport` flag is required to enable exporting some test-only APIs from kvengine.
