@@ -5,7 +5,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        mpsc::{self, Receiver as StdReceiver, Sender as StdSender},
+        mpsc::{self, Receiver as StdReceiver, RecvTimeoutError, Sender as StdSender},
         Arc,
     },
     thread::JoinHandle,
@@ -74,6 +74,8 @@ impl Runner {
     const DISK_IO_LATENCY_INSPECT_FILENAME: &'static str = ".disk_latency_inspector.tmp";
     /// The content to write to the file to measure the latency.
     const DISK_IO_LATENCY_INSPECT_FLUSH_STR: &'static [u8] = b"inspect disk io latency";
+    /// Timeout for one inspection.
+    const DISK_IO_LATENCY_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[inline]
     fn build(targets: Vec<PathBuf>) -> Self {
@@ -160,9 +162,7 @@ impl Runner {
     /// Only for test. Generate a dummy Runner that inspects the current
     /// directory.
     pub fn dummy() -> Self {
-        Self::new_multi(vec![
-            PathBuf::from("./").join(Self::DISK_IO_LATENCY_INSPECT_FILENAME),
-        ])
+        Self::new_multi(vec![PathBuf::from("./")])
     }
 
     #[inline]
@@ -192,11 +192,17 @@ impl Runner {
 
         let mut max: Option<Duration> = None;
         for rx in recvers {
-            if let Ok(Some(dur)) = rx.recv() {
-                max = Some(match max {
-                    Some(prev) if prev > dur => prev,
-                    _ => dur,
-                });
+            match rx.recv_timeout(Self::DISK_IO_LATENCY_INSPECT_TIMEOUT) {
+                Ok(Some(dur)) => {
+                    max = Some(match max {
+                        Some(prev) if prev > dur => prev,
+                        _ => dur,
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    max = Some(Self::DISK_IO_LATENCY_INSPECT_TIMEOUT);
+                }
+                _ => {}
             }
         }
         max
