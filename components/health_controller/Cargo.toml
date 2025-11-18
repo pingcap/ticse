@@ -17,3 +17,5 @@ prometheus-static-metric = "0.5"
 slog = { workspace = true }
 slog-global = { workspace = true }
 tikv_util = { workspace = true }
+strum = "0.23"
+strum_macros = "0.23"

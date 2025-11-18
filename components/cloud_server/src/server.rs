@@ -147,7 +147,9 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     grpc_thread_load: Arc<ThreadLoadPool>,
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
-    health_controller: HealthController,
+    #[allow(unused)]
+    health_controller: HealthController, /* TODO: make the cmd response compatible with health
+                                          * status. */
     health_service: HealthService,
     timer: Handle,
 }

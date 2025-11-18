@@ -2,6 +2,8 @@
 
 use std::fmt::Debug;
 
+use strum_macros::EnumIter;
+
 /// Represents durations for the stages of a single write operation as
 /// recorded by an inspector.
 #[derive(Clone, Default, Debug)]
@@ -25,7 +27,7 @@ impl InspectDuration {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, EnumIter)]
 pub enum InspectFactor {
     RaftDisk = 0,
     KvDisk,

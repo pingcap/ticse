@@ -918,7 +918,6 @@ impl TikvServer {
             self.raw_engines.clone(),
             transport,
             pd_worker,
-            self.background_worker.clone(),
             engines.store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),

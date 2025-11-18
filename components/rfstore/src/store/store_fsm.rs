@@ -170,12 +170,13 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        // Create schedulers for inspecting latency jitters of disk I/O operations.
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
             let (rfdb_dir, rf_wal_dir) = (engines.raft.db_dir(), engines.raft.wal_dir());
             assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
-            let disk_check_runner = if path_in_diff_mount_point(
+            let mut disk_check_runner = if path_in_diff_mount_point(
                 &rfdb_dir.unwrap().to_str().unwrap(),
                 &rf_wal_dir.unwrap().to_str().unwrap(),
             ) {
@@ -186,6 +187,7 @@ impl RaftBatchSystem {
             } else {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
+            disk_check_runner.bind_background_worker(background_worker.clone());
             let disk_check_scheduler =
                 background_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
@@ -200,7 +202,8 @@ impl RaftBatchSystem {
                 &kvdb_dir.unwrap().to_str().unwrap(),
             );
             if kvengine_independent_with_rfengine {
-                let disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
+                let mut disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
+                disk_check_runner.bind_background_worker(background_worker.clone());
                 let disk_check_scheduler =
                     background_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
@@ -996,9 +999,6 @@ impl<'a> StoreMsgHandler<'a> {
                 send_time,
                 mut inspector,
             } => {
-                if factor == InspectFactor::Network {
-                    panic!("invalid inspect factor for network")
-                }
                 inspector.record_wait_duration(send_time.saturating_elapsed());
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
@@ -1012,6 +1012,11 @@ impl<'a> StoreMsgHandler<'a> {
                             "store_id" => self.store.id
                         );
                     }
+                } else {
+                    debug!(
+                        "invalid or uninialized factor for inspector, factor: {:?}",
+                        factor
+                    );
                 }
             }
             StoreMsg::Stop => {
