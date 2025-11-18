@@ -21,7 +21,6 @@ use test_pd_client::TestPdClient;
 use test_raftstore::Config;
 use tikv_util::{
     box_err,
-    config::VersionTrack,
     time::ThreadReadId,
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
@@ -109,21 +108,9 @@ impl Simulator for NodeCluster {
         let simulate_trans = SimulateTransport::new(self.trans.clone());
         let bg_worker = WorkerBuilder::new("background").thread_count(2).create();
 
-        let mut rf_store_cfg = cfg.raft_store.clone();
-        rf_store_cfg
-            .validate(
-                cfg.coprocessor.region_split_size,
-                cfg.coprocessor.region_split_keys,
-                cfg.coprocessor.enable_region_bucket,
-                cfg.coprocessor.region_bucket_size,
-            )
-            .unwrap();
-        let store_cfg_tracker = Arc::new(VersionTrack::new(rf_store_cfg));
-
         let mut node = Node::new(
             system,
             &cfg.server,
-            store_cfg_tracker.clone(),
             self.pd_client.clone(),
             bg_worker,
             "",

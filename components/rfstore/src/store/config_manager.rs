@@ -11,8 +11,16 @@ use tikv_util::{
 use crate::store::{Config, IoWorkerTask};
 
 pub struct RfstoreConfigManager {
-    io_worker_sender: Sender<Option<IoWorkerTask>>,
     config: Arc<VersionTrack<Config>>,
+    io_worker_sender: Sender<Option<IoWorkerTask>>,
+}
+
+impl RfstoreConfigManager {
+    pub(crate) fn new(config: Arc<VersionTrack<Config>>, io_worker_sender: Sender<Option<IoWorkerTask>>) -> Self {
+        Self {
+            config, io_worker_sender,
+        }
+    }
 }
 
 impl ConfigManager for RfstoreConfigManager {

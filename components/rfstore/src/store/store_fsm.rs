@@ -50,7 +50,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::{Tracker, VersionTrack},
     debug, error, info,
-    mpsc::Receiver,
+    mpsc::{Sender, Receiver},
     slow_log,
     store::{find_peer, is_learner},
     sys::thread::StdThreadBuildWrapper,
@@ -63,7 +63,7 @@ use time::Timespec;
 
 use super::{Config, *};
 use crate::{
-    store::{metrics::*, peer_worker::ApplyWorker, worker::ReadRunner},
+    store::{config_manager::RfstoreConfigManager, metrics::*, peer_worker::ApplyWorker, worker::ReadRunner},
     RaftRouter, RaftStoreRouter, Result,
 };
 
@@ -83,6 +83,7 @@ struct Workers {
 }
 
 pub struct RaftBatchSystem {
+    conf: Arc<VersionTrack<Config>>,
     router: RaftRouter,
 
     // Change to some after spawn.
@@ -92,20 +93,24 @@ pub struct RaftBatchSystem {
     peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
+    io_sender: Option<Sender<Option<IoWorkerTask>>>,
 }
 
 impl RaftBatchSystem {
-    pub fn new(engines: &Engines, conf: &Config) -> Self {
+    pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
+        let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
+            conf,
             router,
             workers: None,
             peer_receiver: Some(peer_receiver),
-            store_fsm: Some(StoreFsm::new(store_receiver, conf)),
+            store_fsm: Some(store_fsm),
             join_handles: vec![],
+            io_sender: None,
         }
     }
 
@@ -117,7 +122,6 @@ impl RaftBatchSystem {
     pub fn spawn(
         &mut self,
         meta: metapb::Store,
-        cfg: Arc<VersionTrack<Config>>,
         engines: Engines,
         trans: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
@@ -139,15 +143,15 @@ impl RaftBatchSystem {
         let gc_runner = GcRunner::new(
             engines.kv.clone(),
             importer.clone(),
-            cfg.value().local_file_gc_timeout.0,
-            cfg.clone().tracker("gc-runner".into()),
+            self.conf.value().local_file_gc_timeout.0,
+            self.conf.clone().tracker("gc-runner".into()),
         );
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
 
         let schema_worker_name = "schema-worker";
         let mut schema_worker = Builder::new(schema_worker_name)
-            .thread_count(cfg.value().schema_worker_count)
+            .thread_count(self.conf.value().schema_worker_count)
             .pending_capacity(256)
             .create()
             .lazy_build(schema_worker_name);
@@ -169,7 +173,7 @@ impl RaftBatchSystem {
         };
         let pd_scheduler = workers.pd_worker.scheduler();
         let ctx = GlobalContext {
-            cfg,
+            cfg: self.conf.clone(),
             engines,
             store: meta,
             readers: store_meta.lock().unwrap().readers.clone(),
@@ -228,6 +232,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
         );
+        self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
             .name("raft-io".to_string())
@@ -286,6 +291,10 @@ impl RaftBatchSystem {
             self.router.send(region_id, PeerMsg::Start);
         }
         Ok(())
+    }
+
+    pub fn get_rfstore_config_manager(&self) -> RfstoreConfigManager {
+        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.clone().unwrap())
     }
 
     pub fn shutdown(&mut self) {

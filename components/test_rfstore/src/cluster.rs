@@ -49,7 +49,7 @@ use test_raftstore::{
 use tikv::config::TikvConfig;
 use tikv_util::{
     debug, error, safe_panic,
-    store::new_peer,
+    store::new_peer, config::VersionTrack,
     thread_group::GroupProperties,
     time::{Instant, ThreadReadId},
     warn, HandyRwLock,
@@ -257,13 +257,25 @@ impl<T: Simulator> Cluster<T> {
             self.run_node(node_id)?;
         }
 
+        // copy coprocessor config to workaround borrow-checker.
+        let copr_cfg = self.cfg.coprocessor.clone();
+        self.cfg.raft_store
+            .validate(
+                copr_cfg.region_split_size,
+                copr_cfg.region_split_keys,
+                copr_cfg.enable_region_bucket,
+                copr_cfg.region_bucket_size,
+            )
+            .unwrap();
+
         // Try start new nodes.
         for _ in 0..self.count - self.engines.len() {
             let (engines, dir) = self.create_engine();
             // let key_mgr = self.key_managers.last().unwrap().clone();
 
             // Initialize raftstore channels.
-            let system = RaftBatchSystem::new(&engines, &self.cfg.raft_store);
+            let conf = Arc::new(VersionTrack::new(self.cfg.raft_store.clone()));
+            let system = RaftBatchSystem::new(&engines, conf);
             let router = system.router();
 
             let store_meta = StoreMeta::new(PENDING_MSG_CAP);
@@ -339,7 +351,8 @@ impl<T: Simulator> Cluster<T> {
         // let key_mgr = self.key_managers_map[&node_id].clone();
 
         // Initialize raftstore channels.
-        let system = RaftBatchSystem::new(&engines, &self.cfg.raft_store);
+        let conf = Arc::new(VersionTrack::new(self.cfg.raft_store.clone()));
+        let system = RaftBatchSystem::new(&engines, conf);
         let router = system.router();
 
         let mut cfg = self.cfg.clone();
