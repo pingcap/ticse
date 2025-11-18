@@ -818,17 +818,6 @@ where
             self.causal_ts_provider.clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
-        // cfg_controller.register(
-        //     tikv::config::Module::Storage,
-        //     Box::new(StorageConfigManger::new(
-        //         self.tablet_factory.as_ref().unwrap().clone(),
-        //         self.config.storage.block_cache.shared,
-        //         ttl_scheduler,
-        //         flow_controller,
-        //         storage.get_scheduler(),
-        //         storage.get_concurrency_manager(),
-        //     )),
-        // );
 
         let (resolver, state) = resolve::new_resolver(
             self.pd_client.clone(),

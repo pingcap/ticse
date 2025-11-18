@@ -23,8 +23,8 @@ pub struct GcConfig {
     /// can enable it by force.
     pub compaction_filter_skip_version_check: bool,
 
-    // only following 2 fields are used in next-gne.
-    // But these two fields are deprecated in kvenigne already.
+    // The next-gen implementation only uses the following 2 fields.
+    // However, these fields are deprecated in the kvenigne codebase.
     pub enable_safe_point_v2: bool,
     pub disable_safe_point_fallback_v1: bool,
 }
