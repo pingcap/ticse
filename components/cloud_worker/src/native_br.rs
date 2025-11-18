@@ -1257,11 +1257,12 @@ pub mod v1x {
         collections::HashMap,
         fmt::{Debug, Display},
         marker::PhantomData,
+        ops::Add,
         path::Path,
         sync::Arc,
     };
 
-    use chrono::{DateTime, NaiveDateTime, Utc};
+    use chrono::{DateTime, DurationRound, NaiveDateTime, Utc};
     use futures::{stream::FuturesUnordered, TryStreamExt};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
@@ -2363,11 +2364,17 @@ pub mod v1x {
         let req: GetBackupRequest = ctx.query_params()?;
         let GetBackupQuery::ForPointInTimeRestore { point_in_time } = req.query;
 
+        // When querying a backup contains "15:01:02:600", we need a backup newer than
+        // "150103.meta".
+        let next_second = point_in_time
+            .add(chrono::Duration::milliseconds(500))
+            .duration_round(chrono::Duration::seconds(1))
+            .unwrap();
         let s3 = ctx.br.overriden_storage(&req.s3_override);
         let (backups, _) = get_all_incremental_backups(
             &s3,
-            &point_in_time.date_naive(),
-            Some(&point_in_time.time()),
+            &next_second.date_naive(),
+            Some(&next_second.time()),
             1,
         )
         .await?;
