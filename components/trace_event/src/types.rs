@@ -1,10 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    fmt::Formatter,
-    sync::{Arc, LazyLock},
-    time::SystemTime,
-};
+use std::{sync::Arc, time::SystemTime};
 
 use bitflags::bitflags;
 use slog::{Record, Serializer, Value};
@@ -26,8 +22,9 @@ pub struct TraceContext {
 
 impl TraceContext {
     /// Creates a `TraceContext` from fields from protobuf.
-    /// An empty `trace_id` is considered as not set. In this case, `control_flags` will also be
-    /// considered not set, and will be set to default regardless of the given value.
+    /// An empty `trace_id` is considered as not set. In this case,
+    /// `control_flags` will also be considered not set, and will be set to
+    /// default regardless of the given value.
     pub fn from_proto(trace_id: &[u8], control_flags: u64) -> TraceContext {
         if !trace_id.is_empty() {
             TraceContext {
@@ -47,14 +44,14 @@ impl TraceContext {
         self.control_flags
     }
 
-    /// Checks if the trace context contains the flag indicating that it needs to be
-    /// output immediately.
+    /// Checks if the trace context contains the flag indicating that it needs
+    /// to be output immediately.
     pub fn immediate_log_enabled(&self) -> bool {
         self.control_flags.contains(ControlFlags::IMMEDIATE_LOG)
     }
 
-    /// Checks if the trace context contains the flag that indicates the event needs to
-    /// be recorded.
+    /// Checks if the trace context contains the flag that indicates the event
+    /// needs to be recorded.
     pub fn category_enabled(&self, category: Category) -> bool {
         self.control_flags.contains(category.flag_bit())
     }
@@ -72,7 +69,7 @@ impl Value for TraceId {
 }
 
 /// Represents the category of an event.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     ReqResp,
     WriteDetails,
@@ -90,28 +87,113 @@ impl Category {
     }
 }
 
+// Represents a value of an event field. Avoids unnecessarily evaluating strings
+// for some simple types when it doesn't need to be logged.
+#[derive(Debug, Clone)]
+pub enum EventFieldValue {
+    U64(u64),
+    U32(u32),
+    USize(usize),
+    Bool(bool),
+    String(String),
+    None,
+}
+
+pub trait AsEventFieldValue {
+    fn as_event_field_value(self) -> EventFieldValue;
+}
+
+impl AsEventFieldValue for u64 {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::U64(self)
+    }
+}
+
+impl AsEventFieldValue for u32 {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::U32(self)
+    }
+}
+
+impl AsEventFieldValue for usize {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::USize(self)
+    }
+}
+
+impl AsEventFieldValue for bool {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::Bool(self)
+    }
+}
+
+impl AsEventFieldValue for &str {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::String(self.to_string())
+    }
+}
+
+impl AsEventFieldValue for &String {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::String(self.clone())
+    }
+}
+
+impl AsEventFieldValue for log_wrappers::Value<'_> {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::String(format!("{}", self))
+    }
+}
+
+impl<T: AsEventFieldValue> AsEventFieldValue for Option<T> {
+    fn as_event_field_value(self) -> EventFieldValue {
+        match self {
+            Some(v) => v.as_event_field_value(),
+            None => EventFieldValue::None,
+        }
+    }
+}
+
+// Handle nested references.
+impl<T: AsEventFieldValue + Copy> AsEventFieldValue for &T {
+    fn as_event_field_value(self) -> EventFieldValue {
+        (*self).as_event_field_value()
+    }
+}
+
+impl std::fmt::Display for EventFieldValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EventFieldValue::U64(v) => write!(f, "{}", v),
+            EventFieldValue::U32(v) => write!(f, "{}", v),
+            EventFieldValue::USize(v) => write!(f, "{}", v),
+            EventFieldValue::Bool(v) => write!(f, "{}", v),
+            EventFieldValue::String(v) => write!(f, "{}", v),
+            EventFieldValue::None => write!(f, "None"),
+        }
+    }
+}
+
 /// Represents a log field in an event. Lazy-evaluation is allowed.
 #[derive(Clone)]
 pub struct EventField {
     name: &'static str,
-    value: Arc<LazyLock<String, Box<dyn FnOnce() -> String>>>,
+    value: EventFieldValue,
 }
 
 impl EventField {
-    /// Create an `EventField` with the given name and a closure generating the string for the value.
-    /// The closure will be evaluated lazily when the value string is needed.
-    pub fn new(name: &'static str, value_fn: impl FnOnce() -> String + 'static) -> Self {
+    /// Create an `EventField` with the given name and value.
+    pub fn new(name: &'static str, value: impl AsEventFieldValue) -> Self {
         EventField {
             name,
-            value: Arc::new(LazyLock::new(Box::new(value_fn))),
+            value: value.as_event_field_value(),
         }
     }
 
-    /// Create an `EventField` with the given name and value in string.
-    pub fn new_with_string(name: &'static str, value: String) -> Self {
+    pub fn new_with_owned_string(name: &'static str, value: String) -> Self {
         EventField {
             name,
-            value: Arc::new(LazyLock::new(Box::new(|| value))),
+            value: EventFieldValue::String(value),
         }
     }
 
@@ -119,22 +201,22 @@ impl EventField {
         self.name
     }
 
-    pub fn value_string(&self) -> &String {
+    pub fn value(&self) -> &EventFieldValue {
         &self.value
     }
 }
 
 impl std::fmt::Debug for EventField {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EventField")
             .field("name", &self.name)
-            .field("value", &self.value_string())
+            .field("value", &self.value)
             .finish()
     }
 }
 
 impl std::fmt::Display for EventField {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(self, f)
     }
 }

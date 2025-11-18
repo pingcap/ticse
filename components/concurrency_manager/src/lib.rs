@@ -308,7 +308,7 @@ impl ConcurrencyManager {
                 "ConcurrencyManager::update_max_ts successful";
                 "new_ts" => ?new_ts,
                 "old_max_ts" => ?old_max_ts,
-                "source" => error_source
+                "source" => format!("{}", error_source)
             );
         }
 

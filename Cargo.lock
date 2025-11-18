@@ -10607,6 +10607,7 @@ dependencies = [
  "byteorder",
  "hex 0.4.3",
  "lazy_static",
+ "log_wrappers",
  "parking_lot 0.12.5",
  "slog",
 ]
@@ -10789,6 +10790,7 @@ dependencies = [
  "thiserror",
  "tikv_alloc",
  "tikv_util",
+ "trace_event",
 ]
 
 [[package]]

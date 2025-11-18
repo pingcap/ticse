@@ -859,14 +859,14 @@ fn async_commit_timestamps(
         let mut min_commit_ts = cmp::max(lock.min_commit_ts, min_commit_ts);
         tikv_util::txn_debug!(
             trace_event::types::Category::WriteDetails,
-            "async_commit_timestamps: key: {:?}, start_ts: {:?}, for_update_ts: {:?}, max_commit_ts: {:?}, max_ts: {:?}, lock.min_commit_ts: {:?}, calculated min_commit_ts: {:?}",
-            key,
-            start_ts,
-            for_update_ts,
-            max_commit_ts,
-            max_ts,
-            lock.min_commit_ts,
-            min_commit_ts
+            "async_commit_timestamps";
+            "key" => %key,
+            "start_ts" => start_ts,
+            "for_update_ts" => for_update_ts,
+            "max_commit_ts" => max_commit_ts,
+            "max_ts" => max_ts,
+            "lock.min_commit_ts" => lock.min_commit_ts,
+            "min_commit_t" => min_commit_ts
         );
 
         let mut reject_by_backup_ts = false;

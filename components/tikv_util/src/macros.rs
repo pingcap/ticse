@@ -173,13 +173,10 @@ macro_rules! impl_display_as_debug {
 ///
 /// Otherwise logs go to DEBUG level and may be filtered out.
 ///
-/// This macro supports both slog-style structured logging and standard format
-/// strings:
+/// This macro supports only slog-style structured logging.
 ///
 /// slog style: txn_debug!(trace_event::types::Category::ReqResp, "message";
-/// "key1" => value1, "key2" => ?value2) standard style:
-/// txn_debug!(trace_event::types::Category::WriteDetails, "message: {},
-/// key2: {:?}", value1, value2)
+/// "key1" => value1, "key2" => ?value2)
 #[macro_export]
 macro_rules! txn_debug {
     // slog-style: category, message; key-value pairs
@@ -189,27 +186,43 @@ macro_rules! txn_debug {
             let __control_flags = __trace_ctx.control_flags();
             if __trace_ctx.category_enabled($category) {
                 if __trace_ctx.immediate_log_enabled() || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
-                    info!($msg; "trace_id" => __trace_ctx.trace_id, $($args)*);
+                    info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
                 } else {
-                    debug!($msg; "trace_id" => __trace_ctx.trace_id, $($args)*);
+                    debug!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
+                }
+                if __trace_ctx.category_enabled($category) {
+                    let mut __events = Vec::with_capacity(txn_debug!(imp_count_fields $($args)*,));
+                    txn_debug!(imp_push_events __events; $($args)*,);
+                    if let Some(__r) = trace_event::flight_recorder::get_global_flight_recorder() {
+                        __r.record(trace_event::types::Event {
+                            category: $category,
+                            name: $msg,
+                            trace_ctx: __trace_ctx,
+                            time: std::time::SystemTime::now(),
+                            fields: __events,
+                        });
+                    }
                 }
             }
         }
     };
-    // Standard format string style: category, message with format args
-    ($category:expr, $($arg:tt)+) => {
-        {
-            let __trace_ctx = tracker::get_tls_trace_ctx();
-            let __control_flags = __trace_ctx.control_flags();
-            if __trace_ctx.category_enabled($category) {
-                if __trace_ctx.immediate_log_enabled() || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
-                    log::info!($($arg)+);
-                } else {
-                    log::debug!($($arg)+);
-                }
-            }
-        }
+
+    // Recursively calculate the number of fields.
+    (imp_count_fields $($ctl:ident)? $name:expr => $(?)? $(%)? $value:expr, $($rem:tt)*) => {
+        1 + txn_debug!(imp_count_fields $($rem)*)
     };
+    (imp_count_fields $(,)?) => { 0 };
+
+    // Recursively make EventField out from the fields.
+    (imp_push_events $events:ident; $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
+        $events.push(trace_event::types::EventField::new($name, &($value)));
+        txn_debug!(imp_push_events $events; $($rem)*);
+    };
+    (imp_push_events $events:ident; $name:expr => ?$value:expr, $($rem:tt)*) => {
+        $events.push(trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)));
+        txn_debug!(imp_push_events $events; $($rem)*);
+    };
+    (imp_push_events $events:ident; $(,)?) => {}
 }
 
 /// Macro to consume Arc runtimes and call shutdown_background() if the Arc
@@ -229,6 +242,12 @@ macro_rules! shutdown_runtimes {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+
+    use trace_event::{
+        flight_recorder::{get_global_flight_recorder, set_global_flight_recorder},
+        types::{Category, ControlFlags, TraceContext, TraceId},
+    };
+
     #[test]
     fn test_box_error() {
         let file_name = file!();
@@ -254,5 +273,52 @@ mod tests {
             panic!("first panic");
         });
         res.unwrap_err();
+    }
+
+    #[test]
+    fn test_txn_debug_recording_events() {
+        tracker::set_tls_trace_ctx(TraceContext::from_proto(
+            b"id1",
+            ControlFlags::ENABLE_CATEGORY_REQ_RESP.bits(),
+        ));
+
+        set_global_flight_recorder(10);
+        txn_debug!(Category::ReqResp, "test event";
+            "k1" => 1u64,
+            "k2" => "v2",
+            "k3" => ?vec![1, 2, 3]
+        );
+
+        let mut collected_event = None;
+        get_global_flight_recorder()
+            .unwrap()
+            .for_each_event_by_trace_id(&Some(TraceId::from(b"id1".as_slice())), |e| {
+                collected_event = Some(e.clone());
+            });
+        let collected_event = collected_event.unwrap();
+        assert_eq!(
+            collected_event
+                .trace_ctx
+                .trace_id
+                .as_ref()
+                .unwrap()
+                .0
+                .as_ref(),
+            b"id1"
+        );
+        assert_eq!(
+            collected_event.trace_ctx.control_flags,
+            ControlFlags::ENABLE_CATEGORY_REQ_RESP
+        );
+        assert_eq!(collected_event.category, Category::ReqResp);
+        assert_eq!(collected_event.name, "test event");
+
+        assert_eq!(collected_event.fields.len(), 3);
+        assert_eq!(collected_event.fields[0].name(), "k1");
+        assert_eq!(collected_event.fields[0].value().to_string(), "1");
+        assert_eq!(collected_event.fields[1].name(), "k2");
+        assert_eq!(collected_event.fields[1].value().to_string(), "v2");
+        assert_eq!(collected_event.fields[2].name(), "k3");
+        assert_eq!(collected_event.fields[2].value().to_string(), "[1, 2, 3]");
     }
 }

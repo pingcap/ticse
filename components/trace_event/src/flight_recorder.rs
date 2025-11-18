@@ -54,18 +54,22 @@ impl FlightRecorder {
     }
 
     pub fn record(&self, event: Event) {
-        // If necessary:
-        // if event.trace_id.needs_recording(event.category).unwrap_or(true) {
-        self.buffer.push(event);
+        if event.needs_recording() {
+            self.buffer.push(event);
+        }
     }
 
     pub fn for_each_event(&self, f: impl FnMut(&Event)) {
         self.buffer.for_each(f);
     }
 
-    pub fn for_each_event_by_trace_id(&self, trace_id: &TraceContext, mut f: impl FnMut(&Event)) {
+    pub fn for_each_event_by_trace_id(
+        &self,
+        trace_id: &Option<TraceId>,
+        mut f: impl FnMut(&Event),
+    ) {
         self.buffer.for_each(|e| {
-            if e.trace_ctx.trace_id == trace_id.trace_id {
+            if e.trace_ctx.trace_id == *trace_id {
                 f(e);
             }
         });
@@ -182,13 +186,13 @@ mod tests {
     fn test_flight_recorder() {
         let r = FlightRecorder::new(5);
         // The actual format is still TBD. This only satisfies the test temporarily.
-        let make_id = |version: u8, ts: u64, rnd: u64| {
+        let make_ctx = |version: u8, ts: u64, rnd: u64| {
             let mut buffer = vec![];
             buffer.push(version);
             buffer.resize(buffer.len() + 16, 0);
             BigEndian::write_u64(&mut buffer[1..9], ts);
             BigEndian::write_u64(&mut buffer[9..17], rnd);
-            TraceContext::from_proto(&buffer, 0)
+            TraceContext::from_proto(&buffer, ControlFlags::default().bits())
         };
 
         let make_event = |trace_ctx, category, name| Event {
@@ -215,17 +219,17 @@ mod tests {
             res
         };
 
-        let count_by_trace_id = |trace_id: &TraceContext| {
+        let count_by_trace_id = |trace_ctx: &TraceContext| {
             let mut count = 0;
-            r.for_each_event_by_trace_id(trace_id, |_e| count += 1);
+            r.for_each_event_by_trace_id(&trace_ctx.trace_id, |_e| count += 1);
             count
         };
 
         assert!(collect_rnds().is_empty());
-        assert_eq!(count_by_trace_id(&make_id(1, 100, 1000)), 0);
+        assert_eq!(count_by_trace_id(&make_ctx(1, 100, 1000)), 0);
 
         r.record(make_event(
-            make_id(1, 100, 1000),
+            make_ctx(1, 100, 1000),
             Category::ReqResp,
             "event1",
         ));
@@ -233,7 +237,7 @@ mod tests {
         assert_eq!(collect_names(), vec!["event1"]);
 
         r.record(make_event(
-            make_id(1, 200, 1001),
+            make_ctx(1, 200, 1001),
             Category::ReqResp,
             "event2",
         ));
@@ -241,20 +245,20 @@ mod tests {
         assert_eq!(collect_names(), vec!["event1", "event2"]);
 
         r.record(make_event(
-            make_id(1, 100, 1000),
+            make_ctx(1, 100, 1000),
             Category::ReqResp,
             "event3",
         ));
         assert_eq!(collect_rnds(), vec![1000, 1001, 1000]);
         assert_eq!(collect_names(), vec!["event1", "event2", "event3"]);
 
-        assert_eq!(count_by_trace_id(&make_id(1, 100, 1000)), 2);
-        assert_eq!(count_by_trace_id(&make_id(1, 200, 1001)), 1);
-        assert_eq!(count_by_trace_id(&make_id(1, 100, 1002)), 0);
+        assert_eq!(count_by_trace_id(&make_ctx(1, 100, 1000)), 2);
+        assert_eq!(count_by_trace_id(&make_ctx(1, 200, 1001)), 1);
+        assert_eq!(count_by_trace_id(&make_ctx(1, 100, 1002)), 0);
 
         for i in 0..4 {
             r.record(make_event(
-                make_id(1, 300, 1002 + i as u64),
+                make_ctx(1, 300, 1002 + i as u64),
                 Category::ReqResp,
                 "event4",
             ));
