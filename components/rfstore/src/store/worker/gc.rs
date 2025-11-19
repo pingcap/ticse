@@ -106,11 +106,12 @@ impl Runnable for GcRunner {
         }
 
         if let Err(err) = self.gc_kv_files() {
-            LOCAL_FILE_GC_ERRORS.inc();
+            LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
             error!("local file gc kv files failed {:?}", err);
             fail_point!("gc_kv_files_failed", |_| {});
         }
         if let Err(err) = self.gc_importer_files() {
+            LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
             error!("local file gc importer files failed {:?}", err);
             fail_point!("gc_importer_files_failed", |_| {});
         }
@@ -318,6 +319,7 @@ impl GcRunner {
                 {
                     // NotFound errors are benign race conditions, continue processing other files.
                     let file_id = kvengine::parse_file_id_from_path(path);
+                    LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
                     info!(
                         "file not found, may have been deleted by another thread";
                         "path" => ?path,
@@ -490,6 +492,7 @@ impl GcRunner {
 
         if let Err(sst_importer::Error::Io(ref io_err)) = self.importer.delete(sst_meta) {
             if io_err.kind() == std::io::ErrorKind::NotFound {
+                LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
                 info!(
                     "file not found during deletion, may have been deleted by another thread";
                     "path" => ?path
@@ -539,6 +542,7 @@ impl GcRunner {
                 {
                     // NotFound errors are benign race conditions, continue processing other files.
                     let file_id = kvengine::parse_file_id_from_path(path);
+                    LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
                     info!(
                         "file not found during removal, may have been deleted by another thread";
                         "path" => ?path,
