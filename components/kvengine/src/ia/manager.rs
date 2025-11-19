@@ -877,7 +877,7 @@ pub mod tests {
 
     impl IaFileTester {
         pub fn default() -> Self {
-            Self::new(1024 * 1024, 10 * 1024 * 1024, 64)
+            Self::new(1024 * 1024, 10 * 1024 * 1024, 1024 * 1024)
         }
 
         pub fn new(mem_capacity: usize, disk_capacity: usize, segment_size: usize) -> Self {
@@ -890,9 +890,9 @@ pub mod tests {
             std::fs::create_dir_all(&local_path).unwrap();
 
             let ia_cap = IaCapacity::MemoryAndDiskCap(
-                ReadableSize::kb(mem_capacity as u64).into(),
+                ReadableSize(mem_capacity as u64).into(),
                 vec![local_path],
-                ReadableSize::kb(disk_capacity as u64).into(),
+                ReadableSize(disk_capacity as u64).into(),
             );
             let options = IaManagerOptionsBuilder::default()
                 .capacity(ia_cap)
