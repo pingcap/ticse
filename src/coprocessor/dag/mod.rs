@@ -140,6 +140,10 @@ where
         let check_can_be_cached = store.is_check_has_newer_ts_data();
         Ok(Self::Storage::new(store, check_can_be_cached))
     }
+
+    fn get_original_region_id(&self) -> Option<u64> {
+        self.store_accessor.get_original_region_id()
+    }
 }
 
 pub struct BatchDagHandler {

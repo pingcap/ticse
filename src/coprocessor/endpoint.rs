@@ -1704,12 +1704,17 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             return Err(Self::err("unexpected snapshot"));
         }
 
+        tikv_util::set_current_region(region.get_id());
         Ok(CloudStore::new(
             snapshot,
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
         ))
+    }
+
+    fn get_original_region_id(&self) -> Option<u64> {
+        Some(self.req_ctx.context.get_region_id())
     }
 }
 

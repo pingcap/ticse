@@ -148,6 +148,10 @@ pub trait RegionStorageAccessor: Sync + Send + Clone {
         region: &Region,
         key_ranges: &[KeyRange],
     ) -> Result<Self::Storage>;
+    /// Get the original cop-task region id.
+    fn get_original_region_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// StubAccessor is only a placeholder that does not provide any real

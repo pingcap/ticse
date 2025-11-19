@@ -802,6 +802,9 @@ where
                 return task;
             }
         }
+        if let Some(index_region_id) = self.accessor.get_original_region_id() {
+            tikv_util::set_current_region(index_region_id);
+        }
         None
     }
 
