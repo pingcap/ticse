@@ -1,13 +1,13 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod inplace;
 mod l0;
 mod l0_merge;
-mod inplace;
 mod merge_utils;
 
+pub use inplace::*;
 pub use l0::*;
 pub use l0_merge::*;
-pub use inplace::*;
 
 #[cfg(test)]
 mod l0_test;

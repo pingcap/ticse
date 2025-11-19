@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use clara_fts::MergedFileFromDirectory;
 
+use super::merge_utils::{merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping};
 use crate::table::fts::{
     dedicated_file::{
         DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
@@ -21,7 +22,6 @@ use crate::table::fts::{
     },
     IntPk, PackedFileLpPkIterator, PkType,
 };
-use super::merge_utils::{merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping};
 
 /// Options for merging FTS PackedFiles.
 pub struct PackedFileMergeOpt {
@@ -491,14 +491,14 @@ fn write_lp_to_packed<W: std::io::Write>(
         }
     }
 
-        let indexes = lps
-            .iter()
-            .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
-            .collect::<Result<Vec<_>>>()?;
-        let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
-        let bytes = dir.merge_files_to_buffer()?;
-        builder.set_tantivy_index(bytes.as_ref())?;
-        builder.finish_lp()?;
+    let indexes = lps
+        .iter()
+        .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+        .collect::<Result<Vec<_>>>()?;
+    let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
+    let bytes = dir.merge_files_to_buffer()?;
+    builder.set_tantivy_index(bytes.as_ref())?;
+    builder.finish_lp()?;
     Ok(())
 }
 

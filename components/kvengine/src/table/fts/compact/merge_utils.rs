@@ -84,8 +84,7 @@ pub(crate) fn merge_tantivy_indexes(
     let target_schema = indexes[0].schema();
     let target_settings = indexes[0].settings().clone();
 
-    let merged_index =
-        tantivy::Index::create(dir, target_schema.clone(), target_settings.clone())?;
+    let merged_index = tantivy::Index::create(dir, target_schema.clone(), target_settings.clone())?;
     let merged_segment = merged_index.new_segment();
     let merger = tantivy::indexer::IndexMerger::open_with_custom_alive_set(
         merged_index.schema(),
