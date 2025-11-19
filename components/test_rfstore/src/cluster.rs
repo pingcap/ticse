@@ -171,7 +171,7 @@ impl<T: Simulator> Cluster<T> {
         sim: Arc<RwLock<T>>,
         pd_client: Arc<TestPdClient>,
     ) -> Cluster<T> {
-        let mut cfg = Config::new(TikvConfig::default(), true);
+        let mut cfg: Config = Config::new(TikvConfig::default(), true);
         let cfg_path = cfg.tikv.cfg_path;
         cfg.tikv = new_test_config(cfg.cfg_dir.as_ref().unwrap().path(), id, count, 1.0);
         cfg.tikv.cfg_path = cfg_path;
@@ -352,6 +352,17 @@ impl<T: Simulator> Cluster<T> {
         let engines = self.engines[&node_id].clone();
         // let key_mgr = self.key_managers_map[&node_id].clone();
 
+        // copy coprocessor config to workaround borrow-checker.
+        let copr_cfg = self.cfg.coprocessor.clone();
+        self.cfg
+            .raft_store
+            .validate(
+                copr_cfg.region_split_size,
+                copr_cfg.region_split_keys,
+                copr_cfg.enable_region_bucket,
+                copr_cfg.region_bucket_size,
+            )
+            .unwrap();
         // Initialize raftstore channels.
         let conf = Arc::new(VersionTrack::new(self.cfg.raft_store.clone()));
         let system = RaftBatchSystem::new(&engines, conf);
