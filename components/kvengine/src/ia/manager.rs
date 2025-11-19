@@ -877,7 +877,7 @@ pub mod tests {
 
     impl IaFileTester {
         pub fn default() -> Self {
-            Self::new(1024 * 1024, 10 * 1024 * 1024, 1 * 1024 * 1024)
+            Self::new(1024 * 1024, 10 * 1024 * 1024, 1024 * 1024)
         }
 
         pub fn new(mem_capacity: usize, disk_capacity: usize, segment_size: usize) -> Self {
