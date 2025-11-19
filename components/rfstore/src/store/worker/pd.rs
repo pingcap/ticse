@@ -1256,6 +1256,7 @@ impl PdRunner {
 
         stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
 
+        // TODO: move it out of pd-worker, making the space checking individual.
         let (capacity, used_size, available) = if store_info.is_some() {
             match collect_engine_size(store_info.as_ref()) {
                 Some((capacity, used_size, available)) => (capacity, used_size, available),
@@ -1325,6 +1326,8 @@ impl PdRunner {
             .set(used_size as i64);
 
         if let Some(store_info) = store_info {
+            // Update the avalable size for kvengine.
+            store_info.kv_engine.set_available_space(available);
             // Update the timestap for reporting heratbeat.
             // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
             // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
