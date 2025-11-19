@@ -1694,10 +1694,11 @@ fn get_micro_timestamp(time: &DateTime, tz: &Tz) -> Result<i64> {
             };
 
             // year, month, day, hour, minute and second is enough
-            let time_with_tz = chrono::Utc
-                .ymd(year, month, day)
-                .and_hms(hour, minute, second)
-                .with_timezone(&chrono_tz);
+            let dt = match chrono::Utc.with_ymd_and_hms(year, month, day, hour, minute, second) {
+                chrono::LocalResult::Single(v) => v,
+                _ => return Ok(0),
+            };
+            let time_with_tz = dt.with_timezone(&chrono_tz);
             match find_zone_transition(time_with_tz) {
                 Ok(val) => return Ok(val.naive_utc().timestamp_micros()),
                 Err(err) => return Err(err),
