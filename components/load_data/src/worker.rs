@@ -1546,28 +1546,6 @@ impl BuildingWorker {
         Ok(())
     }
 
-    fn get_region_with_retry(&self, key: &[u8]) -> Result<metapb::Region> {
-        let mut retry = 0;
-        loop {
-            match self.ctx.pd.get_region(key) {
-                Ok(region) => {
-                    return Ok(region)
-                }
-                Err(err) => {
-                    warn!(
-                        "{} worker-{} failed to get region for {:?}, error {:?}",
-                        self.task_ctx.task_id, self.worker_id, key, err
-                    );
-                    retry += 1;
-                    if retry > 60 {
-                        return Err(Error::PdError(err));
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-        }
-    }
-
     fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
         info!(
             "{} worker-{} start split, keys {:?}",
@@ -1579,7 +1557,10 @@ impl BuildingWorker {
         loop {
             let mut unprocessed_keys = Vec::with_capacity(split_keys.len());
             for split_key in &split_keys {
-                let region = self.get_region_with_retry(split_key)?;
+                let region = self
+                    .ctx
+                    .pd
+                    .get_region_with_retry(split_key, Duration::from_secs(60))?;
                 let start_key = region.get_start_key();
                 if start_key == split_key {
                     new_regions_id.push(region.get_id());
