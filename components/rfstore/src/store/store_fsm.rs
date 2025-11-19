@@ -296,8 +296,9 @@ impl RaftBatchSystem {
         Ok(())
     }
 
-    pub fn get_rfstore_config_manager(&self) -> RfstoreConfigManager {
-        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.clone().unwrap())
+    pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
+        assert!(self.io_sender.is_some());
+        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.take().unwrap())
     }
 
     pub fn shutdown(&mut self) {

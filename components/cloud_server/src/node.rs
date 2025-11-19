@@ -213,8 +213,8 @@ impl Node {
         self.system.router()
     }
 
-    pub fn get_raft_batch_system(&self) -> &RaftBatchSystem {
-        &self.system
+    pub fn mut_raft_batch_system(&mut self) -> &mut RaftBatchSystem {
+        &mut self.system
     }
 
     // check store, return store id for the engine.

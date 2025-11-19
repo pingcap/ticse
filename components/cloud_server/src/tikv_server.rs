@@ -974,7 +974,7 @@ impl TikvServer {
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
         // RfstoreConfigManager is only available after node started.
-        let rfstore_cfg_manager = node.get_raft_batch_system().get_rfstore_config_manager();
+        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
         cfg_controller.register(
             tikv::config::Module::Raftstore,
             Box::new(rfstore_cfg_manager),
