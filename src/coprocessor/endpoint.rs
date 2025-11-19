@@ -210,14 +210,6 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
-    //
-    pub fn set_region_info_accessor_for_test(
-        &mut self,
-        region_info_accessor: Option<RegionInfoAccessor>,
-    ) {
-        self.region_info_accessor = region_info_accessor;
-    }
-
     pub fn set_remote_url(
         &mut self,
         remote_worker_url: String,
