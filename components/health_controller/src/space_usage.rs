@@ -1,15 +1,24 @@
-use std::cmp;
+use std::{
+    cmp,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use tikv_util::{error, sys::disk, time::Duration};
 
 /// Collecting storage stats.
-/// Uses a larger interval for it to reduce frequently accessing statistics on
-/// engines.
-#[cfg(not(any(test, feature = "testexport")))]
-pub const DEFAULT_STORAGE_STATS_INTERVAL: Duration = Duration::from_secs(30);
-// Use a smaller interval to update metrics in test cases.
-#[cfg(any(test, feature = "testexport"))]
-pub const DEFAULT_STORAGE_STATS_INTERVAL: Duration = Duration::from_millis(100);
+/// Uses the same interval of reporing store heartbeat for it to reduce
+/// frequently accessing statistics on engines.
+static DEFAULT_STORAGE_STATS_INTERVAL: AtomicU64 =
+    AtomicU64::new(Duration::from_secs(10).as_millis() as u64);
+
+// Only for tests.
+pub fn reset_update_storage_stats_interval(duration: Duration) {
+    DEFAULT_STORAGE_STATS_INTERVAL.store(duration.as_millis() as u64, Ordering::Relaxed);
+}
+
+pub fn get_update_storage_stats_interval() -> Duration {
+    Duration::from_millis(DEFAULT_STORAGE_STATS_INTERVAL.load(Ordering::Relaxed))
+}
 
 fn calculate_disk_usage(a: disk::DiskUsage, b: disk::DiskUsage) -> disk::DiskUsage {
     match (a, b) {

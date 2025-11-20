@@ -23,7 +23,7 @@ use concurrency_manager::ConcurrencyManager;
 use engine_traits::MiscExt;
 use fail::fail_point;
 use health_controller::{
-    space_usage::{DiskUsageChecker, DEFAULT_STORAGE_STATS_INTERVAL},
+    space_usage::{get_update_storage_stats_interval, DiskUsageChecker},
     types::InspectFactor,
     HealthController,
 };
@@ -476,7 +476,7 @@ impl RaftBatchSystem {
         );
         let router = self.router.clone();
         bg_worker
-            .spawn_interval_task(DEFAULT_STORAGE_STATS_INTERVAL, move || {
+            .spawn_interval_task(get_update_storage_stats_interval(), move || {
                 let kv_size = engines.kv.get_engine_used_size().expect("kvengine");
                 let raft_size = engines
                     .raft
