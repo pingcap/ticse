@@ -197,6 +197,7 @@ codec = { workspace = true }
 concurrency_manager = { workspace = true }
 criterion = "0.3"
 criterion-cpu-time = "0.1"
+cse-ctl = { path = "../cmd/cse-ctl" }
 engine_rocks = { workspace = true }
 engine_test = { workspace = true }
 engine_traits = { workspace = true }

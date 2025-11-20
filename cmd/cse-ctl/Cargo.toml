@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[lib]
+name = "cse_ctl"
+path = "src/lib.rs"
+
 [dependencies]
 api_version = { workspace = true }
 async-trait = "0.1"
@@ -12,6 +16,7 @@ chrono = "0.4"
 clap = { version = "3.2", features = ["derive"] }
 cloud_encryption = { workspace = true }
 engine_traits = { workspace = true }
+fail = "0.5"
 farmhash = "1.1.5"
 futures = "0.3"
 hex = "0.4"

@@ -235,7 +235,7 @@ impl DfsGcConfig {
 }
 
 #[derive(Clone)]
-struct GcWorker {
+pub struct GcWorker {
     pd: Arc<RpcClient>,
     s3fs: S3Fs,
     progress_file_path: PathBuf,
@@ -294,7 +294,7 @@ impl S3Object {
 }
 
 impl GcWorker {
-    fn new(
+    pub fn new(
         pd: Arc<RpcClient>,
         s3fs: S3Fs,
         progress_file_path: PathBuf,
@@ -313,48 +313,65 @@ impl GcWorker {
         }
     }
 
-    fn collect_valid_files(&mut self) -> Result<()> {
-        let all_stores = get_all_stores_except_tiflash(self.pd.as_ref())?;
+    pub fn collect_valid_files(&mut self) -> Result<()> {
         let start_time = Instant::now();
-        let stores_len = all_stores.len();
-        let (tx, rx) = std::sync::mpsc::sync_channel(stores_len);
-        for store in all_stores {
-            let tx = tx.clone();
-            let security_mgr = self.pd.get_security_mgr().clone();
-            self.s3fs.get_runtime().spawn(async move {
-                // Send failed when receive error from following `rx.recv()` and close the
-                // channel. So it can be ignored.
-                let _ = tx.send(Self::get_store_files(store, security_mgr).await);
-            });
-        }
         let mut valid_files = HashSet::default();
-        for _ in 0..stores_len {
-            let store_files_ids = rx.recv().unwrap()?;
-            for (_, region_file_ids) in store_files_ids {
-                valid_files.extend(region_file_ids.into_iter());
+        let mut known_store_ids = HashSet::new();
+
+        // Loop to handle stores added during collection (scale-out scenario).
+        // This prevents data loss when new stores are added between getting the store
+        // list and collecting files. See issue #3444.
+        loop {
+            let all_stores = get_all_stores_except_tiflash(self.pd.as_ref())?;
+            let new_stores: Vec<_> = all_stores
+                .into_iter()
+                .filter(|store| known_store_ids.insert(store.id))
+                .collect();
+
+            if new_stores.is_empty() {
+                break;
             }
+
+            info!(
+                "collecting files from {} new stores (total {} stores known)",
+                new_stores.len(),
+                known_store_ids.len()
+            );
+
+            let stores_len = new_stores.len();
+            let (tx, rx) = std::sync::mpsc::sync_channel(stores_len);
+            for store in new_stores {
+                let tx = tx.clone();
+                let security_mgr = self.pd.get_security_mgr().clone();
+                self.s3fs.get_runtime().spawn(async move {
+                    let _ = tx.send(Self::get_store_files(store, security_mgr).await);
+                });
+            }
+
+            for _ in 0..stores_len {
+                let store_files_ids = rx.recv().unwrap()?;
+                for (_, region_file_ids) in store_files_ids {
+                    valid_files.extend(region_file_ids.into_iter());
+                }
+            }
+
+            fail::fail_point!("dfsgc_collect_valid_files_after_round");
         }
+
         let elapsed = start_time.elapsed();
         info!(
-            "collect {} valid files from {} stores in {:?}",
+            "collected {} valid files from {} stores in {:?}",
             valid_files.len(),
-            stores_len,
+            known_store_ids.len(),
             elapsed
         );
-        // If all peers of a region are moved during the collection, it is possible that
-        // some files are not collected, cause data lost.
-        // As it takes time to move peer, we concurrently collect the store files to
-        // make the the collection faster and assume it takes at least 30s to
-        // move all peers.
-        if elapsed >= Duration::from_secs(30) {
-            return Err(box_err!(
-                "duration of collect_valid_files exceed 30s: elapsed {:?}",
-                elapsed
-            ));
-        }
 
         self.valid_files = Arc::new(valid_files);
         Ok(())
+    }
+
+    pub fn get_valid_files(&self) -> Arc<HashSet<u64>> {
+        self.valid_files.clone()
     }
 
     async fn get_store_files(
