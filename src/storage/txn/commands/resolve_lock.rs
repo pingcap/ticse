@@ -113,6 +113,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                     "for_update_ts" => current_lock.for_update_ts,
                     "use_async_commit" => current_lock.use_async_commit,
                     "min_commit_ts" => current_lock.min_commit_ts,
+                    "request_source" => %ctx.get_request_source(),
                 );
                 cleanup(
                     &mut txn,
@@ -136,6 +137,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                     "for_update_ts" => current_lock.for_update_ts,
                     "use_async_commit" => current_lock.use_async_commit,
                     "min_commit_ts" => current_lock.min_commit_ts,
+                    "request_source" => %ctx.get_request_source(),
                 );
                 match commit(&mut txn, &mut reader, current_key.clone(), commit_ts).await {
                     Ok(res) => {
