@@ -236,8 +236,7 @@ impl WorkerPod {
         finished_task_expire_sec: i64,
         idle_task_expire_sec: i64,
     ) {
-        if self.started_at == 0 || (now_timestamp - self.started_at < pod_warm_up_sec)
-        {
+        if self.started_at == 0 || (now_timestamp - self.started_at < pod_warm_up_sec) {
             return;
         }
 
@@ -1095,7 +1094,14 @@ mod tests {
         task_states.canceled = true;
         worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.init(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 50, 150, 50, 300);
+        worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 100,
+            50,
+            150,
+            50,
+            300,
+        );
         assert!(worker_pod.canceled);
         assert!(!worker_pod.cleanup);
         worker_pod.update_task_states(Some(vec![task_states]), now_ts + 260, 50, 150, 50, 300);
@@ -1108,7 +1114,14 @@ mod tests {
         task_states.canceled = true;
         worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.init(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 120, 50, 200, 100, 300);
+        worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 120,
+            50,
+            200,
+            100,
+            300,
+        );
         // worker pod is not canceled if task finished duration not exceed expire time.
         assert!(!worker_pod.cleanup);
         worker_pod.update_task_states(Some(vec![task_states]), now_ts + 240, 50, 200, 100, 300);
@@ -1120,12 +1133,26 @@ mod tests {
         worker_pod.init(task_id, &pod);
         task_states = LoadTaskStates::default();
         task_states.created_files = 1;
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 50, 200, 100, 300);
+        worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 100,
+            50,
+            200,
+            100,
+            300,
+        );
         assert_eq!(worker_pod.created_files, 1);
         assert_eq!(worker_pod.updated_at, now_ts + 100);
         assert!(!worker_pod.cleanup);
         task_states.created_files = 2;
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 180, 50, 150, 100, 300);
+        worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 180,
+            50,
+            150,
+            100,
+            300,
+        );
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(!worker_pod.cleanup);
