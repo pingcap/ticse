@@ -2,19 +2,31 @@
 
 use std::{cmp, collections::VecDeque, sync::Arc, time::Duration};
 
+use chrono::NaiveDateTime;
 use collections::{HashMap, HashMapExt};
+use kvengine::dfs::S3Fs;
 use kvproto::metapb;
 use merged_engine::StoreProgress;
-use native_br::wal::AssembledWalData;
+use native_br::{common::get_all_incremental_backups, wal::AssembledWalData};
 use parking_lot::Mutex;
 use pd_client::{util::get_all_stores_except_tiflash_async, PdClient};
+use protobuf::Message;
 use rfengine::service_worker::WalProgress;
 use security::HttpClient;
-use tikv_util::{box_err, box_try_join, debug, error, time::Instant, warn};
+use tikv_util::{box_err, box_try, box_try_join, debug, error, info, time::Instant, warn};
 use tokio::task::JoinSet;
 use txn_types::TimeStamp;
 
-use crate::{util::send_request_to_store, Error, ReplicationWorkerConfig, Result};
+use crate::{
+    metrics::REP_FEATCH_WAL_TARGET_COUNTER,
+    util::{send_request_to_store, ArcTimeStamp},
+    Error, ReplicationWorkerConfig, Result,
+};
+
+const MAX_PENDING_TARGETS: usize = 64;
+
+// The minimal target time span to avoid fetch the same backup and dead loop.
+const MIN_TARGET_TIME_SPAN: Duration = Duration::from_secs(3);
 
 // None: When the store is not ready.
 pub(crate) type StoreWalProgresses = HashMap<u64 /* store_id */, Option<StoreProgress>>;
@@ -52,45 +64,76 @@ impl WalProgressTargets {
     pub(crate) fn front(&self) -> Option<(TimeStamp, StoreWalProgresses)> {
         self.queue.lock().front().cloned()
     }
+
+    pub(crate) fn back(&self) -> Option<(TimeStamp, StoreWalProgresses)> {
+        self.queue.lock().back().cloned()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.queue.lock().len()
+    }
 }
 
 pub(crate) struct WalProgressFetcher {
     pd: Arc<dyn PdClient>,
+    synced_target_ts: ArcTimeStamp,
     timeout: Duration,
     tolerate_store_err: bool,
     thread_pool: tokio::runtime::Handle,
+    fs: Arc<S3Fs>,
     http_client: HttpClient,
 
     skip_store_addr_keywords: Vec<String>,
+
+    /// The maximum time span of a target since the last one.
+    ///
+    /// Time span exceed this limit will not be safe. We would miss the
+    /// stores scale up then down during this period.
+    ///
+    /// As the targets fetched from rfengine are always of the current time, if
+    /// the last target is too old, target will be fetched from backup.
+    max_target_time_span: Duration,
 }
 
 impl WalProgressFetcher {
     pub(crate) fn run(
         pd: Arc<dyn PdClient>,
+        synced_target_ts: ArcTimeStamp,
         timeout: Duration,
         config: &ReplicationWorkerConfig,
         thread_pool: tokio::runtime::Handle,
+        fs: Arc<S3Fs>,
         targets: WalProgressTargets,
     ) {
         let interval = config.sync_interval.0;
         let fetcher = Arc::new(Self::new(
             pd,
+            synced_target_ts,
             timeout,
             config.tolerate_store_err,
             thread_pool.clone(),
+            fs.clone(),
             config.skip_store_addr_keywords.clone(),
+            config.max_wal_target_time_span.0,
         ));
         thread_pool.spawn(async move {
             loop {
                 let start_time = Instant::now_coarse();
 
-                match fetcher.fetch_target_ts_and_progress().await {
-                    Ok((ts, progress)) => {
-                        debug!("WalProgressFetcher: new target"; "ts" => ts, "progress" => ?progress);
+                match fetcher.fetch_target_ts_and_progress(&targets).await {
+                    Ok(Some((ts, progress))) => {
                         targets.push_back((ts, progress));
+                    }
+                    Ok(None) => {
+                        REP_FEATCH_WAL_TARGET_COUNTER
+                            .with_label_values(&["none", ""])
+                            .inc();
                     }
                     Err(err) => {
                         error!("fetch_target_ts_and_progress: failed: {:?}", err);
+                        REP_FEATCH_WAL_TARGET_COUNTER
+                            .with_label_values(&["error", ""])
+                            .inc();
                     }
                 }
 
@@ -102,10 +145,13 @@ impl WalProgressFetcher {
 
     fn new(
         pd: Arc<dyn PdClient>,
+        synced_target_ts: ArcTimeStamp,
         timeout: Duration,
         tolerate_store_err: bool,
         thread_pool: tokio::runtime::Handle,
+        fs: Arc<S3Fs>,
         skip_store_addr_keywords: Vec<String>,
+        max_target_time_span: Duration,
     ) -> Self {
         let http_client = pd
             .get_security_mgr()
@@ -113,11 +159,14 @@ impl WalProgressFetcher {
             .unwrap();
         Self {
             pd,
+            synced_target_ts,
             timeout,
             tolerate_store_err,
             http_client,
             thread_pool,
+            fs,
             skip_store_addr_keywords,
+            max_target_time_span,
         }
     }
 
@@ -127,10 +176,52 @@ impl WalProgressFetcher {
 
     async fn fetch_target_ts_and_progress(
         self: &Arc<Self>,
+        targets: &WalProgressTargets,
+    ) -> Result<Option<(TimeStamp, StoreWalProgresses)>> {
+        if targets.len() >= MAX_PENDING_TARGETS {
+            debug!(
+                "WalProgressFetcher: skip fetch, too many pending targets: {}",
+                targets.len()
+            );
+            REP_FEATCH_WAL_TARGET_COUNTER
+                .with_label_values(&["warn", "too_many_pending"])
+                .inc();
+            return Ok(None);
+        }
+
+        let last_target_ts = if let Some(last_target) = targets.back() {
+            last_target.0
+        } else {
+            self.synced_target_ts.get()
+        };
+        if last_target_ts.is_zero() {
+            // Can not get target anymore. Should send an alarm.
+            warn!("WalProgressFetcher: skip fetch, last_target_ts is zero");
+            debug_assert!(false);
+            REP_FEATCH_WAL_TARGET_COUNTER
+                .with_label_values(&["fatal", "last_target_ts_zero"])
+                .inc();
+            return Ok(None);
+        }
+
+        let now = TimeStamp::now();
+        if now.physical().saturating_sub(last_target_ts.physical())
+            < self.max_target_time_span.as_millis() as u64
+        {
+            let (ts, progresses) = self.fetch_from_rfengine(last_target_ts).await?;
+            Ok(Some((ts, progresses)))
+        } else {
+            self.fetch_from_backup(last_target_ts).await
+        }
+    }
+
+    async fn fetch_from_rfengine(
+        self: &Arc<Self>,
+        last_target_ts: TimeStamp,
     ) -> Result<(TimeStamp, StoreWalProgresses)> {
         let ori_stores = get_all_stores_except_tiflash_async(self.pd.as_ref()).await?;
         let stores = filter_stores(&self.skip_store_addr_keywords, ori_stores);
-        let ts = self.pd.get_min_tso().await?;
+        let target_ts = self.pd.get_min_tso().await?;
 
         let mut errors = vec![];
         let mut progresses = HashMap::with_capacity(stores.len());
@@ -139,7 +230,7 @@ impl WalProgressFetcher {
             let fetcher = self.clone();
             join_set.spawn_on(
                 async move {
-                    let res = fetcher.track_store_wal_progress(&store, ts).await;
+                    let res = fetcher.track_store_wal_progress(&store, target_ts).await;
                     (store.id, res)
                 },
                 &self.thread_pool,
@@ -171,7 +262,15 @@ impl WalProgressFetcher {
             return Err(errors.pop().unwrap());
         }
 
-        Ok((ts, progresses))
+        debug!("WalProgressFetcher: fetched from rfengine";
+            "target_ts" => ?target_ts,
+            "last_target_ts" => ?last_target_ts,
+            "progresses" => ?progresses,
+        );
+        REP_FEATCH_WAL_TARGET_COUNTER
+            .with_label_values(&["ok", "from_rfengine"])
+            .inc();
+        Ok((target_ts, progresses))
     }
 
     async fn track_store_wal_progress(
@@ -210,6 +309,131 @@ impl WalProgressFetcher {
             epoch: progress.epoch,
             offset: progress.offset,
         })
+    }
+
+    async fn fetch_from_backup(
+        self: &Arc<Self>,
+        last_target_ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, StoreWalProgresses)>> {
+        // Fallback 3s as start time of `get_all_incremental_backups` is exclusive.
+        let mut time_span = cmp::max(
+            self.max_target_time_span
+                .saturating_sub(Duration::from_secs(3)),
+            MIN_TARGET_TIME_SPAN,
+        );
+        loop {
+            let timestamp_ms = last_target_ts.physical() as i64 + time_span.as_millis() as i64;
+            let start_datetime = NaiveDateTime::from_timestamp_millis(timestamp_ms).unwrap();
+            let (files, _) = box_try!(
+                get_all_incremental_backups(
+                    &self.fs,
+                    &start_datetime.date(),
+                    Some(&start_datetime.time()),
+                    1
+                )
+                .await
+            );
+            let Some(backup_file) = files.into_iter().next() else {
+                warn!("WalProgressFetcher: no backup"; "last_target_ts" => ?last_target_ts, "start_datetime" => ?start_datetime);
+                REP_FEATCH_WAL_TARGET_COUNTER
+                    .with_label_values(&["warn", "no_backup"])
+                    .inc();
+                return Ok(None);
+            };
+            let full_path = backup_file.full_path(&self.fs.get_prefix());
+            let object = box_try!(
+                self.fs
+                    .get_object(
+                        full_path.clone(),
+                        full_path.clone(),
+                        engine_traits::GetObjectOptions::default()
+                    )
+                    .await
+            );
+            let mut meta = rfenginepb::ClusterBackupMeta::new();
+            box_try!(meta.merge_from_bytes(&object));
+
+            // The `backup_ts` must be larger than last_target_ts. See
+            // `IncrementalBackupFile::from_backup_ts`.
+            if !meta.is_lightweight || meta.backup_ts <= last_target_ts.into_inner() {
+                // Will dead loop here.
+                // Blacklist the backup and try another ?
+                error!("WalProgressFetcher: invalid backup meta";
+                    "backup" => backup_file.name(), "meta" => %meta,
+                    "last_target_ts" => ?last_target_ts,
+                );
+                debug_assert!(false);
+                REP_FEATCH_WAL_TARGET_COUNTER
+                    .with_label_values(&["fatal", "no_valid_backup"])
+                    .inc();
+                return Err(box_err!("invalid backup meta"));
+            }
+
+            if meta.safe_ts > last_target_ts.into_inner() {
+                // Retry previous backups.
+                let origin_span = time_span;
+                time_span = origin_span.saturating_sub(origin_span / 2);
+                if time_span < MIN_TARGET_TIME_SPAN {
+                    error!("WalProgressFetcher: no valid backup found, safe_ts always > last_target_ts";
+                        "backup" => backup_file.name(), "meta" => %meta,
+                        "last_target_ts" => ?last_target_ts,
+                    );
+                    // Nothing to do, and the replication will stop.
+                    // Should send an alarm.
+                    REP_FEATCH_WAL_TARGET_COUNTER
+                        .with_label_values(&["fatal", "no_valid_backup"])
+                        .inc();
+                    return Err(Error::NoValidBackup("invalid safe_ts".into()));
+                }
+                warn!("WalProgressFetcher: backup safe_ts too large, retry";
+                    "backup" => backup_file.name(), "meta" => %meta,
+                    "origin_span" => ?origin_span, "new_span" => ?time_span);
+                REP_FEATCH_WAL_TARGET_COUNTER
+                    .with_label_values(&["warn", "retry_previous_backup"])
+                    .inc();
+                continue;
+            }
+
+            let stores = meta.get_stores();
+            let mut progresses = HashMap::with_capacity(stores.len() + meta.tolerated_err as usize);
+            if meta.tolerated_err > 0 {
+                let error_stores = meta.get_tolerated_err_stores();
+                if error_stores.len() == meta.tolerated_err as usize {
+                    for &store_id in error_stores {
+                        progresses.insert(store_id, None);
+                    }
+                } else {
+                    // Backward compatibility. Use fake store id.
+                    for i in 0..meta.tolerated_err as u64 {
+                        progresses.insert(u64::MAX - i, None);
+                    }
+                }
+            }
+
+            for store in stores {
+                progresses.insert(
+                    store.store_id,
+                    Some(StoreProgress {
+                        store_id: store.store_id,
+                        epoch: store.epoch,
+                        offset: store.offset,
+                    }),
+                );
+            }
+
+            let target_ts = TimeStamp::new(meta.backup_ts);
+            info!("WalProgressFetcher: fetched from backup";
+                "backup" => backup_file.name(),
+                "target_ts" => ?target_ts,
+                "last_target_ts" => ?last_target_ts,
+                "safe_ts" => ?TimeStamp::new(meta.safe_ts),
+                "progresses" => ?progresses,
+            );
+            REP_FEATCH_WAL_TARGET_COUNTER
+                .with_label_values(&["ok", "from_backup"])
+                .inc();
+            return Ok(Some((target_ts, progresses)));
+        }
     }
 }
 
