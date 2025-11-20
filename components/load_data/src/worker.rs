@@ -500,7 +500,7 @@ impl KvPairsWorker {
                 &keyspace_id.to_string(),
                 "l0_kv_pairs",
             ])
-            .inc();
+            .inc_by(need_handled);
 
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l0_flushed_info(
@@ -721,6 +721,7 @@ impl KvPairsWorker {
         let mut batches = vec![];
         let mut kv_count = 0;
         let mut kv_size = 0;
+        let mut flushed_files_count = 0;
         let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
         while merge_iter.valid() {
             let (batch, batch_kv_count) =
@@ -748,13 +749,18 @@ impl KvPairsWorker {
                     match rx.recv().unwrap() {
                         Ok(l1_file) => {
                             self.l1_file_metas.push(l1_file);
-                            LOAD_DATA_CREATING_FILE_COUNTER
-                                .with_label_values(&[
-                                    &self.task_ctx.task_id,
-                                    &keyspace_id.to_string(),
-                                    "l1_kv_pairs",
-                                ])
-                                .inc();
+                            flushed_files_count += 1;
+                            if flushed_files_count == 100 {
+                                LOAD_DATA_CREATING_FILE_COUNTER
+                                    .with_label_values(&[
+                                        &self.task_ctx.task_id,
+                                        &keyspace_id.to_string(),
+                                        "l1_kv_pairs",
+                                    ])
+                                    .inc_by(100);
+                                self.scheduler.add_flushed_files(100);
+                                flushed_files_count = 0;
+                            }
                         }
                         Err(err) => {
                             errs.push(err);
@@ -778,13 +784,18 @@ impl KvPairsWorker {
             match rx.recv().unwrap() {
                 Ok(l1_file) => {
                     self.l1_file_metas.push(l1_file);
-                    LOAD_DATA_CREATING_FILE_COUNTER
-                        .with_label_values(&[
-                            &self.task_ctx.task_id,
-                            &keyspace_id.to_string(),
-                            "l1_kv_pairs",
-                        ])
-                        .inc();
+                    flushed_files_count += 1;
+                    if flushed_files_count == 100 {
+                        LOAD_DATA_CREATING_FILE_COUNTER
+                            .with_label_values(&[
+                                &self.task_ctx.task_id,
+                                &keyspace_id.to_string(),
+                                "l1_kv_pairs",
+                            ])
+                            .inc_by(100);
+                        self.scheduler.add_flushed_files(100);
+                        flushed_files_count = 0;
+                    }
                 }
                 Err(err) => {
                     errs.push(err);
@@ -794,6 +805,14 @@ impl KvPairsWorker {
         if !errs.is_empty() {
             return Err(errs.pop().unwrap());
         }
+        LOAD_DATA_CREATING_FILE_COUNTER
+            .with_label_values(&[
+                &self.task_ctx.task_id,
+                &keyspace_id.to_string(),
+                "l1_kv_pairs",
+            ])
+            .inc_by(flushed_files_count);
+        self.scheduler.add_flushed_files(flushed_files_count);
 
         if !merge_iter.duplicated_entries.is_empty() {
             info!(
@@ -805,7 +824,6 @@ impl KvPairsWorker {
             );
             self.dup_entries = merge_iter.duplicated_entries;
         }
-        self.scheduler.add_flushed_files(self.l1_file_metas.len());
 
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l1_flushed_info(
@@ -1306,6 +1324,7 @@ impl BuildingWorker {
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
+        let mut builded_file_count = 0;
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.outer_key_prefix)?;
         let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
 
@@ -1331,13 +1350,18 @@ impl BuildingWorker {
                     }
                     Ok(sst_meta) => {
                         self.sst_metas.push(sst_meta);
-                        LOAD_DATA_CREATING_FILE_COUNTER
-                            .with_label_values(&[
-                                &self.task_ctx.task_id,
-                                &keyspace_id.to_string(),
-                                "sst",
-                            ])
-                            .inc();
+                        builded_file_count += 1;
+                        if builded_file_count == 100 {
+                            LOAD_DATA_CREATING_FILE_COUNTER
+                                .with_label_values(&[
+                                    &self.task_ctx.task_id,
+                                    &keyspace_id.to_string(),
+                                    "sst",
+                                ])
+                                .inc_by(100);
+                            self.scheduler.add_created_files(100);
+                            builded_file_count = 0;
+                        }
                     }
                 }
             }
@@ -1353,19 +1377,29 @@ impl BuildingWorker {
                 }
                 Ok(sst_meta) => {
                     self.sst_metas.push(sst_meta);
-                    LOAD_DATA_CREATING_FILE_COUNTER
-                        .with_label_values(&[
-                            &self.task_ctx.task_id,
-                            &keyspace_id.to_string(),
-                            "sst",
-                        ])
-                        .inc();
+                    if builded_file_count == 100 {
+                        LOAD_DATA_CREATING_FILE_COUNTER
+                            .with_label_values(&[
+                                &self.task_ctx.task_id,
+                                &keyspace_id.to_string(),
+                                "sst",
+                            ])
+                            .inc_by(100);
+                        self.scheduler.add_created_files(100);
+                        builded_file_count = 0;
+                    }
                 }
             }
         }
         if !errs.is_empty() {
             return Err(errs.pop().unwrap());
         }
+
+        LOAD_DATA_CREATING_FILE_COUNTER
+            .with_label_values(&[&self.task_ctx.task_id, &keyspace_id.to_string(), "sst"])
+            .inc_by(builded_file_count);
+        self.scheduler.add_created_files(builded_file_count);
+
         if !merge_iter.duplicated_entries.is_empty() {
             info!(
                 "{} worker-{} got {} duplicated entries, size {}",
