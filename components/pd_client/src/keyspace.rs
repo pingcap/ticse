@@ -107,14 +107,16 @@ impl KeyspaceManager {
                                 .insert(keyspace_id, Arc::new(name));
                         } else {
                             // Keyspace name by id not found. This can happen in two cases:
-                            // 1. Deleted keyspace: Currently, merging the region metadata of a deleted
-                            //    keyspace with regions from other keyspaces is not supported, so the
-                            //    region metadata will persist and will query keyspace id during PD heartbeat.
-                            // 2. Maximum range region: The region with the maximum range has a range
-                            //    of [last_valid_keyspace_id + 1, infinity). This region will also
-                            //    fail to find a keyspace id.
-                            // Note: The minimum range region (start key is empty) does not have this
-                            // problem because its keyspace is EMPTY_KEY (keyspace is none), so it
+                            // 1. Deleted keyspace: Currently, merging the region metadata of a
+                            //    deleted keyspace with regions from other keyspaces is not
+                            //    supported, so the region metadata will persist and will query
+                            //    keyspace id during PD heartbeat.
+                            // 2. Maximum range region: The region with the maximum range has a
+                            //    range of [last_valid_keyspace_id + 1, infinity). This region will
+                            //    also fail to find a keyspace id.
+                            // Note: The minimum range region (start key is empty) does not have
+                            // this problem because its keyspace is
+                            // EMPTY_KEY (keyspace is none), so it
                             // will not call the keyspace name lookup request.
                             info!(
                                 "keyspace name by id not found: requested {}, got {}",
