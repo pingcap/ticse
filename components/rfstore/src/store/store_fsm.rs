@@ -20,8 +20,13 @@ use std::{
 
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
+use engine_traits::MiscExt;
 use fail::fail_point;
-use health_controller::{types::InspectFactor, HealthController};
+use health_controller::{
+    space_usage::{DiskUsageChecker, DEFAULT_STORAGE_STATS_INTERVAL},
+    types::InspectFactor,
+    HealthController,
+};
 use kvproto::{
     metapb::{self, Region, RegionEpoch},
     pdpb,
@@ -29,7 +34,10 @@ use kvproto::{
     raft_cmdpb::RaftCmdRequest,
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage, RegionLocalState},
 };
-use pd_client::PdClient;
+use pd_client::{
+    metrics::{STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC, STORE_SIZE_GAUGE_VEC},
+    PdClient,
+};
 use protobuf::Message;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::{
@@ -54,7 +62,7 @@ use tikv_util::{
     mpsc::Receiver,
     slow_log,
     store::{find_peer, is_learner},
-    sys::{path_in_diff_mount_point, thread::StdThreadBuildWrapper},
+    sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::{duration_to_sec, Instant as TiInstant, SlowTimer},
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
@@ -213,8 +221,8 @@ impl RaftBatchSystem {
         };
         let pd_scheduler = workers.pd_worker.scheduler();
         let ctx = GlobalContext {
-            cfg,
-            engines,
+            cfg: cfg.clone(),
+            engines: engines.clone(),
             store: meta,
             readers: store_meta.lock().unwrap().readers.clone(),
             router: self.router.clone(),
@@ -331,6 +339,9 @@ impl RaftBatchSystem {
         for region_id in region_ids {
             self.router.send(region_id, PeerMsg::Start);
         }
+        // Spawn statistics task in background worker to periodically update
+        // metrics of storage usage
+        self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
         Ok(())
     }
 
@@ -428,6 +439,150 @@ impl RaftBatchSystem {
             });
             rwb.truncate_raft_log(peer_id, region_id, TRUNCATE_ALL_INDEX);
         }
+    }
+
+    fn init_store_usage_stats_task(&self, engines: Engines, bg_worker: Worker, config: &Config) {
+        let config_disk_capacity: u64 = config.capacity.0;
+        let reserve_space = disk::get_disk_reserved_space();
+        let reserve_raft_space = disk::get_raft_disk_reserved_space();
+        let need_update_disk_status = reserve_space != 0 || reserve_raft_space != 0;
+        if !need_update_disk_status {
+            info!("ignore updating disk status as no reserve space is set");
+        }
+        let kvdb_data_dir = engines.kv.db_dir().unwrap().to_str().unwrap();
+        let (rfdb_data_dir, rfdb_wal_dir) = (
+            engines.raft.db_dir().unwrap().to_str().unwrap(),
+            engines.raft.wal_dir().unwrap().to_str().unwrap(),
+        );
+        let separated_raft_mount_path = path_in_diff_mount_point(kvdb_data_dir, rfdb_data_dir);
+        let (separated_raft_auxillay_mount_path, separated_raft_auxiliary_with_kvdb) = {
+            let seperated_with_kvdb = path_in_diff_mount_point(rfdb_wal_dir, kvdb_data_dir);
+            let seperated_with_raft = path_in_diff_mount_point(rfdb_wal_dir, rfdb_data_dir);
+            (
+                seperated_with_kvdb && seperated_with_raft,
+                seperated_with_kvdb,
+            )
+        };
+        let disk_usage_checker = DiskUsageChecker::new(
+            kvdb_data_dir.to_string(),
+            rfdb_data_dir.to_string(),
+            Some(rfdb_wal_dir.to_string()),
+            separated_raft_mount_path,
+            separated_raft_auxillay_mount_path,
+            separated_raft_auxiliary_with_kvdb,
+            reserve_space,
+            reserve_raft_space,
+            config_disk_capacity,
+        );
+        let router = self.router.clone();
+        bg_worker
+            .spawn_interval_task(DEFAULT_STORAGE_STATS_INTERVAL, move || {
+                let kv_size = engines.kv.get_engine_used_size().expect("kvengine");
+                let raft_size = engines
+                    .raft
+                    .get_engine_stats().disk_size;
+                let used_size = kv_size + raft_size;
+                // Check the disk usage and update the disk usage status.
+                let (cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available) = disk_usage_checker.inspect(used_size, raft_size);
+                let prev_disk_status = disk::get_disk_status(0); //0 no need care about failpoint.
+                if prev_disk_status != cur_disk_status {
+                    warn!(
+                        "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                        prev_disk_status,
+                        cur_disk_status,
+                        raft_disk_status,
+                        cur_kv_disk_status,
+                        separated_raft_mount_path,
+                        available,
+                        kv_size,
+                        raft_size,
+                        capacity
+                    );
+                }
+                // Update disk status if disk space checker is enabled.
+                if need_update_disk_status {
+                    disk::set_disk_status(cur_disk_status);
+                    // TODO: update disk full status to global context to enable the checking of disk-full.
+                }
+                // Update disk capacity, used size and available size.
+                disk::set_disk_capacity(capacity);
+                disk::set_disk_used_size(used_size);
+                disk::set_disk_available_size(available);
+                // Update the avalable size for kvengine.
+                engines.kv.set_available_space(available);
+
+                // Get statistics of all shards.
+                let kv_all_shard_stats = engines.kv.get_all_shard_stats();
+                kvengine::Engine::update_region_huge_table_bytes_metrics(
+                    &kv_all_shard_stats,
+                    engines.kv.opts.max_mem_table_size,
+                );
+                let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
+                engines.kv.notify_memtables_size(kv_engine_stats.mem_tables_size);
+                if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+                    mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+                }
+                for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+                    if let Ok(shard) = engines
+                        .kv
+                        .get_shard_with_ver(id_ver.id, id_ver.ver)
+                    {
+                        // If the shard is not active, no need to trigger compact.
+                        if !shard.is_active() {
+                            continue;
+                        }
+                        // Send trigger refresh states to peer.
+                        router.send(
+                            shard.id,
+                            PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
+                        );
+                    }
+                }
+
+                // Update metrics of this node.
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["capacity", "", "", ""])
+                    .set(capacity as i64);
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["available", "", "", ""])
+                    .set(available as i64);
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["all_used", "", "", ""])
+                    .set(used_size as i64);
+                // Update metrics of kvengine.
+                for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
+                    STORE_ENGINE_SIZE_GAUGE_VEC
+                        .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
+                        .set(level_size.iter().sum::<u64>() as i64);
+                }
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "memtable"])
+                    .set(kv_engine_stats.mem_tables_size as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "block_cache"])
+                    .set(engines.kv.get_cache_size() as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "block_index"])
+                    .set(kv_engine_stats.in_mem_index_size as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "table_filter"])
+                    .set(kv_engine_stats.in_mem_filter_size as i64);
+
+                STORE_ENGINE_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "ia"])
+                    .set(kv_engine_stats.ia.data_size as i64);
+                STORE_ENGINE_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "ia_kv"])
+                    .set(kv_engine_stats.ia.kv_size as i64);
+
+                let rf_engine_stats = engines.raft.get_engine_stats();
+                STORE_ENGINE_SIZE_GAUGE_VEC
+                    .with_label_values(&["raft", "raft"])
+                    .set(rf_engine_stats.disk_size as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["raft", ""])
+                    .set(rf_engine_stats.total_mem_size as i64);
+            });
     }
 }
 

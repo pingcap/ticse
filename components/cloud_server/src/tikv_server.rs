@@ -102,8 +102,7 @@ use tikv_util::{
     mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
-        disk::get_disk_capacity,
-        register_memory_usage_high_water,
+        disk, register_memory_usage_high_water,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
         SysQuota,
     },
@@ -1493,7 +1492,7 @@ impl TikvServer {
             return;
         }
         let data_path = PathBuf::from(data_dir);
-        match get_disk_capacity(&data_path) {
+        match disk::get_capacity(&data_path) {
             Ok(cap) => {
                 if cap < K8S_MIN_DISK_CAPACITY {
                     fatal!(

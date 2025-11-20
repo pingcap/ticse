@@ -35,6 +35,7 @@
 pub mod metrics;
 pub mod reporters;
 pub mod slow_score;
+pub mod space_usage;
 pub mod types;
 
 use std::{

@@ -19,7 +19,6 @@ use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use cloud_encryption::{KeyspaceEncryptionConfig, MasterKeyConfig};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::MiscExt;
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
 use health_controller::{
@@ -30,7 +29,7 @@ use health_controller::{
     reporters::{Config as ReporterConfig, RfStoreReporter},
     HealthController, InspectDuration, InspectFactor, LatencyInspector,
 };
-use kvengine::{context::IaCtx, Shard, CF_NAMES, GLOBAL_SHARD_END_KEY};
+use kvengine::{Shard, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
     metapb::Region,
@@ -56,7 +55,7 @@ use tikv_util::{
     debug, defer, error, info,
     metrics::ThreadInfoStatistics,
     store::{find_peer, QueryStats},
-    sys::{thread::StdThreadBuildWrapper, SysQuota},
+    sys::{disk, thread::StdThreadBuildWrapper, SysQuota},
     thd_name,
     time::{Instant as TiInstant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -1256,7 +1255,6 @@ impl PdRunner {
 
         stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
 
-        // TODO: move it out of pd-worker, making the space checking individual.
         let (capacity, used_size, available) = if store_info.is_some() {
             match collect_engine_size(store_info.as_ref()) {
                 Some((capacity, used_size, available)) => (capacity, used_size, available),
@@ -1315,87 +1313,13 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
-        STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["capacity", "", "", ""])
-            .set(capacity as i64);
-        STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["available", "", "", ""])
-            .set(available as i64);
-        STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["all_used", "", "", ""])
-            .set(used_size as i64);
-
         if let Some(store_info) = store_info {
-            // Update the avalable size for kvengine.
-            store_info.kv_engine.set_available_space(available);
             // Update the timestap for reporting heratbeat.
             // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
             // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
             // marking current TiKV node in normal state.
             self.store_stat.last_report_ts = UnixSecs::now();
 
-            let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
-            kvengine::Engine::update_region_huge_table_bytes_metrics(
-                &kv_all_shard_stats,
-                store_info.kv_engine.opts.max_mem_table_size,
-            );
-            let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
-
-            store_info
-                .kv_engine
-                .notify_memtables_size(kv_engine_stats.mem_tables_size);
-            if let IaCtx::Enabled(mgr, _) = store_info.kv_engine.ia_ctx() {
-                mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
-            }
-            for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
-                if let Ok(shard) = store_info
-                    .kv_engine
-                    .get_shard_with_ver(id_ver.id, id_ver.ver)
-                {
-                    // If the shard is not active, no need to trigger compact.
-                    if !shard.is_active() {
-                        continue;
-                    }
-                    // Send trigger refresh states to peer.
-                    self.router.send(
-                        shard.id,
-                        PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
-                    );
-                }
-            }
-
-            for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
-                STORE_ENGINE_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", CF_NAMES[cf]])
-                    .set(level_size.iter().sum::<u64>() as i64);
-            }
-            STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", "memtable"])
-                .set(kv_engine_stats.mem_tables_size as i64);
-            STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", "block_cache"])
-                .set(store_info.kv_engine.get_cache_size() as i64);
-            STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", "block_index"])
-                .set(kv_engine_stats.in_mem_index_size as i64);
-            STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", "table_filter"])
-                .set(kv_engine_stats.in_mem_filter_size as i64);
-
-            STORE_ENGINE_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", "ia"])
-                .set(kv_engine_stats.ia.data_size as i64);
-            STORE_ENGINE_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", "ia_kv"])
-                .set(kv_engine_stats.ia.kv_size as i64);
-
-            let rf_engine_stats = store_info.rf_engine.get_engine_stats();
-            STORE_ENGINE_SIZE_GAUGE_VEC
-                .with_label_values(&["raft", "raft"])
-                .set(rf_engine_stats.disk_size as i64);
-            STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                .with_label_values(&["raft", ""])
-                .set(rf_engine_stats.total_mem_size as i64);
             let engine_dfs_stat = store_info.rf_engine.take_dfs_stats();
             let mut rf_dfs_stat = DfsStatItem::default();
             let scope = rf_dfs_stat.mut_scope();
@@ -2283,34 +2207,11 @@ fn calculate_region_cpu_records(
 
 fn collect_engine_size(store_info: Option<&StoreInfo>) -> Option<(u64, u64, u64)> {
     debug_assert!(store_info.is_some());
-    let store_info = store_info.unwrap();
-    let disk_stats = match fs2::statvfs(store_info.kv_engine.path()) {
-        Err(e) => {
-            error!(
-                "get disk stat for kvengine failed";
-                "engine_path" => store_info.kv_engine.path(),
-                "err" => ?e
-            );
-            return None;
-        }
-        Ok(stats) => stats,
-    };
-    let disk_cap = disk_stats.total_space();
-    let capacity = if store_info.capacity == 0 || disk_cap < store_info.capacity {
-        disk_cap
-    } else {
-        store_info.capacity
-    };
-    let used_size = store_info
-        .kv_engine
-        .get_engine_used_size()
-        .expect("kvengine")
-        + store_info.rf_engine.get_engine_stats().disk_size;
-    let mut available = capacity.checked_sub(used_size).unwrap_or_default();
-    // We only care about kvengine SST file size, so we should check disk available
-    // here.
-    available = cmp::min(available, disk_stats.available_space());
-    Some((capacity, used_size, available))
+    Some((
+        disk::get_disk_capacity(),
+        disk::get_disk_used_size(),
+        disk::get_disk_available_size(),
+    ))
 }
 
 fn new_change_peer_request(change_type: ConfChangeType, peer: metapb::Peer) -> AdminRequest {
