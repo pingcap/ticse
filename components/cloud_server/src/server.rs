@@ -253,7 +253,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             stats_pool,
             grpc_thread_load,
             read_pool: Some(read_pool),
-            debug_thread_pool,            
+            debug_thread_pool,
             scheduler_runtime,
             health_controller,
             health_service,
