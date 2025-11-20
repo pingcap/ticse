@@ -61,7 +61,10 @@ use crate::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
-        metrics::STORE_INGEST_CONVERT_TASK_STATUS,
+        metrics::{
+            INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
+            INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
+        },
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
@@ -1851,7 +1854,10 @@ impl<'a> PeerMsgHandler<'a> {
 
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let ingest_files = cs.mut_ingest_files();
-        // Adjust the ingest level to make sure there is no overlap with existing files.
+
+        // Adjust the ingest level to avoid overlap with existing files.
+        // Note: Only table_creates are processed here. l0_creates should only be used
+        // internally (e.g., restore/snapshot) and will be applied without validation.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
             let table_bound = DataBound::new(
@@ -1860,19 +1866,18 @@ impl<'a> PeerMsgHandler<'a> {
                 true,
             );
             let ingest_level = shard_meta.get_ingest_level(table_bound);
+
+            // L0 uses a different file format incompatible with regular SST ingestion.
+            // Trigger compaction to move data to L3, then client can retry.
             if ingest_level == 0 {
-                // Level 0 has a different format, so we can't ingest to level 0.
-                // TODO: maybe compact level 0 files to a bottom level.
-                let mut resp = RaftCmdResponse::default();
-                resp.mut_header().mut_error().set_message(format!(
-                    "ingest files {} overlap with existing files, can't ingest to level 0",
-                    table_create.get_id()
-                ));
-                callback.invoke_with_response(resp);
+                let file_id = table_create.get_id();
+                let shard_id = shard_meta.id;
+                let shard_ver = shard_meta.ver;
+                self.handle_l0_ingest_overlap(shard_id, shard_ver, file_id, callback);
                 return;
-            } else {
-                table_create.set_level(ingest_level);
             }
+
+            table_create.set_level(ingest_level);
         }
 
         let mut cmd = self.new_raft_cmd_request();
@@ -1880,6 +1885,81 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, callback, None);
+    }
+
+    fn handle_l0_ingest_overlap(
+        &mut self,
+        shard_id: u64,
+        shard_ver: u64,
+        file_id: u64,
+        callback: Callback,
+    ) {
+        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        let already_compacting = shard_meta
+            .get_property(MANUAL_MAJOR_COMPACTION)
+            .map_or(false, |v| !v.is_empty());
+
+        // Simple case: compaction already in progress, return ServerIsBusy directly.
+        if already_compacting {
+            info!(
+                "{} ingest blocked by ongoing compaction";
+                "region_id" => self.region_id(),
+                "file_id" => file_id
+            );
+            INGEST_WAIT_COMPACTION_COUNTER.inc();
+
+            let mut resp = RaftCmdResponse::default();
+            resp.mut_header()
+                .mut_error()
+                .mut_server_is_busy()
+                .set_reason("compaction in progress for L0 ingest overlap".to_string());
+            callback.invoke_with_response(resp);
+            return;
+        }
+
+        // Main path: trigger new compaction.
+        info!(
+            "{} ingest triggered manual major compaction due to L0 overlap";
+            "region_id" => self.region_id(),
+            "file_id" => file_id
+        );
+
+        let mut compact_cs = kvengine::new_change_set(shard_id, shard_ver);
+        compact_cs.set_property_key(MANUAL_MAJOR_COMPACTION.to_string());
+        compact_cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+
+        let mut cmd = self.new_raft_cmd_request();
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&compact_cs);
+        cmd.set_custom_request(custom_builder.build());
+
+        // Propose asynchronously so compaction scheduler can pick it up.
+        // Client will retry after receiving ServerIsBusy.
+        let region_id = self.region_id();
+        let tag = self.peer.tag().clone();
+        self.propose_raft_command(
+            cmd,
+            Callback::write(Box::new(move |resp| {
+                if resp.response.get_header().has_error() {
+                    warn!(
+                        "failed to propose manual major compaction for ingest";
+                        "tag" => %tag,
+                        "region_id" => region_id,
+                        "error" => ?resp.response.get_header().get_error()
+                    );
+                    INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER.inc();
+                }
+            })),
+            None,
+        );
+        INGEST_TRIGGER_COMPACTION_COUNTER.inc();
+
+        let mut resp = RaftCmdResponse::default();
+        resp.mut_header()
+            .mut_error()
+            .mut_server_is_busy()
+            .set_reason("compaction in progress for L0 ingest overlap".to_string());
+        callback.invoke_with_response(resp);
     }
 
     fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {
