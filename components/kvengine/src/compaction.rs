@@ -47,7 +47,9 @@ use tokio::sync::mpsc;
 use crate::{
     dfs,
     dfs::FileType,
+    ia::ia_file::IaFile,
     metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
+    shard::DeletePrefixes,
     table::{
         blobtable::{
             blobtable::BlobTable,
@@ -61,8 +63,10 @@ use crate::{
         },
         file::{File, InMemFile, LocalFile},
         fts::{
-            columnar_l0_to_fts_l0, merge_fts_l0_l1, ColumnarToFtsL0Opts,
-            DedicatedFileBuilderOptions, FtsBuildOptions, PackedFile, PackedFileBuilderOptions,
+            columnar_l0_to_fts_l0, merge_fts_l0_l1, rewrite_dedicated_file, rewrite_packed_file,
+            CacheType, ColumnarToFtsL0Opts, DedicatedFileBuilderOptions, EDedicatedFile,
+            FtsBuildOptions, FtsLevels, HBlockCache, InplaceResult, InplaceSpec,
+            KeyRange as FtsKeyRange, L2File, PackedFile, PackedFileBuilderOptions,
             PackedFileMergeOpt,
         },
         get_local_dir,
@@ -73,7 +77,9 @@ use crate::{
     },
     table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
     util::{
-        new_blob_create_pb, new_columnar_create_pb, new_table_create_pb, new_vector_index_file_pb,
+        append_fts_update, dedicated_summary_to_l2_info, new_blob_create_pb,
+        new_columnar_create_pb, new_table_create_pb, new_vector_index_file_pb,
+        packed_summary_to_l0_info, packed_summary_to_l1_info, patch_remove_to_fts_update,
     },
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
@@ -490,7 +496,216 @@ pub struct InPlaceCompactionCtx {
     columnar_build_opts: ColumnarTableBuildOptions,
     schema_file_id: Option<u64>,
     columnar_table_ids: Vec<i64>,
+    fts_tasks: Vec<FtsInplaceTask>,
+    fts_packed_build_opts: PackedFileBuilderOptions,
+    fts_dedicated_build_opts: DedicatedFileBuilderOptions,
     spec: InPlaceCompaction,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+pub enum FtsFileKind {
+    L0 { snap_version: u64 },
+    L1,
+    L2,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct FtsInplaceTask {
+    pub id: u64,
+    pub kind: FtsFileKind,
+}
+
+impl FtsInplaceTask {
+    pub fn l0(id: u64, snap_version: u64) -> Self {
+        Self {
+            id,
+            kind: FtsFileKind::L0 { snap_version },
+        }
+    }
+
+    pub fn l1(id: u64) -> Self {
+        Self {
+            id,
+            kind: FtsFileKind::L1,
+        }
+    }
+
+    pub fn l2(id: u64) -> Self {
+        Self {
+            id,
+            kind: FtsFileKind::L2,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct FtsPendingWork {
+    pub tasks: Vec<FtsInplaceTask>,
+    pub remove_l0: Vec<u64>,
+    pub remove_l1: Vec<u64>,
+    pub remove_l2: Vec<u64>,
+    input_bytes: u64,
+}
+
+impl FtsPendingWork {
+    pub fn has_tasks(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_tasks()
+            && self.remove_l0.is_empty()
+            && self.remove_l1.is_empty()
+            && self.remove_l2.is_empty()
+    }
+
+    pub fn has_removes(&self) -> bool {
+        !self.remove_l0.is_empty() || !self.remove_l1.is_empty() || !self.remove_l2.is_empty()
+    }
+
+    pub fn push_task(&mut self, task: FtsInplaceTask, bytes: u64) {
+        self.tasks.push(task);
+        self.input_bytes = self.input_bytes.saturating_add(bytes);
+    }
+
+    pub fn total_removal(&self) -> usize {
+        self.remove_l0.len() + self.remove_l1.len() + self.remove_l2.len()
+    }
+}
+
+fn fts_l2_file_size(file: &L2File) -> u64 {
+    if let Some(int_file) = file.as_int() {
+        int_file.file().size()
+    } else if let Some(common_file) = file.as_common() {
+        common_file.file().size()
+    } else {
+        0
+    }
+}
+
+fn collect_fts_trim_overbound_tasks(
+    levels: &FtsLevels,
+    shard_bound: DataBound<'_>,
+) -> FtsPendingWork {
+    let mut pending = FtsPendingWork::default();
+    for file in levels.l0() {
+        let (lower, upper) = (
+            InnerKey::from_inner_buf(file.info().get_smallest()),
+            InnerKey::from_inner_buf(file.info().get_biggest()),
+        );
+        let file_bound = DataBound::new(lower, upper, true);
+        if !shard_bound.overlap_bound(file_bound) {
+            pending.remove_l0.push(file.id());
+        } else if !shard_bound.contains_bound(file_bound) {
+            pending.push_task(
+                FtsInplaceTask::l0(file.id(), file.info().get_snap_version()),
+                file.file().size(),
+            );
+        }
+    }
+    for file in levels.l1() {
+        let (lower, upper) = (
+            InnerKey::from_inner_buf(file.info().get_smallest()),
+            InnerKey::from_inner_buf(file.info().get_biggest()),
+        );
+        let file_bound = DataBound::new(lower, upper, true);
+        if !shard_bound.overlap_bound(file_bound) {
+            pending.remove_l1.push(file.id());
+        } else if !shard_bound.contains_bound(file_bound) {
+            pending.push_task(FtsInplaceTask::l1(file.id()), file.file().size());
+        }
+    }
+    for files in levels.l2().values() {
+        for file in files {
+            let info = file.info();
+            let (lower, upper) = (
+                InnerKey::from_inner_buf(info.get_smallest()),
+                InnerKey::from_inner_buf(info.get_largest()),
+            );
+            let file_bound = DataBound::new(lower, upper, true);
+            if !shard_bound.overlap_bound(file_bound) {
+                pending.remove_l2.push(file.id());
+            } else if !shard_bound.contains_bound(file_bound) {
+                pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+            }
+        }
+    }
+    pending
+}
+
+fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) -> FtsPendingWork {
+    let mut pending = FtsPendingWork::default();
+    for file in levels.l0() {
+        let (lower, upper) = (
+            InnerKey::from_inner_buf(file.info().get_smallest()),
+            InnerKey::from_inner_buf(file.info().get_biggest()),
+        );
+        let bound = DataBound::new(lower, upper, true);
+        if del_prefixes.cover_range(lower, upper) {
+            pending.remove_l0.push(file.id());
+        } else if del_prefixes
+            .inner_delete_bounds()
+            .any(|range| range.overlap_bound(bound))
+        {
+            pending.push_task(
+                FtsInplaceTask::l0(file.id(), file.info().get_snap_version()),
+                file.file().size(),
+            );
+        }
+    }
+    for file in levels.l1() {
+        let (lower, upper) = (
+            InnerKey::from_inner_buf(file.info().get_smallest()),
+            InnerKey::from_inner_buf(file.info().get_biggest()),
+        );
+        let bound = DataBound::new(lower, upper, true);
+        if del_prefixes.cover_range(lower, upper) {
+            pending.remove_l1.push(file.id());
+        } else if del_prefixes
+            .inner_delete_bounds()
+            .any(|range| range.overlap_bound(bound))
+        {
+            pending.push_task(FtsInplaceTask::l1(file.id()), file.file().size());
+        }
+    }
+    for files in levels.l2().values() {
+        for file in files {
+            let info = file.info();
+            let (lower, upper) = (
+                InnerKey::from_inner_buf(info.get_smallest()),
+                InnerKey::from_inner_buf(info.get_largest()),
+            );
+            let bound = DataBound::new(lower, upper, true);
+            if del_prefixes.cover_range(lower, upper) {
+                pending.remove_l2.push(file.id());
+            } else if del_prefixes
+                .inner_delete_bounds()
+                .any(|range| range.overlap_bound(bound))
+            {
+                pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+            }
+        }
+    }
+    pending
+}
+
+fn collect_fts_truncate_tasks(levels: &FtsLevels) -> FtsPendingWork {
+    let mut pending = FtsPendingWork::default();
+    for file in levels.l0() {
+        pending.push_task(
+            FtsInplaceTask::l0(file.id(), file.info().get_snap_version()),
+            file.file().size(),
+        );
+    }
+    for file in levels.l1() {
+        pending.push_task(FtsInplaceTask::l1(file.id()), file.file().size());
+    }
+    for files in levels.l2().values() {
+        for file in files {
+            pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+        }
+    }
+    pending
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -944,16 +1159,22 @@ impl Engine {
             false
         });
 
+        let fts_pending = collect_fts_destroy_tasks(&data.fts_levels, &del_prefixes);
+        total_size += fts_pending.input_bytes;
+
         info!(
             "{} start destroying range: {:?}", shard.tag(), del_prefixes;
             "destroyed" => deletes.len(),
             "columnar_destroyed" => columnar_deletes.len(),
             "overlaps" => overlaps.len(),
             "columnar_overlaps" => col_overlaps.len(),
+            "fts_overlaps" => fts_pending.tasks.len(),
+            "fts_destroyed" => fts_pending.total_removal(),
             "input_size" => total_size,
         );
 
-        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
+        let need_fts = fts_pending.has_tasks();
+        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
             let mut cs = pb::ChangeSet::default();
             cs.mut_destroy_range().set_table_deletes(deletes.into());
             cs.mut_destroy_range()
@@ -963,7 +1184,7 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard);
             req.file_ids = self
                 .id_allocator
-                .alloc_id_async(overlaps.len() + col_overlaps.len())
+                .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
                 .await
                 .unwrap();
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
@@ -974,6 +1195,9 @@ impl Engine {
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
+                fts_tasks: fts_pending.tasks.clone(),
+                fts_packed_build_opts: PackedFileBuilderOptions::default(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: in_place_compaction_type,
             };
             req.input_size = total_size;
@@ -986,6 +1210,12 @@ impl Engine {
             dr.set_columnar_deletes(columnar_deletes.into());
             cs
         };
+        if fts_pending.has_removes() {
+            let update = patch_remove_to_fts_update(&fts_pending);
+            if let Some(update) = update {
+                append_fts_update(&mut cs, update);
+            }
+        }
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
@@ -1036,15 +1266,20 @@ impl Engine {
             false
         });
 
+        let fts_pending = collect_fts_truncate_tasks(&data.fts_levels);
+        total_size += fts_pending.input_bytes;
+
         info!(
             "{} start truncate ts", shard.tag();
             "truncate_ts" => truncate_ts,
             "overlaps" => overlaps.len(),
             "col_overlaps" => col_overlaps.len(),
+            "fts_overlaps" => fts_pending.tasks.len(),
             "input_size" => total_size,
         );
 
-        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
+        let need_fts = fts_pending.has_tasks();
+        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
             let mut cs = pb::ChangeSet::default();
             // Must `set_truncate_ts` for checking the type of ChangeSet properly.
             cs.set_truncate_ts(pb::TableChange::default());
@@ -1053,7 +1288,7 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard);
             req.file_ids = self
                 .id_allocator
-                .alloc_id_async(overlaps.len() + col_overlaps.len())
+                .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
                 .await
                 .unwrap();
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
@@ -1064,12 +1299,20 @@ impl Engine {
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
+                fts_tasks: fts_pending.tasks.clone(),
+                fts_packed_build_opts: PackedFileBuilderOptions::default(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: in_place_compaction,
             };
             req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
             self.comp_client.compact(req).await?
         };
+        if fts_pending.has_removes() {
+            if let Some(update) = patch_remove_to_fts_update(&fts_pending) {
+                append_fts_update(&mut cs, update);
+            }
+        }
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         Ok(Some(cs))
@@ -1142,16 +1385,22 @@ impl Engine {
             false
         });
 
+        let fts_pending = collect_fts_trim_overbound_tasks(&data.fts_levels, shard_bound);
+        total_size += fts_pending.input_bytes;
+
         info!(
             "{} start trim_over_bound", shard.tag();
             "destroyed" => deletes.len(),
             "col_destroyed" => columnar_deletes.len(),
             "overlaps" => overlaps.len(),
             "col_overlaps" => col_overlaps.len(),
+            "fts_overlaps" => fts_pending.tasks.len(),
+            "fts_destroyed" => fts_pending.total_removal(),
             "input_size" => total_size,
         );
 
-        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
+        let need_fts = fts_pending.has_tasks();
+        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
             let mut cs = pb::ChangeSet::default();
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             cs.mut_trim_over_bound()
@@ -1161,7 +1410,7 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard);
             req.file_ids = self
                 .id_allocator
-                .alloc_id_async(overlaps.len() + col_overlaps.len())
+                .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
                 .await
                 .unwrap();
             let inplace_compaction = InPlaceCompactionCtx {
@@ -1171,6 +1420,9 @@ impl Engine {
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
+                fts_tasks: fts_pending.tasks.clone(),
+                fts_packed_build_opts: PackedFileBuilderOptions::default(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -1183,6 +1435,12 @@ impl Engine {
             tc.set_columnar_deletes(columnar_deletes.into());
             cs
         };
+
+        if fts_pending.has_removes() {
+            if let Some(update) = patch_remove_to_fts_update(&fts_pending) {
+                append_fts_update(&mut cs, update);
+            }
+        }
 
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
@@ -1265,6 +1523,9 @@ impl Engine {
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: Some(meta.schema.file_id()),
                 columnar_table_ids,
+                fts_tasks: Vec::new(),
+                fts_packed_build_opts: PackedFileBuilderOptions::default(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -3113,6 +3374,9 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             columnar_build_opts,
             schema_file_id,
             columnar_table_ids,
+            fts_tasks,
+            fts_packed_build_opts,
+            fts_dedicated_build_opts,
             spec,
         }) => match spec {
             InPlaceCompaction::DestroyRange(del_prefix) => {
@@ -3137,6 +3401,16 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     pb::TableChange::new()
                 };
                 cs.set_destroy_range(merge_table_change(row_tb, col_tb));
+                let update = compact_fts_inplace(
+                    ctx,
+                    spec,
+                    fts_tasks,
+                    fts_packed_build_opts,
+                    fts_dedicated_build_opts,
+                    &mut id_allocator,
+                )
+                .await?;
+                append_fts_update(&mut cs, update);
             }
             InPlaceCompaction::TrimOverBound => {
                 let row_tb = if !file_ids.is_empty() {
@@ -3158,6 +3432,16 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     pb::TableChange::new()
                 };
                 cs.set_trim_over_bound(merge_table_change(row_tb, col_tb));
+                let update = compact_fts_inplace(
+                    ctx,
+                    spec,
+                    fts_tasks,
+                    fts_packed_build_opts,
+                    fts_dedicated_build_opts,
+                    &mut id_allocator,
+                )
+                .await?;
+                append_fts_update(&mut cs, update);
             }
             InPlaceCompaction::TruncateTs(truncate_ts) => {
                 let row_tb = if !file_ids.is_empty() {
@@ -3181,6 +3465,16 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     pb::TableChange::new()
                 };
                 cs.set_truncate_ts(merge_table_change(row_tb, col_tb));
+                let update = compact_fts_inplace(
+                    ctx,
+                    spec,
+                    fts_tasks,
+                    fts_packed_build_opts,
+                    fts_dedicated_build_opts,
+                    &mut id_allocator,
+                )
+                .await?;
+                append_fts_update(&mut cs, update);
             }
             InPlaceCompaction::Unknown => unreachable!(),
         },
@@ -3224,6 +3518,201 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         CompactionType::Unknown => unreachable!(),
     }
     Ok(cs)
+}
+
+pub fn build_inplace_spec_from_ctx(
+    spec: &InPlaceCompaction,
+    req: &CompactionRequest,
+) -> Result<InplaceSpec> {
+    match spec {
+        InPlaceCompaction::TrimOverBound => {
+            let start = req.inner_start().deref().to_vec();
+            let end = req.inner_end().deref().to_vec();
+            Ok(InplaceSpec::TrimOverbound(FtsKeyRange {
+                start: Some(start),
+                end: Some(end),
+            }))
+        }
+        InPlaceCompaction::TruncateTs(ts) => Ok(InplaceSpec::TruncateTs { truncate_ts: *ts }),
+        InPlaceCompaction::DestroyRange(data) => {
+            let prefixes = DeletePrefixes::unmarshal(data, req.keyspace_id())
+                .prefixes
+                .clone();
+            Ok(InplaceSpec::DestroyRange { prefixes })
+        }
+        InPlaceCompaction::Unknown => Err(box_err!("unknown inplace compaction spec")),
+    }
+}
+
+async fn compact_fts_inplace(
+    ctx: &CompactionCtx,
+    spec: &InPlaceCompaction,
+    tasks: &[FtsInplaceTask],
+    fts_packed_build_opts: &PackedFileBuilderOptions,
+    fts_dedicated_build_opts: &DedicatedFileBuilderOptions,
+    id_allocator: &mut LocalIdAllocator,
+) -> Result<pb::FtsUpdate> {
+    if tasks.is_empty() {
+        return Ok(pb::FtsUpdate::default());
+    }
+    let inplace_spec = build_inplace_spec_from_ctx(spec, &ctx.req)?;
+    let mut update = pb::FtsUpdate::default();
+
+    let mut packed_ids = Vec::new();
+    let mut dedicated_ids = Vec::new();
+    for task in tasks {
+        match task.kind {
+            FtsFileKind::L0 { .. } | FtsFileKind::L1 => packed_ids.push(task.id),
+            FtsFileKind::L2 => dedicated_ids.push(task.id),
+        }
+    }
+
+    let mut packed_files = HashMap::new();
+    if !packed_ids.is_empty() {
+        let opts = dfs::Options::default()
+            .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+            .with_type(FileType::FtsPackedFile);
+        let files = load_table_files(
+            &packed_ids,
+            ctx.dfs.clone(),
+            opts,
+            &ctx.local_dirs,
+            ctx.for_restore,
+        )
+        .await?;
+        for file in files {
+            let file_id = file.id();
+            let packed = PackedFile::new(file).map_err(|e| -> Error {
+                box_err!("Failed to open FTS packed file {}: {}", file_id, e)
+            })?;
+            packed_files.insert(file_id, packed);
+        }
+    }
+
+    let mut dedicated_files = HashMap::new();
+    if !dedicated_ids.is_empty() {
+        let opts = dfs::Options::default()
+            .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+            .with_type(FileType::FtsDedicatedFile);
+        let files = load_table_files(
+            &dedicated_ids,
+            ctx.dfs.clone(),
+            opts,
+            &ctx.local_dirs,
+            ctx.for_restore,
+        )
+        .await?;
+        for file in files {
+            let file_id = file.id();
+            let ia_file = file
+                .clone()
+                .as_any()
+                .downcast::<IaFile>()
+                .map_err(|_| -> Error {
+                    box_err!("FTS dedicated file {} must be loaded as IaFile", file_id)
+                })?;
+            let dedicated =
+                EDedicatedFile::new_with_info(ia_file, HBlockCache::new(CacheType::None, 0), ())
+                    .map_err(|e| -> Error {
+                        box_err!("Failed to open FTS dedicated file {}: {}", file_id, e)
+                    })?;
+            dedicated_files.insert(file_id, dedicated);
+        }
+    }
+
+    let packed_dfs_opts = dfs::Options::default()
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+        .with_type(FileType::FtsPackedFile);
+    let dedicated_dfs_opts = dfs::Options::default()
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
+        .with_type(FileType::FtsDedicatedFile);
+
+    for task in tasks {
+        match task.kind {
+            FtsFileKind::L0 { snap_version } => {
+                let file = packed_files.get(&task.id).ok_or_else(|| -> Error {
+                    box_err!("missing packed file {} for FTS compaction", task.id)
+                })?;
+                match rewrite_packed_file(file, &inplace_spec, fts_packed_build_opts)
+                    .await
+                    .map_err(|e| -> Error {
+                        box_err!("Failed to rewrite FTS packed file {}: {}", task.id, e)
+                    })? {
+                    InplaceResult::NoChange => {}
+                    InplaceResult::Removed => {
+                        update.mut_l0_remove_files().push(task.id);
+                    }
+                    InplaceResult::Rewritten { data, summary } => {
+                        let new_id = id_allocator.alloc_id().await;
+                        ctx.dfs
+                            .create(new_id, data, packed_dfs_opts)
+                            .await
+                            .map_err(Error::DfsError)?;
+                        update.mut_l0_add_files().push(packed_summary_to_l0_info(
+                            new_id,
+                            summary,
+                            snap_version,
+                        ));
+                        update.mut_l0_remove_files().push(task.id);
+                    }
+                }
+            }
+            FtsFileKind::L1 => {
+                let file = packed_files.get(&task.id).ok_or_else(|| -> Error {
+                    box_err!("missing packed file {} for FTS compaction", task.id)
+                })?;
+                match rewrite_packed_file(file, &inplace_spec, fts_packed_build_opts)
+                    .await
+                    .map_err(|e| -> Error {
+                        box_err!("Failed to rewrite FTS packed file {}: {}", task.id, e)
+                    })? {
+                    InplaceResult::NoChange => {}
+                    InplaceResult::Removed => {
+                        update.mut_l1_remove_files().push(task.id);
+                    }
+                    InplaceResult::Rewritten { data, summary } => {
+                        let new_id = id_allocator.alloc_id().await;
+                        ctx.dfs
+                            .create(new_id, data, packed_dfs_opts)
+                            .await
+                            .map_err(Error::DfsError)?;
+                        update
+                            .mut_l1_add_files()
+                            .push(packed_summary_to_l1_info(new_id, summary));
+                        update.mut_l1_remove_files().push(task.id);
+                    }
+                }
+            }
+            FtsFileKind::L2 => {
+                let file = dedicated_files.get(&task.id).ok_or_else(|| -> Error {
+                    box_err!("missing dedicated file {} for FTS compaction", task.id)
+                })?;
+                match rewrite_dedicated_file(file, &inplace_spec, fts_dedicated_build_opts)
+                    .await
+                    .map_err(|e| -> Error {
+                        box_err!("Failed to rewrite FTS dedicated file {}: {}", task.id, e)
+                    })? {
+                    InplaceResult::NoChange => {}
+                    InplaceResult::Removed => {
+                        update.mut_l2_remove_files().push(task.id);
+                    }
+                    InplaceResult::Rewritten { data, summary } => {
+                        let new_id = id_allocator.alloc_id().await;
+                        ctx.dfs
+                            .create(new_id, data, dedicated_dfs_opts)
+                            .await
+                            .map_err(Error::DfsError)?;
+                        update
+                            .mut_l2_add_files()
+                            .push(dedicated_summary_to_l2_info(new_id, summary));
+                        update.mut_l2_remove_files().push(task.id);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(update)
 }
 
 /// Compact files in place to remove data covered by delete prefixes.

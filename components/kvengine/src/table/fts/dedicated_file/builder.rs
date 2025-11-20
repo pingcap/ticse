@@ -28,7 +28,9 @@ use crate::{
 compile_error!("DedicatedFile builder can't be compiled on a big-endian platform.");
 
 /// Options for building a `DedicatedFile`.
-#[derive(Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct DedicatedFileBuilderOptions {
     /// Target size for Handle Blocks. Blocks may be larger if a single primary
     /// key's data causes the block to exceed this size. Default is 1 MiB.

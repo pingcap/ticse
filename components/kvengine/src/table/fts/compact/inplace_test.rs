@@ -149,7 +149,7 @@ async fn check_packed(
     spec: &InplaceSpec,
     expect: ExpectOutcome<'_>,
 ) -> Result<()> {
-    match rewrite_packed_file(file, spec, PackedFileBuilderOptions::default()).await? {
+    match rewrite_packed_file(file, spec, &PackedFileBuilderOptions::default()).await? {
         InplaceResult::NoChange => match expect {
             ExpectOutcome::NoChange => Ok(()),
             _ => bail!("expected {:?}, got NoChange", expect_name(&expect)),
@@ -170,7 +170,7 @@ async fn check_dedicated(
     spec: &InplaceSpec,
     expect: ExpectOutcome<'_>,
 ) -> Result<()> {
-    match rewrite_dedicated_file(file, spec, DedicatedFileBuilderOptions::default()).await? {
+    match rewrite_dedicated_file(file, spec, &DedicatedFileBuilderOptions::default()).await? {
         InplaceResult::NoChange => match expect {
             ExpectOutcome::NoChange => Ok(()),
             _ => bail!("expected {:?}, got NoChange", expect_name(&expect)),

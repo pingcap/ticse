@@ -75,12 +75,12 @@ pub type DedicatedInplaceResult = InplaceResult<DedicatedFileBuildSummary>;
 pub async fn rewrite_packed_file(
     source: &PackedFile<()>,
     spec: &InplaceSpec,
-    options: PackedFileBuilderOptions,
+    options: &PackedFileBuilderOptions,
 ) -> Result<PackedInplaceResult> {
     validate_range_if_needed(spec)?;
     let mut lp_iter = source.lp_iter()?;
     let mut buffer = Vec::new();
-    let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
+    let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), *options);
     let mut wrote_lp = 0usize;
     let mut changed = false;
     let mut saw_input = false;
@@ -162,7 +162,7 @@ pub async fn rewrite_packed_file(
 pub async fn rewrite_dedicated_file<Info: Clone>(
     file: &EDedicatedFile<Info>,
     spec: &InplaceSpec,
-    options: DedicatedFileBuilderOptions,
+    options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
     validate_range_if_needed(spec)?;
     match file {
@@ -174,7 +174,7 @@ pub async fn rewrite_dedicated_file<Info: Clone>(
 async fn rewrite_dedicated_int<Info>(
     file: &DedicatedFile<Info, IntPk>,
     spec: &InplaceSpec,
-    options: DedicatedFileBuilderOptions,
+    options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
     let mut iter = file.pk_iter()?;
     let collected = collect_int_entries(&mut iter, file.props().get_table_id(), spec).await?;
@@ -190,7 +190,7 @@ async fn rewrite_dedicated_int<Info>(
     let mut buffer = Vec::new();
     let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
-        options,
+        *options,
         file.props().get_table_id(),
         file.props().get_lp_key(),
     )?;
@@ -210,7 +210,7 @@ async fn rewrite_dedicated_int<Info>(
 async fn rewrite_dedicated_common<Info>(
     file: &DedicatedFile<Info, CommonPk>,
     spec: &InplaceSpec,
-    options: DedicatedFileBuilderOptions,
+    options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
     let mut iter = file.pk_iter()?;
     let collected = collect_common_entries(&mut iter, file.props().get_table_id(), spec).await?;
@@ -226,7 +226,7 @@ async fn rewrite_dedicated_common<Info>(
     let mut buffer = Vec::new();
     let mut builder: DedicatedFileBuilder<_, CommonPk> = DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
-        options,
+        *options,
         file.props().get_table_id(),
         file.props().get_lp_key(),
     )?;
