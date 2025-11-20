@@ -9793,6 +9793,7 @@ dependencies = [
  "bstr",
  "byteorder",
  "chrono",
+ "chrono-tz",
  "codec",
  "file_system",
  "flate2",
