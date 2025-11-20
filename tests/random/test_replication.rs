@@ -258,15 +258,16 @@ fn test_random_replication() {
     // Get task list has rep-task.
     let get_task_list_url =
         format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={KEYSPACE_ID}");
-    let resp = dispatch_http(
-        &worker_client,
-        get_task_list_url.clone(),
-        "GET",
-        "".to_string(),
-    )
-    .unwrap();
-    info!("get task resp: {}", resp);
-    assert!(resp.contains(changefeed_id));
+    must_wait(
+        || {
+            let resp =
+                dispatch_http(&worker_client, &get_task_list_url, "GET", "".to_string()).unwrap();
+            info!("get task resp: {}", resp);
+            resp.contains(changefeed_id)
+        },
+        10,
+        || "wait for changefeed created timeout".into(),
+    );
 
     // Start sync_diff_worker.
     let upstream = get_tidb_conn_params(&tc, &keyspace_manager, KEYSPACE_ID);
@@ -405,9 +406,16 @@ fn test_random_replication() {
         let resp = dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
         info!("add task resp: {}", resp);
 
-        let resp = dispatch_http(&worker_client, get_task_list_url, "GET", "".to_string()).unwrap();
-        info!("get task resp: {}", resp);
-        assert!(resp.contains(changefeed_id));
+        must_wait(
+            || {
+                let resp = dispatch_http(&worker_client, &get_task_list_url, "GET", "".to_string())
+                    .unwrap();
+                info!("get task resp: {}", resp);
+                resp.contains(changefeed_id)
+            },
+            10,
+            || "wait for changefeed created timeout".into(),
+        );
     }
 
     let pd_client = cluster.get_pd_client_ext();

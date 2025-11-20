@@ -165,7 +165,7 @@ pub struct RegionProgress {
     pub region_id: u64,
     pub entries: HashMap<u64 /* log_index */, RaftLogOpWithCounter>,
     pub synced_index: u64,
-    pub commit_index: u64,
+    commit_index: u64,
 
     pub truncated_index: TruncatedIndex,
     // The original commit index sync from upstream TiKV to associate with the truncated index. As
@@ -197,6 +197,21 @@ impl RegionProgress {
             commit_index: 0,
             truncated_index: TruncatedIndex::default(),
             origin_commit_indexes: HashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub fn commit_index(&self) -> u64 {
+        self.commit_index
+    }
+
+    #[inline]
+    pub fn update_commit_index(&mut self, new_commit_index: u64) -> bool {
+        if self.commit_index < new_commit_index {
+            self.commit_index = new_commit_index;
+            true
+        } else {
+            false
         }
     }
 
@@ -667,19 +682,27 @@ impl MergedEngine {
                 debug_assert_eq!(shard_meta.range.keyspace_id, keyspace_id);
                 shard_meta.engine_id = merged_store_id;
 
-                let preprocess_index = raft_state.get_last_preprocessed_index();
                 let region_progress = region_progresses
                     .entry(region_id)
                     .or_insert(RegionProgress::new(keyspace_id, region_id));
-                let merged_commit_index = region_progress.commit_index;
 
-                // Fetch uncommitted entries, and insert them into region progress, so that they
+                let preprocess_index = raft_state.get_last_preprocessed_index();
+                let origin_commit = raft_state.get_commit();
+                let origin_truncated_index = origin
+                    .get_truncated_index(peer_id)
+                    .unwrap_or_default()
+                    .max(RAFT_INIT_LOG_INDEX);
+
+                let merged_commit_index = region_progress.commit_index();
+                let merged_truncated_index = region_progress.truncated_index();
+
+                // Fetch entries, and insert them into region progress, so that they
                 // will be replayed when commit index advances (during sync_merged).
-                if raft_state.get_last_index() > preprocess_index {
-                    let low_idx = preprocess_index + 1;
+                if raft_state.get_last_index() > merged_commit_index {
+                    let low_idx = cmp::max(merged_commit_index, origin_truncated_index) + 1;
                     let high_idx = raft_state.get_last_index() + 1;
                     debug!(
-                        "{} recover_from_backup: fetch uncommitted entries: [{}, {})",
+                        "{} recover_from_backup: fetch entries: [{}, {})",
                         tag, low_idx, high_idx; "origin" => %origin_tag);
                     if let Err(err) = fetch_raft_entries_to_region_progress(
                         tag,
@@ -690,24 +713,15 @@ impl MergedEngine {
                         region_progress,
                     ) {
                         panic!(
-                            "{} recover_from_backup: fetch uncommitted entries failed, low: {}, high: {}, err: {}, origin: {}",
+                            "{} recover_from_backup: fetch entries failed, low: {}, high: {}, err: {}, origin: {}",
                             tag, low_idx, high_idx, err, origin_tag
                         );
                     }
                 }
 
-                // Committed entries will be replayed right away during the recovery process
-                // below.
-                let origin_commit = raft_state.get_commit();
-                let commit = origin_commit.max(region_progress.commit_index);
-                if merged_commit_index >= commit {
+                if merged_commit_index > origin_commit {
                     continue;
                 }
-
-                let origin_truncated_index = origin
-                    .get_truncated_index(peer_id)
-                    .unwrap_or_default()
-                    .max(RAFT_INIT_LOG_INDEX);
 
                 // merge states
                 let peer_is_newer = regions_raft_progress.update(region_id, &raft_state);
@@ -733,7 +747,7 @@ impl MergedEngine {
                     if let Some(box parent) = &shard_meta.parent
                         && parent.id != region_id
                     {
-                        let parent_tag = shard_meta.tag();
+                        let parent_tag = parent.tag();
                         let parent_peer_id = *region_peers_map.get(&parent.id).unwrap_or_else(|| {
                             panic!("{} recover_from_backup: parent region not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
                         });
@@ -755,9 +769,9 @@ impl MergedEngine {
                             "origin" => %origin_tag, "parent" => %parent_tag, "parent_peer" => parent_peer_id);
                     }
 
-                    region_progress.commit_index = commit;
+                    region_progress.update_commit_index(origin_commit);
                     region_progress.synced_index = preprocess_index;
-                    if shard_meta_is_restored_from_snapshot(&shard_meta, commit) {
+                    if !shard_meta_is_restored_from_snapshot(&shard_meta, origin_commit) {
                         region_progress.truncated_index = TruncatedIndex {
                             truncated_index: origin_truncated_index,
                             commit_index_for_truncate: origin_commit,
@@ -770,27 +784,34 @@ impl MergedEngine {
                     }
                 }
 
-                // merge raft logs
-                let low_idx = origin_truncated_index.max(region_progress.truncated_index()) + 1;
-                let high_idx = commit + 1;
-                if low_idx < high_idx {
-                    debug!(
-                        "{} recover_from_backup: fetch committed entries: [{}, {})",
-                        tag, low_idx, high_idx;
-                        "origin" => %origin_tag, "progress" => ?region_progress);
-                    if let Err(err) = fetch_raft_entries_to_region_progress(
-                        tag,
-                        &origin,
-                        peer_id,
-                        low_idx,
-                        high_idx,
-                        region_progress,
-                    ) {
-                        panic!(
-                            "{} recover_from_backup: fetch committed entries failed, low: {}, high: {}, err: {}, origin: {}",
-                            tag, low_idx, high_idx, err, origin_tag
-                        );
+                let new_truncated_index = region_progress.truncated_index();
+                if new_truncated_index < merged_truncated_index {
+                    // The newer peer has smaller truncated index.
+                    let low_idx = origin_truncated_index.max(new_truncated_index) + 1;
+                    let high_idx = merged_truncated_index + 1;
+                    if low_idx < high_idx {
+                        debug!(
+                            "{} recover_from_backup: fetch more entries: [{}, {})",
+                            tag, low_idx, high_idx;
+                            "origin" => %origin_tag, "progress" => ?region_progress);
+                        if let Err(err) = fetch_raft_entries_to_region_progress(
+                            tag,
+                            &origin,
+                            peer_id,
+                            low_idx,
+                            high_idx,
+                            region_progress,
+                        ) {
+                            panic!(
+                                "{} recover_from_backup: fetch more entries failed, low: {}, high: {}, err: {}, origin: {}",
+                                tag, low_idx, high_idx, err, origin_tag
+                            );
+                        }
                     }
+                } else if new_truncated_index > merged_truncated_index {
+                    region_progress
+                        .entries
+                        .retain(|_, v| v.index > new_truncated_index);
                 }
 
                 if raft_wb.estimated_size() >= ctx.config.raft_write_batch_size.0 as usize {
@@ -812,9 +833,10 @@ impl MergedEngine {
 
             let mut committed_entries = vec![];
 
-            if progress.commit_index > progress.truncated_index() {
+            let commit_index = progress.commit_index();
+            if commit_index > progress.truncated_index() {
                 progress.entries.retain(|_, v| {
-                    if v.index <= progress.commit_index {
+                    if v.index <= commit_index {
                         committed_entries.push(v.to_entry());
                     }
                     // Retain not-synced, so that they will be replayed when commit index advances
@@ -913,7 +935,7 @@ impl MergedEngine {
             let region_progress = region_progresses
                 .entry(region_id)
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
-            region_progress.commit_index = raft_state.get_commit();
+            region_progress.update_commit_index(raft_state.get_commit());
             region_progress.synced_index = raft_state.get_last_preprocessed_index();
             region_progress.truncated_index = TruncatedIndex {
                 truncated_index: merged_raft
@@ -925,10 +947,10 @@ impl MergedEngine {
                 region_progress.entries = entries.clone();
             }
 
-            if region_progress.commit_index > region_progress.synced_index {
+            if region_progress.commit_index() > region_progress.synced_index {
                 // Fetch committed entries for `sync_merged`.
                 let low_idx = region_progress.synced_index + 1;
-                let high_idx = region_progress.commit_index + 1;
+                let high_idx = region_progress.commit_index() + 1;
                 debug!(
                     "{} recover_from_merged_raft_engine: fetch committed entries: [{}, {})",
                     tag, low_idx, high_idx; "progress" => ?region_progress);
@@ -1180,8 +1202,7 @@ impl MergedEngine {
                         progress
                             .origin_commit_indexes
                             .insert(store_id, origin_commit);
-                        if origin_commit > progress.commit_index {
-                            progress.commit_index = origin_commit;
+                        if progress.update_commit_index(origin_commit) {
                             debug!(
                                 "{} update_wal: advance commit index {}",
                                 tag, progress.commit_index; "origin" => %origin_tag);
@@ -1385,7 +1406,7 @@ impl MergedEngine {
 
         let progress = self.region_progresses.get_mut(&updated_region).unwrap();
         let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
-        let high: u64 = progress.commit_index + 1;
+        let high: u64 = progress.commit_index() + 1;
         debug!("{} sync_merged: [{}, {})", tag, low, high);
         if low >= high {
             return Ok(SyncRegionResult::Finished);
