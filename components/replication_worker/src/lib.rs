@@ -99,6 +99,9 @@ pub struct ReplicationWorkerConfig {
     /// The maximum time span of a WAL target since the last one. Ref:
     /// WalProgressFetcher.
     pub max_wal_target_time_span: ReadableDuration,
+    /// Whether to fetch WAL target from backup. Used to work around broken
+    /// backups or bugs.
+    pub fetch_wal_target_from_backup: bool,
 
     pub merged_engine: MergedEngineConfig,
 }
@@ -120,6 +123,7 @@ impl Default for ReplicationWorkerConfig {
             local_file_gc_timeout: ReadableDuration::secs(600), // 10m
             skip_store_addr_keywords: vec![],
             max_wal_target_time_span: ReadableDuration::secs(600), // 10m
+            fetch_wal_target_from_backup: true,
             merged_engine: Default::default(),
         }
     }

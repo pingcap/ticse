@@ -86,7 +86,6 @@ fn test_merged_engine_once() {
             raft_write_batch_size: ReadableSize::kb(256),
             ..Default::default()
         },
-        max_wal_target_time_span: Duration::from_secs(60),
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
         force_stop: Default::default(),
     };

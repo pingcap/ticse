@@ -93,6 +93,8 @@ pub(crate) struct WalProgressFetcher {
     /// As the targets fetched from rfengine are always of the current time, if
     /// the last target is too old, target will be fetched from backup.
     max_target_time_span: Duration,
+
+    fetch_wal_target_from_backup: bool,
 }
 
 impl WalProgressFetcher {
@@ -115,6 +117,7 @@ impl WalProgressFetcher {
             fs.clone(),
             config.skip_store_addr_keywords.clone(),
             config.max_wal_target_time_span.0,
+            config.fetch_wal_target_from_backup,
         ));
         thread_pool.spawn(async move {
             loop {
@@ -152,6 +155,7 @@ impl WalProgressFetcher {
         fs: Arc<S3Fs>,
         skip_store_addr_keywords: Vec<String>,
         max_target_time_span: Duration,
+        fetch_wal_target_from_backup: bool,
     ) -> Self {
         let http_client = pd
             .get_security_mgr()
@@ -167,6 +171,7 @@ impl WalProgressFetcher {
             fs,
             skip_store_addr_keywords,
             max_target_time_span,
+            fetch_wal_target_from_backup,
         }
     }
 
@@ -194,25 +199,23 @@ impl WalProgressFetcher {
         } else {
             self.synced_target_ts.get()
         };
-        if last_target_ts.is_zero() {
-            // Can not get target anymore. Should send an alarm.
-            warn!("WalProgressFetcher: skip fetch, last_target_ts is zero");
-            debug_assert!(false);
-            REP_FEATCH_WAL_TARGET_COUNTER
-                .with_label_values(&["fatal", "last_target_ts_zero"])
-                .inc();
-            return Ok(None);
-        }
+        debug_assert!(!last_target_ts.is_zero());
 
-        let now = TimeStamp::now();
-        if now.physical().saturating_sub(last_target_ts.physical())
-            < self.max_target_time_span.as_millis() as u64
-        {
-            let (ts, progresses) = self.fetch_from_rfengine(last_target_ts).await?;
-            Ok(Some((ts, progresses)))
-        } else {
+        if self.should_fetch_from_backup(last_target_ts) {
             self.fetch_from_backup(last_target_ts).await
+        } else {
+            self.fetch_from_rfengine(last_target_ts)
+                .await
+                .map(|x| Some(x))
         }
+    }
+
+    fn should_fetch_from_backup(&self, last_target_ts: TimeStamp) -> bool {
+        self.fetch_wal_target_from_backup
+            && TimeStamp::now()
+                .physical()
+                .saturating_sub(last_target_ts.physical())
+                >= self.max_target_time_span.as_millis() as u64
     }
 
     async fn fetch_from_rfengine(
@@ -353,7 +356,7 @@ impl WalProgressFetcher {
             let mut meta = rfenginepb::ClusterBackupMeta::new();
             box_try!(meta.merge_from_bytes(&object));
 
-            // The `backup_ts` must be larger than last_target_ts. See
+            // The `backup_ts` must be larger than `last_target_ts`. See
             // `IncrementalBackupFile::from_backup_ts`.
             if !meta.is_lightweight || meta.backup_ts <= last_target_ts.into_inner() {
                 // Will dead loop here.
@@ -364,13 +367,13 @@ impl WalProgressFetcher {
                 );
                 debug_assert!(false);
                 REP_FEATCH_WAL_TARGET_COUNTER
-                    .with_label_values(&["fatal", "no_valid_backup"])
+                    .with_label_values(&["fatal", "invalid_backup"])
                     .inc();
                 return Err(box_err!("invalid backup meta"));
             }
 
             if meta.safe_ts > last_target_ts.into_inner() {
-                // Retry previous backups.
+                // Try previous backup.
                 let origin_span = time_span;
                 time_span = origin_span.saturating_sub(origin_span / 2);
                 if time_span < MIN_TARGET_TIME_SPAN {
@@ -484,17 +487,17 @@ impl UpdateWalResult {
 }
 
 fn filter_stores(
-    skip_stores_addr_keyword: &[String],
+    skip_store_addr_keywords: &[String],
     stores: Vec<metapb::Store>,
 ) -> Vec<metapb::Store> {
-    if skip_stores_addr_keyword.is_empty() {
+    if skip_store_addr_keywords.is_empty() {
         return stores;
     }
     stores
         .into_iter()
         .filter(|store| {
             // Store address NOT contains ANY keyword.
-            !skip_stores_addr_keyword
+            !skip_store_addr_keywords
                 .iter()
                 .any(|keyword| store.get_address().contains(keyword))
         })

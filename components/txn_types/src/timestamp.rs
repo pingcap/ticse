@@ -92,11 +92,6 @@ impl TimeStamp {
     pub fn duration_since(self, other: TimeStamp) -> std::time::Duration {
         std::time::Duration::from_millis(self.0.saturating_sub(other.0) >> TSO_PHYSICAL_SHIFT_BITS)
     }
-
-    pub fn saturating_sub(self, duration: std::time::Duration) -> Self {
-        let physical = self.physical().saturating_sub(duration.as_millis() as u64);
-        TimeStamp::compose(physical, self.logical())
-    }
 }
 
 impl From<u64> for TimeStamp {
