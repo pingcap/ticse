@@ -104,7 +104,6 @@ pub struct MergedEngineContext {
     pub local_dir: PathBuf,
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
-    pub max_wal_target_time_span: Duration,
     pub security_config: Arc<SecurityConfig>,
 
     #[allow(dead_code)]
@@ -360,13 +359,12 @@ impl MergedEngine {
             let (region_progresses, store_progresses, backup_meta) =
                 box_try!(Self::recover_from_backup(&ctx, backup_meta, &raft));
             manifest.store_progresses = store_progresses;
-
-            // Fallback `max_wal_target_time_span` as `backup_ts` may not be synced before
-            // persist. Then `WalProgressFetcher` will get this backup again as
-            // target. And we don't pass this backup to `WalProgressFetcher` for easier.
-            let fake_synced_target_ts =
-                TimeStamp::new(backup_meta.backup_ts).saturating_sub(ctx.max_wal_target_time_span);
-            manifest.synced_target_ts = fake_synced_target_ts;
+            // Note: If we persist the manifest and restart before sync to the `backup_ts`,
+            // the time span of next target will exceed the
+            // `max_wal_target_time_span`. The exceeded duration should be no more
+            // that an interval of backup, i.e. 1 min in prod env, and should not
+            // be a problem. So we do not handle this condition for easier.
+            manifest.synced_target_ts = TimeStamp::new(backup_meta.backup_ts);
 
             // Note: manifest is not persisted here to avoid saving all entries. If
             // replication worker restart before next loop, we will recover from backup
@@ -377,7 +375,7 @@ impl MergedEngine {
                 // For backward compatibility. Then `WalProgressFetcher` will get latest
                 // progress from rfengine.
                 let now = TimeStamp::now();
-                warn!("No synced_target_ts in manifest, fallback to now: {}", now);
+                warn!("No synced_target_ts in manifest, use now: {}", now);
                 manifest.synced_target_ts = now;
             }
 

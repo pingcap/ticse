@@ -185,7 +185,6 @@ impl ReplicationWorker {
             security_config: Arc::new(security),
             config: config.merged_engine.clone(),
             master_key,
-            max_wal_target_time_span: config.max_wal_target_time_span.0,
             force_stop: force_stop.clone(),
         };
         let http_client = ctx
