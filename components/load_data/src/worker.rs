@@ -1335,7 +1335,7 @@ impl BuildingWorker {
                             .with_label_values(&[
                                 &self.task_ctx.task_id,
                                 &keyspace_id.to_string(),
-                                "sst_meta",
+                                "sst",
                             ])
                             .inc();
                     }
@@ -1357,7 +1357,7 @@ impl BuildingWorker {
                         .with_label_values(&[
                             &self.task_ctx.task_id,
                             &keyspace_id.to_string(),
-                            "sst_meta",
+                            "sst",
                         ])
                         .inc();
                 }
