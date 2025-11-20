@@ -295,6 +295,7 @@ impl RaftWorker {
         } else {
             return;
         };
+        fail_point!("rfstore_raft_worker_update_cfg");
         let max_batch_msg_limit = new_cfg.store_batch_system.max_batch_size();
         self.max_batch_msg_limit = max_batch_msg_limit;
         // /* Use 1 KB as the approximate per-message size.
@@ -792,6 +793,7 @@ impl IoWorker {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
     ) {
+        fail::fail_point!("rfstore_io_worker_update_cfg");
         if let Some(batch_size) = max_batch_size {
             self.max_batch_size = batch_size;
         }

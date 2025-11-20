@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 use tikv_util::{
-    config::{ReadableDuration, VersionTrack},
+    config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
 };
 
@@ -34,7 +34,7 @@ impl ConfigManager for RfstoreConfigManager {
         {
             let max_batch_size = change
                 .get("raft_worker_max_batch_size")
-                .map(|v| v.clone().into());
+                .map(|v| ReadableSize::from(v.clone()).0 as usize);
             let min_write_duration = change
                 .get("io_worker_min_write_duration")
                 .map(|v| ReadableDuration::from(v.clone()).0);
