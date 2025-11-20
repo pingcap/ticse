@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use clara_fts::{IndexWriterInMemory, MergedFileDecoder, TrackedDirectory};
+use clara_fts::{IndexWriterInMemory, MergedFileAsDirectory, MergedFileDecoder, TrackedDirectory};
 use tantivy::Directory;
 use tidb_query_datatype::codec::table::append_row_key;
 
@@ -144,6 +144,13 @@ async fn test_fts_destroy_range() -> Result<()> {
 
 // ---------- Helpers ----------
 
+fn index_doc_count(index_bytes: &Bytes) -> Result<u32> {
+    let directory = MergedFileAsDirectory::from_bytes(index_bytes.clone())?;
+    let index = tantivy::Index::open(directory)?;
+    let reader = index.reader()?;
+    Ok(reader.searcher().num_docs() as u32)
+}
+
 async fn check_packed(
     file: &PackedFile<()>,
     spec: &InplaceSpec,
@@ -267,6 +274,10 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     let mut lp_iter = file.lp_iter()?;
     let lp = lp_iter.next_lp().await?.expect("lp expected");
     let lp = lp.as_int_lp()?;
+    assert_eq!(
+        index_doc_count(lp.tantivy_index_data())?,
+        expected.len() as u32
+    );
     let mut iter = lp.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {
@@ -282,6 +293,16 @@ async fn assert_dedicated_handles(data: &Bytes, expected: &[i64]) -> Result<()> 
         EDedicatedFile::Int(f) => f,
         EDedicatedFile::Common(_) => bail!("expected int file"),
     };
+    assert_eq!(
+        file.open_tantivy_index()
+            .await
+            .unwrap()
+            .reader()
+            .unwrap()
+            .searcher()
+            .num_docs(),
+        expected.len() as u64
+    );
     let mut iter = file.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {
