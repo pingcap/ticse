@@ -191,10 +191,10 @@ macro_rules! txn_debug {
                     debug!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
                 }
                 if __trace_ctx.category_enabled($category) {
-                    let mut __events = Vec::with_capacity(txn_debug!(imp_count_fields $($args)*,));
-                    txn_debug!(imp_push_events __events; $($args)*,);
                     let __r = trace_event::flight_recorder::get_global_flight_recorder();
                     if let Some(__r) = __r.as_ref() {
+                        let mut __events = Vec::with_capacity(txn_debug!(imp_count_fields $($args)*,));
+                        txn_debug!(imp_push_events __events; $($args)*,);
                         __r.record(trace_event::types::Event {
                             category: $category,
                             name: $msg,
