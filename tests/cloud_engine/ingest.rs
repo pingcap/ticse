@@ -78,10 +78,6 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
     }
 }
 
-// =============================================================================
-// Helper Functions (ordered from simple to complex)
-// =============================================================================
-
 /// Prepare SST data for a key range.
 fn prepare_sst_data(start: usize, end: usize, value_offset: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     (start..end)
@@ -807,14 +803,17 @@ fn test_ingest_compaction_race_when_ingest_apply_first() {
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
 
+    // 1. Prepare SST data: [0, 50), [50, 100), [100, 150)
     let data_0_50 = prepare_sst_data(0, 50, 0);
     let data_50_100 = prepare_sst_data(50, 100, 1000);
     let data_100_150 = prepare_sst_data(100, 150, 0);
+
+    // 2. Write SST files
     let sst_0_50 = write_sst(cluster, &data_0_50, 100);
     let sst_50_100 = write_sst(cluster, &data_50_100, 200);
     let sst_100_150 = write_sst(cluster, &data_100_150, 101);
 
-    // T1: Ingest [0, 50) and [100, 150), creating gap [50, 100) in L3.
+    // 3. Ingest [0, 50) and [100, 150) → L3 has gap [50, 100)
     ingest_sst(cluster, nodes, &sst_0_50, &data_0_50[0].0);
     ingest_sst(cluster, nodes, &sst_100_150, &data_100_150[0].0);
     verify_data(&mut tikv_client, &data_0_50);
@@ -825,8 +824,10 @@ fn test_ingest_compaction_race_when_ingest_apply_first() {
     let stores = pd_client.get_all_stores(true).unwrap();
     let engine = cluster.get_kvengine(nodes[0]);
 
-    // T2: Trigger compaction, pause at major_compaction_after_input_determined.
+    // 4. Setup failpoint to pause compaction after input determination
     fail::cfg("major_compaction_after_input_determined", "pause").unwrap();
+
+    // 5. Trigger compaction in background (will pause after selecting input files)
     let compaction_task = {
         let stores = stores.clone();
         runtime.spawn(async move {
@@ -840,15 +841,15 @@ fn test_ingest_compaction_race_when_ingest_apply_first() {
             }
         })
     };
-    // Wait for compaction to reach failpoint.
-    thread::sleep(Duration::from_millis(1000));
-
-    // T3: While compaction is paused, ingest [50, 100) completes, fills gap.
-    ingest_sst(cluster, nodes, &sst_50_100, &data_50_100[0].0);
-    // Wait for ingest to complete and be applied to shard meta.
+    // Wait for compaction to reach failpoint (paused after input selection)
     thread::sleep(Duration::from_millis(500));
 
-    // T4: Resume compaction, which proposes using outdated input selection.
+    // 6. Ingest [50, 100) while compaction is paused L3 now has: [0, 50), [50,
+    //    100), [100, 150)
+    ingest_sst(cluster, nodes, &sst_50_100, &data_50_100[0].0);
+
+    // 7. Resume compaction, merges [0, 50) + [100, 150) → [0, 150) L3 now has: [0,
+    //    150) and [50, 100) → OVERLAP!
     fail::remove("major_compaction_after_input_determined");
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), compaction_task)
@@ -856,19 +857,21 @@ fn test_ingest_compaction_race_when_ingest_apply_first() {
             .expect("compaction timed out")
             .expect("compaction failed");
     });
-    // Wait for compaction to be fully applied to shard meta.
+    // Wait for compaction to be fully applied to shard meta
     thread::sleep(Duration::from_secs(1));
 
-    // T5: Overlap detection should prevent compaction from creating overlap.
+    // 8. Assert no overlap exists - the detection mechanism should have prevented
+    //    it
     check_and_assert_no_overlap(&engine, region_id);
 
-    // Verify meta_committed was called. If meta_committed was NOT called when
-    // overlap detected, shard.compacting would remain true and block future
-    // compactions.
+    // 9. Verify meta_committed was called by checking shard.compacting is false If
+    //    meta_committed was NOT called when overlap detected, shard.compacting
+    //    would remain true and block future compactions
     let is_compacting = engine.is_shard_compacting(region_id);
     assert_eq!(
         is_compacting,
         Some(false),
-        "shard.compacting should be false after rejected compaction"
+        "shard.compacting should be false after rejected compaction, \
+         indicating meta_committed was properly called"
     );
 }
