@@ -127,13 +127,9 @@ impl WalProgressFetcher {
                     Ok(Some((ts, progress))) => {
                         targets.push_back((ts, progress));
                     }
-                    Ok(None) => {
-                        REP_FEATCH_WAL_TARGET_COUNTER
-                            .with_label_values(&["none", ""])
-                            .inc();
-                    }
+                    Ok(None) => {}
                     Err(err) => {
-                        error!("fetch_target_ts_and_progress: failed: {:?}", err);
+                        error!("fetch_target: failed: {:?}", err);
                         REP_FEATCH_WAL_TARGET_COUNTER
                             .with_label_values(&["error", ""])
                             .inc();
@@ -353,61 +349,46 @@ impl WalProgressFetcher {
                     )
                     .await
             );
-            let mut meta = rfenginepb::ClusterBackupMeta::new();
-            box_try!(meta.merge_from_bytes(&object));
+            let mut backup_meta = rfenginepb::ClusterBackupMeta::new();
+            box_try!(backup_meta.merge_from_bytes(&object));
 
-            // The `backup_ts` must be larger than `last_target_ts`. See
-            // `IncrementalBackupFile::from_backup_ts`.
-            if !meta.is_lightweight || meta.backup_ts <= last_target_ts.into_inner() {
-                // Will dead loop here.
-                // Blacklist the backup and try another ?
-                error!("WalProgressFetcher: invalid backup meta";
-                    "backup" => backup_file.name(), "meta" => %meta,
-                    "last_target_ts" => ?last_target_ts,
-                );
-                debug_assert!(false);
-                REP_FEATCH_WAL_TARGET_COUNTER
-                    .with_label_values(&["fatal", "invalid_backup"])
-                    .inc();
-                return Err(box_err!("invalid backup meta"));
-            }
-
-            if meta.safe_ts > last_target_ts.into_inner() {
+            if !self.backup_is_valid(&backup_meta, last_target_ts) {
                 // Try previous backup.
                 let origin_span = time_span;
                 time_span = origin_span.saturating_sub(origin_span / 2);
                 if time_span < MIN_TARGET_TIME_SPAN {
-                    error!("WalProgressFetcher: no valid backup found, safe_ts always > last_target_ts";
-                        "backup" => backup_file.name(), "meta" => %meta,
-                        "last_target_ts" => ?last_target_ts,
-                    );
+                    error!("WalProgressFetcher: no valid backup";
+                        "backup" => backup_file.name(), "meta" => %backup_meta,
+                        "last_target_ts" => ?last_target_ts);
                     // Nothing to do, and the replication will stop.
                     // Should send an alarm.
                     REP_FEATCH_WAL_TARGET_COUNTER
                         .with_label_values(&["fatal", "no_valid_backup"])
                         .inc();
-                    return Err(Error::NoValidBackup("invalid safe_ts".into()));
+                    return Err(Error::NoValidBackup);
                 }
-                warn!("WalProgressFetcher: backup safe_ts too large, retry";
-                    "backup" => backup_file.name(), "meta" => %meta,
-                    "origin_span" => ?origin_span, "new_span" => ?time_span);
+                warn!("WalProgressFetcher: invalid backup, retry";
+                    "backup" => backup_file.name(), "meta" => %backup_meta,
+                    "origin_span" => ?origin_span, "new_span" => ?time_span,
+                    "last_target_ts" => ?last_target_ts);
                 REP_FEATCH_WAL_TARGET_COUNTER
-                    .with_label_values(&["warn", "retry_previous_backup"])
+                    .with_label_values(&["warn", "invalid_backup"])
                     .inc();
                 continue;
             }
 
-            let stores = meta.get_stores();
-            let mut progresses = HashMap::with_capacity(stores.len() + meta.tolerated_err as usize);
-            if meta.tolerated_err > 0 {
-                let error_stores = meta.get_tolerated_err_stores();
-                if error_stores.len() == meta.tolerated_err as usize {
+            let stores = backup_meta.get_stores();
+            let mut progresses =
+                HashMap::with_capacity(stores.len() + backup_meta.tolerated_err as usize);
+            if backup_meta.tolerated_err > 0 {
+                let error_stores = backup_meta.get_tolerated_err_stores();
+                if error_stores.len() == backup_meta.tolerated_err as usize {
                     for &store_id in error_stores {
                         progresses.insert(store_id, None);
                     }
                 } else {
                     // Backward compatibility. Use fake store id.
-                    for i in 0..meta.tolerated_err as u64 {
+                    for i in 0..backup_meta.tolerated_err as u64 {
                         progresses.insert(u64::MAX - i, None);
                     }
                 }
@@ -424,12 +405,12 @@ impl WalProgressFetcher {
                 );
             }
 
-            let target_ts = TimeStamp::new(meta.backup_ts);
+            let target_ts = TimeStamp::new(backup_meta.backup_ts);
             info!("WalProgressFetcher: fetched from backup";
                 "backup" => backup_file.name(),
                 "target_ts" => ?target_ts,
                 "last_target_ts" => ?last_target_ts,
-                "safe_ts" => ?TimeStamp::new(meta.safe_ts),
+                "safe_ts" => ?TimeStamp::new(backup_meta.safe_ts),
                 "progresses" => ?progresses,
             );
             REP_FEATCH_WAL_TARGET_COUNTER
@@ -437,6 +418,21 @@ impl WalProgressFetcher {
                 .inc();
             return Ok(Some((target_ts, progresses)));
         }
+    }
+
+    fn backup_is_valid(
+        &self,
+        backup_meta: &rfenginepb::ClusterBackupMeta,
+        last_target_ts: TimeStamp,
+    ) -> bool {
+        // The `backup_ts` must be larger than `last_target_ts`. See
+        // `IncrementalBackupFile::from_backup_ts`.
+        debug_assert!(backup_meta.backup_ts > last_target_ts.into_inner());
+
+        backup_meta.is_lightweight
+            && backup_meta.backup_ts > last_target_ts.into_inner()
+            && backup_meta.tolerated_err as usize <= self.tolerate_store_err()
+            && backup_meta.safe_ts <= last_target_ts.into_inner()
     }
 }
 
