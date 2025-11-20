@@ -1749,7 +1749,7 @@ impl Applier {
             ctx.router
                 .as_ref()
                 .unwrap()
-                .send_command(req, Callback::None);
+                .send_command(req, TraceContext::default(), Callback::None);
             self.mut_mem_table_state(&ctx.engine).proposed_time = Some(now);
 
             STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER.inc();
@@ -2625,6 +2625,7 @@ pub(crate) fn region_apply_conf_change(
 pub(crate) struct ApplyRouter {}
 
 pub use kvengine::shard::TERM_KEY;
+use trace_event::types::TraceContext;
 
 pub trait ApplyObserver: Send {
     fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);

@@ -65,6 +65,7 @@ use tikv_util::{
     Either,
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 use txn_types::Key;
 use uuid::Uuid;
 
@@ -2710,7 +2711,8 @@ impl Peer {
                 let (mut req, cb, _) = read.take_cmds().pop().unwrap();
                 assert_eq!(req.requests.len(), 1);
                 req.requests[0].set_read_index(*read_index);
-                let read_cmd = RaftCommand::new(req, cb);
+                // TODO: Pass a proper trace context here.
+                let read_cmd = RaftCommand::new(req, TraceContext::default(), cb);
                 info!(
                     "re-propose read index request because the response is lost";
                     "tag" => self.tag(),
