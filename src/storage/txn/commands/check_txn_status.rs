@@ -149,6 +149,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
                             "use_async_commit" => use_async_commit,
                             "min_commit_ts" => min_commit_ts,
                             "resolving_pessimistic_lock" => self.resolving_pessimistic_lock,
+                            "request_source" => %self.ctx.get_request_source(),
                         );
                     }
                     TxnStatus::PessimisticRollBack => {
@@ -164,6 +165,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
                             "use_async_commit" => use_async_commit,
                             "min_commit_ts" => min_commit_ts,
                             "resolving_pessimistic_lock" => self.resolving_pessimistic_lock,
+                            "request_source" => %self.ctx.get_request_source(),
                         );
                     }
                     _ => {}
@@ -188,6 +190,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
                         "check_txn_status wrote rollback for missing lock";
                         "key" => %self.primary_key,
                         "lock_ts" => self.lock_ts,
+                        "request_source" => %self.ctx.get_request_source(),
                     );
                 }
 

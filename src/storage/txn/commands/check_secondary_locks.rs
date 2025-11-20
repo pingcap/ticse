@@ -91,11 +91,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                             "check_secondary_locks rolled back pessimistic lock";
                             "key" => %key,
                             "start_ts" => self.start_ts,
-                            "lock_type" => ?LockType::Pessimistic,
                             "ttl" => ttl,
                             "for_update_ts" => for_update_ts,
                             "use_async_commit" => use_async_commit,
                             "min_commit_ts" => min_commit_ts,
+                            "request_source" => %self.ctx.get_request_source(),
                         );
                         let overlapped_write =
                             reader.get_txn_commit_record(&key).await?.unwrap_none();
@@ -136,8 +136,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             // needs to be protected.
             if need_rollback {
                 let has_mismatch_lock = mismatch_lock.is_some();
-                if let Some(l) = mismatch_lock {
-                    txn.mark_rollback_on_mismatching_lock(&key, l, true);
+                if let Some(ref l) = mismatch_lock {
+                    txn.mark_rollback_on_mismatching_lock(&key, l.clone(), true);
                 }
                 // We must protect this rollback in case this rollback is collapsed and a stale
                 // acquire_pessimistic_lock and prewrite succeed again.
@@ -149,6 +149,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                         "start_ts" => self.start_ts,
                         "has_overlapped_write" => has_overlapped_write,
                         "has_mismatch_lock" => has_mismatch_lock,
+                        "mismatch_lock" => ?mismatch_lock,
+                        "request_source" => %self.ctx.get_request_source(),
                     );
                     txn.put_write(key.clone(), self.start_ts, write.as_ref().to_bytes());
                     collapse_prev_rollback(&mut txn, &mut reader, &key)?;
@@ -229,9 +231,9 @@ pub mod tests {
         let cm = ConcurrencyManager::new(lock_ts);
         let command = crate::storage::txn::commands::CheckSecondaryLocks {
             ctx: ctx.clone(),
-            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
             keys: vec![Key::from_raw(key)],
             start_ts: lock_ts,
+            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
         };
         let result = command
             .process_write(
@@ -270,9 +272,9 @@ pub mod tests {
             let ts = TimeStamp::new(ts);
             let command = crate::storage::txn::commands::CheckSecondaryLocks {
                 ctx: Default::default(),
-                deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
                 keys: vec![key],
                 start_ts: ts,
+                deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
             };
             let result = command
                 .process_write(
