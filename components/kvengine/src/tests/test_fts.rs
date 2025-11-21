@@ -339,8 +339,8 @@ fn collect_int_handles(file: &L0File, table_id: i64) -> Vec<i64> {
 }
 
 fn decode_lp_table(lp_key: &[u8]) -> i64 {
-    let mut slice = &lp_key[..8];
-    NumberCodec::decode_i64(&mut slice)
+    let slice = &lp_key[..8];
+    NumberCodec::decode_i64(slice)
 }
 
 fn build_packed_file(
