@@ -762,7 +762,7 @@ impl IoWorker {
                                 total_estimated_size += task.raft_wb.estimated_size();
                                 tasks.push(task);
                             }
-                            IoWorkerTask::UpdateConfg {
+                            IoWorkerTask::UpdateConfig {
                                 max_batch_size,
                                 min_write_duration,
                             } => {
@@ -778,7 +778,7 @@ impl IoWorker {
                     }
                     self.handle_tasks(tasks);
                 }
-                IoWorkerTask::UpdateConfg {
+                IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
                 } => {

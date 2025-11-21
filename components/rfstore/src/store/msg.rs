@@ -327,7 +327,7 @@ pub(crate) struct IoTask {
 
 pub(crate) enum IoWorkerTask {
     IoTask(IoTask),
-    UpdateConfg {
+    UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
     },

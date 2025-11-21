@@ -39,7 +39,7 @@ impl ConfigManager for RfstoreConfigManager {
                 .get("io_worker_min_write_duration")
                 .map(|v| ReadableDuration::from(v.clone()).0);
             self.io_worker_sender
-                .send(Some(IoWorkerTask::UpdateConfg {
+                .send(Some(IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
                 }))
