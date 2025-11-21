@@ -121,7 +121,7 @@ impl Default for ReplicationWorkerConfig {
             incr_scan_concurrency_limit: 1024,
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
-            local_file_gc_timeout: ReadableDuration::secs(600), // 10m
+            local_file_gc_timeout: ReadableDuration::minutes(10),
             skip_store_addr_keywords: vec![],
             min_wal_target_time_span: ReadableDuration::minutes(5),
             max_wal_target_time_span: ReadableDuration::minutes(20),

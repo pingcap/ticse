@@ -444,10 +444,10 @@ impl WalProgressFetcher {
 
             if self.backup_is_valid(&backup_meta, last_target_ts) {
                 return Ok((backup_file, backup_meta));
-            } else {
-                debug!("WalProgressFetcher: backup is invalid";
-                    "meta" => ?backup_meta, "last_target_ts" => ?last_target_ts);
             }
+
+            debug!("WalProgressFetcher: backup is invalid";
+                "meta" => %backup_meta, "last_target_ts" => ?last_target_ts);
             REP_FEATCH_WAL_TARGET_COUNTER
                 .with_label_values(&["info", "invalid_backup"])
                 .inc();
@@ -596,6 +596,7 @@ impl SkippedStores {
             return Ok(());
         }
 
+        // Includes tombstone stores.
         let ori_stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), false).await?;
         self.inner = get_skipped_stores(&self.skip_store_addr_keywords, &ori_stores);
         self.update_time = Some(now);
