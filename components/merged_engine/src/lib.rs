@@ -8,6 +8,7 @@ mod preprocessor;
 
 use std::{
     cmp,
+    cmp::Ordering,
     collections::{
         hash_map::Entry as HashMapEntry, HashMap as StdHashMap, HashSet as StdHashSet, VecDeque,
     },
@@ -783,33 +784,37 @@ impl MergedEngine {
                 }
 
                 let new_truncated_index = region_progress.truncated_index();
-                if new_truncated_index < merged_truncated_index {
-                    // The newer peer has smaller truncated index.
-                    let low_idx = origin_truncated_index.max(new_truncated_index) + 1;
-                    let high_idx = merged_truncated_index + 1;
-                    if low_idx < high_idx {
-                        debug!(
-                            "{} recover_from_backup: fetch more entries: [{}, {})",
-                            tag, low_idx, high_idx;
-                            "origin" => %origin_tag, "progress" => ?region_progress);
-                        if let Err(err) = fetch_raft_entries_to_region_progress(
-                            tag,
-                            &origin,
-                            peer_id,
-                            low_idx,
-                            high_idx,
-                            region_progress,
-                        ) {
-                            panic!(
-                                "{} recover_from_backup: fetch more entries failed, low: {}, high: {}, err: {}, origin: {}",
-                                tag, low_idx, high_idx, err, origin_tag
-                            );
+                match new_truncated_index.cmp(&merged_truncated_index) {
+                    Ordering::Less => {
+                        // The newer peer has smaller truncated index.
+                        let low_idx = origin_truncated_index.max(new_truncated_index) + 1;
+                        let high_idx = merged_truncated_index + 1;
+                        if low_idx < high_idx {
+                            debug!(
+                                "{} recover_from_backup: fetch more entries: [{}, {})",
+                                tag, low_idx, high_idx;
+                                "origin" => %origin_tag, "progress" => ?region_progress);
+                            if let Err(err) = fetch_raft_entries_to_region_progress(
+                                tag,
+                                &origin,
+                                peer_id,
+                                low_idx,
+                                high_idx,
+                                region_progress,
+                            ) {
+                                panic!(
+                                    "{} recover_from_backup: fetch more entries failed, low: {}, high: {}, err: {}, origin: {}",
+                                    tag, low_idx, high_idx, err, origin_tag
+                                );
+                            }
                         }
                     }
-                } else if new_truncated_index > merged_truncated_index {
-                    region_progress
-                        .entries
-                        .retain(|_, v| v.index > new_truncated_index);
+                    Ordering::Equal => {}
+                    Ordering::Greater => {
+                        region_progress
+                            .entries
+                            .retain(|_, v| v.index > new_truncated_index);
+                    }
                 }
 
                 if raft_wb.estimated_size() >= ctx.config.raft_write_batch_size.0 as usize {

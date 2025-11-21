@@ -166,8 +166,11 @@ fn test_random_replication() {
     rep_config.report_region_interval = ReadableDuration::secs(3);
     rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
     // 0s: always fetch target from backup.
-    rep_config.max_wal_target_time_span =
-        ReadableDuration::secs(*[0, 10, 30].choose(&mut rng).unwrap());
+    let (min_wal_target_time_span, max_wal_target_time_span) =
+        *[(0, 10), (10, 20), (30, 60)].choose(&mut rng).unwrap();
+    rep_config.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
+    rep_config.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
+    rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.
     rep_config.merged_engine.block_cache_size = ReadableSize::mb(64).into();
     rep_config.merged_engine.mem_table_size = cluster.get_mem_table_size();
     rep_config.merged_engine.raft_write_batch_size = ReadableSize::kb(256);
