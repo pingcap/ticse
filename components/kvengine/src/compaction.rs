@@ -73,7 +73,7 @@ use crate::{
         schema_file::SchemaFile,
         sstable::{self, builder::TableBuilderOptions, BlockCache, L0Builder, SsTable},
         vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
-        BoundedDataSet, ChecksumType, DataBound, InnerKey, SnapVersion,
+        BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
     },
     table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
     util::{
@@ -3537,13 +3537,16 @@ pub fn build_inplace_spec_from_ctx(
         InPlaceCompaction::DestroyRange(data) => {
             let prefixes = DeletePrefixes::unmarshal(data, req.keyspace_id())
                 .prefixes
-                .clone();
+                .into_iter()
+                .map(|p| OwnedInnerKey::new(Bytes::from(p)).to_vec())
+                .collect();
             Ok(InplaceSpec::DestroyRange { prefixes })
         }
         InPlaceCompaction::Unknown => Err(box_err!("unknown inplace compaction spec")),
     }
 }
 
+// TODO: fts dedicated file must be opened as IaFile
 async fn compact_fts_inplace(
     ctx: &CompactionCtx,
     spec: &InPlaceCompaction,

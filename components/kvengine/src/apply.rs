@@ -541,9 +541,10 @@ impl EngineCore {
         }
         let shard = shard.unwrap();
         info!(
-            "{} kvengine apply change set sequence: {}",
+            "{} kvengine apply change set sequence: {}, cs: {:?}",
             shard.tag(),
-            cs.sequence
+            cs.sequence,
+            cs
         );
         if shard.ver != cs.shard_ver {
             warn!(
@@ -1012,6 +1013,9 @@ impl EngineCore {
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
         shard.set_data(builder.build());
+        if cs.has_fts_update() {
+            self.apply_fts_update(shard, cs);
+        }
         let del_prefixes = shard.get_del_prefixes();
         let new_del_prefixes = del_prefixes.split(&done);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
@@ -1027,6 +1031,9 @@ impl EngineCore {
         let mut builder = ShardDataBuilder::new(data.clone());
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         shard.set_data(builder.build());
+        if cs.has_fts_update() {
+            self.apply_fts_update(shard, cs);
+        }
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -1039,6 +1046,9 @@ impl EngineCore {
         let mut builder = ShardDataBuilder::new(data.clone());
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         shard.set_data(builder.build());
+        if cs.has_fts_update() {
+            self.apply_fts_update(shard, cs);
+        }
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
         self.remove_dfs_files(shard, del_files);
     }
