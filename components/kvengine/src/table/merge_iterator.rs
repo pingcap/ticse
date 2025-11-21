@@ -160,10 +160,19 @@ impl<'a> MergeIterator<'a> {
             match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
                 Equal => {
                     self.same_key = true;
-                    debug_assert!(self.smaller.ver != self.bigger.ver, "ver is equal: {:?}", {
-                        let current = format!("{:?}", self);
-                        (current, self.rewind_and_dump())
-                    });
+                    // Handle duplicate keys with same version by advancing the bigger iterator
+                    if self.smaller.ver == self.bigger.ver {
+                        debug_assert!(false, "ver is equal: {:?}", {
+                            let current = format!("{:?}", self);
+                            (current, self.rewind_and_dump())
+                        });
+                        // Skip the duplicate entry in bigger iterator
+                        self.bigger.iter.next();
+                        self.bigger.reset();
+                        // Re-check after advancing
+                        self.fix();
+                        return;
+                    }
                     if self.smaller.ver < self.bigger.ver {
                         self.swap();
                     }
