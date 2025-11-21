@@ -59,8 +59,7 @@ pub fn remove_metrics(task_id: &str, keyspace_id: &str) {
         LOAD_DATA_CREATING_FILE_COUNTER.remove_label_values(&[task_id, keyspace_id, "l0_kv_pairs"]);
     let _ =
         LOAD_DATA_CREATING_FILE_COUNTER.remove_label_values(&[task_id, keyspace_id, "l1_kv_pairs"]);
-    let _ =
-        LOAD_DATA_CREATING_FILE_COUNTER.remove_label_values(&[task_id, keyspace_id, "sst_meta"]);
+    let _ = LOAD_DATA_CREATING_FILE_COUNTER.remove_label_values(&[task_id, keyspace_id, "sst"]);
 
     let _ = LOAD_DATA_INGEST_SST_FILE_COUNTER.remove_label_values(&[task_id, keyspace_id]);
     let _ = LOAD_DATA_WRU_COST_COUNTER.remove_label_values(&[task_id, keyspace_id]);

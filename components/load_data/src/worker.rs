@@ -70,6 +70,7 @@ pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
 pub const REPLICA_NUMS: f64 = 3.0;
 pub const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.0625;
+pub const FILE_COUNTING_STEP: u64 = 100;
 
 pub enum KvPairsWorkerMsg {
     AddChunk {
@@ -500,7 +501,7 @@ impl KvPairsWorker {
                 &keyspace_id.to_string(),
                 "l0_kv_pairs",
             ])
-            .inc_by(need_handled);
+            .inc_by(need_handled as u64);
 
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l0_flushed_info(
@@ -750,15 +751,16 @@ impl KvPairsWorker {
                         Ok(l1_file) => {
                             self.l1_file_metas.push(l1_file);
                             flushed_files_count += 1;
-                            if flushed_files_count == 100 {
+                            if flushed_files_count == FILE_COUNTING_STEP {
                                 LOAD_DATA_CREATING_FILE_COUNTER
                                     .with_label_values(&[
                                         &self.task_ctx.task_id,
                                         &keyspace_id.to_string(),
                                         "l1_kv_pairs",
                                     ])
-                                    .inc_by(100);
-                                self.scheduler.add_flushed_files(100);
+                                    .inc_by(FILE_COUNTING_STEP);
+                                self.scheduler
+                                    .add_flushed_files(FILE_COUNTING_STEP as usize);
                                 flushed_files_count = 0;
                             }
                         }
@@ -785,15 +787,16 @@ impl KvPairsWorker {
                 Ok(l1_file) => {
                     self.l1_file_metas.push(l1_file);
                     flushed_files_count += 1;
-                    if flushed_files_count == 100 {
+                    if flushed_files_count == FILE_COUNTING_STEP {
                         LOAD_DATA_CREATING_FILE_COUNTER
                             .with_label_values(&[
                                 &self.task_ctx.task_id,
                                 &keyspace_id.to_string(),
                                 "l1_kv_pairs",
                             ])
-                            .inc_by(100);
-                        self.scheduler.add_flushed_files(100);
+                            .inc_by(FILE_COUNTING_STEP);
+                        self.scheduler
+                            .add_flushed_files(FILE_COUNTING_STEP as usize);
                         flushed_files_count = 0;
                     }
                 }
@@ -812,7 +815,8 @@ impl KvPairsWorker {
                 "l1_kv_pairs",
             ])
             .inc_by(flushed_files_count);
-        self.scheduler.add_flushed_files(flushed_files_count);
+        self.scheduler
+            .add_flushed_files(flushed_files_count as usize);
 
         if !merge_iter.duplicated_entries.is_empty() {
             info!(
@@ -1351,15 +1355,16 @@ impl BuildingWorker {
                     Ok(sst_meta) => {
                         self.sst_metas.push(sst_meta);
                         builded_file_count += 1;
-                        if builded_file_count == 100 {
+                        if builded_file_count == FILE_COUNTING_STEP {
                             LOAD_DATA_CREATING_FILE_COUNTER
                                 .with_label_values(&[
                                     &self.task_ctx.task_id,
                                     &keyspace_id.to_string(),
                                     "sst",
                                 ])
-                                .inc_by(100);
-                            self.scheduler.add_created_files(100);
+                                .inc_by(FILE_COUNTING_STEP);
+                            self.scheduler
+                                .add_created_files(FILE_COUNTING_STEP as usize);
                             builded_file_count = 0;
                         }
                     }
@@ -1377,15 +1382,17 @@ impl BuildingWorker {
                 }
                 Ok(sst_meta) => {
                     self.sst_metas.push(sst_meta);
-                    if builded_file_count == 100 {
+                    builded_file_count += 1;
+                    if builded_file_count == FILE_COUNTING_STEP {
                         LOAD_DATA_CREATING_FILE_COUNTER
                             .with_label_values(&[
                                 &self.task_ctx.task_id,
                                 &keyspace_id.to_string(),
                                 "sst",
                             ])
-                            .inc_by(100);
-                        self.scheduler.add_created_files(100);
+                            .inc_by(FILE_COUNTING_STEP);
+                        self.scheduler
+                            .add_created_files(FILE_COUNTING_STEP as usize);
                         builded_file_count = 0;
                     }
                 }
@@ -1394,11 +1401,11 @@ impl BuildingWorker {
         if !errs.is_empty() {
             return Err(errs.pop().unwrap());
         }
-
         LOAD_DATA_CREATING_FILE_COUNTER
             .with_label_values(&[&self.task_ctx.task_id, &keyspace_id.to_string(), "sst"])
             .inc_by(builded_file_count);
-        self.scheduler.add_created_files(builded_file_count);
+        self.scheduler
+            .add_created_files(builded_file_count as usize);
 
         if !merge_iter.duplicated_entries.is_empty() {
             info!(
@@ -1410,7 +1417,6 @@ impl BuildingWorker {
             );
             self.dup_entries = merge_iter.duplicated_entries;
         }
-        self.scheduler.add_created_files(self.sst_metas.len());
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.update_sst_metas(
