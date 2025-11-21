@@ -108,6 +108,7 @@ pub struct RaftBatchSystem {
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
+    apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
 impl RaftBatchSystem {
@@ -125,6 +126,7 @@ impl RaftBatchSystem {
             store_fsm: Some(store_fsm),
             join_handles: vec![],
             io_sender: None,
+            apply_pool: None,
         }
     }
 
@@ -290,6 +292,18 @@ impl RaftBatchSystem {
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
 
+        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
+        let props = tikv_util::thread_group::current_properties();
+        let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
+            .name_prefix("apply")
+            .stack_size(10 << 20) // 10MiB)
+            .thread_count(1, apply_pool_size, apply_pool_size)
+            .after_start(move || {
+                tikv_util::thread_group::set_properties(props.clone());
+            })
+            .build_future_pool();
+        self.apply_pool = Some(apply_pool);
+
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.store.id,
             ctx.engines.raft.clone(),
@@ -309,14 +323,16 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
         let peer_receiver = self.peer_receiver.take().unwrap();
-        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
-        let (mut rw, mut apply_receivers) = RaftWorker::new(
+
+        let mut rw = RaftWorker::new(
             store_ctx,
             peer_receiver,
             ctx.router.clone(),
             io_sender,
             store_fsm,
             cpu_util_ref.clone(),
+            self.apply_pool.as_ref().unwrap().clone(),
+            ctx.engines.kv.clone(),
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
@@ -328,28 +344,6 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
 
-        for (i, apply_receiver) in apply_receivers.drain(..).enumerate() {
-            let thread_name = if i < apply_pool_size {
-                format!("apply-{}", i)
-            } else {
-                format!("apply-follower-{}", i - apply_pool_size)
-            };
-            let props = tikv_util::thread_group::current_properties();
-            let mut aw = ApplyWorker::new(
-                ctx.engines.kv.clone(),
-                ctx.router.clone(),
-                apply_receiver,
-                Some(ctx.coprocessor_host.clone()),
-            );
-            let handle = std::thread::Builder::new()
-                .name(thread_name)
-                .spawn_wrapper(move || {
-                    tikv_util::thread_group::set_properties(props);
-                    aw.run();
-                })
-                .unwrap();
-            self.join_handles.push(handle);
-        }
         self.router.send_store(StoreMsg::Start {
             store: ctx.store.clone(),
         });
@@ -363,8 +357,12 @@ impl RaftBatchSystem {
     }
 
     pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
-        assert!(self.io_sender.is_some());
-        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.take().unwrap())
+        assert!(self.io_sender.is_some() && self.apply_pool.is_some());
+        RfstoreConfigManager::new(
+            self.conf.clone(),
+            self.io_sender.take().unwrap(),
+            self.apply_pool.as_ref().unwrap().clone(),
+        )
     }
 
     pub fn shutdown(&mut self) {
@@ -372,6 +370,7 @@ impl RaftBatchSystem {
             return;
         }
         self.router.send_store(StoreMsg::Stop);
+        self.apply_pool.as_ref().unwrap().shutdown();
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }

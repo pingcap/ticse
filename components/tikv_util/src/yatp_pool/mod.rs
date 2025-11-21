@@ -62,7 +62,7 @@ impl<T: PoolTicker> TickerWrapper<T> {
 }
 
 #[derive(Clone, Default)]
-pub struct DefaultTicker {}
+pub struct DefaultTicker;
 
 impl PoolTicker for DefaultTicker {
     fn on_tick(&mut self) {}

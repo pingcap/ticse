@@ -2,7 +2,7 @@
 
 use std::{
     cmp::min,
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, VecDeque},
     mem,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -12,6 +12,7 @@ use crossbeam::channel::RecvTimeoutError;
 use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
+use pin_project::pin_project;
 use raftstore::{
     coprocessor::CoprocessorHost,
     store::{
@@ -38,6 +39,7 @@ use crate::RaftRouter;
 #[derive(Clone)]
 pub(crate) struct PeerStates {
     pub(crate) applier: Arc<Mutex<Applier>>,
+    pub(crate) pending_state: Arc<Mutex<ApplyTaskState>>,
     pub(crate) peer_fsm: Arc<Mutex<PeerFsm>>,
 }
 
@@ -45,6 +47,7 @@ impl PeerStates {
     pub(crate) fn new(applier: Applier, peer_fsm: PeerFsm) -> Self {
         Self {
             applier: Arc::new(Mutex::new(applier)),
+            pending_state: Arc::default(),
             peer_fsm: Arc::new(Mutex::new(peer_fsm)),
         }
     }
@@ -60,7 +63,9 @@ impl PeerInbox {
     pub(crate) fn process(
         &mut self,
         ctx: &mut RaftContext,
-        apply_senders: &[Sender<Option<ApplyBatch>>],
+        apply_pool: &tikv_util::yatp_pool::FuturePool,
+        engine: &kvengine::Engine,
+        raft_router: &RaftRouter,
         statistics: Option<&mut [InboxPeerStat]>,
     ) {
         if self.msgs.is_empty() {
@@ -80,20 +85,32 @@ impl PeerInbox {
             peer_fsm.may_change_apply_worker();
             let msgs = mem::take(&mut ctx.apply_msgs.msgs);
             let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
-            let peer_batch = ApplyBatch {
+            let apply_task = ApplyTask {
                 msgs,
-                estimated_size,
-                applier: self.peer.applier.clone(),
-                applying_cnt: peer_fsm.applying_cnt.clone(),
                 send_time: tikv_util::time::Instant::now(),
+                estimated_size,
             };
             MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Add(estimated_size));
-            peer_batch
-                .applying_cnt
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            apply_senders[peer_fsm.apply_worker_idx]
-                .send(Some(peer_batch))
-                .unwrap();
+
+            let mut need_send = false;
+            {
+                let mut pending_state = self.peer.pending_state.lock().unwrap();
+                pending_state.pending_msgs.push_back(apply_task);
+                if !pending_state.is_running {
+                    need_send = true;
+                    pending_state.is_running = true;
+                }
+            }
+            if need_send {
+                let apply_fut = ApplyFuture {
+                    ctx: ApplyContext::new(engine.clone(), Some(raft_router.clone()), None),
+                    applier: self.peer.applier.clone(),
+                    pending_state: self.peer.pending_state.clone(),
+                };
+
+                // TODO: handle full error.
+                apply_pool.spawn_untracked(apply_fut).unwrap();
+            }
         }
         if statistics.is_none() {
             return;
@@ -143,7 +160,6 @@ pub(crate) struct RaftWorker {
     ctx: StoreContext,
     receiver: Receiver<(u64, Box<PeerMsg>)>,
     router: RaftRouter,
-    apply_senders: Vec<Sender<Option<ApplyBatch>>>,
     io_sender: Sender<Option<IoWorkerTask>>,
     last_tick: Instant,
     tick_seg_idx: usize,
@@ -161,6 +177,9 @@ pub(crate) struct RaftWorker {
     // worker count.
     cpu_util: CpuUtilRef,
     active_aux_count: usize,
+
+    apply_pool: tikv_util::yatp_pool::FuturePool,
+    engine: kvengine::Engine,
 }
 
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
@@ -173,42 +192,33 @@ impl RaftWorker {
         io_sender: Sender<Option<IoWorkerTask>>,
         store_fsm: StoreFsm,
         cpu_util: CpuUtilRef,
-    ) -> (Self, Vec<Receiver<Option<ApplyBatch>>>) {
-        let all_apply_pool_size = ctx.cfg.apply_batch_system.pool_size
-            + ctx.cfg.apply_batch_system.low_priority_pool_size;
-        let mut apply_senders = Vec::with_capacity(all_apply_pool_size);
-        let mut apply_receivers = Vec::with_capacity(all_apply_pool_size);
-        for _ in 0..all_apply_pool_size {
-            let (sender, receiver) = tikv_util::mpsc::unbounded();
-            apply_senders.push(sender);
-            apply_receivers.push(receiver);
-        }
+        apply_pool: tikv_util::yatp_pool::FuturePool,
+        engine: kvengine::Engine,
+    ) -> Self {
         let tick_millis = ctx.cfg.raft_base_tick_interval.as_millis();
         let max_batch_msg_limit = ctx.cfg.store_batch_system.max_batch_size();
-        (
-            Self {
-                ctx,
-                receiver,
-                router,
-                apply_senders,
-                io_sender,
-                last_tick: Instant::now(),
-                tick_seg_idx: 0,
-                tick_millis,
-                store_fsm,
-                batch_msg_count: 0,
-                max_batch_msg_limit,
-                max_batch_msg_size: max_batch_msg_limit * 1024, /* Use 1 KB as the approximate
-                                                                 * per-message size */
-                aux_task_senders: vec![],
-                aux_res_receivers: vec![],
-                sent_aux_task: vec![],
-                aux_handles: vec![],
-                cpu_util,
-                active_aux_count: 0,
-            },
-            apply_receivers,
-        )
+        Self {
+            ctx,
+            receiver,
+            router,
+            io_sender,
+            last_tick: Instant::now(),
+            tick_seg_idx: 0,
+            tick_millis,
+            store_fsm,
+            batch_msg_count: 0,
+            max_batch_msg_limit,
+            max_batch_msg_size: max_batch_msg_limit * 1024, /* Use 1 KB as the approximate
+                                                             * per-message size */
+            aux_task_senders: vec![],
+            aux_res_receivers: vec![],
+            sent_aux_task: vec![],
+            aux_handles: vec![],
+            cpu_util,
+            active_aux_count: 0,
+            apply_pool,
+            engine,
+        }
     }
 
     pub(crate) fn run(&mut self) {
@@ -219,8 +229,10 @@ impl RaftWorker {
         for i in 0..max_aux_worker_count {
             let (mut aux_worker, aux_result_rx) = RaftAuxWorker::new(
                 self.ctx.global.clone(),
-                self.apply_senders.clone(),
                 self.io_sender.clone(),
+                self.apply_pool.clone(),
+                self.engine.clone(),
+                self.router.clone(),
             );
             let aux_task_tx = aux_worker.task_tx.clone();
             self.aux_task_senders.push(aux_task_tx);
@@ -265,7 +277,9 @@ impl RaftWorker {
             inboxes_vec.into_iter().for_each(|mut inbox| {
                 inbox.process(
                     &mut self.ctx,
-                    &self.apply_senders,
+                    &self.apply_pool,
+                    &self.engine,
+                    &self.router,
                     Some(&mut inbox_peer_stats),
                 );
             });
@@ -370,9 +384,6 @@ impl RaftWorker {
     }
 
     pub(crate) fn stop(&mut self) {
-        self.apply_senders.iter().for_each(|sender| {
-            let _ = sender.send(None);
-        });
         let _ = self.io_sender.send(None);
         for peer_map in &self.ctx.peers {
             for peer in peer_map.values() {
@@ -394,9 +405,7 @@ impl RaftWorker {
             let mut store_handler = StoreMsgHandler::new(&mut self.store_fsm, &mut self.ctx);
             if let Some(apply_region) = store_handler.handle_msg(msg) {
                 let peer = self.ctx.get_peer(apply_region);
-                let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-                let applier = peer.applier.clone();
-                self.maybe_send_apply(&applier, &mut peer_fsm);
+                self.maybe_send_apply(peer);
             }
         }
         if self.store_fsm.last_tick.saturating_elapsed().as_millis() as u64
@@ -514,25 +523,38 @@ impl RaftWorker {
         }
     }
 
-    fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &mut PeerFsm) {
+    fn maybe_send_apply(&mut self, peer: PeerStates) {
         if !self.ctx.apply_msgs.msgs.is_empty() {
+            let mut peer_fsm = peer.peer_fsm.lock().unwrap();
             peer_fsm.may_change_apply_worker();
             let msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
             let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
-            let peer_batch = ApplyBatch {
+
+            let apply_task = ApplyTask {
                 msgs,
-                estimated_size,
-                applier: applier.clone(),
-                applying_cnt: peer_fsm.applying_cnt.clone(),
                 send_time: tikv_util::time::Instant::now(),
+                estimated_size,
             };
             MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Add(estimated_size));
-            peer_batch
-                .applying_cnt
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.apply_senders[peer_fsm.apply_worker_idx]
-                .send(Some(peer_batch))
-                .unwrap();
+
+            let mut need_send = false;
+            {
+                let mut pending_state = peer.pending_state.lock().unwrap();
+                pending_state.pending_msgs.push_back(apply_task);
+                if !pending_state.is_running {
+                    need_send = true;
+                    pending_state.is_running = true;
+                }
+            }
+            if need_send {
+                let apply_fut = ApplyFuture {
+                    ctx: ApplyContext::new(self.engine.clone(), Some(self.router.clone()), None),
+                    applier: peer.applier.clone(),
+                    pending_state: peer.pending_state.clone(),
+                };
+
+                self.apply_pool.spawn_untracked(apply_fut).unwrap();
+            }
         }
     }
 
@@ -567,15 +589,19 @@ pub(crate) struct RaftAuxWorker {
     task_tx: Sender<Vec<PeerInbox>>,
     task_rx: Receiver<Vec<PeerInbox>>,
     result_tx: Sender<()>,
-    apply_senders: Vec<Sender<Option<ApplyBatch>>>,
     io_sender: Sender<Option<IoWorkerTask>>,
+    apply_pool: tikv_util::yatp_pool::FuturePool,
+    engine: kvengine::Engine,
+    raft_router: RaftRouter,
 }
 
 impl RaftAuxWorker {
     fn new(
         ctx: GlobalContext,
-        apply_senders: Vec<Sender<Option<ApplyBatch>>>,
         io_sender: Sender<Option<IoWorkerTask>>,
+        apply_pool: tikv_util::yatp_pool::FuturePool,
+        engine: kvengine::Engine,
+        raft_router: RaftRouter,
     ) -> (Self, Receiver<()>) {
         let ctx = RaftContext::new(ctx);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
@@ -586,8 +612,10 @@ impl RaftAuxWorker {
                 task_tx,
                 task_rx,
                 result_tx,
-                apply_senders,
                 io_sender,
+                apply_pool,
+                engine,
+                raft_router,
             },
             result_rx,
         )
@@ -605,7 +633,9 @@ impl RaftAuxWorker {
             for mut inbox in inboxes {
                 inbox.process(
                     &mut self.ctx,
-                    &self.apply_senders,
+                    &self.apply_pool,
+                    &self.engine,
+                    &self.raft_router,
                     Some(&mut inbox_peer_stats),
                 );
             }
@@ -855,5 +885,67 @@ impl IoWorker {
         }
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
+    }
+}
+
+pub(crate) struct ApplyTask {
+    pub(crate) msgs: Vec<ApplyMsg>,
+    pub(crate) send_time: tikv_util::time::Instant,
+    pub(crate) estimated_size: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct ApplyTaskState {
+    pub(crate) pending_msgs: VecDeque<ApplyTask>,
+    // ture means an `ApplyFuture` is spawned but not finished yet.
+    // PeerWorker should only set it to true and spawn a new `ApplyFuture`
+    // iff it's false. ApplyFuture should reset it to false after finishing
+    // running.
+    pub(crate) is_running: bool,
+}
+
+#[pin_project]
+pub(crate) struct ApplyFuture {
+    ctx: ApplyContext,
+    pub(crate) applier: Arc<Mutex<Applier>>,
+
+    pending_state: Arc<Mutex<ApplyTaskState>>,
+}
+
+impl std::future::Future for ApplyFuture {
+    type Output = ();
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut this = self.project();
+        loop {
+            let mut batch = {
+                let mut pending_state = this.pending_state.lock().unwrap();
+                assert_eq!(pending_state.is_running, true);
+                match pending_state.pending_msgs.pop_front() {
+                    Some(t) => t,
+                    None => {
+                        pending_state.is_running = false;
+                        break;
+                    }
+                }
+            };
+
+            let mut applier = this.applier.lock().unwrap();
+
+            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Sub(batch.estimated_size));
+            let timer = tikv_util::time::Instant::now();
+            this.ctx.apply_wait.observe(duration_to_sec(
+                timer.saturating_duration_since(batch.send_time),
+            ));
+            tikv_util::set_current_region_thread_local(applier.region_id());
+            for msg in batch.msgs.drain(..) {
+                applier.handle_msg(&mut this.ctx, msg);
+            }
+
+            applier.update_memory_trace(&mut Default::default());
+        }
+        std::task::Poll::Ready(())
     }
 }
