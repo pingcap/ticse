@@ -284,14 +284,20 @@ struct ReplicationService {
     kv: kvengine::Engine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
     memory_quota: MemoryQuota,
+    runtime: tokio::runtime::Handle,
 }
 
 impl ReplicationService {
-    pub fn new(kv: kvengine::Engine, scheduler: tikv_util::mpsc::Sender<CdcMsg>) -> Self {
+    pub fn new(
+        kv: kvengine::Engine,
+        scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         Self {
             kv,
             scheduler,
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
+            runtime,
         }
     }
 
@@ -477,8 +483,10 @@ impl Tikv for ReplicationService {
             .unwrap_or_else(|| shard.outer_end.clone());
         let read_ts = Some(req.get_version());
         let snap_access = shard.new_snap_access();
+        let runtime = self.runtime.clone();
         let task = async move {
             tikv_util::set_current_region(region_id);
+            let _enter = runtime.enter();
             // TODO: handle locks.
             let mut iter = snap_access
                 .new_iterator_async(WRITE_CF, false, false, read_ts, false)
@@ -532,8 +540,10 @@ impl Tikv for ReplicationService {
         let shard = res.unwrap();
         let snap_access = shard.new_snap_access();
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
+        let runtime = self.runtime.clone();
         let task = async move {
             tikv_util::set_current_region(region_id);
+            let _enter = runtime.enter();
             // TODO: handle locks.
             let item = snap_access
                 .get_async(WRITE_CF, &key, req.get_version())
