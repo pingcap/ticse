@@ -42,21 +42,23 @@ message PackedFilePropBlock {
   bytes largest_lp_key = 2;
   // Total number of logical partitions
   uint32 total_lps = 3;
-  // Total number of keys (docs)
-  uint32 total_keys = 4;
   // Total number of bytes of Tantivy indexes
-  uint32 total_index_bytes = 5;
+  uint32 total_index_bytes = 4;
   // Total number of bytes of all Primary Keys
-  uint32 total_keys_bytes = 6;
+  uint32 total_keys_bytes = 5;
   // Smallest row key in the file (across all tables/LPs)
   // Used for key range filtering similar to vector index
-  bytes smallest_key = 7;
+  bytes smallest_key = 6;
   // Largest row key in the file (across all tables/LPs)
   // Used for key range filtering similar to vector index
-  bytes largest_key = 8;
+  bytes largest_key = 7;
   // All table IDs contained in this file (sorted, deduplicated)
   // Used for efficient table filtering - O(log n) lookup
-  repeated int64 table_ids = 9;
+  repeated int64 table_ids = 8;
+  // Total number of primary key versions (including multi-version data)
+  uint64 pk_total = 9;
+  // Number of unique primary keys present in this file
+  uint64 pk_live_unique = 10;
 }
 
 // Properties for a single logical partition entry within a PackedFile
@@ -110,6 +112,10 @@ message DedFilePropBlock {
   bool is_int_handle = 2;
   // Table ID that this logical partition belongs to
   int64 table_id = 3;
+  // Total number of primary key versions stored in this file
+  uint64 pk_total = 4;
+  // Number of unique primary keys present in this file
+  uint64 pk_live_unique = 5;
   // Smallest row key in the file
   // Used for key range filtering similar to vector index
   bytes smallest_key = 10;
@@ -120,4 +126,3 @@ message DedFilePropBlock {
   DedFileTFiles tantivy_files = 20;
 }
 // ----------------- DedicatedFile -----------------
-

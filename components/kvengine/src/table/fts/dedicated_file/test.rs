@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     ia::manager::tests::IaFileTester,
     table::{
+        file::File,
         fts::{
             iter::{CommonPk, IntPk, PkReader},
             CacheType, HBlockCacheKey,
@@ -30,7 +31,7 @@ impl DedicatedFile<(), ()> {
                 crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
             )
             .await;
-        let file = Arc::new(ia_file);
+        let file: Arc<dyn File> = Arc::new(ia_file);
         let cache = HBlockCache::new(CacheType::None, 0);
         Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after
@@ -46,7 +47,7 @@ impl DedicatedFile<(), ()> {
                 crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
             )
             .await;
-        let file = Arc::new(ia_file);
+        let file: Arc<dyn File> = Arc::new(ia_file);
         let cache = HBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
         Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after

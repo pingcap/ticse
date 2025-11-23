@@ -198,7 +198,7 @@ pub async fn merge_fts_l0_l1(
 
     {
         let summary = l1_builder.finish()?;
-        if summary.props.total_keys > 0 {
+        if summary.props.pk_total > 0 {
             check_new_packed(&summary)?;
             let data = Bytes::from(l1_buffer);
             outputs.l1_files.push(L1FileOutput { data, summary });
@@ -575,7 +575,7 @@ fn check_lps_can_merge(lps: &[EPackedFileLp]) -> Result<()> {
 
 /// Validates a PackedFile is valid to be included in the level.
 fn check_new_packed(summary: &PackedFileBuildSummary) -> Result<()> {
-    if summary.props.total_keys == 0 {
+    if summary.props.pk_total == 0 {
         bail!("Unexpected empty PackedFile generated during merge");
     }
     if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {

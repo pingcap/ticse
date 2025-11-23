@@ -185,7 +185,7 @@ pub async fn columnar_l0_to_fts_l0(
 
     // The builder is fine to build empty files but we should never inject those
     // into levels. It will break overlap checks in other compactions.
-    if summary.props.total_keys == 0 {
+    if summary.props.pk_total == 0 {
         return Ok(None);
     }
     if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
