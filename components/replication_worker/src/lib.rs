@@ -9,6 +9,7 @@ mod error;
 mod kube;
 mod metrics;
 mod provisioned;
+mod safepoint;
 mod scheduler;
 mod ticdc_util;
 mod util;
@@ -104,6 +105,16 @@ pub struct ReplicationWorkerConfig {
     /// backups or bugs.
     pub fetch_wal_target_from_backup: bool,
 
+    /// `gc_ttl` is the time-to-live when replication worker set service
+    /// safepoint. It is defined the same as `gc-ttl` of TiCDC.
+    pub gc_ttl: ReadableDuration,
+    /// The time-to-live when replication worker set service safepoint during
+    /// creating changefeed to ensure that the `start_ts` of the changefeed is
+    /// available during creation.
+    pub create_changefeed_gc_ttl: ReadableDuration,
+    /// The interval to sync checkpoint ts of changefeeds from TiCDC.
+    pub sync_changefeed_checkpoint_interval: ReadableDuration,
+
     pub merged_engine: MergedEngineConfig,
 }
 
@@ -126,6 +137,9 @@ impl Default for ReplicationWorkerConfig {
             min_wal_target_time_span: ReadableDuration::minutes(5),
             max_wal_target_time_span: ReadableDuration::minutes(20),
             fetch_wal_target_from_backup: true,
+            gc_ttl: ReadableDuration::hours(24),
+            create_changefeed_gc_ttl: ReadableDuration::hours(1),
+            sync_changefeed_checkpoint_interval: ReadableDuration::minutes(1),
             merged_engine: Default::default(),
         }
     }

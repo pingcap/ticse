@@ -402,7 +402,7 @@ struct PdCluster {
     is_bootstraped: bool,
 
     gc_safe_point: u64,
-    gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
+    gc_service_safe_points: HashMap<(u32 /* keyspace_id */, String), GcServiceSafePoint>,
     min_resolved_ts: u64,
 
     replication_status: Option<ReplicationStatus>,
@@ -858,6 +858,7 @@ impl PdCluster {
     // Used by gc_worker to advance gc safe point.
     fn set_gc_safe_point(&mut self, safe_point: u64) -> Result<u64 /* new gc_safe_point */> {
         let svc_safe_point = GcServiceSafePoint {
+            keyspace: 0,
             service: "gc_worker".to_owned(),
             safe_point,
         };
@@ -875,7 +876,7 @@ impl PdCluster {
         info!("update_gc_service_safe_point: {:?}", svc_safe_point);
         match self
             .gc_service_safe_points
-            .entry(svc_safe_point.service.clone())
+            .entry((svc_safe_point.keyspace, svc_safe_point.service.clone()))
         {
             hash_map::Entry::Occupied(mut e) => {
                 if e.get().safe_point > svc_safe_point.safe_point {
@@ -1001,6 +1002,7 @@ pub struct TestPdClient {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct GcServiceSafePoint {
+    pub keyspace: u32,
     pub service: String,
     pub safe_point: u64,
     // `expire_time` is not supported for simplicity.
@@ -2048,6 +2050,27 @@ impl PdClient for TestPdClient {
             .cluster
             .wl()
             .update_gc_service_safe_point(GcServiceSafePoint {
+                keyspace: 0,
+                service: name,
+                safe_point: safe_point.into_inner(),
+            }) {
+            Ok(_) => Box::pin(ok(())),
+            Err(e) => Box::pin(err(e)),
+        }
+    }
+
+    fn update_keyspace_service_safe_point(
+        &self,
+        keyspace_id: u32,
+        name: String,
+        safe_point: TimeStamp,
+        _ttl: Duration, // `ttl` is not supported yet.
+    ) -> PdFuture<()> {
+        match self
+            .cluster
+            .wl()
+            .update_gc_service_safe_point(GcServiceSafePoint {
+                keyspace: keyspace_id,
                 service: name,
                 safe_point: safe_point.into_inner(),
             }) {
