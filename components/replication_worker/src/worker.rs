@@ -337,12 +337,26 @@ impl ReplicationWorker {
         if let Some(gc_worker) = self.gc_worker.take() {
             gc_worker.stop()
         }
-        if !self.keyspaces.is_empty() {
+        self.shutdown_report_region_loops();
+    }
+
+    fn shutdown_report_region_loops(&mut self) {
+        let report_loop_handles = self
+            .keyspaces
+            .values_mut()
+            .filter_map(|ks| ks.report_loop.take())
+            .collect::<Vec<_>>();
+        if !report_loop_handles.is_empty() {
             let mut join_set = tokio::task::JoinSet::new();
-            for (_, mut ks) in self.keyspaces.drain() {
+            for h in report_loop_handles {
                 join_set.spawn_on(
                     async move {
-                        ks.shutdown().await;
+                        h.abort();
+                        if let Err(err) = h.await
+                            && err.is_panic()
+                        {
+                            panic!("report region loop panic");
+                        }
                     },
                     self.runtime.handle(),
                 );
@@ -2628,18 +2642,6 @@ impl Keyspace {
         };
         let (res_svc, _) = tokio::join!(service.destroy(), stop_report_loop);
         res_svc
-    }
-
-    async fn shutdown(&mut self) {
-        if let Some(report_loop) = self.report_loop.take() {
-            report_loop.abort();
-            if let Err(e) = report_loop.await
-                && e.is_panic()
-            {
-                warn!("report loop panic: {:?}", e);
-                debug_assert!(false);
-            }
-        }
     }
 }
 
