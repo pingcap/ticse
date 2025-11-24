@@ -7,12 +7,12 @@ use std::{
     sync::Arc,
 };
 
-use api_version::KvFormat;
+use api_version::{ApiV1, KvFormat};
 use async_trait::async_trait;
-use kvproto::{coprocessor::KeyRange, metapb};
+use kvproto::{coprocessor::KeyRange, kvrpcpb::ApiVersion, metapb};
 use tidb_query_common::{
     error::Result,
-    execute_stats::{ExecSummaryCollectorEnabled, ExecuteStats, WithSummaryCollector},
+    execute_stats::{ExecSummaryCollectorEnabled, ExecuteStats},
     storage::{FindRegionResult, IntervalRange, RegionStorageAccessor, StateRole, Storage},
     Error,
 };
@@ -20,7 +20,7 @@ use tidb_query_datatype::{
     codec::{
         batch::LazyBatchColumnVec,
         data_type::{LogicalRows, BATCH_MAX_SIZE},
-        table::RowHandle,
+        table::{KvFormatHandle, RowHandle},
     },
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
@@ -28,11 +28,11 @@ use tikv_util::{
     Either,
     Either::{Left, Right},
 };
-use tipb::{ColumnInfo, FieldType, TableScan};
+use tipb::{FieldType, IndexLookUp, TableScan};
 use txn_types::Key;
 
 use crate::{
-    interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor},
+    interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor, WithSummaryCollector},
     util::scan_executor::field_type_from_column_info,
     BatchTableScanExecutor,
 };
@@ -43,26 +43,25 @@ struct IndexScanState {
     row_count: usize,
 }
 
-struct TableLookUpState<Iter: TableTaskIterator, F: KvFormat> {
+struct TableLookUpState<Iter, S: Storage, F: KvFormat> {
     table_task_iter: Option<Iter>,
-    table_scan: Option<
-        WithSummaryCollector<ExecSummaryCollectorEnabled, BatchTableScanExecutor<Iter::Storage, F>>,
-    >,
+    table_scan:
+        Option<WithSummaryCollector<ExecSummaryCollectorEnabled, BatchTableScanExecutor<S, F>>>,
 }
 
-enum IndexLookUpPhase<Iter: TableTaskIterator, F: KvFormat> {
+enum IndexLookUpPhase<Iter, S: Storage, F: KvFormat> {
     IndexScan(IndexScanState),
-    TableLookUp(TableLookUpState<Iter, F>),
+    TableLookUp(TableLookUpState<Iter, S, F>),
     Done,
 }
 
-impl<Iter: TableTaskIterator, F: KvFormat> Default for IndexLookUpPhase<Iter, F> {
+impl<Iter, S: Storage, F: KvFormat> Default for IndexLookUpPhase<Iter, S, F> {
     fn default() -> Self {
         IndexLookUpPhase::IndexScan(IndexScanState::default())
     }
 }
 
-impl<Iter: TableTaskIterator, F: KvFormat> IndexLookUpPhase<Iter, F> {
+impl<Iter, S: Storage, F: KvFormat> IndexLookUpPhase<Iter, S, F> {
     fn mut_index_scan_or_err(&mut self) -> Result<&mut IndexScanState> {
         match self {
             IndexLookUpPhase::IndexScan(ref mut s) => Ok(s),
@@ -70,7 +69,7 @@ impl<Iter: TableTaskIterator, F: KvFormat> IndexLookUpPhase<Iter, F> {
         }
     }
 
-    fn mut_table_lookup_or_err(&mut self) -> Result<&mut TableLookUpState<Iter, F>> {
+    fn mut_table_lookup_or_err(&mut self) -> Result<&mut TableLookUpState<Iter, S, F>> {
         match self {
             IndexLookUpPhase::TableLookUp(ref mut s) => Ok(s),
             _ => Err(other_err!("The current phase is not TableLookUp")),
@@ -78,29 +77,12 @@ impl<Iter: TableTaskIterator, F: KvFormat> IndexLookUpPhase<Iter, F> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct TableScanParams {
-    table_id: i64,
-    columns_info: Vec<ColumnInfo>,
-    primary_column_ids: Vec<i64>,
-    primary_prefix_column_ids: Vec<i64>,
+    pub table_scan: TableScan,
 }
 
-impl From<TableScanParams> for TableScan {
-    fn from(p: TableScanParams) -> Self {
-        let mut tbl_scan = Self::default();
-        tbl_scan.set_table_id(p.table_id);
-        tbl_scan.set_columns(p.columns_info.into());
-        tbl_scan.set_primary_column_ids(p.primary_column_ids);
-        tbl_scan.set_primary_prefix_column_ids(p.primary_prefix_column_ids);
-        // The read order is not required for the table scans in IndexLookupExecutor.
-        // Just set is_backward as false to make it easy.
-        tbl_scan.set_keep_order(false);
-        tbl_scan
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct IndexLayout {
     pub handle_types: Vec<FieldType>,
     pub handle_offsets: Vec<usize>,
@@ -110,7 +92,7 @@ pub struct BatchIndexLookUpExecutor<S, Src, Builder, F>
 where
     S: Storage,
     Src: BatchExecutor<StorageStats = S::Statistics>,
-    Builder: TableTaskIterBuilder<Iterator: TableTaskIterator<Storage = S>>,
+    Builder: TableTaskIterBuilder,
     F: KvFormat,
 {
     src: Src,
@@ -124,8 +106,92 @@ where
     table_task_iter_builder: Option<Builder>,
     table_scan_params: TableScanParams,
 
-    phase: IndexLookUpPhase<Builder::Iterator, F>,
+    phase: IndexLookUpPhase<Builder::Iterator, S, F>,
     intermediate_results: Vec<BatchExecuteResult>,
+    intermediate_channel_index: usize,
+}
+
+#[inline]
+pub fn build_index_lookup_executor<
+    S: Storage + 'static,
+    Handle: RowHandle + 'static,
+    F: KvFormat,
+>(
+    config: Arc<EvalConfig>,
+    src: impl BatchExecutor<StorageStats = S::Statistics> + 'static,
+    mut index_lookup: IndexLookUp,
+    table_scan: TableScan,
+    accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
+    intermediate_channel_index: usize,
+) -> Result<impl BatchExecutor<StorageStats = S::Statistics>> {
+    if index_lookup.get_keep_order() {
+        return Err(other_err!(
+            "IndexLookupExecutor does not support keep order currently"
+        ));
+    }
+
+    let src_schema = src.schema();
+    let handle_offsets = index_lookup
+        .take_index_handle_offsets()
+        .into_iter()
+        .map(|offset| offset as usize)
+        .collect::<Vec<_>>();
+
+    let handle_types = handle_offsets
+        .iter()
+        .map(|&offset| src_schema[offset].clone())
+        .collect();
+
+    let table_id = table_scan.get_table_id();
+    let table_task_iter_builder = if let Some(acc) = accessor {
+        let keyspace_id = match acc.get_key_space_id() {
+            id @ Some(_) => id,
+            None if F::TAG == ApiVersion::V2 => {
+                warn!("keyspace ID is required for ApiVersion::V2 in IndexLookupExecutor");
+                None
+            }
+            _ => Some(0),
+        };
+
+        keyspace_id.map(|keyspace_id| {
+            AccessorTableTaskIterBuilder::<_, Handle, F>::new(
+                keyspace_id,
+                table_id,
+                acc,
+                IndexLayout {
+                    handle_types,
+                    handle_offsets,
+                },
+            )
+        })
+    } else {
+        None
+    };
+
+    Ok(BatchIndexLookUpExecutor::<_, _, _, F>::new(
+        config,
+        src,
+        TableScanParams { table_scan },
+        table_task_iter_builder,
+        intermediate_channel_index,
+    ))
+}
+
+// We assign a dummy type `Box<dyn Storage<Statistics = ()>>` so that we can
+// omit the type when calling `check_supported`.
+impl
+    BatchIndexLookUpExecutor<
+        Box<dyn Storage<Statistics = ()>>,
+        Box<dyn BatchExecutor<StorageStats = ()>>,
+        Box<dyn TableTaskIterBuilder<Iterator = ()>>,
+        ApiV1,
+    >
+{
+    /// Checks whether this executor can be used.
+    #[inline]
+    pub fn check_supported(_descriptor: &IndexLookUp) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<S, Src, Builder, F> BatchIndexLookUpExecutor<S, Src, Builder, F>
@@ -135,14 +201,13 @@ where
     Builder: TableTaskIterBuilder<Iterator: TableTaskIterator<Storage = S>>,
     F: KvFormat,
 {
-    // TODO: remove #[allow(dead_code)] after new function is used
-    #[allow(dead_code)]
     #[inline]
     pub fn new(
         config: Arc<EvalConfig>,
         src: Src,
         table_scan_params: TableScanParams,
         table_task_iter_builder: Option<Builder>,
+        intermediate_channel_index: usize,
     ) -> Self {
         let force_no_index_lookup =
             if config.paging_size.is_some() || table_task_iter_builder.is_none() {
@@ -157,7 +222,8 @@ where
             };
 
         let output_schema = table_scan_params
-            .columns_info
+            .table_scan
+            .get_columns()
             .iter()
             .map(field_type_from_column_info)
             .collect::<Vec<_>>();
@@ -174,7 +240,33 @@ where
             table_task_iter_builder,
             phase: IndexLookUpPhase::default(),
             table_scan_params,
+            intermediate_channel_index,
         }
+    }
+
+    #[cfg(test)]
+    pub fn into_index_child(self) -> Src {
+        self.src
+    }
+
+    #[inline]
+    pub fn config(&self) -> Arc<EvalConfig> {
+        self.config.clone()
+    }
+
+    #[inline]
+    pub fn get_table_scan_params(&self) -> &TableScanParams {
+        &self.table_scan_params
+    }
+
+    #[inline]
+    pub fn get_table_task_builder(&self) -> Option<&Builder> {
+        self.table_task_iter_builder.as_ref()
+    }
+
+    #[inline]
+    pub fn intermediate_channel_index(&self) -> usize {
+        self.intermediate_channel_index
     }
 
     #[inline]
@@ -373,6 +465,35 @@ where
     // TODO: A concurrent execution implementation so that the index-scan and
     // table-lookup does not block each-other.
     #[inline]
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        if index == self.intermediate_channel_index {
+            Ok(self.src.schema())
+        } else {
+            self.src.intermediate_schema(index)
+        }
+    }
+
+    #[inline]
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        match results.get_mut(self.intermediate_channel_index) {
+            Some(v) => {
+                if !self.intermediate_results.is_empty() {
+                    v.append(&mut self.intermediate_results);
+                }
+                self.src.consume_and_fill_intermediate_results(results)
+            }
+            _ => Err(other_err!(
+                "intermediate_channel_index {} exceeds the bound: {}",
+                self.intermediate_channel_index,
+                results.len()
+            )),
+        }
+    }
+
+    #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
         if scan_rows == 0 {
             return Self::err_result(other_err!("scan_rows cannot be 0"));
@@ -416,7 +537,7 @@ where
 
 /// produce table tasks for the index lookup executor
 pub trait TableTaskIterBuilder: Send {
-    type Iterator: TableTaskIterator;
+    type Iterator;
     // builds an iterator to produce table tasks
     fn build_iterator(
         &self,
@@ -425,41 +546,74 @@ pub trait TableTaskIterBuilder: Send {
     ) -> Result<Self::Iterator>;
 }
 
-pub struct AccessorTableTaskIterBuilder<Accessor, Handle>
+impl<T: TableTaskIterBuilder + ?Sized> TableTaskIterBuilder for Box<T> {
+    type Iterator = T::Iterator;
+
+    #[inline]
+    fn build_iterator(
+        &self,
+        ctx: &mut EvalContext,
+        results: Vec<BatchExecuteResult>,
+    ) -> Result<Self::Iterator> {
+        (**self).build_iterator(ctx, results)
+    }
+}
+
+pub struct AccessorTableTaskIterBuilder<Accessor, Handle, F>
 where
     Accessor: RegionStorageAccessor,
     Handle: RowHandle,
+    F: KvFormat,
 {
+    keyspace_id: u32,
     table_id: i64,
     accessor: Accessor,
     index_layout: IndexLayout,
-    _phantom: std::marker::PhantomData<Handle>,
+    _phantom: std::marker::PhantomData<(Handle, F)>,
 }
 
-impl<Accessor, Handle> AccessorTableTaskIterBuilder<Accessor, Handle>
+impl<Accessor, Handle, F> AccessorTableTaskIterBuilder<Accessor, Handle, F>
 where
     Accessor: RegionStorageAccessor<Storage: Storage>,
     Handle: RowHandle,
+    F: KvFormat,
 {
-    // TODO: remove #[allow(dead_code)] after new function is used
-    #[allow(dead_code)]
     #[inline]
-    pub fn new(table_id: i64, accessor: Accessor, index_layout: IndexLayout) -> Self {
+    pub fn new(
+        keyspace_id: u32,
+        table_id: i64,
+        accessor: Accessor,
+        index_layout: IndexLayout,
+    ) -> Self {
         AccessorTableTaskIterBuilder {
+            keyspace_id,
             table_id,
             accessor,
             index_layout,
             _phantom: std::marker::PhantomData,
         }
     }
+
+    #[inline]
+    #[cfg(test)]
+    pub fn table_id(&self) -> i64 {
+        self.table_id
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub fn get_index_layout(&self) -> &IndexLayout {
+        &self.index_layout
+    }
 }
 
-impl<Accessor, Handle> TableTaskIterBuilder for AccessorTableTaskIterBuilder<Accessor, Handle>
+impl<Accessor, Handle, F> TableTaskIterBuilder for AccessorTableTaskIterBuilder<Accessor, Handle, F>
 where
     Accessor: RegionStorageAccessor<Storage: Storage>,
     Handle: RowHandle,
+    F: KvFormat,
 {
-    type Iterator = AccessorTableTaskIterator<Accessor, Handle>;
+    type Iterator = AccessorTableTaskIterator<Accessor, Handle, F>;
 
     #[inline]
     fn build_iterator(
@@ -468,6 +622,7 @@ where
         results: Vec<BatchExecuteResult>,
     ) -> Result<Self::Iterator> {
         AccessorTableTaskIterator::new(
+            self.keyspace_id,
             self.table_id,
             ctx,
             self.accessor.clone(),
@@ -491,7 +646,7 @@ impl<S: Storage> TableTask<S> {
     where
         F: KvFormat,
     {
-        BatchTableScanExecutor::new(self.storage, cfg, params.into(), self.key_ranges, None)
+        BatchTableScanExecutor::new(self.storage, cfg, params.table_scan, self.key_ranges, None)
     }
 }
 
@@ -505,7 +660,7 @@ pub trait TableTaskIterator: Send + Sized {
     fn take_left_results(self) -> Vec<BatchExecuteResult>;
 }
 
-pub struct AccessorTableTaskIterator<Accessor, Handle> {
+pub struct AccessorTableTaskIterator<Accessor, Handle: RowHandle, F: KvFormat> {
     // Physical table ID.
     table_id: i64,
     // Used to locate the region and the snapshot storage for each handle.
@@ -514,7 +669,7 @@ pub struct AccessorTableTaskIterator<Accessor, Handle> {
     results: Vec<BatchExecuteResult>,
     // The handle for each index.
     // Layout: result_index => (logical_row_index => Handle)
-    handles: Vec<Vec<Handle>>,
+    handles: Vec<Vec<KvFormatHandle<Handle>>>,
     // The handle orders in asc.
     // Layout: order => (result_index, logical_row_index)
     handle_orders: Vec<(usize, usize)>,
@@ -525,14 +680,17 @@ pub struct AccessorTableTaskIterator<Accessor, Handle> {
     // The rows that are failed to find regions.
     // Layout: result_index => { physical_row_index => () }
     left_rows: Vec<Option<HashSet<usize>>>,
+    _phantom: std::marker::PhantomData<F>,
 }
 
-impl<Accessor, Handle> AccessorTableTaskIterator<Accessor, Handle>
+impl<Accessor, Handle, F> AccessorTableTaskIterator<Accessor, Handle, F>
 where
     Handle: RowHandle,
     Accessor: RegionStorageAccessor,
+    F: KvFormat,
 {
     fn new(
+        keyspace_id: u32,
         table_id: i64,
         ctx: &mut EvalContext,
         accessor: Accessor,
@@ -566,13 +724,16 @@ where
 
             let mut result_handles = Vec::with_capacity(logical_rows_len);
             for (logical_row_index, &physical_row_index) in result.logical_rows.iter().enumerate() {
-                let handle = Handle::from_lazy_batch_column_vec(
-                    ctx,
-                    &result.physical_columns,
-                    physical_row_index,
-                    &index_layout.handle_offsets,
-                    &index_layout.handle_types,
-                )?;
+                let handle = KvFormatHandle::new(
+                    keyspace_id,
+                    Handle::from_lazy_batch_column_vec(
+                        ctx,
+                        &result.physical_columns,
+                        physical_row_index,
+                        &index_layout.handle_offsets,
+                        &index_layout.handle_types,
+                    )?,
+                );
                 result_handles.push(handle);
                 orders.push((result_index, logical_row_index));
             }
@@ -593,6 +754,7 @@ where
             handle_orders: orders,
             cursor_in_handle_orders: 0,
             left_rows: vec![],
+            _phantom: std::marker::PhantomData,
         })
     }
 
@@ -609,7 +771,7 @@ where
     }
 
     #[inline]
-    fn get_handle_with_order_index(&self, order_index: usize) -> &Handle {
+    fn get_handle_with_order_index(&self, order_index: usize) -> &KvFormatHandle<Handle> {
         let (result_index, logical_index) =
             self.get_row_logical_index_with_order_index(order_index);
         &self.handles[result_index][logical_index]
@@ -640,14 +802,14 @@ where
         Either<
             // The region is found and is valid.
             // layout: (Region, Handle ref, point range of the handle)
-            (metapb::Region, &Handle, KeyRange),
+            (metapb::Region, &KvFormatHandle<Handle>, KeyRange),
             // The region is not found or not valued
             // layout: (The invalid range end, handle)
-            (Vec<u8>, &Handle),
+            (Vec<u8>, &KvFormatHandle<Handle>),
         >,
     > {
         let handle = self.get_handle_with_order_index(order_index);
-        let key = handle.encode_row_key(self.table_id);
+        let key = handle.encode_row_key::<F>(self.table_id);
         let result = self
             .accessor
             .find_region_by_key(Key::from_raw(&key).as_encoded())
@@ -668,7 +830,7 @@ where
         Ok(Left((
             region,
             handle,
-            Self::new_key_range(key, handle.encode_point_range_end(self.table_id)),
+            Self::new_key_range(key, handle.encode_point_range_end::<F>(self.table_id)),
         )))
     }
 
@@ -710,13 +872,13 @@ where
 
         for i in self.cursor_in_handle_orders + 1..self.handle_orders.len() {
             let handle = self.get_handle_with_order_index(i);
-            let key = handle.encode_row_key(self.table_id);
+            let key = handle.encode_row_key::<F>(self.table_id);
             if !Self::is_key_before_region_end(&key, end_exclusive) {
                 break;
             }
 
             if region.is_some() {
-                let point_range_end = handle.encode_point_range_end(self.table_id);
+                let point_range_end = handle.encode_point_range_end::<F>(self.table_id);
                 if handle.is_next_of(previous_handle) {
                     key_ranges.last_mut().unwrap().end = point_range_end;
                 } else {
@@ -796,10 +958,11 @@ where
 }
 
 #[async_trait]
-impl<Accessor, Handle> TableTaskIterator for AccessorTableTaskIterator<Accessor, Handle>
+impl<Accessor, Handle, F> TableTaskIterator for AccessorTableTaskIterator<Accessor, Handle, F>
 where
     Accessor: RegionStorageAccessor<Storage: Storage>,
     Handle: RowHandle,
+    F: KvFormat,
 {
     type Storage = Accessor::Storage;
     async fn next(&mut self) -> Option<TableTask<Self::Storage>> {
@@ -837,8 +1000,8 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{collections::HashSet, iter, ops::DerefMut, sync::Mutex};
+pub mod tests {
+    use std::{collections::HashSet, iter};
 
     use anyhow::anyhow;
     use api_version::ApiV1;
@@ -848,7 +1011,7 @@ mod tests {
         error::StorageError,
         storage::{
             test_fixture::{ErrorBuilder, FixtureStorage},
-            FindRegionResult, OwnedKvPair, PointRange, Result as StorageResult, StateRole,
+            StateRole,
         },
     };
     use tidb_query_datatype::{
@@ -862,208 +1025,15 @@ mod tests {
         expr::{EvalContext, EvalWarnings, Flag},
         Collation, FieldTypeAccessor, FieldTypeTp,
     };
-    use tikv_util::store::check_key_in_region;
+    use tipb::ColumnInfo;
 
     use super::*;
     use crate::{
         interface::{BatchExecIsDrain, BatchExecuteResult},
-        util::mock_executor::MockExecutor,
+        util::mock_executor::{MockExecutor, MockRegionStorageAccessor, MockStorage},
     };
 
-    #[derive(Debug, Clone, PartialEq)]
-    struct MockStorage(Region, Vec<KeyRange>);
-
-    impl Storage for MockStorage {
-        type Statistics = ();
-
-        fn begin_scan(
-            &mut self,
-            _is_backward_scan: bool,
-            _is_key_only: bool,
-            _range: IntervalRange,
-        ) -> StorageResult<()> {
-            unimplemented!()
-        }
-
-        fn scan_next(&mut self) -> StorageResult<Option<OwnedKvPair>> {
-            unimplemented!()
-        }
-
-        fn get(
-            &mut self,
-            _is_key_only: bool,
-            _range: PointRange,
-        ) -> StorageResult<Option<OwnedKvPair>> {
-            unimplemented!()
-        }
-
-        fn met_uncacheable_data(&self) -> Option<bool> {
-            unimplemented!()
-        }
-
-        fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {
-            unimplemented!()
-        }
-    }
-
-    #[derive(Default, Debug, Clone)]
-    struct MockAccessorExpect {
-        find_region: Option<(Vec<u8>, Option<FindRegionResult>)>,
-        expect_get_local_region_storage: Option<bool>,
-    }
-
-    #[derive(Clone)]
-    enum MockRegionStorageAccessor {
-        Expect(Arc<Mutex<MockAccessorExpect>>),
-        Data(Vec<(Region, StateRole)>),
-    }
-
-    impl MockRegionStorageAccessor {
-        fn with_expect_mode() -> Self {
-            Self::Expect(Arc::new(Mutex::new(MockAccessorExpect {
-                ..Default::default()
-            })))
-        }
-
-        fn with_regions_data(data: Vec<(Region, StateRole)>) -> Self {
-            if data.len() > 1 {
-                for i in 1..data.len() {
-                    let start1 = data[i - 1].0.start_key.clone();
-                    let start2 = data[i].0.start_key.clone();
-                    assert!(
-                        start1 < start2,
-                        "regions are not sorted {}, {:?} vs {:?}",
-                        i,
-                        start1,
-                        start2
-                    );
-                }
-            }
-            Self::Data(data)
-        }
-
-        fn with_expect<T>(&self, f: impl Fn(&mut MockAccessorExpect) -> T) -> T {
-            match self {
-                Self::Expect(e) => {
-                    let mut expect = e.lock().unwrap();
-                    f(expect.deref_mut())
-                }
-                _ => panic!("not in expect mode"),
-            }
-        }
-
-        fn expect_find_region(&self, key: Vec<u8>, region: Region, role: StateRole) {
-            self.with_expect(|expect| {
-                assert!(expect.find_region.is_none());
-                expect.find_region = Some((
-                    key.clone(),
-                    Some(FindRegionResult::Found {
-                        region: region.clone(),
-                        role,
-                    }),
-                ));
-            });
-        }
-
-        fn expect_region_not_found(&self, key: Vec<u8>, next_region_start: Option<Vec<u8>>) {
-            self.with_expect(|expect| {
-                assert!(expect.find_region.is_none());
-                expect.find_region = Some((
-                    key.clone(),
-                    Some(FindRegionResult::NotFound {
-                        next_region_start: next_region_start.clone(),
-                    }),
-                ));
-            });
-        }
-
-        fn expect_find_region_error(&self, key: Vec<u8>) {
-            self.with_expect(|expect| {
-                assert!(expect.find_region.is_none());
-                expect.find_region = Some((key.clone(), None));
-            });
-        }
-
-        fn expect_get_local_region_storage(&self, success: bool) {
-            self.with_expect(|expect| {
-                assert!(expect.expect_get_local_region_storage.is_none());
-                expect.expect_get_local_region_storage = Some(success);
-            });
-        }
-
-        fn assert_no_exceptions(&self) {
-            self.with_expect(|expect| {
-                assert!(expect.find_region.is_none());
-                assert!(expect.expect_get_local_region_storage.is_none());
-            });
-        }
-    }
-
-    #[async_trait]
-    impl RegionStorageAccessor for MockRegionStorageAccessor {
-        type Storage = MockStorage;
-
-        async fn find_region_by_key(&self, key: &[u8]) -> StorageResult<FindRegionResult> {
-            match self {
-                Self::Expect(_) => {
-                    let find_result = self.with_expect(|expect| -> Option<FindRegionResult> {
-                        let (expect_key, find_result) = expect.find_region.take().unwrap();
-                        assert_eq!(expect_key, key.to_vec());
-                        find_result
-                    });
-
-                    if let Some(result) = find_result {
-                        Ok(result)
-                    } else {
-                        Err(StorageError::from(anyhow!("mock find region error")))
-                    }
-                }
-                Self::Data(data) => {
-                    let mut result = FindRegionResult::NotFound {
-                        next_region_start: None,
-                    };
-                    for (region, role) in data.iter() {
-                        if region.get_end_key().is_empty() || region.get_end_key() >= key {
-                            if check_key_in_region(key, region) {
-                                result = FindRegionResult::Found {
-                                    region: region.clone(),
-                                    role: *role,
-                                };
-                            } else {
-                                result = FindRegionResult::NotFound {
-                                    next_region_start: Some(region.get_start_key().to_vec()),
-                                };
-                            }
-                            break;
-                        }
-                    }
-                    Ok(result)
-                }
-            }
-        }
-
-        async fn get_local_region_storage(
-            &self,
-            region: &Region,
-            key_ranges: &[KeyRange],
-        ) -> StorageResult<Self::Storage> {
-            match self {
-                Self::Expect(_) => {
-                    let success = self.with_expect(|expect| -> bool {
-                        expect.expect_get_local_region_storage.take().unwrap()
-                    });
-
-                    if success {
-                        Ok(MockStorage(region.clone(), key_ranges.to_vec()))
-                    } else {
-                        Err(StorageError::from(anyhow!("mock get storage error")))
-                    }
-                }
-                Self::Data(_) => Ok(MockStorage(region.clone(), key_ranges.to_vec())),
-            }
-        }
-    }
-
+    const TEST_KEY_SPACE_ID: u32 = 132;
     const TEST_TABLE_ID: i64 = 13579;
 
     fn get_bytes_vec_values(from: &[i64], f: impl Fn(i64) -> i64) -> VectorValue {
@@ -1142,8 +1112,9 @@ mod tests {
         accessor: MockRegionStorageAccessor,
         index_layout: IndexLayout,
         results: Vec<BatchExecuteResult>,
-    ) -> AccessorTableTaskIterator<MockRegionStorageAccessor, IntHandle> {
-        AccessorTableTaskIterBuilder::<MockRegionStorageAccessor, IntHandle>::new(
+    ) -> AccessorTableTaskIterator<MockRegionStorageAccessor, IntHandle, ApiV1> {
+        AccessorTableTaskIterBuilder::<MockRegionStorageAccessor, IntHandle, ApiV1>::new(
+            TEST_KEY_SPACE_ID,
             TEST_TABLE_ID,
             accessor,
             index_layout,
@@ -1177,6 +1148,20 @@ mod tests {
         range.set_start(encode_row_key(TEST_TABLE_ID, start));
         range.set_end(encode_row_key(TEST_TABLE_ID, end));
         range
+    }
+
+    fn make_table_scan(
+        table_id: i64,
+        table_columns_info: Vec<ColumnInfo>,
+        primary_column_ids: Vec<i64>,
+        primary_prefix_column_ids: Vec<i64>,
+    ) -> TableScan {
+        let mut table_scan = TableScan::default();
+        table_scan.set_table_id(table_id);
+        table_scan.set_columns(table_columns_info.into());
+        table_scan.set_primary_column_ids(primary_column_ids);
+        table_scan.set_primary_prefix_column_ids(primary_prefix_column_ids);
+        table_scan
     }
 
     #[test]
@@ -1235,19 +1220,24 @@ mod tests {
             assert_eq!(iter.handle_orders[i], item.0);
             orders.push(item);
         }
+
+        fn new_test_handle(v: i64) -> KvFormatHandle<IntHandle> {
+            KvFormatHandle::new(TEST_KEY_SPACE_ID, IntHandle::from(v))
+        }
+
         assert_eq!(
             orders,
             vec![
-                ((0, 3), IntHandle::from(1)),
-                ((1, 2), IntHandle::from(11)),
-                ((1, 1), IntHandle::from(12)),
-                ((2, 0), IntHandle::from(13)),
-                ((2, 1), IntHandle::from(14)),
-                ((0, 1), IntHandle::from(100)),
-                ((1, 3), IntHandle::from(102)),
-                ((1, 0), IntHandle::from(103)),
-                ((0, 2), IntHandle::from(1000)),
-                ((0, 0), IntHandle::from(10000)),
+                ((0, 3), new_test_handle(1)),
+                ((1, 2), new_test_handle(11)),
+                ((1, 1), new_test_handle(12)),
+                ((2, 0), new_test_handle(13)),
+                ((2, 1), new_test_handle(14)),
+                ((0, 1), new_test_handle(100)),
+                ((1, 3), new_test_handle(102)),
+                ((1, 0), new_test_handle(103)),
+                ((0, 2), new_test_handle(1000)),
+                ((0, 0), new_test_handle(10000)),
             ]
         );
     }
@@ -1616,10 +1606,7 @@ mod tests {
             .build_table_scan_executor::<ApiV1>(
                 cfg.clone(),
                 TableScanParams {
-                    table_id: 1024,
-                    columns_info,
-                    primary_column_ids: vec![],
-                    primary_prefix_column_ids: vec![],
+                    table_scan: make_table_scan(TEST_TABLE_ID, columns_info, vec![], vec![]),
                 },
             )
             .unwrap();
@@ -1763,12 +1750,10 @@ mod tests {
             Arc::new(cfg),
             src,
             TableScanParams {
-                table_id: 1024,
-                columns_info: table_columns_info,
-                primary_column_ids: vec![],
-                primary_prefix_column_ids: vec![],
+                table_scan: make_table_scan(TEST_TABLE_ID, table_columns_info, vec![], vec![]),
             },
             builder,
+            2,
         )
     }
 
@@ -2335,5 +2320,146 @@ mod tests {
             BatchExecIsDrain::Remain,
             0,
         );
+    }
+
+    #[test]
+    fn test_consume_and_fill_intermediate_results() {
+        let mut index_lookup = new_index_lookup_executor_for_test(
+            EvalConfig::default_for_test(),
+            build_int_array_results(vec![vec![]]),
+            None,
+            int_handle_table_columns(vec![FieldTypeTp::LongLong], 0),
+        );
+
+        assert_eq!(index_lookup.intermediate_channel_index, 2);
+        assert!(index_lookup.intermediate_results.is_empty());
+
+        index_lookup.intermediate_results = build_int_array_results(vec![vec![1, 2], vec![3]]);
+
+        // when the channel len does not match, return error
+        let err = index_lookup
+            .consume_and_fill_intermediate_results(&mut [vec![], vec![]])
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds the bound"));
+
+        // take results successfully
+        let mut channels = iter::repeat_with(Vec::new).take(4).collect::<Vec<_>>();
+        index_lookup
+            .consume_and_fill_intermediate_results(&mut channels)
+            .unwrap();
+        assert!(index_lookup.intermediate_results.is_empty());
+        assert!(channels[0].is_empty());
+        assert!(channels[1].is_empty());
+        assert!(channels[3].is_empty());
+        let results = &mut channels[2];
+        assert_eq!(results.len(), 2);
+        check_int_column_batch_execute_result(
+            &mut results[0],
+            vec![1, 2],
+            BatchExecIsDrain::Remain,
+            0,
+        );
+        check_int_column_batch_execute_result(&mut results[1], vec![3], BatchExecIsDrain::Drain, 0);
+
+        // take results should append to existing results
+        index_lookup.intermediate_results = build_int_array_results(vec![vec![7, 4]]);
+        index_lookup
+            .consume_and_fill_intermediate_results(&mut channels)
+            .unwrap();
+        assert!(index_lookup.intermediate_results.is_empty());
+        assert!(channels[0].is_empty());
+        assert!(channels[1].is_empty());
+        assert!(channels[3].is_empty());
+        let results = &mut channels[2];
+        assert_eq!(results.len(), 3);
+        check_int_column_batch_execute_result(
+            &mut results[2],
+            vec![7, 4],
+            BatchExecIsDrain::Drain,
+            0,
+        );
+
+        // take results should also take the child executor's intermediate
+        // results
+        index_lookup.src.intermediate_schema = Some((1, vec![FieldType::from(FieldTypeTp::Long)]));
+        index_lookup
+            .src
+            .set_next_intermediate_results(build_int_array_results(vec![vec![100]]));
+        index_lookup
+            .consume_and_fill_intermediate_results(&mut channels)
+            .unwrap();
+        assert!(channels[0].is_empty());
+        assert!(channels[3].is_empty());
+        assert_eq!(channels[2].len(), 3);
+        assert_eq!(channels[1].len(), 1);
+        let results = &mut channels[1];
+        assert_eq!(results.len(), 1);
+        check_int_column_batch_execute_result(
+            &mut results[0],
+            vec![100],
+            BatchExecIsDrain::Drain,
+            0,
+        );
+
+        index_lookup.intermediate_results = build_int_array_results(vec![vec![300]]);
+        index_lookup
+            .src
+            .set_next_intermediate_results(build_int_array_results(vec![vec![200]]));
+        index_lookup
+            .consume_and_fill_intermediate_results(&mut channels)
+            .unwrap();
+        assert!(channels[0].is_empty());
+        assert!(channels[3].is_empty());
+        let results = &mut channels[2];
+        assert_eq!(results.len(), 4);
+        check_int_column_batch_execute_result(
+            &mut results[3],
+            vec![300],
+            BatchExecIsDrain::Drain,
+            0,
+        );
+        let results = &mut channels[1];
+        assert_eq!(results.len(), 2);
+        check_int_column_batch_execute_result(
+            &mut results[1],
+            vec![200],
+            BatchExecIsDrain::Drain,
+            0,
+        );
+    }
+
+    #[test]
+    fn test_intermediate_schema() {
+        let mut index_lookup = new_index_lookup_executor_for_test(
+            EvalConfig::default_for_test(),
+            build_int_array_results(vec![vec![]]),
+            None,
+            int_handle_table_columns(vec![FieldTypeTp::LongLong], 0),
+        );
+
+        let schema1 = vec![
+            FieldType::from(FieldTypeTp::Long),
+            FieldType::from(FieldTypeTp::VarChar),
+        ];
+        let schema2 = vec![FieldType::from(FieldTypeTp::Long)];
+
+        assert_eq!(index_lookup.intermediate_channel_index, 2);
+        index_lookup.src.schema = schema1.clone();
+        index_lookup.src.intermediate_schema = Some((1, schema2.clone()));
+
+        // test missing intermediate schema
+        assert!(
+            index_lookup
+                .intermediate_schema(0)
+                .unwrap_err()
+                .to_string()
+                .contains("no intermediate schema for index")
+        );
+
+        // test index lookup's intermediate schema
+        assert_eq!(schema1, index_lookup.intermediate_schema(2).unwrap());
+
+        // test index lookup's child's intermediate schema
+        assert_eq!(schema2, index_lookup.intermediate_schema(1).unwrap());
     }
 }

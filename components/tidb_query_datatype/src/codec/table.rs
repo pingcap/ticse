@@ -2,10 +2,10 @@
 
 use std::{cmp, convert::TryInto, fmt::Debug, io::Write, sync::Arc};
 
-use api_version::KvFormat;
+use api_version::{ApiV2, KvFormat};
 use codec::prelude::*;
 use collections::{HashMap, HashSet};
-use kvproto::coprocessor::KeyRange;
+use kvproto::{coprocessor::KeyRange, kvrpcpb::ApiVersion};
 use tidb_query_common::util::convert_to_prefix_next;
 use tikv_util::codec::BytesSlice;
 use tipb::{ColumnInfo, FieldType};
@@ -667,6 +667,41 @@ impl RowHandle for IntHandle {
     #[inline]
     fn is_next_of(&self, prev: &Self) -> bool {
         self.0 == prev.0 + 1
+    }
+}
+
+// (keyspace_id, handle)
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct KvFormatHandle<H: RowHandle>(u32, H);
+
+impl<H: RowHandle> KvFormatHandle<H> {
+    pub fn new(keyspace_id: u32, handle: H) -> Self {
+        Self(keyspace_id, handle)
+    }
+
+    #[inline]
+    pub fn encode_row_key<F: KvFormat>(&self, table_id: i64) -> Vec<u8> {
+        self.encode_prefix::<F>(self.1.encode_row_key(table_id))
+    }
+
+    #[inline]
+    pub fn encode_point_range_end<F: KvFormat>(&self, table_id: i64) -> Vec<u8> {
+        self.encode_prefix::<F>(self.1.encode_point_range_end(table_id))
+    }
+
+    #[inline]
+    pub fn is_next_of(&self, prev: &Self) -> bool {
+        self.0 == prev.0 && self.1.is_next_of(&prev.1)
+    }
+
+    #[inline]
+    fn encode_prefix<F: KvFormat>(&self, key: Vec<u8>) -> Vec<u8> {
+        if F::TAG == ApiVersion::V2 {
+            let mut new_key = ApiV2::get_keyspace_prefix_by_id(self.0);
+            new_key.extend_from_slice(&key);
+            return new_key;
+        }
+        key
     }
 }
 

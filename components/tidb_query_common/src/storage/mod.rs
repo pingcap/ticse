@@ -134,6 +134,11 @@ impl FindRegionResult {
 pub trait RegionStorageAccessor: Sync + Send + Clone {
     type Storage;
 
+    // returns the key space id if applicable
+    fn get_key_space_id(&self) -> Option<u32> {
+        None
+    }
+
     /// Find the region that contains the specified key.
     /// If found, `FindRegionResult::Found`, which contains the region and its
     /// role will be returned.

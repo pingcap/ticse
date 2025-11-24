@@ -45,7 +45,7 @@ use security::SecurityManager;
 use tidb_query_common::{
     error::StorageError,
     execute_stats::ExecSummary,
-    storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult, StubAccessor},
+    storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult},
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
@@ -1043,35 +1043,45 @@ impl<E: Engine> Endpoint<E> {
     }
 }
 
-pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
+pub async fn parse_request_and_handle_remote_cop<
+    S: 'static + Snapshot,
+    Accessor: RegionStorageAccessor<Storage = CloudStore<S>> + 'static,
+>(
     req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
+    accessor: Option<Accessor>,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
-        parse_request_and_handle_remote_cop_impl::<S, API>(
+        parse_request_and_handle_remote_cop_impl::<S, API, Accessor>(
             req,
             peer,
             max_handle_duration,
             max_resp_size,
             quota_limiter,
             snap,
+            accessor,
         )
         .await
     })
 }
 
-pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
+pub async fn parse_request_and_handle_remote_cop_impl<
+    S: 'static + Snapshot,
+    F: KvFormat,
+    Accessor: RegionStorageAccessor<Storage = CloudStore<S>> + 'static,
+>(
     mut req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
+    accessor: Option<Accessor>,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     let (context, data, ranges, mut start_ts) = (
         req.take_context(),
@@ -1138,8 +1148,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 dag,
                 req_ctx.ranges.clone(),
                 store,
-                // does not support for remote cop
-                StubAccessor::none(),
+                accessor,
                 req_ctx.deadline,
                 64,
                 req.get_is_cache_enabled(),
@@ -1567,6 +1576,10 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
 #[async_trait]
 impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
     type Storage = CloudStore<E::Snap>;
+
+    fn get_key_space_id(&self) -> Option<u32> {
+        Some(self.req_ctx.context.get_keyspace_id())
+    }
 
     /// find the region by the specified key.
     /// The argument `key` should be the comparable format, you should use
@@ -2830,7 +2843,7 @@ mod tests {
     }
 
     #[test]
-    fn test_secondary_snap_store_accessor_locate_region_by_key() {
+    fn test_extra_snap_store_accessor_locate_region_by_key() {
         set_tls_engine(TestEngineBuilder::new().build().unwrap());
         defer! {
             unsafe {destroy_tls_engine::<RocksEngine>()}
@@ -3143,7 +3156,7 @@ mod tests {
         let mut store_accessor =
             ExtraSnapStoreAccessor::<RocksEngine>::new(def_req.into()).unwrap();
         store_accessor.mock_kv_engine_snap = Some(new_mock_kvengine_snap());
-        let storage_accessor = dag::SecondaryTiKvStorageAccessor::<
+        let storage_accessor = dag::ExtraTiKvStorageAccessor::<
             ExtraSnapStoreAccessor<RocksEngine>,
         >::from_store_accessor(store_accessor);
 

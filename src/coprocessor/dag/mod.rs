@@ -28,7 +28,7 @@ use crate::{
 
 pub struct DagHandlerBuilder<R, S, F>
 where
-    R: RegionStorageAccessor<Storage = S>,
+    R: RegionStorageAccessor<Storage = S> + 'static,
     S: Store + 'static,
     F: KvFormat,
 {
@@ -108,22 +108,26 @@ where
 /// Wraps the internal accessor to provide the accessor for the secondary
 /// TiKvStorage.
 #[derive(Clone, Debug)]
-pub struct SecondaryTiKvStorageAccessor<R> {
+pub struct ExtraTiKvStorageAccessor<R> {
     store_accessor: R,
 }
 
-impl<R> SecondaryTiKvStorageAccessor<R> {
+impl<R> ExtraTiKvStorageAccessor<R> {
     pub fn from_store_accessor(store_accessor: R) -> Self {
-        SecondaryTiKvStorageAccessor { store_accessor }
+        ExtraTiKvStorageAccessor { store_accessor }
     }
 }
 
 #[async_trait]
-impl<R> RegionStorageAccessor for SecondaryTiKvStorageAccessor<R>
+impl<R> RegionStorageAccessor for ExtraTiKvStorageAccessor<R>
 where
     R: RegionStorageAccessor<Storage: Store>,
 {
     type Storage = TikvStorage<R::Storage>;
+
+    fn get_key_space_id(&self) -> Option<u32> {
+        self.store_accessor.get_key_space_id()
+    }
 
     /// find the region by the specified key.
     /// The argument `key` should be the comparable format, you should use
@@ -155,7 +159,7 @@ impl BatchDagHandler {
         req: DagRequest,
         ranges: Vec<KeyRange>,
         store: S,
-        extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S>>,
+        extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         data_version: Option<u64>,
         deadline: Deadline,
         is_cache_enabled: bool,
@@ -166,7 +170,7 @@ impl BatchDagHandler {
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
         let extra_storage_accessor =
-            extra_storage_accessor.map(SecondaryTiKvStorageAccessor::from_store_accessor);
+            extra_storage_accessor.map(ExtraTiKvStorageAccessor::from_store_accessor);
         Ok(Self {
             runner: tidb_query_executors::runner::BatchExecutorsRunner::from_request::<_, F>(
                 req,
