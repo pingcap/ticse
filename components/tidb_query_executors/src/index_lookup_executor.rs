@@ -529,8 +529,9 @@ where
         }) = &mut self.phase
         {
             exec.summary_collector.collect(&mut summary);
+        } else {
+            dest.summary_per_executor[self.table_scan_child_index] += summary[0];
         }
-        dest.summary_per_executor[self.table_scan_child_index] += summary[0];
         // TODO: how to handle `scanned_rows_per_range`
     }
 
