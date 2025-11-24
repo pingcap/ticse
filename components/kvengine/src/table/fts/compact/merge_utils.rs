@@ -6,13 +6,13 @@ use clara_fts::{MergedFileAsDirectory, MergedFileFromDirectory, MergedFileFromRa
 
 /// Mapping describing how documents from source Tantivy segments should be
 /// rewritten into the target index.
-pub(crate) struct MergeMapping {
-    pub(crate) doc_mapping: Vec<tantivy::DocAddress>,
-    pub(crate) src_alive_bitsets: Vec<Option<Vec<u8>>>,
+pub struct MergeMapping {
+    pub doc_mapping: Vec<tantivy::DocAddress>,
+    pub src_alive_bitsets: Vec<Option<Vec<u8>>>,
 }
 
 /// Opens a Tantivy index from merged file bytes.
-pub(crate) fn open_tantivy_index_from_bytes(data: Bytes) -> Result<tantivy::Index> {
+pub fn open_tantivy_index_from_bytes(data: Bytes) -> Result<tantivy::Index> {
     let directory = MergedFileAsDirectory::from_bytes(data)?;
     let index = tantivy::Index::open(directory)?;
     Ok(index)
@@ -20,7 +20,7 @@ pub(crate) fn open_tantivy_index_from_bytes(data: Bytes) -> Result<tantivy::Inde
 
 /// Merge one or more Tantivy indexes into a single in-memory directory using
 /// the provided mapping and optional alive bitsets.
-pub(crate) fn merge_tantivy_indexes(
+pub fn merge_tantivy_indexes(
     indexes: Vec<tantivy::Index>,
     merge_mapping: &MergeMapping,
 ) -> Result<MergedFileFromRamDirectory> {

@@ -1210,12 +1210,8 @@ impl Engine {
             dr.set_columnar_deletes(columnar_deletes.into());
             cs
         };
-        if fts_pending.has_removes() {
-            let update = patch_remove_to_fts_update(&fts_pending);
-            if let Some(update) = update {
-                append_fts_update(&mut cs, update);
-            }
-        }
+        patch_remove_to_fts_update(&mut cs, &fts_pending);
+
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
@@ -1308,11 +1304,8 @@ impl Engine {
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
             self.comp_client.compact(req).await?
         };
-        if fts_pending.has_removes() {
-            if let Some(update) = patch_remove_to_fts_update(&fts_pending) {
-                append_fts_update(&mut cs, update);
-            }
-        }
+        patch_remove_to_fts_update(&mut cs, &fts_pending);
+
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         Ok(Some(cs))
@@ -1435,12 +1428,7 @@ impl Engine {
             tc.set_columnar_deletes(columnar_deletes.into());
             cs
         };
-
-        if fts_pending.has_removes() {
-            if let Some(update) = patch_remove_to_fts_update(&fts_pending) {
-                append_fts_update(&mut cs, update);
-            }
-        }
+        patch_remove_to_fts_update(&mut cs, &fts_pending);
 
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);

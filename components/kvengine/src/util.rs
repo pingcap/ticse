@@ -170,12 +170,11 @@ fn is_fts_update_empty(update: &kvenginepb::FtsUpdate) -> bool {
         && update.get_l2_remove_files().is_empty()
 }
 
-pub fn patch_remove_to_fts_update(pending: &FtsPendingWork) -> Option<kvenginepb::FtsUpdate> {
-    if pending.remove_l0.is_empty() && pending.remove_l1.is_empty() && pending.remove_l2.is_empty()
-    {
-        return None;
+pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsPendingWork) {
+    if pending.has_removes() {
+        return;
     }
-    let mut update = kvenginepb::FtsUpdate::default();
+    let update = cs.mut_fts_update();
     update
         .mut_l0_remove_files()
         .extend(pending.remove_l0.iter().copied());
@@ -185,7 +184,6 @@ pub fn patch_remove_to_fts_update(pending: &FtsPendingWork) -> Option<kvenginepb
     update
         .mut_l2_remove_files()
         .extend(pending.remove_l2.iter().copied());
-    Some(update)
 }
 
 pub fn packed_summary_to_l0_info(
