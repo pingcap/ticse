@@ -179,10 +179,10 @@ macro_rules! impl_display_as_debug {
 /// "key1" => value1, "key2" => ?value2)
 #[macro_export]
 macro_rules! txn_debug {
-    // slog-style: category, message; key-value pairs
-    ($category:expr, $msg:expr; $($args:tt)*) => {
+    // slog-style: trace_ctx, category, message; key-value pairs
+    (trace_ctx: $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
         {
-            let __trace_ctx = tracker::get_tls_trace_ctx();
+            let __trace_ctx = $trace_ctx;
             let __control_flags = __trace_ctx.control_flags();
             if __trace_ctx.category_enabled($category) {
                 if __trace_ctx.immediate_log_enabled() || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
@@ -206,6 +206,11 @@ macro_rules! txn_debug {
                 }
             }
         }
+    };
+
+    // slog-style: category, message; key-value pairs
+    ($category:expr, $msg:expr; $($args:tt)*) => {
+        txn_debug!(trace_ctx: tracker::get_tls_trace_ctx(), $category, $msg; $($args)*);
     };
 
     // Recursively calculate the number of fields.
