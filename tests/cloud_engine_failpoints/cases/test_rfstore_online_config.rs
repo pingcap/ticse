@@ -7,6 +7,7 @@ use std::{
 };
 
 use concurrency_manager::ConcurrencyManager;
+use health_controller::HealthController;
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
@@ -17,7 +18,10 @@ use sst_importer::SstImporter;
 use test_cloud_server::new_test_config;
 use test_pd_client::TestPdClient;
 use test_rfstore::{create_test_engine, ChannelTransport, SimulateTransport, TempDirFs};
-use tikv_util::{config::VersionTrack, worker::LazyWorker};
+use tikv_util::{
+    config::VersionTrack,
+    worker::{Builder as WorkerBuilder, LazyWorker},
+};
 
 #[test]
 fn test_rfstore_online_config() {
@@ -62,6 +66,7 @@ fn test_rfstore_online_config() {
         let dir = dir.path().join("import-sst");
         Arc::new(SstImporter::new(&cfg.import, dir, None, cfg.storage.api_version()).unwrap())
     };
+    let bg_worker = WorkerBuilder::new("background").thread_count(1).create();
 
     system
         .spawn(
@@ -70,9 +75,11 @@ fn test_rfstore_online_config() {
             Box::new(simulate_trans),
             pd_client,
             pd_worker,
+            bg_worker,
             store_meta,
             coprocessor_host,
             importer,
+            HealthController::default(),
             cm,
         )
         .unwrap();
