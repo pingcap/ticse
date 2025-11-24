@@ -73,7 +73,8 @@ use time::Timespec;
 use super::{Config, *};
 use crate::{
     store::{
-        config_manager::RfstoreConfigManager, metrics::*,
+        config_manager::RfstoreConfigManager,
+        metrics::*,
         peer_worker::ApplyWorker,
         worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
