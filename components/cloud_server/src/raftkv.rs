@@ -58,7 +58,7 @@ use tikv::{
 use tikv_kv::{OnAppliedCb, TrackerToken, WriteEvent};
 use tikv_util::{
     callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
-    logger, time::Instant,
+    time::Instant,
 };
 use trace_event::types::TraceContext;
 use tracker::set_tls_trace_ctx;
@@ -408,7 +408,8 @@ impl Engine for RaftKv {
         let (tx, rx) = WriteResFeed::pair();
         if res.is_ok() {
             let region_id = ctx.get_region_id();
-            let txn_info_logs = logger::txn_info_logging_enabled();
+            let create_cb_for_logging =
+                trace_ctx.category_enabled(trace_event::types::Category::WriteDetails);
             let proposed_cb = if WriteEvent::subscribed_proposed(subscribed) {
                 let tx = tx.clone();
                 let trace_ctx1 = trace_ctx.clone();
@@ -419,7 +420,7 @@ impl Engine for RaftKv {
                     );
                     tx.notify_proposed()
                 }) as store::ExtCallback)
-            } else if txn_info_logs {
+            } else if create_cb_for_logging {
                 txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
                     "RaftKv::async_write proposed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker
@@ -444,7 +445,7 @@ impl Engine for RaftKv {
                     );
                     tx.notify_committed()
                 }) as store::ExtCallback)
-            } else if txn_info_logs {
+            } else if create_cb_for_logging {
                 txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
                     "RaftKv::async_write committed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker

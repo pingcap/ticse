@@ -190,18 +190,7 @@ macro_rules! txn_debug {
                 } else {
                     debug!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
                 }
-                let __r = trace_event::flight_recorder::get_global_flight_recorder();
-                if let Some(__r) = __r.as_ref() {
-                    let mut __events = Vec::with_capacity(txn_debug!(imp_count_fields $($args)*,));
-                    txn_debug!(imp_push_events __events; $($args)*,);
-                    __r.record(trace_event::types::Event {
-                        category: $category,
-                        name: $msg,
-                        trace_ctx: __trace_ctx,
-                        time: std::time::SystemTime::now(),
-                        fields: __events,
-                    });
-                }
+                $crate::txn_log_helper!(record __trace_ctx, $category, $msg; $($args)*)
             }
         }
     };
@@ -210,23 +199,6 @@ macro_rules! txn_debug {
     ($category:expr, $msg:expr; $($args:tt)*) => {
         txn_debug!(trace_ctx: tracker::get_tls_trace_ctx(), $category, $msg; $($args)*);
     };
-
-    // Recursively calculate the number of fields.
-    (imp_count_fields $($ctl:ident)? $name:expr => $(?)? $(%)? $value:expr, $($rem:tt)*) => {
-        1 + txn_debug!(imp_count_fields $($rem)*)
-    };
-    (imp_count_fields $(,)?) => { 0 };
-
-    // Recursively make EventField out from the fields.
-    (imp_push_events $events:ident; $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
-        $events.push(trace_event::types::EventField::new($name, &($value)));
-        txn_debug!(imp_push_events $events; $($rem)*);
-    };
-    (imp_push_events $events:ident; $name:expr => ?$value:expr, $($rem:tt)*) => {
-        $events.push(trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)));
-        txn_debug!(imp_push_events $events; $($rem)*);
-    };
-    (imp_push_events $events:ident; $(,)?) => {}
 }
 
 /// Logs operational information at INFO level.
@@ -234,15 +206,58 @@ macro_rules! txn_debug {
 /// Only supports slog-style syntax: message; key-value pairs
 #[macro_export]
 macro_rules! txn_info {
-    ($msg:expr; $($args:tt)*) => {
+    (trace_ctx: $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
         {
-            let __trace_ctx = tracker::get_tls_trace_ctx();
+            let __trace_ctx = $trace_ctx;
             let __control_flags = __trace_ctx.control_flags();
             if __trace_ctx.immediate_log_enabled() || $crate::logger::txn_info_logging_enabled() {
                 info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
             }
+            if __trace_ctx.category_enabled($category) {
+                $crate::txn_log_helper!(record __trace_ctx, $category, $msg; $($args)*)
+            }
         }
     };
+    ($category:expr, $msg:expr; $($args:tt)*) => {
+        txn_info!(trace_ctx: tracker::get_tls_trace_ctx(), $category, $msg; $($args)*);
+    };
+}
+
+#[macro_export]
+macro_rules! txn_log_helper {
+    (record $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
+        {
+            let __r = trace_event::flight_recorder::get_global_flight_recorder();
+            if let Some(__r) = __r.as_ref() {
+                let mut __events = Vec::with_capacity(txn_log_helper!(count_fields $($args)*,));
+                txn_log_helper!(push_events __events; $($args)*,);
+                __r.record(trace_event::types::Event {
+                    category: $category,
+                    name: $msg,
+                    trace_ctx: $trace_ctx,
+                    time: std::time::SystemTime::now(),
+                    fields: __events,
+                });
+            }
+        }
+    };
+
+    // Recursively calculate the number of fields.
+    (count_fields $($ctl:ident)? $name:expr => $(?)? $(%)? $value:expr, $($rem:tt)*) => {
+        1 + txn_log_helper!(count_fields $($rem)*)
+    };
+    (count_fields $(,)?) => { 0 };
+
+    // Recursively make EventField out from the fields.
+    (push_events $events:ident; $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
+        $events.push(trace_event::types::EventField::new($name, &($value)));
+        txn_log_helper!(push_events $events; $($rem)*);
+    };
+    (push_events $events:ident; $name:expr => ?$value:expr, $($rem:tt)*) => {
+        $events.push(trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)));
+        txn_log_helper!(push_events $events; $($rem)*);
+    };
+    (push_events $events:ident; $(,)?) => {}
 }
 
 /// Macro to consume Arc runtimes and call shutdown_background() if the Arc
