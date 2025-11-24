@@ -358,7 +358,7 @@ impl ReplicationWorker {
                 );
             }
             self.runtime
-                .block_on(async { while let Some(_) = join_set.join_next().await {} });
+                .block_on(async { while (join_set.join_next().await).is_some() {} });
         }
     }
 
