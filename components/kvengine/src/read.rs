@@ -15,18 +15,18 @@ use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
-use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     time::{duration_to_sec, Instant},
 };
 use tipb::ColumnInfo;
 use txn_types::Lock;
 
 use crate::{
-    context::SnapCtx,
+    context::{IaCtx, SnapCtx},
     dfs::FileType,
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
@@ -146,7 +146,8 @@ impl SnapAccess {
         ctx: &SnapCtx,
         mem_table_data: &[u8],
         snapshot: &[u8],
-    ) -> Result<Self> {
+        memory_limiter: MemoryLimiter,
+    ) -> Result<(Self, MemoryLimiterGuard)> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
         if !change_set.has_snapshot() {
@@ -155,6 +156,21 @@ impl SnapAccess {
         }
 
         let snap = change_set.get_snapshot();
+
+        let mut tables_size = mem_table_data.len();
+        if matches!(ctx.ia_ctx, IaCtx::Disabled) {
+            tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
+        }
+        let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
+            Ok(guard) => guard,
+            Err(exceeded_size) => {
+                warn!("{} memory limit exceeded", tag;
+                    "tables_size" => tables_size, "exceeded" => exceeded_size,
+                    "limiter" => ?memory_limiter);
+                return Err(Error::MemoryLimitExceeded(exceeded_size));
+            }
+        };
+
         let encryption_key = encryption_key_from_shard_properties(
             snap.get_properties(),
             ctx.encryption_key_manager.clone(),
@@ -171,7 +187,8 @@ impl SnapAccess {
             encryption_key,
         )
         .await?;
-        Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await
+        let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
+        Ok((snap, mem_limiter_guard))
     }
 
     async fn construct_memtables(
@@ -394,8 +411,6 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -428,8 +443,6 @@ impl SnapAccessCore {
             blob_prefetcher,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -453,8 +466,6 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -477,8 +488,6 @@ impl SnapAccessCore {
             blob_prefetcher,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -519,8 +528,6 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_timer();
-
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -547,8 +554,6 @@ impl SnapAccessCore {
     }
 
     pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_timer();
-
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -921,6 +926,12 @@ impl SnapAccessCore {
         let mut count = 0;
         let mut overlapped_count = 0;
         let mut l0_ids = HashSet::new();
+        let mut range_bounds = Vec::with_capacity(outer_ranges.len());
+        for (outer_start, outer_end) in outer_ranges {
+            let inner_start = InnerKey::from_outer_key(outer_start);
+            let inner_end = InnerKey::from_outer_end_key(outer_end);
+            range_bounds.push(DataBound::new(inner_start, inner_end, false));
+        }
         for v in &self.data.l0_tbls {
             count += 1;
             if ignore_locks {
@@ -932,17 +943,7 @@ impl SnapAccessCore {
                     continue;
                 }
             }
-            let mut overlap = false;
-            for (outer_start, outer_end) in outer_ranges {
-                let inner_start = InnerKey::from_outer_key(outer_start);
-                let inner_end = InnerKey::from_outer_end_key(outer_end);
-                let bound = DataBound::new(inner_start, inner_end, false);
-                if v.has_data_in_bound(bound) {
-                    overlap = true;
-                    break;
-                }
-            }
-            if !overlap {
+            if !range_bounds.iter().any(|bound| v.overlap_bound(*bound)) {
                 continue;
             }
             overlapped_count += 1;
@@ -959,27 +960,22 @@ impl SnapAccessCore {
             if ignore_locks && cf == LOCK_CF {
                 return false;
             }
-            for v in lh.tables.iter() {
-                count += 1;
-                if v.size() == 0 {
+            let mut overlap_ids = HashSet::new();
+            for bound in &range_bounds {
+                let (left, right) = bound.get_overlap_data_sets(&lh.tables);
+                if left == right {
                     continue;
                 }
-                let mut overlap = false;
-                for (outer_start, outer_end) in outer_ranges {
-                    let inner_start = InnerKey::from_outer_key(outer_start);
-                    let inner_end = InnerKey::from_outer_end_key(outer_end);
-                    let data_bound = DataBound::new(inner_start, inner_end, false);
-                    if v.has_overlap_loose(data_bound) {
-                        overlap = true;
-                        break;
-                    }
+                for tbl in &lh.tables[left..right] {
+                    overlap_ids.insert(tbl.id());
                 }
-                if !overlap {
-                    continue;
+            }
+            for tbl in lh.tables.iter() {
+                if overlap_ids.contains(&tbl.id()) {
+                    overlapped_count += 1;
+                    snap.mut_table_creates()
+                        .push(tbl.to_table_create(cf, lh.level));
                 }
-                overlapped_count += 1;
-                snap.mut_table_creates()
-                    .push(v.to_table_create(cf, lh.level));
             }
             false
         });
@@ -1110,8 +1106,6 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         };
 
         let mut rows = vec![];
@@ -1190,8 +1184,6 @@ impl SnapAccessCore {
 
     #[maybe_async::both]
     pub async fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_timer();
-
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -1687,8 +1679,6 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
-    next_time: LocalHistogram,
-    seek_time: LocalHistogram,
 }
 
 impl Iterator {
@@ -1743,7 +1733,8 @@ impl Iterator {
         next!(self.inner).await;
         self.parse_item().await;
 
-        self.next_time
+        ENGINE_SEEK_DURATION_STATIC
+            .next
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -1788,7 +1779,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        self.seek_time
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -1815,7 +1807,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        self.seek_time
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -1981,6 +1974,7 @@ mod tests {
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
+    use tikv_util::memory::MemoryLimiter;
 
     use crate::{
         apply::create_snapshot_tables,
@@ -2269,7 +2263,8 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test", &snap_ctx, &mem_bin, &snap_bin)).unwrap();
+            let mem_limiter = MemoryLimiter::new(u64::MAX, None);
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test", &snap_ctx, &mem_bin, &snap_bin, mem_limiter)).unwrap().0;
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);

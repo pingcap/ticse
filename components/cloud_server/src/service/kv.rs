@@ -217,6 +217,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         CheckTxnStatusRequest,
         CheckTxnStatusResponse
     );
+
     handle_request!(
         kv_check_secondary_locks,
         future_check_secondary_locks,

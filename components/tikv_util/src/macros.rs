@@ -185,7 +185,7 @@ macro_rules! txn_debug {
             let __trace_ctx = $trace_ctx;
             let __control_flags = __trace_ctx.control_flags();
             if __trace_ctx.category_enabled($category) {
-                if __trace_ctx.immediate_log_enabled() || $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
+                if __trace_ctx.immediate_log_enabled() {
                     info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
                 } else {
                     debug!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
@@ -227,6 +227,22 @@ macro_rules! txn_debug {
         txn_debug!(imp_push_events $events; $($rem)*);
     };
     (imp_push_events $events:ident; $(,)?) => {}
+}
+
+/// Logs operational information at INFO level.
+/// Controlled by log.txn-info-logging config or per-request immediate_log flag.
+/// Only supports slog-style syntax: message; key-value pairs
+#[macro_export]
+macro_rules! txn_info {
+    ($msg:expr; $($args:tt)*) => {
+        {
+            let __trace_ctx = tracker::get_tls_trace_ctx();
+            let __control_flags = __trace_ctx.control_flags();
+            if __trace_ctx.immediate_log_enabled() || $crate::logger::txn_info_logging_enabled() {
+                info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
+            }
+        }
+    };
 }
 
 /// Macro to consume Arc runtimes and call shutdown_background() if the Arc
