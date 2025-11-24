@@ -120,7 +120,7 @@ impl Default for Config {
             rlog_soft_memory_limit: ReadableSize::gb(4),
             rlog_file_size: ReadableSize::mb(256),
             compaction_concurrency: 2,
-            compaction_batch_size: 8,
+            compaction_batch_size: 64,
             compact_bytes_per_sec: ReadableSize::mb(200),
         }
     }

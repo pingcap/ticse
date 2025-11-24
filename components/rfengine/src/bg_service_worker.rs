@@ -429,6 +429,7 @@ impl BgServiceWorker {
                 }
                 Ok(())
             };
+        // Divides the WriteBatch for compaction by compaction-batch-size.
         let mut batching: Vec<PeerBatch> = Vec::with_capacity(self.compaction_batch_size);
         for (_, peer_batch) in batch.peers {
             batching.push(peer_batch);
