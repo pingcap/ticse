@@ -31,7 +31,7 @@ use kvproto::{
         create_change_data, ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType,
         ResolvedTs,
     },
-    metapb,
+    metapb, pdpb,
     pdpb::StoreStats,
     raft_cmdpb::AdminRequest,
     tikvpb::create_tikv,
@@ -1292,6 +1292,29 @@ impl ReplicationWorker {
         rep_pd_cli: Arc<dyn PdClient>,
         interval: Duration,
     ) {
+        let merged_store_id = raft.get_engine_id();
+        let fut = rep_pd_cli.handle_region_heartbeat_response(
+            merged_store_id,
+            Box::new(move |resp: pdpb::RegionHeartbeatResponse| {
+                debug!("region heartbeat response: {:?}", resp; "store" => merged_store_id);
+            }),
+        );
+        let f = async move {
+            match fut.await {
+                Ok(_) => {
+                    info!(
+                        "region heartbeat response handler exit";
+                        "store" => merged_store_id,
+                    );
+                }
+                Err(e) => panic!("unexpected error: {:?}", e),
+            }
+        };
+        let handle_heartbeat_resp = tokio::spawn(f);
+        tikv_util::defer!({
+            handle_heartbeat_resp.abort();
+        });
+
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
