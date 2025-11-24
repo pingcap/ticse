@@ -107,19 +107,7 @@ pub struct ReplicationWorkerConfig {
     /// backups or bugs.
     pub fetch_wal_target_from_backup: bool,
 
-    /// `gc_ttl` is the time-to-live when replication worker set service
-    /// safepoint. It is defined the same as `gc-ttl` of TiCDC.
-    pub gc_ttl: ReadableDuration,
-    /// The time-to-live when replication worker set service safepoint during
-    /// creating changefeed to ensure that the `start_ts` of the changefeed is
-    /// available during creation.
-    pub create_changefeed_gc_ttl: ReadableDuration,
-    /// The interval to sync GC safepoint of changefeeds from TiCDC.
-    pub sync_safepoint_interval: ReadableDuration,
-    /// The timeout should be small. Otherwise, it will block the creation of
-    /// changefeed.
-    pub sync_ticdc_timeout: ReadableDuration,
-
+    pub safepoint: SafepointConfig,
     pub merged_engine: MergedEngineConfig,
 }
 
@@ -142,10 +130,7 @@ impl Default for ReplicationWorkerConfig {
             min_wal_target_time_span: ReadableDuration::minutes(5),
             max_wal_target_time_span: ReadableDuration::minutes(20),
             fetch_wal_target_from_backup: true,
-            gc_ttl: ReadableDuration::hours(24),
-            create_changefeed_gc_ttl: ReadableDuration::hours(1),
-            sync_safepoint_interval: ReadableDuration::minutes(1),
-            sync_ticdc_timeout: ReadableDuration::minutes(6),
+            safepoint: Default::default(),
             merged_engine: Default::default(),
         }
     }
@@ -168,6 +153,33 @@ impl ReplicationWorkerConfig {
             && !self.cdc_sts_name.is_empty()
             && !self.namespace.is_empty()
             && std::env::var(K8S_SERVICE_HOST).is_ok()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SafepointConfig {
+    /// `gc_ttl` is the time-to-live when replication worker set service
+    /// safepoint. It is defined the same as `gc-ttl` of TiCDC.
+    pub gc_ttl: ReadableDuration,
+    /// The time-to-live when replication worker set service safepoint during
+    /// creating changefeed to ensure that the `start_ts` of the changefeed is
+    /// available during creation.
+    pub create_changefeed_gc_ttl: ReadableDuration,
+    /// The interval to sync GC safepoint of changefeeds from TiCDC.
+    pub sync_safepoint_interval: ReadableDuration,
+    /// The timeout should be small. Otherwise, it will block the creation of
+    /// changefeed.
+    pub sync_ticdc_timeout: ReadableDuration,
+}
+
+impl Default for SafepointConfig {
+    fn default() -> Self {
+        Self {
+            gc_ttl: ReadableDuration::hours(24),
+            create_changefeed_gc_ttl: ReadableDuration::hours(1),
+            sync_safepoint_interval: ReadableDuration::minutes(1),
+            sync_ticdc_timeout: ReadableDuration::minutes(6),
+        }
     }
 }
 

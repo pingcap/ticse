@@ -15,7 +15,7 @@ use crate::{
     metrics::{REP_KEYSPACE_SERVICE_SAFEPOINT, REP_SYNC_SAFEPOINT_COUNTER},
     ticdc_util::ReplicationTaskList,
     util::read_from_ticdc,
-    Error, KeyspaceStates, ReplicationWorkerConfig, Result,
+    Error, KeyspaceStates, ReplicationWorkerConfig, Result, SafepointConfig,
 };
 
 #[derive(Default)]
@@ -41,15 +41,12 @@ impl From<&KeyspaceStates> for KeyspaceChangefeeds {
 ///
 /// Ref: https://github.com/pingcap/tiflow/blob/release-8.5/pkg/txnutil/gc/doc.go
 pub(crate) struct ServiceSafepointManager {
+    config: SafepointConfig,
+
     merged_store_id: u64,
     pd: Arc<dyn PdClient>,
     runtime: tokio::runtime::Handle,
     http_client: HttpClient,
-
-    create_changefeed_ttl: Duration,
-    gc_ttl: Duration,
-    sync_checkpoint_interval: Duration,
-    sync_ticdc_timeout: Duration,
 
     keyspaces: HashMap<u32 /* keyspace_id */, KeyspaceChangefeeds>,
 }
@@ -58,7 +55,7 @@ impl ServiceSafepointManager {
     pub(crate) fn new(
         merged_store_id: u64,
         pd: Arc<dyn PdClient>,
-        config: &ReplicationWorkerConfig,
+        rep_config: &ReplicationWorkerConfig,
         runtime: tokio::runtime::Handle,
         keyspaces: HashMap<u32 /* keyspace_id */, KeyspaceChangefeeds>,
     ) -> Self {
@@ -67,14 +64,11 @@ impl ServiceSafepointManager {
             .http_client(hyper::Client::builder())
             .unwrap();
         ServiceSafepointManager {
+            config: rep_config.safepoint.clone(),
             merged_store_id,
             pd,
             runtime,
             http_client,
-            create_changefeed_ttl: config.create_changefeed_gc_ttl.0,
-            gc_ttl: config.gc_ttl.0,
-            sync_checkpoint_interval: config.sync_safepoint_interval.0,
-            sync_ticdc_timeout: config.sync_ticdc_timeout.0,
             keyspaces,
         }
     }
@@ -100,7 +94,7 @@ impl ServiceSafepointManager {
                 keyspace_id,
                 service_id,
                 start_ts.into(),
-                self.create_changefeed_ttl,
+                self.config.create_changefeed_gc_ttl.0,
             )) {
             Ok(_) => {
                 self.mut_keyspace(keyspace_id)
@@ -206,8 +200,8 @@ impl ServiceSafepointManager {
         let pd = self.pd.clone();
         let http_client = self.http_client.clone();
         let gc_service_id = self.get_gc_service_id();
-        let gc_ttl = self.gc_ttl;
-        let timeout = self.sync_ticdc_timeout;
+        let gc_ttl = self.config.gc_ttl.0;
+        let timeout = self.config.sync_ticdc_timeout.0;
 
         let mut join_set = tokio::task::JoinSet::new();
         let cdc_addrs = self.keyspaces.iter().filter_map(|(&keyspace_id, ks)| {
@@ -570,6 +564,6 @@ impl RunnableWithTimer for ServiceSafepointManager {
     }
 
     fn get_interval(&self) -> Duration {
-        self.sync_checkpoint_interval
+        self.config.sync_safepoint_interval.0
     }
 }
