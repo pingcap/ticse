@@ -54,7 +54,6 @@ use tikv_util::{
     worker::Scheduler,
 };
 use trace_event::types::TraceContext;
-use tracker::set_tls_trace_ctx;
 use txn_types::{Key, WriteBatchFlags};
 
 use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask};
@@ -1205,47 +1204,16 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        let cb = match cb {
-            Callback::Write {
-                cb,
-                proposed_cb,
-                committed_cb,
-            } => {
-                let tag = self.peer.tag();
-                let peer_id = self.fsm.peer_id();
+        if let Callback::Write { .. } = &cb {
+            let tag = self.peer.tag();
+            let peer_id = self.fsm.peer_id();
 
-                set_tls_trace_ctx(trace_ctx.clone());
-                txn_debug!(trace_event::types::Category::WriteDetails,
-                    "PeerMsgHandler::propose_raft_command called";
-                    "tag" => tag,
-                    "peer_id" => peer_id,
-                );
-                set_tls_trace_ctx(TraceContext::default());
-
-                let trace_ctx1 = trace_ctx.clone();
-                let wrapped_proposed_cb = Box::new(move || {
-                    set_tls_trace_ctx(trace_ctx1);
-                    if let Some(cb) = proposed_cb {
-                        cb();
-                    }
-                    // TODO: Not all proposal ends up at calling the proposed_cb, and a log at
-                    //   the beginning without the ending log may cause confusion.
-                    txn_debug!(trace_event::types::Category::WriteDetails,
-                        "PeerMsgHandler: proposed_cb called, proposal successfully finished";
-                        "tag" => tag,
-                        "peer_id" => peer_id,
-                    );
-                    set_tls_trace_ctx(TraceContext::default());
-                });
-
-                Callback::Write {
-                    cb,
-                    proposed_cb: Some(wrapped_proposed_cb),
-                    committed_cb,
-                }
-            }
-            other => other,
-        };
+            txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
+                "PeerMsgHandler::propose_raft_command called";
+                "tag" => tag,
+                "peer_id" => peer_id,
+            );
+        }
 
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
