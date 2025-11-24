@@ -19,6 +19,7 @@ use grpcio::{
     ServerBuilder,
 };
 use grpcio_health::{create_health, HealthService, ServingStatus};
+use health_controller::HealthController;
 use hyper::Error as HttpError;
 use kvproto::tikvpb::*;
 use openssl::error::ErrorStack as OpenSslError;
@@ -147,6 +148,9 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<Runtime>,
+    #[allow(unused)]
+    health_controller: HealthController, /* TODO: make the cmd response compatible with health
+                                          * status. */
     health_service: HealthService,
     timer: Handle,
 }
@@ -165,6 +169,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         env: Arc<Environment>,
         read_pool: ReadPool,
         debug_thread_pool: Arc<Runtime>,
+        health_controller: HealthController,
         check_leader_scheduler: Scheduler<CheckLeaderTask>,
         scheduler_runtime: Option<Runtime>,
     ) -> Result<Self> {
@@ -248,6 +253,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             read_pool: Some(read_pool),
             debug_thread_pool,
             scheduler_runtime,
+            health_controller,
             health_service,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
