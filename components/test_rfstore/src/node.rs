@@ -118,7 +118,6 @@ impl Simulator for NodeCluster {
                 cfg.coprocessor.region_bucket_size,
             )
             .unwrap();
-        let store_cfg_tracker = Arc::new(VersionTrack::new(rf_store_cfg));
 
         let mut node = Node::new(
             system,

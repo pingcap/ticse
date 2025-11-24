@@ -348,7 +348,7 @@ impl RaftBatchSystem {
         }
         // Spawn statistics task in background worker to periodically update
         // metrics of storage usage
-        self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
+        self.init_store_usage_stats_task(engines, background_worker, &self.conf.value());
         Ok(())
     }
 
