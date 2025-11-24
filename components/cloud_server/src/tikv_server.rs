@@ -876,7 +876,6 @@ impl TikvServer {
             );
         }
 
-        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
