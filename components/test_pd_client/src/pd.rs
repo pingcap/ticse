@@ -907,18 +907,38 @@ impl PdCluster {
             }
         }
 
+        let new_safe_point = self.refresh_gc_safe_point();
+        info!(
+            "update_gc_service_safe_point: new gc_safe_point {}",
+            new_safe_point
+        );
+        Ok(new_safe_point)
+    }
+
+    fn remove_gc_service_safe_point(
+        &mut self,
+        keyspace: u32,
+        service: String,
+    ) -> u64 /* new gc_safe_point */ {
+        info!("remove_gc_service_safe_point: keyspace {}, service: {}", keyspace, service);
+        self.gc_service_safe_points
+            .remove(&(keyspace, service));
+        let new_safe_point = self.refresh_gc_safe_point();
+        info!(
+            "remove_gc_service_safe_point: new gc_safe_point {}",
+            new_safe_point
+        );
+        new_safe_point
+    }
+
+    fn refresh_gc_safe_point(&mut self) -> u64 {
         self.gc_safe_point = self
             .gc_service_safe_points
             .values()
             .map(|x| x.safe_point)
             .min()
             .unwrap_or(0);
-        let new_safe_point = self.get_gc_safe_point();
-        info!(
-            "update_gc_service_safe_point: new gc_safe_point {}",
-            new_safe_point
-        );
-        Ok(new_safe_point)
+        self.gc_safe_point
     }
 
     pub fn get_gc_service_safe_points(&self) -> Vec<GcServiceSafePoint> {
@@ -2064,8 +2084,12 @@ impl PdClient for TestPdClient {
         keyspace_id: u32,
         name: String,
         safe_point: TimeStamp,
-        _ttl: Duration, // `ttl` is not supported yet.
-    ) -> PdFuture<()> {
+        ttl: Duration, // Set zero to remove the safe point. Other values will never expire.
+    ) -> PdFuture<u64> {
+        if ttl.is_zero() {
+            let current = self.cluster.wl().remove_gc_service_safe_point(keyspace_id, name);
+            return Box::pin(ok(current));
+        }
         match self
             .cluster
             .wl()
@@ -2074,7 +2098,7 @@ impl PdClient for TestPdClient {
                 service: name,
                 safe_point: safe_point.into_inner(),
             }) {
-            Ok(_) => Box::pin(ok(())),
+            Ok(current) => Box::pin(ok(current)),
             Err(e) => Box::pin(err(e)),
         }
     }

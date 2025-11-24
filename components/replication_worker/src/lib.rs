@@ -2,6 +2,8 @@
 
 #![feature(option_get_or_insert_default)]
 #![feature(let_chains)]
+#![feature(div_duration)]
+extern crate core;
 
 mod apply_observer;
 mod delegate;
@@ -112,8 +114,10 @@ pub struct ReplicationWorkerConfig {
     /// creating changefeed to ensure that the `start_ts` of the changefeed is
     /// available during creation.
     pub create_changefeed_gc_ttl: ReadableDuration,
-    /// The interval to sync checkpoint ts of changefeeds from TiCDC.
-    pub sync_changefeed_checkpoint_interval: ReadableDuration,
+    /// The interval to sync GC safepoint of changefeeds from TiCDC.
+    pub sync_safepoint_interval: ReadableDuration,
+    /// The timeout should be small. Otherwise, it will block the creation of changefeed.
+    pub sync_ticdc_timeout: ReadableDuration,
 
     pub merged_engine: MergedEngineConfig,
 }
@@ -139,7 +143,8 @@ impl Default for ReplicationWorkerConfig {
             fetch_wal_target_from_backup: true,
             gc_ttl: ReadableDuration::hours(24),
             create_changefeed_gc_ttl: ReadableDuration::hours(1),
-            sync_changefeed_checkpoint_interval: ReadableDuration::minutes(1),
+            sync_safepoint_interval: ReadableDuration::minutes(1),
+            sync_ticdc_timeout: ReadableDuration::minutes(6),
             merged_engine: Default::default(),
         }
     }

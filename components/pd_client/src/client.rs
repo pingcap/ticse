@@ -1247,13 +1247,20 @@ impl PdClient for RpcClient {
         name: String,
         safe_point: TimeStamp,
         ttl: Duration,
-    ) -> PdFuture<()> {
+    ) -> PdFuture<u64 /* current_min_safe_point */> {
         let begin = Instant::now();
+        let ttl_secs = if ttl.is_zero() {
+            // Use -1 to remove the keyspace.
+            // Ref: https://github.com/pingcap/kvproto/blob/master/proto/pdpb.proto, UpdateServiceSafePointV2Request
+            -1
+        } else {
+            ttl.as_secs() as i64
+        };
         let mut req = pdpb::UpdateServiceSafePointV2Request::default();
         req.set_header(self.header());
         req.set_keyspace_id(keyspace_id);
         req.set_service_id(name.into());
-        req.set_ttl(ttl.as_secs() as _);
+        req.set_ttl(ttl_secs);
         req.set_safe_point(safe_point.into_inner());
         let executor = move |client: &Client, r: pdpb::UpdateServiceSafePointV2Request| {
             let handler = {
@@ -1278,7 +1285,7 @@ impl PdClient for RpcClient {
                     &resp,
                     safe_point.into_inner(),
                 )?;
-                Ok(())
+                Ok(resp.min_safe_point)
             }) as PdFuture<_>
         };
         self.pd_client

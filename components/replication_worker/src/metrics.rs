@@ -56,10 +56,22 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref REP_FEATCH_WAL_TARGET_COUNTER: IntGaugeVec = register_int_gauge_vec!(
+    pub static ref REP_FEATCH_WAL_TARGET_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_cdc_rep_fetch_wal_target_counter",
         "Total number of fetching WAL targets",
         &["type", "reason"]
+    )
+    .unwrap();
+    pub static ref REP_SYNC_SAFEPOINT_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_rep_sync_safepoint_counter",
+        "Total number of sync changefeed safepoints",
+        &["type", "keyspace", "reason"]
+    )
+    .unwrap();
+    pub static ref REP_KEYSPACE_SERVICE_SAFEPOINT: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_keyspace_service_safepoint",
+        "The value of keyspace service safepoint",
+        &["keyspace"]
     )
     .unwrap();
 }

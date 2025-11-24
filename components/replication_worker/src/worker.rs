@@ -153,6 +153,9 @@ pub struct ReplicationWorker {
     force_stop: ForceStop,
 
     resolved_ts_stats: Option<ResolvedTsStats>,
+
+    tick: u64,
+    sync_safepoint_ticks: u64,
 }
 
 impl Drop for ReplicationWorker {
@@ -256,6 +259,9 @@ impl ReplicationWorker {
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
+
+        let sync_safepoint_ticks = config.sync_safepoint_interval.as_millis() / config.sync_interval.as_millis();
+
         let mut worker = Self {
             config,
             ctx,
@@ -286,6 +292,8 @@ impl ReplicationWorker {
             stop: false,
             force_stop,
             resolved_ts_stats: Default::default(),
+            tick: 0,
+            sync_safepoint_ticks,
         };
         let env = Arc::new(
             EnvBuilder::new()

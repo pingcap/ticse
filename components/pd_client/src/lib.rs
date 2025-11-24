@@ -583,9 +583,17 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _keyspace_id: u32,
         _name: String,
         _safepoint: TimeStamp,
-        _ttl: Duration,
-    ) -> PdFuture<()> {
+        _ttl: Duration, // Set `Duration::ZERO` to remove the safe point
+    ) -> PdFuture<u64 /* current_min_safe_point */> {
         unimplemented!()
+    }
+
+    fn remove_keyspace_service_safe_point(
+        &self,
+        keyspace_id: u32,
+        name: String,
+    ) -> PdFuture<u64 /* current_min_safe_point */> {
+        self.update_keyspace_service_safe_point(keyspace_id, name, TimeStamp::max(), Duration::ZERO)
     }
 
     /// Gets the internal `FeatureGate`.
