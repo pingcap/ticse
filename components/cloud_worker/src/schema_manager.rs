@@ -775,13 +775,11 @@ impl SchemaManager {
                 self.meta_file
                     .add_write_sequence(keyspace_id, write_sequence);
             }
-            if local_schema_file.is_none()
-                && self
-                    .meta_file
-                    .add_default_file(keyspace_id, schema_version)
-                    .is_err()
-            {
-                self.remove_keyspace_local_file(keyspace_id)?;
+            if local_schema_file.is_none() {
+                let res = self.meta_file.add_default_file(keyspace_id, schema_version);
+                if res.is_err() {
+                    self.remove_keyspace_local_file(keyspace_id)?;
+                }
             }
             return Ok((schema_version, vec![], true));
         }
@@ -900,11 +898,8 @@ impl SchemaManager {
                 .add_checked_version(keyspace_id, schema_version);
             // Add default file to indicate the keyspace is already synced. There is no
             // valid schema file in local.
-            if self
-                .meta_file
-                .add_default_file(keyspace_id, schema_version)
-                .is_err()
-            {
+            let res = self.meta_file.add_default_file(keyspace_id, schema_version);
+            if res.is_err() {
                 self.remove_keyspace_local_file(keyspace_id)?;
             }
             if let Some(write_sequence) = update_write_sequence {
