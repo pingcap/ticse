@@ -818,7 +818,9 @@ impl MergedEngine {
                 }
 
                 if raft_wb.estimated_size() >= ctx.config.raft_write_batch_size.0 as usize {
-                    box_try!(merged_raft.write(mem::take(&mut raft_wb)));
+                    merged_raft
+                        .write(mem::take(&mut raft_wb))
+                        .expect("raft write");
                 }
 
                 debug!(
@@ -854,12 +856,14 @@ impl MergedEngine {
             }
 
             if raft_wb.estimated_size() >= ctx.config.raft_write_batch_size.0 as usize {
-                box_try!(merged_raft.write(mem::take(&mut raft_wb)));
+                merged_raft
+                    .write(mem::take(&mut raft_wb))
+                    .expect("raft write");
             }
         }
 
         if !raft_wb.is_empty() {
-            box_try!(merged_raft.write(raft_wb));
+            merged_raft.write(raft_wb).expect("raft write");
         }
 
         // destroy original raft engines

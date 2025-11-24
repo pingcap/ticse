@@ -256,7 +256,6 @@ impl ReplicationWorker {
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
-
         let mut worker = Self {
             config,
             ctx,
