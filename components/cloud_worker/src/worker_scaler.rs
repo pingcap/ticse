@@ -195,7 +195,7 @@ pub(crate) struct WorkerPod {
     canceled: bool,
     cleanup: bool,
     finished: bool,
-    canceled_at: i64,
+    stopped_at: i64,
     flushed_files: usize,
     created_files: usize,
     ingested_regions: usize,
@@ -251,7 +251,7 @@ impl WorkerPod {
                     // the task is cleaned up by client.
                     info!("task {} is cleaned up by the client", self.name);
                     self.canceled = true;
-                    self.canceled_at = now_timestamp;
+                    self.stopped_at = now_timestamp;
                 }
 
                 self.finished = task.finished;
@@ -287,8 +287,8 @@ impl WorkerPod {
             }
         }
 
-        if self.canceled_at > 0 {
-            let duration = now_timestamp - self.canceled_at;
+        if self.stopped_at > 0 {
+            let duration = now_timestamp - self.stopped_at;
             if (self.finished && duration > finished_task_expire_sec)
                 || duration > cancelled_task_expire_sec
             {
@@ -304,8 +304,8 @@ impl WorkerPod {
             let updated_duration = now_timestamp - self.updated_at;
             if updated_duration > idle_task_expire_sec {
                 warn!(
-                    "pod {} canceled for no progress for {} seconds",
-                    &self.name, updated_duration
+                    "pod {} is cleanuped up for no progress for {} seconds",
+                    self.name, updated_duration
                 );
                 self.cleanup = true;
             }
