@@ -12,6 +12,7 @@ use bytes::BufMut;
 use file_system::IoRateLimiter;
 use tikv_util::{
     mpsc::Sender,
+    sys::SysQuota,
     time::Instant,
     warn,
     worker::{Builder, Runnable, Scheduler, Worker},
@@ -31,6 +32,8 @@ use crate::{
 /// - `Compaction` carries the actual per-peer batches that should be compacted
 ///   (flush .rlog files). Those are executed on the `FuturePool` provided by
 ///   the `Worker` and produce `PeerMeta` entries that will be merged later.
+/// - `UpdateConfig` updates the configs (thread_count) of the `FuturePool`
+///   provided by the `Worker`.
 /// - `Close` requests a graceful shutdown; the provided `notifier` is used to
 ///   signal completion to the caller.
 pub(crate) enum SubCompactionTask {
@@ -41,6 +44,10 @@ pub(crate) enum SubCompactionTask {
     Compaction {
         epoch_id: u32,
         peer_batches: Vec<PeerBatch>,
+    },
+    #[allow(unused)]
+    UpdateConfig {
+        thread_count: usize,
     },
     Close {
         notifier: Sender<u64>,
@@ -72,6 +79,9 @@ impl Display for SubCompactionTask {
                     peer_batches.len()
                 )
             }
+            SubCompactionTask::UpdateConfig { thread_count } => {
+                write!(f, "Udpate compaction pool size {}", thread_count)
+            }
             SubCompactionTask::Close { .. } => write!(f, "Close compaction pool"),
         }
     }
@@ -87,7 +97,7 @@ impl SubCompactionPool {
     pub(crate) fn new(notifier: Sender<BgServiceTask>, thread_count: usize) -> Self {
         let worker = Builder::new("sub-compaction-worker")
             .thread_count(thread_count)
-            .thread_count_limits(1, thread_count)
+            .thread_count_limits(1, SysQuota::cpu_cores_quota() as usize)
             .create();
         Self { notifier, worker }
     }
@@ -296,6 +306,10 @@ impl SubCompactionRunner {
             })
     }
 
+    fn handle_update_config(&self, thread_count: usize) {
+        self.pool.scale_pool_size(thread_count);
+    }
+
     fn handle_close(&self, notifier: Sender<u64>) {
         // Wait for all pending sub-compaction tasks to complete before
         // shutting down. This loops with a short sleep to avoid busy waiting.
@@ -338,6 +352,9 @@ impl Runnable for SubCompactionRunner {
                 peer_batches,
             } => {
                 self.handle_sub_compaction(epoch_id, peer_batches);
+            }
+            SubCompactionTask::UpdateConfig { thread_count } => {
+                self.handle_update_config(thread_count);
             }
             SubCompactionTask::Close { notifier } => self.handle_close(notifier),
         }
@@ -467,6 +484,30 @@ mod tests {
 
     use super::*;
     use crate::test_util::new_raft_entry;
+
+    #[test]
+    fn test_handle_update_config() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let (tx, _) = unbounded();
+
+        let subcompaction_pool = SubCompactionPool::new(tx, 1);
+        assert_eq!(subcompaction_pool.worker.pool_size(), 1);
+        let subcompaction_scheduler = subcompaction_pool.create_scheduler(
+            tmp_path.to_path_buf(),
+            1024 * 1,
+            rate_limiter,
+            rlog_cache,
+        );
+
+        subcompaction_scheduler
+            .schedule(SubCompactionTask::UpdateConfig { thread_count: 2 })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(subcompaction_pool.worker.pool_size(), 2);
+    }
 
     #[test]
     fn test_handle_compaction_start_with_zero_subcompactions() {
