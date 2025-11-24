@@ -1018,11 +1018,10 @@ impl SchemaManager {
             let Ok((keyspace_id, file_id, schema_version)) = rx.recv().unwrap() else {
                 continue;
             };
-            if self
+            let res = self
                 .meta_file
-                .add_file(keyspace_id, file_id, schema_version)
-                .is_err()
-            {
+                .add_file(keyspace_id, file_id, schema_version);
+            if res.is_err() {
                 warn!(
                     "{}: schema version step back detected, {} -> {}, clear keyspace schema files and retry",
                     keyspace_id,
@@ -1411,11 +1410,10 @@ impl SchemaManager {
                             self.read_and_validate_schema_file(keyspace_id, file_id, &path)
                         {
                             let schema_version = schema_file.get_version();
-                            if self
+                            let res = self
                                 .meta_file
-                                .add_file(keyspace_id, file_id, schema_version)
-                                .is_err()
-                            {
+                                .add_file(keyspace_id, file_id, schema_version);
+                            if res.is_err() {
                                 warn!(
                                     "{}: schema version step back detected during repair, {} -> {}, clear keyspace schema files",
                                     keyspace_id,
