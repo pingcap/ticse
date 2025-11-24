@@ -9,7 +9,6 @@ use merged_engine::ForceStop;
 use security::HttpClient;
 use serde::{Deserialize, Serialize};
 use tikv_util::{box_err, future::paired_future_callback, info};
-use url::Url;
 
 use crate::{CdcMsg, Error};
 

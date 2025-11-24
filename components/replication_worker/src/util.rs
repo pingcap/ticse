@@ -19,7 +19,7 @@ use security::{HttpClient, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, codec::bytes::decode_bytes, debug, error, info, time::Instant, warn};
 use txn_types::TimeStamp;
 
-use crate::{ticdc_util, ticdc_util::TiCdcError, Error, ReplicationWorkerConfig};
+use crate::{ticdc_util, ticdc_util::TiCdcError, Error};
 
 pub(crate) const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -95,7 +95,8 @@ where
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < DISPATCH_CDC_TIMEOUT {
         let (status, resp) =
-            dispatch_http_post_with_retry(client, uri, body.clone(), DISPATCH_CDC_TIMEOUT / 2).await?;
+            dispatch_http_post_with_retry(client, uri, body.clone(), DISPATCH_CDC_TIMEOUT / 2)
+                .await?;
         if !status.is_success() {
             let ticdc_err = ticdc_util::parse_ticdc_response(&resp);
             if is_err_retryable(&ticdc_err) {
@@ -145,7 +146,9 @@ where
 
         let status = resp.status();
         if !status.is_success() {
-            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap_or_default();
+            let body = hyper::body::to_bytes(resp.into_body())
+                .await
+                .unwrap_or_default();
             let ticdc_err = ticdc_util::parse_ticdc_response(&body);
             if is_err_retryable(&ticdc_err) {
                 warn!("{} read_from_ticdc error: {:?}", tag, ticdc_err; "uri" => ?uri);
@@ -266,17 +269,5 @@ impl ArcTimeStamp {
 impl From<TimeStamp> for ArcTimeStamp {
     fn from(ts: TimeStamp) -> Self {
         ArcTimeStamp(Arc::new(AtomicU64::new(ts.into_inner())))
-    }
-}
-
-pub(crate) struct CronJobs {
-    sync_safepoint_ticks: usize,
-}
-
-impl CronJobs {
-    pub(crate) fn new(config: &ReplicationWorkerConfig) -> Self {
-        CronJobs {
-            sync_safepoint_ticks: (config.sync_safepoint_interval.as_millis() / config.sync_interval.as_millis()) as usize,
-        }
     }
 }

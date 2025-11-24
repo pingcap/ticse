@@ -915,14 +915,13 @@ impl PdCluster {
         Ok(new_safe_point)
     }
 
-    fn remove_gc_service_safe_point(
-        &mut self,
-        keyspace: u32,
-        service: String,
-    ) -> u64 /* new gc_safe_point */ {
-        info!("remove_gc_service_safe_point: keyspace {}, service: {}", keyspace, service);
-        self.gc_service_safe_points
-            .remove(&(keyspace, service));
+    fn remove_gc_service_safe_point(&mut self, keyspace: u32, service: String) -> u64 /* new gc_safe_point */
+    {
+        info!(
+            "remove_gc_service_safe_point: keyspace {}, service: {}",
+            keyspace, service
+        );
+        self.gc_service_safe_points.remove(&(keyspace, service));
         let new_safe_point = self.refresh_gc_safe_point();
         info!(
             "remove_gc_service_safe_point: new gc_safe_point {}",
@@ -2087,7 +2086,10 @@ impl PdClient for TestPdClient {
         ttl: Duration, // Set zero to remove the safe point. Other values will never expire.
     ) -> PdFuture<u64> {
         if ttl.is_zero() {
-            let current = self.cluster.wl().remove_gc_service_safe_point(keyspace_id, name);
+            let current = self
+                .cluster
+                .wl()
+                .remove_gc_service_safe_point(keyspace_id, name);
             return Box::pin(ok(current));
         }
         match self

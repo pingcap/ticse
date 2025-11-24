@@ -116,7 +116,8 @@ pub struct ReplicationWorkerConfig {
     pub create_changefeed_gc_ttl: ReadableDuration,
     /// The interval to sync GC safepoint of changefeeds from TiCDC.
     pub sync_safepoint_interval: ReadableDuration,
-    /// The timeout should be small. Otherwise, it will block the creation of changefeed.
+    /// The timeout should be small. Otherwise, it will block the creation of
+    /// changefeed.
     pub sync_ticdc_timeout: ReadableDuration,
 
     pub merged_engine: MergedEngineConfig,
