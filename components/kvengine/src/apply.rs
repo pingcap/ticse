@@ -16,7 +16,6 @@ use schema::schema::StorageClassSpec;
 use crate::{
     context::PrepareType,
     dfs::FileType,
-    ia::ia_file::IaFile,
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
@@ -249,11 +248,8 @@ impl ChangeSet {
                     Error::ErrOpen(format!("Unknown FTSDedicatedFile id {}", id))
                 })?)
                 .clone();
-                let ia_file = file.clone().as_any().downcast::<IaFile>().map_err(|_| {
-                    Error::ErrOpen(format!("FTSDedicatedFile {} must be loaded as IaFile", id))
-                })?;
                 let dedicated = EDedicatedFile::new_with_info(
-                    ia_file,
+                    file,
                     HBlockCache::new(CacheType::None, 0), // FIXME: use proper cache
                     info,
                 )

@@ -63,6 +63,7 @@ struct CurrentLp {
     versions: Vec<u64>,
     delete_marks: Vec<u8>,
     pk_count: u32,
+    live_unique_count: u64,
 
     // State for order checking (encoded form for both IntPk and CommonPk)
     last_pk_encoded: Vec<u8>,
@@ -88,6 +89,7 @@ impl CurrentLp {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
+        self.live_unique_count = 0;
         self.last_pk_encoded.clear();
         self.last_version = 0;
         self.serialized_buf.clear();
@@ -264,9 +266,19 @@ impl<W: Write> PackedFileBuilder<W> {
             }
         }
 
+        let is_new_pk =
+            self.this_lp.pk_count == 0 || pk_encoded != self.this_lp.last_pk_encoded.as_slice();
+        if is_new_pk && !is_delete {
+            self.this_lp.live_unique_count = self
+                .this_lp
+                .live_unique_count
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Too many live PKs in a single LP"))?;
+        }
+
         // Update props
-        self.props.total_keys += 1;
         self.props.total_keys_bytes += pk_encoded.len() as u32;
+        self.props.pk_total += 1;
 
         // Append PK data to the appropriate buffer
         self.this_lp.pk_data.extend_from_slice(pk_encoded);
@@ -279,9 +291,11 @@ impl<W: Write> PackedFileBuilder<W> {
         // Common metadata
         self.this_lp.versions.push(version);
         self.this_lp.delete_marks.push(is_delete as u8);
-        self.this_lp
-            .unique_pk_hashes
-            .insert(farmhash::fingerprint64(pk_encoded));
+        if is_new_pk {
+            self.this_lp
+                .unique_pk_hashes
+                .insert(farmhash::fingerprint64(pk_encoded));
+        }
 
         self.this_lp.pk_count = self
             .this_lp
@@ -457,6 +471,11 @@ impl<W: Write> PackedFileBuilder<W> {
                 self.props.largest_lp_key.extend_from_slice(lp_key);
             }
             self.props.total_lps += 1;
+            self.props.pk_live_unique = self
+                .props
+                .pk_live_unique
+                .checked_add(self.this_lp.live_unique_count)
+                .ok_or_else(|| anyhow!("Too many live PKs in PackedFile"))?;
         }
 
         self.serialize_lp_entry()?;
@@ -904,5 +923,26 @@ mod tests {
                 .to_string()
                 .contains("LP must have at least one PK")
         );
+    }
+
+    #[test]
+    fn test_packed_file_pk_stats() {
+        let mut buffer = Vec::new();
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions::default(),
+        );
+
+        builder.start_lp(42, true, b"lp-a").unwrap();
+        builder.add_pk_int(1, 10, false).unwrap();
+        builder.add_pk_int(1, 9, true).unwrap();
+        builder.add_pk_int(2, 8, true).unwrap();
+        builder.add_pk_int(3, 7, false).unwrap();
+        builder.set_tantivy_index(&[]).unwrap();
+        builder.finish_lp().unwrap();
+
+        let summary = builder.finish().unwrap();
+        assert_eq!(summary.props.pk_total, 4);
+        assert_eq!(summary.props.pk_live_unique, 2);
     }
 }

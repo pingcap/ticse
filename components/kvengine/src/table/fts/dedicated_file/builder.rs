@@ -268,8 +268,20 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             .pk_count
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
+        self.props.pk_total = self
+            .props
+            .pk_total
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Too many PK versions in DedicatedFile"))?;
 
         let is_new_pk = block.pk_count == 1 || pk_encoded != block.last_pk_encoded.as_slice();
+        if is_new_pk && !is_delete {
+            self.props.pk_live_unique = self
+                .props
+                .pk_live_unique
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Too many live PKs in DedicatedFile"))?;
+        }
         let should_flush = is_new_pk && block.current_size >= self.options.handle_block_size;
 
         self.pk_hashes.insert(farmhash::fingerprint64(pk_encoded));
@@ -522,7 +534,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::table::ChecksumType;
+    use crate::table::{fts::dedicated_file::test::dummy_tantivy_dir, ChecksumType};
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
@@ -713,5 +725,24 @@ mod tests {
                     .contains("Logical partition key cannot be empty")
             );
         }
+    }
+
+    #[test]
+    fn test_dedicated_file_pk_stats() -> Result<()> {
+        let lp_key = b"lp";
+        let writer = Vec::new();
+        let options = DedicatedFileBuilderOptions::default();
+        let mut builder: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(writer, options, 1, lp_key)?;
+
+        builder.add_pk(1, 10, false)?;
+        builder.add_pk(1, 9, true)?;
+        builder.add_pk(2, 8, true)?;
+        builder.add_pk(3, 7, false)?;
+
+        let summary = builder.finish(&dummy_tantivy_dir())?;
+        assert_eq!(summary.props.pk_total, 4);
+        assert_eq!(summary.props.pk_live_unique, 2);
+        Ok(())
     }
 }

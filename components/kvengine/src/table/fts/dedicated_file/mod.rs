@@ -16,7 +16,6 @@ use self::bytes_directory::BytesDirRO;
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
-    ia::ia_file::IaFile,
     table::{
         file::{File, TtlCache},
         fts::{HBlockCache, HBlockCacheKey},
@@ -233,7 +232,7 @@ impl<Info, Pk> Clone for DedicatedFile<Info, Pk> {
 
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Info, Pk> {
-    file: Arc<IaFile>,
+    file: Arc<dyn File>,
 
     iblock: TtlCache<ftspb::DedFileIBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
@@ -253,7 +252,7 @@ struct DedicatedFileCore<Info, Pk> {
 // Static helper methods on DedicatedFile<(), ()>
 impl DedicatedFile<(), ()> {
     /// Load the footer from the packed file.
-    fn load_footer(file: &IaFile) -> Result<DedicatedFileFooter> {
+    fn load_footer(file: &dyn File) -> Result<DedicatedFileFooter> {
         let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
         let footer = DedicatedFileFooter::unmarshal(footer_data.as_ref())?;
         Self::verify_meta_checksum(file, &footer)?;
@@ -264,7 +263,10 @@ impl DedicatedFile<(), ()> {
     /// Property block is the last metadata block, located between prop_offset
     /// and footer. According to DedicatedFileBuilder write order: Handle
     /// Index -> PK Filter -> Property -> Footer
-    fn load_props(file: &IaFile, footer: &DedicatedFileFooter) -> Result<ftspb::DedFilePropBlock> {
+    fn load_props(
+        file: &dyn File,
+        footer: &DedicatedFileFooter,
+    ) -> Result<ftspb::DedFilePropBlock> {
         let prop_offset = footer.prop_offset;
         let file_size = file.size();
         let footer_start = file_size - FTS_DEDICATED_FILE_FOOTER_SIZE as u64;
@@ -301,7 +303,7 @@ impl DedicatedFile<(), ()> {
     /// The checksum covers metadata blocks in order: handle index, pk filter,
     /// and property blocks. This matches the order used in
     /// DedicatedFileBuilder::finish().
-    fn verify_meta_checksum(file: &IaFile, footer: &DedicatedFileFooter) -> Result<()> {
+    fn verify_meta_checksum(file: &dyn File, footer: &DedicatedFileFooter) -> Result<()> {
         let mut meta_checksum = 0u32;
 
         let file_size = file.size();
@@ -324,7 +326,7 @@ impl DedicatedFile<(), ()> {
     }
 
     /// Load the handle index block from the dedicated file.
-    fn load_iblock(file: &IaFile, footer: &DedicatedFileFooter) -> Result<ftspb::DedFileIBlock> {
+    fn load_iblock(file: &dyn File, footer: &DedicatedFileFooter) -> Result<ftspb::DedFileIBlock> {
         let offset = footer.iblock_offset;
         let length = footer.pk_filter_block_offset - footer.iblock_offset;
         let data = file.read_table_meta(offset, length as usize)?;
@@ -347,7 +349,7 @@ impl DedicatedFile<(), ()> {
     }
 
     /// Load the PK filter block from the dedicated file.
-    fn load_pk_filter(file: &IaFile, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
+    fn load_pk_filter(file: &dyn File, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
         let offset = footer.pk_filter_block_offset;
         let length = footer.prop_offset - footer.pk_filter_block_offset;
         let data = file.read_table_meta(offset, length as usize)?;
@@ -358,7 +360,7 @@ impl DedicatedFile<(), ()> {
     }
 
     /// Create a new DedicatedFile from a remote file.
-    pub fn new(file: Arc<IaFile>, hblock_cache: HBlockCache) -> Result<EDedicatedFile<()>> {
+    pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<EDedicatedFile<()>> {
         EDedicatedFile::<()>::new_with_info(file, hblock_cache, ())
     }
 
@@ -369,7 +371,7 @@ impl DedicatedFile<(), ()> {
     /// DedicatedFile layout: Handle Blocks -> Data Block -> Metadata Blocks ->
     /// Footer We need to create segments that respect both handle block
     /// boundaries and the large data block.
-    pub fn generate_ia_segment_boundaries(file: &IaFile, segment_size: u64) -> Result<Vec<u64>> {
+    pub fn generate_ia_segment_boundaries(file: &dyn File, segment_size: u64) -> Result<Vec<u64>> {
         let footer = DedicatedFile::load_footer(file)?;
         let iblock = DedicatedFile::load_iblock(file, &footer)?;
 
@@ -445,7 +447,7 @@ impl DedicatedFile<(), ()> {
 impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DedicatedFile")
-            .field("file", &self.0.file)
+            .field("file_id", &self.0.file.id())
             .field("props", &self.0.props)
             .field("info", &self.0.additional_info)
             .finish()
@@ -454,18 +456,10 @@ impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
 
 impl<Info> EDedicatedFile<Info> {
     pub fn new_with_info(
-        file: Arc<IaFile>,
+        file: Arc<dyn File>,
         hblock_cache: HBlockCache,
         additional_info: Info,
     ) -> Result<Self> {
-        if file.is_sync() {
-            // Currently local file is not supported.
-            bail!(
-                "FtsDedicatedFile can be only accessed via IaFile, got {:?}",
-                file.path()
-            );
-        }
-
         let footer = DedicatedFile::load_footer(file.as_ref())?;
         let props = DedicatedFile::load_props(file.as_ref(), &footer)?;
 
@@ -560,9 +554,9 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         self.0.file.id()
     }
 
-    /// Access the underlying IA file.
+    /// Access the underlying file.
     #[inline]
-    pub fn file(&self) -> &Arc<IaFile> {
+    pub fn file(&self) -> &Arc<dyn File> {
         &self.0.file
     }
 
@@ -576,7 +570,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .iblock
-            .get(|| DedicatedFile::load_iblock(&self.0.file, &self.0.footer))
+            .get(|| DedicatedFile::load_iblock(self.0.file.as_ref(), &self.0.footer))
     }
 
     /// Get or load primary key filter.
@@ -584,7 +578,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .pk_filter
-            .get(|| DedicatedFile::load_pk_filter(&self.0.file, &self.0.footer))
+            .get(|| DedicatedFile::load_pk_filter(self.0.file.as_ref(), &self.0.footer))
     }
 
     /// Get footer.
