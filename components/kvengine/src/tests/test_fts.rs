@@ -147,11 +147,7 @@ fn test_fts_trim_overbound() {
     assert!(ok, "fts trim over bound compaction failed");
 
     let levels = shard.get_data().fts_levels.clone();
-    assert_eq!(
-        levels.l2().len(),
-        1,
-        "trim should remove off-range l2 files"
-    );
+    assert_eq!(levels.l2().len(), 1, "l2 files should be removed");
     let rewritten = &levels.l0()[0];
     assert!(
         rewritten.id() != l0_id,
@@ -228,7 +224,7 @@ fn test_fts_truncate_ts() {
     assert!(ok, "fts truncate ts compaction failed");
 
     let rewritten = shard.get_data().fts_levels.l0()[0].clone();
-    let handles = collect_int_handles(&rewritten, table_id);
+    let handles = collect_packed_handles(&rewritten, table_id);
     assert_eq!(handles, vec![10, 11, 12]);
 }
 
@@ -281,7 +277,7 @@ fn test_fts_destroy_range() {
         TestEntry::new(22, 170, false),
         TestEntry::new(23, 160, false),
     ];
-    let (_l2_id, l2_file) =
+    let (l2_id, l2_file) =
         build_dedicated_file(&engine, &mut allocate_id, &ia_mgr, table_id, 1, &l2_entries);
     let mut levels = FtsLevels::default();
     levels.track_index(table_id, 1);
@@ -295,9 +291,7 @@ fn test_fts_destroy_range() {
 
     let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(keyspace_id);
     del_prefixes.merge_prefix_in_place(&outer_row_key(keyspace_id, table_id, 12));
-    // TODO: dedicated file must be opened as IaFile during compaction.
-    // del_prefixes.merge_prefix_in_place(&outer_row_key(keyspace_id, table_id,
-    // 22));
+    del_prefixes.merge_prefix_in_place(&outer_row_key(keyspace_id, table_id, 22));
     shard.pending_ops.write().unwrap().del_prefixes = Arc::new(del_prefixes.clone());
     shard.set_property(DEL_PREFIXES_KEY, &del_prefixes.marshal());
     *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
@@ -307,18 +301,38 @@ fn test_fts_destroy_range() {
     let ok = try_wait(
         || {
             let data = shard.get_data();
-            !data.fts_levels.l0().is_empty() && data.fts_levels.l0()[0].id() != l0_id
+            !data.fts_levels.l0().is_empty()
+                && data.fts_levels.l0()[0].id() != l0_id
+                && data
+                    .fts_levels
+                    .l2()
+                    .iter()
+                    .any(|(_, files)| files.iter().any(|f| f.id() != l2_id))
         },
         10,
     );
     assert!(ok, "fts destroy range compaction failed");
 
-    let rewritten = shard.get_data().fts_levels.l0()[0].clone();
-    let handles = collect_int_handles(&rewritten, table_id);
+    let rewritten_l0 = shard.get_data().fts_levels.l0()[0].clone();
+    let handles = collect_packed_handles(&rewritten_l0, table_id);
     assert_eq!(handles, vec![10, 11, 13]);
+
+    let rewritten_l2 = shard
+        .get_data()
+        .fts_levels
+        .l2()
+        .iter()
+        .next()
+        .unwrap()
+        .1
+        .first()
+        .unwrap()
+        .clone();
+    let handles = collect_dedicated_handles(&rewritten_l2);
+    assert_eq!(handles, vec![20, 21, 23]);
 }
 
-fn collect_int_handles(file: &L0File, table_id: i64) -> Vec<i64> {
+fn collect_packed_handles(file: &L0File, table_id: i64) -> Vec<i64> {
     block_on(async {
         let mut iter = file.lp_iter().unwrap();
         let mut handles = Vec::new();
@@ -332,6 +346,19 @@ fn collect_int_handles(file: &L0File, table_id: i64) -> Vec<i64> {
             while let Some((pk, ..)) = pk_iter.next().await.unwrap() {
                 handles.push(IntPk::decode(pk.as_ref()).unwrap());
             }
+        }
+        handles.sort_unstable();
+        handles
+    })
+}
+
+fn collect_dedicated_handles(file: &L2File) -> Vec<i64> {
+    block_on(async {
+        let file = file.as_int().unwrap();
+        let mut iter = file.pk_iter().unwrap();
+        let mut handles = Vec::new();
+        while let Some((pk, ..)) = iter.next().await.unwrap() {
+            handles.push(IntPk::decode(pk.as_ref()).unwrap());
         }
         handles.sort_unstable();
         handles

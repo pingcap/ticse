@@ -47,7 +47,6 @@ use tokio::sync::mpsc;
 use crate::{
     dfs,
     dfs::FileType,
-    ia::ia_file::IaFile,
     metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
     shard::DeletePrefixes,
     table::{
@@ -64,10 +63,9 @@ use crate::{
         file::{File, InMemFile, LocalFile},
         fts::{
             columnar_l0_to_fts_l0, merge_fts_l0_l1, rewrite_dedicated_file, rewrite_packed_file,
-            CacheType, ColumnarToFtsL0Opts, DedicatedFileBuilderOptions, EDedicatedFile,
-            FtsBuildOptions, FtsLevels, HBlockCache, InplaceResult, InplaceSpec,
-            KeyRange as FtsKeyRange, L2File, PackedFile, PackedFileBuilderOptions,
-            PackedFileMergeOpt,
+            ColumnarToFtsL0Opts, DedicatedFileBuilderOptions, EDedicatedFile, FtsBuildOptions,
+            FtsLevels, HBlockCache, InplaceResult, InplaceSpec, KeyRange as FtsKeyRange, L2File,
+            PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -623,6 +621,13 @@ fn collect_fts_trim_overbound_tasks(
                 InnerKey::from_inner_buf(info.get_largest()),
             );
             let file_bound = DataBound::new(lower, upper, true);
+            info!(
+                "id: {}, collect_fts_trim_overbound_tasks, file_bound: {:?}, shard_bound: {:?}, overlap: {:?}",
+                file.id(),
+                file_bound,
+                shard_bound,
+                shard_bound.overlap_bound(file_bound)
+            );
             if !shard_bound.overlap_bound(file_bound) {
                 pending.remove_l2.push(file.id());
             } else if !shard_bound.contains_bound(file_bound) {
@@ -1434,6 +1439,7 @@ impl Engine {
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
         cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
+
         Ok(Some(cs))
     }
 
@@ -3534,7 +3540,6 @@ pub fn build_inplace_spec_from_ctx(
     }
 }
 
-// TODO: fts dedicated file must be opened as IaFile
 async fn compact_fts_inplace(
     ctx: &CompactionCtx,
     spec: &InPlaceCompaction,
@@ -3595,18 +3600,9 @@ async fn compact_fts_inplace(
         .await?;
         for file in files {
             let file_id = file.id();
-            let ia_file = file
-                .clone()
-                .as_any()
-                .downcast::<IaFile>()
-                .map_err(|_| -> Error {
-                    box_err!("FTS dedicated file {} must be loaded as IaFile", file_id)
-                })?;
-            let dedicated =
-                EDedicatedFile::new_with_info(ia_file, HBlockCache::new(CacheType::None, 0), ())
-                    .map_err(|e| -> Error {
-                        box_err!("Failed to open FTS dedicated file {}: {}", file_id, e)
-                    })?;
+            let dedicated = EDedicatedFile::new_with_info(file, HBlockCache::None, ()).map_err(
+                |e| -> Error { box_err!("Failed to open FTS dedicated file {}: {}", file_id, e) },
+            )?;
             dedicated_files.insert(file_id, dedicated);
         }
     }

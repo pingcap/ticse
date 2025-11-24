@@ -171,7 +171,7 @@ fn is_fts_update_empty(update: &kvenginepb::FtsUpdate) -> bool {
 }
 
 pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsPendingWork) {
-    if pending.has_removes() {
+    if !pending.has_removes() {
         return;
     }
     let update = cs.mut_fts_update();
