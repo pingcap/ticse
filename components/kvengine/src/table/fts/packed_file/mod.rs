@@ -915,12 +915,12 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         self.0.unsafe_delete_marks[i]
     }
 
-    pub fn get_handle_by_idx(&self, idx: usize) -> &[u8] {
+    pub fn get_handle_by_idx(&self, idx: usize) -> Bytes {
         if self.props().is_int_handle {
-            return &self.0.pk_data[idx * 8 .. idx * 8 + 8];
+            return self.0.pk_data.slice(idx * 8..idx * 8 + 8);
         }
         let start_offset = self.0.unsafe_pk_common_offsets[idx] as usize;
-        let end_offset = self.0.unsafe_pk_common_offsets[idx+1] as usize;
-        return &self.0.pk_data[start_offset .. end_offset];
+        let end_offset = self.0.unsafe_pk_common_offsets[idx + 1] as usize;
+        return self.0.pk_data.slice(start_offset..end_offset);
     }
 }

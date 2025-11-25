@@ -338,6 +338,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // --- Write Handle Block to writer ---
         self.iblock.hblock_start_key.push(block.start_key.clone());
         self.iblock.hblock_offsets.push(self.offset);
+        self.iblock.hblock_handle_num.push(block.pk_count);
 
         self.writer.write_all(buf)?;
         self.offset += buf.len() as u64;

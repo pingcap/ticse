@@ -1610,8 +1610,10 @@ impl SnapAccessCore {
         // create fts index reader
         let fts_levels = Arc::new(self.data.fts_levels.clone());
         let col_levels = Arc::new(self.data.col_levels.clone());
-        let has_fts_l0 = !fts_levels.l0().is_empty();
-        let fts_index_reader = if has_fts_l0 {
+        let has_fts_index_file = !(fts_levels.l0().is_empty()
+            && fts_levels.l1().is_empty()
+            && fts_levels.l2().is_empty());
+        let fts_index_reader = if has_fts_index_file {
             match FtsIndexReader::new(
                 fts_levels.clone(),
                 schema.clone(),
@@ -1640,11 +1642,8 @@ impl SnapAccessCore {
         let merged_reader: Box<dyn ColumnarReader> =
             Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
 
-        let fts_brute_reader = FtsBruteForceReader::new(
-            merged_reader,
-            schema.clone(),
-            fts_query.clone(),
-        )?;
+        let fts_brute_reader =
+            FtsBruteForceReader::new(merged_reader, schema.clone(), fts_query.clone())?;
 
         let mut fts_reader: Vec<Box<dyn ColumnarReader>> = Vec::new();
         fts_reader.push(Box::new(fts_brute_reader));
@@ -1663,7 +1662,7 @@ impl SnapAccessCore {
             fts_levels.clone(),
             col_levels.clone(),
             self.encryption_key.clone(),
-            !has_fts_l0,
+            !has_fts_index_file,
         )?;
 
         Ok(Some(other_col_reader))

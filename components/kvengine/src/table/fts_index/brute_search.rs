@@ -294,9 +294,8 @@ impl FtsBruteForceReader {
         // so need to add a column in block to read the original data. When adding the
         // fts column, it will be added to the last column.
         if self.fts_col_idx.is_none() {
-            let fts_col_src = ColumnBuffer::new_from_col_info(
-                self.inner_reader.schema().columns.last().unwrap(),
-            );
+            let fts_col_src =
+                ColumnBuffer::new_from_col_info(self.inner_reader.schema().columns.last().unwrap());
             block.columns.push(fts_col_src);
         }
         let total_read_row = self.inner_reader.read(block, limit).await?;
@@ -401,15 +400,11 @@ impl ColumnarReader for FtsBruteForceReader {
         &self.schema
     }
 
-    async fn seek(&mut self, mut handle: &[u8]) -> crate::table::Result<()> {
+    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
         self.inner_reader.seek(handle).await
     }
 
-    async fn read(
-        &mut self,
-        block: &mut Block,
-        limit: usize,
-    ) -> crate::table::Result<usize> {
+    async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
         if self.fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             self.read_with_score(block, limit).await
         } else {
