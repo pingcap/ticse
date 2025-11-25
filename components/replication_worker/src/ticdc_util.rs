@@ -40,7 +40,6 @@ pub(crate) fn parse_ticdc_response(resp: &[u8]) -> TiCdcError {
 }
 
 // Ref: https://docs.pingcap.com/tidb/stable/ticdc-open-api-v2/#query-the-replication-task-list
-#[allow(unused)]
 #[derive(Deserialize, Clone, Debug, Default)]
 pub(crate) struct ReplicationTaskList {
     pub total: usize,

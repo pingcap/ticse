@@ -2,8 +2,6 @@
 
 #![feature(option_get_or_insert_default)]
 #![feature(let_chains)]
-#![feature(div_duration)]
-extern crate core;
 
 mod apply_observer;
 mod delegate;
@@ -176,9 +174,9 @@ impl Default for SafepointConfig {
     fn default() -> Self {
         Self {
             gc_ttl: ReadableDuration::hours(24),
-            create_changefeed_gc_ttl: ReadableDuration::hours(1),
+            create_changefeed_gc_ttl: ReadableDuration::minutes(10),
             sync_safepoint_interval: ReadableDuration::minutes(1),
-            sync_ticdc_timeout: ReadableDuration::minutes(6),
+            sync_ticdc_timeout: ReadableDuration::secs(10),
         }
     }
 }

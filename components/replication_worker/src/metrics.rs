@@ -62,9 +62,9 @@ lazy_static! {
         &["type", "reason"]
     )
     .unwrap();
-    pub static ref REP_SYNC_SAFEPOINT_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_cdc_rep_sync_safepoint_counter",
-        "Total number of sync changefeed safepoints",
+    pub static ref REP_SAFEPOINT_EVENTS_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_rep_safepoint_events_counter",
+        "Total number of changefeed safepoint events",
         &["type", "keyspace", "reason"]
     )
     .unwrap();
