@@ -57,9 +57,9 @@ use sst_importer::SstImporter;
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
-    config::VersionTrack,
+    config::{Tracker, VersionTrack},
     debug, error, info,
-    mpsc::Receiver,
+    mpsc::{Receiver, Sender},
     slow_log,
     store::{find_peer, is_learner},
     sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
@@ -73,6 +73,7 @@ use time::Timespec;
 use super::{Config, *};
 use crate::{
     store::{
+        config_manager::RfstoreConfigManager,
         metrics::*,
         peer_worker::ApplyWorker,
         worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
@@ -96,6 +97,7 @@ struct Workers {
 }
 
 pub struct RaftBatchSystem {
+    conf: Arc<VersionTrack<Config>>,
     router: RaftRouter,
 
     // Change to some after spawn.
@@ -105,20 +107,24 @@ pub struct RaftBatchSystem {
     peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
+    io_sender: Option<Sender<Option<IoWorkerTask>>>,
 }
 
 impl RaftBatchSystem {
-    pub fn new(engines: &Engines, conf: &Config) -> Self {
+    pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
+        let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
+            conf,
             router,
             workers: None,
             peer_receiver: Some(peer_receiver),
-            store_fsm: Some(StoreFsm::new(store_receiver, conf)),
+            store_fsm: Some(store_fsm),
             join_handles: vec![],
+            io_sender: None,
         }
     }
 
@@ -130,7 +136,6 @@ impl RaftBatchSystem {
     pub fn spawn(
         &mut self,
         meta: metapb::Store,
-        cfg: Arc<VersionTrack<Config>>,
         engines: Engines,
         trans: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
@@ -154,14 +159,15 @@ impl RaftBatchSystem {
         let gc_runner = GcRunner::new(
             engines.kv.clone(),
             importer.clone(),
-            cfg.value().local_file_gc_timeout.0,
+            self.conf.value().local_file_gc_timeout.0,
+            self.conf.clone().tracker("gc-runner".into()),
         );
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
 
         let schema_worker_name = "schema-worker";
         let mut schema_worker = Builder::new(schema_worker_name)
-            .thread_count(cfg.value().schema_worker_count)
+            .thread_count(self.conf.value().schema_worker_count)
             .pending_capacity(256)
             .create()
             .lazy_build(schema_worker_name);
@@ -221,7 +227,7 @@ impl RaftBatchSystem {
         };
         let pd_scheduler = workers.pd_worker.scheduler();
         let ctx = GlobalContext {
-            cfg: cfg.clone(),
+            cfg: self.conf.clone(),
             engines: engines.clone(),
             store: meta,
             readers: store_meta.lock().unwrap().readers.clone(),
@@ -282,6 +288,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
         );
+        self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
             .name("raft-io".to_string())
@@ -341,8 +348,13 @@ impl RaftBatchSystem {
         }
         // Spawn statistics task in background worker to periodically update
         // metrics of storage usage
-        self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
+        self.init_store_usage_stats_task(engines, background_worker, &self.conf.value());
         Ok(())
+    }
+
+    pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
+        assert!(self.io_sender.is_some());
+        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.take().unwrap())
     }
 
     pub fn shutdown(&mut self) {
@@ -902,6 +914,7 @@ pub(crate) struct RaftContext {
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
+    pub(crate) cfg_tracker: Tracker<Config>,
 }
 
 // There is only one StoreContext owned by the main raft worker.
@@ -965,6 +978,7 @@ impl DerefMut for StoreContext {
 impl RaftContext {
     pub(crate) fn new(global: GlobalContext) -> Self {
         let cfg = global.cfg.value().clone();
+        let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
         Self {
             global,
             apply_msgs: ApplyMsgs { msgs: vec![] },
@@ -974,6 +988,13 @@ impl RaftContext {
             current_time: None,
             raft_metrics: RaftMetrics::new(false),
             cfg,
+            cfg_tracker,
+        }
+    }
+
+    pub fn maybe_refresh_raft_config(&mut self) {
+        if let Some(cfg) = self.cfg_tracker.any_new() {
+            self.cfg = cfg.clone();
         }
     }
 
