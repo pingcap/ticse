@@ -307,7 +307,7 @@ impl TikvServer {
     ) -> TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
-        let config = cfg_controller.get_current();
+        let mut config = cfg_controller.get_current();
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(
             IoRateLimitMode::WriteOnly,
@@ -329,8 +329,18 @@ impl TikvServer {
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
+        config
+            .raft_store
+            .validate(
+                config.coprocessor.region_split_size,
+                config.coprocessor.region_split_keys,
+                config.coprocessor.enable_region_bucket,
+                config.coprocessor.region_bucket_size,
+            )
+            .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
         // Initialize raftstore channels.
-        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &config.raft_store);
+        let conf = Arc::new(VersionTrack::new(config.raft_store.clone()));
+        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, conf);
         let router = system.router();
 
         let thread_count = config.server.background_thread_count;
@@ -853,11 +863,9 @@ impl TikvServer {
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
 
-        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
-            raft_store,
             self.pd_client.clone(),
             self.background_worker.clone(),
             tikv_build_version(),
@@ -983,6 +991,13 @@ impl TikvServer {
             self.concurrency_manager.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
+
+        // RfstoreConfigManager is only available after node started.
+        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
+        cfg_controller.register(
+            tikv::config::Module::Raftstore,
+            Box::new(rfstore_cfg_manager),
+        );
 
         initial_metric(&self.config.metric);
 
