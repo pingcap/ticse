@@ -13,11 +13,12 @@ use crate::table::fts::{
         DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
         DedicatedFileBuilderOptions, EDedicatedFile,
     },
-    iter::{CommonPk, IntPk, OrderedPkIterator, PkReader, PkType},
+    iter::{CommonPk, IntPk, OrderedPkIterator, PkType},
     packed_file::{
         EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
         PackedFileBuilderOptions,
     },
+    PkReader,
 };
 
 /// Key range used by trim overbound. Start is inclusive, end is exclusive when
@@ -87,52 +88,15 @@ pub async fn rewrite_packed_file(
 
     while let Some(lp) = lp_iter.next_lp().await? {
         saw_input = true;
-        let lp_result = filter_packed_lp(&lp, spec).await?;
-        match lp_result {
-            FilteredLp::Empty { total_docs } => {
+        match rewrite_packed_lp(&mut builder, &lp, spec).await? {
+            PackedLpRewrite::Removed { total_docs } => {
                 if total_docs > 0 {
                     changed = true;
                 }
             }
-            FilteredLp::Int {
-                entries,
-                doc_ids,
-                total_docs,
+            PackedLpRewrite::Rewritten {
+                changed: lp_changed,
             } => {
-                let lp_changed = rewrite_filtered_lp(
-                    &mut builder,
-                    &lp,
-                    true,
-                    entries,
-                    doc_ids,
-                    total_docs,
-                    |builder, entry| {
-                        builder.add_pk_int(entry.handle, entry.version, entry.is_deleted)
-                    },
-                )
-                .await?;
-                wrote_lp += 1;
-                if lp_changed {
-                    changed = true;
-                }
-            }
-            FilteredLp::Common {
-                entries,
-                doc_ids,
-                total_docs,
-            } => {
-                let lp_changed = rewrite_filtered_lp(
-                    &mut builder,
-                    &lp,
-                    false,
-                    entries,
-                    doc_ids,
-                    total_docs,
-                    |builder, entry| {
-                        builder.add_pk_common(entry.pk.as_ref(), entry.version, entry.is_deleted)
-                    },
-                )
-                .await?;
                 wrote_lp += 1;
                 if lp_changed {
                     changed = true;
@@ -162,6 +126,109 @@ pub async fn rewrite_packed_file(
     })
 }
 
+enum PackedLpRewrite {
+    Removed { total_docs: u32 },
+    Rewritten { changed: bool },
+}
+
+async fn rewrite_packed_lp(
+    builder: &mut PackedFileBuilder<Cursor<&mut Vec<u8>>>,
+    lp: &EPackedFileLp,
+    spec: &InplaceSpec,
+) -> Result<PackedLpRewrite> {
+    match lp {
+        EPackedFileLp::Int(inner) => {
+            let mut iter = inner.pk_iter()?;
+            rewrite_packed_lp_with_iter(
+                builder,
+                &mut iter,
+                spec,
+                inner.props().get_table_id(),
+                true,
+                inner.lp_key().as_ref(),
+                inner.props().get_n_pk(),
+                lp.tantivy_index_data().clone(),
+                |builder, pk_encoded, version, is_deleted| {
+                    let handle = IntPk::decode(pk_encoded.as_ref())?;
+                    builder.add_pk_int(handle, version, is_deleted)
+                },
+            )
+            .await
+        }
+        EPackedFileLp::Common(inner) => {
+            let mut iter = inner.pk_iter()?;
+            rewrite_packed_lp_with_iter(
+                builder,
+                &mut iter,
+                spec,
+                inner.props().get_table_id(),
+                false,
+                inner.lp_key().as_ref(),
+                inner.props().get_n_pk(),
+                lp.tantivy_index_data().clone(),
+                |builder, pk_encoded, version, is_deleted| {
+                    builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted)
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn rewrite_packed_lp_with_iter<I, AddEntryFn>(
+    builder: &mut PackedFileBuilder<Cursor<&mut Vec<u8>>>,
+    iter: &mut I,
+    spec: &InplaceSpec,
+    table_id: i64,
+    is_int: bool,
+    lp_key: &[u8],
+    total_docs: u32,
+    tantivy_index_data: Bytes,
+    mut add_entry: AddEntryFn,
+) -> Result<PackedLpRewrite>
+where
+    I: OrderedPkIterator,
+    AddEntryFn:
+        FnMut(&mut PackedFileBuilder<Cursor<&mut Vec<u8>>>, &Bytes, u64, bool) -> Result<()>,
+{
+    let mut doc_ids = Vec::new();
+    let mut started = false;
+    let mut idx = 0u32;
+
+    while let Some((pk_encoded, version, is_deleted_raw)) = iter.next().await? {
+        if should_keep_entry(
+            spec,
+            table_id,
+            is_int,
+            pk_encoded.as_ref(),
+            version,
+            is_deleted_raw,
+        )? {
+            if !started {
+                builder.start_lp(table_id, is_int, lp_key)?;
+                started = true;
+            }
+            add_entry(builder, &pk_encoded, version, is_deleted_raw != 0)?;
+            doc_ids.push(idx);
+        }
+        idx += 1;
+    }
+
+    if doc_ids.is_empty() {
+        return Ok(PackedLpRewrite::Removed { total_docs: idx });
+    }
+
+    let mapping = build_single_segment_mapping(total_docs, &doc_ids)?;
+    let index = open_tantivy_index_from_bytes(tantivy_index_data)?;
+    let dir = merge_tantivy_indexes(vec![index], &mapping)?;
+    let bytes = dir.merge_files_to_buffer()?;
+    builder.set_tantivy_index(bytes.as_ref())?;
+    builder.finish_lp()?;
+    Ok(PackedLpRewrite::Rewritten {
+        changed: doc_ids.len() as u32 != total_docs,
+    })
+}
+
 /// Rewrite a dedicated file via trim_overbound/truncate_ts/destroy_range.
 pub async fn rewrite_dedicated_file<Info: Clone>(
     file: &EDedicatedFile<Info>,
@@ -175,43 +242,22 @@ pub async fn rewrite_dedicated_file<Info: Clone>(
     }
 }
 
-/// Helper function to rewrite a filtered LP.
-async fn rewrite_filtered_lp<Entry, AddEntryFn>(
-    builder: &mut PackedFileBuilder<Cursor<&mut Vec<u8>>>,
-    lp: &EPackedFileLp,
-    is_int: bool,
-    entries: Vec<Entry>,
-    doc_ids: Vec<u32>,
-    total_docs: u32,
-    mut add_entry: AddEntryFn,
-) -> Result<bool>
-where
-    AddEntryFn: FnMut(&mut PackedFileBuilder<Cursor<&mut Vec<u8>>>, Entry) -> Result<()>,
-{
-    builder.start_lp(lp.props().get_table_id(), is_int, lp.lp_key().as_ref())?;
-    for entry in entries {
-        add_entry(builder, entry)?;
-    }
-    let mapping = build_single_segment_mapping(total_docs, &doc_ids)?;
-    let index = open_tantivy_index_from_bytes(lp.tantivy_index_data().clone())?;
-    let dir = merge_tantivy_indexes(vec![index], &mapping)?;
-    let bytes = dir.merge_files_to_buffer()?;
-    builder.set_tantivy_index(bytes.as_ref())?;
-    builder.finish_lp()?;
-    Ok(doc_ids.len() as u32 != total_docs)
-}
-
 /// Rewrite a dedicated int file via trim_overbound/truncate_ts/destroy_range.
 async fn rewrite_dedicated_int<Info>(
     file: &DedicatedFile<Info, IntPk>,
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
-    let mut iter = file.pk_iter()?;
-    let collected = collect_int_entries(&mut iter, file.props().get_table_id(), spec).await?;
-    rewrite_dedicated_with_entries(file, options, collected, |builder, entry| {
-        builder.add_pk(entry.handle, entry.version, entry.is_deleted)
-    })
+    rewrite_dedicated_inner(
+        file,
+        spec,
+        options,
+        true,
+        |builder, pk_encoded, version, is_deleted| {
+            let handle = IntPk::decode(pk_encoded.as_ref())?;
+            builder.add_pk(handle, version, is_deleted)
+        },
+    )
     .await
 }
 
@@ -222,51 +268,81 @@ async fn rewrite_dedicated_common<Info>(
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
-    let mut iter = file.pk_iter()?;
-    let collected = collect_common_entries(&mut iter, file.props().get_table_id(), spec).await?;
-    rewrite_dedicated_with_entries(file, options, collected, |builder, entry| {
-        builder.add_pk(entry.pk.as_ref(), entry.version, entry.is_deleted)
-    })
+    rewrite_dedicated_inner(
+        file,
+        spec,
+        options,
+        false,
+        |builder, pk_encoded, version, is_deleted| {
+            builder.add_pk(pk_encoded.as_ref(), version, is_deleted)
+        },
+    )
     .await
 }
 
-/// Helper function to rewrite a dedicated file with collected entries.
-async fn rewrite_dedicated_with_entries<Info, Pk, Entry, AddEntryFn>(
+/// Helper that rewrites a dedicated file.
+async fn rewrite_dedicated_inner<Info, Pk, AddEntryFn>(
     file: &DedicatedFile<Info, Pk>,
+    spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
-    collected: CollectedEntries<Entry>,
+    is_int: bool,
     mut add_entry: AddEntryFn,
 ) -> Result<DedicatedInplaceResult>
 where
     Pk: PkType,
-    AddEntryFn: FnMut(&mut DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>, Entry) -> Result<()>,
+    DedicatedFile<Info, Pk>: PkReader<Pk>,
+    AddEntryFn:
+        FnMut(&mut DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>, &Bytes, u64, bool) -> Result<()>,
 {
-    let CollectedEntries {
-        entries,
-        doc_ids,
-        total_docs,
-    } = collected;
+    let table_id = file.props().get_table_id();
+    let lp_key = file.props().get_lp_key();
+    let mut iter = file.pk_iter()?;
+    let mut doc_ids = Vec::new();
+    let mut total_docs = 0u32;
+    let mut buffer = Vec::new();
+    let mut builder: Option<DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>> = None;
 
-    if entries.is_empty() {
-        if total_docs > 0 {
-            return Ok(InplaceResult::Removed);
+    while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+        if should_keep_entry(
+            spec,
+            table_id,
+            is_int,
+            pk_encoded.as_ref(),
+            version,
+            is_deleted,
+        )? {
+            doc_ids.push(total_docs);
+            if builder.is_none() {
+                builder = Some(DedicatedFileBuilder::new(
+                    Cursor::new(&mut buffer),
+                    *options,
+                    table_id,
+                    lp_key,
+                )?);
+            }
+            add_entry(
+                builder.as_mut().expect("builder initialized"),
+                &pk_encoded,
+                version,
+                is_deleted != 0,
+            )?;
         }
-        return Ok(InplaceResult::NoChange);
+        total_docs += 1;
     }
+
+    if doc_ids.is_empty() {
+        return if total_docs > 0 {
+            Ok(InplaceResult::Removed)
+        } else {
+            Ok(InplaceResult::NoChange)
+        };
+    }
+
     if doc_ids.len() as u32 == total_docs {
         return Ok(InplaceResult::NoChange);
     }
 
-    let mut buffer = Vec::new();
-    let mut builder = DedicatedFileBuilder::new(
-        Cursor::new(&mut buffer),
-        *options,
-        file.props().get_table_id(),
-        file.props().get_lp_key(),
-    )?;
-    for entry in entries {
-        add_entry(&mut builder, entry)?;
-    }
+    let builder = builder.expect("builder must exist when doc_ids is non-empty");
     let mapping = build_single_segment_mapping(total_docs, &doc_ids)?;
     let index = file.open_tantivy_index().await?;
     let dir = merge_tantivy_indexes(vec![index], &mapping)?;
@@ -274,171 +350,6 @@ where
     Ok(InplaceResult::Rewritten {
         data: Bytes::from(buffer),
         summary,
-    })
-}
-
-async fn filter_packed_lp(lp: &EPackedFileLp, spec: &InplaceSpec) -> Result<FilteredLp> {
-    match lp {
-        EPackedFileLp::Int(inner) => {
-            let total_docs = inner.props().get_n_pk();
-            let mut iter = inner.pk_iter()?;
-            collect_lp_entries(
-                &mut iter,
-                inner.props().get_table_id(),
-                total_docs,
-                spec,
-                true,
-                |pk_encoded, version, is_deleted| {
-                    let handle = IntPk::decode(pk_encoded.as_ref())?;
-                    Ok(IntEntry {
-                        handle,
-                        version,
-                        is_deleted,
-                    })
-                },
-                |entries, doc_ids, total_docs| FilteredLp::Int {
-                    entries,
-                    doc_ids,
-                    total_docs,
-                },
-            )
-            .await
-        }
-        EPackedFileLp::Common(inner) => {
-            let total_docs = inner.props().get_n_pk();
-            let mut iter = inner.pk_iter()?;
-            collect_lp_entries(
-                &mut iter,
-                inner.props().get_table_id(),
-                total_docs,
-                spec,
-                false,
-                |pk_encoded, version, is_deleted| {
-                    Ok(CommonEntry {
-                        pk: pk_encoded.clone(),
-                        version,
-                        is_deleted,
-                    })
-                },
-                |entries, doc_ids, total_docs| FilteredLp::Common {
-                    entries,
-                    doc_ids,
-                    total_docs,
-                },
-            )
-            .await
-        }
-    }
-}
-
-async fn collect_lp_entries<I, Entry, BuildEntryFn, BuildFilteredFn>(
-    iter: &mut I,
-    table_id: i64,
-    total_docs: u32,
-    spec: &InplaceSpec,
-    is_int: bool,
-    build_entry: BuildEntryFn,
-    build_filtered: BuildFilteredFn,
-) -> Result<FilteredLp>
-where
-    I: OrderedPkIterator,
-    BuildEntryFn: FnMut(&Bytes, u64, bool) -> Result<Entry>,
-    BuildFilteredFn: FnOnce(Vec<Entry>, Vec<u32>, u32) -> FilteredLp,
-{
-    let collected = collect_entries(iter, table_id, spec, is_int, build_entry).await?;
-    if collected.entries.is_empty() {
-        Ok(FilteredLp::Empty { total_docs })
-    } else {
-        Ok(build_filtered(
-            collected.entries,
-            collected.doc_ids,
-            total_docs,
-        ))
-    }
-}
-
-async fn collect_int_entries<I>(
-    iter: &mut I,
-    table_id: i64,
-    spec: &InplaceSpec,
-) -> Result<CollectedIntEntries>
-where
-    I: OrderedPkIterator,
-{
-    collect_entries(
-        iter,
-        table_id,
-        spec,
-        true,
-        |pk_encoded, version, is_deleted| {
-            let handle = IntPk::decode(pk_encoded.as_ref())?;
-            Ok(IntEntry {
-                handle,
-                version,
-                is_deleted,
-            })
-        },
-    )
-    .await
-}
-
-async fn collect_common_entries<I>(
-    iter: &mut I,
-    table_id: i64,
-    spec: &InplaceSpec,
-) -> Result<CollectedCommonEntries>
-where
-    I: OrderedPkIterator,
-{
-    collect_entries(
-        iter,
-        table_id,
-        spec,
-        false,
-        |pk_encoded, version, is_deleted| {
-            Ok(CommonEntry {
-                pk: pk_encoded.clone(),
-                version,
-                is_deleted,
-            })
-        },
-    )
-    .await
-}
-
-async fn collect_entries<I, Entry, BuildEntryFn>(
-    iter: &mut I,
-    table_id: i64,
-    spec: &InplaceSpec,
-    is_int: bool,
-    mut build_entry: BuildEntryFn,
-) -> Result<CollectedEntries<Entry>>
-where
-    I: OrderedPkIterator,
-    BuildEntryFn: FnMut(&Bytes, u64, bool) -> Result<Entry>,
-{
-    let mut entries = Vec::new();
-    let mut doc_ids = Vec::new();
-    let mut idx = 0u32;
-    while let Some((pk_encoded, version, is_deleted_raw)) = iter.next().await? {
-        if should_keep_entry(
-            spec,
-            table_id,
-            is_int,
-            pk_encoded.as_ref(),
-            version,
-            is_deleted_raw,
-        )? {
-            let entry = build_entry(&pk_encoded, version, is_deleted_raw != 0)?;
-            entries.push(entry);
-            doc_ids.push(idx);
-        }
-        idx += 1;
-    }
-    Ok(CollectedEntries {
-        entries,
-        doc_ids,
-        total_docs: idx,
     })
 }
 
@@ -515,43 +426,4 @@ fn validate_range_if_needed(spec: &InplaceSpec) -> Result<()> {
         range.validate()?;
     }
     Ok(())
-}
-
-#[derive(Debug)]
-struct IntEntry {
-    handle: i64,
-    version: u64,
-    is_deleted: bool,
-}
-
-#[derive(Debug)]
-struct CommonEntry {
-    pk: Bytes,
-    version: u64,
-    is_deleted: bool,
-}
-
-struct CollectedEntries<E> {
-    entries: Vec<E>,
-    doc_ids: Vec<u32>,
-    total_docs: u32,
-}
-
-type CollectedIntEntries = CollectedEntries<IntEntry>;
-type CollectedCommonEntries = CollectedEntries<CommonEntry>;
-
-enum FilteredLp {
-    Empty {
-        total_docs: u32,
-    },
-    Int {
-        entries: Vec<IntEntry>,
-        doc_ids: Vec<u32>,
-        total_docs: u32,
-    },
-    Common {
-        entries: Vec<CommonEntry>,
-        doc_ids: Vec<u32>,
-        total_docs: u32,
-    },
 }
