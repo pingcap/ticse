@@ -1067,10 +1067,58 @@ impl ShardMeta {
                     new_shard.vector_indexes.push(new_vec_idx);
                 }
             }
-
-            // TODO (wenxuan): Handle FTS indexes.
+            Self::apply_fts_split_to_new_shard(new_shard, old);
         }
         new_shards
+    }
+
+    fn apply_fts_split_to_new_shard(new_shard: &mut ShardMeta, old_shard: &ShardMeta) {
+        if new_shard.columnar_table_ids.is_empty() {
+            return;
+        }
+        new_shard.fts_l0_snap_version = old_shard.fts_l0_snap_version;
+        for &(table_id, index_id) in &old_shard.fts_indexes {
+            if new_shard.columnar_table_ids.contains(&table_id) {
+                new_shard.fts_indexes.insert((table_id, index_id));
+            }
+        }
+        let new_shard_bound = new_shard.range.data_bound();
+        new_shard.fts_l0_files.extend(
+            old_shard
+                .fts_l0_files
+                .iter()
+                .filter(|file| {
+                    let file_bound = DataBound::new(
+                        InnerKey::from_inner_buf(&file.smallest),
+                        InnerKey::from_inner_buf(&file.biggest),
+                        true,
+                    );
+                    new_shard_bound.overlap_bound(file_bound)
+                })
+                .cloned(),
+        );
+        new_shard.fts_l1_files.extend(
+            old_shard
+                .fts_l1_files
+                .iter()
+                .filter(|file| {
+                    let file_bound = DataBound::new(
+                        InnerKey::from_inner_buf(&file.smallest),
+                        InnerKey::from_inner_buf(&file.biggest),
+                        true,
+                    );
+                    new_shard_bound.overlap_bound(file_bound)
+                })
+                .cloned(),
+        );
+        let columnar_table_ids = new_shard.columnar_table_ids.clone();
+        new_shard.fts_l2_files.extend(
+            old_shard
+                .fts_l2_files
+                .iter()
+                .filter(|file| columnar_table_ids.contains(&file.get_table_id()))
+                .cloned(),
+        );
     }
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
@@ -1454,7 +1502,7 @@ impl ShardMeta {
                 self.merge_vector_index(vec_idx);
             }
 
-            // TODO (wenxuan): Handle FTS indexes.
+            self.merge_fts(source);
 
             if clear_target {
                 // `inner_key_off` will be different when merge regions of different keyspaces.
@@ -1577,6 +1625,33 @@ impl ShardMeta {
             }
         } else {
             self.vector_indexes.push(vec_idx.clone());
+        }
+    }
+
+    fn merge_fts(&mut self, source: &ShardMeta) {
+        for &(table_id, index_id) in &source.fts_indexes {
+            self.fts_indexes.insert((table_id, index_id));
+        }
+        Self::extend_unique_fts_files(&mut self.fts_l0_files, &source.fts_l0_files, |f| f.get_id());
+        Self::extend_unique_fts_files(&mut self.fts_l1_files, &source.fts_l1_files, |f| f.get_id());
+        Self::extend_unique_fts_files(&mut self.fts_l2_files, &source.fts_l2_files, |f| f.get_id());
+        self.fts_l0_snap_version = max(self.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    fn extend_unique_fts_files<T, F>(target: &mut Vec<T>, source: &[T], id_fn: F)
+    where
+        T: Clone,
+        F: Fn(&T) -> u64,
+    {
+        let mut existing = HashSet::with_capacity(target.len() + source.len());
+        for item in target.iter() {
+            existing.insert(id_fn(item));
+        }
+        for item in source {
+            let id = id_fn(item);
+            if existing.insert(id) {
+                target.push(item.clone());
+            }
         }
     }
 
@@ -2041,7 +2116,10 @@ impl SchemaFileMeta {
 mod tests {
     use std::iter::{FromIterator, Iterator};
 
+    use tidb_query_datatype::codec::table::encode_row_key;
+
     use super::*;
+    use crate::table::fts::lp_key;
 
     #[test]
     fn test_ingest_level() {
@@ -2550,5 +2628,149 @@ mod tests {
             assert_eq!(new_idx.files.len(), 1);
             assert_eq!(new_idx.files[0].id, 6);
         }
+    }
+
+    #[test]
+    fn test_fts_meta_merge() {
+        ::test_util::init_log_for_test();
+
+        let keyspace_id = 1;
+        let table_id = 70;
+        let mut target = new_shard_meta_for_range(keyspace_id, table_id, 0, 50, 20);
+        target.fts_l0_snap_version = 5;
+        target.fts_indexes.insert((table_id, 1));
+        target
+            .fts_l0_files
+            .push(new_fts_l0_info(8000, table_id, 0, 40, 5));
+        target
+            .fts_l1_files
+            .push(new_fts_l1_info(8100, table_id, 0, 40));
+        target
+            .fts_l2_files
+            .push(new_fts_l2_info(8200, table_id, 1, 0, 40));
+
+        let mut source = new_shard_meta_for_range(keyspace_id, table_id, 50, 100, 30);
+        source.fts_l0_snap_version = 9;
+        source.fts_indexes.insert((table_id, 2));
+        source.fts_indexes.insert((table_id + 1, 1));
+        let incoming_l0_id = 8300;
+        source
+            .fts_l0_files
+            .push(new_fts_l0_info(incoming_l0_id, table_id, 60, 90, 9));
+        source
+            .fts_l1_files
+            .push(new_fts_l1_info(8400, table_id, 60, 95));
+        source
+            .fts_l2_files
+            .push(new_fts_l2_info(8500, table_id, 1, 60, 95));
+        source
+            .fts_l2_files
+            .push(new_fts_l2_info(8600, table_id + 1, 1, 60, 95));
+
+        target.commit_merge(&source, 500);
+
+        assert!(target.fts_indexes.contains(&(table_id, 1)));
+        assert!(target.fts_indexes.contains(&(table_id, 2)));
+        assert!(
+            !target
+                .fts_indexes
+                .iter()
+                .any(|(tid, _)| *tid == table_id + 1),
+            "indexes from unrelated tables should be dropped"
+        );
+
+        assert!(
+            target
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == incoming_l0_id),
+            "merged shard should include new L0 file"
+        );
+        assert!(
+            target.fts_l1_files.iter().any(|info| info.get_id() == 8400),
+            "merged shard should include new L1 file"
+        );
+        assert!(
+            target.fts_l2_files.iter().any(|info| info.get_id() == 8500),
+            "merged shard should include new L2 file"
+        );
+        assert!(
+            target
+                .fts_l2_files
+                .iter()
+                .all(|info| info.get_table_id() == table_id),
+            "L2 files belonging to other tables should be removed"
+        );
+        assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    fn new_shard_meta_for_range(
+        keyspace_id: u32,
+        table_id: i64,
+        start_handle: i64,
+        end_handle: i64,
+        shard_id: u64,
+    ) -> ShardMeta {
+        let outer_start = outer_row_key(keyspace_id, table_id, start_handle);
+        let outer_end = outer_row_key(keyspace_id, table_id, end_handle);
+        let mut meta = ShardMeta::default();
+        meta.engine_id = 1;
+        meta.id = shard_id;
+        meta.ver = 1;
+        meta.seq = 1;
+        meta.range = ShardRange::new(&outer_start, &outer_end);
+        meta.columnar_table_ids = vec![table_id];
+        meta
+    }
+
+    fn new_fts_l0_info(
+        id: u64,
+        table_id: i64,
+        smallest_handle: i64,
+        largest_handle: i64,
+        snap_version: u64,
+    ) -> kvenginepb::FtsL0Info {
+        let mut info = kvenginepb::FtsL0Info::new();
+        info.set_id(id);
+        info.set_smallest(encode_row_key(table_id, smallest_handle));
+        info.set_biggest(encode_row_key(table_id, largest_handle));
+        info.set_snap_version(snap_version);
+        info
+    }
+
+    fn new_fts_l1_info(
+        id: u64,
+        table_id: i64,
+        smallest_handle: i64,
+        largest_handle: i64,
+    ) -> kvenginepb::FtsL1Info {
+        let mut info = kvenginepb::FtsL1Info::new();
+        info.set_id(id);
+        info.set_smallest(encode_row_key(table_id, smallest_handle));
+        info.set_biggest(encode_row_key(table_id, largest_handle));
+        info
+    }
+
+    fn new_fts_l2_info(
+        id: u64,
+        table_id: i64,
+        index_id: i64,
+        smallest_handle: i64,
+        largest_handle: i64,
+    ) -> kvenginepb::FtsL2Info {
+        let mut info = kvenginepb::FtsL2Info::new();
+        info.set_id(id);
+        info.set_lp_key(lp_key(table_id, index_id).to_vec());
+        info.set_table_id(table_id);
+        info.set_is_int_handle(true);
+        info.set_smallest(encode_row_key(table_id, smallest_handle));
+        info.set_largest(encode_row_key(table_id, largest_handle));
+        info
+    }
+
+    fn outer_row_key(keyspace_id: u32, table_id: i64, handle: i64) -> Vec<u8> {
+        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        key.extend_from_slice(&encode_row_key(table_id, handle));
+        key
     }
 }

@@ -205,6 +205,9 @@ impl Engine {
                     vec_index.snap_version,
                 );
             }
+            let shard_bound = new_shard.data_bound();
+            let new_fts_levels =
+                split_fts_levels(shard_bound, &columnar_table_ids, &old_data.fts_levels);
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
@@ -215,6 +218,7 @@ impl Engine {
             builder.set_schema(schema_version, restore_version, schema_file);
             builder.set_columnar_levels(new_col_levels);
             builder.set_vector_indexes(new_vec_indexes);
+            builder.set_fts_levels(new_fts_levels);
             builder.set_columnar_table_ids(columnar_table_ids);
             builder.set_persisted_version(old_data.persisted_version);
             new_shard.set_data(builder.build());
@@ -567,8 +571,9 @@ impl Engine {
                     std::cmp::max(old_snap_version, source_vec_index.snap_version.into()),
                 );
             }
-            let mut fts_levels = old_data.fts_levels.clone();
-            // TODO (wenxuan): Handle FTS indexes.
+
+            let mut fts_levels = Self::merge_fts(&old_data, source);
+
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;
             let mut schema_file = old_data.schema_file.clone();
@@ -646,6 +651,51 @@ impl Engine {
         Ok(())
     }
 
+    fn merge_fts(old_data: &ShardData, source: &ChangeSet) -> FtsLevels {
+        let mut fts_levels = old_data.fts_levels.clone();
+        let source_snap = source.get_snapshot();
+        for tbl_idx in source_snap.get_fts_indexes() {
+            fts_levels.track_index(tbl_idx.table_id, tbl_idx.index_id);
+        }
+        if !source_snap.get_fts_l0_files().is_empty() {
+            let mut new_files = vec![];
+            for file_ref in source_snap.get_fts_l0_files() {
+                let file = source
+                    .fts_l0_files
+                    .get(&file_ref.get_id())
+                    .cloned()
+                    .expect("missing FTS L0 file in changeset");
+                new_files.push(file);
+            }
+            fts_levels.mut_l0(move |l0| l0.extend(new_files));
+        }
+        if !source_snap.get_fts_l1_files().is_empty() {
+            let mut new_files = vec![];
+            for file_ref in source_snap.get_fts_l1_files() {
+                let file = source
+                    .fts_l1_files
+                    .get(&file_ref.get_id())
+                    .cloned()
+                    .expect("missing FTS L1 file in changeset");
+                new_files.push(file);
+            }
+            fts_levels.mut_l1(move |l1| l1.extend(new_files));
+        }
+        for file_ref in source_snap.get_fts_l2_files() {
+            let file = source
+                .fts_l2_files
+                .get(&file_ref.get_id())
+                .cloned()
+                .expect("missing FTS L2 file in changeset");
+            fts_levels.insert_l2_file(file);
+        }
+        fts_levels.l0_snap_version = max(
+            fts_levels.l0_snap_version,
+            source_snap.get_fts_l0_snap_version(),
+        );
+        fts_levels
+    }
+
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
         let engine_id = self.get_engine_id();
         let inner_key_off = old_shard.get_data().inner_key_off;
@@ -699,6 +749,65 @@ fn retain_columnar_and_vector(
     }
     vector_indexes.retain(|idx| columnar_table_ids.contains(&idx.table_id));
     fts_levels.retain_for_tables(columnar_table_ids);
+}
+
+fn split_fts_levels(
+    shard_bound: DataBound<'_>,
+    columnar_table_ids: &[i64],
+    old_levels: &FtsLevels,
+) -> FtsLevels {
+    let mut new_levels = FtsLevels::default();
+    new_levels.l0_snap_version = old_levels.l0_snap_version;
+    for (table_id, index_ids) in old_levels.iter_tracked_indexes() {
+        if columnar_table_ids.contains(table_id) {
+            for &index_id in index_ids {
+                new_levels.track_index(*table_id, index_id);
+            }
+        }
+    }
+    let mut l0_files = vec![];
+    for file in old_levels.l0() {
+        if fts_file_overlaps(
+            shard_bound,
+            file.info().get_smallest(),
+            file.info().get_biggest(),
+        ) {
+            l0_files.push(file.clone());
+        }
+    }
+    if !l0_files.is_empty() {
+        new_levels.mut_l0(move |l0| l0.extend(l0_files));
+    }
+    let mut l1_files = vec![];
+    for file in old_levels.l1() {
+        if fts_file_overlaps(
+            shard_bound,
+            file.info().get_smallest(),
+            file.info().get_biggest(),
+        ) {
+            l1_files.push(file.clone());
+        }
+    }
+    if !l1_files.is_empty() {
+        new_levels.mut_l1(move |l1| l1.extend(l1_files));
+    }
+    for files in old_levels.l2().values() {
+        for file in files {
+            if columnar_table_ids.contains(&file.info().get_table_id()) {
+                new_levels.insert_l2_file(file.clone());
+            }
+        }
+    }
+    new_levels
+}
+
+fn fts_file_overlaps(shard_bound: DataBound<'_>, smallest: &[u8], biggest: &[u8]) -> bool {
+    let file_bound = DataBound::new(
+        InnerKey::from_inner_buf(smallest),
+        InnerKey::from_inner_buf(biggest),
+        true,
+    );
+    shard_bound.overlap_bound(file_bound)
 }
 
 pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {
