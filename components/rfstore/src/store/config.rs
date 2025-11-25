@@ -255,16 +255,16 @@ pub struct Config {
     pub check_peers_availability_interval: ReadableDuration,
 
     // Deprecated.
-    #[online_config(skip)]
     /// Maximum size of every local read task batch.
+    #[online_config(hidden)]
     pub local_read_batch_size: u64,
     // Deprecated.
     #[online_config(hidden)]
     pub cmd_batch: bool,
-    // Deprecated. This config is not used anymore.
+    // Deprecated.
     /// Capacity of the internal channel for raftstore batch processing.
     /// Larger values allow more concurrent requests but increase memory usage.
-    #[online_config(skip)]
+    #[online_config(hidden)]
     pub channel_capacity: usize,
 
     // =====================================================================
@@ -364,7 +364,6 @@ pub struct Config {
 
     #[online_config(skip)]
     pub store_io_notify_capacity: usize,
-
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
     #[doc(hidden)]
@@ -967,6 +966,14 @@ impl Config {
 
             self.schema_worker_count = self.schema_worker_count.max(2);
             self.peer_idle_duration = ReadableDuration::secs(5);
+        }
+
+        let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
+        if self.aux_worker_count > cpu_cores_quota {
+            return Err(box_err!(
+                "aux_worker_count must be smaller or equal to {}",
+                cpu_cores_quota
+            ));
         }
 
         let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;

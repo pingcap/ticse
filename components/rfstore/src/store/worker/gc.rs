@@ -21,11 +21,12 @@ use kvengine::{
 use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
 use tikv_util::{
+    config::Tracker,
     error, info, warn,
     worker::{Runnable, RunnableWithTimer},
 };
 
-use super::metrics::*;
+use crate::store::{Config, worker::metrics::*};
 
 const SCHEMA_FILE_SUFFIX: &str = ".schema";
 const VECTOR_INDEX_FILE_SUFFIX: &str = ".vec";
@@ -99,12 +100,19 @@ pub struct GcRunner {
     ia_gc_runner: Option<IaGcRunner>,
     importer: Option<Arc<SstImporter>>,
     timeout: Duration,
+    cfg_tracker: Option<Tracker<Config>>,
 }
 
 impl Runnable for GcRunner {
     type Task = GcTask;
 
     fn run(&mut self, _: GcTask) {
+        if let Some(cfg_tracker) = self.cfg_tracker.as_mut() {
+            if let Some(c) = cfg_tracker.any_new() {
+                self.timeout = c.local_file_gc_timeout.0;
+            }
+        }
+
         if let Err(err) = self.gc_kv_files() {
             LOCAL_FILE_GC_ERRORS.inc();
             error!("local file gc kv files failed {:?}", err);
@@ -133,6 +141,24 @@ impl GcRunner {
         importer: Option<Arc<SstImporter>>,
         timeout: Duration,
     ) -> Self {
+        Self::new_impl(kv, importer, timeout, None)
+    }
+
+    pub fn new_with_tracker(
+        kv: kvengine::Engine,
+        importer: Option<Arc<SstImporter>>,
+        timeout: Duration,
+        cfg_tracker: Tracker<Config>,
+    ) -> Self {
+        Self::new_impl(kv, importer, timeout, Some(cfg_tracker))
+    }
+
+    fn new_impl(
+        kv: kvengine::Engine,
+        importer: Option<Arc<SstImporter>>,
+        timeout: Duration,
+        cfg_tracker: Option<Tracker<Config>>,
+    ) -> Self {
         let ia_gc_runner = match kv.ia_ctx() {
             IaCtx::Enabled(ia_mgr, meta_paths) => {
                 #[cfg_attr(not(feature = "testexport"), allow(unused_mut))]
@@ -156,6 +182,7 @@ impl GcRunner {
             ia_gc_runner,
             importer,
             timeout,
+            cfg_tracker,
         }
     }
 
