@@ -455,9 +455,9 @@ impl Config {
     /// Gets configured grpc compression algorithm.
     pub fn grpc_compression_algorithm(&self, for_raft_msg: bool) -> CompressionAlgorithms {
         let compression_type = if for_raft_msg {
-            self.grpc_compression_type_for_raft
+            &self.grpc_compression_type_for_raft
         } else {
-            self.grpc_compression_type
+            &self.grpc_compression_type
         };
         match compression_type {
             GrpcCompressionType::None => CompressionAlgorithms::GRPC_COMPRESS_NONE,
