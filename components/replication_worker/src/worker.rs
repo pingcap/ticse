@@ -362,7 +362,7 @@ impl ReplicationWorker {
                 );
             }
             self.runtime
-                .block_on(async { while let Some(_) = join_set.join_next().await {} });
+                .block_on(async { while (join_set.join_next().await).is_some() {} });
         }
     }
 
@@ -1398,10 +1398,8 @@ impl ReplicationWorker {
         let f = async move {
             match fut.await {
                 Ok(_) => {
-                    info!(
-                        "region heartbeat response handler exit";
-                        "store" => merged_store_id,
-                    );
+                    info!("region heartbeat response handler exit";
+                        "store" => merged_store_id, "keyspace" => keyspace_id);
                 }
                 Err(e) => panic!("unexpected error: {:?}", e),
             }
