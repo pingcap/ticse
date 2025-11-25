@@ -65,8 +65,11 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     let schema = create_fts_schema(table_id, vec![fts_index], false);
     let schema_file = create_schema_file(vec![schema.clone()])?;
 
-    // Create test columnar files using build_table
-    let (col_file1, _) = build_table(1, &schema, 0, 3, 1000);
+    // Create test columnar files using build_table. Use a larger range to avoid
+    // the rare case where randomly generated rows are all NULL/deleted and the
+    // FTS index ends up empty (see rng usage in
+    // columnar::reader::tests::new_ref_row).
+    let (col_file1, _) = build_table(1, &schema, 0, 10, 1000);
     let columnar_file = ColumnarFile::open(col_file1, None, ColumnarMetaCache::default())?;
 
     // Convert to FTS L0
@@ -117,7 +120,8 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     let mut results = Vec::new();
 
     // Test searching for "abc" - should find documents containing the pattern from
-    // build_table
+    // build_table. The larger row range above makes it extremely unlikely to have
+    // an all-NULL/deleted dataset.
     let query = make_unscored_query(&PlainFtsQueryInfo {
         query: "abc".to_string(),
         ..Default::default()
@@ -341,7 +345,9 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
     let schema_file = create_schema_file(vec![schema.clone()])?;
 
     // Create columnar file
-    let (col_file, _) = build_table(1, &schema, 0, 3, 1000);
+    // Use a larger data range to ensure some non-null, non-deleted rows exist
+    // deterministically for the FTS index.
+    let (col_file, _) = build_table(1, &schema, 0, 10, 1000);
     let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
 
     // Convert to FTS L0

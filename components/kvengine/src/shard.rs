@@ -374,6 +374,9 @@ impl Shard {
             for l1_file in snap.get_fts_l1_files() {
                 ids.insert(l1_file.id, FileMeta::from_fts_l1_file(l1_file));
             }
+            for l2_file in snap.get_fts_l2_files() {
+                ids.insert(l2_file.id, FileMeta::from_fts_l2_file(l2_file));
+            }
         }
         ids
     }
@@ -899,7 +902,7 @@ impl Shard {
     }
 
     #[cfg(feature = "testexport")]
-    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 2] {
+    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 3] {
         let data = self.get_data();
         data.fts_levels.get_all_file_ids()
     }

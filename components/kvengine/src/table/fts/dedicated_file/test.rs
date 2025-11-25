@@ -1,14 +1,16 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, io::Cursor, sync::Arc};
+use std::{io::Cursor, path::Path, sync::Arc};
 
 use anyhow::Result;
+use tantivy::Directory;
 use tikv_util::codec::number::NumberEncoder;
 
 use super::*;
 use crate::{
     ia::manager::tests::IaFileTester,
     table::{
+        file::File,
         fts::{
             iter::{CommonPk, IntPk, PkReader},
             CacheType, HBlockCacheKey,
@@ -29,7 +31,7 @@ impl DedicatedFile<(), ()> {
                 crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
             )
             .await;
-        let file = Arc::new(ia_file);
+        let file: Arc<dyn File> = Arc::new(ia_file);
         let cache = HBlockCache::new(CacheType::None, 0);
         Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after
@@ -45,12 +47,30 @@ impl DedicatedFile<(), ()> {
                 crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
             )
             .await;
-        let file = Arc::new(ia_file);
+        let file: Arc<dyn File> = Arc::new(ia_file);
         let cache = HBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
         Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after
         // packed_file
     }
+}
+
+pub fn dummy_tantivy_dir() -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
+    let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
+    let files = [
+        ("meta.json", b"{}" as &[u8]),
+        (".managed.json", b"{}"),
+        ("seg_1.term", b"term"),
+        ("seg_1.idx", b"idx"),
+        ("seg_1.pos", b"pos"),
+        ("seg_1.store", b"store"),
+        ("seg_1.fast", b"fast"),
+        ("seg_1.fieldnorm", b"fieldnorm"),
+    ];
+    for (name, data) in files {
+        dir.atomic_write(Path::new(name), data).unwrap();
+    }
+    dir
 }
 
 #[tokio::test]
@@ -71,8 +91,7 @@ async fn test_finish_handle_block() -> Result<()> {
         builder.add_pk(i, 1000, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -166,8 +185,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
         builder.add_pk(100, 50 - i as u64, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -198,8 +216,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
         builder.add_pk(handle.as_bytes(), 50 - i as u64, false)?; // version=100, delete_mark=false
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -231,8 +248,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         builder.add_pk(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
@@ -295,8 +311,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         builder.add_pk(i, 10000 - i as u64, i % 50 == 0)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Test Case 1: Handle Block Corruption
     {
@@ -383,8 +398,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         builder.add_pk(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -460,8 +474,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         builder.add_pk(pk_str.as_bytes(), 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
@@ -521,8 +534,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder.add_pk(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let tester = IaFileTester::default();
     let ia_file = tester
@@ -568,8 +580,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         builder2.add_pk(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder2.finish(tantivy_files)?;
+    let _summary = builder2.finish(&dummy_tantivy_dir())?;
 
     let ia_file = tester
         .new_ia_file(

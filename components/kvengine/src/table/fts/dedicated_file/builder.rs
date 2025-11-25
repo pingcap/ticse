@@ -1,13 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    convert::TryFrom,
-    io::Write,
-};
+use std::{collections::HashSet, convert::TryFrom, io::Write};
 
 use anyhow::{anyhow, bail, Result};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
@@ -32,6 +28,7 @@ use crate::{
 compile_error!("DedicatedFile builder can't be compiled on a big-endian platform.");
 
 /// Options for building a `DedicatedFile`.
+#[derive(Clone, Copy)]
 pub struct DedicatedFileBuilderOptions {
     /// Target size for Handle Blocks. Blocks may be larger if a single primary
     /// key's data causes the block to exceed this size. Default is 1 MiB.
@@ -138,6 +135,17 @@ pub struct DedicatedFileBuilder<W: Write, Pk: PkType> {
     _marker: std::marker::PhantomData<Pk>,
 }
 
+/// Summary describing the DedicatedFile produced by a builder.
+#[derive(Clone, Debug)]
+pub struct DedicatedFileBuildSummary {
+    /// Total bytes written to the underlying writer (including footer).
+    pub written_bytes: u64,
+    /// Offset of the metadata section within the file.
+    pub meta_offset: u32,
+    /// Property block generated for the dedicated file.
+    pub props: ftspb::DedFilePropBlock,
+}
+
 impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
     /// Create a new `DedicatedFileBuilder`.
     pub fn new(
@@ -157,6 +165,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         let mut props = ftspb::DedFilePropBlock::new();
         props.set_is_int_handle(Pk::IS_INT);
         props.set_lp_key(lp_key.to_vec());
+        props.set_table_id(table_id);
 
         Ok(Self {
             writer,
@@ -257,8 +266,20 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             .pk_count
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
+        self.props.pk_total = self
+            .props
+            .pk_total
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Too many PK versions in DedicatedFile"))?;
 
         let is_new_pk = block.pk_count == 1 || pk_encoded != block.last_pk_encoded.as_slice();
+        if is_new_pk && !is_delete {
+            self.props.pk_live_unique = self
+                .props
+                .pk_live_unique
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Too many live PKs in DedicatedFile"))?;
+        }
         let should_flush = is_new_pk && block.current_size >= self.options.handle_block_size;
 
         self.pk_hashes.insert(farmhash::fingerprint64(pk_encoded));
@@ -350,8 +371,11 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
     }
 
     /// Complete the build process, writing all remaining buffered data,
-    /// metadata blocks, and footer. Returns the total file size.
-    pub fn finish(mut self, tantivy_files: BTreeMap<String, Vec<u8>>) -> Result<u64> {
+    /// metadata blocks, and footer. Returns the build summary.
+    pub fn finish<D: tantivy::Directory + Clone>(
+        mut self,
+        tantivy_files: &clara_fts::TrackedDirectory<D>,
+    ) -> Result<DedicatedFileBuildSummary> {
         // Check if there's at least one PK
         if self.pk_hashes.is_empty() {
             bail!("At least one primary key is required to build DedicatedFile");
@@ -365,51 +389,41 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         self.iblock.hblock_offsets.push(self.offset);
 
         // --- Write Data Block (containing all Tantivy files) ---
-        let mut tantivy_props = ftspb::DedFileTFiles::new();
         let data_block_start_offset = self.offset;
 
         // Set data block offset in footer
         self.footer.data_block_offset = data_block_start_offset;
 
-        // Ensure files are written in fixed order for reading
-        let file_order = [
-            "json0", // meta.json
-            "json1", // .managed.json
-            "term",
-            "idx",
-            "pos",
-            "store",
-            "fast",
-            "fieldnorm",
-        ];
-        for name in file_order {
-            if let Some(data) = tantivy_files.get(name) {
-                let mut range = ftspb::DedFileTFileRange::new();
-                range.set_offset(self.offset - data_block_start_offset);
-                range.set_size(data.len() as u64);
-
-                match name {
-                    "json0" => tantivy_props.set_meta(range),
-                    "json1" => tantivy_props.set_managed(range),
-                    "term" => tantivy_props.set_term(range),
-                    "idx" => tantivy_props.set_idx(range),
-                    "pos" => tantivy_props.set_pos(range),
-                    "store" => tantivy_props.set_store(range),
-                    "fast" => tantivy_props.set_fast(range),
-                    "fieldnorm" => tantivy_props.set_fieldnorm(range),
-                    _ => bail!("match not exist file in tantivy meta files"),
-                }
-
-                self.writer.write_all(data)?;
-                self.offset += data.len() as u64;
-
-                // Align each file for mmap safety
-                let padding = [0u8; 8];
-                let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
-                self.writer.write_all(&padding[..pad_len])?;
-                self.offset += pad_len as u64;
+        let mut write_sub_file = |b: Bytes| -> Result<ftspb::DedFileTFileRange> {
+            if b.is_empty() {
+                return Ok(ftspb::DedFileTFileRange::new());
             }
-        }
+
+            let mut range = ftspb::DedFileTFileRange::new();
+            range.set_offset(self.offset - data_block_start_offset);
+            range.set_size(b.len() as u64);
+
+            self.writer.write_all(&b)?;
+            self.offset += b.len() as u64;
+
+            let padding = [0u8; 8];
+            let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
+            self.writer.write_all(&padding[..pad_len])?;
+            self.offset += pad_len as u64;
+
+            Ok(range)
+        };
+
+        let tantivy_files = super::BytesDirRO::from_directory(tantivy_files)?;
+        let mut tantivy_props = ftspb::DedFileTFiles::new();
+        tantivy_props.set_meta(write_sub_file(tantivy_files.meta_json)?);
+        tantivy_props.set_managed(write_sub_file(tantivy_files.managed_json)?);
+        tantivy_props.set_term(write_sub_file(tantivy_files.term)?);
+        tantivy_props.set_idx(write_sub_file(tantivy_files.idx)?);
+        tantivy_props.set_pos(write_sub_file(tantivy_files.pos)?);
+        tantivy_props.set_store(write_sub_file(tantivy_files.store)?);
+        tantivy_props.set_fast(write_sub_file(tantivy_files.fast)?);
+        tantivy_props.set_fieldnorm(write_sub_file(tantivy_files.fieldnorm)?);
         self.props.set_tantivy_files(tantivy_props);
 
         // --- Write metadata blocks ---
@@ -463,7 +477,11 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         let n = self.footer.marshal(&mut self.writer)?;
         self.offset += n as u64;
 
-        Ok(self.offset)
+        Ok(DedicatedFileBuildSummary {
+            written_bytes: self.offset,
+            meta_offset: self.footer.metadata_offset() as u32,
+            props: std::mem::take(&mut self.props),
+        })
     }
 
     /// Append zero padding to buffer to meet alignment requirements.
@@ -515,7 +533,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::table::ChecksumType;
+    use crate::table::{fts::dedicated_file::test::dummy_tantivy_dir, ChecksumType};
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
@@ -674,8 +692,9 @@ mod tests {
         let builder = create_int_builder();
 
         // Trying to finish build without adding any PKs should fail
-        let tantivy_files = BTreeMap::new();
-        let result = builder.finish(tantivy_files);
+        let result = builder.finish(&clara_fts::TrackedDirectory::wrap(
+            tantivy::directory::RamDirectory::default(),
+        ));
         assert!(result.is_err());
         assert!(
             result
@@ -705,5 +724,24 @@ mod tests {
                     .contains("Logical partition key cannot be empty")
             );
         }
+    }
+
+    #[test]
+    fn test_dedicated_file_pk_stats() -> Result<()> {
+        let lp_key = b"lp";
+        let writer = Vec::new();
+        let options = DedicatedFileBuilderOptions::default();
+        let mut builder: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(writer, options, 1, lp_key)?;
+
+        builder.add_pk(1, 10, false)?;
+        builder.add_pk(1, 9, true)?;
+        builder.add_pk(2, 8, true)?;
+        builder.add_pk(3, 7, false)?;
+
+        let summary = builder.finish(&dummy_tantivy_dir())?;
+        assert_eq!(summary.props.pk_total, 4);
+        assert_eq!(summary.props.pk_live_unique, 2);
+        Ok(())
     }
 }
