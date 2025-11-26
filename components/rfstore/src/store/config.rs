@@ -21,6 +21,10 @@ use tikv_util::{
 };
 use time::Duration as TimeDuration;
 
+/// Maximum count of poller for FSMs per tick, derived from OP-TiKV, which
+/// listens `store-max-batch-size` FSMs per tick by default.
+const MAX_POLLER_LIMIT: usize = 10240;
+
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -776,10 +780,13 @@ impl Config {
                 limit
             ));
         }
+
+        let max_batch_size = MAX_POLLER_LIMIT * self.messages_per_tick;
         if let Some(size) = self.apply_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
+            if size == 0 || size > max_batch_size {
                 return Err(box_err!(
-                    "apply-max-batch-size should be greater than 0 and less than or equal to 10240"
+                    "apply-max-batch-size should be greater than 0 and less than or equal to {}",
+                    max_batch_size
                 ));
             }
         } else {
@@ -796,9 +803,10 @@ impl Config {
             self.store_batch_system.low_priority_pool_size = 0;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
+            if size == 0 || size > max_batch_size {
                 return Err(box_err!(
-                    "store-max-batch-size should be greater than 0 and less than or equal to 10240"
+                    "store-max-batch-size should be greater than 0 and less than or equal to {}",
+                    max_batch_size
                 ));
             }
         } else if self.hibernate_regions {
