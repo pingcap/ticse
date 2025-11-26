@@ -935,6 +935,6 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         }
         let start_offset = self.0.unsafe_pk_common_offsets[idx] as usize;
         let end_offset = self.0.unsafe_pk_common_offsets[idx + 1] as usize;
-        return self.0.pk_data.slice(start_offset..end_offset);
+        self.0.pk_data.slice(start_offset..end_offset)
     }
 }

@@ -940,11 +940,11 @@ fn test_fts_l0_and_l1_read() {
 
     let [l0_files, l1_files, _] = collect_fts_files(&kvengine);
     assert!(
-        l1_files.len() >= 1,
+        !l1_files.is_empty(),
         "expected at least one L1 file containing SCORE_SAMPLE_DOCS[0..5]"
     );
     assert!(
-        l0_files.len() >= 1,
+        !l0_files.is_empty(),
         "expected at least one L0 file containing SCORE_SAMPLE_DOCS[5..10]"
     );
 
@@ -1176,11 +1176,11 @@ fn test_fts_l0_and_l2_read() {
 
     let [l0_files, _, l2_files] = collect_fts_files(&kvengine);
     assert!(
-        l2_files.len() >= 1,
+        !l2_files.is_empty(),
         "expected at least one L2 file containing SCORE_SAMPLE_DOCS[0..5]"
     );
     assert!(
-        l0_files.len() >= 1,
+        !l0_files.is_empty(),
         "expected at least one L0 file containing SCORE_SAMPLE_DOCS[5..10]"
     );
 

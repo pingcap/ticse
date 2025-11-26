@@ -254,7 +254,7 @@ pub(crate) async fn build_tasks(levels: &FtsLevels, lp_key: &[u8]) -> Result<Fts
 }
 
 pub(crate) async fn run_tasks(tasks: Vec<FtsSearchTask>, ctx: &SearchCtx) -> Result<Vec<FtsItem>> {
-    if tasks.len() == 0 {
+    if tasks.is_empty() {
         return Ok(Vec::new());
     }
     let mut futs = FuturesUnordered::new();

@@ -965,6 +965,6 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         }
         let start_offset = self.unsafe_pk_common_offsets[i] as usize;
         let end_offset = self.unsafe_pk_common_offsets[i + 1] as usize;
-        return self.pk_data.slice(start_offset..end_offset);
+        self.pk_data.slice(start_offset..end_offset)
     }
 }

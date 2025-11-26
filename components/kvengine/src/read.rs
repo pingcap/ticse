@@ -1655,15 +1655,21 @@ impl SnapAccessCore {
             Box::new(ColumnarMergeReader::new(schema.clone(), fts_reader));
         let mvcc_reader = ColumnarMvccReader::new(merged_reader2, &schema, read_ts);
 
-        let other_col_reader = FtsOtherColumnReader::new(
-            Box::new(mvcc_reader),
-            schema.clone(),
-            fts_query.clone(),
-            fts_levels.clone(),
-            col_levels.clone(),
-            self.encryption_key.clone(),
-            !has_fts_index_file,
-        )?;
+        let fts_other_schema = FtsOtherColumnReader::generate_raw_data_schema(&schema, &fts_query)?;
+        let raw_data_reader = if fts_other_schema.is_some() {
+            FtsOtherColumnReader::build_raw_data_reader(
+                &fts_other_schema.unwrap(),
+                fts_levels.clone(),
+                col_levels.clone(),
+                self.encryption_key.clone(),
+            )?
+        } else {
+            // No additional columns to read from columnar storage
+            None
+        };
+
+        let other_col_reader =
+            FtsOtherColumnReader::new(Box::new(mvcc_reader), raw_data_reader, !has_fts_index_file)?;
 
         Ok(Some(other_col_reader))
     }

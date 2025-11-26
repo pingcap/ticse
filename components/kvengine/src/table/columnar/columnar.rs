@@ -1649,20 +1649,20 @@ pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8
 }
 
 #[derive(Clone, Default)]
-pub struct ColumnarLevel {
-    pub level: usize,
-    pub files: Vec<ColumnarFile>,
+pub(crate) struct ColumnarLevel {
+    pub(crate) level: usize,
+    pub(crate) files: Vec<ColumnarFile>,
 }
 
 impl ColumnarLevel {
-    pub fn new(level: usize) -> Self {
+    pub(crate) fn new(level: usize) -> Self {
         Self {
             level,
             files: vec![],
         }
     }
 
-    pub fn sort(&mut self) {
+    pub(crate) fn sort(&mut self) {
         if self.level < 2 {
             self.files.sort_by(|a, b| {
                 let a_snap_version = a.get_snap_version().unwrap();
@@ -1677,14 +1677,14 @@ impl ColumnarLevel {
 }
 
 #[derive(Clone)]
-pub struct ColumnarLevels {
-    pub unconverted_l0s: Vec<L0Table>,
-    pub levels: Vec<ColumnarLevel>,
-    pub l2_snap_version: SnapVersion,
+pub(crate) struct ColumnarLevels {
+    pub(crate) unconverted_l0s: Vec<L0Table>,
+    pub(crate) levels: Vec<ColumnarLevel>,
+    pub(crate) l2_snap_version: SnapVersion,
 }
 
 impl ColumnarLevels {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             unconverted_l0s: vec![],
             levels: vec![
@@ -1696,15 +1696,15 @@ impl ColumnarLevels {
         }
     }
 
-    pub fn sort(&mut self) {
+    pub(crate) fn sort(&mut self) {
         self.levels.iter_mut().for_each(|l| l.sort());
     }
 
-    pub fn add_file(&mut self, level: usize, file: ColumnarFile) {
+    pub(crate) fn add_file(&mut self, level: usize, file: ColumnarFile) {
         self.levels[level].files.push(file);
     }
 
-    pub fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
+    pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
         self.levels.iter_mut().for_each(|l| l.files.retain(&f));
     }
 }

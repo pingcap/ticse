@@ -66,7 +66,7 @@ impl FtsIndexReader {
             .columns
             .iter()
             .position(|c| c.get_column_id() == VIRTUAL_SCORE_COLUMN_ID)
-            .or_else(|| None);
+            .or(None);
 
         Ok(Self {
             idx: 0,
@@ -412,11 +412,7 @@ impl FtsOtherColumnReader {
     /// columnar tables.
     pub fn new(
         inner_reader: Box<dyn ColumnarFilterReader>,
-        schema: Schema,
-        fts_query_info: Arc<FtsQueryInfo>,
-        fts_levels: Arc<FtsLevels>,
-        col_levels: Arc<ColumnarLevels>,
-        encryption_key: Option<EncryptionKey>,
+        raw_data_reader: Option<Box<dyn ColumnarReader>>,
         pass_through: bool,
     ) -> Result<Self> {
         // if pass_through is true, that means no index file need to be read, and do not
@@ -428,20 +424,6 @@ impl FtsOtherColumnReader {
                 pass_through,
             });
         }
-
-        let raw_data_schema = Self::generate_raw_data_schema(&schema, &fts_query_info)?;
-
-        let raw_data_reader = if raw_data_schema.is_none() {
-            // No additional columns to read from columnar storage
-            None
-        } else {
-            Self::build_raw_data_reader(
-                &raw_data_schema.unwrap(),
-                fts_levels.clone(),
-                col_levels.clone(),
-                encryption_key,
-            )?
-        };
 
         Ok(Self {
             inner_reader,
@@ -486,7 +468,7 @@ impl FtsOtherColumnReader {
             .to_schema_buf()
             .retain_columns(|col| col.get_column_id() != VIRTUAL_SCORE_COLUMN_ID);
 
-        if inner_schema_buf.columns.len() == 0 {
+        if inner_schema_buf.columns.is_empty() {
             return Ok(None);
         }
         Ok(Some(inner_schema_buf.into()))
@@ -494,7 +476,7 @@ impl FtsOtherColumnReader {
 
     /// Assemble readers over columnar levels up to the FTS L0 watermark to
     /// fetch base columns.
-    pub fn build_raw_data_reader(
+    pub(crate) fn build_raw_data_reader(
         schema: &Schema,
         fts_levels: Arc<FtsLevels>,
         col_levels: Arc<ColumnarLevels>,
