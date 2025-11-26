@@ -1253,7 +1253,7 @@ impl<'a> PeerMsgHandler<'a> {
         // we will call the callback with timeout error.
     }
 
-    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, cb: Callback) {
+    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, mut cb: Callback) {
         // This is a ingest sst request, we need to redirect to worker thread and
         // convert it to cloud engine format.
         let importer = self.ctx.global.importer.clone();
@@ -1273,7 +1273,9 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut custom_builder = CustomBuilder::new();
                     custom_builder.set_change_set(&cs);
                     cmd.set_custom_request(custom_builder.build());
-                    router.send_command(cmd, cb);
+                    router.send_command(cmd, Callback::None);
+                    // delete ingest sst when convert finished
+                    cb.invoke_proposed();
                 }
                 Err(e) => {
                     cb.invoke_with_response(new_error(e));
