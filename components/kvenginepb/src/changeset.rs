@@ -11720,6 +11720,7 @@ pub struct FtsL2Info {
     pub meta_offset: u32,
     pub lp_key: ::std::vec::Vec<u8>,
     pub table_id: i64,
+    pub index_id: i64,
     pub is_int_handle: bool,
     pub smallest: ::std::vec::Vec<u8>,
     pub largest: ::std::vec::Vec<u8>,
@@ -11808,6 +11809,21 @@ impl FtsL2Info {
     // Param is passed by value, moved
     pub fn set_table_id(&mut self, v: i64) {
         self.table_id = v;
+    }
+
+    // int64 index_id = 5;
+
+
+    pub fn get_index_id(&self) -> i64 {
+        self.index_id
+    }
+    pub fn clear_index_id(&mut self) {
+        self.index_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_index_id(&mut self, v: i64) {
+        self.index_id = v;
     }
 
     // bool is_int_handle = 10;
@@ -11911,6 +11927,13 @@ impl ::protobuf::Message for FtsL2Info {
                     let tmp = is.read_int64()?;
                     self.table_id = tmp;
                 },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.index_id = tmp;
+                },
                 10 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
@@ -11948,6 +11971,9 @@ impl ::protobuf::Message for FtsL2Info {
         if self.table_id != 0 {
             my_size += ::protobuf::rt::value_size(4, self.table_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.index_id != 0 {
+            my_size += ::protobuf::rt::value_size(5, self.index_id, ::protobuf::wire_format::WireTypeVarint);
+        }
         if self.is_int_handle != false {
             my_size += 2;
         }
@@ -11974,6 +12000,9 @@ impl ::protobuf::Message for FtsL2Info {
         }
         if self.table_id != 0 {
             os.write_int64(4, self.table_id)?;
+        }
+        if self.index_id != 0 {
+            os.write_int64(5, self.index_id)?;
         }
         if self.is_int_handle != false {
             os.write_bool(10, self.is_int_handle)?;
@@ -12046,6 +12075,11 @@ impl ::protobuf::Message for FtsL2Info {
                     |m: &FtsL2Info| { &m.table_id },
                     |m: &mut FtsL2Info| { &mut m.table_id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "index_id",
+                    |m: &FtsL2Info| { &m.index_id },
+                    |m: &mut FtsL2Info| { &mut m.index_id },
+                ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
                     "is_int_handle",
                     |m: &FtsL2Info| { &m.is_int_handle },
@@ -12087,6 +12121,7 @@ impl ::protobuf::Clear for FtsL2Info {
         self.meta_offset = 0;
         self.lp_key.clear();
         self.table_id = 0;
+        self.index_id = 0;
         self.is_int_handle = false;
         self.smallest.clear();
         self.largest.clear();
@@ -12103,6 +12138,7 @@ impl ::protobuf::PbPrint for FtsL2Info {
         ::protobuf::PbPrint::fmt(&self.meta_offset, "meta_offset", buf);
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", buf);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", buf);
         ::protobuf::PbPrint::fmt(&self.largest, "largest", buf);
@@ -12120,6 +12156,7 @@ impl ::std::fmt::Debug for FtsL2Info {
         ::protobuf::PbPrint::fmt(&self.meta_offset, "meta_offset", &mut s);
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", &mut s);
         ::protobuf::PbPrint::fmt(&self.largest, "largest", &mut s);
@@ -12963,20 +13000,21 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\
     \x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0fsmallest_lp_key\
     \x18\x05\x20\x01(\x0cB\0\x12\x18\n\x0elargest_lp_key\x18\x06\x20\x01(\
-    \x0cB\0:\0\"\x98\x01\n\tFtsL2Info\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\
+    \x0cB\0:\0\"\xac\x01\n\tFtsL2Info\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\
     \0\x12\x15\n\x0bmeta_offset\x18\x02\x20\x01(\rB\0\x12\x10\n\x06lp_key\
     \x18\x03\x20\x01(\x0cB\0\x12\x12\n\x08table_id\x18\x04\x20\x01(\x03B\0\
-    \x12\x17\n\ris_int_handle\x18\n\x20\x01(\x08B\0\x12\x12\n\x08smallest\
-    \x18\x0b\x20\x01(\x0cB\0\x12\x11\n\x07largest\x18\x0c\x20\x01(\x0cB\0:\0\
-    \"\xb8\x02\n\tFtsUpdate\x12\x1a\n\x10set_snap_version\x18\x01\x20\x01(\
-    \x04B\0\x125\n\x13add_tracked_indexes\x18\x02\x20\x03(\x0b2\x16.enginepb\
-    .TableIndexIdB\0\x12+\n\x0cl0_add_files\x18\x03\x20\x03(\x0b2\x13.engine\
-    pb.FtsL0InfoB\0\x12\x19\n\x0fl0_remove_files\x18\x04\x20\x03(\x04B\0\x12\
-    +\n\x0cl1_add_files\x18\x05\x20\x03(\x0b2\x13.enginepb.FtsL1InfoB\0\x12\
-    \x19\n\x0fl1_remove_files\x18\x06\x20\x03(\x04B\0\x12+\n\x0cl2_add_files\
-    \x18\x07\x20\x03(\x0b2\x13.enginepb.FtsL2InfoB\0\x12\x19\n\x0fl2_remove_\
-    files\x18\x08\x20\x03(\x04B\0:\0\",\n\rClearColumnar\x12\x19\n\x0frestor\
-    e_version\x18\x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    \x12\x12\n\x08index_id\x18\x05\x20\x01(\x03B\0\x12\x17\n\ris_int_handle\
+    \x18\n\x20\x01(\x08B\0\x12\x12\n\x08smallest\x18\x0b\x20\x01(\x0cB\0\x12\
+    \x11\n\x07largest\x18\x0c\x20\x01(\x0cB\0:\0\"\xb8\x02\n\tFtsUpdate\x12\
+    \x1a\n\x10set_snap_version\x18\x01\x20\x01(\x04B\0\x125\n\x13add_tracked\
+    _indexes\x18\x02\x20\x03(\x0b2\x16.enginepb.TableIndexIdB\0\x12+\n\x0cl0\
+    _add_files\x18\x03\x20\x03(\x0b2\x13.enginepb.FtsL0InfoB\0\x12\x19\n\x0f\
+    l0_remove_files\x18\x04\x20\x03(\x04B\0\x12+\n\x0cl1_add_files\x18\x05\
+    \x20\x03(\x0b2\x13.enginepb.FtsL1InfoB\0\x12\x19\n\x0fl1_remove_files\
+    \x18\x06\x20\x03(\x04B\0\x12+\n\x0cl2_add_files\x18\x07\x20\x03(\x0b2\
+    \x13.enginepb.FtsL2InfoB\0\x12\x19\n\x0fl2_remove_files\x18\x08\x20\x03(\
+    \x04B\0:\0\",\n\rClearColumnar\x12\x19\n\x0frestore_version\x18\x01\x20\
+    \x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
