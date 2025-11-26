@@ -2,8 +2,10 @@ name: CD
 
 on:
   push:
-    branches:
-      - cloud-engine
+    tags:
+      - 'v*'
+  schedule:
+    - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
       update_daily_run_image:
@@ -14,6 +16,10 @@ on:
         description: "daily-run image tag"
         type: string
         default: "v8.5.3"
+
+concurrency:
+  group: cd-${{ github.sha }}
+  cancel-in-progress: true
 
 jobs:
   build-arm64:
@@ -32,7 +38,7 @@ jobs:
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
       - name: Build Image Harbor
-        uses: docker/build-push-action@v2
+        uses: docker/build-push-action@v6
         with:
           platforms: "linux/arm64"
           push: true
@@ -48,8 +54,6 @@ jobs:
     name: Build AMD64 Image
     runs-on: [amd64, cd]
     timeout-minutes: 120
-    outputs:
-      image: tikv-cse:${{ github.sha }}-amd64
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -62,7 +66,7 @@ jobs:
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
       - name: Build Image Harbor
-        uses: docker/build-push-action@v2
+        uses: docker/build-push-action@v6
         with:
           platforms: "linux/amd64"
           push: true
@@ -71,6 +75,7 @@ jobs:
           build-args: |
             GIT_HASH=${{ github.sha }}
             GIT_BRANCH=${{ github.ref }}
+            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
           tags: |
             hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-amd64
   multi-arch:
