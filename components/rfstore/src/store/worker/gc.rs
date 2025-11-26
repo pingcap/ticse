@@ -311,9 +311,7 @@ impl GcRunner {
                 schema_file_ids,
                 vec_idx_file_ids,
             ) {
-                Ok(count) => {
-                    pending_gc_file_count += count;
-                }
+                Ok(deleted) => pending_gc_file_count += i64::from(deleted),
                 Err(kvengine::Error::Io { err, ctx, .. })
                     if err.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -336,10 +334,9 @@ impl GcRunner {
 
     /// Process a normal file (non-txn file) for GC.
     ///
-    /// Returns the number of files deleted (0 or 1).
-    /// Returns Ok(0) if the file should not be deleted (e.g., still referenced,
-    /// in blacklist, or not old enough).
-    /// Returns Ok(1) if the file was successfully deleted.
+    /// Returns Ok(false) if the file should not be deleted (e.g., still
+    /// referenced, in blacklist, or not old enough).
+    /// Returns Ok(true) if the file was successfully deleted.
     /// Propagates errors for non-NotFound IO errors.
     fn process_normal_file(
         &self,
@@ -351,87 +348,101 @@ impl GcRunner {
         col_file_ids: &HashSet<u64>,
         schema_file_ids: &HashSet<u64>,
         vec_idx_file_ids: &HashSet<u64>,
-    ) -> kvengine::Result<i64> {
+    ) -> kvengine::Result<bool> {
         if path_str.ends_with(TEMP_FILE_SUFFIX) {
             fail_point!("before_gc_check_tmp_metadata");
 
             let meta = fs::metadata(path).with_ctx(|| format!("gc.tmp.metadata: {path_str}"))?;
             if !self.is_old_file(meta) {
-                return Ok(0);
+                return Ok(false);
             }
 
             fail_point!("before_gc_remove_tmp_file");
             Self::remove_file(store_id, path, LocalFileType::Temp)
                 .with_ctx(|| format!("gc.tmp.remove_file: {path_str}"))?;
-            return Ok(1);
+            return Ok(true);
         } else if path_str.ends_with(SST_FILE_SUFFIX) {
-            let id = sstable::parse_file_id(path)?;
-            if sst_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let _guard = self.kv.lock_file(id);
-            if blacklist_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let meta = fs::metadata(path).table_ctx(id, "gc.sst.metadata")?;
-            if !self.is_old_file(meta) {
-                return Ok(0);
-            }
-            Self::remove_file(store_id, path, LocalFileType::Sst)
-                .table_ctx(id, "gc.sst.remove_file")?;
-            return Ok(1);
+            return self.process_local_file_with_id(
+                path,
+                store_id,
+                sst_file_ids,
+                blacklist_file_ids,
+                |p| {
+                    sstable::parse_file_id(p).map_err(|e| {
+                        kvengine::Error::Other(format!("gc.sst.parse_file_id: {e}").into())
+                    })
+                },
+                LocalFileType::Sst,
+                "gc.sst.metadata",
+                "gc.sst.remove_file",
+            );
         } else if path_str.ends_with(COLUMNAR_FILE_SUFFIX) {
-            let id = Self::parse_file_id(path, COLUMNAR_FILE_SUFFIX.len())?;
-            if col_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let _guard = self.kv.lock_file(id);
-            if blacklist_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let meta = fs::metadata(path).table_ctx(id, "gc.col.metadata")?;
-            if !self.is_old_file(meta) {
-                return Ok(0);
-            }
-            Self::remove_file(store_id, path, LocalFileType::Col)
-                .table_ctx(id, "gc.col.remove_file")?;
-            return Ok(1);
+            return self.process_local_file_with_id(
+                path,
+                store_id,
+                col_file_ids,
+                blacklist_file_ids,
+                |p| Self::parse_file_id(p, COLUMNAR_FILE_SUFFIX.len()),
+                LocalFileType::Col,
+                "gc.col.metadata",
+                "gc.col.remove_file",
+            );
         } else if path_str.ends_with(SCHEMA_FILE_SUFFIX) {
-            let id = Self::parse_file_id(path, SCHEMA_FILE_SUFFIX.len())?;
-            if schema_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let _guard = self.kv.lock_file(id);
-            if blacklist_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let meta = fs::metadata(path).table_ctx(id, "gc.schema.metadata")?;
-            if !self.is_old_file(meta) {
-                return Ok(0);
-            }
-            Self::remove_file(store_id, path, LocalFileType::Schema)
-                .table_ctx(id, "gc.schema.remove_file")?;
-            return Ok(1);
+            return self.process_local_file_with_id(
+                path,
+                store_id,
+                schema_file_ids,
+                blacklist_file_ids,
+                |p| Self::parse_file_id(p, SCHEMA_FILE_SUFFIX.len()),
+                LocalFileType::Schema,
+                "gc.schema.metadata",
+                "gc.schema.remove_file",
+            );
         } else if path_str.ends_with(VECTOR_INDEX_FILE_SUFFIX) {
-            let id = Self::parse_file_id(path, VECTOR_INDEX_FILE_SUFFIX.len())?;
-            if vec_idx_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let _guard = self.kv.lock_file(id);
-            if blacklist_file_ids.contains(&id) {
-                return Ok(0);
-            }
-            let meta = fs::metadata(path).table_ctx(id, "gc.vec.metadata")?;
-            if !self.is_old_file(meta) {
-                return Ok(0);
-            }
-            Self::remove_file(store_id, path, LocalFileType::VecIdx)
-                .table_ctx(id, "gc.vec.remove_file")?;
-            return Ok(1);
+            return self.process_local_file_with_id(
+                path,
+                store_id,
+                vec_idx_file_ids,
+                blacklist_file_ids,
+                |p| Self::parse_file_id(p, VECTOR_INDEX_FILE_SUFFIX.len()),
+                LocalFileType::VecIdx,
+                "gc.vec.metadata",
+                "gc.vec.remove_file",
+            );
         } else if !path_str.ends_with(LOCK_FILE_SUFFIX) {
             warn!("unexpected file {:?}", path);
         }
-        Ok(0)
+        Ok(false)
+    }
+
+    fn process_local_file_with_id<F>(
+        &self,
+        path: &Path,
+        store_id: u64,
+        file_ids: &HashSet<u64>,
+        blacklist_file_ids: &HashSet<u64>,
+        parse_id: F,
+        file_type: LocalFileType,
+        metadata_ctx: &'static str,
+        remove_ctx: &'static str,
+    ) -> kvengine::Result<bool>
+    where
+        F: Fn(&Path) -> kvengine::Result<u64>,
+    {
+        let id = parse_id(path)?;
+        if file_ids.contains(&id) {
+            return Ok(false);
+        }
+        let _guard = self.kv.lock_file(id);
+        if blacklist_file_ids.contains(&id) {
+            return Ok(false);
+        }
+        let meta = fs::metadata(path).table_ctx(id, metadata_ctx)?;
+        if !self.is_old_file(meta) {
+            return Ok(false);
+        }
+        Self::remove_file(store_id, path, file_type).table_ctx(id, remove_ctx)?;
+        Ok(true)
     }
 
     fn remove_file(store_id: u64, file: &Path, file_type: LocalFileType) -> std::io::Result<()> {
@@ -534,9 +545,7 @@ impl GcRunner {
                 blacklist_file_ids,
                 &txn_chunk_manager,
             ) {
-                Ok(count) => {
-                    pending_gc_file_count += count;
-                }
+                Ok(deleted) => pending_gc_file_count += i64::from(deleted),
                 Err(kvengine::Error::Io { err, ctx, .. })
                     if err.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -559,10 +568,9 @@ impl GcRunner {
 
     /// Process a txn file for GC.
     ///
-    /// Returns the number of files deleted (0 or 1).
-    /// Returns Ok(0) if the file should not be deleted (e.g., still referenced,
-    /// in blacklist, or not old enough).
-    /// Returns Ok(1) if the file was successfully deleted.
+    /// Returns Ok(false) if the file should not be deleted (e.g., still
+    /// referenced, in blacklist, or not old enough).
+    /// Returns Ok(true) if the file was successfully deleted.
     /// Propagates errors for non-NotFound IO errors.
     fn process_txn_file(
         &self,
@@ -571,7 +579,7 @@ impl GcRunner {
         kv_txn_chunk_ids: &HashSet<u64>,
         blacklist_file_ids: &HashSet<u64>,
         txn_chunk_manager: &kvengine::txn_chunk_manager::TxnChunkManager,
-    ) -> kvengine::Result<i64> {
+    ) -> kvengine::Result<bool> {
         let filename = path
             .file_name()
             .unwrap_or_default()
@@ -582,36 +590,36 @@ impl GcRunner {
 
             let meta = fs::metadata(path).with_ctx(|| format!("gc.txn.metadata: {filename}"))?;
             if !self.is_old_file(meta) {
-                return Ok(0);
+                return Ok(false);
             }
 
             fail_point!("before_gc_remove_txn_tmp_file");
             Self::remove_file(store_id, path, LocalFileType::Temp)
                 .with_ctx(|| format!("gc.txn.tmp.remove_file: {filename}"))?;
-            return Ok(1);
+            return Ok(true);
         } else if filename.ends_with(TXN_FILE_SUFFIX) {
             let Some(id) = kvengine::txn_chunk_manager::parse_txn_chunk_id(filename) else {
                 warn!("failed to parse txn chunk id {:?}", path);
-                return Ok(0);
+                return Ok(false);
             };
             if kv_txn_chunk_ids.contains(&id) {
-                return Ok(0);
+                return Ok(false);
             }
             if blacklist_file_ids.contains(&id) {
-                return Ok(0);
+                return Ok(false);
             }
             if !txn_chunk_manager.gc_chunk_file(id, self.timeout, store_id) {
-                return Ok(0);
+                return Ok(false);
             }
             info!("{} local file GC remove txn chunk", store_id; "filename" => filename, "id" => id);
             LOCAL_FILE_GC
                 .with_label_values(&[LocalFileType::Txn.label()])
                 .inc();
-            return Ok(1);
+            return Ok(true);
         } else {
             warn!("unexpected file {:?}", path);
         }
-        Ok(0)
+        Ok(false)
     }
 
     fn remove_kv_garbage_ia_files(

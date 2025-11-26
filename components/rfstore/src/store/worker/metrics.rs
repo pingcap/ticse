@@ -34,7 +34,7 @@ lazy_static! {
     pub static ref LOCAL_FILE_GC_ERRORS: IntCounterVec = register_int_counter_vec!(
         "rfstore_local_file_error_total",
         "Total number of rfstore local file gc errors.",
-        &["error"]
+        &["type"]
     )
     .unwrap();
 }
