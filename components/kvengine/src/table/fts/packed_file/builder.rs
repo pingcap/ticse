@@ -18,7 +18,9 @@ use crate::{codecutil::next_aligned_offset, table::ChecksumType};
 compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
 
 /// Options for building a `PackedFile`.
-#[derive(Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct PackedFileBuilderOptions {
     /// The target size of data blocks. A block can be larger if a single
     /// logical partition exceeds this size. Defaults to 64 KiB.

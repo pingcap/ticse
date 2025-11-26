@@ -10,8 +10,11 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    table::{SnapVersion, TxnFile},
-    DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY,
+    table::{
+        fts::{DedicatedFileBuildSummary, PackedFileBuildSummary},
+        SnapVersion, TxnFile,
+    },
+    DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY,
 };
 
 /// A helper function to evenly distribute `total` into `count` parts.
@@ -119,6 +122,119 @@ pub fn is_matched_vector_index(
     b: &kvenginepb::UpdateVectorIndex,
 ) -> bool {
     a.table_id == b.table_id && a.index_id == b.index_id && a.col_id == b.col_id
+}
+
+pub fn append_fts_update(cs: &mut kvenginepb::ChangeSet, update: kvenginepb::FtsUpdate) {
+    if is_fts_update_empty(&update) {
+        return;
+    }
+    let target = cs.mut_fts_update();
+    merge_fts_update(target, update);
+}
+
+fn merge_fts_update(target: &mut kvenginepb::FtsUpdate, mut source: kvenginepb::FtsUpdate) {
+    if source.get_set_snap_version() > target.get_set_snap_version() {
+        target.set_set_snap_version(source.get_set_snap_version());
+    }
+    for idx in source.take_add_tracked_indexes().into_iter() {
+        target.mut_add_tracked_indexes().push(idx);
+    }
+    for file in source.take_l0_add_files().into_iter() {
+        target.mut_l0_add_files().push(file);
+    }
+    target
+        .mut_l0_remove_files()
+        .extend(source.take_l0_remove_files());
+    for file in source.take_l1_add_files().into_iter() {
+        target.mut_l1_add_files().push(file);
+    }
+    target
+        .mut_l1_remove_files()
+        .extend(source.take_l1_remove_files());
+    for file in source.take_l2_add_files().into_iter() {
+        target.mut_l2_add_files().push(file);
+    }
+    target
+        .mut_l2_remove_files()
+        .extend(source.take_l2_remove_files());
+}
+
+fn is_fts_update_empty(update: &kvenginepb::FtsUpdate) -> bool {
+    update.get_set_snap_version() == 0
+        && update.get_add_tracked_indexes().is_empty()
+        && update.get_l0_add_files().is_empty()
+        && update.get_l0_remove_files().is_empty()
+        && update.get_l1_add_files().is_empty()
+        && update.get_l1_remove_files().is_empty()
+        && update.get_l2_add_files().is_empty()
+        && update.get_l2_remove_files().is_empty()
+}
+
+pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsPendingWork) {
+    if !pending.has_removes() {
+        return;
+    }
+    let update = cs.mut_fts_update();
+    update
+        .mut_l0_remove_files()
+        .extend(pending.remove_l0.iter().copied());
+    update
+        .mut_l1_remove_files()
+        .extend(pending.remove_l1.iter().copied());
+    update
+        .mut_l2_remove_files()
+        .extend(pending.remove_l2.iter().copied());
+}
+
+pub fn packed_summary_to_l0_info(
+    file_id: u64,
+    summary: PackedFileBuildSummary,
+    snap_version: u64,
+) -> kvenginepb::FtsL0Info {
+    let mut props = summary.props;
+    kvenginepb::FtsL0Info {
+        id: file_id,
+        meta_offset: summary.meta_offset,
+        smallest: props.take_smallest_key(),
+        biggest: props.take_largest_key(),
+        snap_version,
+        smallest_lp_key: props.take_smallest_lp_key(),
+        largest_lp_key: props.take_largest_lp_key(),
+        ..Default::default()
+    }
+}
+
+pub fn packed_summary_to_l1_info(
+    file_id: u64,
+    summary: PackedFileBuildSummary,
+) -> kvenginepb::FtsL1Info {
+    let mut props = summary.props;
+    kvenginepb::FtsL1Info {
+        id: file_id,
+        meta_offset: summary.meta_offset,
+        smallest: props.take_smallest_key(),
+        biggest: props.take_largest_key(),
+        smallest_lp_key: props.take_smallest_lp_key(),
+        largest_lp_key: props.take_largest_lp_key(),
+        ..Default::default()
+    }
+}
+
+pub fn dedicated_summary_to_l2_info(
+    file_id: u64,
+    summary: DedicatedFileBuildSummary,
+) -> kvenginepb::FtsL2Info {
+    let mut props = summary.props;
+    kvenginepb::FtsL2Info {
+        id: file_id,
+        meta_offset: summary.meta_offset,
+        lp_key: props.take_lp_key(),
+        table_id: props.get_table_id(),
+        is_int_handle: props.get_is_int_handle(),
+        smallest: props.take_smallest_key(),
+        largest: props.take_largest_key(),
+        ..Default::default()
+    }
 }
 
 /// Helper for merging or splitting properties.

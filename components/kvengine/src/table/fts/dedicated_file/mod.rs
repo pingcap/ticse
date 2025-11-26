@@ -593,6 +593,16 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
 
     /// Build a Tantivy reader from the embedded index data.
     pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        let bytes_dir = self.load_tantivy_bytes_dir().await?;
+        clara_fts::IndexReader::new(bytes_dir)
+    }
+
+    pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
+        let bytes_dir = self.load_tantivy_bytes_dir().await?;
+        Ok(tantivy::Index::open(bytes_dir)?)
+    }
+
+    async fn load_tantivy_bytes_dir(&self) -> Result<BytesDirRO> {
         let props = self.props();
         let footer = self.footer();
         let data_off = footer.data_block_offset;
@@ -637,7 +647,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
             ),
         )?;
 
-        let bytes_dir = BytesDirRO {
+        Ok(BytesDirRO {
             meta_json,
             managed_json,
             term,
@@ -646,9 +656,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
             store,
             fast,
             fieldnorm,
-        };
-
-        clara_fts::IndexReader::new(bytes_dir)
+        })
     }
 
     /// Load handle block from disk with checksum verification
