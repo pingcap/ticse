@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
@@ -10,8 +10,8 @@ use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row
 use super::merge_utils::{merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping};
 use crate::table::fts::{
     dedicated_file::{
-        DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
-        DedicatedFileBuilderOptions, DedPkExt, EDedicatedFile,
+        DedPkExt, DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
+        DedicatedFileBuilderOptions, EDedicatedFile,
     },
     iter::{CommonPk, IntPk, OrderedPkIterator, PkType},
     packed_file::{
@@ -139,79 +139,88 @@ async fn rewrite_packed_lp(
     match lp {
         EPackedFileLp::Int(inner) => {
             let mut iter = inner.pk_iter()?;
-            rewrite_packed_lp_with_iter(
+            rewrite_packed_lp_with_iter::<IntPk, _, _>(
                 builder,
                 &mut iter,
                 spec,
                 inner.props().get_table_id(),
-                true,
                 inner.lp_key().as_ref(),
                 inner.props().get_n_pk(),
                 lp.tantivy_index_data().clone(),
-                |builder, pk_encoded, version, is_deleted| {
-                    let handle = IntPk::decode(pk_encoded.as_ref())?;
-                    builder.add_pk_int(handle, version, is_deleted)
-                },
             )
             .await
         }
         EPackedFileLp::Common(inner) => {
             let mut iter = inner.pk_iter()?;
-            rewrite_packed_lp_with_iter(
+            rewrite_packed_lp_with_iter::<CommonPk, _, _>(
                 builder,
                 &mut iter,
                 spec,
                 inner.props().get_table_id(),
-                false,
                 inner.lp_key().as_ref(),
                 inner.props().get_n_pk(),
                 lp.tantivy_index_data().clone(),
-                |builder, pk_encoded, version, is_deleted| {
-                    builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted)
-                },
             )
             .await
         }
     }
 }
 
-async fn rewrite_packed_lp_with_iter<I, AddEntryFn>(
-    builder: &mut PackedFileBuilder<Cursor<&mut Vec<u8>>>,
+async fn rewrite_packed_lp_with_iter<Pk, I, W>(
+    builder: &mut PackedFileBuilder<W>,
     iter: &mut I,
     spec: &InplaceSpec,
     table_id: i64,
-    is_int: bool,
     lp_key: &[u8],
     total_docs: u32,
     tantivy_index_data: Bytes,
-    mut add_entry: AddEntryFn,
 ) -> Result<PackedLpRewrite>
 where
+    W: Write,
+    Pk: PkType,
     I: OrderedPkIterator,
-    AddEntryFn:
-        FnMut(&mut PackedFileBuilder<Cursor<&mut Vec<u8>>>, &Bytes, u64, bool) -> Result<()>,
 {
     let mut doc_ids = Vec::new();
     let mut started = false;
     let mut idx = 0u32;
 
-    while let Some((pk_encoded, version, is_deleted_raw)) = iter.next().await? {
-        if should_keep_entry(
-            spec,
-            table_id,
-            is_int,
-            pk_encoded.as_ref(),
-            version,
-            is_deleted_raw,
-        )? {
-            if !started {
-                builder.start_lp(table_id, is_int, lp_key)?;
-                started = true;
+    if Pk::IS_INT {
+        while let Some((pk_encoded, version, is_deleted_raw)) = iter.next().await? {
+            if should_keep_entry::<Pk>(
+                spec,
+                table_id,
+                pk_encoded.as_ref(),
+                version,
+                is_deleted_raw,
+            )? {
+                if !started {
+                    builder.start_lp(table_id, true, lp_key)?;
+                    started = true;
+                }
+                let pk = IntPk::decode(pk_encoded.as_ref())?;
+                builder.add_pk_int(pk, version, is_deleted_raw != 0)?;
+                doc_ids.push(idx);
             }
-            add_entry(builder, &pk_encoded, version, is_deleted_raw != 0)?;
-            doc_ids.push(idx);
+            idx += 1;
         }
-        idx += 1;
+    } else {
+        while let Some((pk_encoded, version, is_deleted_raw)) = iter.next().await? {
+            if should_keep_entry::<Pk>(
+                spec,
+                table_id,
+                pk_encoded.as_ref(),
+                version,
+                is_deleted_raw,
+            )? {
+                if !started {
+                    builder.start_lp(table_id, false, lp_key)?;
+                    started = true;
+                }
+                builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted_raw != 0)?;
+                doc_ids.push(idx);
+            }
+            idx += 1;
+        }
     }
 
     if doc_ids.is_empty() {
@@ -237,62 +246,20 @@ pub async fn rewrite_dedicated_file<Info: Clone>(
 ) -> Result<DedicatedInplaceResult> {
     validate_range_if_needed(spec)?;
     match file {
-        EDedicatedFile::Int(inner) => rewrite_dedicated_int(inner, spec, options).await,
-        EDedicatedFile::Common(inner) => rewrite_dedicated_common(inner, spec, options).await,
+        EDedicatedFile::Int(inner) => rewrite_dedicated(inner, spec, options).await,
+        EDedicatedFile::Common(inner) => rewrite_dedicated(inner, spec, options).await,
     }
 }
 
-/// Rewrite a dedicated int file via trim_overbound/truncate_ts/destroy_range.
-async fn rewrite_dedicated_int<Info>(
-    file: &DedicatedFile<Info, IntPk>,
-    spec: &InplaceSpec,
-    options: &DedicatedFileBuilderOptions,
-) -> Result<DedicatedInplaceResult> {
-    rewrite_dedicated_inner(
-        file,
-        spec,
-        options,
-        true,
-        |builder, pk_encoded, version, is_deleted| {
-            let handle = IntPk::decode(pk_encoded.as_ref())?;
-            builder.add_pk(handle, version, is_deleted)
-        },
-    )
-    .await
-}
-
-/// Rewrite a dedicated common file via
-/// trim_overbound/truncate_ts/destroy_range.
-async fn rewrite_dedicated_common<Info>(
-    file: &DedicatedFile<Info, CommonPk>,
-    spec: &InplaceSpec,
-    options: &DedicatedFileBuilderOptions,
-) -> Result<DedicatedInplaceResult> {
-    rewrite_dedicated_inner(
-        file,
-        spec,
-        options,
-        false,
-        |builder, pk_encoded, version, is_deleted| {
-            builder.add_pk(pk_encoded.as_ref(), version, is_deleted)
-        },
-    )
-    .await
-}
-
 /// Helper that rewrites a dedicated file.
-async fn rewrite_dedicated_inner<Info, Pk, AddEntryFn>(
+async fn rewrite_dedicated<Info, Pk>(
     file: &DedicatedFile<Info, Pk>,
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
-    is_int: bool,
-    mut add_entry: AddEntryFn,
 ) -> Result<DedicatedInplaceResult>
 where
     Pk: PkType + DedPkExt,
     DedicatedFile<Info, Pk>: PkReader<Pk>,
-    AddEntryFn:
-        FnMut(&mut DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>, &Bytes, u64, bool) -> Result<()>,
 {
     let table_id = file.props().get_table_id();
     let lp_key = file.props().get_lp_key();
@@ -303,14 +270,7 @@ where
     let mut builder: Option<DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>> = None;
 
     while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
-        if should_keep_entry(
-            spec,
-            table_id,
-            is_int,
-            pk_encoded.as_ref(),
-            version,
-            is_deleted,
-        )? {
+        if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
             doc_ids.push(total_docs);
             if builder.is_none() {
                 builder = Some(DedicatedFileBuilder::new(
@@ -320,9 +280,10 @@ where
                     lp_key,
                 )?);
             }
-            add_entry(
+            let pk = Pk::decode(pk_encoded.as_ref())?;
+            Pk::add_pk(
                 builder.as_mut().expect("builder initialized"),
-                &pk_encoded,
+                pk,
                 version,
                 is_deleted != 0,
             )?;
@@ -353,30 +314,29 @@ where
     })
 }
 
-fn should_keep_entry(
+fn should_keep_entry<Pk: PkType>(
     spec: &InplaceSpec,
     table_id: i64,
-    is_int: bool,
     pk_encoded: &[u8],
     version: u64,
     _is_deleted: u8,
 ) -> Result<bool> {
     match spec {
         InplaceSpec::TrimOverbound(range) => {
-            let row_key = build_row_key(table_id, is_int, pk_encoded)?;
+            let row_key = build_row_key::<Pk>(table_id, pk_encoded)?;
             Ok(range.contains(&row_key))
         }
         InplaceSpec::TruncateTs { truncate_ts } => Ok(version <= *truncate_ts),
         InplaceSpec::DestroyRange { prefixes } => {
-            let row_key = build_row_key(table_id, is_int, pk_encoded)?;
+            let row_key = build_row_key::<Pk>(table_id, pk_encoded)?;
             Ok(!prefixes.iter().any(|p| row_key.starts_with(p)))
         }
     }
 }
 
-fn build_row_key(table_id: i64, is_int: bool, pk_encoded: &[u8]) -> Result<Vec<u8>> {
+fn build_row_key<Pk: PkType>(table_id: i64, pk_encoded: &[u8]) -> Result<Vec<u8>> {
     let mut key = Vec::new();
-    if is_int {
+    if Pk::IS_INT {
         let handle = IntPk::decode(pk_encoded)?;
         append_row_key(&mut key, table_id, handle)
             .map_err(|e| anyhow!("failed to encode row key: {e}"))?;
