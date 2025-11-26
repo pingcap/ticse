@@ -1,0 +1,438 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use anyhow::{bail, Result};
+use bytes::Bytes;
+use clara_fts::{MergedFileAsDirectory, MergedFileFromDirectory, MergedFileFromRamDirectory};
+use tantivy::{directory::OwnedBytes, fastfield::AliveBitSet};
+
+/// Mapping describing how documents from source Tantivy segments should be
+/// rewritten into the target index.
+pub struct MergeMapping {
+    pub doc_mapping: Vec<tantivy::DocAddress>,
+    pub src_alive_bitsets: Vec<Option<Vec<u8>>>,
+}
+
+/// Opens a Tantivy index from merged file bytes.
+pub fn open_tantivy_index_from_bytes(data: Bytes) -> Result<tantivy::Index> {
+    let directory = MergedFileAsDirectory::from_bytes(data)?;
+    let index = tantivy::Index::open(directory)?;
+    Ok(index)
+}
+
+/// Merge one or more Tantivy indexes into a single in-memory directory using
+/// the provided mapping and optional alive bitsets.
+pub fn merge_tantivy_indexes(
+    indexes: Vec<tantivy::Index>,
+    merge_mapping: &MergeMapping,
+) -> Result<MergedFileFromRamDirectory> {
+    if indexes.is_empty() {
+        bail!("No Tantivy indexes to merge");
+    }
+
+    for (ord, index) in indexes.iter().enumerate().skip(1) {
+        if index.schema() != indexes[0].schema() {
+            bail!(
+                "Found mismatched Tantivy index schemas during merge at #{}",
+                ord
+            );
+        }
+        if index.settings() != indexes[0].settings() {
+            bail!(
+                "Found mismatched Tantivy index settings during merge at #{}",
+                ord
+            );
+        }
+    }
+
+    let all_segments = indexes
+        .iter()
+        .map(|index| {
+            let segments = index.searchable_segments()?;
+            Ok(segments.into_iter().next().unwrap())
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let segment_count = all_segments.len();
+    if merge_mapping.src_alive_bitsets.len() != segment_count {
+        bail!(
+            "Merge mapping segment metadata mismatch: expected {}, got {} alive sets",
+            segment_count,
+            merge_mapping.src_alive_bitsets.len()
+        );
+    }
+
+    let mut src_alive_sets = Vec::with_capacity(segment_count);
+    for (idx, (bytes_opt, seg_meta)) in merge_mapping
+        .src_alive_bitsets
+        .iter()
+        .zip(all_segments.iter())
+        .enumerate()
+    {
+        if let Some(bytes) = bytes_opt {
+            let abs = tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(
+                bytes.clone(),
+            ));
+            let expected = seg_meta.meta().max_doc();
+            // Alive bitsets must exactly match the source segment's max_doc.
+            // A mismatch creates a corrupted merged index (doc ids shift or
+            // vanish), so we reject early.
+            if abs.bitset().max_value() != expected {
+                bail!(
+                    "AliveBitSet max_doc mismatch for segment {}: expected {}, got {}",
+                    idx,
+                    expected,
+                    abs.bitset().max_value()
+                );
+            }
+            src_alive_sets.push(Some(abs));
+        } else {
+            src_alive_sets.push(None);
+        }
+    }
+
+    let doc_id_mapping = tantivy::indexer::doc_id_mapping::SegmentDocIdMapping::new(
+        merge_mapping.doc_mapping.clone(),
+        tantivy::indexer::doc_id_mapping::MappingType::Shuffled,
+        vec![None; segment_count],
+    );
+
+    let merging_dir = MergedFileFromRamDirectory::new();
+    let dir = merging_dir.directory().box_clone();
+
+    let target_schema = indexes[0].schema();
+    let target_settings = indexes[0].settings().clone();
+
+    let merged_index = tantivy::Index::create(dir, target_schema.clone(), target_settings.clone())?;
+    let merged_segment = merged_index.new_segment();
+    let merger = tantivy::indexer::IndexMerger::open_with_custom_alive_set(
+        merged_index.schema(),
+        merged_index.settings().clone(),
+        &all_segments,
+        src_alive_sets,
+    )?;
+    let segment_serializer =
+        tantivy::indexer::SegmentSerializer::for_segment(merged_segment.clone(), true)?;
+    let num_docs = merger.write_with_custom_mapping(segment_serializer, doc_id_mapping)?;
+
+    let segment_meta = merged_index.new_segment_meta(merged_segment.id(), num_docs);
+    let index_meta = tantivy::IndexMeta {
+        index_settings: target_settings,
+        segments: vec![segment_meta],
+        schema: target_schema,
+        opstamp: 0u64,
+        payload: None,
+    };
+
+    save_metas(&index_meta, merged_index.directory())?;
+    drop(merged_index);
+    Ok(merging_dir)
+}
+
+/// Rewrite a single-segment Tantivy index, optionally applying an alive bitset
+/// to drop documents. This is faster than using a custom doc mapping.
+pub fn rewrite_single_index(
+    index: tantivy::Index,
+    alive_bitset_bytes: Option<Vec<u8>>,
+) -> Result<MergedFileFromRamDirectory> {
+    let segments = index.searchable_segments()?;
+    if segments.len() != 1 {
+        bail!("Expected exactly one segment, got {}", segments.len());
+    }
+    let segment = segments.into_iter().next().unwrap();
+    let alive_opt = if let Some(bytes) = alive_bitset_bytes {
+        let abs = AliveBitSet::open(OwnedBytes::new(bytes));
+        let expected = segment.meta().max_doc();
+        if abs.bitset().max_value() != expected {
+            bail!(
+                "AliveBitSet max_doc mismatch for segment 0: expected {}, got {}",
+                expected,
+                abs.bitset().max_value()
+            );
+        }
+        vec![Some(abs)]
+    } else {
+        vec![None]
+    };
+
+    let merging_dir = MergedFileFromRamDirectory::new();
+    let dir = merging_dir.directory().box_clone();
+    let merged_index = tantivy::Index::create(dir, index.schema(), index.settings().clone())?;
+    let merged_segment = merged_index.new_segment();
+    let merger = tantivy::indexer::IndexMerger::open_with_custom_alive_set(
+        merged_index.schema(),
+        merged_index.settings().clone(),
+        &[segment],
+        alive_opt,
+    )?;
+    let segment_serializer =
+        tantivy::indexer::SegmentSerializer::for_segment(merged_segment.clone(), true)?;
+    let num_docs = merger.write(segment_serializer)?;
+    let segment_meta = merged_index.new_segment_meta(merged_segment.id(), num_docs);
+    let index_meta = tantivy::IndexMeta {
+        index_settings: merged_index.settings().clone(),
+        segments: vec![segment_meta],
+        schema: merged_index.schema(),
+        opstamp: 0u64,
+        payload: None,
+    };
+
+    save_metas(&index_meta, merged_index.directory())?;
+    drop(merged_index);
+    Ok(merging_dir)
+}
+
+/// Ref:
+/// https://github.com/quickwit-oss/tantivy/blob/60225bdd459dd3fd68cd5b1f70abb77ef8f92d71/src/indexer/segment_updater.rs#L38C1-L53C2
+fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) -> Result<()> {
+    use std::io::Write;
+    let mut buffer = serde_json::to_vec_pretty(metas)?;
+    writeln!(&mut buffer)?;
+    directory.sync_directory()?;
+    directory.atomic_write(std::path::Path::new("meta.json"), &buffer[..])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use clara_fts::IndexWriterInMemory;
+    use tantivy::{common::BitSet, DocAddress};
+
+    use super::*;
+
+    fn build_index(docs: &[&str]) -> Result<tantivy::Index> {
+        let mut writer = IndexWriterInMemory::new("STANDARD_V1")?;
+        for doc in docs {
+            if doc.is_empty() {
+                writer.add_null()?;
+            } else {
+                writer.add_document(doc)?;
+            }
+        }
+        let bytes = writer.finalize()?;
+        open_tantivy_index_from_bytes(Bytes::from(bytes))
+    }
+
+    fn alive_bitset(max_doc: u32, keep: &[u32]) -> Option<Vec<u8>> {
+        if keep.len() as u32 == max_doc {
+            return None;
+        }
+        let mut keep_flags = vec![false; max_doc as usize];
+        for &doc in keep {
+            keep_flags[doc as usize] = true;
+        }
+        let mut bitset = BitSet::with_max_value_and_full(max_doc);
+        for (doc_id, &is_kept) in keep_flags.iter().enumerate() {
+            if !is_kept {
+                bitset.remove(doc_id as u32);
+            }
+        }
+        let mut buf = Vec::new();
+        bitset.serialize(&mut buf).unwrap();
+        Some(buf)
+    }
+
+    fn doc_texts(index: &tantivy::Index) -> Result<Vec<String>> {
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        let field_body = index.schema().get_field("body")?;
+        let mut out = Vec::new();
+        for doc_id in 0..searcher.num_docs() {
+            let doc: tantivy::TantivyDocument = searcher.doc(DocAddress::new(0, doc_id as u32))?;
+            let value = doc.get_first(field_body).unwrap();
+            match value {
+                tantivy::schema::OwnedValue::Str(s) => out.push(s.to_string()),
+                _ => bail!("unexpected field type"),
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn merge_single_index_with_deletions() -> Result<()> {
+        let index = build_index(&["a", "b", "c"])?;
+        let mapping = MergeMapping {
+            doc_mapping: vec![
+                DocAddress::new(0, 0), //
+                DocAddress::new(0, 2),
+            ],
+            src_alive_bitsets: vec![alive_bitset(3, &[0, 2])],
+        };
+        let merged_dir = merge_tantivy_indexes(vec![index], &mapping)?;
+        let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
+        assert_eq!(doc_texts(&merged_index)?, vec!["a", "c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_multiple_indexes_with_deletions() -> Result<()> {
+        let index1 = build_index(&["a", "b"])?;
+        let index2 = build_index(&["c", "d"])?;
+        let mapping = MergeMapping {
+            doc_mapping: vec![
+                DocAddress::new(0, 1), //
+                DocAddress::new(1, 1),
+            ],
+            src_alive_bitsets: vec![alive_bitset(2, &[1]), alive_bitset(2, &[1])],
+        };
+        let merged_dir = merge_tantivy_indexes(vec![index1, index2], &mapping)?;
+        let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
+        assert_eq!(doc_texts(&merged_index)?, vec!["b", "d"]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_alive_bitset_len_mismatch_too_large_rejected() -> Result<()> {
+        let index = build_index(&["a", "b"])?;
+        let max_doc = index
+            .searchable_segments()?
+            .first()
+            .unwrap()
+            .meta()
+            .max_doc();
+        assert_eq!(max_doc, 2);
+        let mapping = MergeMapping {
+            doc_mapping: vec![DocAddress::new(0, 0)],
+            // Bitset claims larger max_doc than segment.
+            src_alive_bitsets: vec![alive_bitset(max_doc + 1, &[0])],
+        };
+        let err = merge_tantivy_indexes(vec![index], &mapping);
+        assert!(err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_alive_bitset_len_mismatch_too_small_rejected() -> Result<()> {
+        let index = build_index(&["a", "b", "c"])?;
+        let max_doc = index
+            .searchable_segments()?
+            .first()
+            .unwrap()
+            .meta()
+            .max_doc();
+        assert_eq!(max_doc, 3);
+        let alive = alive_bitset(max_doc - 1, &[0]).expect("alive bitset must exist");
+        let abs = tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(
+            alive.clone(),
+        ));
+        assert_ne!(abs.bitset().max_value(), max_doc);
+        let mapping = MergeMapping {
+            doc_mapping: vec![DocAddress::new(0, 0)],
+            // Bitset claims smaller max_doc than segment.
+            src_alive_bitsets: vec![Some(alive)],
+        };
+        let err = merge_tantivy_indexes(vec![index], &mapping);
+        assert!(err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_complex_interleaved_partial_and_removed_sources() -> Result<()> {
+        // A kept fully, B kept partially (only doc1), C fully removed.
+        let index_a = build_index(&["a0", "a1"])?;
+        let index_b = build_index(&["b0", "b1"])?;
+        let index_c = build_index(&["c0"])?;
+        let mapping = MergeMapping {
+            doc_mapping: vec![
+                DocAddress::new(0, 0), // a0
+                DocAddress::new(1, 1), // b1
+                DocAddress::new(0, 1), // a1
+            ],
+            src_alive_bitsets: vec![
+                None,                  // A preserved
+                alive_bitset(2, &[1]), // B keep only doc1
+                alive_bitset(1, &[]),  // C remove all
+            ],
+        };
+        let merged_dir = merge_tantivy_indexes(vec![index_a, index_b, index_c], &mapping)?;
+        let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
+        assert_eq!(doc_texts(&merged_index)?, vec!["a0", "b1", "a1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_all_docs_removed() -> Result<()> {
+        let index = build_index(&["x", "y"])?;
+        let mapping = MergeMapping {
+            doc_mapping: vec![],
+            src_alive_bitsets: vec![alive_bitset(2, &[])],
+        };
+        let merged_dir = merge_tantivy_indexes(vec![index], &mapping)?;
+        let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
+        let reader = merged_index.reader()?;
+        assert_eq!(reader.searcher().num_docs(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_all_docs_preserved_single_index() -> Result<()> {
+        let index = build_index(&["p", "q"])?;
+        let mapping = MergeMapping {
+            doc_mapping: vec![DocAddress::new(0, 0), DocAddress::new(0, 1)],
+            src_alive_bitsets: vec![None],
+        };
+        let merged_dir = merge_tantivy_indexes(vec![index], &mapping)?;
+        let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
+        assert_eq!(doc_texts(&merged_index)?, vec!["p", "q"]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_all_docs_preserved_interleaved_multiple_indexes() -> Result<()> {
+        let index1 = build_index(&["a", "b"])?;
+        let index2 = build_index(&["c", "d"])?;
+        let mapping = MergeMapping {
+            doc_mapping: vec![
+                DocAddress::new(0, 0), // a
+                DocAddress::new(1, 0), // c
+                DocAddress::new(0, 1), // b
+                DocAddress::new(1, 1), // d
+            ],
+            src_alive_bitsets: vec![None, None],
+        };
+        let merged_dir = merge_tantivy_indexes(vec![index1, index2], &mapping)?;
+        let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
+        assert_eq!(doc_texts(&merged_index)?, vec!["a", "c", "b", "d"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_single_index_drops_docs_with_alive() -> Result<()> {
+        let index = build_index(&["keep0", "drop1", "keep2"])?;
+        let alive = alive_bitset(3, &[0, 2]).expect("alive");
+        let dir = rewrite_single_index(index, Some(alive))?;
+        let merged_index = tantivy::Index::open(dir.directory().box_clone())?;
+        assert_eq!(doc_texts(&merged_index)?, vec!["keep0", "keep2"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_single_index_no_filter_passthrough() -> Result<()> {
+        let index = build_index(&["x", "y"])?;
+        let dir = rewrite_single_index(index, None)?;
+        let merged_index = tantivy::Index::open(dir.directory().box_clone())?;
+        assert_eq!(doc_texts(&merged_index)?, vec!["x", "y"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_single_index_all_docs_removed() -> Result<()> {
+        let index = build_index(&["gone0", "gone1"])?;
+        let alive = alive_bitset(2, &[]).expect("alive");
+        let dir = rewrite_single_index(index, Some(alive))?;
+        let merged_index = tantivy::Index::open(dir.directory().box_clone())?;
+        let reader = merged_index.reader()?;
+        assert_eq!(reader.searcher().num_docs(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_single_index_alive_bitset_mismatch_rejected() -> Result<()> {
+        let index = build_index(&["bad0", "bad1"])?;
+        // Alive bitset claims 3 docs but segment has 2.
+        let alive = alive_bitset(3, &[0]).expect("alive");
+        let err = rewrite_single_index(index, Some(alive));
+        assert!(err.is_err());
+        Ok(())
+    }
+}
