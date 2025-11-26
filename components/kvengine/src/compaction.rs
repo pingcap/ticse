@@ -768,6 +768,8 @@ pub struct FtsAddIndexUpdate {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FtsCompactL0Update {
     build_options: FtsBuildOptions,
+    /// Active tracked indexes; LPs outside this set are dropped during merge.
+    tracked_indexes: Vec<(i64, i64)>,
 
     /// L0 file ids to compact
     l0_file_ids: Vec<u64>,
@@ -2428,8 +2430,16 @@ impl Engine {
             }
         }
 
+        let tracked_indexes: Vec<(i64, i64)> = levels
+            .iter_tracked_indexes()
+            .flat_map(|(table_id, indexes)| {
+                indexes.iter().map(move |index_id| (*table_id, *index_id))
+            })
+            .collect();
+
         let plan = FtsCompactL0Update {
             build_options: self.opts.fts_build_options,
+            tracked_indexes,
             l0_file_ids: levels.l0().iter().map(|file| file.id()).collect(),
             l1_file_ids: l1_file_ids.into_iter().collect(),
             l2_lp_keys: levels.l2().keys().cloned().collect(),
@@ -2456,6 +2466,7 @@ impl Engine {
             "lp_max" => ?hexhex::hex(max_lp),
             "l0_inputs" => ?plan.l0_file_ids,
             "l1_inputs" => ?plan.l1_file_ids,
+            "tracked_indexes" => plan.tracked_indexes.len(),
             "total_size" => total_size,
         );
 
@@ -6504,6 +6515,7 @@ async fn fts_l0_compact(
     }
 
     let existing_l2_lp_keys: HashSet<Vec<u8>> = req.l2_lp_keys.iter().cloned().collect();
+    let tracked_indexes: HashSet<(i64, i64)> = req.tracked_indexes.iter().copied().collect();
     let build_opts = &req.build_options;
     let merge_opt = PackedFileMergeOpt {
         max_pack_file_size: build_opts.l1_file_max_size.0,
@@ -6516,6 +6528,7 @@ async fn fts_l0_compact(
         merge_opt,
         ctx.req.safe_ts,
         &existing_l2_lp_keys,
+        &tracked_indexes,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
