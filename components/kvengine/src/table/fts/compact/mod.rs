@@ -1,8 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod inplace;
 mod l0;
 mod l0_merge;
+mod merge_utils;
 
+pub use inplace::*;
 pub use l0::*;
 pub use l0_merge::*;
 
@@ -11,6 +14,9 @@ mod l0_test;
 
 #[cfg(test)]
 mod l0_merge_test;
+
+#[cfg(test)]
+mod inplace_test;
 
 /// Generate a logical partition key for FTS indexes
 ///

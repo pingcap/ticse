@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use clara_fts::MergedFileFromDirectory;
 
+use super::merge_utils::{merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping};
 use crate::table::fts::{
     dedicated_file::{
         DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
@@ -230,14 +231,6 @@ pub struct L2FileOutput {
     pub summary: DedicatedFileBuildSummary,
 }
 
-/// Compute the merge mapping by determining the order of PKs across
-/// all LPs. Returns a list of mappings indicating which LP and which PK index
-/// each merged PK comes from.
-struct MergeMapping {
-    doc_mapping: Vec<tantivy::DocAddress>,
-    src_alive_bitsets: Vec<Option<Vec<u8>>>,
-}
-
 async fn compute_merge_mapping<Pk: PkType>(
     mut lp_iters: Vec<PackedFileLpPkIterator<Pk>>,
     lp_n_docs: &[u32],
@@ -409,130 +402,6 @@ where
     })
 }
 
-/// Ref:
-/// https://github.com/quickwit-oss/tantivy/blob/60225bdd459dd3fd68cd5b1f70abb77ef8f92d71/src/indexer/segment_updater.rs#L38C1-L53C2
-fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) -> Result<()> {
-    use std::io::Write;
-    let mut buffer = serde_json::to_vec_pretty(metas)?;
-    writeln!(&mut buffer)?;
-    directory.sync_directory()?;
-    directory.atomic_write(std::path::Path::new("meta.json"), &buffer[..])?;
-    Ok(())
-}
-
-fn merge_tantivy_indexes(
-    indexes: impl IntoIterator<Item = Bytes>,
-    merge_mapping: &MergeMapping,
-) -> Result<clara_fts::MergedFileFromRamDirectory> {
-    let tantivy_indexes_bytes = indexes.into_iter().collect::<Vec<_>>();
-    if tantivy_indexes_bytes.is_empty() {
-        bail!("No Tantivy indexes to merge");
-    }
-
-    let tantivy_indexes = tantivy_indexes_bytes
-        .into_iter()
-        .enumerate()
-        .map(|(ord, data)| {
-            let directory = clara_fts::MergedFileAsDirectory::from_bytes(data)?;
-            let index = tantivy::Index::open(directory)?;
-            let index_meta = index.load_metas()?;
-            if index_meta.segments.len() != 1 {
-                bail!(
-                    "Expected 1 Tantivy Segment during merge at #{}, found {} Tantivy segments",
-                    ord,
-                    index_meta.segments.len()
-                );
-            }
-            Ok(index)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // Verify all indexes have the same schema and same settings
-    for (ord, index) in tantivy_indexes.iter().enumerate().skip(1) {
-        if index.schema() != tantivy_indexes[0].schema() {
-            bail!(
-                "Found mismatched Tantivy index schemas during merge at #{}",
-                ord
-            );
-        }
-        if index.settings() != tantivy_indexes[0].settings() {
-            bail!(
-                "Found mismatched Tantivy index settings during merge at #{}",
-                ord
-            );
-        }
-    }
-
-    let all_segments = tantivy_indexes
-        .iter()
-        .map(|index| {
-            let segments = index.searchable_segments()?;
-            Ok(segments.into_iter().next().unwrap())
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let segment_count = all_segments.len();
-    if merge_mapping.src_alive_bitsets.len() != segment_count {
-        bail!(
-            "Merge mapping segment metadata mismatch: expected {}, got {} alive sets",
-            segment_count,
-            merge_mapping.src_alive_bitsets.len()
-        );
-    }
-
-    let src_alive_sets = merge_mapping
-        .src_alive_bitsets
-        .iter()
-        .map(|bytes| {
-            bytes.as_ref().map(|b| {
-                tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(
-                    b.clone(),
-                ))
-            })
-        })
-        .collect();
-
-    let doc_id_mapping = tantivy::indexer::doc_id_mapping::SegmentDocIdMapping::new(
-        merge_mapping.doc_mapping.clone(),
-        tantivy::indexer::doc_id_mapping::MappingType::Shuffled,
-        vec![None; segment_count],
-    );
-
-    let merging_dir = clara_fts::MergedFileFromRamDirectory::new();
-    let dir = merging_dir.directory().box_clone();
-
-    let target_schema = tantivy_indexes[0].schema();
-    let target_settings = tantivy_indexes[0].settings().clone();
-
-    let mut merged_index =
-        tantivy::Index::create(dir, target_schema.clone(), target_settings.clone())?;
-    let merged_segment = merged_index.new_segment();
-    let merged_segment_id = merged_segment.id();
-    let merger = tantivy::indexer::IndexMerger::open_with_custom_alive_set(
-        merged_index.schema(),
-        merged_index.settings().clone(),
-        &all_segments,
-        src_alive_sets,
-    )?;
-    let segment_serializer =
-        tantivy::indexer::SegmentSerializer::for_segment(merged_segment, true)?;
-    let num_docs = merger.write_with_custom_mapping(segment_serializer, doc_id_mapping)?;
-
-    let segment_meta = merged_index.new_segment_meta(merged_segment_id, num_docs);
-
-    let index_meta = tantivy::IndexMeta {
-        index_settings: target_settings,
-        segments: vec![segment_meta],
-        schema: target_schema,
-        opstamp: 0u64,
-        payload: None,
-    };
-
-    save_metas(&index_meta, merged_index.directory_mut())?;
-    drop(merged_index);
-    Ok(merging_dir)
-}
-
 /// Validates that all LPs have consistent properties so that they can be
 /// merged.
 fn check_lps_can_merge(lps: &[EPackedFileLp]) -> Result<()> {
@@ -622,10 +491,11 @@ fn write_lp_to_packed<W: std::io::Write>(
         }
     }
 
-    let dir = merge_tantivy_indexes(
-        lps.iter().map(|lp| lp.tantivy_index_data().clone()),
-        merge_mapping,
-    )?;
+    let indexes = lps
+        .iter()
+        .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+        .collect::<Result<Vec<_>>>()?;
+    let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
     let bytes = dir.merge_files_to_buffer()?;
     builder.set_tantivy_index(bytes.as_ref())?;
     builder.finish_lp()?;
@@ -654,10 +524,11 @@ fn write_lp_to_dedicated(
             let pk = IntPk::decode(pk_encoded.as_ref())?;
             builder.add_pk(pk, version, is_deleted != 0)?;
         }
-        let dir = merge_tantivy_indexes(
-            lps.iter().map(|lp| lp.tantivy_index_data().clone()),
-            merge_mapping,
-        )?;
+        let indexes = lps
+            .iter()
+            .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
         let summary = builder.finish(dir.tracked_directory())?;
         Ok((Bytes::from(buffer), summary))
     } else {
@@ -670,10 +541,11 @@ fn write_lp_to_dedicated(
             let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
             builder.add_pk(pk_encoded.as_ref(), version, is_deleted != 0)?;
         }
-        let dir = merge_tantivy_indexes(
-            lps.iter().map(|lp| lp.tantivy_index_data().clone()),
-            merge_mapping,
-        )?;
+        let indexes = lps
+            .iter()
+            .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
         let summary = builder.finish(dir.tracked_directory())?;
         Ok((Bytes::from(buffer), summary))
     }
