@@ -149,6 +149,54 @@ impl RaftBatchSystem {
         concurrency_manager: ConcurrencyManager,
     ) -> Result<()> {
         assert!(self.workers.is_none());
+
+        let (kvdb_dir, kvdb_wal_dir) = (engines.kv.db_dir(), engines.kv.wal_dir());
+        assert!(kvdb_dir.is_some() && kvdb_wal_dir.is_none());
+        let kvdb_dir_str = kvdb_dir.unwrap().to_str().unwrap();
+        let (rfdb_dir, rf_wal_dir) = (engines.raft.db_dir(), engines.raft.wal_dir());
+        assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
+        let (rfdb_dir_str, rf_wal_dir_str) = (
+            rfdb_dir.unwrap().to_str().unwrap(),
+            rf_wal_dir.unwrap().to_str().unwrap(),
+        );
+
+        // Optimize Rfstore configurations if necessary.
+        {
+            self.conf
+                .update(|conf| {
+                    conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dir_str);
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+        }
+        // Create schedulers for inspecting latency jitters of disk I/O operations.
+        let mut disk_check_schedulers = HashMap::new();
+        {
+            // Inspect disks of rfengine.
+            let mut disk_check_runner = if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+                DiskCheckRunner::new_multi(vec![
+                    rfdb_dir.unwrap().to_path_buf(),
+                    rf_wal_dir.unwrap().to_path_buf(),
+                ])
+            } else {
+                DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
+            };
+            disk_check_runner.bind_background_worker(background_worker.clone());
+            let disk_check_scheduler =
+                background_worker.start("raft-disk-check-worker", disk_check_runner);
+            disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
+            // Inspect disk of kvengine if necessary.
+            let kvengine_independent_with_rfengine =
+                path_in_diff_mount_point(rfdb_dir_str, kvdb_dir_str)
+                    && path_in_diff_mount_point(rf_wal_dir_str, kvdb_dir_str);
+            if kvengine_independent_with_rfengine {
+                let mut disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
+                disk_check_runner.bind_background_worker(background_worker.clone());
+                let disk_check_scheduler =
+                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
+                disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
+            }
+        }
         // TODO: we can get cluster meta regularly too later.
 
         // TODO load coprocessors from configuration
@@ -180,44 +228,6 @@ impl RaftBatchSystem {
         let read_worker = tikv_util::worker::Worker::new("async-read-worker");
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
-
-        // Create schedulers for inspecting latency jitters of disk I/O operations.
-        let mut disk_check_schedulers = HashMap::new();
-        {
-            // Inspect disks of rfengine.
-            let (rfdb_dir, rf_wal_dir) = (engines.raft.db_dir(), engines.raft.wal_dir());
-            let mut disk_check_runner = if path_in_diff_mount_point(
-                rfdb_dir.unwrap().to_str().unwrap(),
-                rf_wal_dir.unwrap().to_str().unwrap(),
-            ) {
-                DiskCheckRunner::new_multi(vec![
-                    rfdb_dir.unwrap().to_path_buf(),
-                    rf_wal_dir.unwrap().to_path_buf(),
-                ])
-            } else {
-                DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
-            };
-            disk_check_runner.bind_background_worker(background_worker.clone());
-            let disk_check_scheduler =
-                background_worker.start("raft-disk-check-worker", disk_check_runner);
-            disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
-            // Inspect disk of kvengine if necessary.
-            let kvdb_dir = engines.kv.db_dir();
-            let kvengine_independent_with_rfengine = path_in_diff_mount_point(
-                rfdb_dir.unwrap().to_str().unwrap(),
-                kvdb_dir.unwrap().to_str().unwrap(),
-            ) && path_in_diff_mount_point(
-                rf_wal_dir.unwrap().to_str().unwrap(),
-                kvdb_dir.unwrap().to_str().unwrap(),
-            );
-            if kvengine_independent_with_rfengine {
-                let mut disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
-                disk_check_runner.bind_background_worker(background_worker.clone());
-                let disk_check_scheduler =
-                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
-                disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
-            }
-        }
 
         let mut workers = Workers {
             pd_worker,
@@ -1177,7 +1187,7 @@ impl<'a> StoreMsgHandler<'a> {
                     if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
                     {
                         warn!(
-                            "Failed to schedule disk check task";
+                            "failed to schedule disk check task";
                             "error" => ?e,
                             "factor" => ?factor,
                             "store_id" => self.store.id
