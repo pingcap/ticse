@@ -11,7 +11,7 @@ use super::merge_utils::{merge_tantivy_indexes, open_tantivy_index_from_bytes, M
 use crate::table::fts::{
     dedicated_file::{
         DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
-        DedicatedFileBuilderOptions, EDedicatedFile,
+        DedicatedFileBuilderOptions, DedPkExt, EDedicatedFile,
     },
     iter::{CommonPk, IntPk, OrderedPkIterator, PkType},
     packed_file::{
@@ -289,7 +289,7 @@ async fn rewrite_dedicated_inner<Info, Pk, AddEntryFn>(
     mut add_entry: AddEntryFn,
 ) -> Result<DedicatedInplaceResult>
 where
-    Pk: PkType,
+    Pk: PkType + DedPkExt,
     DedicatedFile<Info, Pk>: PkReader<Pk>,
     AddEntryFn:
         FnMut(&mut DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>, &Bytes, u64, bool) -> Result<()>,

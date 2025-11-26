@@ -14,7 +14,7 @@ use crate::{
     ia::manager::tests::IaFileTester,
     table::fts::{
         dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
-        iter::{IntPk, OrderedPkIterator, PkReader},
+        iter::{IntPk, OrderedPkIterator, PkReader, PkType},
         packed_file::{EPackedFileLp, PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
     },
 };

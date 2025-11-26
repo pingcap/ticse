@@ -25,7 +25,7 @@ use crate::{
         fts::{
             lp_key, CacheType, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsLevels, HBlockCache, IntPk, L0File, L2File, OrderedPkIterator, PackedFile,
-            PackedFileBuilder, PackedFileBuilderOptions, PkReader,
+            PackedFileBuilder, PackedFileBuilderOptions, PkReader, PkType,
         },
         schema_file::{build_schema_file, SchemaFile},
     },

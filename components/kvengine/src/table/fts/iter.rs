@@ -6,19 +6,28 @@ use bytes::Bytes;
 pub trait PkType: Send + Sync + 'static {
     const IS_INT: bool;
     type T<'a>;
+
+    /// Decodes the pk from memory comparable form into its original data.
+    fn decode<'a>(encoded: &'a [u8]) -> Result<Self::T<'a>>;
 }
 
 pub struct IntPk;
 
 impl IntPk {
-    /// Returns the pk in memory comparable encoded form.
+    /// Returns the pk in memory comparable form.
     pub fn encode(pk: i64) -> [u8; 8] {
         let u = codec::convert::encode_i64_to_comparable_u64(pk);
         u.to_be_bytes()
     }
+}
 
-    /// Decodes the pk from in memory comparable encoded form.
-    pub fn decode(encoded: &[u8]) -> Result<i64> {
+pub struct CommonPk;
+
+impl PkType for IntPk {
+    const IS_INT: bool = true;
+    type T<'a> = i64;
+
+    fn decode<'a>(encoded: &'a [u8]) -> Result<Self::T<'a>> {
         if encoded.len() != 8 {
             bail!(
                 "Invalid IntPk encoded length: expected 8, got {}",
@@ -29,16 +38,13 @@ impl IntPk {
     }
 }
 
-pub struct CommonPk;
-
-impl PkType for IntPk {
-    const IS_INT: bool = true;
-    type T<'a> = i64;
-}
-
 impl PkType for CommonPk {
     const IS_INT: bool = false;
     type T<'a> = &'a [u8];
+
+    fn decode<'a>(encoded: &'a [u8]) -> Result<Self::T<'a>> {
+        Ok(encoded)
+    }
 }
 
 /// (super) visibility to restrict the usage within this module. It should be

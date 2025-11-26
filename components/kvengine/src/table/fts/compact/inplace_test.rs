@@ -16,7 +16,7 @@ use crate::table::fts::{
     dedicated_file::{
         DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
     },
-    iter::{IntPk, OrderedPkIterator, PkReader},
+    iter::{IntPk, OrderedPkIterator, PkReader, PkType},
     packed_file::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
 };
 

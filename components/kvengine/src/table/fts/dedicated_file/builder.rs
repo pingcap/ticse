@@ -112,7 +112,7 @@ impl WrittenSize for Vec<u8> {
 /// The builder checks this order and returns an error if violated.
 /// It buffers at most one Handle Block's worth of data to minimize memory
 /// usage.
-pub struct DedicatedFileBuilder<W: Write, Pk: PkType> {
+pub struct DedicatedFileBuilder<W: Write, Pk: DedPkExt> {
     writer: W,
     options: DedicatedFileBuilderOptions,
     table_id: i64,
@@ -148,7 +148,7 @@ pub struct DedicatedFileBuildSummary {
     pub props: ftspb::DedFilePropBlock,
 }
 
-impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
+impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
     /// Create a new `DedicatedFileBuilder`.
     pub fn new(
         writer: W,
@@ -199,26 +199,6 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             biggest_key.clear();
             biggest_key.extend_from_slice(row_key);
         }
-    }
-
-    /// Adds an encoded primary key with the corresponding row key.
-    /// This is useful when the caller already has the encoded PK and row key.
-    pub fn add_pk_encoded(
-        &mut self,
-        pk_encoded: &[u8],
-        row_key: &[u8],
-        version: u64,
-        is_delete: bool,
-    ) -> Result<()> {
-        if pk_encoded.is_empty() {
-            bail!("PK cannot be empty.");
-        }
-
-        self.add_pk_encoded_(pk_encoded, version, is_delete)?;
-
-        Self::update_row_key_bounds(row_key, &mut self.smallest_key, &mut self.biggest_key);
-
-        Ok(())
     }
 
     /// Internal method to add an encoded PK with version and delete mark.
@@ -298,6 +278,39 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         }
 
         Ok(())
+    }
+
+    fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
+        let pk_encoded = IntPk::encode(pk);
+        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
+        self.current_row_key.clear();
+        append_row_key(&mut self.current_row_key, self.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+        Ok(())
+    }
+
+    fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
+        if pk.is_empty() {
+            bail!("Common PK cannot be empty.");
+        }
+        self.add_pk_encoded_(pk, version, is_delete)?;
+        self.current_row_key.clear();
+        append_common_handle_row_key(&mut self.current_row_key, self.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+        Ok(())
+    }
+
+    #[inline]
+    pub fn add_pk(&mut self, pk: Pk::T<'_>, version: u64, is_deleted: bool) -> Result<()> {
+        Pk::add_pk(self, pk, version, is_deleted)
     }
 
     /// Serialize and write the current Handle Block.
@@ -495,37 +508,37 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
     }
 }
 
-impl<W: Write> DedicatedFileBuilder<W, IntPk> {
-    /// Add an integer primary key.
-    pub fn add_pk(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
-        let pk_encoded = IntPk::encode(pk);
-        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
-        self.current_row_key.clear();
-        append_row_key(&mut self.current_row_key, self.table_id, pk)?;
-        Self::update_row_key_bounds(
-            &self.current_row_key,
-            &mut self.smallest_key,
-            &mut self.biggest_key,
-        );
-        Ok(())
+/// Extension trait that wires PK-type specific add helpers into the builder.
+pub trait DedPkExt: PkType + Sized {
+    fn add_pk<W: Write>(
+        builder: &mut DedicatedFileBuilder<W, Self>,
+        pk: Self::T<'_>,
+        version: u64,
+        is_deleted: bool,
+    ) -> Result<()>;
+}
+
+impl DedPkExt for IntPk {
+    #[inline]
+    fn add_pk<W: Write>(
+        builder: &mut DedicatedFileBuilder<W, IntPk>,
+        pk: i64,
+        version: u64,
+        is_deleted: bool,
+    ) -> Result<()> {
+        builder.add_pk_int(pk, version, is_deleted)
     }
 }
 
-impl<W: Write> DedicatedFileBuilder<W, CommonPk> {
-    /// Add a common primary key.
-    pub fn add_pk(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
-        if pk.is_empty() {
-            bail!("Common PK cannot be empty.");
-        }
-        self.add_pk_encoded_(pk, version, is_delete)?;
-        self.current_row_key.clear();
-        append_common_handle_row_key(&mut self.current_row_key, self.table_id, pk)?;
-        Self::update_row_key_bounds(
-            &self.current_row_key,
-            &mut self.smallest_key,
-            &mut self.biggest_key,
-        );
-        Ok(())
+impl DedPkExt for CommonPk {
+    #[inline]
+    fn add_pk<W: Write>(
+        builder: &mut DedicatedFileBuilder<W, CommonPk>,
+        pk: &[u8],
+        version: u64,
+        is_deleted: bool,
+    ) -> Result<()> {
+        builder.add_pk_common(pk, version, is_deleted)
     }
 }
 
