@@ -13,7 +13,14 @@ fn test_latency_inspect() {
     cluster.cfg.raft_store.inspect_kvdb_interval = ReadableDuration::millis(500);
     cluster.run();
 
-    let router = cluster.sim.wl().get_node_router(1);
+    let mut binding = cluster.sim.wl();
+    let node = binding.get_node(1).unwrap();
+    let tmp_cfg = node
+        .mut_raft_batch_system()
+        .get_rfstore_config_manager()
+        .get_config();
+    assert_eq!(tmp_cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
+    let router = binding.get_node_router(1);
     let (tx, rx) = std::sync::mpsc::sync_channel(10);
     // Inspect different disk_factors.
     for factor in InspectFactor::iter() {
