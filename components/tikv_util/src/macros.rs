@@ -282,6 +282,7 @@ mod tests {
         flight_recorder::{get_global_flight_recorder, set_global_flight_recorder},
         types::{Category, ControlFlags, TraceContext, TraceId},
     };
+    use trace_event::flight_recorder::DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY;
 
     #[test]
     fn test_box_error() {
@@ -359,5 +360,7 @@ mod tests {
         assert_eq!(collected_event.fields[1].value().to_string(), "v2");
         assert_eq!(collected_event.fields[2].name(), "k3");
         assert_eq!(collected_event.fields[2].value().to_string(), "[1, 2, 3]");
+
+        set_global_flight_recorder(DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY);
     }
 }

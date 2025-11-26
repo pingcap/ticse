@@ -77,7 +77,8 @@ lazy_static! {
     static ref GLOBAL_FLIGHT_RECORDER: ArcSwapOption<FlightRecorder> = ArcSwapOption::from(None);
 }
 
-pub const DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY: usize = 1024;
+// TODO: Set to non-zero value when its ready for production.
+pub const DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY: usize = 0;
 
 pub fn set_global_flight_recorder(capacity: usize) {
     // TODO: Maybe needs to keep the already-collected content when dynamically
@@ -116,10 +117,12 @@ mod tests {
         set_global_flight_recorder(DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY);
         {
             let r = get_global_flight_recorder();
-            assert_eq!(
-                r.as_ref().unwrap().buffer.max_capacity,
-                DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY
-            );
+            // TODO: When the default capacity is changed to non-zero, update the test
+            // assert_eq!(
+            //     r.as_ref().unwrap().buffer.max_capacity,
+            //     DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY
+            // );
+            assert!(r.is_none());
         }
     }
 
