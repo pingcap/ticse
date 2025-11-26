@@ -829,33 +829,6 @@ impl TikvServer {
 
         let server_config = Arc::new(VersionTrack::new(self.config.server.clone()));
 
-        self.config
-            .raft_store
-            .validate(
-                self.config.coprocessor.region_split_size,
-                self.config.coprocessor.region_split_keys,
-                self.config.coprocessor.enable_region_bucket,
-                self.config.coprocessor.region_bucket_size,
-            )
-            .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        // Optimize Rfstore configurations.
-        {
-            let (kvdb_dir, kvdb_wal_dir) =
-                (self.raw_engines.kv.db_dir(), self.raw_engines.kv.wal_dir());
-            assert!(kvdb_dir.is_some() && kvdb_wal_dir.is_none());
-            let (rfdb_dir, rf_wal_dir) = (
-                self.raw_engines.raft.db_dir(),
-                self.raw_engines.raft.wal_dir(),
-            );
-            assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
-            self.config.raft_store.optimize_for(
-                rf_wal_dir.unwrap().to_str().unwrap(),
-                rfdb_dir.unwrap().to_str().unwrap(),
-                kvdb_dir.unwrap().to_str().unwrap(),
-            );
-        }
-
-        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
