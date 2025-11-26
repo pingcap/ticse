@@ -1,13 +1,17 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::io::{Cursor, Write};
+use std::{
+    convert::TryFrom,
+    io::{Cursor, Write},
+};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use clara_fts::MergedFileFromDirectory;
+use tantivy::common::BitSet;
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 
-use super::merge_utils::{merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping};
+use super::merge_utils::{open_tantivy_index_from_bytes, rewrite_single_index};
 use crate::table::fts::{
     dedicated_file::{
         DedPkExt, DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
@@ -180,62 +184,61 @@ where
     Pk: PkType,
     I: OrderedPkIterator,
 {
-    let mut doc_ids = Vec::new();
     let mut started = false;
     let mut idx = 0u32;
+    let mut alive = BitSet::with_max_value_and_full(total_docs);
+    let mut removed_any = false;
 
     if Pk::IS_INT {
-        while let Some((pk_encoded, version, is_deleted_raw)) = iter.next().await? {
-            if should_keep_entry::<Pk>(
-                spec,
-                table_id,
-                pk_encoded.as_ref(),
-                version,
-                is_deleted_raw,
-            )? {
+        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+            if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if !started {
                     builder.start_lp(table_id, true, lp_key)?;
                     started = true;
                 }
                 let pk = IntPk::decode(pk_encoded.as_ref())?;
-                builder.add_pk_int(pk, version, is_deleted_raw != 0)?;
-                doc_ids.push(idx);
+                builder.add_pk_int(pk, version, is_deleted != 0)?;
+            } else {
+                alive.remove(idx);
+                removed_any = true;
             }
             idx += 1;
         }
     } else {
-        while let Some((pk_encoded, version, is_deleted_raw)) = iter.next().await? {
-            if should_keep_entry::<Pk>(
-                spec,
-                table_id,
-                pk_encoded.as_ref(),
-                version,
-                is_deleted_raw,
-            )? {
+        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+            if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if !started {
                     builder.start_lp(table_id, false, lp_key)?;
                     started = true;
                 }
-                builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted_raw != 0)?;
-                doc_ids.push(idx);
+                builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted != 0)?;
+            } else {
+                alive.remove(idx);
+                removed_any = true;
             }
             idx += 1;
         }
     }
 
-    if doc_ids.is_empty() {
+    if idx == 0 || alive.len() == 0 {
         return Ok(PackedLpRewrite::Removed { total_docs: idx });
     }
 
-    let mapping = build_single_segment_mapping(total_docs, &doc_ids)?;
+    if !removed_any {
+        // No filtering; reuse existing index bytes to avoid rewrite.
+        builder.set_tantivy_index(tantivy_index_data.as_ref())?;
+        builder.finish_lp()?;
+        return Ok(PackedLpRewrite::Rewritten { changed: false });
+    }
+
+    let mut buffer = Vec::new();
+    alive.serialize(&mut buffer)?;
     let index = open_tantivy_index_from_bytes(tantivy_index_data)?;
-    let dir = merge_tantivy_indexes(vec![index], &mapping)?;
+    let dir = rewrite_single_index(index, Some(buffer))?;
     let bytes = dir.merge_files_to_buffer()?;
     builder.set_tantivy_index(bytes.as_ref())?;
     builder.finish_lp()?;
-    Ok(PackedLpRewrite::Rewritten {
-        changed: doc_ids.len() as u32 != total_docs,
-    })
+    Ok(PackedLpRewrite::Rewritten { changed: true })
 }
 
 /// Rewrite a dedicated file via trim_overbound/truncate_ts/destroy_range.
@@ -264,14 +267,18 @@ where
     let table_id = file.props().get_table_id();
     let lp_key = file.props().get_lp_key();
     let mut iter = file.pk_iter()?;
-    let mut doc_ids = Vec::new();
-    let mut total_docs = 0u32;
+    let total_docs_u64 = file.props().get_pk_total();
+    let mut alive = BitSet::with_max_value_and_full(
+        u32::try_from(total_docs_u64)
+            .map_err(|_| anyhow!("pk_total too large: {}", total_docs_u64))?,
+    );
+    let mut removed_any = false;
+    let mut idx = 0u32;
     let mut buffer = Vec::new();
     let mut builder: Option<DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>> = None;
 
     while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
         if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
-            doc_ids.push(total_docs);
             if builder.is_none() {
                 builder = Some(DedicatedFileBuilder::new(
                     Cursor::new(&mut buffer),
@@ -287,26 +294,26 @@ where
                 version,
                 is_deleted != 0,
             )?;
-        }
-        total_docs += 1;
-    }
-
-    if doc_ids.is_empty() {
-        return if total_docs > 0 {
-            Ok(InplaceResult::Removed)
         } else {
-            Ok(InplaceResult::NoChange)
-        };
+            alive.remove(idx);
+            removed_any = true;
+        }
+        idx += 1;
     }
 
-    if doc_ids.len() as u32 == total_docs {
+    if idx == 0 || alive.len() == 0 {
+        return Ok(InplaceResult::Removed);
+    }
+
+    if !removed_any {
         return Ok(InplaceResult::NoChange);
     }
 
-    let builder = builder.expect("builder must exist when doc_ids is non-empty");
-    let mapping = build_single_segment_mapping(total_docs, &doc_ids)?;
+    let builder = builder.expect("builder must exist when entries are kept");
+    let mut buffer_alive = Vec::new();
+    alive.serialize(&mut buffer_alive)?;
     let index = file.open_tantivy_index().await?;
-    let dir = merge_tantivy_indexes(vec![index], &mapping)?;
+    let dir = rewrite_single_index(index, Some(buffer_alive))?;
     let summary = builder.finish(dir.tracked_directory())?;
     Ok(InplaceResult::Rewritten {
         data: Bytes::from(buffer),
@@ -345,40 +352,6 @@ fn build_row_key<Pk: PkType>(table_id: i64, pk_encoded: &[u8]) -> Result<Vec<u8>
             .map_err(|e| anyhow!("failed to encode row key: {e}"))?;
     }
     Ok(key)
-}
-
-fn build_single_segment_mapping(total_docs: u32, doc_ids: &[u32]) -> Result<MergeMapping> {
-    if doc_ids.is_empty() {
-        bail!("no documents selected for rewriting");
-    }
-    let doc_mapping = doc_ids
-        .iter()
-        .map(|&doc_id| tantivy::DocAddress {
-            segment_ord: 0,
-            doc_id,
-        })
-        .collect();
-    let alive = if doc_ids.len() == total_docs as usize {
-        None
-    } else {
-        let mut bitset = tantivy::common::BitSet::with_max_value_and_full(total_docs);
-        let mut keep = vec![false; total_docs as usize];
-        for &doc_id in doc_ids {
-            keep[doc_id as usize] = true;
-        }
-        for (idx, &is_kept) in keep.iter().enumerate() {
-            if !is_kept {
-                bitset.remove(idx as u32);
-            }
-        }
-        let mut buffer = Vec::new();
-        bitset.serialize(&mut buffer)?;
-        Some(buffer)
-    };
-    Ok(MergeMapping {
-        doc_mapping,
-        src_alive_bitsets: vec![alive],
-    })
 }
 
 fn validate_range_if_needed(spec: &InplaceSpec) -> Result<()> {

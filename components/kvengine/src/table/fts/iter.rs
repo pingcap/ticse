@@ -8,7 +8,7 @@ pub trait PkType: Send + Sync + 'static {
     type T<'a>;
 
     /// Decodes the pk from memory comparable form into its original data.
-    fn decode<'a>(encoded: &'a [u8]) -> Result<Self::T<'a>>;
+    fn decode(encoded: &[u8]) -> Result<Self::T<'_>>;
 }
 
 pub struct IntPk;
@@ -27,7 +27,7 @@ impl PkType for IntPk {
     const IS_INT: bool = true;
     type T<'a> = i64;
 
-    fn decode<'a>(encoded: &'a [u8]) -> Result<Self::T<'a>> {
+    fn decode(encoded: &[u8]) -> Result<Self::T<'_>> {
         if encoded.len() != 8 {
             bail!(
                 "Invalid IntPk encoded length: expected 8, got {}",
@@ -42,7 +42,7 @@ impl PkType for CommonPk {
     const IS_INT: bool = false;
     type T<'a> = &'a [u8];
 
-    fn decode<'a>(encoded: &'a [u8]) -> Result<Self::T<'a>> {
+    fn decode(encoded: &[u8]) -> Result<Self::T<'_>> {
         Ok(encoded)
     }
 }
