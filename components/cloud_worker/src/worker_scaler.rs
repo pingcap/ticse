@@ -192,7 +192,6 @@ pub(crate) struct WorkerPod {
     started_at: i64,
     updated_at: i64,
     svc_name: String,
-    canceled: bool,
     cleanup: bool,
     finished: bool,
     stopped_at: i64,
@@ -247,10 +246,9 @@ impl WorkerPod {
                 self.cleanup = true;
             } else {
                 let task = &tasks[0];
-                if task.canceled != self.canceled {
+                if task.canceled && self.stopped_at == 0 {
                     // the task is cleaned up by client.
                     info!("task {} is cleaned up by the client", self.name);
-                    self.canceled = true;
                     self.stopped_at = now_timestamp;
                 }
 
@@ -1102,7 +1100,6 @@ mod tests {
             50,
             300,
         );
-        assert!(worker_pod.canceled);
         assert!(!worker_pod.cleanup);
         worker_pod.update_task_states(Some(vec![task_states]), now_ts + 260, 50, 150, 50, 300);
         assert!(worker_pod.cleanup);
