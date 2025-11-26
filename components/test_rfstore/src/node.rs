@@ -9,6 +9,7 @@ use std::{
 use cloud_server::{node::Node, server::Result as ServerResult};
 use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
+use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use raftstore::coprocessor::CoprocessorHost;
 use rfstore::{
@@ -21,7 +22,6 @@ use test_pd_client::TestPdClient;
 use test_raftstore::Config;
 use tikv_util::{
     box_err,
-    config::VersionTrack,
     time::ThreadReadId,
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
@@ -118,14 +118,12 @@ impl Simulator for NodeCluster {
                 cfg.coprocessor.region_bucket_size,
             )
             .unwrap();
-        let store_cfg_tracker = Arc::new(VersionTrack::new(rf_store_cfg));
 
         let mut node = Node::new(
             system,
             &cfg.server,
-            store_cfg_tracker.clone(),
             self.pd_client.clone(),
-            bg_worker,
+            bg_worker.clone(),
             "",
         );
         node.try_bootstrap_store(engines.clone())
@@ -157,6 +155,7 @@ impl Simulator for NodeCluster {
             Arc::new(Mutex::new(store_meta)),
             coprocessor_host,
             importer,
+            HealthController::default(),
             cm,
         )?;
         assert!(node_id == 0 || node_id == node.id());
