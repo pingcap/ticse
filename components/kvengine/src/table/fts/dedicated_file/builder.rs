@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::{BufMut, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
-use protobuf::Message;
+use protobuf::{Message, RepeatedField};
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use xorf::BinaryFuse8;
 
@@ -35,6 +35,8 @@ pub struct DedicatedFileBuilderOptions {
     pub handle_block_size: usize,
     /// Checksum algorithm to use.
     pub checksum_type: ChecksumType,
+    /// Number of handle records between rank index entries.
+    pub rank_stride: u32,
 }
 
 impl Default for DedicatedFileBuilderOptions {
@@ -42,6 +44,7 @@ impl Default for DedicatedFileBuilderOptions {
         Self {
             handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32c,
+            rank_stride: 10_000,
         }
     }
 }
@@ -65,6 +68,7 @@ struct CurrentHandleBlock {
     versions: Vec<u64>,
     delete_marks: Vec<u8>,
     pk_count: u32,
+    record_count: u32,
 
     // State for checking order (encoded form for both IntPk and CommonPk)
     last_pk_encoded: Vec<u8>,
@@ -84,6 +88,7 @@ impl CurrentHandleBlock {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
+        self.record_count = 0;
         self.last_pk_encoded.clear();
         self.last_version = 0;
         self.serialized_buf.clear();
@@ -121,6 +126,8 @@ pub struct DedicatedFileBuilder<W: Write, Pk: PkType> {
     iblock: ftspb::DedFileIBlock,
     pk_hashes: HashSet<u64>, // For building the final PK filter (deduplicated)
     props: ftspb::DedFilePropBlock,
+    rank_entries: Vec<ftspb::DedFileRankEntry>,
+    global_record_idx: u64,
 
     // For tracking smallest and biggest row keys across all handles
     smallest_key: Vec<u8>,
@@ -176,6 +183,8 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             iblock: ftspb::DedFileIBlock::new(),
             pk_hashes: HashSet::new(),
             props,
+            rank_entries: Vec::new(),
+            global_record_idx: 0,
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
             current_row_key: Vec::new(),
@@ -197,6 +206,32 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             biggest_key.clear();
             biggest_key.extend_from_slice(row_key);
         }
+    }
+
+    fn current_block_id(&self) -> u32 {
+        self.iblock.hblock_start_key.len() as u32
+    }
+
+    fn on_record_appended(&mut self) -> Result<()> {
+        if self.options.rank_stride > 0 {
+            let record_idx = self.global_record_idx;
+            if record_idx % (self.options.rank_stride as u64) == 0 {
+                let mut entry = ftspb::DedFileRankEntry::new();
+                entry.set_block_id(self.current_block_id());
+                let local_idx = self
+                    .this_handle_block
+                    .record_count
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow!("record count is zero when creating rank entry"))?;
+                entry.set_local_idx(local_idx);
+                self.rank_entries.push(entry);
+            }
+        }
+        self.global_record_idx = self
+            .global_record_idx
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Too many handle records in DedicatedFile"))?;
+        Ok(())
     }
 
     /// Adds an encoded primary key with the corresponding row key.
@@ -245,49 +280,60 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
                 .extend_from_slice(pk_encoded);
         }
 
-        let block = &mut self.this_handle_block;
+        let (_is_new_pk, should_flush) = {
+            let block = &mut self.this_handle_block;
 
-        // Append PK data to the block
-        if !Pk::IS_INT {
-            block
-                .pk_common_offsets
-                .push(u64::try_from(block.pk_data.len())?);
-            block.current_size += 8;
-        }
-        block.pk_data.extend_from_slice(pk_encoded);
-        block.current_size += pk_encoded.len();
+            // Append PK data to the block
+            if !Pk::IS_INT {
+                block
+                    .pk_common_offsets
+                    .push(u64::try_from(block.pk_data.len())?);
+                block.current_size += 8;
+            }
+            block.pk_data.extend_from_slice(pk_encoded);
+            block.current_size += pk_encoded.len();
 
-        // Store version and delete_mark
-        block.versions.push(version);
-        block.delete_marks.push(is_delete as u8);
-        block.current_size += 8 + 1;
+            // Store version and delete_mark
+            block.versions.push(version);
+            block.delete_marks.push(is_delete as u8);
+            block.current_size += 8 + 1;
+            block.record_count = block
+                .record_count
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Too many handle records in a single Handle Block"))?;
 
-        block.pk_count = block
-            .pk_count
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
+            block.pk_count = block
+                .pk_count
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
+
+            let is_new_pk = block.pk_count == 1 || pk_encoded != block.last_pk_encoded.as_slice();
+            if is_new_pk && !is_delete {
+                self.props.pk_live_unique = self
+                    .props
+                    .pk_live_unique
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("Too many live PKs in DedicatedFile"))?;
+            }
+            let should_flush = is_new_pk && block.current_size >= self.options.handle_block_size;
+
+            self.pk_hashes.insert(farmhash::fingerprint64(pk_encoded));
+
+            // Update the state for the next call's order check.
+            block.last_pk_encoded.clear();
+            block.last_pk_encoded.extend_from_slice(pk_encoded);
+            block.last_version = version;
+
+            (is_new_pk, should_flush)
+        };
+
+        self.on_record_appended()?;
+
         self.props.pk_total = self
             .props
             .pk_total
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PK versions in DedicatedFile"))?;
-
-        let is_new_pk = block.pk_count == 1 || pk_encoded != block.last_pk_encoded.as_slice();
-        if is_new_pk && !is_delete {
-            self.props.pk_live_unique = self
-                .props
-                .pk_live_unique
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("Too many live PKs in DedicatedFile"))?;
-        }
-        let should_flush = is_new_pk && block.current_size >= self.options.handle_block_size;
-
-        self.pk_hashes.insert(farmhash::fingerprint64(pk_encoded));
-
-        // Update the state for the next call's order check.
-        block.last_pk_encoded.clear();
-        block.last_pk_encoded.extend_from_slice(pk_encoded);
-        block.last_version = version;
 
         // A handle block can only be flushed after all versions of a PK have been
         // added.
@@ -359,6 +405,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // --- Write Handle Block to writer ---
         self.iblock.hblock_start_key.push(block.start_key.clone());
         self.iblock.hblock_offsets.push(self.offset);
+        self.iblock.hblock_handle_num.push(block.pk_count);
 
         self.writer.write_all(buf)?;
         self.offset += buf.len() as u64;
@@ -451,6 +498,23 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             .checksum_type
             .append(meta_checksum, &filter_data);
 
+        // Write Rank Block
+        if self.options.rank_stride > 0 {
+            self.footer.rank_block_offset = self.offset;
+            let mut rank_block = ftspb::DedFileRankBlock::new();
+            rank_block.set_stride(self.options.rank_stride);
+            rank_block.set_entries(RepeatedField::from_vec(std::mem::take(
+                &mut self.rank_entries,
+            )));
+            let rank_data = rank_block.write_to_bytes()?;
+            self.writer.write_all(&rank_data)?;
+            self.offset += rank_data.len() as u64;
+            meta_checksum = self.options.checksum_type.append(meta_checksum, &rank_data);
+        } else {
+            self.footer.rank_block_offset = 0;
+            self.rank_entries.clear();
+        }
+
         // Write Property Block
         // Set smallest and biggest row keys in properties (like vector index)
         if !self.smallest_key.is_empty() {
@@ -541,6 +605,7 @@ mod tests {
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32,
+            rank_stride: 10000,
         };
         DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes()).unwrap()
     }
@@ -552,6 +617,7 @@ mod tests {
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32,
+            rank_stride: 10000,
         };
         DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes()).unwrap()
     }
@@ -565,6 +631,7 @@ mod tests {
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024, // 1 KB
             checksum_type: ChecksumType::Crc32,
+            rank_stride: 10000,
         };
         let mut builder: DedicatedFileBuilder<_, IntPk> =
             DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes())?;
@@ -588,6 +655,7 @@ mod tests {
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024, // 1 KB
             checksum_type: ChecksumType::Crc32,
+            rank_stride: 10000,
         };
         let mut builder: DedicatedFileBuilder<_, CommonPk> =
             DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes())?;
@@ -712,6 +780,7 @@ mod tests {
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024,
             checksum_type: ChecksumType::Crc32,
+            rank_stride: 10000,
         };
         let res: Result<DedicatedFileBuilder<_, IntPk>> =
             DedicatedFileBuilder::new(writer, options, 1, lp_key);

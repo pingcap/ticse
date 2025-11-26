@@ -41,7 +41,7 @@ pub const FTS_DEDICATED_FILE_MAGIC: u32 = 0xFEE74B2F;
 pub const FTS_DEDICATED_FILE_FORMAT_V1: u8 = 0x1;
 
 /// Size of serialized footer in bytes
-pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
+pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 60;
 
 // TODO List:
 // 1. Currently, DedicatedFile mmaps the tantivy index data in .xxx files, which
@@ -55,6 +55,7 @@ pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
 /// - 1 byte: format version
 /// - 1 byte: checksum type
 /// - 6 bytes: reserved
+/// - 8 bytes: rank block offset
 /// - 4 bytes: checksum of footer
 /// - 4 bytes: checksum of remaining meta blocks
 /// - 8 bytes: data block offset (Tantivy data)
@@ -67,6 +68,7 @@ pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
 pub struct DedicatedFileFooter {
     pub format: u8,
     pub checksum_type: ChecksumType,
+    pub rank_block_offset: u64,
     pub checksum_other_meta: u32,
     pub data_block_offset: u64,
     pub pk_filter_block_offset: u64,
@@ -76,6 +78,8 @@ pub struct DedicatedFileFooter {
 }
 
 impl DedicatedFileFooter {
+    const FOOTER_CHECKSUM_OFFSET: usize = 1 + 1 + 6 + 8;
+
     /// Get the size of the footer
     pub const fn footer_size() -> usize {
         FTS_DEDICATED_FILE_FOOTER_SIZE
@@ -86,6 +90,7 @@ impl DedicatedFileFooter {
         Self {
             format: FTS_DEDICATED_FILE_FORMAT_V1,
             checksum_type: ChecksumType::None,
+            rank_block_offset: 0,
             checksum_other_meta: 0,
             data_block_offset: 0,
             pk_filter_block_offset: 0,
@@ -106,6 +111,7 @@ impl DedicatedFileFooter {
         data.put_u8(self.format); // 1 byte: format version
         data.put_u8(self.checksum_type.value()); // 1 byte: checksum type
         data.put_slice(&[0; 6]); // 6 bytes: reserved
+        data.put_u64_le(self.rank_block_offset); // 8 bytes: rank block offset
         data.put_slice(&[0; 4]); // 4 bytes: placeholder for checksum of footer
         data.put_u32_le(self.checksum_other_meta); // 4 bytes: checksum of remaining meta blocks
         data.put_u64_le(self.data_block_offset); // 8 bytes: data block offset (Tantivy data)
@@ -116,7 +122,8 @@ impl DedicatedFileFooter {
 
         // Calculate and write the footer checksum
         let checksum_footer = self.checksum_type.checksum(&footer);
-        footer[8..12].copy_from_slice(&checksum_footer.to_le_bytes());
+        let start = Self::FOOTER_CHECKSUM_OFFSET;
+        footer[start..start + 4].copy_from_slice(&checksum_footer.to_le_bytes());
 
         w.write_all(&footer)?;
 
@@ -140,6 +147,7 @@ impl DedicatedFileFooter {
         let checksum_type_value = data.get_u8(); // 1 byte: checksum type
         let checksum_type = ChecksumType::from(checksum_type_value);
         data.advance(6); // 6 bytes: reserved
+        let rank_block_offset = data.get_u64_le(); // 8 bytes: rank block offset
         let checksum_footer = data.get_u32_le(); // 4 bytes: checksum of footer
         let checksum_other_meta = data.get_u32_le(); // 4 bytes: checksum of remaining meta blocks
         let data_block_offset = data.get_u64_le(); // 8 bytes: data block offset (Tantivy data)
@@ -168,10 +176,11 @@ impl DedicatedFileFooter {
 
         {
             // Verify footer's checksum
-            copied_data[8..12].fill(0);
+            let start = Self::FOOTER_CHECKSUM_OFFSET;
+            copied_data[start..start + 4].fill(0);
             let checksum_footer_actual = checksum_type.checksum(&copied_data);
             if checksum_footer != checksum_footer_actual {
-                copied_data[8..12].copy_from_slice(&checksum_footer.to_le_bytes());
+                copied_data[start..start + 4].copy_from_slice(&checksum_footer.to_le_bytes());
                 bail!(
                     "FtsDedicatedFile footer checksum mismatch, actual {:#08x}, expect {:#08x}, footer data: {}, ChecksumType={:?}",
                     checksum_footer_actual,
@@ -185,6 +194,7 @@ impl DedicatedFileFooter {
         Ok(Self {
             format,
             checksum_type,
+            rank_block_offset,
             checksum_other_meta,
             data_block_offset,
             pk_filter_block_offset,
@@ -236,6 +246,7 @@ struct DedicatedFileCore<Info, Pk> {
 
     iblock: TtlCache<ftspb::DedFileIBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
+    rank_block: TtlCache<ftspb::DedFileRankBlock>,
     props: ftspb::DedFilePropBlock,
     footer: DedicatedFileFooter,
     hblock_checked: RwLock<Vec<bool>>, // AtomicBool would be better
@@ -359,6 +370,34 @@ impl DedicatedFile<(), ()> {
         Ok(filter)
     }
 
+    /// Load the rank block from the dedicated file.
+    fn load_rank_block(
+        file: &dyn File,
+        footer: &DedicatedFileFooter,
+    ) -> Result<ftspb::DedFileRankBlock> {
+        if footer.rank_block_offset == 0 || footer.rank_block_offset >= footer.prop_offset {
+            bail!("Rank block offset missing or invalid");
+        }
+        if footer.rank_block_offset < footer.pk_filter_block_offset {
+            bail!(
+                "Rank block offset {:#x} is before PK filter block {:#x}",
+                footer.rank_block_offset,
+                footer.pk_filter_block_offset
+            );
+        }
+        let length = footer.prop_offset - footer.rank_block_offset;
+        if length == 0 {
+            bail!("Rank block has zero size, this should not happen");
+        }
+        let data = file.read_table_meta(footer.rank_block_offset, length as usize)?;
+        let mut block = ftspb::DedFileRankBlock::new();
+        block.merge_from_bytes(&data)?;
+        if block.get_stride() == 0 {
+            bail!("Rank block stride must be non-zero");
+        }
+        Ok(block)
+    }
+
     /// Create a new DedicatedFile from a remote file.
     pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<EDedicatedFile<()>> {
         EDedicatedFile::<()>::new_with_info(file, hblock_cache, ())
@@ -471,6 +510,7 @@ impl<Info> EDedicatedFile<Info> {
                     file,
                     iblock: TtlCache::default(),
                     pk_filter: TtlCache::default(),
+                    rank_block: TtlCache::default(),
                     props,
                     footer,
                     hblock_checked: RwLock::new(vec![]),
@@ -486,6 +526,7 @@ impl<Info> EDedicatedFile<Info> {
                     file,
                     iblock: TtlCache::default(),
                     pk_filter: TtlCache::default(),
+                    rank_block: TtlCache::default(),
                     props,
                     footer,
                     hblock_checked: RwLock::new(vec![]),
@@ -565,6 +606,46 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         Pk::IS_INT
     }
 
+    /// Returns the version at the given primary key index.
+    #[inline]
+    pub async fn version_at(&self, i: usize) -> u64 {
+        let (handle_idx, local_idx) = self
+            .locate_handle_position(i)
+            .expect("locate handle position failed");
+        let accessor = self
+            .access_hblock(handle_idx)
+            .await
+            .expect("get DedicatedFile handle block accessor failed.");
+
+        accessor.version_at(local_idx)
+    }
+
+    /// Returns the delete mark at the given primary key index.
+    #[inline]
+    pub async fn is_deleted_at(&self, i: usize) -> u8 {
+        let (handle_idx, local_idx) = self
+            .locate_handle_position(i)
+            .expect("locate handle position failed");
+        let accessor = self
+            .access_hblock(handle_idx)
+            .await
+            .expect("get DedicatedFile handle block accessor failed.");
+
+        accessor.is_deleted_at(local_idx)
+    }
+
+    pub async fn get_handle_by_idx(&self, i: usize) -> Bytes {
+        let (handle_idx, local_idx) = self
+            .locate_handle_position(i)
+            .expect("locate handle position failed");
+        let accessor = self
+            .access_hblock(handle_idx)
+            .await
+            .expect("get DedicatedFile handle block accessor failed.");
+
+        accessor.get_handle_by_idx(local_idx)
+    }
+
     /// Get or load Handle index block.
     fn get_iblock(&self) -> Result<Arc<ftspb::DedFileIBlock>> {
         // ... TtlCache get-or-create implementation ...
@@ -589,6 +670,17 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     /// Get property block.
     pub fn props(&self) -> &ftspb::DedFilePropBlock {
         &self.0.props
+    }
+
+    fn get_rank_block(&self) -> Result<Option<Arc<ftspb::DedFileRankBlock>>> {
+        if self.0.footer.rank_block_offset == 0 {
+            return Ok(None);
+        }
+        let block = self
+            .0
+            .rank_block
+            .get(|| DedicatedFile::load_rank_block(self.0.file.as_ref(), &self.0.footer))?;
+        Ok(Some(block))
     }
 
     /// Build a Tantivy reader from the embedded index data.
@@ -737,6 +829,78 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
             .downcast::<HBlockAccessor<Pk>>()
             .map_err(|_| anyhow!("PK type mismatch in cache"))
     }
+
+    fn locate_handle_position(&self, idx: usize) -> Result<(usize, usize)> {
+        let iblock = self.get_iblock()?;
+        if let Some(pos) = self.locate_with_rank(idx, &iblock)? {
+            return Ok(pos);
+        }
+        Self::locate_linear(idx, &iblock)
+    }
+
+    fn locate_with_rank(
+        &self,
+        idx: usize,
+        iblock: &ftspb::DedFileIBlock,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some(rank_block) = self.get_rank_block()? else {
+            return Ok(None);
+        };
+        let stride = rank_block.get_stride() as usize;
+        if stride == 0 {
+            return Ok(None);
+        }
+        let entries = rank_block.get_entries();
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let bucket = idx / stride;
+        if bucket >= entries.len() {
+            return Ok(None);
+        }
+        let entry = &entries[bucket];
+        let mut block_idx = entry.get_block_id() as usize;
+        if block_idx >= iblock.hblock_handle_num.len() {
+            return Ok(None);
+        }
+        let mut local_idx = entry.get_local_idx() as usize;
+        let mut remaining = idx - bucket * stride;
+        while remaining > 0 {
+            let block_count = iblock.hblock_handle_num[block_idx] as usize;
+            if local_idx >= block_count {
+                return Ok(None);
+            }
+            let available = block_count - local_idx - 1;
+            if remaining <= available {
+                local_idx += remaining;
+                remaining = 0;
+            } else {
+                remaining = remaining
+                    .checked_sub(available + 1)
+                    .ok_or_else(|| anyhow!("rank locator underflow"))?;
+                block_idx += 1;
+                local_idx = 0;
+                if block_idx >= iblock.hblock_handle_num.len() {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some((block_idx, local_idx)))
+    }
+
+    fn locate_linear(idx: usize, iblock: &ftspb::DedFileIBlock) -> Result<(usize, usize)> {
+        let mut remaining = idx;
+        for (block_idx, count) in iblock.get_hblock_handle_num().iter().enumerate() {
+            let block_count = *count as usize;
+            if remaining < block_count {
+                return Ok((block_idx, remaining));
+            }
+            remaining = remaining
+                .checked_sub(block_count)
+                .ok_or_else(|| anyhow!("handle index underflow"))?;
+        }
+        bail!("handle index {} out of range", idx);
+    }
 }
 
 /// A zero-copy accessor for reading Handle Block.
@@ -877,5 +1041,26 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         }
 
         Ok(())
+    }
+
+    /// Returns the version at the given primary key index.
+    #[inline]
+    pub fn version_at(&self, i: usize) -> u64 {
+        self.unsafe_versions[i]
+    }
+
+    /// Returns the delete mark at the given primary key index.
+    #[inline]
+    pub fn is_deleted_at(&self, i: usize) -> u8 {
+        self.unsafe_delete_marks[i]
+    }
+
+    pub fn get_handle_by_idx(&self, i: usize) -> Bytes {
+        if Pk::IS_INT {
+            return self.pk_data.slice(i * 8..i * 8 + 8);
+        }
+        let start_offset = self.unsafe_pk_common_offsets[i] as usize;
+        let end_offset = self.unsafe_pk_common_offsets[i + 1] as usize;
+        self.pk_data.slice(start_offset..end_offset)
     }
 }

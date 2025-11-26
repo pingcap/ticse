@@ -107,7 +107,8 @@ async fn test_finish_handle_block() -> Result<()> {
 
     // Verify other metadata block offsets
     assert!(footer.pk_filter_block_offset > footer.iblock_offset);
-    assert!(footer.prop_offset > footer.pk_filter_block_offset);
+    assert!(footer.rank_block_offset > footer.pk_filter_block_offset);
+    assert!(footer.prop_offset > footer.rank_block_offset);
 
     // Verify properties can be loaded
     let props = dedicated_file.props();
@@ -346,6 +347,7 @@ async fn test_footer_marshal_unmarshal_with_checksum() {
     let mut f = DedicatedFileFooter::new();
     f.checksum_type = ChecksumType::Crc32c;
     f.checksum_other_meta = 0xA1B2_C3D4;
+    f.rank_block_offset = 0x55_66_77_88;
     f.data_block_offset = 0x10_20_30_40;
     f.pk_filter_block_offset = 0x20_30_40_50;
     f.iblock_offset = 0x30_40_50_60;
@@ -358,6 +360,7 @@ async fn test_footer_marshal_unmarshal_with_checksum() {
     let f2 = DedicatedFileFooter::unmarshal(&buf).unwrap();
     assert_eq!(f2.format, f.format);
     assert_eq!(f2.checksum_type.value(), f.checksum_type.value());
+    assert_eq!(f2.rank_block_offset, f.rank_block_offset);
     assert_eq!(f2.checksum_other_meta, f.checksum_other_meta);
     assert_eq!(f2.data_block_offset, f.data_block_offset);
     assert_eq!(f2.pk_filter_block_offset, f.pk_filter_block_offset);
@@ -446,6 +449,91 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         assert!(result.is_ok());
         assert!(!result.unwrap());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_rank_block_random_access() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1; // force flush per handle
+    options.rank_stride = 2;
+    let mut builder: builder::DedicatedFileBuilder<_, CommonPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"rank_lp")?;
+
+    let mut expected_handles = Vec::new();
+    let dataset = [
+        (b"alpha".as_ref(), vec![100u64, 95]),
+        (b"bravo".as_ref(), vec![90]),
+        (b"charlie".as_ref(), vec![85, 80, 75]),
+        (b"delta".as_ref(), vec![70]),
+        (b"echo".as_ref(), vec![65]),
+    ];
+    for (handle, versions) in dataset {
+        for version in versions {
+            builder.add_pk(handle, version, false)?;
+            expected_handles.push((handle.to_vec(), version));
+        }
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = match dedicated_file {
+        EDedicatedFile::Common(f) => f,
+        _ => panic!("Expected CommonPk variant"),
+    };
+    assert!(
+        dedicated_file.footer().rank_block_offset > 0,
+        "rank block offset should be present"
+    );
+
+    for (idx, (expected_handle, expected_version)) in expected_handles.iter().enumerate() {
+        let handle_bytes = dedicated_file.get_handle_by_idx(idx).await;
+        assert_eq!(
+            handle_bytes.as_ref(),
+            expected_handle.as_slice(),
+            "handle mismatch at index {}",
+            idx
+        );
+        let version = dedicated_file.version_at(idx).await;
+        assert_eq!(
+            version, *expected_version,
+            "version mismatch at index {}",
+            idx
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_rank_stride_disabled() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.rank_stride = 0;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"rank_off")?;
+
+    for i in 0..10 {
+        builder.add_pk(i, 100 - i as u64, false)?;
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = match dedicated_file {
+        EDedicatedFile::Int(f) => f,
+        _ => panic!("Expected IntPk variant"),
+    };
+    assert_eq!(
+        dedicated_file.footer().rank_block_offset,
+        0,
+        "rank block should be skipped when stride is zero"
+    );
+
+    // Fallback path still works.
+    let handle = dedicated_file.get_handle_by_idx(5).await;
+    assert_eq!(handle.len(), 8);
+
     Ok(())
 }
 

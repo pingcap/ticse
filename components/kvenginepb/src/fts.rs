@@ -2136,6 +2136,7 @@ pub struct DedFileIBlock {
     // message fields
     pub hblock_start_key: ::protobuf::RepeatedField<::std::vec::Vec<u8>>,
     pub hblock_offsets: ::std::vec::Vec<u64>,
+    pub hblock_handle_num: ::std::vec::Vec<u32>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2201,6 +2202,31 @@ impl DedFileIBlock {
     pub fn take_hblock_offsets(&mut self) -> ::std::vec::Vec<u64> {
         ::std::mem::replace(&mut self.hblock_offsets, ::std::vec::Vec::new())
     }
+
+    // repeated uint32 hblock_handle_num = 3;
+
+
+    pub fn get_hblock_handle_num(&self) -> &[u32] {
+        &self.hblock_handle_num
+    }
+    pub fn clear_hblock_handle_num(&mut self) {
+        self.hblock_handle_num.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_hblock_handle_num(&mut self, v: ::std::vec::Vec<u32>) {
+        self.hblock_handle_num = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_hblock_handle_num(&mut self) -> &mut ::std::vec::Vec<u32> {
+        &mut self.hblock_handle_num
+    }
+
+    // Take field
+    pub fn take_hblock_handle_num(&mut self) -> ::std::vec::Vec<u32> {
+        ::std::mem::replace(&mut self.hblock_handle_num, ::std::vec::Vec::new())
+    }
 }
 
 impl ::protobuf::Message for DedFileIBlock {
@@ -2217,6 +2243,9 @@ impl ::protobuf::Message for DedFileIBlock {
                 },
                 2 => {
                     ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.hblock_offsets)?;
+                },
+                3 => {
+                    ::protobuf::rt::read_repeated_uint32_into(wire_type, is, &mut self.hblock_handle_num)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -2236,6 +2265,9 @@ impl ::protobuf::Message for DedFileIBlock {
         for value in &self.hblock_offsets {
             my_size += ::protobuf::rt::value_size(2, *value, ::protobuf::wire_format::WireTypeVarint);
         };
+        for value in &self.hblock_handle_num {
+            my_size += ::protobuf::rt::value_size(3, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2247,6 +2279,9 @@ impl ::protobuf::Message for DedFileIBlock {
         };
         for v in &self.hblock_offsets {
             os.write_uint64(2, *v)?;
+        };
+        for v in &self.hblock_handle_num {
+            os.write_uint32(3, *v)?;
         };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -2300,6 +2335,11 @@ impl ::protobuf::Message for DedFileIBlock {
                     |m: &DedFileIBlock| { &m.hblock_offsets },
                     |m: &mut DedFileIBlock| { &mut m.hblock_offsets },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "hblock_handle_num",
+                    |m: &DedFileIBlock| { &m.hblock_handle_num },
+                    |m: &mut DedFileIBlock| { &mut m.hblock_handle_num },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<DedFileIBlock>(
                     "DedFileIBlock",
                     fields,
@@ -2324,6 +2364,7 @@ impl ::protobuf::Clear for DedFileIBlock {
     fn clear(&mut self) {
         self.hblock_start_key.clear();
         self.hblock_offsets.clear();
+        self.hblock_handle_num.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2335,6 +2376,7 @@ impl ::protobuf::PbPrint for DedFileIBlock {
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.hblock_start_key, "hblock_start_key", buf);
         ::protobuf::PbPrint::fmt(&self.hblock_offsets, "hblock_offsets", buf);
+        ::protobuf::PbPrint::fmt(&self.hblock_handle_num, "hblock_handle_num", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2347,11 +2389,454 @@ impl ::std::fmt::Debug for DedFileIBlock {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.hblock_start_key, "hblock_start_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.hblock_offsets, "hblock_offsets", &mut s);
+        ::protobuf::PbPrint::fmt(&self.hblock_handle_num, "hblock_handle_num", &mut s);
         write!(f, "{}", s)
     }
 }
 
 impl ::protobuf::reflect::ProtobufValue for DedFileIBlock {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct DedFileRankEntry {
+    // message fields
+    pub block_id: u32,
+    pub local_idx: u32,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a DedFileRankEntry {
+    fn default() -> &'a DedFileRankEntry {
+        <DedFileRankEntry as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl DedFileRankEntry {
+    pub fn new() -> DedFileRankEntry {
+        ::std::default::Default::default()
+    }
+
+    // uint32 block_id = 1;
+
+
+    pub fn get_block_id(&self) -> u32 {
+        self.block_id
+    }
+    pub fn clear_block_id(&mut self) {
+        self.block_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_block_id(&mut self, v: u32) {
+        self.block_id = v;
+    }
+
+    // uint32 local_idx = 2;
+
+
+    pub fn get_local_idx(&self) -> u32 {
+        self.local_idx
+    }
+    pub fn clear_local_idx(&mut self) {
+        self.local_idx = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_local_idx(&mut self, v: u32) {
+        self.local_idx = v;
+    }
+}
+
+impl ::protobuf::Message for DedFileRankEntry {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.block_id = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.local_idx = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.block_id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.block_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.local_idx != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.local_idx, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.block_id != 0 {
+            os.write_uint32(1, self.block_id)?;
+        }
+        if self.local_idx != 0 {
+            os.write_uint32(2, self.local_idx)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> DedFileRankEntry {
+        DedFileRankEntry::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "block_id",
+                    |m: &DedFileRankEntry| { &m.block_id },
+                    |m: &mut DedFileRankEntry| { &mut m.block_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "local_idx",
+                    |m: &DedFileRankEntry| { &m.local_idx },
+                    |m: &mut DedFileRankEntry| { &mut m.local_idx },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<DedFileRankEntry>(
+                    "DedFileRankEntry",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static DedFileRankEntry {
+        static mut instance: ::protobuf::lazy::Lazy<DedFileRankEntry> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const DedFileRankEntry,
+        };
+        unsafe {
+            instance.get(DedFileRankEntry::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for DedFileRankEntry {
+    fn clear(&mut self) {
+        self.block_id = 0;
+        self.local_idx = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for DedFileRankEntry {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.block_id, "block_id", buf);
+        ::protobuf::PbPrint::fmt(&self.local_idx, "local_idx", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for DedFileRankEntry {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.block_id, "block_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.local_idx, "local_idx", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for DedFileRankEntry {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct DedFileRankBlock {
+    // message fields
+    pub entries: ::protobuf::RepeatedField<DedFileRankEntry>,
+    pub stride: u32,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a DedFileRankBlock {
+    fn default() -> &'a DedFileRankBlock {
+        <DedFileRankBlock as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl DedFileRankBlock {
+    pub fn new() -> DedFileRankBlock {
+        ::std::default::Default::default()
+    }
+
+    // repeated .enginepb.DedFileRankEntry entries = 1;
+
+
+    pub fn get_entries(&self) -> &[DedFileRankEntry] {
+        &self.entries
+    }
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_entries(&mut self, v: ::protobuf::RepeatedField<DedFileRankEntry>) {
+        self.entries = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_entries(&mut self) -> &mut ::protobuf::RepeatedField<DedFileRankEntry> {
+        &mut self.entries
+    }
+
+    // Take field
+    pub fn take_entries(&mut self) -> ::protobuf::RepeatedField<DedFileRankEntry> {
+        ::std::mem::replace(&mut self.entries, ::protobuf::RepeatedField::new())
+    }
+
+    // uint32 stride = 2;
+
+
+    pub fn get_stride(&self) -> u32 {
+        self.stride
+    }
+    pub fn clear_stride(&mut self) {
+        self.stride = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_stride(&mut self, v: u32) {
+        self.stride = v;
+    }
+}
+
+impl ::protobuf::Message for DedFileRankBlock {
+    fn is_initialized(&self) -> bool {
+        for v in &self.entries {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.entries)?;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.stride = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        for value in &self.entries {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
+        if self.stride != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.stride, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        for v in &self.entries {
+            os.write_tag(1, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
+        if self.stride != 0 {
+            os.write_uint32(2, self.stride)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> DedFileRankBlock {
+        DedFileRankBlock::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileRankEntry>>(
+                    "entries",
+                    |m: &DedFileRankBlock| { &m.entries },
+                    |m: &mut DedFileRankBlock| { &mut m.entries },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "stride",
+                    |m: &DedFileRankBlock| { &m.stride },
+                    |m: &mut DedFileRankBlock| { &mut m.stride },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<DedFileRankBlock>(
+                    "DedFileRankBlock",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static DedFileRankBlock {
+        static mut instance: ::protobuf::lazy::Lazy<DedFileRankBlock> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const DedFileRankBlock,
+        };
+        unsafe {
+            instance.get(DedFileRankBlock::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for DedFileRankBlock {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.stride = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for DedFileRankBlock {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.entries, "entries", buf);
+        ::protobuf::PbPrint::fmt(&self.stride, "stride", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for DedFileRankBlock {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.entries, "entries", &mut s);
+        ::protobuf::PbPrint::fmt(&self.stride, "stride", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for DedFileRankBlock {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -2861,15 +3346,19 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     nepb.DedFileTFileRangeB\0\x12,\n\x05store\x18\x06\x20\x01(\x0b2\x1b.engi\
     nepb.DedFileTFileRangeB\0\x12+\n\x04fast\x18\x07\x20\x01(\x0b2\x1b.engin\
     epb.DedFileTFileRangeB\0\x120\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x1b.eng\
-    inepb.DedFileTFileRangeB\0:\0\"G\n\rDedFileIBlock\x12\x1a\n\x10hblock_st\
+    inepb.DedFileTFileRangeB\0:\0\"d\n\rDedFileIBlock\x12\x1a\n\x10hblock_st\
     art_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\
-    \x03(\x04B\0:\0\"\xe2\x01\n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\
-    \x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\
-    \x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08pk_total\x18\
-    \x04\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\x05\x20\x01(\x04B\0\
-    \x12\x16\n\x0csmallest_key\x18\n\x20\x01(\x0cB\0\x12\x15\n\x0blargest_ke\
-    y\x18\x0b\x20\x01(\x0cB\0\x120\n\rtantivy_files\x18\x14\x20\x01(\x0b2\
-    \x17.enginepb.DedFileTFilesB\0:\0B\0b\x06proto3\
+    \x03(\x04B\0\x12\x1b\n\x11hblock_handle_num\x18\x03\x20\x03(\rB\0:\0\"=\
+    \n\x10DedFileRankEntry\x12\x12\n\x08block_id\x18\x01\x20\x01(\rB\0\x12\
+    \x13\n\tlocal_idx\x18\x02\x20\x01(\rB\0:\0\"U\n\x10DedFileRankBlock\x12-\
+    \n\x07entries\x18\x01\x20\x03(\x0b2\x1a.enginepb.DedFileRankEntryB\0\x12\
+    \x10\n\x06stride\x18\x02\x20\x01(\rB\0:\0\"\xe2\x01\n\x10DedFilePropBloc\
+    k\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\
+    \x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\
+    \x12\x12\n\x08pk_total\x18\x04\x20\x01(\x04B\0\x12\x18\n\x0epk_live_uniq\
+    ue\x18\x05\x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\n\x20\x01(\x0cB\
+    \0\x12\x15\n\x0blargest_key\x18\x0b\x20\x01(\x0cB\0\x120\n\rtantivy_file\
+    s\x18\x14\x20\x01(\x0b2\x17.enginepb.DedFileTFilesB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
