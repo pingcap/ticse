@@ -155,6 +155,8 @@ impl ReplicationWorkerConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct SafepointConfig {
     /// `gc_ttl` is the time-to-live when replication worker set service
     /// safepoint. It is defined the same as `gc-ttl` of TiCDC.

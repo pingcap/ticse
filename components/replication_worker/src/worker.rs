@@ -217,7 +217,7 @@ impl ReplicationWorker {
         for keyspace_id in keyspace_ids {
             let states_bin = merged_engine.get_keyspace_states(keyspace_id).unwrap();
             let states: KeyspaceStates = serde_json::from_slice(&states_bin).unwrap();
-            let ks_feeds = KeyspaceChangefeeds::from(&states);
+            let ks_feeds = KeyspaceChangefeeds::from_states(keyspace_id, &states);
             let cdc_addr = states.cdc_addr.clone();
             let mut task_service: Box<dyn KeyspaceService> = if states.is_provisioned() {
                 Box::new(KeyspaceProvisionedService::new(
@@ -599,15 +599,15 @@ impl ReplicationWorker {
         &mut self,
         keyspace_id: u32,
         changefeed_id: String,
-        start_ts: u64,
+        origin_start_ts: u64,
         origin_body: Bytes,
         cb: Box<dyn FnOnce(Result<(StatusCode, Bytes)>) + Send>,
     ) {
         let tag = format!("{keyspace_id}:new_task");
 
-        let body = match Self::handle_start_ts(
+        let (start_ts, body) = match Self::handle_start_ts(
             &tag,
-            start_ts,
+            origin_start_ts,
             origin_body,
             self.last_update_ts.into_inner(),
         ) {
@@ -689,30 +689,33 @@ impl ReplicationWorker {
 
     fn handle_start_ts(
         tag: &str,
-        start_ts: u64,
-        body: Bytes,
+        origin_start_ts: u64,
+        origin_body: Bytes,
         last_update_ts: u64,
-    ) -> Result<Bytes> {
+    ) -> Result<(u64 /* new_start_ts */, Bytes /* new_body */)> {
         if last_update_ts == 0 {
             return Err(Error::OtherError("replication worker not ready".into()));
         }
-        if start_ts > 0 {
-            if start_ts <= last_update_ts {
-                Ok(body)
+        if origin_start_ts > 0 {
+            if origin_start_ts <= last_update_ts {
+                Ok((origin_start_ts, origin_body))
             } else {
-                error!("{}: start_ts too large", tag; "start_ts" => start_ts, "last_update_ts" => last_update_ts);
+                error!("{}: start_ts too large", tag; "start_ts" => origin_start_ts, "last_update_ts" => last_update_ts);
                 Err(Error::OtherError(
                     format!("start_ts too large (> {})", last_update_ts).into(),
                 ))
             }
         } else {
-            let Ok(Value::Object(mut js_value)) = serde_json::from_slice(&body) else {
+            let Ok(Value::Object(mut js_value)) = serde_json::from_slice(&origin_body) else {
                 // The format has been verified in scheduler.
                 unreachable!();
             };
             debug!("{}: set start_ts as {}", tag, last_update_ts);
             js_value.insert("start_ts".into(), json!(last_update_ts));
-            Ok(serde_json::to_vec(&json!(js_value)).unwrap().into())
+            Ok((
+                last_update_ts,
+                serde_json::to_vec(&json!(js_value)).unwrap().into(),
+            ))
         }
     }
 
@@ -2702,8 +2705,9 @@ mod tests {
                 "b": "b",
             });
             let req_body = serde_json::to_vec(&req).unwrap();
-            let updated_body =
+            let (updated_start_ts, updated_body) =
                 ReplicationWorker::handle_start_ts("tag", 0, req_body.into(), 1000).unwrap();
+            assert_eq!(updated_start_ts, 1000);
             assert_eq!(
                 String::from_utf8_lossy(&updated_body),
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":1000}"#
@@ -2723,8 +2727,9 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("start_ts too large"));
 
-            let updated_body =
+            let (updated_start_ts, updated_body) =
                 ReplicationWorker::handle_start_ts("tag", 500, req_body.into(), 1000).unwrap();
+            assert_eq!(updated_start_ts, 500);
             assert_eq!(
                 String::from_utf8_lossy(&updated_body),
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":500}"#
