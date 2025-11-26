@@ -163,12 +163,16 @@ pub struct SafepointConfig {
     pub gc_ttl: ReadableDuration,
     /// The time-to-live when replication worker set service safepoint during
     /// creating changefeed to ensure that the `start_ts` of the changefeed is
-    /// available during creation.
+    /// available during changefeed initialization.
+    ///
+    /// The value should not be too small, or the safepoint will expire before
+    /// changefeed initialized.
+    ///
+    /// And the value should not be too large, as we do not remove the safepoint
+    /// for easier.
     pub create_changefeed_gc_ttl: ReadableDuration,
     /// The interval to sync GC safepoint of changefeeds from TiCDC.
     pub sync_safepoint_interval: ReadableDuration,
-    /// The timeout should be small. Otherwise, it will block the creation of
-    /// changefeed.
     pub sync_ticdc_timeout: ReadableDuration,
 }
 
@@ -178,7 +182,7 @@ impl Default for SafepointConfig {
             gc_ttl: ReadableDuration::hours(24),
             create_changefeed_gc_ttl: ReadableDuration::minutes(10),
             sync_safepoint_interval: ReadableDuration::minutes(1),
-            sync_ticdc_timeout: ReadableDuration::secs(10),
+            sync_ticdc_timeout: ReadableDuration::secs(30),
         }
     }
 }
@@ -515,10 +519,8 @@ impl Tikv for ReplicationService {
             .unwrap_or_else(|| shard.outer_end.clone());
         let read_ts = Some(req.get_version());
         let snap_access = shard.new_snap_access();
-        let runtime = self.runtime.clone();
         let task = async move {
             tikv_util::set_current_region(region_id);
-            let _enter = runtime.enter();
             // TODO: handle locks.
             let mut iter = snap_access
                 .new_iterator_async(WRITE_CF, false, false, read_ts, false)
@@ -544,13 +546,28 @@ impl Tikv for ReplicationService {
                 iter.next_async().await;
             }
             resp.set_pairs(kv_pairs.into());
-            sink.success(resp)
-                .unwrap_or_else(|e| {
-                    error!("kv_scan failed"; "error" => ?e);
-                })
-                .await
+            resp
         };
-        ctx.spawn(tikv_util::init_task_local(task));
+        let resp = self.runtime.spawn(tikv_util::init_task_local(task));
+        let fut = async move {
+            match resp.await {
+                Ok(resp) => sink.success(resp).await,
+                Err(err) if err.is_panic() => {
+                    panic!("kv_scan panic");
+                }
+                Err(err) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::CANCELLED,
+                        format!("{}", err),
+                    ))
+                    .await
+                }
+            }
+            .unwrap_or_else(|e| {
+                error!("kv_scan rpc failed"; "error" => ?e);
+            });
+        };
+        ctx.spawn(fut);
     }
 
     fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
@@ -572,10 +589,8 @@ impl Tikv for ReplicationService {
         let shard = res.unwrap();
         let snap_access = shard.new_snap_access();
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
-        let runtime = self.runtime.clone();
         let task = async move {
             tikv_util::set_current_region(region_id);
-            let _enter = runtime.enter();
             // TODO: handle locks.
             let item = snap_access
                 .get_async(WRITE_CF, &key, req.get_version())
@@ -585,13 +600,28 @@ impl Tikv for ReplicationService {
             } else {
                 resp.set_not_found(true);
             }
-            sink.success(resp)
-                .unwrap_or_else(|e| {
-                    error!("kv_get failed"; "error" => ?e);
-                })
-                .await
+            resp
         };
-        ctx.spawn(tikv_util::init_task_local(task));
+        let resp = self.runtime.spawn(tikv_util::init_task_local(task));
+        let fut = async move {
+            match resp.await {
+                Ok(resp) => sink.success(resp).await,
+                Err(err) if err.is_panic() => {
+                    panic!("kv_get panic");
+                }
+                Err(err) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::CANCELLED,
+                        format!("{}", err),
+                    ))
+                    .await
+                }
+            }
+            .unwrap_or_else(|e| {
+                error!("kv_get rpc failed"; "error" => ?e);
+            });
+        };
+        ctx.spawn(fut);
     }
 
     fn kv_scan_lock(

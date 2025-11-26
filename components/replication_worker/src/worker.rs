@@ -649,7 +649,6 @@ impl ReplicationWorker {
         let states = ks.get_states_mut();
         let req_body = match states.feeds.entry(changefeed_id.clone()) {
             Entry::Vacant(e) => {
-                // Consider as a retry request.
                 // TODO: verify the request parameter.
                 e.insert(body_string);
                 self.safepoint_mgr
@@ -662,8 +661,10 @@ impl ReplicationWorker {
                 body
             }
             Entry::Occupied(e) => {
+                // Consider as a retry request.
                 // Use the saved body, to ensure that the request between replication worker &
                 // TiCDC are the same.
+                // TODO: verify the request parameter not changed.
                 Bytes::copy_from_slice(e.get().as_bytes())
             }
         };
@@ -1828,7 +1829,7 @@ impl ReplicationWorker {
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         if self.keyspaces.contains_key(&keyspace_id) {
-            // Accept duplicate add_keyspace request.
+            // Accept duplicated add_keyspace request.
             cb(Ok(()));
             return;
         }
@@ -2041,7 +2042,7 @@ impl ReplicationWorker {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
         let ks = match self.keyspaces.entry(keyspace_id) {
             HashMapEntry::Vacant(_) => {
-                // Accept duplicate remove_keyspace request.
+                // Accept duplicated remove_keyspace request.
                 cb(Ok(()));
                 return;
             }
