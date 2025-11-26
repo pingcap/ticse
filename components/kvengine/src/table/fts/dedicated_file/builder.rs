@@ -236,26 +236,6 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         Ok(())
     }
 
-    /// Adds an encoded primary key with the corresponding row key.
-    /// This is useful when the caller already has the encoded PK and row key.
-    pub fn add_pk_encoded(
-        &mut self,
-        pk_encoded: &[u8],
-        row_key: &[u8],
-        version: u64,
-        is_delete: bool,
-    ) -> Result<()> {
-        if pk_encoded.is_empty() {
-            bail!("PK cannot be empty.");
-        }
-
-        self.add_pk_encoded_(pk_encoded, version, is_delete)?;
-
-        Self::update_row_key_bounds(row_key, &mut self.smallest_key, &mut self.biggest_key);
-
-        Ok(())
-    }
-
     /// Internal method to add an encoded PK with version and delete mark.
     /// This is the common implementation for both IntPk and CommonPk.
     fn add_pk_encoded_(&mut self, pk_encoded: &[u8], version: u64, is_delete: bool) -> Result<()> {
