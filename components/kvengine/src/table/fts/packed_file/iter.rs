@@ -177,7 +177,7 @@ mod tests {
         );
 
         // Create test data with int PKs in sorted order
-        builder.start_lp(1, true, b"lp_test")?;
+        builder.start_lp(1, 0, true, b"lp_test")?;
         builder.add_pk_int(1, 100, false)?; // pk=1, version=100, not deleted
         builder.add_pk_int(1, 50, true)?; // pk=1, version=50, deleted (older version)
         builder.add_pk_int(3, 200, false)?; // pk=3, version=200, not deleted
@@ -246,7 +246,7 @@ mod tests {
         );
 
         // Create test data with common PKs in sorted order
-        builder.start_lp(1, false, b"lp_common")?;
+        builder.start_lp(1, 0, false, b"lp_common")?;
         builder.add_pk_common(b"key_a", 100, false)?; // pk="key_a", version=100, not deleted
         builder.add_pk_common(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
         builder.add_pk_common(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
@@ -305,7 +305,7 @@ mod tests {
         );
 
         // Create LP with single PK to avoid "must have at least one PK" error
-        builder.start_lp(1, true, b"lp_single")?;
+        builder.start_lp(1, 0, true, b"lp_single")?;
         builder.add_pk_int(42, 100, false)?;
         builder.set_tantivy_index(b"single_index")?;
         builder.finish_lp()?;
@@ -348,19 +348,19 @@ mod tests {
 
         // Create 3 LPs in sorted order
         let lp1 = lp_key(1, 1);
-        builder.start_lp(1, true, &lp1)?;
+        builder.start_lp(1, 1, true, &lp1)?;
         builder.add_pk_int(10, 100, false)?;
         builder.set_tantivy_index(b"tantivy_1")?;
         builder.finish_lp()?;
 
         let lp2 = lp_key(1, 2);
-        builder.start_lp(1, true, &lp2)?;
+        builder.start_lp(1, 2, true, &lp2)?;
         builder.add_pk_int(20, 200, false)?;
         builder.set_tantivy_index(b"tantivy_2")?;
         builder.finish_lp()?;
 
         let lp3 = lp_key(2, 1);
-        builder.start_lp(2, true, &lp3)?;
+        builder.start_lp(2, 1, true, &lp3)?;
         builder.add_pk_int(30, 300, false)?;
         builder.set_tantivy_index(b"tantivy_3")?;
         builder.finish_lp()?;
@@ -423,7 +423,7 @@ mod tests {
         );
 
         let lp1 = lp_key(5, 10);
-        builder.start_lp(5, false, &lp1)?;
+        builder.start_lp(5, 0, false, &lp1)?;
         builder.add_pk_common(b"key_a", 100, false)?;
         builder.add_pk_common(b"key_b", 99, true)?;
         builder.set_tantivy_index(b"test_index")?;

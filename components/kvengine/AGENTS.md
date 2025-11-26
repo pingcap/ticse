@@ -84,6 +84,12 @@ cargo test --package kvengine --lib -- table::fts:: --nocapture
 
 - **Logical partition keys**: Format is `lp_key(table_id, index_id)` - ensure consistency
 - **IndexReader integration**: Test actual search functionality, not just index creation
+
+## Style / API reminders
+
+- Keep the public API surface minimal; prefer reusing existing methods instead of adding new ones.
+- Prefer `pub` over `pub(crate)` unless there is a strong reason; avoid hacky visibility levels.
+- Follow existing code patterns; don't invent new styles unless necessary or explicitly requested.
 - **Query object creation**: Use proper `FtsQueryInfo` setup for different query types
 - **Search validation**: Verify both document presence and absence in search results
 - **Multi-index isolation**: Ensure searches in one index don't return results from other indexes
