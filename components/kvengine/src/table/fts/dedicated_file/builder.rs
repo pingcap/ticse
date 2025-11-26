@@ -154,6 +154,7 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         writer: W,
         options: DedicatedFileBuilderOptions,
         table_id: i64,
+        index_id: i64,
         lp_key: &[u8],
     ) -> Result<Self> {
         // Check if LP key is empty as soon as it's provided
@@ -168,6 +169,7 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         props.set_is_int_handle(Pk::IS_INT);
         props.set_lp_key(lp_key.to_vec());
         props.set_table_id(table_id);
+        props.set_index_id(index_id);
 
         Ok(Self {
             writer,
@@ -557,7 +559,7 @@ mod tests {
             handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32,
         };
-        DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes()).unwrap()
+        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
     }
 
     /// Create a test DedicatedFileBuilder for CommonPk
@@ -568,7 +570,7 @@ mod tests {
             handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32,
         };
-        DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes()).unwrap()
+        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
     }
 
     // ==================== Error handling tests ====================
@@ -582,7 +584,7 @@ mod tests {
             checksum_type: ChecksumType::Crc32,
         };
         let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes())?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
 
         for i in 0..1000 {
             builder.add_pk(100, 2000 - i as u64, false)?;
@@ -605,7 +607,7 @@ mod tests {
             checksum_type: ChecksumType::Crc32,
         };
         let mut builder: DedicatedFileBuilder<_, CommonPk> =
-            DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes())?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
 
         for i in 0..1000 {
             builder.add_pk("common_bytes".as_bytes(), 2000 - i as u64, false)?;
@@ -729,7 +731,7 @@ mod tests {
             checksum_type: ChecksumType::Crc32,
         };
         let res: Result<DedicatedFileBuilder<_, IntPk>> =
-            DedicatedFileBuilder::new(writer, options, 1, lp_key);
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key);
         assert!(res.is_err());
 
         if let Err(err) = res {
@@ -746,7 +748,7 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
         let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(writer, options, 1, lp_key)?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key)?;
 
         builder.add_pk(1, 10, false)?;
         builder.add_pk(1, 9, true)?;

@@ -1,15 +1,189 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::BinaryHeap,
+};
+
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use clara_fts::{MergedFileAsDirectory, MergedFileFromDirectory, MergedFileFromRamDirectory};
 use tantivy::{directory::OwnedBytes, fastfield::AliveBitSet};
+
+use crate::table::fts::iter::OrderedPkIterator;
 
 /// Mapping describing how documents from source Tantivy segments should be
 /// rewritten into the target index.
 pub struct MergeMapping {
     pub doc_mapping: Vec<tantivy::DocAddress>,
     pub src_alive_bitsets: Vec<Option<Vec<u8>>>,
+}
+
+/// Compute the merge mapping by determining the order of PKs across
+/// all input iterators. Returns a list of mappings indicating which iterator
+/// and which PK index each merged PK comes from.
+pub async fn compute_merge_mapping<Iter>(
+    mut lp_iters: Vec<Iter>,
+    lp_n_docs: &[u32],
+    safe_ts: u64,
+) -> Result<MergeMapping>
+where
+    Iter: OrderedPkIterator,
+{
+    /// Item for PK-level min-heap, ordered by PK asc, version desc.
+    struct PkHeapItem {
+        pk_encoded: Bytes,
+        version: u64,
+        is_deleted: bool,
+        addr: tantivy::DocAddress,
+    }
+    impl PartialEq for PkHeapItem {
+        fn eq(&self, other: &Self) -> bool {
+            self.pk_encoded == other.pk_encoded && self.version == other.version
+        }
+    }
+    impl Eq for PkHeapItem {}
+    impl PartialOrd for PkHeapItem {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for PkHeapItem {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // Order by PK ascending, version descending
+            self.pk_encoded
+                .cmp(&other.pk_encoded)
+                .then_with(|| other.version.cmp(&self.version))
+        }
+    }
+
+    let lp_len = lp_iters.len();
+    if lp_n_docs.len() != lp_len {
+        bail!(
+            "Mismatch between iterators len ({}) and segment metadata len ({})",
+            lp_len,
+            lp_n_docs.len()
+        );
+    }
+
+    if lp_iters.is_empty() {
+        return Ok(MergeMapping {
+            doc_mapping: Vec::new(),
+            src_alive_bitsets: Vec::new(),
+        });
+    }
+
+    // safe_ts cleaning rule:
+    // For the first version < safe_ts, it should be kept if not deleted.
+    // For the remaining versions < safe_ts, they should be pruned.
+    // If the first version < safe_ts is deleted, all should be pruned.
+    enum TailState {
+        NeedLowerVersion,
+        PruneRemaining,
+    }
+
+    let mut current_pk: Option<Bytes> = None;
+    let mut tail_state = TailState::NeedLowerVersion;
+
+    let mut doc_mapping = Vec::new();
+    let mut alive_bitsets: Vec<Option<tantivy::common::BitSet>> = vec![None; lp_len];
+    let mut heap: BinaryHeap<Reverse<PkHeapItem>> = BinaryHeap::new();
+
+    // Initialize heap with first item from each iterator
+    for (ord, iter) in lp_iters.iter_mut().enumerate() {
+        if let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+            heap.push(Reverse(PkHeapItem {
+                pk_encoded,
+                version,
+                is_deleted: is_deleted != 0,
+                addr: tantivy::DocAddress {
+                    segment_ord: ord as u32,
+                    doc_id: 0,
+                },
+            }));
+        }
+    }
+
+    // K-way merge using BinaryHeap
+    while let Some(item) = heap.pop() {
+        let PkHeapItem {
+            pk_encoded,
+            version,
+            is_deleted,
+            addr,
+        } = item.0;
+
+        if current_pk
+            .as_ref()
+            .map_or(true, |pk| pk.as_ref() != pk_encoded.as_ref())
+        {
+            current_pk = Some(pk_encoded.clone());
+            tail_state = TailState::NeedLowerVersion;
+        }
+
+        let seg_idx = addr.segment_ord as usize;
+        let max_doc = lp_n_docs[seg_idx];
+        if addr.doc_id >= max_doc {
+            bail!(
+                "Doc mapping references invalid doc {} >= max_doc {} for segment {}",
+                addr.doc_id,
+                max_doc,
+                seg_idx
+            );
+        }
+
+        let mut keep_doc = true;
+        if version < safe_ts {
+            match tail_state {
+                TailState::NeedLowerVersion => {
+                    tail_state = TailState::PruneRemaining;
+                    keep_doc = !is_deleted;
+                }
+                TailState::PruneRemaining => {
+                    keep_doc = false;
+                }
+            }
+        }
+
+        if keep_doc {
+            doc_mapping.push(addr);
+        } else {
+            let bitset = alive_bitsets[seg_idx]
+                .get_or_insert_with(|| tantivy::common::BitSet::with_max_value_and_full(max_doc));
+            bitset.remove(addr.doc_id);
+        }
+
+        if let Some((next_pk_encoded, next_version, is_deleted)) =
+            lp_iters[addr.segment_ord as usize].next().await?
+        {
+            let next_item = PkHeapItem {
+                pk_encoded: next_pk_encoded,
+                version: next_version,
+                is_deleted: is_deleted != 0,
+                addr: tantivy::DocAddress {
+                    segment_ord: addr.segment_ord,
+                    doc_id: addr.doc_id + 1,
+                },
+            };
+            heap.push(Reverse(next_item));
+        }
+    }
+
+    let mut alive_bitset_bytes = Vec::with_capacity(lp_len);
+    for idx in 0..lp_len {
+        if let Some(bitset) = alive_bitsets[idx].take() {
+            let mut buffer = Vec::new();
+            bitset.serialize(&mut buffer)?;
+            alive_bitset_bytes.push(Some(buffer));
+        } else {
+            alive_bitset_bytes.push(None);
+        }
+    }
+
+    Ok(MergeMapping {
+        doc_mapping,
+        src_alive_bitsets: alive_bitset_bytes,
+    })
 }
 
 /// Opens a Tantivy index from merged file bytes.
@@ -69,9 +243,7 @@ pub fn merge_tantivy_indexes(
         .enumerate()
     {
         if let Some(bytes) = bytes_opt {
-            let abs = tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(
-                bytes.clone(),
-            ));
+            let abs = AliveBitSet::open(OwnedBytes::new(bytes.clone()));
             let expected = seg_meta.meta().max_doc();
             // Alive bitsets must exactly match the source segment's max_doc.
             // A mismatch creates a corrupted merged index (doc ids shift or
@@ -312,9 +484,7 @@ mod tests {
             .max_doc();
         assert_eq!(max_doc, 3);
         let alive = alive_bitset(max_doc - 1, &[0]).expect("alive bitset must exist");
-        let abs = tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(
-            alive.clone(),
-        ));
+        let abs = AliveBitSet::open(OwnedBytes::new(alive.clone()));
         assert_ne!(abs.bitset().max_value(), max_doc);
         let mapping = MergeMapping {
             doc_mapping: vec![DocAddress::new(0, 0)],

@@ -10,17 +10,19 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use clara_fts::MergedFileFromDirectory;
 
-use super::merge_utils::{merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping};
+use super::merge_utils::{
+    compute_merge_mapping, merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping,
+};
 use crate::table::fts::{
     dedicated_file::{
         DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
     },
-    iter::{CommonPk, EncodedPkAt, OrderedPkIterator, PkReader},
+    iter::{CommonPk, EncodedPkAt, PkReader, PkType},
     packed_file::{
         EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
-        PackedFileBuilderOptions, PackedFileLp,
+        PackedFileBuilderOptions,
     },
-    IntPk, PackedFileLpPkIterator, PkType,
+    IntPk,
 };
 
 /// Options for merging FTS PackedFiles.
@@ -231,177 +233,6 @@ pub struct L2FileOutput {
     pub summary: DedicatedFileBuildSummary,
 }
 
-async fn compute_merge_mapping<Pk: PkType>(
-    mut lp_iters: Vec<PackedFileLpPkIterator<Pk>>,
-    lp_n_docs: &[u32],
-    safe_ts: u64,
-) -> Result<MergeMapping>
-where
-    PackedFileLp<Pk>: EncodedPkAt<Pk>,
-{
-    /// Item for PK-level min-heap, ordered by PK asc, version desc.
-    struct PkHeapItem {
-        // Order Fields
-        pk_encoded: Bytes,
-        version: u64,
-
-        // Source Info
-        is_deleted: bool,
-        addr: tantivy::DocAddress,
-    }
-    impl PartialEq for PkHeapItem {
-        fn eq(&self, other: &Self) -> bool {
-            self.pk_encoded == other.pk_encoded && self.version == other.version
-        }
-    }
-    impl Eq for PkHeapItem {}
-    impl PartialOrd for PkHeapItem {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl Ord for PkHeapItem {
-        fn cmp(&self, other: &Self) -> Ordering {
-            // Order by PK ascending, version descending
-            self.pk_encoded
-                .cmp(&other.pk_encoded)
-                .then_with(|| other.version.cmp(&self.version))
-        }
-    }
-
-    let lp_len = lp_iters.len();
-    if lp_n_docs.len() != lp_len {
-        bail!(
-            "Mismatch between iterators len ({}) and segment metadata len ({})",
-            lp_len,
-            lp_n_docs.len()
-        );
-    }
-
-    if lp_iters.is_empty() {
-        return Ok(MergeMapping {
-            doc_mapping: Vec::new(),
-            src_alive_bitsets: Vec::new(),
-        });
-    }
-
-    // Note: Each LP only contains one Tantivy index, and each Tantivy index only
-    // contains one Tantivy segment.
-
-    // safe_ts cleaning rule:
-    // For the first version < safe_ts, it should be kept if not deleted.
-    // For the remaining versions < safe_ts, they should be pruned.
-    // If the first version < safe_ts is deleted, all should be pruned.
-    enum TailState {
-        NeedLowerVersion,
-        PruneRemaining,
-    }
-
-    // The two fields below are used for pruning versions < safe_ts.
-    let mut current_pk: Option<Bytes> = None;
-    let mut tail_state = TailState::NeedLowerVersion;
-
-    let mut doc_mapping = Vec::new();
-    let mut alive_bitsets: Vec<Option<tantivy::common::BitSet>> = vec![None; lp_len];
-    let mut heap: BinaryHeap<Reverse<PkHeapItem>> = BinaryHeap::new();
-
-    // Initialize heap with first item from each iterator
-    for (ord, iter) in lp_iters.iter_mut().enumerate() {
-        if let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
-            heap.push(Reverse(PkHeapItem {
-                pk_encoded,
-                version,
-                is_deleted: is_deleted != 0,
-                addr: tantivy::DocAddress {
-                    segment_ord: ord as u32,
-                    doc_id: 0,
-                },
-            }));
-        }
-    }
-
-    // K-way merge using BinaryHeap
-    while let Some(item) = heap.pop() {
-        let PkHeapItem {
-            pk_encoded,
-            version,
-            is_deleted,
-            addr,
-        } = item.0;
-
-        if current_pk
-            .as_ref()
-            .map_or(true, |pk| pk.as_ref() != pk_encoded.as_ref())
-        {
-            current_pk = Some(pk_encoded.clone());
-            tail_state = TailState::NeedLowerVersion;
-        }
-
-        let seg_idx = addr.segment_ord as usize;
-        let max_doc = lp_n_docs[seg_idx];
-        if addr.doc_id >= max_doc {
-            bail!(
-                "Doc mapping references invalid doc {} >= max_doc {} for segment {}",
-                addr.doc_id,
-                max_doc,
-                seg_idx
-            );
-        }
-
-        let mut keep_doc = true;
-        if version < safe_ts {
-            match tail_state {
-                TailState::NeedLowerVersion => {
-                    tail_state = TailState::PruneRemaining;
-                    keep_doc = !is_deleted;
-                }
-                TailState::PruneRemaining => {
-                    keep_doc = false;
-                }
-            }
-        }
-
-        if keep_doc {
-            doc_mapping.push(addr);
-        } else {
-            let bitset = alive_bitsets[seg_idx]
-                .get_or_insert_with(|| tantivy::common::BitSet::with_max_value_and_full(max_doc));
-            bitset.remove(addr.doc_id);
-        }
-
-        if let Some((next_pk_encoded, next_version, is_deleted)) =
-            lp_iters[addr.segment_ord as usize].next().await?
-        {
-            let next_item = PkHeapItem {
-                pk_encoded: next_pk_encoded,
-                version: next_version,
-                is_deleted: is_deleted != 0,
-                addr: tantivy::DocAddress {
-                    segment_ord: addr.segment_ord,
-                    doc_id: addr.doc_id + 1,
-                },
-            };
-            heap.push(Reverse(next_item));
-        }
-    }
-
-    let mut alive_bitset_bytes = Vec::with_capacity(lp_len);
-    for idx in 0..lp_len {
-        if let Some(bitset) = alive_bitsets[idx].take() {
-            let mut buffer = Vec::new();
-            bitset.serialize(&mut buffer)?;
-            alive_bitset_bytes.push(Some(buffer));
-        } else {
-            alive_bitset_bytes.push(None);
-        }
-    }
-
-    Ok(MergeMapping {
-        doc_mapping,
-        src_alive_bitsets: alive_bitset_bytes,
-    })
-}
-
 /// Validates that all LPs have consistent properties so that they can be
 /// merged.
 fn check_lps_can_merge(lps: &[EPackedFileLp]) -> Result<()> {
@@ -465,6 +296,7 @@ fn write_lp_to_packed<W: std::io::Write>(
     let first_lp = &lps[0];
     builder.start_lp(
         first_lp.props().get_table_id(),
+        first_lp.props().get_index_id(),
         first_lp.props().get_is_int_handle(),
         first_lp.lp_key(),
     )?;
@@ -511,11 +343,17 @@ fn write_lp_to_dedicated(
     let first_lp = &lps[0];
     let lp_key = first_lp.lp_key();
     let table_id = first_lp.props().get_table_id();
+    let index_id = first_lp.props().get_index_id();
     let mut buffer = Vec::new();
 
     if first_lp.props().get_is_int_handle() {
-        let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(Cursor::new(&mut buffer), opt, table_id, lp_key.as_ref())?;
+        let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            opt,
+            table_id,
+            index_id,
+            lp_key.as_ref(),
+        )?;
         for mapping in &merge_mapping.doc_mapping {
             let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
             let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
@@ -532,8 +370,13 @@ fn write_lp_to_dedicated(
         let summary = builder.finish(dir.tracked_directory())?;
         Ok((Bytes::from(buffer), summary))
     } else {
-        let mut builder: DedicatedFileBuilder<_, CommonPk> =
-            DedicatedFileBuilder::new(Cursor::new(&mut buffer), opt, table_id, lp_key.as_ref())?;
+        let mut builder: DedicatedFileBuilder<_, CommonPk> = DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            opt,
+            table_id,
+            index_id,
+            lp_key.as_ref(),
+        )?;
         for mapping in &merge_mapping.doc_mapping {
             let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
             let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;

@@ -212,7 +212,7 @@ async fn build_packed_int_file(
             Cursor::new(&mut buffer),
             PackedFileBuilderOptions::default(),
         );
-        builder.start_lp(table_id, true, &lp_key_bytes)?;
+        builder.start_lp(table_id, 1, true, &lp_key_bytes)?;
         for entry in entries {
             builder.add_pk_int(entry.handle, entry.version, entry.deleted)?;
         }
@@ -234,6 +234,7 @@ async fn build_dedicated_int_file(
         Cursor::new(&mut buffer),
         DedicatedFileBuilderOptions::default(),
         table_id,
+        0,
         lp_key,
     )?;
     for entry in entries {

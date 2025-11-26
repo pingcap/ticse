@@ -94,13 +94,13 @@ async fn merge_single_source() -> Result<()> {
     let lp1 = lp_key(10, 1);
     let lp2 = lp_key(10, 2);
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(10, true, &lp1)?;
+        builder.start_lp(10, 1, true, &lp1)?;
         builder.add_pk_int(10, 100, false)?;
         let index = build_tantivy_index(&["doc10"])?;
         builder.set_tantivy_index(&index)?;
         builder.finish_lp()?;
 
-        builder.start_lp(10, true, &lp2)?;
+        builder.start_lp(10, 2, true, &lp2)?;
         builder.add_pk_int(20, 200, false)?;
         let index = build_tantivy_index(&["doc20"])?;
         builder.set_tantivy_index(&index)?;
@@ -152,13 +152,13 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     let lp4 = lp_key(2, 1);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp1)?;
+        builder.start_lp(1, 1, true, &lp1)?;
         builder.add_pk_int(11, 100, false)?;
         let index = build_tantivy_index(&["lp1doc"])?;
         builder.set_tantivy_index(&index)?;
         builder.finish_lp()?;
 
-        builder.start_lp(1, true, &lp3)?;
+        builder.start_lp(1, 3, true, &lp3)?;
         builder.add_pk_int(33, 300, false)?;
         let index = build_tantivy_index(&["lp3doc"])?;
         builder.set_tantivy_index(&index)?;
@@ -168,13 +168,13 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp2)?;
+        builder.start_lp(1, 2, true, &lp2)?;
         builder.add_pk_int(22, 200, false)?;
         let index = build_tantivy_index(&["lp2doc"])?;
         builder.set_tantivy_index(&index)?;
         builder.finish_lp()?;
 
-        builder.start_lp(2, true, &lp4)?;
+        builder.start_lp(2, 1, true, &lp4)?;
         builder.add_pk_int(44, 400, false)?;
         let index = build_tantivy_index(&["lp4doc"])?;
         builder.set_tantivy_index(&index)?;
@@ -219,7 +219,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
     let lp = lp_key(1, 99);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp)?;
+        builder.start_lp(1, 99, true, &lp)?;
         builder.add_pk_int(10, 300, false)?;
         builder.add_pk_int(10, 100, true)?;
         builder.add_pk_int(30, 200, false)?;
@@ -231,7 +231,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp)?;
+        builder.start_lp(1, 99, true, &lp)?;
         builder.add_pk_int(10, 250, false)?;
         builder.add_pk_int(20, 220, false)?;
         let index = build_tantivy_index(&["pk10v250", "pk20v220"])?;
@@ -299,7 +299,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
     let lp = lp_key(3, 1);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 1, true, &lp)?;
         builder.add_pk_int(10, 300, false)?;
         builder.add_pk_int(10, 150, true)?;
         let index = build_tantivy_index(&["pk10v300", "pk10deleted"])?;
@@ -310,7 +310,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 1, true, &lp)?;
         builder.add_pk_int(20, 220, false)?;
         let index = build_tantivy_index(&["pk20v220"])?;
         builder.set_tantivy_index(&index)?;
@@ -357,7 +357,7 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 2);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 2, true, &lp)?;
         builder.add_pk_int(10, 100, false)?;
         builder.add_pk_int(10, 95, false)?;
         builder.add_pk_int(10, 80, false)?;
@@ -424,7 +424,7 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 3);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 3, true, &lp)?;
         builder.add_pk_int(10, 100, false)?;
         builder.add_pk_int(10, 95, false)?;
         builder.add_pk_int(10, 80, true)?;
@@ -497,7 +497,7 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
     let lp = lp_key(4, 1);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(4, true, &lp)?;
+        builder.start_lp(4, 1, true, &lp)?;
         builder.add_pk_int(100, 500, false)?;
         builder.add_pk_int(100, 100, true)?;
         let index = build_tantivy_index(&["alive", "tombstone"])?;
@@ -538,7 +538,7 @@ async fn merge_single_lp_all_filtered_by_safe_ts() -> Result<()> {
     let lp = lp_key(4, 2);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(4, true, &lp)?;
+        builder.start_lp(4, 2, true, &lp)?;
         builder.add_pk_int(200, 150, true)?;
         let index = build_tantivy_index(&["only_tombstone"])?;
         builder.set_tantivy_index(&index)?;
@@ -558,7 +558,7 @@ async fn merge_single_lp_all_filtered_by_safe_ts() -> Result<()> {
 async fn merge_promotes_large_lp_to_l2() -> Result<()> {
     let lp = lp_key(6, 1);
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(6, true, &lp)?;
+        builder.start_lp(6, 1, true, &lp)?;
         builder.add_pk_int(1, 100, false)?;
         builder.add_pk_int(2, 90, false)?;
         let index = build_tantivy_index(&["doc1", "doc2"])?;
@@ -596,7 +596,7 @@ async fn merge_promotes_large_lp_to_l2() -> Result<()> {
 async fn merge_routes_existing_l2_lp_to_dedicated() -> Result<()> {
     let lp = lp_key(6, 2);
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(6, true, &lp)?;
+        builder.start_lp(6, 2, true, &lp)?;
         builder.add_pk_int(10, 50, false)?;
         builder.add_pk_int(20, 40, false)?;
         let index = build_tantivy_index(&["doc10", "doc20"])?;
@@ -623,7 +623,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
     let lp = lp_key(2, 3);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(2, false, &lp)?;
+        builder.start_lp(2, 3, false, &lp)?;
         builder.add_pk_common(b"alpha", 300, false)?;
         builder.add_pk_common(b"delta", 100, true)?;
         let index = build_tantivy_index(&["alpha", "delta"])?;
@@ -634,7 +634,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(2, false, &lp)?;
+        builder.start_lp(2, 3, false, &lp)?;
         builder.add_pk_common(b"alpha", 250, false)?;
         builder.add_pk_common(b"beta", 200, false)?;
         let index = build_tantivy_index(&["alpha2", "beta"])?;
@@ -685,7 +685,7 @@ async fn merge_splits_when_size_limit_reached() -> Result<()> {
     let lp_keys: Vec<_> = (0..4).map(|i| lp_key(5, i)).collect();
     let (_guard, file) = build_packed_file(|builder| {
         for (i, lp) in lp_keys.iter().enumerate() {
-            builder.start_lp(5, true, lp)?;
+            builder.start_lp(5, i as i64, true, lp)?;
             builder.add_pk_int(i as i64, (i as u64) + 1, false)?;
             let index = build_tantivy_index(&["payload"])?;
             builder.set_tantivy_index(&index)?;
@@ -732,7 +732,7 @@ async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
     let lp = lp_key(8, 8);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(8, true, &lp)?;
+        builder.start_lp(8, 8, true, &lp)?;
         builder.add_pk_int(1, 100, false)?;
         let index = build_tantivy_index(&["int"])?;
         builder.set_tantivy_index(&index)?;
@@ -742,7 +742,7 @@ async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(8, false, &lp)?;
+        builder.start_lp(8, 8, false, &lp)?;
         builder.add_pk_common(b"c", 90, false)?;
         let index = build_tantivy_index(&["common"])?;
         builder.set_tantivy_index(&index)?;
