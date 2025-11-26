@@ -279,10 +279,12 @@ mod tests {
     use std::error::Error;
 
     use trace_event::{
-        flight_recorder::{get_global_flight_recorder, set_global_flight_recorder},
+        flight_recorder::{
+            get_global_flight_recorder, set_global_flight_recorder,
+            DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY,
+        },
         types::{Category, ControlFlags, TraceContext, TraceId},
     };
-    use trace_event::flight_recorder::DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY;
 
     #[test]
     fn test_box_error() {
