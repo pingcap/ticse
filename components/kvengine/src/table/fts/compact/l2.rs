@@ -211,58 +211,52 @@ pub fn pick_l2_merge_files(
         return None;
     }
 
-    #[derive(Clone, Debug)]
-    struct SegMeta {
-        id: u64,
-        size: u64,
-        docs: u64,
-        log_size: f64,
-    }
-
-    let mut segs: Vec<SegMeta> = files
+    let mut files: Vec<_> = files
         .iter()
-        .filter_map(|f| {
-            if f.pk_total > opts.l2_max_docs_before_merge {
+        .filter_map(|c| {
+            if c.pk_total > opts.l2_max_docs_before_merge {
                 return None;
             }
-            let norm_docs = std::cmp::max(f.pk_total, opts.l2_min_layer_docs);
-            Some(SegMeta {
-                id: f.id,
-                size: f.size,
-                docs: f.pk_total,
-                log_size: (norm_docs as f64).log2(),
-            })
+            if c.size > opts.l2_max_output_file_size.0 {
+                return None;
+            }
+            let norm_docs = std::cmp::max(c.pk_total, opts.l2_min_layer_docs);
+            Some((c, (norm_docs as f64).log2()))
         })
         .collect();
 
-    if segs.len() < opts.l2_min_merge_files {
+    if files.len() < opts.l2_min_merge_files {
         return None;
     }
 
     #[derive(Debug)]
-    struct Candidate {
+    struct Plan {
         file_ids: Vec<u64>,
         merge_len: usize,
         total_size: u64,
     }
 
     // Sort descending by docs, tie by older id for determinism.
-    segs.sort_by(|a, b| b.docs.cmp(&a.docs).then_with(|| a.id.cmp(&b.id)));
+    files.sort_by(|a, b| {
+        b.0.pk_total
+            .cmp(&a.0.pk_total)
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
 
     // Build levels dynamically: start a new level when log size drops by more than
     // l2_level_log_size.
-    let mut levels: Vec<Vec<SegMeta>> = Vec::new();
+    let mut levels = Vec::new();
     let mut current_max_log = f64::MAX;
-    for seg in segs {
-        let log = seg.log_size;
+    for f in files {
+        let log = f.1;
         if levels.is_empty() || log < current_max_log - opts.l2_level_log_size {
             current_max_log = log;
             levels.push(Vec::new());
         }
-        levels.last_mut().unwrap().push(seg);
+        levels.last_mut().unwrap().push(f);
     }
 
-    let mut best: Option<Candidate> = None;
+    let mut best: Option<Plan> = None;
 
     for level in levels.into_iter() {
         if level.len() < opts.l2_min_merge_files {
@@ -270,37 +264,29 @@ pub fn pick_l2_merge_files(
         }
 
         let mut level_by_size = level;
-        level_by_size.sort_by(|a, b| match a.size.cmp(&b.size) {
-            std::cmp::Ordering::Equal => a.id.cmp(&b.id),
+        level_by_size.sort_by(|a, b| match a.0.size.cmp(&b.0.size) {
+            std::cmp::Ordering::Equal => a.0.id.cmp(&b.0.id),
             other => other,
         });
 
-        let mut merge_len = std::cmp::min(opts.l2_max_merge_files, level_by_size.len());
-        merge_len = std::cmp::max(merge_len, opts.l2_min_merge_files);
+        let mut total_size = 0u64;
+        let mut file_ids = Vec::new();
+        let output_limit = opts.l2_max_output_file_size.0;
 
-        let mut total_size: u64 = level_by_size.iter().take(merge_len).map(|s| s.size).sum();
-
-        if opts.l2_max_output_file_size.0 > 0 {
-            while total_size > opts.l2_max_output_file_size.0 && merge_len > opts.l2_min_merge_files
-            {
-                merge_len -= 1;
-                total_size = level_by_size.iter().take(merge_len).map(|s| s.size).sum();
+        for f in &level_by_size {
+            if output_limit > 0 && total_size + f.0.size > output_limit {
+                break;
             }
-            if total_size > opts.l2_max_output_file_size.0 {
-                continue;
-            }
+            total_size += f.0.size;
+            file_ids.push(f.0.id);
         }
 
-        if merge_len < opts.l2_min_merge_files {
+        if file_ids.len() < opts.l2_min_merge_files {
             continue;
         }
 
-        let file_ids: Vec<u64> = level_by_size.iter().take(merge_len).map(|s| s.id).collect();
-        if file_ids.is_empty() {
-            continue;
-        }
-
-        let candidate = Candidate {
+        let merge_len = file_ids.len();
+        let candidate = Plan {
             file_ids,
             merge_len,
             total_size,
@@ -335,7 +321,6 @@ mod tests {
     fn merge_small_segments_bucketed_together() {
         let opts = FtsBuildOptions {
             l2_min_merge_files: 3,
-            l2_max_merge_files: 6,
             ..Default::default()
         };
         let files = vec![
@@ -364,7 +349,6 @@ mod tests {
     fn prefer_larger_level_when_merge_len_ties() {
         let opts = FtsBuildOptions {
             l2_min_merge_files: 3,
-            l2_max_merge_files: 3,
             ..Default::default()
         };
         // Level 0 (larger docs, more segments)
@@ -411,15 +395,14 @@ mod tests {
         ]);
 
         let picked = pick_l2_merge_files(&files, &opts).unwrap();
-        // Should pick three smallest in the larger level by size ascending.
-        assert_eq!(ids_vec(&picked), ids_vec(&[13, 12, 11]));
+        // Should pick every file in the larger level because there is no merge cap.
+        assert_eq!(ids_vec(&picked), ids_vec(&[13, 12, 11, 10]));
     }
 
     #[test]
     fn respects_output_size_cap_by_shrinking_width() {
         let opts = FtsBuildOptions {
             l2_min_merge_files: 2,
-            l2_max_merge_files: 4,
             l2_max_output_file_size: tikv_util::config::ReadableSize(50),
             ..Default::default()
         };
@@ -445,5 +428,38 @@ mod tests {
         // Sum of smallest 3 is 65 > 50, but dropping one makes 40.
         let picked = pick_l2_merge_files(&files, &opts).unwrap();
         assert_eq!(ids_vec(&picked), ids_vec(&[3, 2]));
+    }
+
+    #[test]
+    fn merges_full_level_when_no_size_cap() {
+        let opts = FtsBuildOptions {
+            l2_min_merge_files: 2,
+            ..Default::default()
+        };
+        let files = vec![
+            LogMergeCandidate {
+                id: 1,
+                pk_total: 50_000,
+                size: 10,
+            },
+            LogMergeCandidate {
+                id: 2,
+                pk_total: 45_000,
+                size: 15,
+            },
+            LogMergeCandidate {
+                id: 3,
+                pk_total: 40_000,
+                size: 20,
+            },
+            LogMergeCandidate {
+                id: 4,
+                pk_total: 35_000,
+                size: 25,
+            },
+        ];
+
+        let picked = pick_l2_merge_files(&files, &opts).unwrap();
+        assert_eq!(ids_vec(&picked), ids_vec(&[1, 2, 3, 4]));
     }
 }

@@ -24,8 +24,6 @@ pub struct FtsBuildOptions {
     pub l2_max_files_per_lp: usize,
     /// Minimum number of files to merge in a single compaction.
     pub l2_min_merge_files: usize,
-    /// Maximum number of files to merge in a single compaction.
-    pub l2_max_merge_files: usize,
     /// Upper bound for a merged L2 file.
     pub l2_max_output_file_size: ReadableSize,
     /// Minimum logical size (docs) for tiering; segments smaller than this are
@@ -48,7 +46,6 @@ impl Default for FtsBuildOptions {
             min_l2_lp_size: ReadableSize::mb(64),
             l2_max_files_per_lp: 6,
             l2_min_merge_files: 3,
-            l2_max_merge_files: 6,
             l2_max_output_file_size: ReadableSize::gb(2),
             l2_min_layer_docs: 10_000,
             l2_level_log_size: 0.75,
