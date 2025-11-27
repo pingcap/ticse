@@ -429,6 +429,8 @@ impl RfEngineCore {
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now_coarse();
         let wb = Arc::new(wb.into_vector());
+        validate_batch_size(&wb)?;
+
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
         let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
@@ -1032,6 +1034,29 @@ impl RfEngineCore {
         region_state.merge_from_bytes(&region_state_val).unwrap();
         Some(region_state)
     }
+}
+
+/// Validates that the total size of the write batch does not exceed the
+/// hard limit.
+fn validate_batch_size(wb: &[PeerBatch]) -> Result<()> {
+    let (mut total, mut largest, mut largest_peer) = (0, 0, 0);
+    for batch in wb {
+        let size = batch.encoded_len();
+        total += size;
+        if size > largest {
+            largest = size;
+            largest_peer = batch.peer_id;
+        }
+    }
+
+    if total > MAX_BATCH_SIZE {
+        return Err(Error::WriteBatchTooLarge {
+            total,
+            peer_id: largest_peer,
+            largest,
+        });
+    }
+    Ok(())
 }
 
 /// Calculates the epoch up to which raft logs can be offloaded.
@@ -2769,5 +2794,25 @@ mod tests {
                 .truncate(i as u64 * RAFT_LOG_BLOCK_CAP as u64);
             check_truncate_idx(&peer, total_cnt, total_size);
         }
+    }
+
+    #[test]
+    fn test_write_batch_too_large() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(128 * 1024_usize);
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+        assert!(engine.is_empty());
+
+        let big = vec![0u8; MAX_BATCH_SIZE]; // 256MB
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(
+            1,
+            10,
+            &new_raft_entry(EntryType::EntryNormal, 1, 1, &big, 0),
+        );
+        assert!(matches!(
+            engine.write(wb),
+            Err(Error::WriteBatchTooLarge { .. })
+        ));
     }
 }

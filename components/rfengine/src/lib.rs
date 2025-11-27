@@ -100,6 +100,12 @@ pub enum Error {
     EntriesUnavailable,
     #[error("The entries of region is compacted")]
     EntriesCompacted,
+    #[error("Write batch too large: total={total}B, largest peer={peer_id} ({largest}B)")]
+    WriteBatchTooLarge {
+        total: usize,
+        peer_id: u64,
+        largest: usize,
+    },
     #[error("Other error: {0}")]
     Other(String),
 }
