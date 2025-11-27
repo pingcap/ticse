@@ -4,7 +4,6 @@ use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
 use clara_fts::{IndexWriterInMemory, MergedFileDecoder, TrackedDirectory};
-use codec::number::NumberCodec;
 use futures::executor::block_on;
 use tantivy::Directory;
 use tidb_query_datatype::codec::table::encode_row_key;
@@ -333,6 +332,145 @@ fn test_fts_destroy_range() {
 }
 
 #[test]
+fn test_fts_intra_l2_compaction_merges_files() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 60;
+    let index_id = 5;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let ia_mgr = new_test_ia_manager(&engine);
+
+    // Build a schema file so shard metadata looks consistent.
+    let schema = crate::table::columnar::tests::new_schema(table_id, false);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
+    let fs = engine.fs.clone();
+    let schema_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_data)));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_file.id(),
+            schema_file.read(0, schema_file.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_file).unwrap();
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let lp_key_bytes = lp_key(table_id, index_id).to_vec();
+
+    // Prepare multiple dedicated files for the same logical partition.
+    let l2_entries_a = vec![TestEntry::new(3, 120, false), TestEntry::new(5, 80, false)];
+    let (file_id_a, file_a) = build_dedicated_file(
+        &engine,
+        &mut allocate_id,
+        &ia_mgr,
+        table_id,
+        index_id,
+        &l2_entries_a,
+    );
+
+    let l2_entries_b = vec![TestEntry::new(3, 110, true), TestEntry::new(6, 90, false)];
+    let (file_id_b, file_b) = build_dedicated_file(
+        &engine,
+        &mut allocate_id,
+        &ia_mgr,
+        table_id,
+        index_id,
+        &l2_entries_b,
+    );
+
+    let l2_entries_c = vec![TestEntry::new(7, 70, false)];
+    let (file_id_c, file_c) = build_dedicated_file(
+        &engine,
+        &mut allocate_id,
+        &ia_mgr,
+        table_id,
+        index_id,
+        &l2_entries_c,
+    );
+
+    let mut levels = FtsLevels::default();
+    levels.track_index(table_id, index_id);
+    levels.insert_l2_file(file_a);
+    levels.insert_l2_file(file_b);
+    levels.insert_l2_file(file_c);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(levels);
+    shard.set_data(builder.build());
+
+    let mut expected_ids = vec![file_id_a, file_id_b, file_id_c];
+    expected_ids.sort_unstable();
+    let priority = shard
+        .test_get_fts_l2_compact_priority()
+        .expect("l2 compaction priority must exist");
+    let source_ids = match &priority {
+        CompactionPriority::FtsCompactL2 { lp_key, file_ids } => {
+            assert_eq!(lp_key.as_slice(), lp_key_bytes.as_slice());
+            let mut picked = file_ids.clone();
+            picked.sort_unstable();
+            assert_eq!(picked, expected_ids);
+            file_ids.clone()
+        }
+        other => panic!("unexpected priority {:?}", other),
+    };
+    *shard.compaction_priority.write().unwrap() = Some(priority);
+
+    let id_ver = shard.id_ver();
+    engine.trigger_compact(id_ver);
+
+    let expected_docs = (l2_entries_a.len() + l2_entries_b.len() + l2_entries_c.len()) as u64;
+
+    let merged_ready = try_wait(
+        || {
+            let data = shard.get_data();
+            let Some(files) = data.fts_levels.l2().get(&lp_key_bytes) else {
+                return false;
+            };
+            if files.len() != 1 {
+                return false;
+            }
+            let new_id = files[0].id();
+            !source_ids.contains(&new_id) && files[0].props().get_pk_total() == expected_docs
+        },
+        20,
+    );
+    assert!(
+        merged_ready,
+        "fts intra-l2 compaction should output a single merged file"
+    );
+
+    let data = shard.get_data();
+    let merged_file = data
+        .fts_levels
+        .l2()
+        .get(&lp_key_bytes)
+        .and_then(|files| files.first())
+        .cloned()
+        .expect("merged file should exist");
+
+    let rows = collect_dedicated_rows(&merged_file);
+    assert_eq!(
+        rows,
+        vec![
+            (3, 120, false),
+            (3, 110, true),
+            (5, 80, false),
+            (6, 90, false),
+            (7, 70, false),
+        ]
+    );
+}
+
+#[test]
 fn test_fts_split() {
     ::test_util::init_log_for_test();
 
@@ -551,12 +689,12 @@ fn collect_packed_handles(file: &L0File, table_id: i64) -> Vec<i64> {
         let mut iter = file.lp_iter().unwrap();
         let mut handles = Vec::new();
         while let Some(lp) = iter.next_lp().await.unwrap() {
-            let lp_key = lp.lp_key();
-            if decode_lp_table(lp_key.as_ref()) != table_id {
+            let props = lp.props();
+            if props.get_table_id() != table_id || !props.get_is_int_handle() {
                 continue;
             }
-            let lp = lp.as_int_lp().unwrap();
-            let mut pk_iter = lp.pk_iter().unwrap();
+            let lp_int = lp.as_int_lp().unwrap();
+            let mut pk_iter = lp_int.pk_iter().unwrap();
             while let Some((pk, ..)) = pk_iter.next().await.unwrap() {
                 handles.push(IntPk::decode(pk.as_ref()).unwrap());
             }
@@ -579,9 +717,16 @@ fn collect_dedicated_handles(file: &L2File) -> Vec<i64> {
     })
 }
 
-fn decode_lp_table(lp_key: &[u8]) -> i64 {
-    let slice = &lp_key[..8];
-    NumberCodec::decode_i64(slice)
+fn collect_dedicated_rows(file: &L2File) -> Vec<(i64, u64, bool)> {
+    block_on(async {
+        let file = file.as_int().unwrap();
+        let mut iter = file.pk_iter().unwrap();
+        let mut rows = Vec::new();
+        while let Some((pk, version, deleted)) = iter.next().await.unwrap() {
+            rows.push((IntPk::decode(pk.as_ref()).unwrap(), version, deleted != 0));
+        }
+        rows
+    })
 }
 
 fn build_packed_file(
@@ -599,7 +744,7 @@ fn build_packed_file(
         );
         for (table_id, index_id, entries) in lps.iter() {
             builder
-                .start_lp(*table_id, true, &lp_key(*table_id, *index_id))
+                .start_lp(*table_id, *index_id, true, &lp_key(*table_id, *index_id))
                 .unwrap();
             for entry in entries.iter() {
                 builder
@@ -645,6 +790,7 @@ fn build_dedicated_file(
         Cursor::new(&mut buffer),
         DedicatedFileBuilderOptions::default(),
         table_id,
+        index_id,
         &lp_key_bytes,
     )
     .unwrap();

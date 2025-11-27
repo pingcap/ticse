@@ -164,6 +164,7 @@ mod tests {
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
             1,
+            0,
             b"lp_test",
         )?;
 
@@ -232,6 +233,7 @@ mod tests {
             &mut buffer,
             DedicatedFileBuilderOptions::default(),
             1,
+            0,
             b"lp_common",
         )?;
 
@@ -290,7 +292,7 @@ mod tests {
         options.handle_block_size = 1; // Very small block size to force multiple blocks
 
         let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(&mut buffer, options, 1, b"lp_multi_block")?;
+            DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"lp_multi_block")?;
 
         // Add multiple PKs that will be split across blocks
         for i in 1..10 {

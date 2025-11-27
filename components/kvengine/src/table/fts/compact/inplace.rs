@@ -148,6 +148,7 @@ async fn rewrite_packed_lp(
                 &mut iter,
                 spec,
                 inner.props().get_table_id(),
+                inner.props().get_index_id(),
                 inner.lp_key().as_ref(),
                 inner.props().get_n_pk(),
                 lp.tantivy_index_data().clone(),
@@ -161,6 +162,7 @@ async fn rewrite_packed_lp(
                 &mut iter,
                 spec,
                 inner.props().get_table_id(),
+                inner.props().get_index_id(),
                 inner.lp_key().as_ref(),
                 inner.props().get_n_pk(),
                 lp.tantivy_index_data().clone(),
@@ -175,6 +177,7 @@ async fn rewrite_packed_lp_with_iter<Pk, I, W>(
     iter: &mut I,
     spec: &InplaceSpec,
     table_id: i64,
+    index_id: i64,
     lp_key: &[u8],
     total_docs: u32,
     tantivy_index_data: Bytes,
@@ -193,7 +196,7 @@ where
         while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
             if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if !started {
-                    builder.start_lp(table_id, true, lp_key)?;
+                    builder.start_lp(table_id, index_id, true, lp_key)?;
                     started = true;
                 }
                 let pk = IntPk::decode(pk_encoded.as_ref())?;
@@ -208,7 +211,7 @@ where
         while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
             if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if !started {
-                    builder.start_lp(table_id, false, lp_key)?;
+                    builder.start_lp(table_id, index_id, false, lp_key)?;
                     started = true;
                 }
                 builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted != 0)?;
@@ -265,6 +268,7 @@ where
     DedicatedFile<Info, Pk>: PkReader<Pk>,
 {
     let table_id = file.props().get_table_id();
+    let index_id = file.props().get_index_id();
     let lp_key = file.props().get_lp_key();
     let mut iter = file.pk_iter()?;
     let total_docs_u64 = file.props().get_pk_total();
@@ -284,6 +288,7 @@ where
                     Cursor::new(&mut buffer),
                     *options,
                     table_id,
+                    index_id,
                     lp_key,
                 )?);
             }
