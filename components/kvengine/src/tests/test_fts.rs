@@ -1097,25 +1097,32 @@ fn test_fts_split() {
     // Create packed file with entries spanning a range (handles 10-90)
     // L0 file covering low range (handles 10-40)
     let packed_entries_low = vec![
-        TestEntry::new(10, 200, false),
-        TestEntry::new(20, 190, false),
-        TestEntry::new(30, 180, false),
-        TestEntry::new(40, 170, false),
+        doc(10, 200, false),
+        doc(20, 190, false),
+        doc(30, 180, false),
+        doc(40, 170, false),
     ];
-    let (l0_id_low, l0_file_low) = build_packed_file(
+    let (l0_id_low, l0_file_low) = build_packed(
         &engine,
         &mut allocate_id,
         &[(table_id, 1, packed_entries_low)],
         500,
     );
+    let packed_entries_overlap = vec![doc(35, 280, false), doc(60, 270, false)];
+    let (l0_id_overlap, l0_file_overlap) = build_packed(
+        &engine,
+        &mut allocate_id,
+        &[(table_id, 1, packed_entries_overlap)],
+        500,
+    );
     // L0 file covering high range (handles 60-90)
     let packed_entries_high = vec![
-        TestEntry::new(60, 160, false),
-        TestEntry::new(70, 150, false),
-        TestEntry::new(80, 140, false),
-        TestEntry::new(90, 130, false),
+        doc(60, 160, false),
+        doc(70, 150, false),
+        doc(80, 140, false),
+        doc(90, 130, false),
     ];
-    let (l0_id_high, l0_file_high) = build_packed_file(
+    let (l0_id_high, l0_file_high) = build_packed(
         &engine,
         &mut allocate_id,
         &[(table_id, 1, packed_entries_high)],
@@ -1123,15 +1130,10 @@ fn test_fts_split() {
     );
 
     // Create L2 dedicated files with different key ranges
-    let l2_entries_low = vec![
-        TestEntry::new(15, 300, false),
-        TestEntry::new(25, 290, false),
-    ];
-    let l2_entries_high = vec![
-        TestEntry::new(65, 280, false),
-        TestEntry::new(75, 270, false),
-    ];
-    let (l2_id_low, l2_file_low) = build_dedicated_file(
+    let l2_entries_low = vec![doc(15, 300, false), doc(25, 290, false)];
+    let l2_entries_overlap = vec![doc(35, 280, false), doc(60, 270, false)];
+    let l2_entries_high = vec![doc(65, 280, false), doc(75, 270, false)];
+    let (l2_id_low, l2_file_low) = build_dedicated(
         &engine,
         &mut allocate_id,
         &ia_mgr,
@@ -1139,7 +1141,15 @@ fn test_fts_split() {
         1,
         &l2_entries_low,
     );
-    let (l2_id_high, l2_file_high) = build_dedicated_file(
+    let (l2_id_overlap, l2_file_overlap) = build_dedicated(
+        &engine,
+        &mut allocate_id,
+        &ia_mgr,
+        table_id,
+        1,
+        &l2_entries_overlap,
+    );
+    let (l2_id_high, l2_file_high) = build_dedicated(
         &engine,
         &mut allocate_id,
         &ia_mgr,
@@ -1153,9 +1163,11 @@ fn test_fts_split() {
     levels.l0_snap_version = 123;
     levels.mut_l0(|files| {
         files.push(l0_file_low);
+        files.push(l0_file_overlap);
         files.push(l0_file_high);
     });
     levels.insert_l2_file(l2_file_low);
+    levels.insert_l2_file(l2_file_overlap);
     levels.insert_l2_file(l2_file_high);
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
@@ -1171,8 +1183,8 @@ fn test_fts_split() {
     let data_before = shard.get_data();
     assert_eq!(
         data_before.fts_levels.l0().len(),
-        2,
-        "should have 2 L0 files before split"
+        3,
+        "should have 3 L0 files before split"
     );
     assert_eq!(
         data_before
@@ -1181,8 +1193,8 @@ fn test_fts_split() {
             .values()
             .map(|v| v.len())
             .sum::<usize>(),
-        2,
-        "should have 2 L2 files before split"
+        3,
+        "should have 3 L2 files before split"
     );
     let l0_snap_version_before = data_before.fts_levels.l0_snap_version;
 
@@ -1217,29 +1229,48 @@ fn test_fts_split() {
 
     // Check FTS levels in the high range shard
     let levels_high = &shard_high.get_data().fts_levels;
-    assert!(
-        !levels_high.l0().is_empty(),
-        "high range shard should have L0 files"
+    assert_eq!(
+        levels_high.l0().len(),
+        2,
+        "high range shard should have 2 L0 files"
     );
     // High range shard should only have the L0 file that overlaps with high range
     assert!(
         levels_high.l0().iter().any(|f| f.id() == l0_id_high),
         "high range shard should have high L0 file"
     );
+    assert!(
+        levels_high.l0().iter().any(|f| f.id() == l0_id_overlap),
+        "high range shard should have overlap L0 file"
+    );
 
     // Check FTS levels in the low range shard
     let levels_low = &shard_low.get_data().fts_levels;
-    assert!(
-        !levels_low.l0().is_empty(),
-        "low range shard should have L0 files"
+    assert_eq!(
+        levels_low.l0().len(),
+        2,
+        "low range shard should have 2 L0 files"
     );
     // Low range shard should only have the L0 file that overlaps with low range
     assert!(
         levels_low.l0().iter().any(|f| f.id() == l0_id_low),
         "low range shard should have low L0 file"
     );
-
+    assert!(
+        levels_low.l0().iter().any(|f| f.id() == l0_id_overlap),
+        "low range shard should have overlap L0 file"
+    );
     // Verify L2 files are correctly distributed
+    assert_eq!(
+        levels_high.l2().values().map(|v| v.len()).sum::<usize>(),
+        2,
+        "high range shard should have 2 L2 files"
+    );
+    assert_eq!(
+        levels_low.l2().values().map(|v| v.len()).sum::<usize>(),
+        2,
+        "low range shard should have 2 L2 files"
+    );
     assert!(
         levels_high
             .l2()
@@ -1253,6 +1284,20 @@ fn test_fts_split() {
             .values()
             .any(|files| files.iter().any(|f| f.id() == l2_id_low)),
         "low range shard should have low L2 file"
+    );
+    assert!(
+        levels_high
+            .l2()
+            .values()
+            .any(|files| files.iter().any(|f| f.id() == l2_id_overlap)),
+        "high range shard should have overlap L2 file"
+    );
+    assert!(
+        levels_low
+            .l2()
+            .values()
+            .any(|files| files.iter().any(|f| f.id() == l2_id_overlap)),
+        "low range shard should have overlap L2 file"
     );
 
     // Verify l0_snap_version is preserved in both shards

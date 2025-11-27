@@ -1111,12 +1111,18 @@ impl ShardMeta {
                 })
                 .cloned(),
         );
-        let columnar_table_ids = new_shard.columnar_table_ids.clone();
         new_shard.fts_l2_files.extend(
             old_shard
                 .fts_l2_files
                 .iter()
-                .filter(|file| columnar_table_ids.contains(&file.get_table_id()))
+                .filter(|file| {
+                    let file_bound = DataBound::new(
+                        InnerKey::from_inner_buf(&file.smallest),
+                        InnerKey::from_inner_buf(&file.largest),
+                        true,
+                    );
+                    new_shard_bound.overlap_bound(file_bound)
+                })
                 .cloned(),
         );
     }
@@ -2702,6 +2708,210 @@ mod tests {
             "L2 files belonging to other tables should be removed"
         );
         assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    #[test]
+    fn test_fts_meta_split() {
+        ::test_util::init_log_for_test();
+
+        let keyspace_id = 1;
+        let table_id = 70;
+        let mut parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 20);
+        parent.columnar_table_ids.push(table_id + 1);
+        parent.fts_l0_snap_version = 11;
+        parent.fts_indexes.insert((table_id, 1));
+        parent.fts_indexes.insert((table_id + 1, 2));
+
+        let left_l0_id = 9000;
+        let right_l0_id = 9001;
+        let other_l0_id = 9002;
+        parent
+            .fts_l0_files
+            .push(new_fts_l0_info(left_l0_id, table_id, 0, 40, 11));
+        parent
+            .fts_l0_files
+            .push(new_fts_l0_info(right_l0_id, table_id, 60, 95, 11));
+        parent
+            .fts_l0_files
+            .push(new_fts_l0_info(other_l0_id, table_id + 1, 0, 40, 11));
+
+        let left_l1_id = 9100;
+        let right_l1_id = 9101;
+        let other_l1_id = 9102;
+        parent
+            .fts_l1_files
+            .push(new_fts_l1_info(left_l1_id, table_id, 0, 40));
+        parent
+            .fts_l1_files
+            .push(new_fts_l1_info(right_l1_id, table_id, 60, 95));
+        parent
+            .fts_l1_files
+            .push(new_fts_l1_info(other_l1_id, table_id + 1, 0, 40));
+
+        let left_l2_id = 9200;
+        let right_l2_id = 9201;
+        let other_l2_id = 9202;
+        parent
+            .fts_l2_files
+            .push(new_fts_l2_info(left_l2_id, table_id, 1, 0, 40));
+        parent
+            .fts_l2_files
+            .push(new_fts_l2_info(right_l2_id, table_id, 1, 60, 95));
+        parent
+            .fts_l2_files
+            .push(new_fts_l2_info(other_l2_id, table_id + 1, 1, 0, 40));
+
+        let split_key = outer_row_key(keyspace_id, table_id, 50);
+        let mut split = kvenginepb::Split::new();
+        split.mut_keys().push(split_key.clone());
+        let mut left_props = kvenginepb::Properties::new();
+        left_props.set_shard_id(parent.id + 1);
+        split.mut_new_shards().push(left_props);
+        let mut right_props = kvenginepb::Properties::new();
+        right_props.set_shard_id(parent.id);
+        split.mut_new_shards().push(right_props);
+
+        let new_shards = parent.apply_split(&split, 500, 400);
+        assert_eq!(new_shards.len(), 2);
+
+        let mut left = None;
+        let mut right = None;
+        let parent_start = parent.range.outer_start.clone();
+        for shard in &new_shards {
+            if shard.range.outer_start.as_ref() == parent_start.as_ref() {
+                left = Some(shard);
+            } else if shard.range.outer_start.as_ref() == split_key.as_slice() {
+                right = Some(shard);
+            }
+        }
+        let left = left.expect("left shard should exist");
+        let right = right.expect("right shard should exist");
+
+        assert_eq!(left.fts_l0_snap_version, parent.fts_l0_snap_version);
+        assert_eq!(right.fts_l0_snap_version, parent.fts_l0_snap_version);
+
+        assert!(left.fts_indexes.contains(&(table_id, 1)));
+        assert!(right.fts_indexes.contains(&(table_id, 1)));
+        assert!(left.fts_indexes.iter().all(|(tid, _)| *tid == table_id));
+        assert!(right.fts_indexes.iter().all(|(tid, _)| *tid == table_id));
+
+        assert!(
+            left.fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == left_l0_id),
+            "left shard should keep overlapping L0 file"
+        );
+        assert!(
+            !left
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == right_l0_id),
+            "left shard should drop non-overlapping L0 file"
+        );
+        assert!(
+            !left
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == other_l0_id),
+            "left shard should drop files from other tables"
+        );
+        assert!(
+            right
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == right_l0_id),
+            "right shard should keep overlapping L0 file"
+        );
+        assert!(
+            !right
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == left_l0_id),
+            "right shard should drop non-overlapping L0 file"
+        );
+        assert!(
+            !right
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == other_l0_id),
+            "right shard should drop files from other tables"
+        );
+
+        assert!(
+            left.fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == left_l1_id),
+            "left shard should keep overlapping L1 file"
+        );
+        assert!(
+            !left
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == right_l1_id),
+            "left shard should drop non-overlapping L1 file"
+        );
+        assert!(
+            right
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == right_l1_id),
+            "right shard should keep overlapping L1 file"
+        );
+        assert!(
+            !right
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == left_l1_id),
+            "right shard should drop non-overlapping L1 file"
+        );
+        assert!(
+            !right
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == other_l1_id),
+            "right shard should drop files from other tables"
+        );
+
+        assert!(
+            left.fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == left_l2_id),
+            "left shard should keep overlapping L2 file"
+        );
+        assert!(
+            !left
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == right_l2_id),
+            "left shard should drop non-overlapping L2 file"
+        );
+        assert!(
+            right
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == right_l2_id),
+            "right shard should keep overlapping L2 file"
+        );
+        assert!(
+            !right
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == left_l2_id),
+            "right shard should drop non-overlapping L2 file"
+        );
+        assert!(
+            left.fts_l2_files
+                .iter()
+                .all(|info| info.get_table_id() == table_id),
+            "left shard should only keep files from target table"
+        );
+        assert!(
+            right
+                .fts_l2_files
+                .iter()
+                .all(|info| info.get_table_id() == table_id),
+            "right shard should only keep files from target table"
+        );
     }
 
     fn new_shard_meta_for_range(

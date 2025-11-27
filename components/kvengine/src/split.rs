@@ -793,7 +793,11 @@ fn split_fts_levels(
     }
     for files in old_levels.l2().values() {
         for file in files {
-            if columnar_table_ids.contains(&file.info().get_table_id()) {
+            if fts_file_overlaps(
+                shard_bound,
+                file.info().get_smallest(),
+                file.info().get_largest(),
+            ) {
                 new_levels.insert_l2_file(file.clone());
             }
         }
