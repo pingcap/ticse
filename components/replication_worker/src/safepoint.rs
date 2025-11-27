@@ -204,8 +204,8 @@ impl KeyspaceChangefeeds {
             cdc_addr: states.cdc_addr.clone(),
             feeds: states
                 .feeds
-                .iter()
-                .map(|(k, _)| (k.clone(), ChangefeedSyncState::NotSynced))
+                .keys()
+                .map(|feed_id| (feed_id.clone(), ChangefeedSyncState::NotSynced))
                 .collect(),
         }
     }
@@ -401,9 +401,11 @@ impl ServiceSafepointRunner {
         let timeout = self.config.sync_ticdc_timeout.0;
 
         let mut join_set = tokio::task::JoinSet::new();
-        let cdc_addrs = self.keyspaces.iter().filter_map(|(&keyspace_id, ks)| {
-            ks.need_sync().then(|| (keyspace_id, ks.cdc_addr.clone()))
-        });
+        let cdc_addrs = self
+            .keyspaces
+            .values()
+            .filter(|ks| ks.need_sync())
+            .map(|ks| (ks.keyspace_id, ks.cdc_addr.clone()));
         for (keyspace_id, cdc_addr) in cdc_addrs {
             let pd = pd.clone();
             let http_client = http_client.clone();
