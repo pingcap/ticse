@@ -38,6 +38,11 @@ pub struct DedicatedFileBuilderOptions {
     /// Checksum algorithm to use.
     pub checksum_type: ChecksumType,
     /// Number of handle records between rank index entries.
+    /// The dedicated file records the position of each inserted handle
+    /// (rank_stride) to quickly obtain the i-th handle/version/delete_mark (in
+    /// most cases, the time complexity is O(1)). When rank_stride=0, the
+    /// dedicated file iterates through the handle_nums within each handle
+    /// block, and the time complexity degenerates to O(n).
     pub rank_stride: u32,
 }
 
