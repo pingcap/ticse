@@ -344,14 +344,14 @@ pub fn build_columnar_scanner(
     if let Err(e) = check_locks(&mut lock_iter, start_ts) {
         return Some(Err(e));
     }
-    let reader = if table_scan.has_ann_query() {
-        let ann_query = table_scan.get_ann_query();
+    let reader = if table_scan.has_deprecated_ann_query() {
+        let ann_query = table_scan.get_deprecated_ann_query();
         let index_id = ann_query.get_index_id();
         let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
         snap.new_vector_index_reader(
             table_id,
             index_id,
-            ann_query.get_column_id(),
+            ann_query.get_deprecated_column_id(),
             target.as_ref().data(),
             ann_query.get_top_k() as usize,
             schema.clone(),

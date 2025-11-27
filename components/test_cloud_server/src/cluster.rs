@@ -12,7 +12,7 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use causal_ts::CausalTsProviderImpl;
-use cloud_server::TikvServer;
+use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
@@ -349,6 +349,11 @@ impl ServerCluster {
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_raft_engine()
+    }
+
+    pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_raft_kv()
     }
 
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
