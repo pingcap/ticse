@@ -178,7 +178,7 @@ const DEFAULT_MSG_SIZE: usize = ReadableSize::kb(1).0 as usize;
 /// flush behavior.
 const DEFAULT_MAX_BATCH_MSG_SIZE: usize = ReadableSize::mb(128).0 as usize;
 
-fn tune_for_max_batch_msg_size(max_batch_msg_limit: usize) -> usize {
+fn calculate_max_batch_msg_size(max_batch_msg_limit: usize) -> usize {
     std::cmp::min(
         DEFAULT_MAX_BATCH_MSG_SIZE,
         max_batch_msg_limit * DEFAULT_MSG_SIZE,
@@ -218,7 +218,7 @@ impl RaftWorker {
                 store_fsm,
                 batch_msg_count: 0,
                 max_batch_msg_limit,
-                max_batch_msg_size: tune_for_max_batch_msg_size(max_batch_msg_limit),
+                max_batch_msg_size: calculate_max_batch_msg_size(max_batch_msg_limit),
                 aux_task_senders: vec![],
                 aux_res_receivers: vec![],
                 sent_aux_task: vec![],
@@ -317,7 +317,7 @@ impl RaftWorker {
         fail_point!("rfstore_raft_worker_update_cfg");
         let max_batch_msg_limit = new_cfg.store_batch_system.max_batch_size();
         self.max_batch_msg_limit = max_batch_msg_limit;
-        self.max_batch_msg_size = tune_for_max_batch_msg_size(max_batch_msg_limit);
+        self.max_batch_msg_size = calculate_max_batch_msg_size(max_batch_msg_limit);
         self.ctx.cfg = new_cfg;
     }
 
