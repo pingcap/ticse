@@ -314,7 +314,58 @@ impl Engine {
                             .push(vec_idx.to_vector_index_pb());
                     }
 
-                    // TODO (wenxuan): Handle FTS indexes.
+                    initial_flush.set_fts_indexes(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .iter_tracked_indexes()
+                            .flat_map(|(table_id, index_ids)| {
+                                index_ids
+                                    .iter()
+                                    .map(|index_id| {
+                                        let mut tbl_idx_id = pb::TableIndexId::new();
+                                        tbl_idx_id.set_table_id(*table_id);
+                                        tbl_idx_id.set_index_id(*index_id);
+                                        tbl_idx_id
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush
+                        .set_fts_l0_snap_version(flush.shard_data.fts_levels.l0_snap_version);
+                    initial_flush.set_fts_l0_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l0()
+                            .iter()
+                            .map(|file| file.info().clone())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_l1_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l1()
+                            .iter()
+                            .map(|file| file.info().clone())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_l2_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l2()
+                            .values()
+                            .flat_map(|files| files.iter())
+                            .map(|file| file.info().clone())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
                 }
             }
         }

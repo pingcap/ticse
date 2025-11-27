@@ -1159,6 +1159,7 @@ impl ShardMeta {
             self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
             self.vector_indexes.clear();
+            self.clear_fts();
             self.schema.clear(self.schema.restore_ver());
         } else {
             self.columnar_table_ids
@@ -1167,7 +1168,7 @@ impl ShardMeta {
             self.columnar_table_ids.dedup();
             self.columnar_table_ids
                 .retain(|id| !comp.get_columnar_table_ids_to_clear().contains(id));
-            let columnar_table_ids = self.columnar_table_ids.as_slice();
+            let columnar_table_ids = self.columnar_table_ids.clone();
             self.vector_indexes
                 .retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
             // If columnar_table_ids is empty, this must be a major compaction to clear the
@@ -1176,7 +1177,7 @@ impl ShardMeta {
                 self.unconverted_l0s.clear();
             }
 
-            // TODO (wenxuan): Handle FTS indexes.
+            self.retain_fts(&columnar_table_ids);
         }
         if comp.get_is_manual_major_compaction() {
             self.del_property(MANUAL_MAJOR_COMPACTION);
@@ -1277,11 +1278,7 @@ impl ShardMeta {
         self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
-        self.fts_indexes.clear();
-        self.fts_l0_files.clear();
-        self.fts_l1_files.clear();
-        self.fts_l2_files.clear();
-        self.fts_l0_snap_version = 0;
+        self.clear_fts();
         self.files.retain(|_, fm| {
             fm.file_type != FileType::Columnar
                 && fm.file_type != FileType::Schema
@@ -1491,8 +1488,10 @@ impl ShardMeta {
             // clear all files if exists
             parent.files.clear();
             parent.vector_indexes.clear();
+            parent.clear_fts();
             self.files.clear();
             self.vector_indexes.clear();
+            self.clear_fts();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
             self.del_property(STORAGE_CLASS_KEY);
@@ -1661,6 +1660,43 @@ impl ShardMeta {
         }
     }
 
+    fn clear_fts(&mut self) {
+        self.fts_indexes.clear();
+        self.fts_l0_files.clear();
+        self.fts_l1_files.clear();
+        self.fts_l2_files.clear();
+        self.fts_l0_snap_version = 0;
+    }
+
+    fn retain_fts(&mut self, columnar_table_ids: &[i64]) {
+        self.fts_indexes
+            .retain(|(table_id, _)| columnar_table_ids.contains(table_id));
+        self.fts_l0_files.retain(|fts_l0_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l0_file.smallest),
+                InnerKey::from_inner_buf(&fts_l0_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.fts_l1_files.retain(|fts_l1_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l1_file.smallest),
+                InnerKey::from_inner_buf(&fts_l1_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.fts_l2_files
+            .retain(|fts_l2_file| columnar_table_ids.contains(&fts_l2_file.get_table_id()));
+    }
+
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
         let tag = self.tag();
         let current_seq = self.txn_file_locks.seq();
@@ -1752,6 +1788,7 @@ impl ShardMeta {
         self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
+        self.clear_fts();
         if let Some(parent) = &mut self.parent {
             parent.clear_columnar_related_meta();
         }

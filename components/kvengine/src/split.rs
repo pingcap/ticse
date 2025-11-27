@@ -238,13 +238,17 @@ impl Engine {
             self.refresh_shard_states(&shard);
             let all_files = shard.get_all_files();
             let all_col_files = shard.get_all_col_files();
+            let all_vec_files = shard.get_all_vec_idx_files();
+            let all_fts_files = shard.get_all_fts_files();
             info!(
-                "split new shard {}, start {:x}, end {:x}, all files {:?} (columnar {:?})",
+                "split new shard {}, start {:x}, end {:x}, all files {:?} (columnar {:?}, vector {:?}, fts {:?})",
                 shard.tag(),
                 shard.outer_start,
                 shard.outer_end,
                 all_files,
                 all_col_files,
+                all_vec_files,
+                all_fts_files
             );
         }
         Ok(())
@@ -639,13 +643,17 @@ impl Engine {
         new_shard.parent_id = shard_id;
         let all_files = new_shard.get_all_files();
         let all_col_files = new_shard.get_all_col_files();
+        let all_vec_files = new_shard.get_all_vec_idx_files();
+        let all_fts_files = new_shard.get_all_fts_files();
         info!(
-            "merged new shard {}, start {:x}, end {:x}, all files {:?} (columnar {:?})",
+            "merged new shard {}, start {:x}, end {:x}, all files {:?} (columnar {:?}, vector {:?}, fts {:?})",
             new_shard.tag(),
             new_shard.outer_start,
             new_shard.outer_end,
             all_files,
             all_col_files,
+            all_vec_files,
+            all_fts_files,
         );
         self.insert_shard_and_refresh(Arc::new(new_shard));
         Ok(())
