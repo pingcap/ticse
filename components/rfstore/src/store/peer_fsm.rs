@@ -56,7 +56,7 @@ use tikv_util::{
 use trace_event::types::TraceContext;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask};
+use super::{write_engine_meta, CustomRaftLog, PeerStat, RequestInspector, SchemaTask};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -1214,6 +1214,15 @@ impl<'a> PeerMsgHandler<'a> {
                 "PeerMsgHandler::propose_raft_command called";
                 "tag" => tag,
                 "peer_id" => peer_id,
+                "custom_req" => msg.custom_request
+                    .as_ref()
+                    .and_then(|r| {
+                        if r.data.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}", CustomRaftLog::new_from_data(&r.data)))
+                        }
+                    }).unwrap_or_default()
             );
         }
 

@@ -781,7 +781,8 @@ impl Applier {
             "region_conf_ver" => self.region.get_region_epoch().conf_ver,
             "term" => self.term,
             "log_index" => log_index,
-            "log_type" => ?cl.get_type()
+            "log_type" => ?cl.get_type(),
+            "log" => format!("{}", cl)
         );
         let timer = Instant::now();
         match cl.get_type() {
