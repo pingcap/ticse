@@ -264,12 +264,20 @@ fn test_random_replication() {
     // Get task list has rep-task.
     let get_task_list_url =
         format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={KEYSPACE_ID}");
-    must_wait(
-        || {
-            let resp =
-                dispatch_http(&worker_client, &get_task_list_url, "GET", "".to_string()).unwrap();
-            info!("get task resp: {}", resp);
-            resp.contains(changefeed_id)
+    must_wait_result(
+        || match dispatch_http(&worker_client, &get_task_list_url, "GET", "".to_string()) {
+            Ok(resp) => {
+                info!("get task resp: {}", resp);
+                if resp.contains(changefeed_id) {
+                    Ok(())
+                } else {
+                    Err(format!("changefeed not found: {resp}"))
+                }
+            }
+            Err(err) => {
+                info!("get task resp failed: {:?}", err);
+                Err(format!("get task list failed: {}", err))
+            }
         },
         10,
         || "wait for changefeed created timeout".into(),
