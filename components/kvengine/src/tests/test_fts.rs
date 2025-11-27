@@ -1325,10 +1325,19 @@ fn test_fts_split_merge() {
     );
 
     // Merge shard_low into shard_high.
+
+    let shard_low_ver = shard_low.ver;
+    engine
+        .prepare_merge(
+            shard_low.id,
+            shard_low_ver,
+            shard_low.get_write_sequence() + 1,
+        )
+        .unwrap();
     // Generate changeset for source shard.
     let mut source_cs = kvenginepb::ChangeSet::new();
     source_cs.set_shard_id(shard_low.id);
-    source_cs.set_shard_ver(shard_low.ver);
+    source_cs.set_shard_ver(shard_low_ver + 1);
     let snap = source_cs.mut_snapshot();
     snap.set_outer_start(shard_low.get_data().range.outer_start.to_vec());
     snap.set_outer_end(shard_low.get_data().range.outer_end.to_vec());
@@ -1379,22 +1388,16 @@ fn test_fts_split_merge() {
             .collect::<Vec<_>>()
             .into(),
     );
-    engine
-        .prepare_merge(
-            shard_high.id,
-            shard_high.ver,
-            shard_high.get_write_sequence() + 1,
-        )
-        .unwrap();
+
     let prepared_cs = engine
         .prepare_change_set(source_cs, false, FilePrepareType::Local, None, None, None)
         .unwrap();
     engine
         .commit_merge(
             shard_high.id,
-            shard_high.ver + 1,
+            shard_high.ver,
             &prepared_cs,
-            shard_high.get_write_sequence() + 2,
+            shard_high.get_write_sequence() + 1,
         )
         .unwrap();
     let merged_data = engine.get_shard(shard_high.id).unwrap().get_data();

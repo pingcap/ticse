@@ -647,10 +647,6 @@ impl Engine {
             all_files,
             all_col_files,
         );
-        info!(
-            "commit_merge new shard: {:?}",
-            new_shard.get_data().fts_levels
-        );
         self.insert_shard_and_refresh(Arc::new(new_shard));
         Ok(())
     }
