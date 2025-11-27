@@ -293,10 +293,11 @@ async fn columnar_l0_to_fts_l0_for_table(
 
     // Now all data is consumed, let's build by logical partition.
     for (indexer_i, mut indexer) in indexers.into_iter().enumerate() {
-        let lp_key = super::lp_key(table_id, ordered_indexes[indexer_i].inner.index_id);
+        let index_id = ordered_indexes[indexer_i].inner.index_id;
+        let lp_key = super::lp_key(table_id, index_id);
         let index_data = indexer.finalize()?;
 
-        builder.start_lp(table_id, !schema.is_common_handle(), &lp_key)?;
+        builder.start_lp(table_id, index_id, !schema.is_common_handle(), &lp_key)?;
         builder.set_tantivy_index(&index_data)?;
 
         if schema.is_common_handle() {

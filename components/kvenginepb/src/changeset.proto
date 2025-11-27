@@ -322,6 +322,8 @@ message FtsL2Info {
   bytes lp_key = 3;
   // Table ID that this dedicated file belongs to.
   int64 table_id = 4;
+  // Index ID that this dedicated file belongs to.
+  int64 index_id = 5;
 
   // Whether the primary key is integer handle.
   bool is_int_handle = 10;

@@ -69,6 +69,8 @@ message PackedFileLpProps {
   bool is_int_handle = 2;
   // Table ID that this logical partition belongs to
   int64 table_id = 3;
+  // Index ID that this logical partition belongs to
+  int64 index_id = 4;
 }
 // ----------------- PackedFile -----------------
 
@@ -114,17 +116,21 @@ message DedFilePropBlock {
   bool is_int_handle = 2;
   // Table ID that this logical partition belongs to
   int64 table_id = 3;
+  // Index ID that this logical partition belongs to
+  int64 index_id = 4;
+
   // Total number of primary key versions stored in this file
-  uint64 pk_total = 4;
+  uint64 pk_total = 10;
   // Number of unique primary keys present in this file
-  uint64 pk_live_unique = 5;
+  uint64 pk_live_unique = 11;
+
   // Smallest row key in the file
   // Used for key range filtering similar to vector index
-  bytes smallest_key = 10;
+  bytes smallest_key = 20;
   // Largest row key in the file
   // Used for key range filtering similar to vector index
-  bytes largest_key = 11;
+  bytes largest_key = 21;
   // Location information of all Tantivy index files within the Data Block.
-  DedFileTFiles tantivy_files = 20;
+  DedFileTFiles tantivy_files = 30;
 }
 // ----------------- DedicatedFile -----------------

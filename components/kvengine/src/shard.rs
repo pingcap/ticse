@@ -1467,6 +1467,7 @@ impl Shard {
         self.get_fts_add_index_priority(data)
             .or_else(|| self.get_fts_incremental_update_priority(data))
             .or_else(|| self.get_fts_l0_compact_priority(data))
+            .or_else(|| self.get_fts_l2_compact_priority(data))
     }
 
     fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -1543,7 +1544,6 @@ impl Shard {
         // indexing
         let l0_watermark = data.fts_levels.l0_snap_version;
         let mut col_file_ids = vec![];
-        let mut total_size = 0;
 
         // Filter columnar L0 files >= current snap_version
         // Columnar l0 files are sorted by version descendingly, so we can stop once
@@ -1552,7 +1552,6 @@ impl Shard {
             if let Some(l0_version) = col_file.get_snap_version().map(|ver| ver.into_inner()) {
                 if l0_version > l0_watermark {
                     col_file_ids.push(col_file.id());
-                    total_size += col_file.size();
                 } else {
                     break;
                 }
@@ -1566,7 +1565,6 @@ impl Shard {
 
         Some(CompactionPriority::FtsCreateL0 {
             col_file_ids,
-            total_size,
             active_tracked_indexes: new_active_indexes,
             snap_version: max_columnar_l0_version,
         })
@@ -1584,6 +1582,68 @@ impl Shard {
             return None;
         }
         Some(CompactionPriority::FtsCompactL0)
+    }
+
+    /// Expose for test only.
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_l2_compact_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_l2_compact_priority(&data)
+    }
+
+    fn get_fts_l2_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let l2 = data.fts_levels.l2();
+        if l2.is_empty() {
+            return None;
+        }
+
+        let opts = &self.opt.fts_build_options;
+        if opts.l2_max_files_per_lp == 0 {
+            return None;
+        }
+
+        let tracked_indexes: HashSet<(i64, i64)> = data
+            .fts_levels
+            .iter_tracked_indexes()
+            .flat_map(|(table_id, indexes)| {
+                indexes.iter().map(move |index_id| (*table_id, *index_id))
+            })
+            .collect();
+        if tracked_indexes.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(Vec<u8>, Vec<u64>)> = None;
+
+        for (lp_key, files) in l2 {
+            let candidates: Vec<crate::table::fts::LogMergeCandidate> = files
+                .iter()
+                .filter(|f| {
+                    tracked_indexes.contains(&(f.props().get_table_id(), f.props().get_index_id()))
+                })
+                .map(|f| crate::table::fts::LogMergeCandidate {
+                    id: f.id(),
+                    pk_total: f.props().get_pk_total(),
+                    size: f.file().size(),
+                })
+                .collect();
+
+            if candidates.len() < opts.l2_min_merge_files {
+                continue;
+            }
+
+            if let Some(file_ids) = crate::table::fts::pick_l2_merge_files(&candidates, opts) {
+                let replace = match &best {
+                    None => true,
+                    Some((_, prev_ids)) => file_ids.len() > prev_ids.len(),
+                };
+                if replace {
+                    best = Some((lp_key.clone(), file_ids));
+                }
+            }
+        }
+
+        best.map(|(lp_key, file_ids)| CompactionPriority::FtsCompactL2 { lp_key, file_ids })
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {

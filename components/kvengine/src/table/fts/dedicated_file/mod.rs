@@ -526,6 +526,14 @@ impl<Info> EDedicatedFile<Info> {
         matches!(self, EDedicatedFile::Int(_))
     }
 
+    /// Access the underlying file.
+    pub fn file(&self) -> &Arc<dyn File> {
+        match self {
+            EDedicatedFile::Int(file) => file.file(),
+            EDedicatedFile::Common(file) => file.file(),
+        }
+    }
+
     pub fn as_int(&self) -> Option<&DedicatedFile<Info, IntPk>> {
         match self {
             EDedicatedFile::Int(file) => Some(file),
@@ -537,6 +545,22 @@ impl<Info> EDedicatedFile<Info> {
         match self {
             EDedicatedFile::Common(file) => Some(file),
             _ => None,
+        }
+    }
+
+    pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
+        match self {
+            EDedicatedFile::Int(file) => file.open_tantivy_index().await,
+            EDedicatedFile::Common(file) => file.open_tantivy_index().await,
+        }
+    }
+
+    /// Returns the property block of this dedicated file.
+    #[inline]
+    pub fn props(&self) -> &ftspb::DedFilePropBlock {
+        match self {
+            EDedicatedFile::Int(file) => file.props(),
+            EDedicatedFile::Common(file) => file.props(),
         }
     }
 }
@@ -661,6 +685,17 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
 
     /// Build a Tantivy reader from the embedded index data.
     pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        let bytes_dir = self.load_tantivy_directory().await?;
+        clara_fts::IndexReader::new(bytes_dir)
+    }
+
+    /// Opens a Tantivy index backed by this dedicated file.
+    pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
+        let bytes_dir = self.load_tantivy_directory().await?;
+        Ok(tantivy::Index::open(bytes_dir)?)
+    }
+
+    async fn load_tantivy_directory(&self) -> Result<BytesDirRO> {
         let props = self.props();
         let footer = self.footer();
         let data_off = footer.data_block_offset;
@@ -705,7 +740,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
             ),
         )?;
 
-        let bytes_dir = BytesDirRO {
+        Ok(BytesDirRO {
             meta_json,
             managed_json,
             term,
@@ -714,9 +749,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
             store,
             fast,
             fieldnorm,
-        };
-
-        clara_fts::IndexReader::new(bytes_dir)
+        })
     }
 
     /// Load handle block from disk with checksum verification

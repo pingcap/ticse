@@ -1,0 +1,367 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{
+    convert::TryFrom,
+    io::{Cursor, Write},
+};
+
+use anyhow::{anyhow, bail, Result};
+use bytes::Bytes;
+use clara_fts::MergedFileFromDirectory;
+use tantivy::common::BitSet;
+use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
+
+use super::merge_utils::{open_tantivy_index_from_bytes, rewrite_single_index};
+use crate::table::fts::{
+    dedicated_file::{
+        DedPkExt, DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
+        DedicatedFileBuilderOptions, EDedicatedFile,
+    },
+    iter::{CommonPk, IntPk, OrderedPkIterator, PkType},
+    packed_file::{
+        EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
+        PackedFileBuilderOptions,
+    },
+    PkReader,
+};
+
+/// Key range used by trim overbound. Start is inclusive, end is exclusive when
+/// provided.
+#[derive(Clone, Debug, Default)]
+pub struct KeyRange {
+    pub start: Option<Vec<u8>>,
+    pub end: Option<Vec<u8>>,
+}
+
+impl KeyRange {
+    fn contains(&self, key: &[u8]) -> bool {
+        if let Some(start) = &self.start {
+            if key < start.as_slice() {
+                return false;
+            }
+        }
+        if let Some(end) = &self.end {
+            if key >= end.as_slice() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let (Some(start), Some(end)) = (&self.start, &self.end) {
+            if start >= end {
+                bail!("invalid key range: start must be smaller than end");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Specification for in-place compaction.
+#[derive(Clone, Debug)]
+pub enum InplaceSpec {
+    TrimOverbound(KeyRange),
+    TruncateTs { truncate_ts: u64 },
+    DestroyRange { prefixes: Vec<Vec<u8>> },
+}
+
+/// Result of rewriting a file in-place.
+pub enum InplaceResult<S> {
+    NoChange,
+    Rewritten { data: Bytes, summary: S },
+    Removed,
+}
+
+pub type PackedInplaceResult = InplaceResult<PackedFileBuildSummary>;
+pub type DedicatedInplaceResult = InplaceResult<DedicatedFileBuildSummary>;
+
+/// Rewrite a packed file by trim_overbound/truncate_ts/destroy_range.
+pub async fn rewrite_packed_file(
+    source: &PackedFile<()>,
+    spec: &InplaceSpec,
+    options: &PackedFileBuilderOptions,
+) -> Result<PackedInplaceResult> {
+    validate_range_if_needed(spec)?;
+    let mut lp_iter = source.lp_iter()?;
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), *options);
+    let mut wrote_lp = 0usize;
+    let mut changed = false;
+    let mut saw_input = false;
+
+    while let Some(lp) = lp_iter.next_lp().await? {
+        saw_input = true;
+        match rewrite_packed_lp(&mut builder, &lp, spec).await? {
+            PackedLpRewrite::Removed { total_docs } => {
+                if total_docs > 0 {
+                    changed = true;
+                }
+            }
+            PackedLpRewrite::Rewritten {
+                changed: lp_changed,
+            } => {
+                wrote_lp += 1;
+                if lp_changed {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if wrote_lp == 0 {
+        if changed {
+            return Ok(InplaceResult::Removed);
+        }
+        if saw_input {
+            return Ok(InplaceResult::NoChange);
+        }
+        return Ok(InplaceResult::NoChange);
+    }
+
+    if !changed {
+        return Ok(InplaceResult::NoChange);
+    }
+
+    let summary = builder.finish()?;
+    Ok(InplaceResult::Rewritten {
+        data: Bytes::from(buffer),
+        summary,
+    })
+}
+
+enum PackedLpRewrite {
+    Removed { total_docs: u32 },
+    Rewritten { changed: bool },
+}
+
+async fn rewrite_packed_lp(
+    builder: &mut PackedFileBuilder<Cursor<&mut Vec<u8>>>,
+    lp: &EPackedFileLp,
+    spec: &InplaceSpec,
+) -> Result<PackedLpRewrite> {
+    match lp {
+        EPackedFileLp::Int(inner) => {
+            let mut iter = inner.pk_iter()?;
+            rewrite_packed_lp_with_iter::<IntPk, _, _>(
+                builder,
+                &mut iter,
+                spec,
+                inner.props().get_table_id(),
+                inner.props().get_index_id(),
+                inner.lp_key().as_ref(),
+                inner.props().get_n_pk(),
+                lp.tantivy_index_data().clone(),
+            )
+            .await
+        }
+        EPackedFileLp::Common(inner) => {
+            let mut iter = inner.pk_iter()?;
+            rewrite_packed_lp_with_iter::<CommonPk, _, _>(
+                builder,
+                &mut iter,
+                spec,
+                inner.props().get_table_id(),
+                inner.props().get_index_id(),
+                inner.lp_key().as_ref(),
+                inner.props().get_n_pk(),
+                lp.tantivy_index_data().clone(),
+            )
+            .await
+        }
+    }
+}
+
+async fn rewrite_packed_lp_with_iter<Pk, I, W>(
+    builder: &mut PackedFileBuilder<W>,
+    iter: &mut I,
+    spec: &InplaceSpec,
+    table_id: i64,
+    index_id: i64,
+    lp_key: &[u8],
+    total_docs: u32,
+    tantivy_index_data: Bytes,
+) -> Result<PackedLpRewrite>
+where
+    W: Write,
+    Pk: PkType,
+    I: OrderedPkIterator,
+{
+    let mut started = false;
+    let mut idx = 0u32;
+    let mut alive = BitSet::with_max_value_and_full(total_docs);
+    let mut removed_any = false;
+
+    if Pk::IS_INT {
+        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+            if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
+                if !started {
+                    builder.start_lp(table_id, index_id, true, lp_key)?;
+                    started = true;
+                }
+                let pk = IntPk::decode(pk_encoded.as_ref())?;
+                builder.add_pk_int(pk, version, is_deleted != 0)?;
+            } else {
+                alive.remove(idx);
+                removed_any = true;
+            }
+            idx += 1;
+        }
+    } else {
+        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+            if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
+                if !started {
+                    builder.start_lp(table_id, index_id, false, lp_key)?;
+                    started = true;
+                }
+                builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted != 0)?;
+            } else {
+                alive.remove(idx);
+                removed_any = true;
+            }
+            idx += 1;
+        }
+    }
+
+    if idx == 0 || alive.len() == 0 {
+        return Ok(PackedLpRewrite::Removed { total_docs: idx });
+    }
+
+    if !removed_any {
+        // No filtering; reuse existing index bytes to avoid rewrite.
+        builder.set_tantivy_index(tantivy_index_data.as_ref())?;
+        builder.finish_lp()?;
+        return Ok(PackedLpRewrite::Rewritten { changed: false });
+    }
+
+    let mut buffer = Vec::new();
+    alive.serialize(&mut buffer)?;
+    let index = open_tantivy_index_from_bytes(tantivy_index_data)?;
+    let dir = rewrite_single_index(index, Some(buffer))?;
+    let bytes = dir.merge_files_to_buffer()?;
+    builder.set_tantivy_index(bytes.as_ref())?;
+    builder.finish_lp()?;
+    Ok(PackedLpRewrite::Rewritten { changed: true })
+}
+
+/// Rewrite a dedicated file via trim_overbound/truncate_ts/destroy_range.
+pub async fn rewrite_dedicated_file<Info: Clone>(
+    file: &EDedicatedFile<Info>,
+    spec: &InplaceSpec,
+    options: &DedicatedFileBuilderOptions,
+) -> Result<DedicatedInplaceResult> {
+    validate_range_if_needed(spec)?;
+    match file {
+        EDedicatedFile::Int(inner) => rewrite_dedicated(inner, spec, options).await,
+        EDedicatedFile::Common(inner) => rewrite_dedicated(inner, spec, options).await,
+    }
+}
+
+/// Helper that rewrites a dedicated file.
+async fn rewrite_dedicated<Info, Pk>(
+    file: &DedicatedFile<Info, Pk>,
+    spec: &InplaceSpec,
+    options: &DedicatedFileBuilderOptions,
+) -> Result<DedicatedInplaceResult>
+where
+    Pk: PkType + DedPkExt,
+    DedicatedFile<Info, Pk>: PkReader<Pk>,
+{
+    let table_id = file.props().get_table_id();
+    let index_id = file.props().get_index_id();
+    let lp_key = file.props().get_lp_key();
+    let mut iter = file.pk_iter()?;
+    let total_docs_u64 = file.props().get_pk_total();
+    let mut alive = BitSet::with_max_value_and_full(
+        u32::try_from(total_docs_u64)
+            .map_err(|_| anyhow!("pk_total too large: {}", total_docs_u64))?,
+    );
+    let mut removed_any = false;
+    let mut idx = 0u32;
+    let mut buffer = Vec::new();
+    let mut builder: Option<DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>> = None;
+
+    while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+        if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
+            if builder.is_none() {
+                builder = Some(DedicatedFileBuilder::new(
+                    Cursor::new(&mut buffer),
+                    *options,
+                    table_id,
+                    index_id,
+                    lp_key,
+                )?);
+            }
+            let pk = Pk::decode(pk_encoded.as_ref())?;
+            Pk::add_pk(
+                builder.as_mut().expect("builder initialized"),
+                pk,
+                version,
+                is_deleted != 0,
+            )?;
+        } else {
+            alive.remove(idx);
+            removed_any = true;
+        }
+        idx += 1;
+    }
+
+    if idx == 0 || alive.len() == 0 {
+        return Ok(InplaceResult::Removed);
+    }
+
+    if !removed_any {
+        return Ok(InplaceResult::NoChange);
+    }
+
+    let builder = builder.expect("builder must exist when entries are kept");
+    let mut buffer_alive = Vec::new();
+    alive.serialize(&mut buffer_alive)?;
+    let index = file.open_tantivy_index().await?;
+    let dir = rewrite_single_index(index, Some(buffer_alive))?;
+    let summary = builder.finish(dir.tracked_directory())?;
+    Ok(InplaceResult::Rewritten {
+        data: Bytes::from(buffer),
+        summary,
+    })
+}
+
+fn should_keep_entry<Pk: PkType>(
+    spec: &InplaceSpec,
+    table_id: i64,
+    pk_encoded: &[u8],
+    version: u64,
+    _is_deleted: u8,
+) -> Result<bool> {
+    match spec {
+        InplaceSpec::TrimOverbound(range) => {
+            let row_key = build_row_key::<Pk>(table_id, pk_encoded)?;
+            Ok(range.contains(&row_key))
+        }
+        InplaceSpec::TruncateTs { truncate_ts } => Ok(version <= *truncate_ts),
+        InplaceSpec::DestroyRange { prefixes } => {
+            let row_key = build_row_key::<Pk>(table_id, pk_encoded)?;
+            Ok(!prefixes.iter().any(|p| row_key.starts_with(p)))
+        }
+    }
+}
+
+fn build_row_key<Pk: PkType>(table_id: i64, pk_encoded: &[u8]) -> Result<Vec<u8>> {
+    let mut key = Vec::new();
+    if Pk::IS_INT {
+        let handle = IntPk::decode(pk_encoded)?;
+        append_row_key(&mut key, table_id, handle)
+            .map_err(|e| anyhow!("failed to encode row key: {e}"))?;
+    } else {
+        append_common_handle_row_key(&mut key, table_id, pk_encoded)
+            .map_err(|e| anyhow!("failed to encode row key: {e}"))?;
+    }
+    Ok(key)
+}
+
+fn validate_range_if_needed(spec: &InplaceSpec) -> Result<()> {
+    if let InplaceSpec::TrimOverbound(range) = spec {
+        range.validate()?;
+    }
+    Ok(())
+}
