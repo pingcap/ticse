@@ -25,6 +25,7 @@ use raftstore::{
 use rfengine::WriteBatch;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
+    config::ReadableSize,
     debug, error, info,
     mpsc::{Receiver, Sender},
     sys::{thread::StdThreadBuildWrapper, SysQuota},
@@ -165,6 +166,25 @@ pub(crate) struct RaftWorker {
 
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 
+/// Default per-message size (approximation).
+///
+/// Uses 1 KiB as the estimated size for a single message.
+const DEFAULT_MSG_SIZE: usize = ReadableSize::kb(1).0 as usize;
+
+/// Default maximum total size of messages per batch.
+///
+/// Guarded to stay below the lower bound of
+/// `rfengine::iterator::MAX_BATCH_SIZE` (256 MiB by default) to ensure safe
+/// flush behavior.
+const DEFAULT_MAX_BATCH_MSG_SIZE: usize = ReadableSize::mb(128).0 as usize;
+
+fn tune_for_max_batch_msg_size(max_batch_msg_limit: usize) -> usize {
+    std::cmp::min(
+        DEFAULT_MAX_BATCH_MSG_SIZE,
+        max_batch_msg_limit * DEFAULT_MSG_SIZE,
+    )
+}
+
 impl RaftWorker {
     pub(crate) fn new(
         ctx: StoreContext,
@@ -198,8 +218,7 @@ impl RaftWorker {
                 store_fsm,
                 batch_msg_count: 0,
                 max_batch_msg_limit,
-                max_batch_msg_size: max_batch_msg_limit * 1024, /* Use 1 KB as the approximate
-                                                                 * per-message size */
+                max_batch_msg_size: tune_for_max_batch_msg_size(max_batch_msg_limit),
                 aux_task_senders: vec![],
                 aux_res_receivers: vec![],
                 sent_aux_task: vec![],
@@ -298,8 +317,7 @@ impl RaftWorker {
         fail_point!("rfstore_raft_worker_update_cfg");
         let max_batch_msg_limit = new_cfg.store_batch_system.max_batch_size();
         self.max_batch_msg_limit = max_batch_msg_limit;
-        // /* Use 1 KB as the approximate per-message size.
-        self.max_batch_msg_size = max_batch_msg_limit * 1024;
+        self.max_batch_msg_size = tune_for_max_batch_msg_size(max_batch_msg_limit);
         self.ctx.cfg = new_cfg;
     }
 
