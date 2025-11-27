@@ -1902,7 +1902,7 @@ impl<'a> PeerMsgHandler<'a> {
         // Simple case: compaction already in progress, return ServerIsBusy directly.
         if already_compacting {
             info!(
-                "{} ingest blocked by ongoing compaction";
+                "ingest blocked by ongoing compaction";
                 "region_id" => self.region_id(),
                 "file_id" => file_id
             );
@@ -1919,7 +1919,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         // Main path: trigger new compaction.
         info!(
-            "{} ingest triggered manual major compaction due to L0 overlap";
+            "ingest triggered manual major compaction due to L0 overlap";
             "region_id" => self.region_id(),
             "file_id" => file_id
         );
