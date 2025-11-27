@@ -42,7 +42,7 @@ use crate::{
         prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
     util::{dedicated_summary_to_l2_info, packed_summary_to_l0_info},
-    DeletePrefixes, FileMeta, IdVer, DEL_PREFIXES_KEY,
+    DeletePrefixes, FileMeta, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
 };
 
 #[derive(Clone)]
@@ -1067,7 +1067,7 @@ fn test_fts_l0_compaction_promote_l2() {
 }
 
 #[test]
-fn test_fts_split() {
+fn test_fts_split_merge() {
     ::test_util::init_log_for_test();
 
     let keyspace_id = KEYSPACE_ID;
@@ -1322,6 +1322,96 @@ fn test_fts_split() {
             .iter_tracked_indexes()
             .any(|(tid, _)| *tid == table_id),
         "low range shard should track table_id"
+    );
+
+    // Merge shard_low into shard_high.
+    // Generate changeset for source shard.
+    let mut source_cs = kvenginepb::ChangeSet::new();
+    source_cs.set_shard_id(shard_low.id);
+    source_cs.set_shard_ver(shard_low.ver);
+    let snap = source_cs.mut_snapshot();
+    snap.set_outer_start(shard_low.get_data().range.outer_start.to_vec());
+    snap.set_outer_end(shard_low.get_data().range.outer_end.to_vec());
+    snap.set_base_version(shard_low.get_base_version());
+    snap.set_data_sequence(shard_low.get_write_sequence());
+    snap.set_columnar_table_ids(shard_low.get_data().columnar_table_ids.clone());
+    snap.set_fts_l0_snap_version(levels_low.l0_snap_version);
+    snap.set_fts_indexes(
+        levels_low
+            .iter_tracked_indexes()
+            .map(|(tid, _)| {
+                let mut idx = kvenginepb::TableIndexId::default();
+                idx.set_table_id(*tid);
+                idx.set_index_id(1);
+                idx
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    snap.set_fts_l0_files(
+        levels_low
+            .l0()
+            .iter()
+            .map(|file| file.info().clone())
+            .collect(),
+    );
+    snap.set_fts_l1_files(
+        levels_low
+            .l1()
+            .iter()
+            .map(|file| file.info().clone())
+            .collect(),
+    );
+    let fts_l2_files = levels_low
+        .l2()
+        .values()
+        .map(|files| {
+            files
+                .iter()
+                .map(|file| file.info().clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    snap.set_fts_l2_files(
+        fts_l2_files
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    engine
+        .prepare_merge(
+            shard_high.id,
+            shard_high.ver,
+            shard_high.get_write_sequence() + 1,
+        )
+        .unwrap();
+    let prepared_cs = engine
+        .prepare_change_set(source_cs, false, FilePrepareType::Local, None, None, None)
+        .unwrap();
+    engine
+        .commit_merge(
+            shard_high.id,
+            shard_high.ver + 1,
+            &prepared_cs,
+            shard_high.get_write_sequence() + 2,
+        )
+        .unwrap();
+    let merged_data = engine.get_shard(shard_high.id).unwrap().get_data();
+    assert_eq!(
+        merged_data.fts_levels.l0().len(),
+        3,
+        "should have 3 L0 files after merge"
+    );
+    assert_eq!(
+        merged_data
+            .fts_levels
+            .l2()
+            .values()
+            .map(|v| v.len())
+            .sum::<usize>(),
+        3,
+        "should have 3 L2 files after merge"
     );
 }
 

@@ -647,6 +647,10 @@ impl Engine {
             all_files,
             all_col_files,
         );
+        info!(
+            "commit_merge new shard: {:?}",
+            new_shard.get_data().fts_levels
+        );
         self.insert_shard_and_refresh(Arc::new(new_shard));
         Ok(())
     }
@@ -660,6 +664,13 @@ impl Engine {
         if !source_snap.get_fts_l0_files().is_empty() {
             let mut new_files = vec![];
             for file_ref in source_snap.get_fts_l0_files() {
+                if fts_levels
+                    .l0()
+                    .iter()
+                    .any(|file| file.id() == file_ref.get_id())
+                {
+                    continue;
+                }
                 let file = source
                     .fts_l0_files
                     .get(&file_ref.get_id())
@@ -672,6 +683,13 @@ impl Engine {
         if !source_snap.get_fts_l1_files().is_empty() {
             let mut new_files = vec![];
             for file_ref in source_snap.get_fts_l1_files() {
+                if fts_levels
+                    .l1()
+                    .iter()
+                    .any(|file| file.id() == file_ref.get_id())
+                {
+                    continue;
+                }
                 let file = source
                     .fts_l1_files
                     .get(&file_ref.get_id())
@@ -682,6 +700,11 @@ impl Engine {
             fts_levels.mut_l1(move |l1| l1.extend(new_files));
         }
         for file_ref in source_snap.get_fts_l2_files() {
+            if let Some(file) = fts_levels.l2().get(&file_ref.get_lp_key().to_vec()) {
+                if file.iter().any(|f| f.id() == file_ref.get_id()) {
+                    continue;
+                }
+            }
             let file = source
                 .fts_l2_files
                 .get(&file_ref.get_id())
