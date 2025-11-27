@@ -1060,6 +1060,7 @@ pub struct PackedFileLpProps {
     pub n_pk: u32,
     pub is_int_handle: bool,
     pub table_id: i64,
+    pub index_id: i64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1120,6 +1121,21 @@ impl PackedFileLpProps {
     pub fn set_table_id(&mut self, v: i64) {
         self.table_id = v;
     }
+
+    // int64 index_id = 4;
+
+
+    pub fn get_index_id(&self) -> i64 {
+        self.index_id
+    }
+    pub fn clear_index_id(&mut self) {
+        self.index_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_index_id(&mut self, v: i64) {
+        self.index_id = v;
+    }
 }
 
 impl ::protobuf::Message for PackedFileLpProps {
@@ -1152,6 +1168,13 @@ impl ::protobuf::Message for PackedFileLpProps {
                     let tmp = is.read_int64()?;
                     self.table_id = tmp;
                 },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.index_id = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -1173,6 +1196,9 @@ impl ::protobuf::Message for PackedFileLpProps {
         if self.table_id != 0 {
             my_size += ::protobuf::rt::value_size(3, self.table_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.index_id != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.index_id, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1187,6 +1213,9 @@ impl ::protobuf::Message for PackedFileLpProps {
         }
         if self.table_id != 0 {
             os.write_int64(3, self.table_id)?;
+        }
+        if self.index_id != 0 {
+            os.write_int64(4, self.index_id)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1245,6 +1274,11 @@ impl ::protobuf::Message for PackedFileLpProps {
                     |m: &PackedFileLpProps| { &m.table_id },
                     |m: &mut PackedFileLpProps| { &mut m.table_id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "index_id",
+                    |m: &PackedFileLpProps| { &m.index_id },
+                    |m: &mut PackedFileLpProps| { &mut m.index_id },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedFileLpProps>(
                     "PackedFileLpProps",
                     fields,
@@ -1270,6 +1304,7 @@ impl ::protobuf::Clear for PackedFileLpProps {
         self.n_pk = 0;
         self.is_int_handle = false;
         self.table_id = 0;
+        self.index_id = 0;
         self.unknown_fields.clear();
     }
 }
@@ -1282,6 +1317,7 @@ impl ::protobuf::PbPrint for PackedFileLpProps {
         ::protobuf::PbPrint::fmt(&self.n_pk, "n_pk", buf);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1295,6 +1331,7 @@ impl ::std::fmt::Debug for PackedFileLpProps {
         ::protobuf::PbPrint::fmt(&self.n_pk, "n_pk", &mut s);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -2848,6 +2885,7 @@ pub struct DedFilePropBlock {
     pub lp_key: ::std::vec::Vec<u8>,
     pub is_int_handle: bool,
     pub table_id: i64,
+    pub index_id: i64,
     pub pk_total: u64,
     pub pk_live_unique: u64,
     pub smallest_key: ::std::vec::Vec<u8>,
@@ -2925,7 +2963,22 @@ impl DedFilePropBlock {
         self.table_id = v;
     }
 
-    // uint64 pk_total = 4;
+    // int64 index_id = 4;
+
+
+    pub fn get_index_id(&self) -> i64 {
+        self.index_id
+    }
+    pub fn clear_index_id(&mut self) {
+        self.index_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_index_id(&mut self, v: i64) {
+        self.index_id = v;
+    }
+
+    // uint64 pk_total = 10;
 
 
     pub fn get_pk_total(&self) -> u64 {
@@ -2940,7 +2993,7 @@ impl DedFilePropBlock {
         self.pk_total = v;
     }
 
-    // uint64 pk_live_unique = 5;
+    // uint64 pk_live_unique = 11;
 
 
     pub fn get_pk_live_unique(&self) -> u64 {
@@ -2955,7 +3008,7 @@ impl DedFilePropBlock {
         self.pk_live_unique = v;
     }
 
-    // bytes smallest_key = 10;
+    // bytes smallest_key = 20;
 
 
     pub fn get_smallest_key(&self) -> &[u8] {
@@ -2981,7 +3034,7 @@ impl DedFilePropBlock {
         ::std::mem::replace(&mut self.smallest_key, ::std::vec::Vec::new())
     }
 
-    // bytes largest_key = 11;
+    // bytes largest_key = 21;
 
 
     pub fn get_largest_key(&self) -> &[u8] {
@@ -3007,7 +3060,7 @@ impl DedFilePropBlock {
         ::std::mem::replace(&mut self.largest_key, ::std::vec::Vec::new())
     }
 
-    // .enginepb.DedFileTFiles tantivy_files = 20;
+    // .enginepb.DedFileTFiles tantivy_files = 30;
 
 
     pub fn get_tantivy_files(&self) -> &DedFileTFiles {
@@ -3076,23 +3129,30 @@ impl ::protobuf::Message for DedFilePropBlock {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
+                    let tmp = is.read_int64()?;
+                    self.index_id = tmp;
+                },
+                10 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
                     let tmp = is.read_uint64()?;
                     self.pk_total = tmp;
                 },
-                5 => {
+                11 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
                     self.pk_live_unique = tmp;
                 },
-                10 => {
+                20 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.smallest_key)?;
                 },
-                11 => {
+                21 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.largest_key)?;
                 },
-                20 => {
+                30 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_files)?;
                 },
                 _ => {
@@ -3116,17 +3176,20 @@ impl ::protobuf::Message for DedFilePropBlock {
         if self.table_id != 0 {
             my_size += ::protobuf::rt::value_size(3, self.table_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.index_id != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.index_id, ::protobuf::wire_format::WireTypeVarint);
+        }
         if self.pk_total != 0 {
-            my_size += ::protobuf::rt::value_size(4, self.pk_total, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(10, self.pk_total, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.pk_live_unique != 0 {
-            my_size += ::protobuf::rt::value_size(5, self.pk_live_unique, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(11, self.pk_live_unique, ::protobuf::wire_format::WireTypeVarint);
         }
         if !self.smallest_key.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(10, &self.smallest_key);
+            my_size += ::protobuf::rt::bytes_size(20, &self.smallest_key);
         }
         if !self.largest_key.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(11, &self.largest_key);
+            my_size += ::protobuf::rt::bytes_size(21, &self.largest_key);
         }
         if let Some(ref v) = self.tantivy_files.as_ref() {
             let len = v.compute_size();
@@ -3147,20 +3210,23 @@ impl ::protobuf::Message for DedFilePropBlock {
         if self.table_id != 0 {
             os.write_int64(3, self.table_id)?;
         }
+        if self.index_id != 0 {
+            os.write_int64(4, self.index_id)?;
+        }
         if self.pk_total != 0 {
-            os.write_uint64(4, self.pk_total)?;
+            os.write_uint64(10, self.pk_total)?;
         }
         if self.pk_live_unique != 0 {
-            os.write_uint64(5, self.pk_live_unique)?;
+            os.write_uint64(11, self.pk_live_unique)?;
         }
         if !self.smallest_key.is_empty() {
-            os.write_bytes(10, &self.smallest_key)?;
+            os.write_bytes(20, &self.smallest_key)?;
         }
         if !self.largest_key.is_empty() {
-            os.write_bytes(11, &self.largest_key)?;
+            os.write_bytes(21, &self.largest_key)?;
         }
         if let Some(ref v) = self.tantivy_files.as_ref() {
-            os.write_tag(20, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(30, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
@@ -3221,6 +3287,11 @@ impl ::protobuf::Message for DedFilePropBlock {
                     |m: &DedFilePropBlock| { &m.table_id },
                     |m: &mut DedFilePropBlock| { &mut m.table_id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "index_id",
+                    |m: &DedFilePropBlock| { &m.index_id },
+                    |m: &mut DedFilePropBlock| { &mut m.index_id },
+                ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "pk_total",
                     |m: &DedFilePropBlock| { &m.pk_total },
@@ -3271,6 +3342,7 @@ impl ::protobuf::Clear for DedFilePropBlock {
         self.lp_key.clear();
         self.is_int_handle = false;
         self.table_id = 0;
+        self.index_id = 0;
         self.pk_total = 0;
         self.pk_live_unique = 0;
         self.smallest_key.clear();
@@ -3288,6 +3360,7 @@ impl ::protobuf::PbPrint for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", buf);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
         ::protobuf::PbPrint::fmt(&self.pk_total, "pk_total", buf);
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", buf);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", buf);
@@ -3306,6 +3379,7 @@ impl ::std::fmt::Debug for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.pk_total, "pk_total", &mut s);
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", &mut s);
@@ -3334,7 +3408,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     llest_key\x18\x06\x20\x01(\x0cB\0\x12\x15\n\x0blargest_key\x18\x07\x20\
     \x01(\x0cB\0\x12\x13\n\ttable_ids\x18\x08\x20\x03(\x03B\0\x12\x12\n\x08p\
     k_total\x18\t\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\
-    \x04B\0:\0\"R\n\x11PackedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\
+    \x04B\0:\0\"f\n\x11PackedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\
     \rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08tabl\
     e_id\x18\x03\x20\x01(\x03B\0:\0\"7\n\x11DedFileTFileRange\x12\x10\n\x06o\
     ffset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\

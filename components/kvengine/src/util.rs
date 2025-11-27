@@ -200,7 +200,10 @@ pub fn packed_summary_to_l0_info(
         snap_version,
         smallest_lp_key: props.take_smallest_lp_key(),
         largest_lp_key: props.take_largest_lp_key(),
-        ..Default::default()
+
+        // We use explicit fields to avoid missing new fields in the future.
+        unknown_fields: Default::default(),
+        cached_size: Default::default(),
     }
 }
 
@@ -216,7 +219,10 @@ pub fn packed_summary_to_l1_info(
         biggest: props.take_largest_key(),
         smallest_lp_key: props.take_smallest_lp_key(),
         largest_lp_key: props.take_largest_lp_key(),
-        ..Default::default()
+
+        // We use explicit fields to avoid missing new fields in the future.
+        unknown_fields: Default::default(),
+        cached_size: Default::default(),
     }
 }
 
@@ -230,10 +236,14 @@ pub fn dedicated_summary_to_l2_info(
         meta_offset: summary.meta_offset,
         lp_key: props.take_lp_key(),
         table_id: props.get_table_id(),
+        index_id: props.get_index_id(),
         is_int_handle: props.get_is_int_handle(),
         smallest: props.take_smallest_key(),
         largest: props.take_largest_key(),
-        ..Default::default()
+
+        // We use explicit fields to avoid missing new fields in the future.
+        unknown_fields: Default::default(),
+        cached_size: Default::default(),
     }
 }
 
