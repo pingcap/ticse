@@ -21,7 +21,7 @@ mod benches {
     const INDEX_ID: i64 = 1;
     const RANK_STRIDE_LINEAR: u32 = 0;
     const RANK_STRIDE_RANKED: u32 = 20;
-    const HANDLE_BLOCK_SIZE_BYTES: usize = 1;
+    const HANDLE_BLOCK_SIZE_BYTES: usize = 1024;
     const SHUFFLE_SEED: u64 = 0xDED1_C8ED;
 
     struct BenchContext {

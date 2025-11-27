@@ -898,7 +898,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
             return Ok(None);
         }
         let mut local_idx = entry.get_local_idx() as usize;
-        let mut remaining = idx - bucket * stride;
+        let mut remaining = idx % stride;
         while remaining > 0 {
             let block_count = iblock.hblock_handle_num[block_idx] as usize;
             if local_idx >= block_count {
