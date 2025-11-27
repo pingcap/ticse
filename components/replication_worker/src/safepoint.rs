@@ -173,7 +173,7 @@ impl ServiceSafepointManager {
 #[derive(Debug)]
 enum ChangefeedSyncState {
     NotSynced,
-    Synced(String /* TiCDC changefeed state */),
+    Synced,
     Expired,
 }
 
@@ -181,7 +181,7 @@ impl ChangefeedSyncState {
     fn need_sync(&self) -> bool {
         matches!(
             self,
-            ChangefeedSyncState::NotSynced | ChangefeedSyncState::Synced(_)
+            ChangefeedSyncState::NotSynced | ChangefeedSyncState::Synced
         )
     }
 }
@@ -435,7 +435,7 @@ impl ServiceSafepointRunner {
                     };
                     let maybe_all_expired = synced_feeds.is_empty() && !expired_feeds.is_empty();
                     for feed in synced_feeds {
-                        ks.set_feed_state(&feed.id, ChangefeedSyncState::Synced(feed.state));
+                        ks.set_feed_state(&feed.id, ChangefeedSyncState::Synced);
                     }
                     for feed in expired_feeds {
                         ks.set_feed_state(&feed.id, ChangefeedSyncState::Expired);
@@ -524,7 +524,7 @@ impl ServiceSafepointRunner {
                 }
 
                 if !expired_feeds.is_empty() {
-                    // TiCDC should stop the changefeed as well.
+                    // The changefeed in TiCDC should be expired as well.
                     // TODO: Actively stop the changefeed ?
                     warn!("ServiceSafepointManager: expired changefeeds: {:?}", expired_feeds; "keyspace" => keyspace_id);
                     REP_SAFEPOINT_EVENTS_COUNTER
