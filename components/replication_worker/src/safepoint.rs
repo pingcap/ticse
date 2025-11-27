@@ -177,6 +177,15 @@ enum ChangefeedSyncState {
     Expired,
 }
 
+impl ChangefeedSyncState {
+    fn need_sync(&self) -> bool {
+        matches!(
+            self,
+            ChangefeedSyncState::NotSynced | ChangefeedSyncState::Synced(_)
+        )
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct KeyspaceChangefeeds {
     keyspace_id: u32,
@@ -202,12 +211,7 @@ impl KeyspaceChangefeeds {
     }
 
     fn need_sync(&self) -> bool {
-        self.feeds.values().any(|state| {
-            matches!(
-                state,
-                ChangefeedSyncState::NotSynced | ChangefeedSyncState::Synced(_)
-            )
-        })
+        self.feeds.values().any(|state| state.need_sync())
     }
 
     fn set_feed_state(&mut self, feed_id: &str, new_state: ChangefeedSyncState) {
@@ -262,6 +266,21 @@ impl ServiceSafepointRunner {
         };
         let existed = ks.remove_feed(feed_id);
         if existed && !ks.need_sync() {
+            self.remove_keyspace_safepoint(keyspace_id);
+        }
+    }
+
+    fn remove_keyspace(&mut self, keyspace_id: u32) {
+        let Some(ks) = self.keyspaces.remove(&keyspace_id) else {
+            debug_assert!(false);
+            return;
+        };
+        if ks.need_sync() {
+            // Happens only when the changefeeds are not consistent with replication worker.
+            // Remove the safepoint anyway for safety.
+            warn!("ServiceSafepointManager: remove_keyspace: still has active changefeeds";
+                "keyspace" => keyspace_id);
+            debug_assert!(false, "feeds: {:?}", ks.feeds);
             self.remove_keyspace_safepoint(keyspace_id);
         }
     }
@@ -576,8 +595,7 @@ impl Runnable for ServiceSafepointRunner {
                 }
             }
             ServiceSafepointTask::RemoveKeyspace { keyspace_id } => {
-                let previous = self.keyspaces.remove(&keyspace_id);
-                debug_assert!(previous.is_some());
+                self.remove_keyspace(keyspace_id);
             }
             ServiceSafepointTask::AddChangefeed {
                 keyspace_id,
