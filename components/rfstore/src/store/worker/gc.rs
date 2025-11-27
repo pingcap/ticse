@@ -21,7 +21,10 @@ use kvengine::{
 };
 use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
-use tikv_util::{config::Tracker, error, info, warn, worker::Runnable};
+use tikv_util::{
+    config::Tracker,
+    error, info, warn, worker::Runnable,
+};
 
 use crate::store::{worker::metrics::*, Config};
 
@@ -101,18 +104,16 @@ impl Runnable for GcRunner {
     type Task = GcTask;
 
     fn run(&mut self, _: GcTask) {
-        if let Some(c) = self.cfg_tracker.any_new() {
-            self.timeout = c.local_file_gc_timeout.0;
-        }
-
         if let Err(err) = self.gc_kv_files() {
             LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
             error!("local file gc kv files failed {:?}", err);
+
             fail_point!("gc_kv_files_failed", |_| {});
         }
         if let Err(err) = self.gc_importer_files() {
             LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
             error!("local file gc importer files failed {:?}", err);
+
             fail_point!("gc_importer_files_failed", |_| {});
         }
     }
@@ -358,6 +359,7 @@ impl GcRunner {
             }
 
             fail_point!("before_gc_remove_tmp_file");
+
             Self::remove_file(store_id, path, LocalFileType::Temp)
                 .with_ctx(|| format!("gc.tmp.remove_file: {path_str}"))?;
             return Ok(true);
