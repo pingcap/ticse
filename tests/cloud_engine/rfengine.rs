@@ -7,7 +7,7 @@ use kvproto::{metapb::Region, raft_serverpb::RegionLocalState};
 use protobuf::Message;
 use raft_proto::eraftpb::{Entry, EntryType};
 use rand::RngCore;
-use rfengine::{region_state_key, WriteBatch};
+use rfengine::{region_state_key, WriteBatch, MAX_EPOCH_BACKWARD};
 use test_cloud_server::{must_wait, oss::prepare_dfs};
 use test_util::init_log_for_test;
 use tikv_util::config::{ReadableDuration, ReadableSize};
@@ -35,14 +35,14 @@ fn test_rfengine_dfs_worker() {
     init_raft_data(&raft);
 
     // The dfs worker starts healthy after init.
-    wait_health(&raft, true, 15, "wait dfs worker init");
+    wait_health(&raft, true, "wait init");
 
     // Make DFS fail all so the worker becomes unhealthy.
     oss.set_fail_all(true);
     let mut entry_index = 1;
     let entry_size = 64 * 1024;
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 6);
-    wait_health(&raft, false, 30, "wait dfs worker unhealthy");
+    wait_health(&raft, false, "wait unhealthy");
     raft.stop_worker(false);
 
     // Restart the engine while the worker is unhealthy; it should remain unhealthy.
@@ -61,25 +61,53 @@ fn test_rfengine_dfs_worker() {
     );
     oss.set_put_delay("snapshots", Duration::from_millis(0));
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 10);
-    wait_health(&raft, true, 15, "wait dfs worker recover after snapshot");
+    wait_health(&raft, true, "wait recover after snapshot");
     raft.stop_worker(false);
 
     // Restart the engine while healthy; it should remain healthy after restart.
     raft = open_engine(dir.as_path(), &rf_cfg, s3fs);
-    wait_health(
-        &raft,
-        true,
-        15,
-        "rfengine should stay healthy after restart",
-    );
+    wait_health(&raft, true, "stay healthy after restart");
     oss.set_fail_all(true);
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 11);
-    wait_health(
+    wait_health(&raft, false, "became unhealthy after oss fail");
+    oss.set_fail_all(false);
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 17);
+    wait_health(&raft, true, "recover healthy after snapshot");
+
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 56);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(raft.is_dfs_worker_healthy()); // snap 48 should be succeed.
+    // tolerate snapshot fail, still healthy
+    oss.set_put_delay("snapshots", Duration::from_secs(1));
+
+    // snap 144 fails, but still not lag too much.
+    write_wal_to_epoch(
         &raft,
-        false,
-        15,
-        "rfengine should became unhealthy after oss fail",
+        &mut entry_index,
+        entry_size,
+        48 + MAX_EPOCH_BACKWARD - 1,
     );
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(raft.is_dfs_worker_healthy());
+
+    // if snapshot lag too much, it became unhealthy.
+    write_wal_to_epoch(
+        &raft,
+        &mut entry_index,
+        entry_size,
+        48 + MAX_EPOCH_BACKWARD + 1,
+    );
+    // snap 152 fail, lag too much
+    wait_health(&raft, false, "wait snap lag too much");
+
+    oss.set_put_delay("snapshots", Duration::from_secs(0));
+    write_wal_to_epoch(
+        &raft,
+        &mut entry_index,
+        entry_size,
+        48 + MAX_EPOCH_BACKWARD + 10,
+    );
+    wait_health(&raft, true, "recover by snapshot");
 
     raft.stop_worker(false);
     oss.shutdown();
@@ -114,10 +142,10 @@ fn open_engine(dir: &Path, cfg: &rfengine::RfEngineConfig, s3fs: Arc<S3Fs>) -> r
     raft
 }
 
-fn wait_health(raft: &rfengine::RfEngine, healthy: bool, seconds: usize, label: &str) {
+fn wait_health(raft: &rfengine::RfEngine, healthy: bool, label: &str) {
     must_wait(
         || raft.is_dfs_worker_healthy() == healthy,
-        seconds,
+        15,
         || label.to_string(),
     );
 }
