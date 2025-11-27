@@ -27,6 +27,7 @@ mod builder;
 mod bytes_directory;
 mod iter;
 
+pub mod bench;
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
 pub mod test;

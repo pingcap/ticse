@@ -464,7 +464,7 @@ async fn test_rank_block_random_access() -> Result<()> {
     options.handle_block_size = 1; // force flush per handle
     options.rank_stride = 2;
     let mut builder: builder::DedicatedFileBuilder<_, CommonPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"rank_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 6, b"rank_lp")?;
 
     let mut expected_handles = Vec::new();
     let dataset = [
@@ -517,7 +517,7 @@ async fn test_rank_stride_disabled() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.rank_stride = 0;
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"rank_off")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 6, 1, b"rank_off")?;
 
     for i in 0..10 {
         builder.add_pk(i, 100 - i as u64, false)?;
