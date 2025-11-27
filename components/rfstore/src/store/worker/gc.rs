@@ -104,6 +104,10 @@ impl Runnable for GcRunner {
     type Task = GcTask;
 
     fn run(&mut self, _: GcTask) {
+        if let Some(c) = self.cfg_tracker.any_new() {
+            self.timeout = c.local_file_gc_timeout.0;
+        }
+
         if let Err(err) = self.gc_kv_files() {
             LOCAL_FILE_GC_ERRORS.with_label_values(&["other"]).inc();
             error!("local file gc kv files failed {:?}", err);
