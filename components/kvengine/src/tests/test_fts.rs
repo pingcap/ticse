@@ -491,6 +491,17 @@ fn test_fts_intra_l2() {
             (7, 70, false),
         ]
     );
+
+    let doc3_hits = search_l2(&merged_file, "doc_3_put");
+    assert!(
+        doc3_hits
+            .iter()
+            .all(|doc_id| *doc_id < expected_docs as u32),
+        "merged L2 should contain searchable docs from both source files"
+    );
+
+    let missing_hits = search_l2(&merged_file, "nonexistent");
+    assert!(missing_hits.is_empty(), "unrelated terms should not match");
 }
 
 #[test]
@@ -720,6 +731,105 @@ fn test_fts_l0_compaction() {
         search("nonexistent").is_empty(),
         "unexpected hits for missing term"
     );
+}
+
+#[test]
+fn test_fts_l0_compaction_skips_untracked_indexes() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 92;
+    let tracked_index = 11;
+    let untracked_index = 12;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<i64>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: tracked_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .fts_index(FullTextIndexDef {
+            index_id: untracked_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_data = build_schema_file(keyspace_id, 40, vec![schema.clone()], 0);
+    let fs = engine.fs.clone();
+    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let tracked_docs = vec![
+        Doc::new(1, 500, false, "tracked alpha"),
+        Doc::new(2, 500, false, "tracked beta"),
+    ];
+    let untracked_docs = vec![
+        Doc::new(100, 500, false, "untracked apple"),
+        Doc::new(200, 500, false, "untracked grape"),
+    ];
+
+    let (_file_id, file) = build_packed(
+        &engine,
+        &mut allocate_id,
+        &[
+            (table_id, tracked_index, tracked_docs),
+            (table_id, untracked_index, untracked_docs),
+        ],
+        600,
+    );
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, tracked_index);
+    fts_levels.mut_l0(|files| files.push(file));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1
+        },
+        30,
+    );
+    assert!(ok, "fts l0 compaction failed");
+
+    let data = shard.get_data();
+    let l1_file = data.fts_levels.l1()[0].clone();
+    let mut tracked_hits = search_packed(&l1_file, table_id, tracked_index, "tracked");
+    tracked_hits.sort_unstable();
+    assert_eq!(tracked_hits.len(), 2, "tracked docs should remain");
+
+    let untracked_hits = search_packed(&l1_file, table_id, untracked_index, "untracked");
+    assert!(
+        untracked_hits.is_empty(),
+        "untracked index should be dropped from L1 output"
+    );
+
+    // Ensure no remaining L0 files
+    assert!(data.fts_levels.l0().is_empty());
 }
 
 #[test]
