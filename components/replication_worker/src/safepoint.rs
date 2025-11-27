@@ -299,6 +299,9 @@ impl ServiceSafepointRunner {
                     .inc();
             }
         }
+        let _ = REP_KEYSPACE_SERVICE_SAFEPOINT.remove_label_values(&[&keyspace_str, "safepoint"]);
+        let _ = REP_KEYSPACE_SERVICE_SAFEPOINT
+            .remove_label_values(&[&keyspace_str, "min_checkpoint_ts"]);
     }
 
     async fn update_keyspace_safepoint(
