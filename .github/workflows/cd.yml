@@ -5,7 +5,8 @@ on:
     tags:
       - 'v*'
   schedule:
-    - cron: "0 1 * * *"
+    # Beijing Time 01:00 (UTC+8) daily
+    - cron: "0 17 * * *"
   workflow_dispatch:
     inputs:
       update_daily_run_image:
@@ -22,10 +23,70 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decide whether to run scheduled CD based on branch activity (24h).
+  check-update:
+    name: Check update (24h)
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide whether to run (skip scheduled if no update in last 24h)
+        id: decide
+        run: |
+          set -euo pipefail
+
+          # Non-scheduled events should run.
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Determine which branch to check:
+          # - If this workflow was triggered for a branch ref, check that branch.
+          # - Otherwise, fall back to cloud-engine for compatibility.
+          if [[ "${GITHUB_REF:-}" == refs/heads/* ]]; then
+            BRANCH_TO_CHECK="${GITHUB_REF#refs/heads/}"
+          else
+            BRANCH_TO_CHECK="cloud-engine"
+          fi
+
+          echo "Checking branch: ${BRANCH_TO_CHECK}"
+
+          # Query latest commit date on the chosen branch
+          API="https://api.github.com/repos/${{ github.repository }}/branches/${BRANCH_TO_CHECK}"
+          COMMIT_DATE=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" "$API" | jq -r '.commit.commit.committer.date // .commit.commit.author.date // empty' || true)
+
+          if [ -z "$COMMIT_DATE" ]; then
+            # If cannot determine commit date, be conservative and run
+            echo "Could not determine latest commit date for ${BRANCH_TO_CHECK}; running CD"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "${BRANCH_TO_CHECK} latest commit date: $COMMIT_DATE"
+
+          # Convert commit date to epoch (UTC). Requires GNU date on the runner.
+          COMMIT_EPOCH=$(date -u -d "$COMMIT_DATE" +%s)
+          NOW_EPOCH=$(date -u +%s)
+          AGE=$(( NOW_EPOCH - COMMIT_EPOCH ))
+          MAX_AGE=$((24 * 3600))
+
+          echo "commit age (seconds): $AGE"
+
+          if [ "$AGE" -le "$MAX_AGE" ]; then
+            echo "recent update within 24h -> run CD"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no update in last 24h -> skip scheduled CD"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-arm64:
     name: Build ARM64 Image
     runs-on: arm64
     timeout-minutes: 120
+    needs: [check-update]
+    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -54,6 +115,8 @@ jobs:
     name: Build AMD64 Image
     runs-on: [amd64, cd]
     timeout-minutes: 120
+    needs: [check-update]
+    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
