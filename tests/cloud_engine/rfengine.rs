@@ -131,8 +131,15 @@ fn write_wal_to_epoch(
     payload: usize,
     target_epoch: u32,
 ) {
-    while engine.get_epoch_offset().0 < target_epoch {
+    let mut current_epoch = engine.get_epoch_offset().0;
+    while current_epoch < target_epoch {
         append_logs(engine, entry_index, payload, 1);
+        let new_epoch = engine.get_epoch_offset().0;
+        if new_epoch != current_epoch {
+            // avoid dfs worker fall behind and WAL be overwritten.
+            std::thread::sleep(Duration::from_millis(20));
+            current_epoch = new_epoch;
+        }
     }
 }
 

@@ -485,6 +485,9 @@ impl ObjectStorageWorker {
     }
 
     fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
+        if !self.need_sync(epoch_id, file_off) {
+            return Ok(());
+        }
         let store_id = self.get_engine_id();
 
         if (epoch_id, file_off) < (self.epoch_id, self.sync_off) {
