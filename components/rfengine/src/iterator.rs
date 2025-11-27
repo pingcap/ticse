@@ -23,6 +23,7 @@ pub struct WalIterator<R: Read> {
     reader: R,
 }
 
+/// Maximum size of one WriteBatch, it's a hard limit.
 const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
 
 impl WalIterator<BufReader<fs::File>> {
