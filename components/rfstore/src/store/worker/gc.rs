@@ -21,10 +21,7 @@ use kvengine::{
 };
 use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
-use tikv_util::{
-    config::Tracker,
-    error, info, warn, worker::Runnable,
-};
+use tikv_util::{config::Tracker, error, info, warn, worker::Runnable};
 
 use crate::store::{worker::metrics::*, Config};
 
