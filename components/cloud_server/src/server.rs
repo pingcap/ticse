@@ -19,6 +19,7 @@ use grpcio::{
     ServerBuilder,
 };
 use grpcio_health::{create_health, HealthService, ServingStatus};
+use health_controller::HealthController;
 use hyper::Error as HttpError;
 use kvproto::tikvpb::*;
 use openssl::error::ErrorStack as OpenSslError;
@@ -136,6 +137,7 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     ///
     /// If the listening port is configured, the server will be started lazily.
     builder_or_server: Option<Either<ServerBuilder, GrpcServer>>,
+    grpc_mem_quota: ResourceQuota,
     local_addr: SocketAddr,
     // Transport.
     trans: ServerTransport<T, S>,
@@ -146,6 +148,10 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     grpc_thread_load: Arc<ThreadLoadPool>,
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
+    scheduler_runtime: Option<Runtime>,
+    #[allow(unused)]
+    health_controller: HealthController, /* TODO: make the cmd response compatible with health
+                                          * status. */
     health_service: HealthService,
     timer: Handle,
 }
@@ -164,7 +170,9 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         env: Arc<Environment>,
         read_pool: ReadPool,
         debug_thread_pool: Arc<Runtime>,
+        health_controller: HealthController,
         check_leader_scheduler: Scheduler<CheckLeaderTask>,
+        scheduler_runtime: Option<Runtime>,
     ) -> Result<Self> {
         // A helper thread (or pool) for transport layer.
         let stats_pool = if cfg.value().stats_concurrency > 0 {
@@ -204,7 +212,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             .stream_initial_window_size(cfg.value().grpc_stream_initial_window_size.0 as i32)
             .max_concurrent_stream(cfg.value().grpc_concurrent_stream)
             .max_receive_message_len(-1)
-            .set_resource_quota(mem_quota)
+            .set_resource_quota(mem_quota.clone())
             .max_send_message_len(-1)
             .http2_max_ping_strikes(i32::MAX) // For pings without data from clients.
             .keepalive_time(cfg.value().grpc_keepalive_time.into())
@@ -238,6 +246,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         let svr = Server {
             env: Arc::clone(&env),
             builder_or_server: Some(builder),
+            grpc_mem_quota: mem_quota,
             local_addr: addr,
             trans,
             _raft_router: raft_router,
@@ -245,6 +254,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             grpc_thread_load,
             read_pool: Some(read_pool),
             debug_thread_pool,
+            scheduler_runtime,
+            health_controller,
             health_service,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
@@ -262,6 +273,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
     pub fn env(&self) -> Arc<Environment> {
         self.env.clone()
+    }
+
+    pub fn get_grpc_mem_quota(&self) -> &ResourceQuota {
+        &self.grpc_mem_quota
     }
 
     /// Register a gRPC service.
@@ -358,6 +373,9 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         }
         if let Some(read_pool) = self.read_pool.take() {
             read_pool.shutdown();
+        }
+        if let Some(runtime) = self.scheduler_runtime.take() {
+            runtime.shutdown_background();
         }
         self.health_service
             .set_serving_status("", ServingStatus::NotServing);

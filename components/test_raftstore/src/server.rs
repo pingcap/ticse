@@ -301,6 +301,7 @@ impl ServerCluster {
         let raft_engine = RaftKv::new(
             sim_router.clone(),
             engines.kv.clone(),
+            Some(region_info_accessor.clone()),
             region_info_accessor.region_leaders(),
         );
 
@@ -322,6 +323,7 @@ impl ServerCluster {
         let mut engine = RaftKv::new(
             sim_router.clone(),
             engines.kv.clone(),
+            Some(region_info_accessor.clone()),
             region_info_accessor.region_leaders(),
         );
         if let Some(scheduler) = self.txn_extra_schedulers.remove(&node_id) {
@@ -407,6 +409,7 @@ impl ServerCluster {
             engine,
             &cfg.storage,
             storage_read_pool.handle(),
+            tikv::storage::txn::SchedulerPool::Merged(storage_read_pool.handle()),
             lock_mgr.clone(),
             concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
@@ -785,7 +788,7 @@ impl Cluster<ServerCluster> {
             ctx.set_peer(leader);
             ctx.set_region_epoch(epoch);
 
-            let mut storage = self.sim.rl().storages.get(&store_id).unwrap().clone();
+            let mut storage = self.must_get_raft_engine(store_id);
             let snap_ctx = SnapContext {
                 pb_ctx: &ctx,
                 ..Default::default()
@@ -799,6 +802,10 @@ impl Cluster<ServerCluster> {
             thread::sleep(Duration::from_millis(200));
         }
         panic!("failed to get snapshot of region {}", region_id);
+    }
+
+    pub fn must_get_raft_engine(&self, store_id: u64) -> SimulateEngine {
+        self.sim.rl().storages.get(&store_id).unwrap().clone()
     }
 }
 

@@ -33,8 +33,12 @@ use raft::{
     eraftpb::{self, MessageType},
     StateRole,
 };
-use raftstore::coprocessor::{
-    dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
+use raftstore::{
+    coprocessor::{
+        dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
+        RegionInfoProvider,
+    },
+    RegionInfoAccessor, SeekRegionCallback,
 };
 use rfstore::{
     store,
@@ -55,12 +59,13 @@ use tikv::{
         },
     },
 };
-use tikv_kv::{OnAppliedCb, TrackerToken, WriteEvent};
+use tikv_kv::{ExtraRegionOverride, OnAppliedCb, TrackerToken, WriteEvent};
 use tikv_util::{
     callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
-    logger, time::Instant,
+    time::Instant,
 };
-use tracker::{set_tls_trace_id, TraceId};
+use trace_event::types::TraceContext;
+use tracker::set_tls_trace_ctx;
 use txn_types::{
     Key, Lock, LockType, ReqType, TimeStamp, TxnExtra, TxnExtraScheduler, WriteBatchFlags,
     WriteRef, WriteType,
@@ -119,13 +124,33 @@ impl From<Error> for kv::Error {
 }
 
 #[inline]
-pub fn new_request_header(ctx: &Context) -> RaftRequestHeader {
+pub fn new_request_header(
+    ctx: &Context,
+    extra_snap_override: Option<&ExtraRegionOverride>,
+) -> RaftRequestHeader {
     let mut header = RaftRequestHeader::default();
-    header.set_region_id(ctx.get_region_id());
-    header.set_peer(ctx.get_peer().clone());
-    header.set_region_epoch(ctx.get_region_epoch().clone());
-    if ctx.get_term() != 0 {
-        header.set_term(ctx.get_term());
+    match extra_snap_override {
+        Some(&ExtraRegionOverride {
+            region_id,
+            ref region_epoch,
+            ref peer,
+            check_term,
+        }) => {
+            header.set_region_id(region_id);
+            header.set_peer(peer.clone());
+            header.set_region_epoch(region_epoch.clone());
+            if let Some(term) = check_term {
+                header.set_term(term);
+            }
+        }
+        _ => {
+            header.set_region_id(ctx.get_region_id());
+            header.set_peer(ctx.get_peer().clone());
+            header.set_region_epoch(ctx.get_region_epoch().clone());
+            if ctx.get_term() != 0 {
+                header.set_term(ctx.get_term());
+            }
+        }
     }
     header.set_sync_log(ctx.get_sync_log());
     header.set_replica_read(ctx.get_replica_read());
@@ -235,6 +260,7 @@ pub struct RaftKv {
     router: ServerRaftStoreRouter,
     engine: kvengine::Engine,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
+    region_info_accessor: Option<RegionInfoAccessor>,
 }
 
 pub enum CmdRes {
@@ -274,11 +300,16 @@ fn on_read_result(mut read_resp: ReadResponse) -> Result<CmdRes> {
 
 impl RaftKv {
     /// Create a RaftKv using specified configuration.
-    pub fn new(router: ServerRaftStoreRouter, engine: kvengine::Engine) -> RaftKv {
+    pub fn new(
+        router: ServerRaftStoreRouter,
+        engine: kvengine::Engine,
+        region_info_accessor: Option<RegionInfoAccessor>,
+    ) -> RaftKv {
         RaftKv {
             router,
             engine,
             txn_extra_scheduler: None,
+            region_info_accessor,
         }
     }
 
@@ -402,30 +433,31 @@ impl Engine for RaftKv {
 
         self.schedule_txn_extra(txn_extra);
 
+        let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
+
         let (tx, rx) = WriteResFeed::pair();
         if res.is_ok() {
             let region_id = ctx.get_region_id();
-            let txn_info_logs = logger::txn_info_logging_enabled();
+            let create_cb_for_logging =
+                trace_ctx.category_enabled(trace_event::types::Category::WriteDetails);
             let proposed_cb = if WriteEvent::subscribed_proposed(subscribed) {
-                let trace_id = TraceId::new(ctx.get_trace_id());
                 let tx = tx.clone();
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write proposed_cb executed";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_proposed()
                 }) as store::ExtCallback)
-            } else if txn_info_logs {
-                txn_debug!(
+            } else if create_cb_for_logging {
+                txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
                     "RaftKv::async_write proposed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker
                 );
-                let trace_id = TraceId::new(ctx.get_trace_id());
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write proposed_cb executed (logging-only)";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
@@ -434,25 +466,23 @@ impl Engine for RaftKv {
                 None
             };
             let committed_cb = if WriteEvent::subscribed_committed(subscribed) {
-                let trace_id = TraceId::new(ctx.get_trace_id());
                 let tx = tx.clone();
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write committed_cb executed";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_committed()
                 }) as store::ExtCallback)
-            } else if txn_info_logs {
-                let trace_id = TraceId::new(ctx.get_trace_id());
-                txn_debug!(
+            } else if create_cb_for_logging {
+                txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
                     "RaftKv::async_write committed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker
                 );
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write committed_cb executed (logging-only)";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
@@ -461,15 +491,15 @@ impl Engine for RaftKv {
                 None
             };
             let applied_tx = tx.clone();
-            txn_debug!(
+            txn_debug!(trace_event::types::Category::WriteDetails,
                 "RaftKv::async_write applied_cb created";
                 "region_id" => region_id, "tracker" => ?tracker
             );
-            let trace_id = TraceId::new(ctx.get_trace_id());
             let applied_cb = must_call(
                 Box::new(move |resp: WriteResponse| {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(
+                    // Set trace_ctx to tls so that it's possible to be retrieved in the inner cb.
+                    set_tls_trace_ctx(trace_ctx);
+                    txn_debug!(trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write applied_cb executed";
                         "region_id" => region_id, "resp" => ?resp, "tracker" => ?tracker
                     );
@@ -539,7 +569,7 @@ impl Engine for RaftKv {
         let begin_instant = Instant::now_coarse();
         let (cb, f) = paired_must_called_future_callback(drop_snapshot_callback);
 
-        let mut header = new_request_header(ctx.pb_ctx);
+        let mut header = new_request_header(ctx.pb_ctx, ctx.extra_region_override.as_ref());
         let mut flags = 0;
         if ctx.pb_ctx.get_stale_read() && ctx.start_ts.map_or(true, |ts| !ts.is_zero()) {
             let mut data = [0u8; 8];
@@ -624,6 +654,15 @@ impl Engine for RaftKv {
 
     fn get_kvengine(&self) -> Option<kvengine::Engine> {
         self.kv_engine()
+    }
+
+    fn seek_region(&self, from: &[u8], callback: SeekRegionCallback) -> tikv_kv::Result<()> {
+        match self.region_info_accessor {
+            Some(ref accessor) => accessor
+                .seek_region(from, callback)
+                .map_err(|e| box_err!(e)),
+            None => Err(box_err!("region_info_accessor is not available")),
+        }
     }
 }
 

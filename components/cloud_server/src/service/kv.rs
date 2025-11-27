@@ -54,7 +54,7 @@ use tikv_util::{
     time::{nanos_to_secs, Instant},
     worker::Scheduler,
 };
-use tracker::{set_tls_trace_id, TraceId, TrackedFuture};
+use tracker::{set_tls_trace_ctx, TrackedFuture};
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
@@ -217,6 +217,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         CheckTxnStatusRequest,
         CheckTxnStatusResponse
     );
+
     handle_request!(
         kv_check_secondary_locks,
         future_check_secondary_locks,
@@ -1503,8 +1504,11 @@ fn future_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1565,8 +1569,11 @@ fn future_scan<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1630,8 +1637,11 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
@@ -1674,8 +1684,11 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -1716,8 +1729,11 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let (cb, f) = paired_future_callback();
     let res = storage.delete_range(
         req.take_context(),
@@ -1751,8 +1767,11 @@ fn future_copr<E: Engine>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let trace_id = req.get_context().get_trace_id();
-    set_tls_trace_id(TraceId::new(trace_id));
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let ret = copr.parse_and_handle_unary_request(req, peer);
     async move { Ok(ret.await) }.boxed()
 }
@@ -1764,8 +1783,8 @@ macro_rules! txn_command_future {
             $req: $req_ty,
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
             $prelude
-            let trace_id = $req.get_context().get_trace_id();
-            set_tls_trace_id(TraceId::new(trace_id));
+            let ctx = $req.get_context();
+            set_tls_trace_ctx(TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags()));
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 
@@ -1925,6 +1944,7 @@ use rfstore::store::StoreMsg;
 use tikv::server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse};
 use tikv_alloc::MemoryTraceGuard;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
+use trace_event::types::TraceContext;
 
 use crate::RaftKv;
 
