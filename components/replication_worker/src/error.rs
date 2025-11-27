@@ -26,6 +26,8 @@ pub enum Error {
     StoreTimeout(String),
     #[error(transparent)]
     TiCdcError(#[from] TiCdcError),
+    #[error("request TiCDC timeout")]
+    TiCdcTimeout,
     #[error("duplicated register, conn: {conn_id:?}, request: {request_id}")]
     DuplicatedRegister {
         conn_id: ConnId,
@@ -35,6 +37,8 @@ pub enum Error {
     RegisterCancelled(String),
     #[error("no valid backup")]
     NoValidBackup,
+    #[error("start_ts before safepoint ({start_ts} < {gc_safe_point})")]
+    StartTsBeforeSafepoint { start_ts: u64, gc_safe_point: u64 },
     #[error("other error {0}")]
     OtherError(#[from] Box<dyn std::error::Error + Sync + Send>),
 
