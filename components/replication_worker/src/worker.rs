@@ -31,7 +31,7 @@ use kvproto::{
         create_change_data, ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType,
         ResolvedTs,
     },
-    metapb,
+    metapb, pdpb,
     pdpb::StoreStats,
     raft_cmdpb::AdminRequest,
     tikvpb::create_tikv,
@@ -44,7 +44,10 @@ use native_br::{
     common::{assemble_wal_chunks, collect_wal_chunks_with_retry, CollectWalChunksContext},
     wal::AssembledWalData,
 };
-use pd_client::{util::get_all_stores_except_tiflash, PdClient, RegionStat};
+use pd_client::{
+    util::{check_resp_header, get_all_stores_except_tiflash},
+    PdClient, RegionStat,
+};
 use rfengine::{RfEngine, MIN_EPOCH_ROTATE_LEN, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
@@ -73,7 +76,7 @@ use crate::{
     ticdc_util::TiCdcError,
     util::{
         build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc,
-        send_request_to_store, ResolvedTsStats, DISPATCH_CDC_TIMEOUT,
+        send_request_to_store, ArcTimeStamp, ResolvedTsStats, DISPATCH_CDC_TIMEOUT,
     },
     wal::{
         StoreTargetAndLag, StoreWalProgresses, UpdateWalResult, WalCache, WalProgressFetcher,
@@ -135,6 +138,14 @@ pub struct ReplicationWorker {
     resolved_regions: HashMap<(TimeStamp, RequestKey), Vec<u64 /* region_id */>>,
 
     last_update_ts: TimeStamp,
+
+    /// `synced_target_ts` used for notify `WalProgressFetcher` to get next
+    /// target from rfengine or backup (for the constraint of
+    /// `max_wal_target_time_span`).
+    ///
+    /// `last_update_ts` is not used for the notification because the advance of
+    /// `last_update_ts` depends on WAL targets.
+    synced_target_ts: ArcTimeStamp,
     wal_progress_targets: WalProgressTargets,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
@@ -185,6 +196,7 @@ impl ReplicationWorker {
             .http_client(hyper::Client::builder())
             .unwrap();
         let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
+        let synced_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::default();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
@@ -268,6 +280,7 @@ impl ReplicationWorker {
             region_to_keyspace: Default::default(),
             resolved_regions: Default::default(),
             last_update_ts: TimeStamp::zero(),
+            synced_target_ts: ArcTimeStamp::from(synced_target_ts),
             wal_progress_targets: WalProgressTargets::default(),
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
@@ -320,6 +333,33 @@ impl ReplicationWorker {
         if let Some(gc_worker) = self.gc_worker.take() {
             gc_worker.stop()
         }
+        self.shutdown_report_region_loops();
+    }
+
+    fn shutdown_report_region_loops(&mut self) {
+        let report_loop_handles = self
+            .keyspaces
+            .values_mut()
+            .filter_map(|ks| ks.report_loop.take())
+            .collect::<Vec<_>>();
+        if !report_loop_handles.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for h in report_loop_handles {
+                join_set.spawn_on(
+                    async move {
+                        h.abort();
+                        if let Err(err) = h.await
+                            && err.is_panic()
+                        {
+                            panic!("report region loop panic");
+                        }
+                    },
+                    self.runtime.handle(),
+                );
+            }
+            self.runtime
+                .block_on(async { while (join_set.join_next().await).is_some() {} });
+        }
     }
 
     #[inline]
@@ -354,9 +394,11 @@ impl ReplicationWorker {
 
         WalProgressFetcher::run(
             self.ctx.pd.clone(),
+            self.synced_target_ts.clone(),
             TRACK_WAL_PROGRESS_TIMEOUT,
             &self.config,
             self.runtime.handle().clone(),
+            self.ctx.fs.clone(),
             self.wal_progress_targets.clone(),
         );
 
@@ -1115,7 +1157,7 @@ impl ReplicationWorker {
         }
 
         let merged_store_id = self.merged_store_id();
-        info!("send_resolved_ts"; "last_update_time" => self.last_update_ts, "store" => merged_store_id);
+        info!("send_resolved_ts"; "last_update_ts" => self.last_update_ts, "store" => merged_store_id);
         self.resolved_regions.clear();
         let mut stats = ResolvedTsStats::default();
         for (&region_id, delegate) in &mut self.region_delegates {
@@ -1240,21 +1282,25 @@ impl ReplicationWorker {
         let update_stores_res =
             self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
         debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
-        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-        self.apply_ctx.flush_observer();
-
-        match update_stores_res {
-            UpdateWalResult::Finished { .. } => {
-                let target = self.wal_progress_targets.pop_front();
-                debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
-                self.last_update_ts = target_ts;
-            }
+        let synced_target_ts = match update_stores_res {
+            UpdateWalResult::Finished { .. } => Some(target_ts),
             UpdateWalResult::NotFinished { wal_size } => {
-                // Skip update `self.last_update_ts`.
                 info!("maybe_update_merged_engine: update_stores not finished";
                     "store" => self.merged_store_id(), "wal_size" => wal_size,
                     "last_update_ts" => self.last_update_ts, "target_ts" => target_ts);
+                None
             }
+        };
+
+        self.merged_engine
+            .sync_merged(&mut self.apply_ctx, synced_target_ts)?;
+        self.apply_ctx.flush_observer();
+
+        if let Some(synced_target_ts) = synced_target_ts {
+            let target = self.wal_progress_targets.pop_front();
+            debug_assert!(target.is_some_and(|(ts, _)| ts == synced_target_ts));
+            self.last_update_ts = synced_target_ts;
+            self.synced_target_ts.set(synced_target_ts);
         }
         Ok(())
     }
@@ -1271,6 +1317,13 @@ impl ReplicationWorker {
         rep_pd_cli: Arc<dyn PdClient>,
         interval: Duration,
     ) {
+        let merged_store_id = raft.get_engine_id();
+        let handle_heartbeat_resp =
+            Self::handle_heartbeat_response(merged_store_id, keyspace_id, rep_pd_cli.clone());
+        tikv_util::defer!({
+            handle_heartbeat_resp.abort();
+        });
+
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
@@ -1318,6 +1371,35 @@ impl ReplicationWorker {
             let elapsed = start.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(elapsed)).await;
         }
+    }
+
+    fn handle_heartbeat_response(
+        merged_store_id: u64,
+        keyspace_id: u32,
+        rep_pd_cli: Arc<dyn PdClient>,
+    ) -> tokio::task::JoinHandle<()> {
+        let fut = rep_pd_cli.handle_region_heartbeat_response(
+            merged_store_id,
+            Box::new(move |resp: pdpb::RegionHeartbeatResponse| {
+                if let Err(err) = check_resp_header(resp.get_header()) {
+                    warn!("region heartbeat response error: {:?}", err;
+                        "store" => merged_store_id, "keyspace" => keyspace_id);
+                } else {
+                    debug!("region heartbeat response: {:?}", resp;
+                        "store" => merged_store_id, "keyspace" => keyspace_id);
+                }
+            }),
+        );
+        let f = async move {
+            match fut.await {
+                Ok(_) => {
+                    info!("region heartbeat response handler exit";
+                        "store" => merged_store_id, "keyspace" => keyspace_id);
+                }
+                Err(e) => panic!("unexpected error: {:?}", e),
+            }
+        };
+        tokio::spawn(f)
     }
 
     fn update_stores_with_retry(
@@ -2137,6 +2219,7 @@ impl ReplicationWorker {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
 
+        let last_update_physical = self.last_update_ts.physical();
         if let Some(stats) = &self.resolved_ts_stats {
             CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
                 .with_label_values(&["resolved"])
@@ -2147,18 +2230,15 @@ impl ReplicationWorker {
             if !stats.min_ts.is_zero() {
                 CDC_MIN_RESOLVED_TS_REGION.set(stats.min_ts_region_id as i64);
                 CDC_MIN_RESOLVED_TS.set(stats.min_ts.physical() as i64);
-                let lag = self
-                    .last_update_ts
-                    .physical()
-                    .saturating_sub(stats.min_ts.physical());
+                let lag = last_update_physical.saturating_sub(stats.min_ts.physical());
                 CDC_MIN_RESOLVED_TS_LAG.set(lag as i64);
                 let lag_in_secs = lag as f64 / 1000.0;
                 CDC_RESOLVED_TS_GAP_HISTOGRAM.observe(lag_in_secs);
             }
         }
 
-        REP_SYNC_WAL_TS.set(self.last_update_ts.physical() as i64);
-        let lag = TimeStamp::physical_now().saturating_sub(self.last_update_ts.physical());
+        REP_SYNC_WAL_TS.set(last_update_physical as i64);
+        let lag = TimeStamp::physical_now().saturating_sub(last_update_physical);
         REP_SYNC_WAL_TS_LAG.set(lag as i64);
         let lag_in_secs = lag as f64 / 1000.0;
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
