@@ -533,6 +533,10 @@ pub trait Engine: Send + Clone + 'static {
     /// seek the regions from the specified key
     /// The argument `from` should be the comparable format, you should use
     /// `Key::from_raw` encode the raw key.
+    ///
+    /// Kv engine only uses this because currently only kv engine is used in the
+    /// production env for the next-gen tikv.
+    /// TODO: make seek_region only available for kv engine.
     fn seek_region(&self, _from: &[u8], _callback: SeekRegionCallback) -> Result<()> {
         Err(box_err!("not supported"))
     }
