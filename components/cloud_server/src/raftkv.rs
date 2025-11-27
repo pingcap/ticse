@@ -33,8 +33,12 @@ use raft::{
     eraftpb::{self, MessageType},
     StateRole,
 };
-use raftstore::coprocessor::{
-    dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
+use raftstore::{
+    coprocessor::{
+        dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
+        RegionInfoProvider,
+    },
+    RegionInfoAccessor, SeekRegionCallback,
 };
 use rfstore::{
     store,
@@ -55,7 +59,7 @@ use tikv::{
         },
     },
 };
-use tikv_kv::{OnAppliedCb, TrackerToken, WriteEvent};
+use tikv_kv::{ExtraRegionOverride, OnAppliedCb, TrackerToken, WriteEvent};
 use tikv_util::{
     callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
     time::Instant,
@@ -120,13 +124,33 @@ impl From<Error> for kv::Error {
 }
 
 #[inline]
-pub fn new_request_header(ctx: &Context) -> RaftRequestHeader {
+pub fn new_request_header(
+    ctx: &Context,
+    extra_snap_override: Option<&ExtraRegionOverride>,
+) -> RaftRequestHeader {
     let mut header = RaftRequestHeader::default();
-    header.set_region_id(ctx.get_region_id());
-    header.set_peer(ctx.get_peer().clone());
-    header.set_region_epoch(ctx.get_region_epoch().clone());
-    if ctx.get_term() != 0 {
-        header.set_term(ctx.get_term());
+    match extra_snap_override {
+        Some(&ExtraRegionOverride {
+            region_id,
+            ref region_epoch,
+            ref peer,
+            check_term,
+        }) => {
+            header.set_region_id(region_id);
+            header.set_peer(peer.clone());
+            header.set_region_epoch(region_epoch.clone());
+            if let Some(term) = check_term {
+                header.set_term(term);
+            }
+        }
+        _ => {
+            header.set_region_id(ctx.get_region_id());
+            header.set_peer(ctx.get_peer().clone());
+            header.set_region_epoch(ctx.get_region_epoch().clone());
+            if ctx.get_term() != 0 {
+                header.set_term(ctx.get_term());
+            }
+        }
     }
     header.set_sync_log(ctx.get_sync_log());
     header.set_replica_read(ctx.get_replica_read());
@@ -236,6 +260,7 @@ pub struct RaftKv {
     router: ServerRaftStoreRouter,
     engine: kvengine::Engine,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
+    region_info_accessor: Option<RegionInfoAccessor>,
 }
 
 pub enum CmdRes {
@@ -275,11 +300,16 @@ fn on_read_result(mut read_resp: ReadResponse) -> Result<CmdRes> {
 
 impl RaftKv {
     /// Create a RaftKv using specified configuration.
-    pub fn new(router: ServerRaftStoreRouter, engine: kvengine::Engine) -> RaftKv {
+    pub fn new(
+        router: ServerRaftStoreRouter,
+        engine: kvengine::Engine,
+        region_info_accessor: Option<RegionInfoAccessor>,
+    ) -> RaftKv {
         RaftKv {
             router,
             engine,
             txn_extra_scheduler: None,
+            region_info_accessor,
         }
     }
 
@@ -541,7 +571,7 @@ impl Engine for RaftKv {
         let begin_instant = Instant::now_coarse();
         let (cb, f) = paired_must_called_future_callback(drop_snapshot_callback);
 
-        let mut header = new_request_header(ctx.pb_ctx);
+        let mut header = new_request_header(ctx.pb_ctx, ctx.extra_region_override.as_ref());
         let mut flags = 0;
         if ctx.pb_ctx.get_stale_read() && ctx.start_ts.map_or(true, |ts| !ts.is_zero()) {
             let mut data = [0u8; 8];
@@ -626,6 +656,15 @@ impl Engine for RaftKv {
 
     fn get_kvengine(&self) -> Option<kvengine::Engine> {
         self.kv_engine()
+    }
+
+    fn seek_region(&self, from: &[u8], callback: SeekRegionCallback) -> tikv_kv::Result<()> {
+        match self.region_info_accessor {
+            Some(ref accessor) => accessor
+                .seek_region(from, callback)
+                .map_err(|e| box_err!(e)),
+            None => Err(box_err!("region_info_accessor is not available")),
+        }
     }
 }
 

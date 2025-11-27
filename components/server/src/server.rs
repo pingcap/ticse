@@ -651,6 +651,7 @@ where
                 ),
             ),
             engines.kv.clone(),
+            Some(self.region_info_accessor.clone()),
             self.region_info_accessor.region_leaders(),
         );
 
