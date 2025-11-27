@@ -3,10 +3,14 @@
 use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
-use clara_fts::{IndexWriterInMemory, MergedFileDecoder, TrackedDirectory};
+use clara_fts::{
+    test_util::{make_unscored_query, PlainFtsQueryInfo},
+    IndexReader, IndexWriterInMemory, MergedFileDecoder, TrackedDirectory,
+};
 use futures::executor::block_on;
+use kvenginepb::fts::FullTextIndexDef;
 use tantivy::Directory;
-use tidb_query_datatype::codec::table::encode_row_key;
+use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableSize};
 
 use crate::{
@@ -20,37 +24,56 @@ use crate::{
     },
     shard::ShardDataBuilder,
     table::{
+        columnar::{
+            Block, ColumnarFile, ColumnarFileBuilder, ColumnarLevels, ColumnarMetaCache,
+            ColumnarTableBuildOptions, ColumnarTableBuilder,
+        },
         file::{File, InMemFile},
         fts::{
-            lp_key, CacheType, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
-            FtsLevels, HBlockCache, IntPk, L0File, L2File, OrderedPkIterator, PackedFile,
-            PackedFileBuilder, PackedFileBuilderOptions, PkReader, PkType,
+            lp_key, test_util::SchemaBuilder, CacheType, DedicatedFileBuilder,
+            DedicatedFileBuilderOptions, EDedicatedFile, FtsLevels, HBlockCache, IntPk, L0File,
+            L2File, OrderedPkIterator, PackedFile, PackedFileBuilder, PackedFileBuilderOptions,
+            PkReader, PkType,
         },
         schema_file::{build_schema_file, SchemaFile},
     },
     tests::{
-        keyspace_prefix, new_test_engine_opt, prepare_table_region, try_wait, TestEngine,
-        DEF_BLOCK_SIZE, KEYSPACE_ID,
+        keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
+        prepare_table_region, try_wait, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
     util::{dedicated_summary_to_l2_info, packed_summary_to_l0_info},
     DeletePrefixes, FileMeta, DEL_PREFIXES_KEY,
 };
 
-#[derive(Clone, Copy)]
-struct TestEntry {
+#[derive(Clone)]
+struct Doc {
     handle: i64,
     version: u64,
     deleted: bool,
+    text: String,
 }
 
-impl TestEntry {
-    const fn new(handle: i64, version: u64, deleted: bool) -> Self {
+impl Doc {
+    fn new(handle: i64, version: u64, deleted: bool, text: impl Into<String>) -> Self {
         Self {
             handle,
             version,
             deleted,
+            text: text.into(),
         }
     }
+}
+
+fn doc(handle: i64, version: u64, deleted: bool) -> Doc {
+    Doc::new(
+        handle,
+        version,
+        deleted,
+        format!(
+            "doc_{handle}_{version}_{}",
+            if deleted { "del" } else { "put" }
+        ),
+    )
 }
 
 #[test]
@@ -80,38 +103,38 @@ fn test_fts_trim_overbound() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_file).unwrap();
 
-    let packed_entries = vec![
-        TestEntry::new(8, 220, false),
-        TestEntry::new(11, 210, false),
-        TestEntry::new(15, 205, true),
-        TestEntry::new(20, 150, false),
-        TestEntry::new(35, 120, false),
+    let packed_docs = vec![
+        doc(8, 220, false),
+        doc(11, 210, false),
+        doc(15, 205, true),
+        doc(20, 150, false),
+        doc(35, 120, false),
     ];
-    let (l0_id, l0_file) = build_packed_file(
+    let (l0_id, l0_file) = build_packed(
         &engine,
         &mut allocate_id,
         &[
-            (table_id, 1, packed_entries.clone()),
-            (table_id + 1, 1, packed_entries),
+            (table_id, 1, packed_docs.clone()),
+            (table_id + 1, 1, packed_docs),
         ],
         500,
     );
-    let dedicated_entries = vec![TestEntry::new(5, 300, false), TestEntry::new(6, 290, false)];
-    let (_l2_id, l2_file) = build_dedicated_file(
+    let dedicated_docs = vec![doc(5, 300, false), doc(6, 290, false)];
+    let (_l2_id, l2_file) = build_dedicated(
         &engine,
         &mut allocate_id,
         &ia_mgr,
         table_id,
         1,
-        &dedicated_entries,
+        &dedicated_docs,
     );
-    let (_l2_id_1, l2_file_1) = build_dedicated_file(
+    let (_l2_id_1, l2_file_1) = build_dedicated(
         &engine,
         &mut allocate_id,
         &ia_mgr,
         table_id + 1,
         1,
-        &dedicated_entries,
+        &dedicated_docs,
     );
     let mut levels = FtsLevels::default();
     levels.track_index(table_id, 1);
@@ -184,17 +207,17 @@ fn test_fts_truncate_ts() {
         .initial_flushed
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let packed_entries = vec![
-        TestEntry::new(10, 300, false),
-        TestEntry::new(10, 100, false),
-        TestEntry::new(11, 220, true),
-        TestEntry::new(11, 150, false),
-        TestEntry::new(12, 90, false),
+    let packed_docs = vec![
+        doc(10, 300, false),
+        doc(10, 100, false),
+        doc(11, 220, true),
+        doc(11, 150, false),
+        doc(12, 90, false),
     ];
-    let (l0_id, l0_file) = build_packed_file(
+    let (l0_id, l0_file) = build_packed(
         &engine,
         &mut allocate_id,
-        &[(table_id, 1, packed_entries)],
+        &[(table_id, 1, packed_docs)],
         1000,
     );
 
@@ -257,27 +280,27 @@ fn test_fts_destroy_range() {
         .initial_flushed
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let entries = vec![
-        TestEntry::new(10, 200, false),
-        TestEntry::new(11, 180, true),
-        TestEntry::new(12, 170, false),
-        TestEntry::new(13, 160, false),
+    let docs = vec![
+        doc(10, 200, false),
+        doc(11, 180, true),
+        doc(12, 170, false),
+        doc(13, 160, false),
     ];
-    let (l0_id, l0_file) = build_packed_file(
+    let (l0_id, l0_file) = build_packed(
         &engine,
         &mut allocate_id,
-        &[(table_id, 1, entries.clone())],
+        &[(table_id, 1, docs.clone())],
         600,
     );
     let ia_mgr = new_test_ia_manager(&engine);
-    let l2_entries = vec![
-        TestEntry::new(20, 200, false),
-        TestEntry::new(21, 180, true),
-        TestEntry::new(22, 170, false),
-        TestEntry::new(23, 160, false),
+    let l2_docs = vec![
+        doc(20, 200, false),
+        doc(21, 180, true),
+        doc(22, 170, false),
+        doc(23, 160, false),
     ];
     let (l2_id, l2_file) =
-        build_dedicated_file(&engine, &mut allocate_id, &ia_mgr, table_id, 1, &l2_entries);
+        build_dedicated(&engine, &mut allocate_id, &ia_mgr, table_id, 1, &l2_docs);
     let mut levels = FtsLevels::default();
     levels.track_index(table_id, 1);
     levels.mut_l0(|files| files.push(l0_file));
@@ -332,7 +355,7 @@ fn test_fts_destroy_range() {
 }
 
 #[test]
-fn test_fts_intra_l2_compaction_merges_files() {
+fn test_fts_intra_l2() {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 60;
@@ -365,8 +388,8 @@ fn test_fts_intra_l2_compaction_merges_files() {
     let lp_key_bytes = lp_key(table_id, index_id).to_vec();
 
     // Prepare multiple dedicated files for the same logical partition.
-    let l2_entries_a = vec![TestEntry::new(3, 120, false), TestEntry::new(5, 80, false)];
-    let (file_id_a, file_a) = build_dedicated_file(
+    let l2_entries_a = vec![doc(3, 120, false), doc(5, 80, false)];
+    let (file_id_a, file_a) = build_dedicated(
         &engine,
         &mut allocate_id,
         &ia_mgr,
@@ -375,8 +398,8 @@ fn test_fts_intra_l2_compaction_merges_files() {
         &l2_entries_a,
     );
 
-    let l2_entries_b = vec![TestEntry::new(3, 110, true), TestEntry::new(6, 90, false)];
-    let (file_id_b, file_b) = build_dedicated_file(
+    let l2_entries_b = vec![doc(3, 110, true), doc(6, 90, false)];
+    let (file_id_b, file_b) = build_dedicated(
         &engine,
         &mut allocate_id,
         &ia_mgr,
@@ -385,8 +408,8 @@ fn test_fts_intra_l2_compaction_merges_files() {
         &l2_entries_b,
     );
 
-    let l2_entries_c = vec![TestEntry::new(7, 70, false)];
-    let (file_id_c, file_c) = build_dedicated_file(
+    let l2_entries_c = vec![doc(7, 70, false)];
+    let (file_id_c, file_c) = build_dedicated(
         &engine,
         &mut allocate_id,
         &ia_mgr,
@@ -468,6 +491,579 @@ fn test_fts_intra_l2_compaction_merges_files() {
             (7, 70, false),
         ]
     );
+
+    let doc3_hits = search_l2(&merged_file, "doc_3_put");
+    assert!(
+        doc3_hits
+            .iter()
+            .all(|doc_id| *doc_id < expected_docs as u32),
+        "merged L2 should contain searchable docs from both source files"
+    );
+
+    let missing_hits = search_l2(&merged_file, "nonexistent");
+    assert!(missing_hits.is_empty(), "unrelated terms should not match");
+}
+
+#[test]
+fn test_fts_create_l0() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 80;
+    let index_id = 6;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<i64>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schemas = vec![schema.clone()];
+    let schema_version = 12;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
+    let fs = engine.fs.clone();
+    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let snap_version = 500;
+    let columnar_rows = vec![
+        Doc::new(1, 100, false, "Who knew the people would adore me so much?"),
+        Doc::new(2, 200, false, "Being too popular can be such a hassle"),
+        Doc::new(3, 300, false, "The world is but a stage."),
+    ];
+    let columnar_file = build_columnar_l0(&mut allocate_id, &schema, &columnar_rows, snap_version);
+    let columnar_file_id = columnar_file.id();
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                columnar_file_id,
+                columnar_file
+                    .read(0, columnar_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Columnar),
+            ),
+        )
+        .unwrap();
+    let meta_cache = ColumnarMetaCache::default();
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(columnar_file, None, meta_cache.clone()).unwrap(),
+    );
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let priority = match shard
+        .test_get_fts_incremental_update_priority()
+        .expect("incremental FTS priority should exist")
+    {
+        CompactionPriority::FtsCreateL0 {
+            col_file_ids,
+            active_tracked_indexes,
+            snap_version: ver,
+        } => {
+            assert_eq!(col_file_ids, vec![columnar_file_id]);
+            assert_eq!(active_tracked_indexes, vec![(table_id, index_id)]);
+            assert_eq!(ver, snap_version);
+            CompactionPriority::FtsCreateL0 {
+                col_file_ids,
+                active_tracked_indexes,
+                snap_version: ver,
+            }
+        }
+        other => panic!("unexpected priority {:?}", other),
+    };
+    *shard.compaction_priority.write().unwrap() = Some(priority);
+    let id_ver = shard.id_ver();
+    engine.trigger_compact(id_ver);
+
+    let ok = try_wait(|| !shard.get_data().fts_levels.l0().is_empty(), 20);
+    assert!(ok, "fts create L0 compaction failed");
+
+    let data = shard.get_data();
+    assert_eq!(data.fts_levels.l1().len(), 0);
+    assert_eq!(data.fts_levels.l0().len(), 1);
+    assert_eq!(data.fts_levels.l0_snap_version, snap_version);
+
+    let l0_file = data.fts_levels.l0()[0].clone();
+    let mut hits = search_packed(&l0_file, table_id, index_id, "the");
+    hits.sort_unstable();
+    assert_eq!(hits, vec![0, 2], "unexpected doc hits for 'the'");
+
+    let none_hits = search_packed(&l0_file, table_id, index_id, "nonexistent");
+    assert!(none_hits.is_empty(), "unexpected hits for missing term");
+}
+
+#[test]
+fn test_fts_l0_compaction() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 90;
+    let index_id = 7;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<i64>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_data = build_schema_file(keyspace_id, 13, vec![schema.clone()], 0);
+    let fs = engine.fs.clone();
+    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let batches: [Vec<&str>; 4] = [
+        vec!["alpha apple", "alpha banana"],
+        vec!["beta cherry", "beta date"],
+        vec!["gamma elderberry", "gamma fig"],
+        vec!["delta grape", "delta honey"],
+    ];
+    let mut l0_files = Vec::new();
+    let mut expected_ids = Vec::new();
+    for (idx, docs) in batches.iter().enumerate() {
+        let file_docs: Vec<Doc> = docs
+            .iter()
+            .enumerate()
+            .map(|(doc_idx, body)| Doc::new((idx * 100 + doc_idx) as i64, 1000, false, *body))
+            .collect();
+        let (file_id, file) = build_packed(
+            &engine,
+            &mut allocate_id,
+            &[(table_id, index_id, file_docs)],
+            1000 + idx as u64,
+        );
+        expected_ids.push(file_id);
+        l0_files.push(file);
+    }
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    fts_levels.mut_l0(|files| files.extend(l0_files));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1
+        },
+        30,
+    );
+    assert!(ok, "fts l0->l1 compaction failed");
+
+    let data = shard.get_data();
+    assert!(
+        data.fts_levels.l0().is_empty(),
+        "fts l0 compaction should clear all L0 files"
+    );
+    assert_eq!(
+        data.fts_levels.l1().len(),
+        1,
+        "fts l0 compaction should output exactly one L1 file"
+    );
+    let l1_file = data.fts_levels.l1()[0].clone();
+    assert!(
+        !expected_ids.contains(&l1_file.id()),
+        "compaction should output new file id"
+    );
+
+    let search = |term: &str| {
+        let mut hits = search_packed(&l1_file, table_id, index_id, term);
+        hits.sort_unstable();
+        hits
+    };
+
+    assert_eq!(search("alpha").len(), 2, "alpha should hit two docs");
+    assert_eq!(search("beta").len(), 2, "beta should hit two docs");
+    assert_eq!(search("banana").len(), 1, "banana should hit once");
+    assert_eq!(search("cherry").len(), 1, "cherry should hit once");
+    assert!(
+        search("nonexistent").is_empty(),
+        "unexpected hits for missing term"
+    );
+}
+
+#[test]
+fn test_fts_l0_compaction_skips_untracked_indexes() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 92;
+    let tracked_index = 11;
+    let untracked_index = 12;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<i64>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: tracked_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .fts_index(FullTextIndexDef {
+            index_id: untracked_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_data = build_schema_file(keyspace_id, 40, vec![schema.clone()], 0);
+    let fs = engine.fs.clone();
+    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let tracked_docs = vec![
+        Doc::new(1, 500, false, "tracked alpha"),
+        Doc::new(2, 500, false, "tracked beta"),
+    ];
+    let untracked_docs = vec![
+        Doc::new(100, 500, false, "untracked apple"),
+        Doc::new(200, 500, false, "untracked grape"),
+    ];
+
+    let (_file_id, file) = build_packed(
+        &engine,
+        &mut allocate_id,
+        &[
+            (table_id, tracked_index, tracked_docs),
+            (table_id, untracked_index, untracked_docs),
+        ],
+        600,
+    );
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, tracked_index);
+    fts_levels.mut_l0(|files| files.push(file));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1
+        },
+        30,
+    );
+    assert!(ok, "fts l0 compaction failed");
+
+    let data = shard.get_data();
+    let l1_file = data.fts_levels.l1()[0].clone();
+    let mut tracked_hits = search_packed(&l1_file, table_id, tracked_index, "tracked");
+    tracked_hits.sort_unstable();
+    assert_eq!(tracked_hits.len(), 2, "tracked docs should remain");
+
+    let untracked_hits = search_packed(&l1_file, table_id, untracked_index, "untracked");
+    assert!(
+        untracked_hits.is_empty(),
+        "untracked index should be dropped from L1 output"
+    );
+
+    // Ensure no remaining L0 files
+    assert!(data.fts_levels.l0().is_empty());
+}
+
+#[test]
+fn test_fts_add_index() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 91;
+    let index_id = 8;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<i64>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_data = build_schema_file(keyspace_id, 15, vec![schema.clone()], 0);
+    let fs = engine.fs.clone();
+    let schema_file_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let schema_raw = Arc::new(InMemFile::new(
+        schema_file_id,
+        Bytes::from(schema_file_data),
+    ));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(FtsLevels::default());
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let priority = shard
+        .test_get_fts_add_index_priority()
+        .expect("fts add index priority should exist");
+    match &priority {
+        CompactionPriority::FtsAddIndex { new_indexes } => {
+            assert_eq!(new_indexes, &vec![(table_id, index_id)]);
+        }
+        other => panic!("unexpected priority {:?}", other),
+    }
+
+    // Simulate compaction: track the index and ensure the state reflects it.
+    *shard.compaction_priority.write().unwrap() = Some(priority);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            shard
+                .get_data()
+                .fts_levels
+                .has_tracked_index(table_id, index_id)
+        },
+        20,
+    );
+    assert!(ok, "fts add index should track the new index");
+    assert!(
+        shard.test_get_fts_add_index_priority().is_none(),
+        "priority should disappear after index is tracked"
+    );
+}
+
+#[test]
+fn test_fts_l0_compaction_promote_l2() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 95;
+    let index_id = 9;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.fts_build_options.max_l0_files = 1;
+            opts.fts_build_options.min_l2_lp_size = ReadableSize::kb(0);
+        });
+    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<i64>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_data = build_schema_file(keyspace_id, 14, vec![schema.clone()], 0);
+    let fs = engine.fs.clone();
+    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let promote_docs: Vec<Doc> = (0..16)
+        .map(|i| Doc::new(i, 2000, false, format!("promote payload {i}")))
+        .collect();
+    let (_l0_id, l0_file) = build_packed(
+        &engine,
+        &mut allocate_id,
+        &[(table_id, index_id, promote_docs)],
+        2000,
+    );
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    fts_levels.mut_l0(|files| files.push(l0_file));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l0().is_empty()
+                && data.fts_levels.l2().values().any(|files| !files.is_empty())
+        },
+        30,
+    );
+    assert!(ok, "fts promotion to L2 failed");
+
+    let mut current_data = shard.get_data();
+    assert!(current_data.fts_levels.l1().is_empty());
+    let initial_l2_files: Vec<L2File> = current_data
+        .fts_levels
+        .l2()
+        .values()
+        .flat_map(|files| files.iter().cloned())
+        .collect();
+    assert_eq!(initial_l2_files.len(), 1);
+    let promote_hits: usize = initial_l2_files
+        .iter()
+        .map(|file| search_l2(file, "promote").len())
+        .sum();
+    assert_eq!(promote_hits, 16, "promote docs should move to L2");
+
+    let follow_docs: Vec<Doc> = (0..8)
+        .map(|i| {
+            Doc::new(
+                1_000 + i as i64,
+                3000,
+                false,
+                format!("followup payload {i}"),
+            )
+        })
+        .collect();
+    let (_follow_id, follow_file) = build_packed(
+        &engine,
+        &mut allocate_id,
+        &[(table_id, index_id, follow_docs)],
+        3000,
+    );
+
+    let mut levels = current_data.fts_levels.clone();
+    levels.mut_l0(|files| files.push(follow_file));
+    let mut builder = ShardDataBuilder::new(current_data);
+    builder.set_fts_levels(levels);
+    shard.set_data(builder.build());
+
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l0().is_empty()
+                && data.fts_levels.l2().values().any(|files| files.len() >= 2)
+        },
+        30,
+    );
+    assert!(ok, "fts follow-up compaction failed");
+
+    current_data = shard.get_data();
+    assert!(current_data.fts_levels.l1().is_empty());
+
+    let all_l2_files: Vec<L2File> = current_data
+        .fts_levels
+        .l2()
+        .values()
+        .flat_map(|files| files.iter().cloned())
+        .collect();
+    assert!(
+        all_l2_files.len() >= 2,
+        "expected multiple L2 files after follow-up"
+    );
+    for prev in &initial_l2_files {
+        assert!(
+            all_l2_files.iter().any(|file| file.id() == prev.id()),
+            "original promoted file should remain"
+        );
+    }
+
+    let search_all = |term: &str| -> usize {
+        all_l2_files
+            .iter()
+            .map(|file| search_l2(file, term).len())
+            .sum()
+    };
+
+    assert_eq!(search_all("promote"), 16, "promote docs should persist");
+    assert_eq!(
+        search_all("followup"),
+        8,
+        "followup docs should be searchable"
+    );
 }
 
 fn collect_packed_handles(file: &L0File, table_id: i64) -> Vec<i64> {
@@ -515,10 +1111,10 @@ fn collect_dedicated_rows(file: &L2File) -> Vec<(i64, u64, bool)> {
     })
 }
 
-fn build_packed_file(
+fn build_packed(
     engine: &TestEngine,
     allocate_id: &mut dyn FnMut() -> u64,
-    lps: &[(i64, i64, Vec<TestEntry>)],
+    lps: &[(i64, i64, Vec<Doc>)],
     snap_version: u64,
 ) -> (u64, L0File) {
     let file_id = allocate_id();
@@ -528,16 +1124,16 @@ fn build_packed_file(
             Cursor::new(&mut buffer),
             PackedFileBuilderOptions::default(),
         );
-        for (table_id, index_id, entries) in lps.iter() {
+        for (table_id, index_id, docs) in lps.iter() {
             builder
                 .start_lp(*table_id, *index_id, true, &lp_key(*table_id, *index_id))
                 .unwrap();
-            for entry in entries.iter() {
+            for doc in docs {
                 builder
-                    .add_pk_int(entry.handle, entry.version, entry.deleted)
+                    .add_pk_int(doc.handle, doc.version, doc.deleted)
                     .unwrap();
             }
-            let index_bytes = build_tantivy_index(entries.len());
+            let index_bytes = build_tantivy_index(docs);
             builder.set_tantivy_index(&index_bytes).unwrap();
             builder.finish_lp().unwrap();
         }
@@ -561,13 +1157,13 @@ fn build_packed_file(
     (file_id, L0File::new(packed))
 }
 
-fn build_dedicated_file(
+fn build_dedicated(
     engine: &TestEngine,
     allocate_id: &mut dyn FnMut() -> u64,
     ia_mgr: &IaManager,
     table_id: i64,
     index_id: i64,
-    entries: &[TestEntry],
+    docs: &[Doc],
 ) -> (u64, L2File) {
     let file_id = allocate_id();
     let mut buffer = Vec::new();
@@ -580,12 +1176,12 @@ fn build_dedicated_file(
         &lp_key_bytes,
     )
     .unwrap();
-    for entry in entries {
+    for doc in docs {
         builder
-            .add_pk(entry.handle, entry.version, entry.deleted)
+            .add_pk(doc.handle, doc.version, doc.deleted)
             .unwrap();
     }
-    let index_bytes = build_tantivy_index(entries.len());
+    let index_bytes = build_tantivy_index(docs);
     let dir = tracked_dir_from_bytes(&index_bytes);
     let summary = builder.finish(&dir).unwrap();
     let file_bytes = Bytes::from(buffer);
@@ -621,13 +1217,103 @@ fn build_dedicated_file(
     (file_id, L2File::new(dedicated))
 }
 
-fn build_tantivy_index(n_docs: usize) -> Vec<u8> {
+fn search_packed<T, Info>(file: &T, table_id: i64, index_id: i64, term: &str) -> Vec<u32>
+where
+    T: std::ops::Deref<Target = PackedFile<Info>>,
+    Info: Clone,
+{
+    block_on(async {
+        let mut iter = file.lp_iter().unwrap();
+        while let Some(lp) = iter.next_lp().await.unwrap() {
+            if lp.props().get_table_id() != table_id || lp.props().get_index_id() != index_id {
+                continue;
+            }
+            if lp.props().get_n_pk() == 0 {
+                return Vec::new();
+            }
+            let index_data = lp.tantivy_index_data();
+            if index_data.is_empty() {
+                return Vec::new();
+            }
+            let reader = IndexReader::new_bytes(index_data.clone()).unwrap();
+            let mut results = Vec::new();
+            let query = make_unscored_query(&PlainFtsQueryInfo {
+                query: term.to_string(),
+                ..Default::default()
+            });
+            reader.search(&query, &mut results).unwrap();
+            return results.into_iter().map(|r| r.doc_id).collect();
+        }
+        Vec::new()
+    })
+}
+
+fn search_l2(file: &L2File, term: &str) -> Vec<u32> {
+    block_on(async {
+        let dedicated = file.as_int().unwrap();
+        let reader = dedicated.read_tantivy_index().await.unwrap();
+        let mut results = Vec::new();
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: term.to_string(),
+            ..Default::default()
+        });
+        reader.search(&query, &mut results).unwrap();
+        results.into_iter().map(|r| r.doc_id).collect()
+    })
+}
+
+fn build_columnar_l0(
+    allocate_id: &mut dyn FnMut() -> u64,
+    schema: &crate::table::schema_file::Schema,
+    docs: &[Doc],
+    snap_version: u64,
+) -> Arc<dyn File> {
+    let file_id = allocate_id();
+    let mut block = Block::new(schema);
+    let col_c0_idx = block
+        .columns
+        .iter()
+        .position(|col| col.col_id() == 1)
+        .expect("column 1 exists");
+    let col_c1_idx = block
+        .columns
+        .iter()
+        .position(|col| col.col_id() == 2)
+        .expect("column 2 exists");
+    for doc in docs {
+        block.handles.push_value(&doc.handle.to_le_bytes());
+        block.versions.push_version(doc.version, doc.deleted);
+        block.columns[col_c0_idx].push_value(&doc.handle.to_le_bytes());
+        if doc.deleted {
+            block.columns[col_c1_idx].push_null();
+        } else {
+            block.columns[col_c1_idx].push_value(doc.text.as_bytes());
+        }
+    }
+    let mut table_builder = ColumnarTableBuilder::new(
+        schema.clone(),
+        ColumnarTableBuildOptions::default(),
+        None,
+        file_id,
+        0,
+    );
+    let mut offset = 0;
+    while offset < block.length() {
+        offset = table_builder.append_block(&block, offset);
+    }
+    let mut file_builder = ColumnarFileBuilder::new(file_id, Some(snap_version.into()), None);
+    file_builder.add_table(table_builder);
+    let (file_data, _) = file_builder.build();
+    Arc::new(InMemFile::new(file_id, Bytes::from(file_data)))
+}
+
+fn build_tantivy_index(docs: &[Doc]) -> Vec<u8> {
     let mut writer = IndexWriterInMemory::new("STANDARD_V1").unwrap();
-    if n_docs == 0 {
+    if docs.is_empty() {
         writer.add_null().unwrap();
     } else {
-        for i in 0..n_docs {
-            writer.add_document(&format!("doc_{i}")).unwrap();
+        for doc in docs {
+            writer.add_document(&doc.text).unwrap();
         }
     }
     writer.finalize().unwrap()

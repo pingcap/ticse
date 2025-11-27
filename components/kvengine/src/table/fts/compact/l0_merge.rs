@@ -51,6 +51,7 @@ pub async fn merge_fts_l0_l1(
     options: PackedFileMergeOpt,
     safe_ts: u64, // For removing tombstones
     existing_l2_lp_keys: &HashSet<Vec<u8>>,
+    tracked_indexes: &HashSet<(i64, i64)>,
 ) -> Result<MergeOutputs> {
     if source_files.is_empty() {
         return Ok(MergeOutputs::default());
@@ -137,6 +138,16 @@ pub async fn merge_fts_l0_l1(
         }
 
         check_lps_can_merge(&lps_to_merge)?;
+        let first_lp = &lps_to_merge[0];
+        let index_pair = (
+            first_lp.props().get_table_id(),
+            first_lp.props().get_index_id(),
+        );
+        if !tracked_indexes.contains(&index_pair) {
+            // This logical partition no longer belongs to a tracked index;
+            // skip writing it so its data gets dropped.
+            continue;
+        }
 
         let lp_total_size: usize = lps_to_merge.iter().map(|lp| lp.serialized_size()).sum();
         let already_in_l2 = existing_l2_lp_keys.contains(this_lp_key.as_ref());
