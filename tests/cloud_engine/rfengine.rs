@@ -17,7 +17,7 @@ fn test_rfengine_dfs_worker() {
     init_log_for_test();
     let (temp_dir, mut oss, mut dfs_conf) = prepare_dfs("rfengine_dfs_worker");
     // By modifying the dispatch_timeout and write_timeout_per_mb, we can make
-    // dss_worker fail.
+    // dfs_worker fail.
     dfs_conf.conn_options.dispatch_timeout = ReadableDuration::millis(100);
     dfs_conf.conn_options.write_timeout_per_mb = ReadableDuration::millis(100);
 
