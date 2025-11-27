@@ -616,15 +616,14 @@ impl ReplicationWorker {
             return;
         }
 
-        if let Some(sp_mgr) = self.safepoint_mgr.as_mut() {
-            if let Err(err) =
-                sp_mgr.ensure_changefeed_start_ts_safety(keyspace_id, &changefeed_id, start_ts)
-            {
-                cb(Err(err));
-                return;
-            }
-        } else {
+        let Some(sp_mgr) = self.safepoint_mgr.as_mut() else {
             cb(Err(Error::OtherError("replication worker stopped".into())));
+            return;
+        };
+        if let Err(err) =
+            sp_mgr.ensure_changefeed_start_ts_safety(keyspace_id, &changefeed_id, start_ts)
+        {
+            cb(Err(err));
             return;
         }
 
@@ -638,7 +637,7 @@ impl ReplicationWorker {
             Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
         }
         let states = ks.get_states_mut();
-        let req_body = match states.feeds.entry(changefeed_id.clone()) {
+        let req_body = match states.feeds.entry(changefeed_id) {
             Entry::Vacant(e) => {
                 // TODO: verify the request parameter.
                 e.insert(body_string);
@@ -1816,8 +1815,7 @@ impl ReplicationWorker {
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         if self.keyspaces.contains_key(&keyspace_id) {
-            // Accept duplicated add_keyspace request.
-            cb(Ok(()));
+            cb(Err(Error::OtherError("keyspace already exists".into())));
             return;
         }
         let mut task_service: Box<dyn KeyspaceService> = if self.config.is_kube_mode() {
@@ -2026,8 +2024,7 @@ impl ReplicationWorker {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
         let ks = match self.keyspaces.entry(keyspace_id) {
             HashMapEntry::Vacant(_) => {
-                // Accept duplicated remove_keyspace request.
-                cb(Ok(()));
+                cb(Err(Error::OtherError("keyspace not found".into())));
                 return;
             }
             HashMapEntry::Occupied(e) => {
