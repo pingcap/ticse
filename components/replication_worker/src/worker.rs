@@ -1824,6 +1824,7 @@ impl ReplicationWorker {
     ) {
         if self.keyspaces.contains_key(&keyspace_id) {
             // Accept duplicated add_keyspace request.
+            info!("handle_add_keyspace: keyspace already exists"; "keyspace" => keyspace_id);
             cb(Ok(()));
             return;
         }
@@ -2037,6 +2038,7 @@ impl ReplicationWorker {
         let ks = match self.keyspaces.entry(keyspace_id) {
             HashMapEntry::Vacant(_) => {
                 // Accept duplicated remove_keyspace request.
+                info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
                 cb(Ok(()));
                 return;
             }
