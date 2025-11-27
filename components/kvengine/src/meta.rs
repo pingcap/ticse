@@ -13,7 +13,9 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
-use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
+use kvenginepb::{
+    fts::TableIndexId, get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex,
+};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
 use slog_global::*;
@@ -1276,7 +1278,7 @@ impl ShardMeta {
             self.fts_indexes
                 .iter()
                 .map(|&(t, i)| {
-                    let mut tbl_idx_id = pb::TableIndexId::new();
+                    let mut tbl_idx_id = TableIndexId::new();
                     tbl_idx_id.set_table_id(t);
                     tbl_idx_id.set_index_id(i);
                     tbl_idx_id
@@ -1557,9 +1559,15 @@ impl ShardMeta {
                 .any(|&id| id >= min_table_id && id <= max_table_id)
         });
         self.fts_l2_files.retain(|fts_l2_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l2_file.smallest),
+                InnerKey::from_inner_buf(&fts_l2_file.largest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
             columnar_table_ids
                 .iter()
-                .any(|&id| id == fts_l2_file.get_table_id())
+                .any(|&id| id >= min_table_id && id <= max_table_id)
         });
     }
 
