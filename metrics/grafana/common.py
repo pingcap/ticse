@@ -45,7 +45,7 @@ _INSTANCE_OR_WORKER_RE = re.compile(
     r'^\s*instance\s*(=~|=|!=|!~)\s*"\s*\$\{?(instance|worker_instance)(?::regex)?\}?\s*"\s*$'
 )
 # Used in use_shared_pool_selector,
-_TIDB_CLUSTER_SELECTOR_RE = re.compile(r"^\s*tidb_cluster")
+_TIDB_CLUSTER_SELECTOR_RE = re.compile(r"^\s*tidb_cluster(_id)?\s*(=~|=|!=|!~).*$")
 
 
 @attr.s
