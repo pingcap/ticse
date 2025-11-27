@@ -1591,6 +1591,18 @@ impl Shard {
         self.get_fts_l2_compact_priority(&data)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_incremental_update_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_incremental_update_priority(&data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_add_index_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_add_index_priority(&data)
+    }
+
     fn get_fts_l2_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         let l2 = data.fts_levels.l2();
         if l2.is_empty() {
