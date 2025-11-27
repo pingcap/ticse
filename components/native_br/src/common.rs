@@ -435,7 +435,8 @@ fn replay_wal_logs_from_archive(
 
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
-        let chunks = get_archived_wals_from_addresses(&ctx.dfs, date, addrs)?;
+        let chunks =
+            get_archived_wals_from_addresses(&ctx.dfs, date, addrs, ctx.cache_dir.clone())?;
         replay_wal_chunks(tag, ctx, chunks, None, epoch, backup_epoch, backup_offset)?;
     }
 

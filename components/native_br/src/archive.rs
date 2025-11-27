@@ -1,6 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io,
+    io::BufWriter,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use bstr::ByteSlice;
 use bytes::{Buf, BufMut, Bytes};
@@ -10,15 +16,16 @@ use engine_traits::GetObjectOptions;
 use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, StorageClass};
 use pd_client::PdClient;
 use protobuf::Message;
+use rfengine::WalChunkMeta;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
+use tikv_util::{box_try, error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
     backup::{backup_file_full_path, IncrementalBackupFile},
     common::{
         collect_store_wal_rlog_files, create_pd_client, get_all_incremental_backups, StoreRlog,
-        StoreWalRlog, TableFile, INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        StoreWalRlog, TableFile, TempLocalObject, INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, Result},
     restore::RestoreConfig,
@@ -605,6 +612,7 @@ fn get_cluster_backup_files_and_shards_count(
 
     let restore_conf = RestoreConfig {
         security: security_conf,
+        lower_memory: true,
         ..Default::default()
     };
     let cluster = BackupCluster::new(
@@ -826,6 +834,45 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
         })
 }
 
+pub async fn get_archived_object_to_file(
+    s3fs: &S3Fs,
+    archive_addr: ArchiveAddress,
+    dir: &Path,
+) -> Result<TempLocalObject> {
+    let package_key = archive_package_key(
+        s3fs.get_prefix(),
+        archive_addr.date.clone(),
+        archive_addr.object_addr.package_id,
+    );
+    let opts = GetObjectOptions {
+        start_off: Some(archive_addr.object_addr.offset),
+        end_off: Some(archive_addr.object_addr.offset + archive_addr.object_addr.length),
+    };
+    let path = dir.join(package_key.replace('/', "_"));
+    let build_writer = move || -> io::Result<_> {
+        let temp_obj = TempLocalObject::create(path.clone())?;
+        Ok(BufWriter::new(temp_obj))
+    };
+    match s3fs
+        .get_object_to_writer(package_key.clone(), package_key, opts, build_writer)
+        .await
+    {
+        Ok((writer, len)) => {
+            let temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
+            debug_assert_eq!(temp_obj.len, len);
+            Ok(temp_obj)
+        }
+        Err(err) => {
+            error!(
+                "failed to get archived object to file with archive addr {:?}, err {}",
+                archive_addr,
+                err.to_string()
+            );
+            Err(Error::DfsError(err))
+        }
+    }
+}
+
 pub fn get_archived_wal_addresses(
     store_meta: &StoreMeta,
 ) -> Result<Vec<(u32, Vec<ObjectAddress>)>> {
@@ -865,6 +912,7 @@ pub fn get_archived_wals_from_addresses(
     s3fs: &S3Fs,
     date: &str,
     addrs: Vec<ObjectAddress>,
+    cache_dir: Option<PathBuf>,
 ) -> Result<Vec<WalChunkData>> {
     let runtime = s3fs.get_runtime();
     let addrs_len = addrs.len();
@@ -876,9 +924,19 @@ pub fn get_archived_wals_from_addresses(
     for addr in addrs {
         let wal_chunk_archive_addr = ArchiveAddress::new(date.to_string(), addr);
         let fs = s3fs.clone();
-        handles.push(
-            runtime.spawn(async move { get_archived_object(&fs, wal_chunk_archive_addr).await }),
-        );
+        let dir = cache_dir.clone();
+        handles.push(runtime.spawn(async move {
+            if let Some(dir) = &dir {
+                let meta = WalChunkMeta::default();
+                get_archived_object_to_file(&fs, wal_chunk_archive_addr, dir)
+                    .await
+                    .map(|local_obj| WalChunkData::LocalFile { meta, local_obj })
+            } else {
+                get_archived_object(&fs, wal_chunk_archive_addr)
+                    .await
+                    .map(|data| WalChunkData::Memory(data))
+            }
+        }));
     }
 
     let mut wal_chunks = Vec::with_capacity(addrs_len);
@@ -886,9 +944,8 @@ pub fn get_archived_wals_from_addresses(
     // `join_all` will keep the order.
     for res in runtime.block_on(futures::future::join_all(handles)) {
         match res.unwrap() {
-            Ok(data) => {
-                // TODO: use `ChunkData::LocalFile`.
-                wal_chunks.push(WalChunkData::Memory(data));
+            Ok(chunk_data) => {
+                wal_chunks.push(chunk_data);
             }
             Err(err) => {
                 errs.push(err);
@@ -909,7 +966,7 @@ pub fn get_archived_wals(
     let wal_addrs = get_archived_wal_addresses(store_meta)?;
     let mut wals = Vec::with_capacity(wal_addrs.len());
     for (epoch, addrs) in wal_addrs {
-        let wal_chunks = get_archived_wals_from_addresses(s3fs, date, addrs)?;
+        let wal_chunks = get_archived_wals_from_addresses(s3fs, date, addrs, None)?;
         wals.push((epoch, wal_chunks));
     }
     Ok(wals)

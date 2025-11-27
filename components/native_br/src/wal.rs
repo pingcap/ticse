@@ -119,6 +119,9 @@ impl AssembledWalData {
             Self::BytesMut(bytes) => bytes.extend(online_chunk.data),
             Self::Bytes(_) => unreachable!(),
             Self::LocalChunks(chunks) => {
+                if chunks.without_metas() {
+                    unreachable!()
+                }
                 debug_assert!(chunks.online_chunk.is_none());
                 if let Some(last_end_off) = chunks.end_off() {
                     debug_assert_eq!(last_end_off, online_chunk.start_off);
@@ -146,7 +149,12 @@ impl AssembledWalData {
                 debug_assert!(end <= bytes.len() as u64);
                 Box::new(bytes.slice(start as usize..end as usize).reader())
             }
-            Self::LocalChunks(chunks) => Box::new(chunks.range_reader(start, end)),
+            Self::LocalChunks(chunks) => {
+                if chunks.without_metas() {
+                    unreachable!()
+                }
+                Box::new(chunks.range_reader(start, end))
+            }
         })
     }
 }
@@ -274,6 +282,13 @@ impl LocalWalChunks {
 
     pub fn has_last_chunk(&self) -> bool {
         self.online_chunk.is_none() && self.metas.last().is_some_and(|x| x.last)
+    }
+
+    pub fn without_metas(&self) -> bool {
+        self.metas
+            .first()
+            .map(|m| m.key.is_empty() && m.epoch == 0 && m.end_off == 0)
+            .unwrap_or_default()
     }
 }
 
