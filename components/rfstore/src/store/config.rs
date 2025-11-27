@@ -29,13 +29,7 @@ use time::Duration as TimeDuration;
 /// - In Next-Gen, `store-max-batch-size` no longer means "number of FSMs per
 ///   tick"; we keep the same effective ceiling for compatibility.
 /// - Example (OSS defaults): `256 × 4096`.
-///
-/// Size guard:
-/// - The effective batch must also remain under
-///   `rfengine::iterator::MAX_BATCH_SIZE` (256 MiB by default).
-/// - Assuming an upper bound of 1 KiB per message, the theoretical cap is `256
-///   MiB / 1 KiB = 256 × 1024`.
-const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 1024;
+const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
