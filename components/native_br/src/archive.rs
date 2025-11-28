@@ -16,7 +16,6 @@ use engine_traits::GetObjectOptions;
 use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, StorageClass};
 use pd_client::PdClient;
 use protobuf::Message;
-use rfengine::WalChunkMeta;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use tikv_util::{box_try, error, info, mpsc::Receiver, time::Instant, warn};
@@ -858,7 +857,8 @@ pub async fn get_archived_object_to_file(
         .await
     {
         Ok((writer, len)) => {
-            let temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
+            let mut temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
+            temp_obj.close();
             debug_assert_eq!(temp_obj.len, len);
             Ok(temp_obj)
         }
@@ -927,10 +927,9 @@ pub fn get_archived_wals_from_addresses(
         let dir = cache_dir.clone();
         handles.push(runtime.spawn(async move {
             if let Some(dir) = &dir {
-                let meta = WalChunkMeta::default();
                 get_archived_object_to_file(&fs, wal_chunk_archive_addr, dir)
                     .await
-                    .map(|local_obj| WalChunkData::LocalFile { meta, local_obj })
+                    .map(|local_obj| WalChunkData::LocalFileWithoutMeta(local_obj))
             } else {
                 get_archived_object(&fs, wal_chunk_archive_addr)
                     .await
@@ -962,11 +961,12 @@ pub fn get_archived_wals(
     s3fs: &S3Fs,
     date: &str,
     store_meta: &StoreMeta,
+    cache_dir: Option<PathBuf>,
 ) -> Result<Vec<(u32, Vec<WalChunkData>)>> {
     let wal_addrs = get_archived_wal_addresses(store_meta)?;
     let mut wals = Vec::with_capacity(wal_addrs.len());
     for (epoch, addrs) in wal_addrs {
-        let wal_chunks = get_archived_wals_from_addresses(s3fs, date, addrs, None)?;
+        let wal_chunks = get_archived_wals_from_addresses(s3fs, date, addrs, cache_dir.clone())?;
         wals.push((epoch, wal_chunks));
     }
     Ok(wals)
@@ -1758,7 +1758,7 @@ pub fn parse_index_date(index_key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{fs, io::Read, sync::Arc};
 
     use bytes::Bytes;
     use protobuf::Message;
@@ -1898,7 +1898,9 @@ mod tests {
         const CLUSTER_ID: u64 = 1;
         const NUM_DATES: u64 = 8;
 
-        let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_archive_reader_");
+        let (temp_dir, mut oss, dfs_config) = prepare_dfs("test_archive_reader_");
+        let cache_dir = temp_dir.path().join("cache");
+        fs::create_dir_all(cache_dir.clone()).unwrap();
         let s3fs = Arc::new(S3Fs::new_from_config(dfs_config));
         let first_date = chrono::Utc::now().date_naive() - chrono::Duration::days(NUM_DATES as i64);
         let get_date = |j: u64| first_date + chrono::Duration::days(j as i64);
@@ -1992,11 +1994,33 @@ mod tests {
                 assert_eq!(store_backup_meta.store_id, store_id);
                 assert_eq!(store_rlog.snap_rlog, get_snap_rlog(store_id));
 
-                let wals =
-                    get_archived_wals(&reader.s3fs, reader.get_start_date(), &store_meta).unwrap();
-                assert_eq!(wals.len(), 1);
-                assert_eq!(wals[0].0, get_wal_epoch(store_id));
-                assert_eq!(wals[0].1[0].must_get_bytes(), get_wal_chunk(store_id));
+                {
+                    let wals =
+                        get_archived_wals(&reader.s3fs, reader.get_start_date(), &store_meta, None)
+                            .unwrap();
+                    assert_eq!(wals.len(), 1);
+                    assert_eq!(wals[0].0, get_wal_epoch(store_id));
+                    assert_eq!(wals[0].1[0].must_get_bytes(), get_wal_chunk(store_id));
+                }
+                {
+                    let wals = get_archived_wals(
+                        &reader.s3fs,
+                        reader.get_start_date(),
+                        &store_meta,
+                        Some(cache_dir.clone()),
+                    )
+                    .unwrap();
+                    assert_eq!(wals.len(), 1);
+                    assert_eq!(wals[0].0, get_wal_epoch(store_id));
+                    let mut buffer = Vec::new();
+                    let mut local_obj = wals[0].1[0].must_into_local_file_without_meta();
+                    local_obj
+                        .file(true)
+                        .unwrap()
+                        .read_to_end(&mut buffer)
+                        .unwrap();
+                    assert_eq!(buffer, get_wal_chunk(store_id));
+                }
             }
         }
         for j in 0..NUM_DATES {

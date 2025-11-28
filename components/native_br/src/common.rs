@@ -47,7 +47,10 @@ use crate::{
     backup::IncrementalBackupFile,
     error::{Error, HttpRequestError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
-    wal::{AssembledWalData, LocalWalChunks, WalChunkData, WalOnlineChunk},
+    wal::{
+        assemble_wal_chunks_to_wal_file, AssembledWalData, LocalWal, LocalWalChunks, WalChunkData,
+        WalOnlineChunk,
+    },
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
@@ -847,11 +850,21 @@ pub fn assemble_wal_chunks(
             AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
         }
         (false, _) => {
-            let wal_chunks = chunks
-                .into_iter()
-                .map(|x| x.must_into_local_file())
-                .collect::<Vec<_>>();
-            AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
+            let without_meta = chunks.first().unwrap().without_meta();
+            if without_meta {
+                let wal_chunks = chunks
+                    .into_iter()
+                    .map(|x| x.must_into_local_file_without_meta())
+                    .collect::<Vec<_>>();
+                let local_wal = assemble_wal_chunks_to_wal_file(wal_chunks)?;
+                AssembledWalData::Local(LocalWal::new(local_wal))
+            } else {
+                let wal_chunks = chunks
+                    .into_iter()
+                    .map(|x| x.must_into_local_file())
+                    .collect::<Vec<_>>();
+                AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
+            }
         }
     })
 }
