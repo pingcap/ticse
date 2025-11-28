@@ -867,6 +867,7 @@ impl Shard {
         files.extend(data.get_txn_chunks());
         files.extend(data.get_all_col_files());
         files.extend(data.get_all_vec_idx_files());
+        files.extend(data.get_all_fts_files());
         files.extend(self.get_schema_file().map(|f| f.get_file_id()));
         files
     }
@@ -899,6 +900,11 @@ impl Shard {
     pub fn get_all_vec_idx_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_vec_idx_files()
+    }
+
+    pub fn get_all_fts_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_fts_files()
     }
 
     #[cfg(feature = "testexport")]
@@ -1468,6 +1474,7 @@ impl Shard {
             .or_else(|| self.get_fts_incremental_update_priority(data))
             .or_else(|| self.get_fts_l0_compact_priority(data))
             .or_else(|| self.get_fts_l2_compact_priority(data))
+            .or_else(|| self.get_fts_cleanup_priority(data))
     }
 
     fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -1591,6 +1598,24 @@ impl Shard {
         self.get_fts_l2_compact_priority(&data)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_incremental_update_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_incremental_update_priority(&data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_add_index_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_add_index_priority(&data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_cleanup_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_cleanup_priority(&data)
+    }
+
     fn get_fts_l2_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         let l2 = data.fts_levels.l2();
         if l2.is_empty() {
@@ -1644,6 +1669,18 @@ impl Shard {
         }
 
         best.map(|(lp_key, file_ids)| CompactionPriority::FtsCompactL2 { lp_key, file_ids })
+    }
+
+    fn get_fts_cleanup_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let (l1_file_ids, l2_file_ids) = data.fts_levels.collect_cleanup_candidates();
+        if l1_file_ids.is_empty() && l2_file_ids.is_empty() {
+            None
+        } else {
+            Some(CompactionPriority::FtsCleanup {
+                l1_file_ids,
+                l2_file_ids,
+            })
+        }
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -2469,6 +2506,20 @@ impl ShardDataCore {
         vec_idx_file_ids
     }
 
+    pub(crate) fn get_all_fts_files(&self) -> Vec<u64> {
+        let mut fts_file_ids = vec![];
+        for fts_l0_file in self.fts_levels.l0() {
+            fts_file_ids.push(fts_l0_file.id());
+        }
+        for fts_l1_file in self.fts_levels.l1() {
+            fts_file_ids.push(fts_l1_file.id());
+        }
+        for fts_l2_file in self.fts_levels.l2().values() {
+            fts_file_ids.extend(fts_l2_file.iter().map(|file| file.id()));
+        }
+        fts_file_ids
+    }
+
     #[inline]
     pub(crate) fn has_txn_file_locks(&self) -> bool {
         !self.lock_txn_files.is_empty()
@@ -2704,6 +2755,33 @@ impl ShardDataCore {
                 if !shard_bound.contains_bound(col_file.data_bound()) {
                     return true;
                 }
+            }
+        }
+        if self.has_over_bound_fts_data() {
+            return true;
+        }
+
+        false
+    }
+
+    fn has_over_bound_fts_data(&self) -> bool {
+        let shard_bound = self.data_bound();
+        for fts_l0_file in self.fts_levels.l0() {
+            if !shard_bound.contains_bound(fts_l0_file.data_bound()) {
+                return true;
+            }
+        }
+        for fts_l1_file in self.fts_levels.l1() {
+            if !shard_bound.contains_bound(fts_l1_file.data_bound()) {
+                return true;
+            }
+        }
+        for fts_l2_file in self.fts_levels.l2().values() {
+            if fts_l2_file
+                .iter()
+                .any(|file| !shard_bound.contains_bound(file.data_bound()))
+            {
+                return true;
             }
         }
         false

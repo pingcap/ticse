@@ -160,6 +160,8 @@ pub struct PackedFileBuilder<W: Write> {
     // For tracking smallest and biggest row keys across all tables/LPs
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
+    smallest_table_index: Option<(i64, i64)>,
+    largest_table_index: Option<(i64, i64)>,
 
     // For checking order of LP keys
     last_lp_key: Vec<u8>,
@@ -202,6 +204,8 @@ impl<W: Write> PackedFileBuilder<W> {
             table_ids: HashSet::default(),
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
+            smallest_table_index: None,
+            largest_table_index: None,
             last_lp_key: Vec::new(),
             current_row_key: Vec::new(),
             this_data_block: CurrentDataBlock::default(),
@@ -487,6 +491,8 @@ impl<W: Write> PackedFileBuilder<W> {
                 .pk_live_unique
                 .checked_add(self.this_lp.live_unique_count)
                 .ok_or_else(|| anyhow!("Too many live PKs in PackedFile"))?;
+
+            self.update_table_index_bounds(self.this_lp.table_id, self.this_lp.index_id);
         }
 
         self.serialize_lp_entry()?;
@@ -623,6 +629,26 @@ impl<W: Write> PackedFileBuilder<W> {
         Ok(())
     }
 
+    fn update_table_index_bounds(&mut self, table_id: i64, index_id: i64) {
+        let pair = (table_id, index_id);
+        match self.smallest_table_index {
+            None => self.smallest_table_index = Some(pair),
+            Some(current) => {
+                if pair < current {
+                    self.smallest_table_index = Some(pair);
+                }
+            }
+        }
+        match self.largest_table_index {
+            None => self.largest_table_index = Some(pair),
+            Some(current) => {
+                if pair > current {
+                    self.largest_table_index = Some(pair);
+                }
+            }
+        }
+    }
+
     /// Returns the current size of the file being built.
     /// If there is a LP being built, its size is not included.
     pub fn written_size(&self) -> u64 {
@@ -681,7 +707,7 @@ impl<W: Write> PackedFileBuilder<W> {
         }
         if !self.biggest_key.is_empty() {
             self.props
-                .set_largest_key(std::mem::take(&mut self.biggest_key));
+                .set_biggest_key(std::mem::take(&mut self.biggest_key));
         }
 
         // Set table_ids for efficient has_table() lookups (sorted, deduplicated)
@@ -690,7 +716,18 @@ impl<W: Write> PackedFileBuilder<W> {
             table_ids.sort_unstable();
             self.props.set_table_ids(table_ids);
         }
-
+        if let Some((table_id, index_id)) = self.smallest_table_index {
+            let mut bound = ftspb::TableIndexId::new();
+            bound.set_table_id(table_id);
+            bound.set_index_id(index_id);
+            self.props.set_smallest_table_index(bound);
+        }
+        if let Some((table_id, index_id)) = self.largest_table_index {
+            let mut bound = ftspb::TableIndexId::new();
+            bound.set_table_id(table_id);
+            bound.set_index_id(index_id);
+            self.props.set_largest_table_index(bound);
+        }
         self.footer.prop_offset = u32::try_from(self.offset)?;
         let props_data = self.props.write_to_bytes()?;
         if !props_data.is_empty() {

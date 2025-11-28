@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use kvenginepb::{FtsL0Info, FtsL1Info, FtsL2Info};
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
+use crate::table::{BoundedDataSet, DataBound, InnerKey};
 
 /// The in-memory representation of a single FTS L0 file.
 /// It is a light wrapper over PackedFile with some additional L0 metadata which
@@ -27,6 +28,16 @@ impl std::ops::Deref for L0File {
     }
 }
 
+impl BoundedDataSet for L0File {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.info().get_smallest()),
+            InnerKey::from_inner_buf(self.info().get_biggest()),
+            true,
+        )
+    }
+}
+
 /// The in-memory representation of a single FTS L1 packed file.
 #[derive(Clone, Debug)]
 pub struct L1File(PackedFile<FtsL1Info>);
@@ -45,6 +56,16 @@ impl std::ops::Deref for L1File {
     }
 }
 
+impl BoundedDataSet for L1File {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.info().get_smallest()),
+            InnerKey::from_inner_buf(self.info().get_biggest()),
+            true,
+        )
+    }
+}
+
 /// The in-memory representation of a single FTS L2 dedicated file.
 #[derive(Clone, Debug)]
 pub struct L2File(EDedicatedFile<FtsL2Info>);
@@ -60,6 +81,16 @@ impl std::ops::Deref for L2File {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+impl BoundedDataSet for L2File {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.info().get_smallest()),
+            InnerKey::from_inner_buf(self.info().get_biggest()),
+            true,
+        )
     }
 }
 
@@ -100,8 +131,8 @@ impl std::fmt::Debug for FtsLevels {
                             f,
                             "{} [{}, {}]",
                             file.id(),
-                            hexhex::hex(file.info().get_smallest_lp_key()),
-                            hexhex::hex(file.info().get_largest_lp_key())
+                            hexhex::hex(file.props().get_smallest_lp_key()),
+                            hexhex::hex(file.props().get_largest_lp_key())
                         )
                     });
                 }
@@ -149,23 +180,23 @@ impl FtsLevels {
     pub fn mut_l1(&mut self, f: impl FnOnce(&mut Vec<L1File>)) {
         f(&mut self.l1);
         self.l1.sort_by(|a, b| {
-            a.info()
+            a.props()
                 .get_smallest_lp_key()
-                .cmp(b.info().get_smallest_lp_key())
+                .cmp(b.props().get_smallest_lp_key())
         });
         // Check that L1 files do not overlap after modification
         for i in 1..self.l1.len() {
             let prev = &self.l1[i - 1];
             let curr = &self.l1[i];
-            if prev.info().get_largest_lp_key() >= curr.info().get_smallest_lp_key() {
+            if prev.props().get_largest_lp_key() >= curr.props().get_smallest_lp_key() {
                 panic!(
                     "Overlapping L1 files after modification: id={} [{}, {}] overlap id={} [{}, {}]",
                     prev.id(),
-                    hexhex::hex(prev.info().get_smallest_lp_key()),
-                    hexhex::hex(prev.info().get_largest_lp_key()),
+                    hexhex::hex(prev.props().get_smallest_lp_key()),
+                    hexhex::hex(prev.props().get_largest_lp_key()),
                     curr.id(),
-                    hexhex::hex(curr.info().get_smallest_lp_key()),
-                    hexhex::hex(curr.info().get_largest_lp_key()),
+                    hexhex::hex(curr.props().get_smallest_lp_key()),
+                    hexhex::hex(curr.props().get_largest_lp_key()),
                 );
             }
         }
@@ -185,7 +216,7 @@ impl FtsLevels {
 
     /// Inserts a new L2 file into the levels structure.
     pub fn insert_l2_file(&mut self, file: L2File) {
-        let lp_key = file.info().get_lp_key().to_vec();
+        let lp_key = file.props().get_lp_key().to_vec();
         let files = self.l2.entry(lp_key).or_default();
         files.push(file);
         files.sort_by_key(|f| f.id()); // FIXME: Improve performance
@@ -276,8 +307,58 @@ impl FtsLevels {
         });
 
         self.l2.retain(|_, files| {
-            files.retain(|file| active_table_ids.contains(&file.info().get_table_id()));
+            files.retain(|file| active_table_ids.contains(&file.props().get_table_id()));
             !files.is_empty()
         });
     }
+
+    /// Returns file IDs for L1/L2 files that are no longer covered by any
+    /// tracked index.
+    pub fn collect_cleanup_candidates(&self) -> (Vec<u64>, Vec<u64>) {
+        let tracked: HashSet<(i64, i64)> = self
+            .iter_tracked_indexes()
+            .flat_map(|(table_id, indexes)| {
+                indexes.iter().map(move |index_id| (*table_id, *index_id))
+            })
+            .collect();
+        if tracked.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut l1_remove = Vec::new();
+        for file in &self.l1 {
+            if should_remove_l1(file, &tracked) {
+                l1_remove.push(file.id());
+            }
+        }
+
+        let mut l2_remove = Vec::new();
+        for files in self.l2.values() {
+            for file in files {
+                let props = file.props();
+                let pair = (props.get_table_id(), props.get_index_id());
+                if !tracked.contains(&pair) {
+                    l2_remove.push(file.id());
+                }
+            }
+        }
+
+        (l1_remove, l2_remove)
+    }
+}
+
+fn should_remove_l1(file: &L1File, tracked: &HashSet<(i64, i64)>) -> bool {
+    let props = file.props();
+    debug_assert!(
+        props.has_smallest_table_index() && props.has_largest_table_index(),
+        "L1 file {} missing table/index bounds",
+        file.id()
+    );
+    let smallest = props.get_smallest_table_index();
+    let largest = props.get_largest_table_index();
+    let min_pair = (smallest.get_table_id(), smallest.get_index_id());
+    let max_pair = (largest.get_table_id(), largest.get_index_id());
+    !tracked
+        .iter()
+        .any(|pair| *pair >= min_pair && *pair <= max_pair)
 }

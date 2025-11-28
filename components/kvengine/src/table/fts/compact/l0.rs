@@ -188,7 +188,7 @@ pub async fn columnar_l0_to_fts_l0(
     if summary.props.pk_total == 0 {
         return Ok(None);
     }
-    if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
+    if summary.props.smallest_key.is_empty() || summary.props.biggest_key.is_empty() {
         bail!("Unexpected empty smallest/largest row key in the props");
     }
     if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
