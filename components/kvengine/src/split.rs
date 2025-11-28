@@ -783,6 +783,9 @@ fn split_fts_levels(
     columnar_table_ids: &[i64],
     old_levels: &FtsLevels,
 ) -> FtsLevels {
+    if columnar_table_ids.is_empty() {
+        return FtsLevels::default();
+    }
     let mut new_levels = FtsLevels::default();
     new_levels.l0_snap_version = old_levels.l0_snap_version;
     for (table_id, index_ids) in old_levels.iter_tracked_indexes() {
