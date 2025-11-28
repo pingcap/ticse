@@ -23,9 +23,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Decide whether to run scheduled CD based on branch activity (24h).
+  # Decide whether to run scheduled CD based on the existence of artifact.
   check-update:
-    name: Check updated
+    name: Check existing artifact
     runs-on: [amd64, cd]
     outputs:
       run: ${{ steps.decide.outputs.run }}
@@ -42,10 +42,11 @@ jobs:
           set -euo pipefail
 
           # Non-scheduled events always run.
-          # if [ "${{ github.event_name }}" != "schedule" ]; then
-          #   echo "run=true" >> "$GITHUB_OUTPUT"
-          #   exit 0
-          # fi
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Non-scheduled events always run."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           IMAGE_TAG="hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}"
           
@@ -62,8 +63,7 @@ jobs:
     runs-on: arm64
     timeout-minutes: 120
     needs: [check-update]
-    # if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
-    if: false
+    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -93,8 +93,7 @@ jobs:
     runs-on: [amd64, cd]
     timeout-minutes: 120
     needs: [check-update]
-    # if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
-    if: false
+    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
