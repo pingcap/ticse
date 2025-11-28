@@ -289,7 +289,7 @@ fn check_new_packed(summary: &PackedFileBuildSummary) -> Result<()> {
     if summary.props.pk_total == 0 {
         bail!("Unexpected empty PackedFile generated during merge");
     }
-    if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
+    if summary.props.smallest_key.is_empty() || summary.props.biggest_key.is_empty() {
         bail!("Unexpected empty smallest/largest row key in the props");
     }
     if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
