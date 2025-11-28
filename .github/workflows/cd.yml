@@ -42,10 +42,10 @@ jobs:
           set -euo pipefail
 
           # Non-scheduled events always run.
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # if [ "${{ github.event_name }}" != "schedule" ]; then
+          #   echo "run=true" >> "$GITHUB_OUTPUT"
+          #   exit 0
+          # fi
 
           IMAGE_TAG="hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}"
           
