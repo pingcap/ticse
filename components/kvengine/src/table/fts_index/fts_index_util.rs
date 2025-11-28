@@ -369,12 +369,6 @@ async fn collect_l1_partitions(
 ) -> Result<Vec<(FtsPartition, usize)>> {
     let mut partitions = Vec::new();
     for (idx, file) in levels.l1().iter().enumerate() {
-        let smallest = file.info().get_smallest_lp_key();
-        let largest = file.info().get_largest_lp_key();
-        if lp_key < smallest || lp_key > largest {
-            continue;
-        }
-
         if let Some(lp) = file
             .get_logical_partition(lp_key)
             .await

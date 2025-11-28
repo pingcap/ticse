@@ -38,6 +38,30 @@ struct FtsOpts {
 
 const TEST_FTS_INDEX_ID: i64 = 7;
 
+fn wait_for_fts_files(kvengine: &kvengine::Engine) -> [Vec<u64>; 3] {
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard
+                        .export_fts_level_file_ids()
+                        .iter()
+                        .any(|level| !level.is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        30,
+        || "failed to build FTS files".to_string(),
+    );
+
+    collect_fts_files(kvengine)
+}
+
 #[test]
 fn test_fts_brute_read() {
     test_util::init_log_for_test();
@@ -411,10 +435,7 @@ fn test_fts_memtable_and_l0_read() {
     use kvenginepb::fts::FullTextIndexDef;
     use tidb_query_datatype::codec::data_type::ScalarValue as SV;
 
-    use crate::{
-        columnar::{fts::wait_for_fts_files, prepare_dfs},
-        info,
-    };
+    use crate::{columnar::prepare_dfs, info};
 
     test_util::init_log_for_test();
     let runtime = Runtime::new().unwrap();
@@ -613,10 +634,7 @@ fn test_fts_l0_read() {
     use kvenginepb::fts::FullTextIndexDef;
     use tidb_query_datatype::codec::data_type::ScalarValue as SV;
 
-    use crate::{
-        columnar::{fts::wait_for_fts_files, prepare_dfs},
-        info,
-    };
+    use crate::{columnar::prepare_dfs, info};
 
     test_util::init_log_for_test();
     let runtime = Runtime::new().unwrap();
