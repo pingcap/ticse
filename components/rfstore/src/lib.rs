@@ -3,6 +3,7 @@
 #![feature(cell_update)]
 #![feature(div_duration)]
 #![feature(let_chains)]
+#![feature(debug_closure_helpers)]
 
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;

@@ -21,6 +21,16 @@ use tikv_util::{
 };
 use time::Duration as TimeDuration;
 
+/// Maximum number of peer messages processed per scheduler tick.
+///
+/// Background:
+/// - Derived from OSS TiKV's effective cap: `store-max-batch-size ×
+///   messages-per-tick`.
+/// - In Next-Gen, `store-max-batch-size` no longer means "number of FSMs per
+///   tick"; we keep the same effective ceiling for compatibility.
+/// - Example (OSS defaults): `256 × 4096`.
+const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
+
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -446,10 +456,11 @@ pub struct Config {
     // Maximum number of split_keys in a split region request.
     pub split_region_max_keys: usize,
 
-    /// Interval (ms) to check region whether to switch mem-table for write
-    /// separation. Used in next-gen engine to optimize write amplification
-    /// and memory usage.
-    pub switch_mem_table_check_tick_interval: ReadableDuration,
+    // Interval (ms) to do maintenance task like
+    //  - switch mem-table
+    //  - shrink lock_cache
+    //  - compaction to gc tombstone
+    pub maintenance_tick_interval: ReadableDuration,
 
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
@@ -592,7 +603,7 @@ impl Default for Config {
             region_bucket_size: ReadableSize::mb(96),
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
-            switch_mem_table_check_tick_interval: ReadableDuration::minutes(1),
+            maintenance_tick_interval: ReadableDuration::minutes(1),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
@@ -776,10 +787,12 @@ impl Config {
                 limit
             ));
         }
+
         if let Some(size) = self.apply_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
+            if size == 0 || size > MAX_BATCH_SIZE_PER_TICK {
                 return Err(box_err!(
-                    "apply-max-batch-size should be greater than 0 and less than or equal to 10240"
+                    "apply-max-batch-size should be greater than 0 and less than or equal to {}",
+                    MAX_BATCH_SIZE_PER_TICK
                 ));
             }
         } else {
@@ -796,9 +809,10 @@ impl Config {
             self.store_batch_system.low_priority_pool_size = 0;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
+            if size == 0 || size > MAX_BATCH_SIZE_PER_TICK {
                 return Err(box_err!(
-                    "store-max-batch-size should be greater than 0 and less than or equal to 10240"
+                    "store-max-batch-size should be greater than 0 and less than or equal to {}",
+                    MAX_BATCH_SIZE_PER_TICK
                 ));
             }
         } else if self.hibernate_regions {
@@ -903,7 +917,7 @@ impl Config {
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
             self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
-            self.switch_mem_table_check_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 self.local_file_gc_tick_interval.0 = self.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.

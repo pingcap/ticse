@@ -14,6 +14,7 @@ use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
+use tidb_query_common::storage::StubAccessor;
 use tikv::coprocessor::parse_request_and_handle_remote_cop;
 use tikv_util::{info, thd_name, time::Instant, warn};
 
@@ -149,6 +150,8 @@ impl Tikv for CopService {
                 max_resp_size,
                 quota_limiter.clone(),
                 snapshot,
+                // Currently not support
+                StubAccessor::none(),
             )
             .await;
             drop(mem_limiter_guard);

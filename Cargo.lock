@@ -1943,6 +1943,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic 0.9.2",
+ "trace_event",
  "tracker",
  "txn_types",
  "url",
@@ -2006,6 +2007,7 @@ dependencies = [
  "test_raftstore",
  "test_util",
  "thiserror",
+ "tidb_query_common",
  "tidb_query_datatype",
  "tikv",
  "tikv-client",
@@ -2083,6 +2085,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tokio",
+ "trace_event",
  "tracker",
  "txn_types",
 ]
@@ -4671,11 +4674,11 @@ dependencies = [
 
 [[package]]
 name = "lazy_static"
-version = "1.4.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2abad23fbc42b3700f2f279844dc832adb2b2eb069b2df918f455c4e18cc646"
+checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 dependencies = [
- "spin 0.5.2",
+ "spin 0.9.8",
 ]
 
 [[package]]
@@ -7444,6 +7447,8 @@ dependencies = [
  "time 0.1.43",
  "tokio",
  "toml",
+ "trace_event",
+ "tracker",
  "txn_types",
  "uuid 0.8.2",
  "yatp",
@@ -9702,6 +9707,7 @@ dependencies = [
  "paste",
  "prometheus",
  "prometheus-static-metric",
+ "raft",
  "serde_json",
  "thiserror",
  "tikv_util",
@@ -9956,6 +9962,7 @@ dependencies = [
  "tokio-openssl",
  "tokio-timer",
  "toml",
+ "trace_event",
  "tracker",
  "txn_types",
  "url",
@@ -10161,6 +10168,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tikv_util",
+ "trace_event",
  "tracker",
  "txn_types",
 ]
@@ -10228,6 +10236,7 @@ dependencies = [
  "tokio-executor",
  "tokio-timer",
  "toml",
+ "trace_event",
  "tracker",
  "url",
  "utime",
@@ -10302,7 +10311,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#0bcddae6783733c016a4877199b732d203f01b84"
+source = "git+https://github.com/pingcap/tipb.git#9fd33ded6f2c94633e601104cde26f2bdb5147d5"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -10660,6 +10669,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6bc1c9ce2b5135ac7f93c72918fc37feb872bdc6a5533a8b85eb4b86bfdae52"
 
 [[package]]
+name = "trace_event"
+version = "0.1.0"
+dependencies = [
+ "arc-swap 1.7.1",
+ "bitflags 1.3.2",
+ "byteorder",
+ "hex 0.4.3",
+ "lazy_static",
+ "log_wrappers",
+ "parking_lot 0.12.5",
+ "slog",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10750,7 +10773,6 @@ version = "0.0.1"
 dependencies = [
  "collections",
  "crossbeam-utils 0.8.8",
- "hex 0.4.3",
  "kvproto",
  "lazy_static",
  "parking_lot 0.12.5",
@@ -10758,6 +10780,7 @@ dependencies = [
  "prometheus",
  "slab",
  "slog",
+ "trace_event",
 ]
 
 [[package]]
@@ -10837,6 +10860,7 @@ dependencies = [
  "thiserror",
  "tikv_alloc",
  "tikv_util",
+ "trace_event",
 ]
 
 [[package]]

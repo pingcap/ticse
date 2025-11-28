@@ -674,6 +674,7 @@ impl TikvServer {
                 ),
             ),
             self.raw_engines.kv.clone(),
+            Some(self.region_info_accessor.clone()),
         );
         let store_meta = Arc::new(Mutex::new(store_meta));
         self.engines = Some(TikvEngines { store_meta, engine });
@@ -849,32 +850,6 @@ impl TikvServer {
         let cop_read_pool_handle = unified_read_pool.handle();
 
         let server_config = Arc::new(VersionTrack::new(self.config.server.clone()));
-
-        self.config
-            .raft_store
-            .validate(
-                self.config.coprocessor.region_split_size,
-                self.config.coprocessor.region_split_keys,
-                self.config.coprocessor.enable_region_bucket,
-                self.config.coprocessor.region_bucket_size,
-            )
-            .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        // Optimize Rfstore configurations.
-        {
-            let (kvdb_dir, kvdb_wal_dir) =
-                (self.raw_engines.kv.db_dir(), self.raw_engines.kv.wal_dir());
-            assert!(kvdb_dir.is_some() && kvdb_wal_dir.is_none());
-            let (rfdb_dir, rf_wal_dir) = (
-                self.raw_engines.raft.db_dir(),
-                self.raw_engines.raft.wal_dir(),
-            );
-            assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
-            self.config.raft_store.optimize_for(
-                rf_wal_dir.unwrap().to_str().unwrap(),
-                rfdb_dir.unwrap().to_str().unwrap(),
-                kvdb_dir.unwrap().to_str().unwrap(),
-            );
-        }
 
         let mut node = Node::new(
             self.system.take().unwrap(),
@@ -1283,6 +1258,10 @@ impl TikvServer {
 
     pub fn get_raft_engine(&self) -> rfengine::RfEngine {
         self.raw_engines.raft.clone()
+    }
+
+    pub fn get_raft_kv(&self) -> Option<RaftKv> {
+        self.engines.as_ref().map(|es| es.engine.clone())
     }
 
     pub fn get_store_id(&self) -> u64 {

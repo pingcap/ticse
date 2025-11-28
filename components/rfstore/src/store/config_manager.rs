@@ -25,6 +25,11 @@ impl RfstoreConfigManager {
             io_worker_sender,
         }
     }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn get_config(&self) -> Config {
+        self.config.value().clone()
+    }
 }
 
 impl ConfigManager for RfstoreConfigManager {
