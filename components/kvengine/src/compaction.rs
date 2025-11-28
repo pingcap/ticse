@@ -21,7 +21,7 @@ use futures::future::try_join_all;
 use http::StatusCode;
 use hyper::Client;
 use itertools::{Either, Itertools};
-use kvenginepb::{self as pb, ColumnarCreate};
+use kvenginepb::{self as pb, fts::TableIndexId, ColumnarCreate};
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::Message;
 use security::SecurityManager;
@@ -619,7 +619,7 @@ fn collect_fts_trim_overbound_tasks(
             let info = file.info();
             let (lower, upper) = (
                 InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_largest()),
+                InnerKey::from_inner_buf(info.get_biggest()),
             );
             let file_bound = DataBound::new(lower, upper, true);
             info!(
@@ -679,7 +679,7 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
             let info = file.info();
             let (lower, upper) = (
                 InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_largest()),
+                InnerKey::from_inner_buf(info.get_biggest()),
             );
             let bound = DataBound::new(lower, upper, true);
             if del_prefixes.cover_range(lower, upper) {
@@ -768,6 +768,8 @@ pub struct FtsAddIndexUpdate {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FtsCompactL0Update {
     build_options: FtsBuildOptions,
+    /// Active tracked indexes; LPs outside this set are dropped during merge.
+    tracked_indexes: Vec<(i64, i64)>,
 
     /// L0 file ids to compact
     l0_file_ids: Vec<u64>,
@@ -788,6 +790,14 @@ pub struct FtsCompactL2Update {
     build_options: FtsBuildOptions,
 }
 
+/// Request payload for removing obsolete L1/L2 files that no longer correspond
+/// to any tracked FTS index.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FtsCleanupUpdate {
+    l1_file_ids: Vec<u64>,
+    l2_file_ids: Vec<u64>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub enum CompactionType {
     #[default]
@@ -803,6 +813,7 @@ pub enum CompactionType {
     FtsAddIndex(FtsAddIndexUpdate),
     FtsCompactL0(FtsCompactL0Update),
     FtsCompactL2(FtsCompactL2Update),
+    FtsCleanup(FtsCleanupUpdate),
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
@@ -1014,6 +1025,13 @@ impl Engine {
             }
             Some(CompactionPriority::FtsAddIndex { new_indexes }) => {
                 self.trigger_fts_add_index(&shard, new_indexes).await
+            }
+            Some(CompactionPriority::FtsCleanup {
+                l1_file_ids,
+                l2_file_ids,
+            }) => {
+                self.trigger_fts_cleanup(&shard, l1_file_ids, l2_file_ids)
+                    .await
             }
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
@@ -2328,7 +2346,7 @@ impl Engine {
 
             // Mark all new indexes as tracked without creating actual FTS files
             for (table_id, index_id) in new_indexes {
-                let mut index_id_msg = pb::TableIndexId::new();
+                let mut index_id_msg = TableIndexId::new();
                 index_id_msg.set_table_id(table_id);
                 index_id_msg.set_index_id(index_id);
                 fts_update.mut_add_tracked_indexes().push(index_id_msg);
@@ -2397,11 +2415,11 @@ impl Engine {
 
         let tag = shard.tag();
 
-        let mut min_lp = levels.l0()[0].info().get_smallest_lp_key().to_vec();
-        let mut max_lp = levels.l0()[0].info().get_largest_lp_key().to_vec();
+        let mut min_lp = levels.l0()[0].props().get_smallest_lp_key().to_vec();
+        let mut max_lp = levels.l0()[0].props().get_largest_lp_key().to_vec();
         for l0_file in levels.l0() {
-            let l0_begin = l0_file.info().get_smallest_lp_key();
-            let l0_end = l0_file.info().get_largest_lp_key();
+            let l0_begin = l0_file.props().get_smallest_lp_key();
+            let l0_end = l0_file.props().get_largest_lp_key();
             if l0_begin < min_lp.as_slice() {
                 min_lp.clear();
                 min_lp.extend_from_slice(l0_begin);
@@ -2421,15 +2439,23 @@ impl Engine {
             if l1_file_ids.contains(&l1_file.id()) {
                 continue;
             }
-            let l1_begin = l1_file.info().get_smallest_lp_key();
-            let l1_end = l1_file.info().get_largest_lp_key();
+            let l1_begin = l1_file.props().get_smallest_lp_key();
+            let l1_end = l1_file.props().get_largest_lp_key();
             if ranges_overlap(&min_lp, &max_lp, l1_begin, l1_end) {
                 l1_file_ids.insert(l1_file.id());
             }
         }
 
+        let tracked_indexes: Vec<(i64, i64)> = levels
+            .iter_tracked_indexes()
+            .flat_map(|(table_id, indexes)| {
+                indexes.iter().map(move |index_id| (*table_id, *index_id))
+            })
+            .collect();
+
         let plan = FtsCompactL0Update {
             build_options: self.opts.fts_build_options,
+            tracked_indexes,
             l0_file_ids: levels.l0().iter().map(|file| file.id()).collect(),
             l1_file_ids: l1_file_ids.into_iter().collect(),
             l2_lp_keys: levels.l2().keys().cloned().collect(),
@@ -2456,6 +2482,7 @@ impl Engine {
             "lp_max" => ?hexhex::hex(max_lp),
             "l0_inputs" => ?plan.l0_file_ids,
             "l1_inputs" => ?plan.l1_file_ids,
+            "tracked_indexes" => plan.tracked_indexes.len(),
             "total_size" => total_size,
         );
 
@@ -2505,6 +2532,46 @@ impl Engine {
             "total_size" => total_size,
         );
 
+        Some(self.comp_client.compact(req).await)
+    }
+
+    pub(crate) async fn trigger_fts_cleanup(
+        &self,
+        shard: &Shard,
+        l1_file_ids: Vec<u64>,
+        l2_file_ids: Vec<u64>,
+    ) -> Option<Result<pb::ChangeSet>> {
+        if l1_file_ids.is_empty() && l2_file_ids.is_empty() {
+            return None;
+        }
+        let mut req = self.new_compact_request_with_shard(shard);
+        let data = shard.get_data();
+        let l1_set: HashSet<u64> = l1_file_ids.iter().copied().collect();
+        let l2_set: HashSet<u64> = l2_file_ids.iter().copied().collect();
+        let mut input_size: u64 = 0;
+        for file in data.fts_levels.l1() {
+            if l1_set.contains(&file.id()) {
+                input_size = input_size.saturating_add(file.file().size());
+            }
+        }
+        for files in data.fts_levels.l2().values() {
+            for file in files {
+                if l2_set.contains(&file.id()) {
+                    input_size = input_size.saturating_add(file.file().size());
+                }
+            }
+        }
+        req.input_size = input_size;
+        let plan = FtsCleanupUpdate {
+            l1_file_ids,
+            l2_file_ids,
+        };
+        info!(
+            "{} trigger FTS cleanup", shard.tag();
+            "l1_remove" => ?plan.l1_file_ids,
+            "l2_remove" => ?plan.l2_file_ids,
+        );
+        req.compaction_tp = CompactionType::FtsCleanup(plan);
         Some(self.comp_client.compact(req).await)
     }
 
@@ -3074,6 +3141,10 @@ pub(crate) enum CompactionPriority {
         lp_key: Vec<u8>,
         file_ids: Vec<u64>,
     },
+    FtsCleanup {
+        l1_file_ids: Vec<u64>,
+        l2_file_ids: Vec<u64>,
+    },
 }
 
 impl CompactionPriority {
@@ -3097,6 +3168,7 @@ impl CompactionPriority {
             CompactionPriority::FtsAddIndex { .. } => 2.2,
             CompactionPriority::FtsCompactL0 => 1.9,
             CompactionPriority::FtsCompactL2 { .. } => 1.8,
+            CompactionPriority::FtsCleanup { .. } => 1.7,
         }
     }
 
@@ -3120,6 +3192,7 @@ impl CompactionPriority {
             CompactionPriority::FtsAddIndex { .. } => 0,
             CompactionPriority::FtsCompactL0 => 0,
             CompactionPriority::FtsCompactL2 { .. } => 0,
+            CompactionPriority::FtsCleanup { .. } => 0,
         }
     }
 
@@ -3143,6 +3216,7 @@ impl CompactionPriority {
             CompactionPriority::FtsAddIndex { .. } => -1,
             CompactionPriority::FtsCompactL0 => -1,
             CompactionPriority::FtsCompactL2 { .. } => -1,
+            CompactionPriority::FtsCleanup { .. } => -1,
         }
     }
 }
@@ -3584,6 +3658,9 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         }
         CompactionType::FtsCompactL2(fts_l2_compact_req) => {
             cs.set_fts_update(fts_l2_compact(ctx, fts_l2_compact_req, &mut id_allocator).await?);
+        }
+        CompactionType::FtsCleanup(fts_cleanup_req) => {
+            cs.set_fts_update(fts_cleanup(ctx, fts_cleanup_req).await?);
         }
         CompactionType::Unknown => unreachable!(),
     }
@@ -6419,7 +6496,7 @@ async fn fts_add_index_update(
     // FtsAddIndex sets add_tracked_indexes with the new indexes being added
     let mut ret = pb::FtsUpdate::default();
     for info in &req.fts_indexes_to_add {
-        let mut index_id = pb::TableIndexId::new();
+        let mut index_id = TableIndexId::new();
         index_id.set_table_id(info.0);
         index_id.set_index_id(info.1);
         ret.mut_add_tracked_indexes().push(index_id);
@@ -6504,6 +6581,7 @@ async fn fts_l0_compact(
     }
 
     let existing_l2_lp_keys: HashSet<Vec<u8>> = req.l2_lp_keys.iter().cloned().collect();
+    let tracked_indexes: HashSet<(i64, i64)> = req.tracked_indexes.iter().copied().collect();
     let build_opts = &req.build_options;
     let merge_opt = PackedFileMergeOpt {
         max_pack_file_size: build_opts.l1_file_max_size.0,
@@ -6516,6 +6594,7 @@ async fn fts_l0_compact(
         merge_opt,
         ctx.req.safe_ts,
         &existing_l2_lp_keys,
+        &tracked_indexes,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
@@ -6621,6 +6700,19 @@ async fn fts_l2_compact(
     ret.mut_l2_add_files()
         .push(dedicated_summary_to_l2_info(file_id, summary));
 
+    Ok(ret)
+}
+
+async fn fts_cleanup(_ctx: &CompactionCtx, req: &FtsCleanupUpdate) -> Result<pb::FtsUpdate> {
+    let mut ret = pb::FtsUpdate::default();
+    if !req.l1_file_ids.is_empty() {
+        ret.mut_l1_remove_files()
+            .extend_from_slice(&req.l1_file_ids);
+    }
+    if !req.l2_file_ids.is_empty() {
+        ret.mut_l2_remove_files()
+            .extend_from_slice(&req.l2_file_ids);
+    }
     Ok(ret)
 }
 

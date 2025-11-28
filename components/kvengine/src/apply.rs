@@ -146,19 +146,18 @@ impl ChangeSet {
             fill_fts_l1(update.get_l1_add_files());
             fill_fts_l2(update.get_l2_add_files());
         }
-        // TODO (wenxuan): Handle FTS indexes for initial flush and snapshot.
-        // if change_set.has_initial_flush() {
-        //     let snap = change_set.get_initial_flush();
-        //     fill_fts_l0(snap.get_fts_l0_files());
-        //     fill_fts_l1(snap.get_fts_l1_files());
-        //     fill_fts_l2(snap.get_fts_l2_files());
-        // }
-        // if change_set.has_snapshot() {
-        //     let snap = change_set.get_snapshot();
-        //     fill_fts_l0(snap.get_fts_l0_files());
-        //     fill_fts_l1(snap.get_fts_l1_files());
-        //     fill_fts_l2(snap.get_fts_l2_files());
-        // }
+        if change_set.has_initial_flush() {
+            let snap = change_set.get_initial_flush();
+            fill_fts_l0(snap.get_fts_l0_files());
+            fill_fts_l1(snap.get_fts_l1_files());
+            fill_fts_l2(snap.get_fts_l2_files());
+        }
+        if change_set.has_snapshot() {
+            let snap = change_set.get_snapshot();
+            fill_fts_l0(snap.get_fts_l0_files());
+            fill_fts_l1(snap.get_fts_l1_files());
+            fill_fts_l2(snap.get_fts_l2_files());
+        }
 
         Self {
             change_set,
