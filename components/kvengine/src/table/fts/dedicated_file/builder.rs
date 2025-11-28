@@ -476,7 +476,7 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         }
         if !self.biggest_key.is_empty() {
             self.props
-                .set_largest_key(std::mem::take(&mut self.biggest_key));
+                .set_biggest_key(std::mem::take(&mut self.biggest_key));
         }
 
         self.footer.prop_offset = self.offset;

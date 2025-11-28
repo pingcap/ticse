@@ -707,7 +707,7 @@ impl<W: Write> PackedFileBuilder<W> {
         }
         if !self.biggest_key.is_empty() {
             self.props
-                .set_largest_key(std::mem::take(&mut self.biggest_key));
+                .set_biggest_key(std::mem::take(&mut self.biggest_key));
         }
 
         // Set table_ids for efficient has_table() lookups (sorted, deduplicated)

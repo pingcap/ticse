@@ -823,7 +823,7 @@ fn split_fts_levels(
             if fts_file_overlaps(
                 shard_bound,
                 file.info().get_smallest(),
-                file.info().get_largest(),
+                file.info().get_biggest(),
             ) {
                 new_levels.insert_l2_file(file.clone());
             }

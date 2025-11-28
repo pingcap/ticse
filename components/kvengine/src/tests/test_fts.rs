@@ -1753,7 +1753,7 @@ fn build_dedicated(
         level: 0,
         file_type: FileType::FtsDedicatedFile,
         smallest: Bytes::copy_from_slice(info.get_smallest()),
-        biggest: Bytes::copy_from_slice(info.get_largest()),
+        biggest: Bytes::copy_from_slice(info.get_biggest()),
         l0_size: 0,
         table_meta_off: info.get_meta_offset() as u32,
     };

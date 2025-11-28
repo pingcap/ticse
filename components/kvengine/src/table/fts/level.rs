@@ -88,7 +88,7 @@ impl BoundedDataSet for L2File {
     fn data_bound(&self) -> DataBound<'_> {
         DataBound::new(
             InnerKey::from_inner_buf(self.info().get_smallest()),
-            InnerKey::from_inner_buf(self.info().get_largest()),
+            InnerKey::from_inner_buf(self.info().get_biggest()),
             true,
         )
     }

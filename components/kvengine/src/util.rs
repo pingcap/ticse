@@ -196,7 +196,7 @@ pub fn packed_summary_to_l0_info(
         id: file_id,
         meta_offset: summary.meta_offset,
         smallest: props.take_smallest_key(),
-        biggest: props.take_largest_key(),
+        biggest: props.take_biggest_key(),
         snap_version,
 
         // We use explicit fields to avoid missing new fields in the future.
@@ -214,7 +214,7 @@ pub fn packed_summary_to_l1_info(
         id: file_id,
         meta_offset: summary.meta_offset,
         smallest: props.take_smallest_key(),
-        biggest: props.take_largest_key(),
+        biggest: props.take_biggest_key(),
 
         // We use explicit fields to avoid missing new fields in the future.
         unknown_fields: Default::default(),
@@ -231,7 +231,7 @@ pub fn dedicated_summary_to_l2_info(
         id: file_id,
         meta_offset: summary.meta_offset,
         smallest: props.take_smallest_key(),
-        largest: props.take_largest_key(),
+        biggest: props.take_biggest_key(),
 
         // We use explicit fields to avoid missing new fields in the future.
         unknown_fields: Default::default(),

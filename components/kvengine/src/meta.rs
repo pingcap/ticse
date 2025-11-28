@@ -1120,7 +1120,7 @@ impl ShardMeta {
                 .filter(|file| {
                     let file_bound = DataBound::new(
                         InnerKey::from_inner_buf(&file.smallest),
-                        InnerKey::from_inner_buf(&file.largest),
+                        InnerKey::from_inner_buf(&file.biggest),
                         true,
                     );
                     new_shard_bound.overlap_bound(file_bound)
@@ -1614,7 +1614,7 @@ impl ShardMeta {
         self.fts_l2_files.retain(|fts_l2_file| {
             let data_bound = DataBound::new(
                 InnerKey::from_inner_buf(&fts_l2_file.smallest),
-                InnerKey::from_inner_buf(&fts_l2_file.largest),
+                InnerKey::from_inner_buf(&fts_l2_file.biggest),
                 true,
             );
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
@@ -1704,7 +1704,7 @@ impl ShardMeta {
         self.fts_l2_files.retain(|fts_l2_file| {
             let data_bound = DataBound::new(
                 InnerKey::from_inner_buf(&fts_l2_file.smallest),
-                InnerKey::from_inner_buf(&fts_l2_file.largest),
+                InnerKey::from_inner_buf(&fts_l2_file.biggest),
                 true,
             );
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
@@ -1992,7 +1992,7 @@ impl FileMeta {
             0,
             FileType::FtsDedicatedFile,
             fts_file.get_smallest(),
-            fts_file.get_largest(),
+            fts_file.get_biggest(),
             0,
             fts_file.get_meta_offset(),
         )
@@ -2757,7 +2757,7 @@ mod tests {
             target.fts_l2_files.iter().all(|info| {
                 let data_bound = DataBound::new(
                     InnerKey::from_inner_buf(&info.smallest),
-                    InnerKey::from_inner_buf(&info.largest),
+                    InnerKey::from_inner_buf(&info.biggest),
                     true,
                 );
                 let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
@@ -2961,7 +2961,7 @@ mod tests {
             left.fts_l2_files.iter().all(|info| {
                 let data_bound = DataBound::new(
                     InnerKey::from_inner_buf(&info.smallest),
-                    InnerKey::from_inner_buf(&info.largest),
+                    InnerKey::from_inner_buf(&info.biggest),
                     true,
                 );
                 let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
@@ -2973,7 +2973,7 @@ mod tests {
             right.fts_l2_files.iter().all(|info| {
                 let data_bound = DataBound::new(
                     InnerKey::from_inner_buf(&info.smallest),
-                    InnerKey::from_inner_buf(&info.largest),
+                    InnerKey::from_inner_buf(&info.biggest),
                     true,
                 );
                 let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
@@ -3006,13 +3006,13 @@ mod tests {
         id: u64,
         table_id: i64,
         smallest_handle: i64,
-        largest_handle: i64,
+        biggest_handle: i64,
         snap_version: u64,
     ) -> kvenginepb::FtsL0Info {
         let mut info = kvenginepb::FtsL0Info::new();
         info.set_id(id);
         info.set_smallest(encode_row_key(table_id, smallest_handle));
-        info.set_biggest(encode_row_key(table_id, largest_handle));
+        info.set_biggest(encode_row_key(table_id, biggest_handle));
         info.set_snap_version(snap_version);
         info
     }
@@ -3021,12 +3021,12 @@ mod tests {
         id: u64,
         table_id: i64,
         smallest_handle: i64,
-        largest_handle: i64,
+        biggest_handle: i64,
     ) -> kvenginepb::FtsL1Info {
         let mut info = kvenginepb::FtsL1Info::new();
         info.set_id(id);
         info.set_smallest(encode_row_key(table_id, smallest_handle));
-        info.set_biggest(encode_row_key(table_id, largest_handle));
+        info.set_biggest(encode_row_key(table_id, biggest_handle));
         info
     }
 
@@ -3034,12 +3034,12 @@ mod tests {
         id: u64,
         table_id: i64,
         smallest_handle: i64,
-        largest_handle: i64,
+        biggest_handle: i64,
     ) -> kvenginepb::FtsL2Info {
         let mut info = kvenginepb::FtsL2Info::new();
         info.set_id(id);
         info.set_smallest(encode_row_key(table_id, smallest_handle));
-        info.set_largest(encode_row_key(table_id, largest_handle));
+        info.set_biggest(encode_row_key(table_id, biggest_handle));
         info
     }
 

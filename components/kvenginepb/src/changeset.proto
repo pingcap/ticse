@@ -307,18 +307,21 @@ message FtsL2Info {
 
   // Row key range covered by this file.
   bytes smallest = 3;
-  bytes largest = 4;
+  bytes biggest = 4;
 }
 
 message FtsUpdate {
-  uint64 set_snap_version = 1;                       // Optional watermark update
-  repeated TableIndexId add_tracked_indexes = 2;     // Addition - add new indexes to existing configuration
-  repeated FtsL0Info l0_add_files = 3;               // Addition - add new FTS L0 files
-  repeated uint64 l0_remove_files = 4;               // Removal - remove old FTS L0 files
-  repeated FtsL1Info l1_add_files = 5;               // Addition - add new FTS L1 files
-  repeated uint64 l1_remove_files = 6;               // Removal - remove old FTS L1 files
-  repeated FtsL2Info l2_add_files = 7;               // Addition - add new FTS L2 dedicated files
-  repeated uint64 l2_remove_files = 8;               // Removal - remove old FTS L2 dedicated files
+  uint64 set_snap_version = 1; // Optional watermark update
+  repeated TableIndexId add_tracked_indexes =
+      2; // Addition - add new indexes to existing configuration
+  repeated FtsL0Info l0_add_files = 3; // Addition - add new FTS L0 files
+  repeated uint64 l0_remove_files = 4; // Removal - remove old FTS L0 files
+  repeated FtsL1Info l1_add_files = 5; // Addition - add new FTS L1 files
+  repeated uint64 l1_remove_files = 6; // Removal - remove old FTS L1 files
+  repeated FtsL2Info l2_add_files =
+      7; // Addition - add new FTS L2 dedicated files
+  repeated uint64 l2_remove_files =
+      8; // Removal - remove old FTS L2 dedicated files
 }
 
 message ClearColumnar { uint64 restore_version = 1; }
