@@ -69,6 +69,7 @@ use crate::{
         Error::{MetaNotFound, RetryLimitExceeded},
         Result,
     },
+    limiter::ThroughputLimiter,
     lock::LockResolver,
     restore::RestoreConfig,
     step,
@@ -148,6 +149,7 @@ pub fn restore_keyspace_with_cfg(
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
@@ -193,6 +195,7 @@ pub fn restore_keyspace_with_cfg(
         truncate_ts,
         reporter,
         object_cache,
+        limiter,
     )
 }
 
@@ -208,6 +211,7 @@ pub fn restore_keyspace(
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
@@ -419,6 +423,7 @@ pub fn restore_keyspace(
             &mut success_ranges,
             config.timeout_restore_snapshot.0,
             &mut bo,
+            &limiter,
         )?;
         restore_bytes += ret.restore_bytes;
         step!(
@@ -2734,6 +2739,7 @@ fn restore_snapshots(
     success_ranges: &mut MergeRanges,
     timeout: Duration,
     bo: &mut Backoff,
+    limiter: &Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredSnapshots> {
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
@@ -2741,7 +2747,9 @@ fn restore_snapshots(
         let shard_id = snap.shard_id;
         let start = snap.get_restore_shard().get_outer_start().to_vec();
         let end = snap.get_restore_shard().get_outer_end().to_vec();
-        let task = async move { request_restore_snapshot(pd_client, &snap, timeout).await };
+        let limiter = limiter.clone();
+        let task =
+            async move { request_restore_snapshot(pd_client, &snap, timeout, limiter).await };
         handles.push((shard_id, runtime.spawn(task), start, end));
     }
 
@@ -2797,8 +2805,11 @@ async fn request_restore_snapshot(
     pd_client: Arc<dyn PdClient>,
     cs: &pb::ChangeSet,
     timeout: Duration,
+    limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoreShardResponse> {
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
+    let security_mgr = pd_client.get_security_mgr();
+    let client = security_mgr.http_client(hyper::Client::builder())?;
     let mut last_err = None;
     let mut retry_cnt = 0;
     let start_time = Instant::now();
@@ -2827,13 +2838,31 @@ async fn request_restore_snapshot(
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
         let tag = ShardTag::new(store.get_id(), IdVer::new(cs.shard_id, cs.shard_ver));
 
-        let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
         let req = Request::post(uri)
             .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
             .body(Body::from(post_data.clone()))
             .unwrap();
-        match send_request_to_store(req, &store, security_mgr.as_ref(), timeout / 2).await {
+
+        let snapshot_size = if let Some(limiter) = limiter.as_ref() {
+            match limiter.consume_snapshot(cs, &region).await {
+                Ok(size) => size,
+                Err(err) => {
+                    let err_msg = format!(
+                        "{} request_restore_snapshot #{retry_cnt}: limiter consume error: {:?}, region: {:?}",
+                        tag, err, region
+                    );
+                    warn!("{}", err_msg);
+                    last_err = Some(Err(box_err!(err_msg)));
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue 'retry;
+                }
+            }
+        } else {
+            0
+        };
+
+        match send_request_to_store(req, &store, &client, timeout / 2).await {
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);
@@ -2857,6 +2886,9 @@ async fn request_restore_snapshot(
                 } else {
                     Duration::from_millis(500)
                 };
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.unconsume(snapshot_size);
+                }
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
                 continue 'retry;
@@ -2868,6 +2900,9 @@ async fn request_restore_snapshot(
                 );
                 warn!("{}", err_msg);
                 last_err = Some(Err(box_err!(err_msg)));
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.unconsume(snapshot_size);
+                }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
             }

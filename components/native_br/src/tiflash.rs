@@ -9,7 +9,7 @@ use kvproto::metapb::Store;
 use pd_client::{pd_control::PdControl, util::get_tiflash_storage_stores, PdClient};
 use security::SecurityManager;
 use slog_global::{error, info};
-use tikv_util::{box_err, retry::sleep_async, time::Instant};
+use tikv_util::{box_err, retry::sleep_async, time::Instant, Either};
 
 use crate::{
     common::send_request_to_store_with_retry,
@@ -38,8 +38,13 @@ async fn get_tiflash_keyspace_status(
         &store.status_address, keyspace_id
     ))?;
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
-    match send_request_to_store_with_retry(req, &store, security_mgr, GET_TIFLASH_STATUS_TIMEOUT)
-        .await
+    match send_request_to_store_with_retry(
+        req,
+        &store,
+        Either::Left(security_mgr),
+        GET_TIFLASH_STATUS_TIMEOUT,
+    )
+    .await
     {
         Ok(resp) => Ok(serde_json::from_slice(&resp).unwrap()),
         Err(e) => Err(box_err!(

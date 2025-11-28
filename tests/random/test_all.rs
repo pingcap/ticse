@@ -170,6 +170,7 @@ fn test_random_all() {
         ..Default::default()
     };
     let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
             cluster.get_pd_client(),
@@ -179,6 +180,7 @@ fn test_random_all() {
             &s3fs,
             switches.enable_oss_chaos,
             object_cache.clone(),
+            limiter.clone(),
             TIMEOUT,
         ));
     }
