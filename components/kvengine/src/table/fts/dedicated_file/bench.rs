@@ -18,7 +18,7 @@ mod benches {
     const HANDLE_COUNT: usize = 10000;
     const TABLE_ID: i64 = 6;
     const INDEX_ID: i64 = 1;
-    const RANK_STRIDE_LINEAR: u32 = 0;
+    const RANK_STRIDE_BINARY: u32 = 0;
     const RANK_STRIDE_RANKED: u32 = 20;
     const HANDLE_BLOCK_SIZE_BYTES: usize = 1;
 
@@ -121,8 +121,8 @@ mod benches {
     }
 
     #[bench]
-    fn bench_get_handle_linear(b: &mut Bencher) {
-        let mut ctx = BenchContext::new(RANK_STRIDE_LINEAR);
+    fn bench_get_handle_binary(b: &mut Bencher) {
+        let mut ctx = BenchContext::new(RANK_STRIDE_BINARY);
         let indices = get_indices();
         ctx.bench_get_handle(&indices, b);
     }
@@ -136,7 +136,7 @@ mod benches {
 
     #[bench]
     fn bench_get_handle_directly(b: &mut Bencher) {
-        let ctx = BenchContext::new(RANK_STRIDE_LINEAR);
+        let ctx = BenchContext::new(RANK_STRIDE_BINARY);
         let handle_block = ctx
             .runtime
             .block_on(ctx.dedicated_file.access_hblock(0))
@@ -161,8 +161,8 @@ mod benches {
     }
 
     #[bench]
-    fn bench_locate_handle_position_linear(b: &mut Bencher) {
-        let mut ctx = BenchContext::new(RANK_STRIDE_LINEAR);
+    fn bench_locate_handle_position_binary(b: &mut Bencher) {
+        let mut ctx = BenchContext::new(RANK_STRIDE_BINARY);
         let indices = get_indices();
         bench_locate_with_ctx(&mut ctx, &indices, b);
     }

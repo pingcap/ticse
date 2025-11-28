@@ -253,6 +253,7 @@ struct DedicatedFileCore<Info, Pk> {
     hblock_checked: RwLock<Vec<bool>>, // AtomicBool would be better
 
     hblock_accessor_cache: HBlockCache,
+    handle_prefix_sum: RwLock<Option<Arc<Vec<usize>>>>,
 
     // Tantivy index cache - Caches initialized tantivy Index.
     // tantivy_index_cache: OnceCell<tantivy::Index>,
@@ -516,6 +517,7 @@ impl<Info> EDedicatedFile<Info> {
                     footer,
                     hblock_checked: RwLock::new(vec![]),
                     hblock_accessor_cache: hblock_cache,
+                    handle_prefix_sum: RwLock::new(None),
                     additional_info,
 
                     _marker: std::marker::PhantomData,
@@ -532,6 +534,7 @@ impl<Info> EDedicatedFile<Info> {
                     footer,
                     hblock_checked: RwLock::new(vec![]),
                     hblock_accessor_cache: hblock_cache,
+                    handle_prefix_sum: RwLock::new(None),
                     additional_info,
 
                     _marker: std::marker::PhantomData,
@@ -869,7 +872,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         if let Some(pos) = self.locate_with_rank(idx, &iblock)? {
             return Ok(pos);
         }
-        Self::locate_linear(idx, &iblock)
+        self.locate_with_prefix(idx, &iblock)
     }
 
     fn locate_with_rank(
@@ -922,18 +925,81 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         Ok(Some((block_idx, local_idx)))
     }
 
-    fn locate_linear(idx: usize, iblock: &ftspb::DedFileIBlock) -> Result<(usize, usize)> {
-        let mut remaining = idx;
-        for (block_idx, count) in iblock.get_hblock_handle_num().iter().enumerate() {
-            let block_count = *count as usize;
-            if remaining < block_count {
-                return Ok((block_idx, remaining));
-            }
-            remaining = remaining
-                .checked_sub(block_count)
-                .ok_or_else(|| anyhow!("handle index underflow"))?;
+    fn locate_with_prefix(
+        &self,
+        idx: usize,
+        iblock: &ftspb::DedFileIBlock,
+    ) -> Result<(usize, usize)> {
+        let prefix = self.get_or_build_handle_prefix_sum(iblock)?;
+        if prefix.len() <= 1 {
+            bail!("iblock does not contain any handle blocks");
         }
-        bail!("handle index {} out of range", idx);
+        let partition_point = prefix.partition_point(|&sum| sum <= idx);
+        if partition_point == 0 || partition_point >= prefix.len() {
+            bail!("handle index {} out of range", idx);
+        }
+        let block_idx = partition_point - 1;
+        if block_idx >= iblock.hblock_handle_num.len() {
+            bail!(
+                "handle index {} mapped to invalid block {}, total blocks {}",
+                idx,
+                block_idx,
+                iblock.hblock_handle_num.len()
+            );
+        }
+        let block_start = prefix[block_idx];
+        let local_idx = idx
+            .checked_sub(block_start)
+            .ok_or_else(|| anyhow!("handle index underflow"))?;
+        if local_idx >= iblock.hblock_handle_num[block_idx] as usize {
+            bail!(
+                "handle index {} mapped to invalid local index {} in block {}",
+                idx,
+                local_idx,
+                block_idx
+            );
+        }
+        Ok((block_idx, local_idx))
+    }
+
+    fn get_or_build_handle_prefix_sum(
+        &self,
+        iblock: &ftspb::DedFileIBlock,
+    ) -> Result<Arc<Vec<usize>>> {
+        {
+            let cache = self.0.handle_prefix_sum.read().unwrap();
+            if let Some(prefix) = cache.as_ref() {
+                return Ok(prefix.clone());
+            }
+        }
+
+        let mut cache = self.0.handle_prefix_sum.write().unwrap();
+        if let Some(prefix) = cache.as_ref() {
+            return Ok(prefix.clone());
+        }
+
+        let computed = Self::build_handle_prefix_sum(iblock)?;
+        let computed = Arc::new(computed);
+        *cache = Some(computed.clone());
+        Ok(computed)
+    }
+
+    fn build_handle_prefix_sum(iblock: &ftspb::DedFileIBlock) -> Result<Vec<usize>> {
+        let handle_counts = iblock.get_hblock_handle_num();
+        if handle_counts.is_empty() {
+            bail!("iblock has no handle count entries");
+        }
+        let mut prefix = Vec::with_capacity(handle_counts.len() + 1);
+        prefix.push(0);
+        let mut total = 0usize;
+        for (block_idx, count) in handle_counts.iter().enumerate() {
+            let block_count = *count as usize;
+            total = total
+                .checked_add(block_count)
+                .ok_or_else(|| anyhow!("handle count overflow at block {}", block_idx))?;
+            prefix.push(total);
+        }
+        Ok(prefix)
     }
 }
 
