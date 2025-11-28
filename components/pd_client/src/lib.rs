@@ -541,6 +541,10 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    fn update_gc_safe_point(&self, _safepoint: TimeStamp) -> PdFuture<()> {
+        unimplemented!();
+    }
+
     /// Gets store state if it is not a tombstone store asynchronously.
     fn get_store_stats_async(&self, _store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         unimplemented!();
@@ -761,6 +765,19 @@ pub fn take_peer_address(store: &mut metapb::Store) -> String {
     } else {
         store.take_address()
     }
+}
+
+fn check_update_gc_safe_point_resp(
+    resp: &pdpb::UpdateGcSafePointResponse,
+    requested_safepoint: u64,
+) -> Result<()> {
+    if resp.new_safe_point > requested_safepoint {
+        return Err(Error::StaleGcSafePoint {
+            requested: requested_safepoint.into(),
+            current: resp.new_safe_point.into(),
+        });
+    }
+    Ok(())
 }
 
 fn check_update_service_safe_point_resp(
