@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use kvenginepb::{FtsL0Info, FtsL1Info, FtsL2Info};
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
+use crate::table::{BoundedDataSet, DataBound, InnerKey};
 
 /// The in-memory representation of a single FTS L0 file.
 /// It is a light wrapper over PackedFile with some additional L0 metadata which
@@ -27,6 +28,16 @@ impl std::ops::Deref for L0File {
     }
 }
 
+impl BoundedDataSet for L0File {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.info().get_smallest()),
+            InnerKey::from_inner_buf(self.info().get_biggest()),
+            true,
+        )
+    }
+}
+
 /// The in-memory representation of a single FTS L1 packed file.
 #[derive(Clone, Debug)]
 pub struct L1File(PackedFile<FtsL1Info>);
@@ -45,6 +56,16 @@ impl std::ops::Deref for L1File {
     }
 }
 
+impl BoundedDataSet for L1File {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.info().get_smallest()),
+            InnerKey::from_inner_buf(self.info().get_biggest()),
+            true,
+        )
+    }
+}
+
 /// The in-memory representation of a single FTS L2 dedicated file.
 #[derive(Clone, Debug)]
 pub struct L2File(EDedicatedFile<FtsL2Info>);
@@ -60,6 +81,16 @@ impl std::ops::Deref for L2File {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+impl BoundedDataSet for L2File {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.info().get_smallest()),
+            InnerKey::from_inner_buf(self.info().get_biggest()),
+            true,
+        )
     }
 }
 

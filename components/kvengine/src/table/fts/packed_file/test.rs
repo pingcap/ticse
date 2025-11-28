@@ -628,7 +628,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     // - Largest should be encode_row_key(300, 20) (last table, largest PK in that
     //   table)
     assert_eq!(props.get_smallest_key(), &key_100_5);
-    assert_eq!(props.get_largest_key(), &key_300_20);
+    assert_eq!(props.get_biggest_key(), &key_300_20);
 
     // Verify table_id can be read from each LP
     let lp1 = packed_file.get_logical_partition(&lp1).await?.unwrap();

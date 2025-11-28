@@ -619,7 +619,7 @@ fn collect_fts_trim_overbound_tasks(
             let info = file.info();
             let (lower, upper) = (
                 InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_largest()),
+                InnerKey::from_inner_buf(info.get_biggest()),
             );
             let file_bound = DataBound::new(lower, upper, true);
             info!(
@@ -679,7 +679,7 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
             let info = file.info();
             let (lower, upper) = (
                 InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_largest()),
+                InnerKey::from_inner_buf(info.get_biggest()),
             );
             let bound = DataBound::new(lower, upper, true);
             if del_prefixes.cover_range(lower, upper) {
