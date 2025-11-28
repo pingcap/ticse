@@ -1384,15 +1384,14 @@ def ThreadCPU() -> RowPanel:
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"background.*"'],
                         ),
-                        legend_format="background",
+                        legend_format="{{instance}}-background",
                     ),
                     target(
                         expr=expr_sum_rate(
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"txn_chunk_worker.*"'],
                         ),
-                        additional_groupby=True,
-                        legend_format="txn_chunk",
+                        legend_format="{{instance}}-txn_chunk",
                     ),
                 ],
             ),
