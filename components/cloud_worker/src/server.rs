@@ -30,6 +30,7 @@ use protobuf::Message;
 use replication_worker::ReplicationScheduler;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
+use tidb_query_common::storage::StubAccessor;
 use tikv::{
     coprocessor::{
         remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM,
@@ -516,6 +517,8 @@ async fn handle_remote_coprocessor_internal(
         ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
         snap,
+        // Currently not support
+        StubAccessor::none(),
     )
     .await;
     drop(mem_limiter_guard);
