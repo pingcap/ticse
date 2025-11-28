@@ -1352,6 +1352,8 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
+        let mut dfs_measure = None;
+
         // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
         // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
         // marking current TiKV node in normal state.
@@ -1359,14 +1361,16 @@ impl PdRunner {
             // Update the timestap for reporting heratbeat.
             self.store_stat.last_report_ts = UnixSecs::now();
 
-            let measure = store_info.rf_engine.take_dfs_stats();
+            let dfs_meter = store_info.rf_engine.dfs_stats().clone();
+            let measure = dfs_meter.measure();
             let mut rf_dfs_stat = DfsStatItem::default();
             let scope = rf_dfs_stat.mut_scope();
             scope.set_component("rfengine".to_owned());
             scope.set_is_global(true);
-            rf_dfs_stat.set_write_requests(measure.requests);
+            rf_dfs_stat.set_write_requests(measure.request_count);
             rf_dfs_stat.set_written_bytes(measure.uploaded_bytes);
             stats.mut_dfs().push(rf_dfs_stat);
+            dfs_measure = Some(measure);
         }
 
         // Set slow score for this node.
@@ -1386,6 +1390,10 @@ impl PdRunner {
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
+                    if let Some(dfs_measure) = dfs_measure {
+                        dfs_measure.acknowledge();
+                    }
+
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
                     if GLOBAL_SERVER_READINESS
