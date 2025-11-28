@@ -2846,7 +2846,7 @@ async fn request_restore_snapshot(
 
         let snapshot_size = if let Some(limiter) = limiter.as_ref() {
             match limiter.consume_snapshot(cs, &region).await {
-                Ok(size) => size,
+                Ok(snapshot_size) => snapshot_size,
                 Err(err) => {
                     let err_msg = format!(
                         "{} request_restore_snapshot #{retry_cnt}: limiter consume error: {:?}, region: {:?}",
