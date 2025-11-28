@@ -39,13 +39,14 @@ use tikv_util::{
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
-    trace, warn,
+    trace, txn_debug, warn,
     worker::Scheduler,
 };
+use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{RequestInspector, SchemaTask, WorkerType};
+use super::{CustomRaftLog, RequestInspector, SchemaTask, WorkerType};
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
@@ -247,7 +248,7 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    self.propose_raft_command(cmd.request, cmd.callback, None);
+                    self.propose_raft_command(cmd.request, cmd.trace_ctx, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ApplyResult(res) => {
@@ -389,7 +390,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.region().get_region_epoch().clone(),
             self.fsm.peer.peer.clone(),
         );
-        self.propose_raft_command(msg, cb, None);
+        self.propose_raft_command(msg, TraceContext::default(), cb, None);
     }
 
     fn on_capture_change(
@@ -422,6 +423,7 @@ impl<'a> PeerMsgHandler<'a> {
         let raft_router = self.ctx.global.router.clone();
         self.propose_raft_command(
             msg,
+            TraceContext::default(),
             Callback::read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
@@ -1227,6 +1229,7 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn propose_raft_command(
         &mut self,
         msg: RaftCmdRequest,
+        trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
@@ -1235,6 +1238,26 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+
+        if let Callback::Write { .. } = &cb {
+            let tag = self.peer.tag();
+            let peer_id = self.fsm.peer_id();
+
+            txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
+                "PeerMsgHandler::propose_raft_command called";
+                "tag" => tag,
+                "peer_id" => peer_id,
+                "custom_req" => msg.custom_request
+                    .as_ref()
+                    .and_then(|r| {
+                        if r.data.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}", CustomRaftLog::new_from_data(&r.data)))
+                        }
+                    }).unwrap_or_default()
+            );
+        }
 
         // Waterfall metrics: record when this raft command finishes waiting and is
         // ready to be proposed.
@@ -1246,6 +1269,7 @@ impl<'a> PeerMsgHandler<'a> {
                 });
             }
         }
+
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);
@@ -1277,7 +1301,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if !msg.get_requests().is_empty() && msg.get_requests()[0].has_ingest_sst() {
-            self.propose_ingest_sst(msg, cb);
+            self.propose_ingest_sst(msg, trace_ctx.clone(), cb);
             return;
         }
 
@@ -1290,13 +1314,13 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, cb, msg, resp);
+        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
     }
 
-    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, cb: Callback) {
+    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, trace_ctx: TraceContext, cb: Callback) {
         // This is a ingest sst request, we need to redirect to worker thread and
         // convert it to cloud engine format.
         let importer = self.ctx.global.importer.clone();
@@ -1316,7 +1340,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut custom_builder = CustomBuilder::new();
                     custom_builder.set_change_set(&cs);
                     cmd.set_custom_request(custom_builder.build());
-                    router.send_command(cmd, cb);
+                    router.send_command(cmd, trace_ctx, cb);
                 }
                 Err(e) => {
                     cb.invoke_with_response(new_error(e));
@@ -1756,7 +1780,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_manual_major_compact(
@@ -1785,7 +1809,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn on_force_switch_mem_table(&mut self, current_size: u64, callback: Callback) {
@@ -1798,7 +1822,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut builder = CustomBuilder::new();
         builder.set_switch_mem_table(current_size);
         req.set_custom_request(builder.build());
-        self.propose_raft_command(req, callback, None);
+        self.propose_raft_command(req, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
@@ -2064,7 +2088,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     /// Handle ingest that would go to L0 by triggering manual major compaction.
@@ -2142,6 +2166,7 @@ impl<'a> PeerMsgHandler<'a> {
         let tag = self.peer.tag();
         self.propose_raft_command(
             cmd,
+            TraceContext::default(),
             Callback::write(Box::new(move |resp| {
                 if resp.response.get_header().has_error() {
                     warn!(
@@ -2191,7 +2216,7 @@ impl<'a> PeerMsgHandler<'a> {
                 );
             }
         }));
-        self.propose_raft_command(cmd, cb, None);
+        self.propose_raft_command(cmd, TraceContext::default(), cb, None);
     }
 
     fn on_trigger_refresh_shard_states(&mut self) {
@@ -2247,7 +2272,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command(req, propose_cb, None);
+        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
@@ -2895,7 +2920,11 @@ impl<'a> PeerMsgHandler<'a> {
         // proposal forwarding.
         self.ctx.global.router.send(
             target_id,
-            PeerMsg::RaftCommand(RaftCommand::new(request, Callback::None)),
+            PeerMsg::RaftCommand(RaftCommand::new(
+                request,
+                TraceContext::default(),
+                Callback::None,
+            )),
         );
         Ok(())
     }
@@ -2914,7 +2943,7 @@ impl<'a> PeerMsgHandler<'a> {
             request.set_admin_request(admin);
             request
         };
-        self.propose_raft_command(req, Callback::None, None);
+        self.propose_raft_command(req, TraceContext::default(), Callback::None, None);
     }
 
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
@@ -3057,7 +3086,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn check_gc_tombstones(&self) {
