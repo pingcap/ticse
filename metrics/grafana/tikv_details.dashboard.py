@@ -1353,7 +1353,6 @@ def ThreadCPU() -> RowPanel:
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"sched_.*"'],
                         ),
-                        additional_groupby=True,
                     ),
                 ],
                 thresholds=[GraphThreshold(value=7.2)],
@@ -1368,7 +1367,6 @@ def ThreadCPU() -> RowPanel:
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"unified_read_po.*"'],
                         ),
-                        additional_groupby=True,
                     ),
                 ],
                 thresholds=[GraphThreshold(value=7.2)],
@@ -1386,7 +1384,6 @@ def ThreadCPU() -> RowPanel:
                             "tikv_thread_cpu_seconds_total",
                             label_selectors=['name=~"background.*"'],
                         ),
-                        additional_groupby=True,
                         legend_format="background",
                     ),
                     target(
