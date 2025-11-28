@@ -13,7 +13,9 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
-use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
+use kvenginepb::{
+    fts::TableIndexId, get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex,
+};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
 use slog_global::*;
@@ -1327,7 +1329,7 @@ impl ShardMeta {
             self.fts_indexes
                 .iter()
                 .map(|&(t, i)| {
-                    let mut tbl_idx_id = pb::TableIndexId::new();
+                    let mut tbl_idx_id = TableIndexId::new();
                     tbl_idx_id.set_table_id(t);
                     tbl_idx_id.set_index_id(i);
                     tbl_idx_id
@@ -1610,9 +1612,15 @@ impl ShardMeta {
                 .any(|&id| id >= min_table_id && id <= max_table_id)
         });
         self.fts_l2_files.retain(|fts_l2_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l2_file.smallest),
+                InnerKey::from_inner_buf(&fts_l2_file.largest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
             columnar_table_ids
                 .iter()
-                .any(|&id| id == fts_l2_file.get_table_id())
+                .any(|&id| id >= min_table_id && id <= max_table_id)
         });
     }
 
@@ -1693,8 +1701,17 @@ impl ShardMeta {
                 .iter()
                 .any(|&id| id >= min_table_id && id <= max_table_id)
         });
-        self.fts_l2_files
-            .retain(|fts_l2_file| columnar_table_ids.contains(&fts_l2_file.get_table_id()));
+        self.fts_l2_files.retain(|fts_l2_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l2_file.smallest),
+                InnerKey::from_inner_buf(&fts_l2_file.largest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
     }
 
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
@@ -2162,7 +2179,6 @@ mod tests {
     use tidb_query_datatype::codec::table::encode_row_key;
 
     use super::*;
-    use crate::table::fts::lp_key;
 
     #[test]
     fn test_ingest_level() {
@@ -2690,7 +2706,7 @@ mod tests {
             .push(new_fts_l1_info(8100, table_id, 0, 40));
         target
             .fts_l2_files
-            .push(new_fts_l2_info(8200, table_id, 1, 0, 40));
+            .push(new_fts_l2_info(8200, table_id, 0, 40));
 
         let mut source = new_shard_meta_for_range(keyspace_id, table_id, 50, 100, 30);
         source.fts_l0_snap_version = 9;
@@ -2705,10 +2721,10 @@ mod tests {
             .push(new_fts_l1_info(8400, table_id, 60, 95));
         source
             .fts_l2_files
-            .push(new_fts_l2_info(8500, table_id, 1, 60, 95));
+            .push(new_fts_l2_info(8500, table_id, 60, 95));
         source
             .fts_l2_files
-            .push(new_fts_l2_info(8600, table_id + 1, 1, 60, 95));
+            .push(new_fts_l2_info(8600, table_id + 1, 60, 95));
 
         target.commit_merge(&source, 500);
 
@@ -2738,10 +2754,15 @@ mod tests {
             "merged shard should include new L2 file"
         );
         assert!(
-            target
-                .fts_l2_files
-                .iter()
-                .all(|info| info.get_table_id() == table_id),
+            target.fts_l2_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.largest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
             "L2 files belonging to other tables should be removed"
         );
         assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
@@ -2790,13 +2811,13 @@ mod tests {
         let other_l2_id = 9202;
         parent
             .fts_l2_files
-            .push(new_fts_l2_info(left_l2_id, table_id, 1, 0, 40));
+            .push(new_fts_l2_info(left_l2_id, table_id, 0, 40));
         parent
             .fts_l2_files
-            .push(new_fts_l2_info(right_l2_id, table_id, 1, 60, 95));
+            .push(new_fts_l2_info(right_l2_id, table_id, 60, 95));
         parent
             .fts_l2_files
-            .push(new_fts_l2_info(other_l2_id, table_id + 1, 1, 0, 40));
+            .push(new_fts_l2_info(other_l2_id, table_id + 1, 0, 40));
 
         let split_key = outer_row_key(keyspace_id, table_id, 50);
         let mut split = kvenginepb::Split::new();
@@ -2937,16 +2958,27 @@ mod tests {
             "right shard should drop non-overlapping L2 file"
         );
         assert!(
-            left.fts_l2_files
-                .iter()
-                .all(|info| info.get_table_id() == table_id),
+            left.fts_l2_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.largest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
             "left shard should only keep files from target table"
         );
         assert!(
-            right
-                .fts_l2_files
-                .iter()
-                .all(|info| info.get_table_id() == table_id),
+            right.fts_l2_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.largest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
             "right shard should only keep files from target table"
         );
     }
@@ -3001,15 +3033,11 @@ mod tests {
     fn new_fts_l2_info(
         id: u64,
         table_id: i64,
-        index_id: i64,
         smallest_handle: i64,
         largest_handle: i64,
     ) -> kvenginepb::FtsL2Info {
         let mut info = kvenginepb::FtsL2Info::new();
         info.set_id(id);
-        info.set_lp_key(lp_key(table_id, index_id).to_vec());
-        info.set_table_id(table_id);
-        info.set_is_int_handle(true);
         info.set_smallest(encode_row_key(table_id, smallest_handle));
         info.set_largest(encode_row_key(table_id, largest_handle));
         info

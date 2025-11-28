@@ -59,6 +59,12 @@ message PackedFilePropBlock {
   uint64 pk_total = 9;
   // Number of unique primary keys present in this file
   uint64 pk_live_unique = 10;
+
+  // Lexicographically smallest (table_id, index_id) pair covered by this file.
+  TableIndexId smallest_table_index = 11;
+  // Lexicographically largest (table_id, index_id) pair covered by this file.
+  TableIndexId largest_table_index = 12;
+
 }
 
 // Properties for a single logical partition entry within a PackedFile
@@ -71,6 +77,11 @@ message PackedFileLpProps {
   int64 table_id = 3;
   // Index ID that this logical partition belongs to
   int64 index_id = 4;
+}
+
+message TableIndexId {
+  int64 table_id = 1;
+  int64 index_id = 2;
 }
 // ----------------- PackedFile -----------------
 

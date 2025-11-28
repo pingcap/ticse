@@ -323,7 +323,7 @@ impl Engine {
                                 index_ids
                                     .iter()
                                     .map(|index_id| {
-                                        let mut tbl_idx_id = pb::TableIndexId::new();
+                                        let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
                                         tbl_idx_id.set_table_id(*table_id);
                                         tbl_idx_id.set_index_id(*index_id);
                                         tbl_idx_id

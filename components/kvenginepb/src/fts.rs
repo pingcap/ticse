@@ -523,6 +523,8 @@ pub struct PackedFilePropBlock {
     pub table_ids: ::std::vec::Vec<i64>,
     pub pk_total: u64,
     pub pk_live_unique: u64,
+    pub smallest_table_index: ::protobuf::SingularPtrField<TableIndexId>,
+    pub largest_table_index: ::protobuf::SingularPtrField<TableIndexId>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -742,10 +744,86 @@ impl PackedFilePropBlock {
     pub fn set_pk_live_unique(&mut self, v: u64) {
         self.pk_live_unique = v;
     }
+
+    // .enginepb.TableIndexId smallest_table_index = 11;
+
+
+    pub fn get_smallest_table_index(&self) -> &TableIndexId {
+        self.smallest_table_index.as_ref().unwrap_or_else(|| TableIndexId::default_instance())
+    }
+    pub fn clear_smallest_table_index(&mut self) {
+        self.smallest_table_index.clear();
+    }
+
+    pub fn has_smallest_table_index(&self) -> bool {
+        self.smallest_table_index.is_some()
+    }
+
+    // Param is passed by value, moved
+    pub fn set_smallest_table_index(&mut self, v: TableIndexId) {
+        self.smallest_table_index = ::protobuf::SingularPtrField::some(v);
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_smallest_table_index(&mut self) -> &mut TableIndexId {
+        if self.smallest_table_index.is_none() {
+            self.smallest_table_index.set_default();
+        }
+        self.smallest_table_index.as_mut().unwrap()
+    }
+
+    // Take field
+    pub fn take_smallest_table_index(&mut self) -> TableIndexId {
+        self.smallest_table_index.take().unwrap_or_else(|| TableIndexId::new())
+    }
+
+    // .enginepb.TableIndexId largest_table_index = 12;
+
+
+    pub fn get_largest_table_index(&self) -> &TableIndexId {
+        self.largest_table_index.as_ref().unwrap_or_else(|| TableIndexId::default_instance())
+    }
+    pub fn clear_largest_table_index(&mut self) {
+        self.largest_table_index.clear();
+    }
+
+    pub fn has_largest_table_index(&self) -> bool {
+        self.largest_table_index.is_some()
+    }
+
+    // Param is passed by value, moved
+    pub fn set_largest_table_index(&mut self, v: TableIndexId) {
+        self.largest_table_index = ::protobuf::SingularPtrField::some(v);
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_largest_table_index(&mut self) -> &mut TableIndexId {
+        if self.largest_table_index.is_none() {
+            self.largest_table_index.set_default();
+        }
+        self.largest_table_index.as_mut().unwrap()
+    }
+
+    // Take field
+    pub fn take_largest_table_index(&mut self) -> TableIndexId {
+        self.largest_table_index.take().unwrap_or_else(|| TableIndexId::new())
+    }
 }
 
 impl ::protobuf::Message for PackedFilePropBlock {
     fn is_initialized(&self) -> bool {
+        for v in &self.smallest_table_index {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.largest_table_index {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         true
     }
 
@@ -803,6 +881,12 @@ impl ::protobuf::Message for PackedFilePropBlock {
                     let tmp = is.read_uint64()?;
                     self.pk_live_unique = tmp;
                 },
+                11 => {
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.smallest_table_index)?;
+                },
+                12 => {
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.largest_table_index)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -845,6 +929,14 @@ impl ::protobuf::Message for PackedFilePropBlock {
         if self.pk_live_unique != 0 {
             my_size += ::protobuf::rt::value_size(10, self.pk_live_unique, ::protobuf::wire_format::WireTypeVarint);
         }
+        if let Some(ref v) = self.smallest_table_index.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        }
+        if let Some(ref v) = self.largest_table_index.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -880,6 +972,16 @@ impl ::protobuf::Message for PackedFilePropBlock {
         }
         if self.pk_live_unique != 0 {
             os.write_uint64(10, self.pk_live_unique)?;
+        }
+        if let Some(ref v) = self.smallest_table_index.as_ref() {
+            os.write_tag(11, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        }
+        if let Some(ref v) = self.largest_table_index.as_ref() {
+            os.write_tag(12, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -973,6 +1075,16 @@ impl ::protobuf::Message for PackedFilePropBlock {
                     |m: &PackedFilePropBlock| { &m.pk_live_unique },
                     |m: &mut PackedFilePropBlock| { &mut m.pk_live_unique },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableIndexId>>(
+                    "smallest_table_index",
+                    |m: &PackedFilePropBlock| { &m.smallest_table_index },
+                    |m: &mut PackedFilePropBlock| { &mut m.smallest_table_index },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableIndexId>>(
+                    "largest_table_index",
+                    |m: &PackedFilePropBlock| { &m.largest_table_index },
+                    |m: &mut PackedFilePropBlock| { &mut m.largest_table_index },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedFilePropBlock>(
                     "PackedFilePropBlock",
                     fields,
@@ -1005,6 +1117,8 @@ impl ::protobuf::Clear for PackedFilePropBlock {
         self.table_ids.clear();
         self.pk_total = 0;
         self.pk_live_unique = 0;
+        self.smallest_table_index.clear();
+        self.largest_table_index.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1024,6 +1138,8 @@ impl ::protobuf::PbPrint for PackedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.table_ids, "table_ids", buf);
         ::protobuf::PbPrint::fmt(&self.pk_total, "pk_total", buf);
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", buf);
+        ::protobuf::PbPrint::fmt(&self.smallest_table_index, "smallest_table_index", buf);
+        ::protobuf::PbPrint::fmt(&self.largest_table_index, "largest_table_index", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1044,6 +1160,8 @@ impl ::std::fmt::Debug for PackedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.table_ids, "table_ids", &mut s);
         ::protobuf::PbPrint::fmt(&self.pk_total, "pk_total", &mut s);
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", &mut s);
+        ::protobuf::PbPrint::fmt(&self.smallest_table_index, "smallest_table_index", &mut s);
+        ::protobuf::PbPrint::fmt(&self.largest_table_index, "largest_table_index", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -1337,6 +1455,220 @@ impl ::std::fmt::Debug for PackedFileLpProps {
 }
 
 impl ::protobuf::reflect::ProtobufValue for PackedFileLpProps {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct TableIndexId {
+    // message fields
+    pub table_id: i64,
+    pub index_id: i64,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a TableIndexId {
+    fn default() -> &'a TableIndexId {
+        <TableIndexId as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl TableIndexId {
+    pub fn new() -> TableIndexId {
+        ::std::default::Default::default()
+    }
+
+    // int64 table_id = 1;
+
+
+    pub fn get_table_id(&self) -> i64 {
+        self.table_id
+    }
+    pub fn clear_table_id(&mut self) {
+        self.table_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_table_id(&mut self, v: i64) {
+        self.table_id = v;
+    }
+
+    // int64 index_id = 2;
+
+
+    pub fn get_index_id(&self) -> i64 {
+        self.index_id
+    }
+    pub fn clear_index_id(&mut self) {
+        self.index_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_index_id(&mut self, v: i64) {
+        self.index_id = v;
+    }
+}
+
+impl ::protobuf::Message for TableIndexId {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.table_id = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.index_id = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.table_id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.table_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.index_id != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.index_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.table_id != 0 {
+            os.write_int64(1, self.table_id)?;
+        }
+        if self.index_id != 0 {
+            os.write_int64(2, self.index_id)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> TableIndexId {
+        TableIndexId::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "table_id",
+                    |m: &TableIndexId| { &m.table_id },
+                    |m: &mut TableIndexId| { &mut m.table_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "index_id",
+                    |m: &TableIndexId| { &m.index_id },
+                    |m: &mut TableIndexId| { &mut m.index_id },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<TableIndexId>(
+                    "TableIndexId",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static TableIndexId {
+        static mut instance: ::protobuf::lazy::Lazy<TableIndexId> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const TableIndexId,
+        };
+        unsafe {
+            instance.get(TableIndexId::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for TableIndexId {
+    fn clear(&mut self) {
+        self.table_id = 0;
+        self.index_id = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for TableIndexId {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for TableIndexId {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for TableIndexId {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -2915,7 +3247,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     x_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\
     \x12\x15\n\x0bparser_type\x18\n\x20\x01(\tB\0:\0\"W\n\x14PackedFileIndex\
     Block\x12\x1f\n\x15data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\
-    \n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\x8c\x02\n\x13PackedF\
+    \n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\xfb\x02\n\x13PackedF\
     ilePropBlock\x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\
     \x18\n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\
     \x18\x03\x20\x01(\rB\0\x12\x1b\n\x11total_index_bytes\x18\x04\x20\x01(\r\
@@ -2923,16 +3255,20 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     llest_key\x18\x06\x20\x01(\x0cB\0\x12\x15\n\x0blargest_key\x18\x07\x20\
     \x01(\x0cB\0\x12\x13\n\ttable_ids\x18\x08\x20\x03(\x03B\0\x12\x12\n\x08p\
     k_total\x18\t\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\
-    \x04B\0:\0\"f\n\x11PackedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\
-    \rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08tabl\
-    e_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\
-    \0:\0\"7\n\x11DedFileTFileRange\x12\x10\n\x06offset\x18\x01\x20\x01(\x04\
-    B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\x80\x03\n\rDedFileTFi\
-    les\x12+\n\x04meta\x18\x01\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
-    \0\x12.\n\x07managed\x18\x02\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRang\
-    eB\0\x12+\n\x04term\x18\x03\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRange\
-    B\0\x12*\n\x03idx\x18\x04\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
-    \0\x12*\n\x03pos\x18\x05\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
+    \x04B\0\x126\n\x14smallest_table_index\x18\x0b\x20\x01(\x0b2\x16.enginep\
+    b.TableIndexIdB\0\x125\n\x13largest_table_index\x18\x0c\x20\x01(\x0b2\
+    \x16.enginepb.TableIndexIdB\0:\0\"f\n\x11PackedFileLpProps\x12\x0e\n\x04\
+    n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08\
+    B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
+    \x18\x04\x20\x01(\x03B\0:\0\"8\n\x0cTableIndexId\x12\x12\n\x08table_id\
+    \x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0:\
+    \0\"7\n\x11DedFileTFileRange\x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\
+    \x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\x80\x03\n\rDedFileTFiles\
+    \x12+\n\x04meta\x18\x01\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
+    \x12.\n\x07managed\x18\x02\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
+    \0\x12+\n\x04term\x18\x03\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
+    \0\x12*\n\x03idx\x18\x04\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
+    \x12*\n\x03pos\x18\x05\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
     \x12,\n\x05store\x18\x06\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
     \x12+\n\x04fast\x18\x07\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
     \x120\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\

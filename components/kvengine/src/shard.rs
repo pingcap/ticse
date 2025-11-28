@@ -1474,6 +1474,7 @@ impl Shard {
             .or_else(|| self.get_fts_incremental_update_priority(data))
             .or_else(|| self.get_fts_l0_compact_priority(data))
             .or_else(|| self.get_fts_l2_compact_priority(data))
+            .or_else(|| self.get_fts_cleanup_priority(data))
     }
 
     fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -1609,6 +1610,12 @@ impl Shard {
         self.get_fts_add_index_priority(&data)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_cleanup_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_cleanup_priority(&data)
+    }
+
     fn get_fts_l2_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         let l2 = data.fts_levels.l2();
         if l2.is_empty() {
@@ -1662,6 +1669,18 @@ impl Shard {
         }
 
         best.map(|(lp_key, file_ids)| CompactionPriority::FtsCompactL2 { lp_key, file_ids })
+    }
+
+    fn get_fts_cleanup_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let (l1_file_ids, l2_file_ids) = data.fts_levels.collect_cleanup_candidates();
+        if l1_file_ids.is_empty() && l2_file_ids.is_empty() {
+            None
+        } else {
+            Some(CompactionPriority::FtsCleanup {
+                l1_file_ids,
+                l2_file_ids,
+            })
+        }
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {

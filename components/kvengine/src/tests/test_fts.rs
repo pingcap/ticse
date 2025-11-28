@@ -32,8 +32,8 @@ use crate::{
         fts::{
             lp_key, test_util::SchemaBuilder, CacheType, DedicatedFileBuilder,
             DedicatedFileBuilderOptions, EDedicatedFile, FtsLevels, HBlockCache, IntPk, L0File,
-            L2File, OrderedPkIterator, PackedFile, PackedFileBuilder, PackedFileBuilderOptions,
-            PkReader, PkType,
+            L1File, L2File, OrderedPkIterator, PackedFile, PackedFileBuilder,
+            PackedFileBuilderOptions, PkReader, PkType,
         },
         schema_file::{build_schema_file, SchemaFile},
     },
@@ -41,7 +41,7 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
         prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    util::{dedicated_summary_to_l2_info, packed_summary_to_l0_info},
+    util::{dedicated_summary_to_l2_info, packed_summary_to_l0_info, packed_summary_to_l1_info},
     DeletePrefixes, FileMeta, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
 };
 
@@ -833,6 +833,164 @@ fn test_fts_l0_compaction_skips_untracked_indexes() {
 }
 
 #[test]
+fn test_fts_cleanup_compaction_removes_orphans() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 95;
+    let tracked_index = 13;
+    let orphan_index = 14;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let ia_mgr = new_test_ia_manager(&engine);
+
+    let schema = SchemaBuilder::<i64>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: tracked_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_data = build_schema_file(keyspace_id, 50, vec![schema.clone()], 0);
+    let fs = engine.fs.clone();
+    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let tracked_docs = vec![
+        Doc::new(1, 800, false, "tracked apple"),
+        Doc::new(2, 800, false, "tracked berry"),
+    ];
+    let orphan_docs = vec![
+        Doc::new(100, 800, false, "orphan citrus"),
+        Doc::new(200, 800, false, "orphan date"),
+    ];
+
+    let (tracked_l1_id, tracked_l1) = build_l1_file(
+        &engine,
+        &mut allocate_id,
+        &[(table_id, tracked_index, tracked_docs.clone())],
+    );
+    let (orphan_l1_id, orphan_l1) = build_l1_file(
+        &engine,
+        &mut allocate_id,
+        &[(table_id, orphan_index, orphan_docs.clone())],
+    );
+    let (tracked_l2_id, tracked_l2) = build_dedicated(
+        &engine,
+        &mut allocate_id,
+        &ia_mgr,
+        table_id,
+        tracked_index,
+        &tracked_docs,
+    );
+    let (orphan_l2_id, orphan_l2) = build_dedicated(
+        &engine,
+        &mut allocate_id,
+        &ia_mgr,
+        table_id,
+        orphan_index,
+        &orphan_docs,
+    );
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, tracked_index);
+    fts_levels.mut_l1(|files| {
+        files.push(tracked_l1);
+        files.push(orphan_l1);
+    });
+    fts_levels.insert_l2_file(tracked_l2);
+    fts_levels.insert_l2_file(orphan_l2);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let priority = shard
+        .test_get_fts_cleanup_priority()
+        .expect("cleanup priority expected");
+    let (cleanup_l1, cleanup_l2) = match &priority {
+        CompactionPriority::FtsCleanup {
+            l1_file_ids,
+            l2_file_ids,
+        } => (l1_file_ids.clone(), l2_file_ids.clone()),
+        _ => panic!("unexpected priority {:?}", priority),
+    };
+    assert!(
+        cleanup_l1.contains(&orphan_l1_id),
+        "orphan L1 file should be scheduled for cleanup"
+    );
+    assert!(
+        cleanup_l2.contains(&orphan_l2_id),
+        "orphan L2 file should be scheduled for cleanup"
+    );
+    assert!(
+        !cleanup_l1.contains(&tracked_l1_id),
+        "tracked L1 file should not be removed"
+    );
+
+    *shard.compaction_priority.write().unwrap() = Some(priority);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            let l1_ids: Vec<u64> = data.fts_levels.l1().iter().map(|f| f.id()).collect();
+            let l2_ids: Vec<u64> = data
+                .fts_levels
+                .l2()
+                .values()
+                .flat_map(|files| files.iter().map(|f| f.id()))
+                .collect();
+            l1_ids == vec![tracked_l1_id] && l2_ids == vec![tracked_l2_id]
+        },
+        20,
+    );
+    assert!(ok, "fts cleanup compaction did not finish in time");
+
+    let data = shard.get_data();
+    assert_eq!(
+        data.fts_levels.l1().len(),
+        1,
+        "cleanup should keep exactly one L1 file"
+    );
+    let remaining_l1 = data.fts_levels.l1()[0].clone();
+    let mut hits = search_packed(&remaining_l1, table_id, tracked_index, "tracked");
+    hits.sort_unstable();
+    assert_eq!(
+        hits.len(),
+        tracked_docs.len(),
+        "tracked index data should remain searchable"
+    );
+    let l2_ids: Vec<u64> = data
+        .fts_levels
+        .l2()
+        .values()
+        .flat_map(|files| files.iter().map(|f| f.id()))
+        .collect();
+    assert_eq!(
+        l2_ids,
+        vec![tracked_l2_id],
+        "cleanup should retain only tracked L2 file"
+    );
+}
+
+#[test]
 fn test_fts_add_index() {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
@@ -1349,7 +1507,7 @@ fn test_fts_split_merge() {
         levels_low
             .iter_tracked_indexes()
             .map(|(tid, _)| {
-                let mut idx = kvenginepb::TableIndexId::default();
+                let mut idx = kvenginepb::fts::TableIndexId::default();
                 idx.set_table_id(*tid);
                 idx.set_index_id(1);
                 idx
@@ -1507,6 +1665,49 @@ fn build_packed(
     let packed = PackedFile::new_with_info(raw_file, info).unwrap();
 
     (file_id, L0File::new(packed))
+}
+
+fn build_l1_file(
+    engine: &TestEngine,
+    allocate_id: &mut dyn FnMut() -> u64,
+    lps: &[(i64, i64, Vec<Doc>)],
+) -> (u64, L1File) {
+    let file_id = allocate_id();
+    let mut buffer = Vec::new();
+    let summary = {
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions::default(),
+        );
+        for (table_id, index_id, docs) in lps.iter() {
+            builder
+                .start_lp(*table_id, *index_id, true, &lp_key(*table_id, *index_id))
+                .unwrap();
+            for doc in docs {
+                builder
+                    .add_pk_int(doc.handle, doc.version, doc.deleted)
+                    .unwrap();
+            }
+            let index_bytes = build_tantivy_index(docs);
+            builder.set_tantivy_index(&index_bytes).unwrap();
+            builder.finish_lp().unwrap();
+        }
+        builder.finish().unwrap()
+    };
+    let raw_file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, Bytes::from(buffer)));
+    let data = raw_file.read(0, raw_file.size() as usize).unwrap();
+    engine
+        .fs
+        .get_runtime()
+        .block_on(engine.fs.clone().create(
+            file_id,
+            data,
+            dfs::Options::default().with_type(FileType::FtsPackedFile),
+        ))
+        .unwrap();
+    let info = packed_summary_to_l1_info(file_id, summary);
+    let packed = PackedFile::new_with_info(raw_file, info).unwrap();
+    (file_id, L1File::new(packed))
 }
 
 fn build_dedicated(

@@ -704,16 +704,16 @@ impl Engine {
             fts_levels.mut_l1(move |l1| l1.extend(new_files));
         }
         for file_ref in source_snap.get_fts_l2_files() {
-            if let Some(file) = fts_levels.l2().get(&file_ref.get_lp_key().to_vec()) {
-                if file.iter().any(|f| f.id() == file_ref.get_id()) {
-                    continue;
-                }
-            }
             let file = source
                 .fts_l2_files
                 .get(&file_ref.get_id())
                 .cloned()
                 .expect("missing FTS L2 file in changeset");
+            if let Some(l2_files) = fts_levels.l2().get(file.props().get_lp_key()) {
+                if l2_files.iter().any(|f| f.id() == file_ref.get_id()) {
+                    continue;
+                }
+            }
             fts_levels.insert_l2_file(file);
         }
         fts_levels.l0_snap_version = max(
