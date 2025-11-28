@@ -615,6 +615,16 @@ mod tests {
         cfg.validate().unwrap();
         cfg.labels.insert("k2".to_owned(), "v2?".to_owned());
         cfg.validate().unwrap_err();
+
+        assert_eq!(
+            cfg.grpc_compression_algorithm(true),
+            CompressionAlgorithms::GRPC_COMPRESS_NONE
+        );
+        cfg.grpc_compression_type_for_raft = GrpcCompressionType::Gzip;
+        assert_eq!(
+            cfg.grpc_compression_algorithm(true),
+            CompressionAlgorithms::GRPC_COMPRESS_GZIP
+        );
     }
 
     #[test]
