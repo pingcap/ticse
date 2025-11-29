@@ -201,7 +201,6 @@ impl ReplicationWorker {
         let synced_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
-        let mut keyspaces_feeds = HashMap::with_capacity(keyspace_ids.len());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
         let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
@@ -217,7 +216,6 @@ impl ReplicationWorker {
         for keyspace_id in keyspace_ids {
             let states_bin = merged_engine.get_keyspace_states(keyspace_id).unwrap();
             let states: KeyspaceStates = serde_json::from_slice(&states_bin).unwrap();
-            let ks_feeds = KeyspaceChangefeeds::from_states(keyspace_id, &states);
             let cdc_addr = states.cdc_addr.clone();
             let mut task_service: Box<dyn KeyspaceService> = if states.is_provisioned() {
                 Box::new(KeyspaceProvisionedService::new(
@@ -240,12 +238,26 @@ impl ReplicationWorker {
             }
             cdc_addrs.insert(keyspace_id, cdc_addr);
             keyspaces.insert(keyspace_id, Keyspace::from(task_service));
-            keyspaces_feeds.insert(keyspace_id, ks_feeds);
         }
         let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
         gc_worker.start_with_timer("rep-gc-worker", gc_runner);
-
+        let interval = config.report_region_interval.0;
+        let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
+        let incr_scan_concurrency_limit =
+            Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
+        let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
+        for (&keyspace_id, ks) in keyspaces.iter_mut() {
+            let raft = merged_engine.get_raft();
+            let kv = merged_engine.get_kv();
+            let rep_pd_cli = ks.get_pd_client();
+            let ks_feeds =
+                KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
+            keyspaces_feeds.insert(keyspace_id, ks_feeds);
+            ks.report_loop = Some(runtime.spawn(async move {
+                Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
+            }));
+        }
         let safepoint_mgr = box_try!(ServiceSafepointManager::new(
             ctx.config.merged_store_id,
             ctx.pd.clone(),
@@ -253,19 +265,6 @@ impl ReplicationWorker {
             runtime.handle().clone(),
             keyspaces_feeds,
         ));
-
-        let interval = config.report_region_interval.0;
-        let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
-        let incr_scan_concurrency_limit =
-            Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
-        for (&keyspace_id, ks) in keyspaces.iter_mut() {
-            let raft = merged_engine.get_raft();
-            let kv = merged_engine.get_kv();
-            let rep_pd_cli = ks.get_pd_client();
-            ks.report_loop = Some(runtime.spawn(async move {
-                Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
-            }));
-        }
         let mut apply_ctx =
             ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -1829,6 +1828,7 @@ impl ReplicationWorker {
     ) {
         if self.keyspaces.contains_key(&keyspace_id) {
             // Accept duplicated add_keyspace request.
+            info!("handle_add_keyspace: keyspace already exists"; "keyspace" => keyspace_id);
             cb(Ok(()));
             return;
         }
@@ -2002,21 +2002,19 @@ impl ReplicationWorker {
         let kv = self.merged_engine.get_kv();
         let interval = self.config.report_region_interval.0;
         let report_loop = self.runtime.spawn(async move {
-            Self::report_regions_loop(
-                keyspace_id,
-                raft.clone(),
-                kv.clone(),
-                rep_pd_cli.clone(),
-                interval,
-            )
-            .await
+            Self::report_regions_loop(keyspace_id, raft.clone(), kv.clone(), rep_pd_cli, interval)
+                .await
         });
         let ks = Keyspace {
             service: task_service,
             report_loop: Some(report_loop),
         };
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
-            sp_mgr.add_keyspace(keyspace_id, ks.get_states().cdc_addr.clone());
+            sp_mgr.add_keyspace(
+                keyspace_id,
+                ks.get_states().cdc_addr.clone(),
+                ks.get_pd_client(),
+            );
         }
         self.keyspaces.insert(keyspace_id, ks);
         self.merged_engine
@@ -2042,6 +2040,7 @@ impl ReplicationWorker {
         let ks = match self.keyspaces.entry(keyspace_id) {
             HashMapEntry::Vacant(_) => {
                 // Accept duplicated remove_keyspace request.
+                info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
                 cb(Ok(()));
                 return;
             }
