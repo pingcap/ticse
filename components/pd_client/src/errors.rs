@@ -28,11 +28,6 @@ pub enum Error {
     GlobalConfigNotFound(String),
     #[error("required watch revision is smaller than current compact/min revision. {0:?}")]
     DataCompacted(String),
-    #[error("the requested gc safe point({requested}) is stale (safe point now is {current})")]
-    StaleGcSafePoint {
-        requested: txn_types::TimeStamp,
-        current: txn_types::TimeStamp,
-    },
     #[error(
         "the requested service gc safe point({requested}) isn't safe(safe point now is {current_minimal})"
     )]
@@ -68,7 +63,6 @@ impl Error {
             | Error::GlobalConfigNotFound(_)
             | Error::ClusterBootstrapped(_)
             | Error::Incompatible
-            | Error::StaleGcSafePoint { .. }
             | Error::UnsafeServiceGcSafePoint { .. } => false,
             e @ Error::SplitRegionsNotFinished { .. } => {
                 debug_assert!(false, "unreachable: {:?}", e);
@@ -90,7 +84,6 @@ impl ErrorCodeExt for Error {
             Error::StoreTombstone(_) => error_code::pd::STORE_TOMBSTONE,
             Error::GlobalConfigNotFound(_) => error_code::pd::GLOBAL_CONFIG_NOT_FOUND,
             Error::DataCompacted(_) => error_code::pd::DATA_COMPACTED,
-            Error::StaleGcSafePoint { .. } => error_code::pd::STALE_GC_SAFE_POINT,
             Error::UnsafeServiceGcSafePoint { .. } => error_code::pd::STALE_SERVICE_GC_SAFE_POINT,
             Error::ChannelDrop => error_code::pd::CHANNEL_DROP,
             Error::TsoServerNotFound => error_code::pd::TSO_SERVER_NOT_FOUND,

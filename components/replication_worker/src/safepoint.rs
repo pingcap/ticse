@@ -22,6 +22,8 @@ use crate::{
     Error, KeyspaceStates, ReplicationWorkerConfig, Result, SafepointConfig,
 };
 
+const GC_WORKER_SERVICE_SAFEPOINT_ID: &str = "gc_worker";
+
 pub(crate) struct ServiceSafepointManager {
     config: SafepointConfig,
     merged_store_id: u64,
@@ -593,13 +595,23 @@ impl ServiceSafepointRunner {
         }
     }
 
+    // TiDB use the `update_service_safe_pint` API to set the GC safepoint, with
+    // service name "gc_worker" and TTL MaxInt64.
+    // See https://github.com/pingcap/tidb/blob/v8.5.3/pkg/store/gcworker/gc_worker.go#L719.
     async fn update_rep_pd_gc_safepoint(
         keyspace_id: u32,
         rep_pd_cli: &dyn PdClient,
         safepoint: u64,
     ) -> Option<u64 /* current_gc_safepoint */> {
         let keyspace_str = keyspace_id.to_string();
-        match rep_pd_cli.update_gc_safe_point(safepoint.into()).await {
+        match rep_pd_cli
+            .update_service_safe_point(
+                GC_WORKER_SERVICE_SAFEPOINT_ID.into(),
+                safepoint.into(),
+                Duration::from_secs(i64::MAX as u64),
+            )
+            .await
+        {
             Ok(()) => {
                 info!("ServiceSafepointManager: update_rep_pd_gc_safepoint ok";
                     "safepoint" => safepoint, "keyspace" => keyspace_id);
@@ -608,15 +620,17 @@ impl ServiceSafepointRunner {
                     .inc();
                 Some(safepoint)
             }
-            Err(pd_client::Error::StaleGcSafePoint { requested, current }) => {
-                // Will happen when replication worker restart and expired changefeeds before
-                // restart are deleted.
+            Err(pd_client::Error::UnsafeServiceGcSafePoint {
+                requested,
+                current_minimal,
+            }) => {
+                // Will happen when replication worker restart.
                 warn!("ServiceSafepointManager: update_rep_pd_gc_safepoint stale gc safepoint";
-                    "requested" => requested, "current" => current, "keyspace" => keyspace_id);
+                    "requested" => requested, "current" => current_minimal, "keyspace" => keyspace_id);
                 REP_SAFEPOINT_EVENTS_COUNTER
                     .with_label_values(&["warn", &keyspace_str, "stale_rep_gc_safepoint"])
                     .inc();
-                Some(current.into_inner())
+                Some(current_minimal.into_inner())
             }
             Err(err) => {
                 warn!("ServiceSafepointManager: update_rep_pd_gc_safepoint failed: {:?}", err;

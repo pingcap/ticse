@@ -1109,38 +1109,6 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn update_gc_safe_point(&self, safe_point: TimeStamp) -> PdFuture<()> {
-        let timer = Instant::now();
-
-        let mut req = pdpb::UpdateGcSafePointRequest::default();
-        req.set_header(self.header());
-        req.set_safe_point(safe_point.into_inner());
-
-        let executor = move |client: &Client, r: pdpb::UpdateGcSafePointRequest| {
-            let handler = {
-                let inner = client.inner.rl();
-                inner
-                    .client_stub
-                    .update_gc_safe_point_async_opt(&r, call_option_inner(&inner))
-                    .unwrap_or_else(|e| {
-                        panic!("fail to request PD {} err {:?}", "update_gc_safe_point", e)
-                    })
-            };
-            Box::pin(async move {
-                let resp = handler.await?;
-                PD_REQUEST_HISTOGRAM_VEC
-                    .with_label_values(&["update_gc_safe_point"])
-                    .observe(duration_to_sec(timer.saturating_elapsed()));
-                check_resp_header(resp.get_header())?;
-                crate::check_update_gc_safe_point_resp(&resp, safe_point.into_inner())?;
-                Ok(())
-            }) as PdFuture<_>
-        };
-        self.pd_client
-            .request(req, executor, LEADER_CHANGE_RETRY)
-            .execute()
-    }
-
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         self.get_store_and_stats(store_id).map_ok(|x| x.1).boxed()
     }
