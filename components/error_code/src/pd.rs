@@ -13,7 +13,6 @@ define_error_codes!(
     STORE_TOMBSTONE => ("StoreTombstone", "", ""),
     GLOBAL_CONFIG_NOT_FOUND => ("GlobalConfigNotFound", "", ""),
     DATA_COMPACTED => ("DataCompacted","",""),
-    STALE_GC_SAFE_POINT => ("StaleGcSafePoint", "", ""),
     STALE_SERVICE_GC_SAFE_POINT => ("StaleServiceGcSafePoint", "", ""),
     CHANNEL_DROP => ("ChannelDrop", "", ""),
     TSO_SERVER_NOT_FOUND => ("TsoServerNotFound", "", ""),
