@@ -40,6 +40,7 @@ grpcio = { version = "0.10", default-features = false, features = [
     "openssl-vendored",
     "protobuf-codec",
 ] }
+health_controller = { workspace = true }
 itertools = "0.10"
 keys = { path = "../keys" }
 kvengine = { path = "../kvengine" }
@@ -59,6 +60,7 @@ raft = { version = "0.7.0", default-features = false, features = [
 raft-proto = { version = "0.7.0", default-features = false }
 raftstore = { path = "../raftstore" }
 rand = "0.8"
+resource_metering = { workspace = true }
 rfengine = { path = "../rfengine" }
 schema = { workspace = true }
 serde = "1.0"
@@ -80,6 +82,8 @@ tikv_util = { path = "../tikv_util", default-features = false }
 time = "0.1"
 tokio = { version = "1.5", features = ["full"] }
 toml = "0.5"
+trace_event = { workspace = true }
+tracker = { workspace = true }
 txn_types = { path = "../txn_types", default-features = false }
 uuid = { version = "0.8.1", features = ["serde", "v4"] }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }

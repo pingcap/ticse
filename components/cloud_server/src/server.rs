@@ -15,10 +15,14 @@ use api_version::KvFormat;
 use engine_traits::Error as EngineTraitError;
 use futures::{channel::oneshot::Canceled, compat::Stream01CompatExt, stream::StreamExt};
 use grpcio::{
-    ChannelBuilder, Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer,
-    ServerBuilder,
+    ChannelBuilder,
+    CompressionLevel::{
+        GRPC_COMPRESS_LEVEL_HIGH, GRPC_COMPRESS_LEVEL_LOW, GRPC_COMPRESS_LEVEL_NONE,
+    },
+    Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer, ServerBuilder,
 };
 use grpcio_health::{create_health, HealthService, ServingStatus};
+use health_controller::HealthController;
 use hyper::Error as HttpError;
 use kvproto::tikvpb::*;
 use openssl::error::ErrorStack as OpenSslError;
@@ -32,6 +36,7 @@ use tikv::{
     coprocessor_v2,
     read_pool::ReadPool,
     server::{
+        config::GrpcCompressionType,
         load_statistics::*,
         metrics::{MEMORY_USAGE_GAUGE, SERVER_INFO_GAUGE_VEC},
         resolve::StoreAddrResolver,
@@ -148,6 +153,9 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<Runtime>,
+    #[allow(unused)]
+    health_controller: HealthController, /* TODO: make the cmd response compatible with health
+                                          * status. */
     health_service: HealthService,
     timer: Handle,
 }
@@ -166,6 +174,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         env: Arc<Environment>,
         read_pool: ReadPool,
         debug_thread_pool: Arc<Runtime>,
+        health_controller: HealthController,
         check_leader_scheduler: Scheduler<CheckLeaderTask>,
         scheduler_runtime: Option<Runtime>,
     ) -> Result<Self> {
@@ -203,6 +212,21 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         let ip = format!("{}", addr.ip());
         let mem_quota = ResourceQuota::new(Some("ServerMemQuota"))
             .resize_memory(cfg.value().grpc_memory_pool_quota.0 as usize);
+
+        // Best-effort algorithm selection: If the client doesn't support the specified
+        // algorithm, the server may fall back to a different one or disable
+        // compression entirely.
+        //
+        // This is a bit hacky to map Low and High to gzip and deflate respectively.
+        // See CompressionAlgorithmForLevel in gRPC implementation for details.
+        //
+        // We cannot set default compression algorithm here, because it won't check
+        // whether the client side supports the algorithm
+        let compression_level = match cfg.value().grpc_compression_type {
+            GrpcCompressionType::None => GRPC_COMPRESS_LEVEL_NONE,
+            GrpcCompressionType::Deflate => GRPC_COMPRESS_LEVEL_HIGH,
+            GrpcCompressionType::Gzip => GRPC_COMPRESS_LEVEL_LOW,
+        };
         let channel_args = ChannelBuilder::new(Arc::clone(&env))
             .stream_initial_window_size(cfg.value().grpc_stream_initial_window_size.0 as i32)
             .max_concurrent_stream(cfg.value().grpc_concurrent_stream)
@@ -212,8 +236,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             .http2_max_ping_strikes(i32::MAX) // For pings without data from clients.
             .keepalive_time(cfg.value().grpc_keepalive_time.into())
             .keepalive_timeout(cfg.value().grpc_keepalive_timeout.into())
-            .default_compression_algorithm(cfg.value().grpc_compression_algorithm())
             .default_gzip_compression_level(cfg.value().grpc_gzip_compression_level)
+            .default_compression_level(compression_level)
             .build_args();
         let health_service = HealthService::default();
         let builder = {
@@ -250,6 +274,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             read_pool: Some(read_pool),
             debug_thread_pool,
             scheduler_runtime,
+            health_controller,
             health_service,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };

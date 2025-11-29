@@ -124,6 +124,18 @@ impl RfEngine {
     }
 }
 
+impl RfEngine {
+    #[inline]
+    pub fn db_dir(&self) -> Option<&Path> {
+        Some(&self.core.dir)
+    }
+
+    #[inline]
+    pub fn wal_dir(&self) -> Option<&Path> {
+        Some(self.core.wal_dir())
+    }
+}
+
 pub struct RfEngineCore {
     /// The primary directory holding engine data (e.g., WAL files).
     pub dir: PathBuf,
@@ -176,7 +188,7 @@ pub struct RfEngineCore {
     pub(crate) in_mem_rlog_epoch_count: u32,
 
     /// DFS statistics collected by DFS worker.
-    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+    pub(crate) dfs_statistics: Arc<DfsMeter>,
 
     _lock: fslock::LockFile, // hold lock to avoid release
 }
@@ -738,14 +750,18 @@ impl RfEngineCore {
         }
     }
 
-    pub fn take_dfs_stats(&self) -> EngineDfsStats {
-        let dfs = self.dfs_statistics.record_and_reset();
+    pub fn get_dfs_stats(&self) -> EngineDfsStats {
+        let dfs = self.dfs_statistics.measure();
         RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
         RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
         EngineDfsStats {
             requests: dfs.request_count,
             uploaded_bytes: dfs.uploaded_bytes,
         }
+    }
+
+    pub fn dfs_stats(&self) -> &Arc<DfsMeter> {
+        &self.dfs_statistics
     }
 
     /// Dumps the state of the region.

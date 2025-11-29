@@ -1076,7 +1076,7 @@ def Server() -> RowPanel:
             ),
             graph_panel(
                 title="Average Thread Pool Schedule Wait Duration",
-                description="The average rate of written keys to Regions per TiKV instance",
+                description="The average schedule wait duration for thread pools",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
                     target(
@@ -1086,6 +1086,19 @@ def Server() -> RowPanel:
                         ),
                         legend_format="{{name}}-{{priority}}",
                         additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        ),
+                        legend_format="sched-tokio-pool-mean",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_first_poll_delay_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="unified-read-pool-tokio-mean",
                     ),
                 ],
                 thresholds=[GraphThreshold(value=1.0)],
@@ -1421,6 +1434,13 @@ def ThreadCPU() -> RowPanel:
     )
     layout.row(
         thread_cpu_panel_pair(
+            title="Scheduler pool CPU",
+            description="The CPU utilization of the scheduler pools",
+            label_selector='name=~"sched_tokio_pool.*|sched_yatp_pool.*|sched_background.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
             title="gRPC poll CPU",
             description="The CPU utilization of gRPC",
             label_selector='name=~"grpc.*"',
@@ -1509,6 +1529,18 @@ def ThreadCPU() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel(
+                title="KvEngine worker CPU",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"txn_chunk_worker.*"'],
+                        ),
+                    ),
+                ],
+            ),
             graph_panel(
                 title="Busy Threads (>80%)",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
@@ -2960,12 +2992,126 @@ def LocalReader() -> RowPanel:
 
 
 def UnifiedReadPool() -> RowPanel:
-    return YatpPool(
-        title="Unified Read Pool",
-        pool_name_prefix="unified-read",
-        running_task_metric="tikv_unified_read_pool_running_tasks",
-        running_task_metric_label="priority",
+    layout = Layout(title="Unified Read Pool")
+
+    # Row 1: Wait/Schedule Duration + Running Tasks
+    layout.row(
+        [
+            graph_panel(
+                title="Schedule Wait Duration",
+                description="Time from task spawn to first poll",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_pool_schedule_wait_duration",
+                            label_selectors=['name=~"unified-read.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_first_poll_delay_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Running Tasks",
+                description="Number of concurrently running tasks",
+                targets=[
+                    target(
+                        expr=expr_sum_aggr_over_time(
+                            "tikv_unified_read_pool_running_tasks",
+                            "avg",
+                            "1m",
+                            by_labels=["priority"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
     )
+
+    # Row 2: Poll Duration + Scheduled Duration
+    layout.row(
+        [
+            graph_panel(
+                title="Task Poll Duration",
+                description="Time tasks spend executing (being polled)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_task_poll_duration",
+                            label_selectors=['name=~"unified-read.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_poll_duration_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Task Scheduled Duration",
+                description="Time tasks wait to be polled after being woken",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_scheduled_duration_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    # Row 3: Idle Duration + First Poll Count
+    layout.row(
+        [
+            graph_panel(
+                title="Task Idle Duration",
+                description="Time tasks spend idle waiting on external events (I/O)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_idle_duration_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="First Poll Count",
+                description="Rate of tasks polled for first time",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_tokio_pool_first_poll_total",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    return layout.row_panel
 
 
 def YatpPool(
@@ -3557,19 +3703,19 @@ def Scheduler() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_scheduler_contex_total",
+                            "tikv_scheduler_context_total",
                         ),
                     ),
                 ],
             ),
             graph_panel(
-                title="Scheduler running commands",
-                description="The count of running commands per TiKV instance",
+                title="Scheduler running tasks",
+                description="Number of tasks being executed in the scheduler pool (excludes tasks not yet polled)",
                 yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_scheduler_running_commands",
+                            "tikv_scheduler_pool_running_tasks",
                         ),
                     ),
                 ],
@@ -3614,11 +3760,25 @@ def Scheduler() -> RowPanel:
     )
     layout.row(
         [
-            heatmap_panel(
-                title="Txn Scheduler Pool Wait Duration",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_yatp_pool_schedule_wait_duration_bucket",
-                label_selectors=['name=~"sched-worker.*"'],
+            graph_panel(
+                title="Scheduler Pool Wait Duration",
+                description="Time tasks wait to be scheduled (YATP or Tokio backend)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_pool_schedule_wait_duration",
+                            label_selectors=['name=~"sched-yatp-pool.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
             ),
         ]
     )
@@ -3626,12 +3786,121 @@ def Scheduler() -> RowPanel:
 
 
 def SchedulerWorkerPool() -> RowPanel:
-    return YatpPool(
-        title="Scheduler Worker Pool",
-        pool_name_prefix="sched-worker",
-        running_task_metric="tikv_scheduler_running_commands",
-        running_task_metric_label="instance",
+    layout = Layout(title="Scheduler Worker Pool")
+
+    # Row 1: Wait/Schedule Duration + Running Tasks
+    layout.row(
+        [
+            graph_panel(
+                title="Schedule Wait Duration",
+                description="Time from task spawn to first poll",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_pool_schedule_wait_duration",
+                            label_selectors=['name=~"sched-yatp-pool.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Running Tasks",
+                description="Number of tasks being executed in the scheduler pool (excludes tasks not yet polled)",
+                targets=[
+                    target(
+                        expr=expr_sum_aggr_over_time(
+                            "tikv_scheduler_pool_running_tasks",
+                            "avg",
+                            "1m",
+                            by_labels=["instance"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
     )
+
+    # Row 2: Poll/Execution Duration
+    layout.row(
+        [
+            graph_panel(
+                title="Task Poll Duration",
+                description="Time tasks spend executing (being polled)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_task_poll_duration",
+                            label_selectors=['name=~"sched-yatp-pool.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_poll_duration_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Task Scheduled Duration",
+                description="Time tasks wait to be polled after being woken",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_scheduled_duration_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    # Row 3: Idle Duration and First Poll Count
+    layout.row(
+        [
+            graph_panel(
+                title="Task Idle Duration",
+                description="Time tasks spend idle waiting on external events (I/O)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_idle_duration_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="First Poll Count",
+                description="Rate of tasks polled for first time",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_tokio_pool_first_poll_total",
+                        ),
+                        legend_format="tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    return layout.row_panel
 
 
 def GC() -> RowPanel:
@@ -3702,7 +3971,9 @@ def GC() -> RowPanel:
                                 "stage",
                                 "keyspace_name",
                             ],
-                        ).skip_default_instance_selector(),
+                            skip_default_instance=True,
+                            use_shared_pool=True,
+                        ),
                         legend_format="{{instance}}-{{keyspace_name}}-{{stage}}",
                     ),
                 ],
@@ -3715,7 +3986,9 @@ def GC() -> RowPanel:
                         expr=expr_sum_rate(
                             "tidb_tikvclient_gc_worker_actions_total",
                             by_labels=["type", "keyspace_name"],
-                        ).skip_default_instance_selector(),
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         additional_groupby=True,
                         legend_format="{{keyspace_name}}-{{type}}",
                     ),
@@ -3734,7 +4007,9 @@ def GC() -> RowPanel:
                             "tidb_tikvclient_range_task_stats",
                             label_selectors=['type=~"resolve-locks.*"'],
                             by_labels=["result", "type", "keyspace_name"],
-                        ).skip_default_instance_selector(),
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         additional_groupby=True,
                         legend_format="{{keyspace_name}} {{type}} {{result}}",
                     ),
@@ -3800,7 +4075,8 @@ def GC() -> RowPanel:
                             by_labels=["instance", "keyspace_name"],
                         )
                         .extra("/ (2^18) != 0")
-                        .skip_default_instance_selector(),
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         legend_format="{{instance}}-{{keyspace_name}}",
                         additional_groupby=True,
                     ),
@@ -3820,7 +4096,9 @@ def GC() -> RowPanel:
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_life_time"'],
                             by_labels=["keyspace_name"],
-                        ).skip_default_instance_selector(),
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         legend_format=r"{{keyspace_name}}",
                     ),
                 ],
@@ -3838,7 +4116,9 @@ def GC() -> RowPanel:
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_run_interval"'],
                             by_labels=["keyspace_name"],
-                        ).skip_default_instance_selector(),
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         legend_format=r"{{keyspace_name}}",
                     ),
                 ],
@@ -8535,8 +8815,8 @@ def BackupLog() -> RowPanel:
     return layout.row_panel
 
 
-def SlowTrendStatistics() -> RowPanel:
-    layout = Layout(title="Slow Trend Statistics")
+def SlowNodeStatistics() -> RowPanel:
+    layout = Layout(title="Slow Node Statistics")
     layout.row(
         [
             graph_panel(
@@ -8547,11 +8827,21 @@ def SlowTrendStatistics() -> RowPanel:
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
-                            "tikv_raftstore_inspect_duration_seconds",
+                            "store_inspect_disk_duration_seconds",
                             by_labels=["instance", "type"],
                             is_optional_quantile=True,
                         ),
-                        legend_format="{{instance}}-{{type}}-"
+                        legend_format="disk-{{instance}}-{{type}}-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "store_inspect_network_duration_seconds",
+                            by_labels=["instance", "target"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="network-{{instance}}-{{target}}-"
                         + OPTIONAL_QUANTILE_INPUT,
                     ),
                 ],
@@ -8562,62 +8852,8 @@ def SlowTrendStatistics() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_raftstore_slow_score",
+                            "store_slow_score",
                             by_labels=["instance", "type"],
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Slow Trend",
-                description="The changing trend of the slowness on I/O operations. 'value > 0' means the related store might have a slow trend.",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend",
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="QPS Changing Trend",
-                description="The changing trend of QPS on each store. 'value < 0' means the QPS has a dropping trend.",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend_result",
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="AVG Sampling Latency",
-                description="The sampling latency of recent queries. A larger value indicates that the store is more likely to be the slowest store.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend_l0",
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="QPS of each store",
-                description="The QPS of each store.",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend_result_value",
                         ),
                     ),
                 ],
@@ -8790,7 +9026,7 @@ dashboard = Dashboard(
         # Background Tasks
         Task(),
         PD(),
-        SlowTrendStatistics(),
+        SlowNodeStatistics(),
         Snapshot(),
         # Tools
         ResolvedTS(),

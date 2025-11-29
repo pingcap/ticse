@@ -32,6 +32,7 @@ use tikv_util::{
     time::{Instant, InstantExt},
     timer::GLOBAL_TIMER_HANDLE,
 };
+use trace_event::types::EventFieldValue;
 
 use crate::{
     store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_METAS},
@@ -281,6 +282,12 @@ impl slog::Value for PeerTag {
     }
 }
 
+impl trace_event::types::AsEventFieldValue for PeerTag {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::String(format!("{}", self))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct RegionIdVer {
     id: u64,
@@ -513,6 +520,42 @@ impl CpuUtilRef {
 
     pub fn thread_prefix(&self) -> &str {
         &self.thread_prefix
+    }
+}
+
+pub struct KeysInfoFormatter<
+    'a,
+    T: 'a + AsRef<[u8]>,
+    I: std::iter::DoubleEndedIterator<Item = &'a T>
+        + std::iter::ExactSizeIterator<Item = &'a T>
+        + Clone,
+>(pub I);
+
+impl<
+    'a,
+    T: 'a + AsRef<[u8]>,
+    I: std::iter::DoubleEndedIterator<Item = &'a T>
+        + std::iter::ExactSizeIterator<Item = &'a T>
+        + Clone,
+> fmt::Display for KeysInfoFormatter<'a, T, I>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut it = self.0.clone();
+        match it.len() {
+            0 => write!(f, "(no key)"),
+            1 => write!(
+                f,
+                "key {}",
+                log_wrappers::Value::key(it.next().unwrap().as_ref())
+            ),
+            _ => write!(
+                f,
+                "{} keys range from {} to {}",
+                it.len(),
+                log_wrappers::Value::key(it.next().unwrap().as_ref()),
+                log_wrappers::Value::key(it.next_back().unwrap().as_ref())
+            ),
+        }
     }
 }
 
