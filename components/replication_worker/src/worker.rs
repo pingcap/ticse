@@ -625,15 +625,14 @@ impl ReplicationWorker {
             return;
         }
 
-        if let Some(sp_mgr) = self.safepoint_mgr.as_mut() {
-            if let Err(err) =
-                sp_mgr.ensure_changefeed_start_ts_safety(keyspace_id, &changefeed_id, start_ts)
-            {
-                cb(Err(err));
-                return;
-            }
-        } else {
+        let Some(sp_mgr) = self.safepoint_mgr.as_mut() else {
             cb(Err(Error::OtherError("replication worker stopped".into())));
+            return;
+        };
+        if let Err(err) =
+            sp_mgr.ensure_changefeed_start_ts_safety(keyspace_id, &changefeed_id, start_ts)
+        {
+            cb(Err(err));
             return;
         }
 
