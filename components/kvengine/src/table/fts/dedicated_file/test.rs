@@ -120,6 +120,7 @@ async fn test_finish_handle_block() -> Result<()> {
 
     // Verify the hblock_offsets array
     let hblock_offsets = &iblock.hblock_offsets;
+    let hblock_docids = &iblock.hblock_start_docid;
 
     // Since we added 100,000 PKs, each approximately 17 bytes, plus overhead,
     // the total data size is approximately 1.7MB. Therefore, multiple handle blocks
@@ -140,6 +141,24 @@ async fn test_finish_handle_block() -> Result<()> {
             hblock_offsets[i],
             i - 1,
             hblock_offsets[i - 1]
+        );
+    }
+
+    assert_eq!(
+        hblock_docids.len(),
+        hblock_offsets.len(),
+        "Doc ID array must align with hblock offsets",
+    );
+    assert_eq!(hblock_docids.first().copied(), Some(0));
+    assert_eq!(u64::from(*hblock_docids.last().unwrap()), props.pk_total);
+    for i in 1..hblock_docids.len() {
+        assert!(
+            hblock_docids[i] > hblock_docids[i - 1],
+            "Doc IDs must be strictly increasing: docid[{}]={} should be > docid[{}]={}",
+            i,
+            hblock_docids[i],
+            i - 1,
+            hblock_docids[i - 1]
         );
     }
 

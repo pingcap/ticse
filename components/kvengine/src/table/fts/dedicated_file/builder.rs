@@ -171,13 +171,16 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         props.set_table_id(table_id);
         props.set_index_id(index_id);
 
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_start_docid.push(0);
+
         Ok(Self {
             writer,
             options,
             table_id,
             offset: 0,
             footer,
-            iblock: ftspb::DedFileIBlock::new(),
+            iblock,
             pk_hashes: HashSet::new(),
             props,
             smallest_key: Vec::new(),
@@ -383,6 +386,14 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         // Clear current block state for the next block
         block.clear();
 
+        let pk_total = u32::try_from(self.props.pk_total).map_err(|_| {
+            anyhow!(
+                "Too many PKs in DedicatedFile (pk total {} exceeds u32::MAX)",
+                self.props.pk_total
+            )
+        })?;
+        self.iblock.hblock_start_docid.push(pk_total);
+
         Ok(())
     }
 
@@ -400,8 +411,7 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         // Flush the last Handle Block (if it has data)
         self.finish_handle_block()?;
 
-        // Add the final offset to hblock_offsets to ensure N+1 length.
-        // This represents the end of the last handle block.
+        // Add the final offset to ensure N+1 length.
         self.iblock.hblock_offsets.push(self.offset);
 
         // --- Write Data Block (containing all Tantivy files) ---
@@ -594,6 +604,12 @@ mod tests {
 
         // same handle should be in one handle block.
         assert_eq!(builder.iblock.hblock_start_key.len(), 1);
+        assert_eq!(builder.iblock.hblock_start_docid.len(), 2);
+        assert_eq!(builder.iblock.hblock_start_docid[0], 0);
+        assert_eq!(
+            builder.iblock.hblock_start_docid[1],
+            u32::try_from(builder.props.pk_total).unwrap()
+        );
 
         Ok(())
     }
@@ -617,6 +633,12 @@ mod tests {
 
         // same handle should be in one handle block.
         assert_eq!(builder.iblock.hblock_start_key.len(), 1);
+        assert_eq!(builder.iblock.hblock_start_docid.len(), 2);
+        assert_eq!(builder.iblock.hblock_start_docid[0], 0);
+        assert_eq!(
+            builder.iblock.hblock_start_docid[1],
+            u32::try_from(builder.props.pk_total).unwrap()
+        );
 
         Ok(())
     }

@@ -344,6 +344,26 @@ impl DedicatedFile<(), ()> {
                 iblock.hblock_offsets.len()
             );
         }
+        if iblock.hblock_start_docid.is_empty() {
+            bail!("iblock broken: hblock_start_docid must not be empty");
+        }
+        if iblock.hblock_start_docid.len() != iblock.hblock_offsets.len() {
+            bail!(
+                "iblock broken: hblock_start_docid.len={} but hblock_offsets.len={}, expected identical length",
+                iblock.hblock_start_docid.len(),
+                iblock.hblock_offsets.len()
+            );
+        }
+        if iblock.hblock_start_docid.first() != Some(&0) {
+            bail!(
+                "iblock broken: first hblock_start_docid must be 0, got {}",
+                iblock
+                    .hblock_start_docid
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+            );
+        }
 
         Ok(iblock)
     }
@@ -592,9 +612,24 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     /// Get or load Handle index block.
     fn get_iblock(&self) -> Result<Arc<ftspb::DedFileIBlock>> {
         // ... TtlCache get-or-create implementation ...
-        self.0
+        let iblock = self
+            .0
             .iblock
-            .get(|| DedicatedFile::load_iblock(self.0.file.as_ref(), &self.0.footer))
+            .get(|| DedicatedFile::load_iblock(self.0.file.as_ref(), &self.0.footer))?;
+
+        let Some(&last_docid) = iblock.hblock_start_docid.last() else {
+            bail!("iblock broken: hblock_start_docid unexpectedly empty");
+        };
+        let total_docs = self.0.props.pk_total;
+        if u64::from(last_docid) != total_docs {
+            bail!(
+                "iblock broken: doc id total {} does not match props.pk_total {}",
+                last_docid,
+                total_docs
+            );
+        }
+
+        Ok(iblock)
     }
 
     /// Get or load primary key filter.
