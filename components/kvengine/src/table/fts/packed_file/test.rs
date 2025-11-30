@@ -163,6 +163,14 @@ async fn test_int_pk() -> Result<()> {
     assert!(lp1.has_newer_version(&IntPk::encode(3), 10, 150).await?);
     assert!(!lp1.has_newer_version(&IntPk::encode(3), 98, 150).await?);
 
+    let expected_lp1 = [(0usize, 1i64, 100u64, 0u8), (1, 2, 99, 0u8), (2, 3, 98, 1u8)];
+    for (doc_id, pk, version, deleted) in expected_lp1 {
+        let (pk_bytes, ver, del) = lp1.async_at(doc_id).await?;
+        assert_eq!(IntPk::decode(pk_bytes.as_ref())?, pk);
+        assert_eq!(ver, version);
+        assert_eq!(del, deleted);
+    }
+
     let lp2 = packed_file.get_logical_partition(b"lp2").await?.unwrap();
     let lp2 = lp2.as_int_lp().unwrap();
     assert_eq!(lp2.lp_key().as_ref(), b"lp2");
@@ -212,6 +220,17 @@ async fn test_common_pk() -> Result<()> {
     assert!(lp.has_newer_version(b"pk_b", 150, 250).await?);
     assert!(lp.has_newer_version(b"pk_c", 150, 300).await?);
     assert!(!lp.has_newer_version(b"pk_c", 198, 300).await?);
+    let expected_common = [
+        (0usize, b"pk_a".as_slice(), 200u64, 0u8),
+        (1, b"pk_b".as_slice(), 199, 0u8),
+        (2, b"pk_c".as_slice(), 198, 1u8),
+    ];
+    for (doc_id, pk, version, deleted) in expected_common {
+        let (pk_bytes, ver, del) = lp.async_at(doc_id).await?;
+        assert_eq!(pk_bytes.as_ref(), pk);
+        assert_eq!(ver, version);
+        assert_eq!(del, deleted);
+    }
     assert_eq!(packed_file.n_data_blocks()?, 1);
     Ok(())
 }
