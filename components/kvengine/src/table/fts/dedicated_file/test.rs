@@ -217,7 +217,9 @@ async fn test_handle_rank() -> Result<()> {
     );
 
     for doc_id in 0..1000 {
-        let pk_bytes = dedicated_file.async_encoded_pk_at(doc_id).await?;
+        let (pk_bytes, version, is_deleted) = dedicated_file.async_at(doc_id).await?;
+        assert_eq!(version, 100);
+        assert_eq!(is_deleted, 0u8);
         let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
         assert_eq!(decoded_pk, (doc_id * 5) as i64);
     }
@@ -243,15 +245,13 @@ async fn test_docid_accessors() -> Result<()> {
     let dedicated_file = dedicated_file.as_int().unwrap();
 
     for doc_id in 0..6 {
-        let pk_bytes = dedicated_file.async_encoded_pk_at(doc_id).await?;
+        let expected_deleted = if doc_id % 2 == 1 { 1u8 } else { 0u8 };
+
+        let (pk_bytes, version, deleted) = dedicated_file.async_at(doc_id).await?;
         let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
         assert_eq!(decoded_pk, doc_id as i64);
-
-        let version = dedicated_file.async_version_at(doc_id).await?;
         assert_eq!(version, 100 - doc_id as u64);
-
-        let is_deleted = dedicated_file.async_is_deleted_at(doc_id).await?;
-        assert_eq!(is_deleted, if doc_id % 2 == 1 { 1 } else { 0 });
+        assert_eq!(deleted, expected_deleted);
     }
 
     Ok(())

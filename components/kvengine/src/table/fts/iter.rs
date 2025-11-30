@@ -60,11 +60,7 @@ pub trait PkReader<Pk: PkType> {
 
     fn pk_iter(&self) -> Result<Self::Iterator>;
 
-    async fn async_encoded_pk_at(&self, doc_id: usize) -> Result<Bytes>;
-
-    async fn async_version_at(&self, doc_id: usize) -> Result<u64>;
-
-    async fn async_is_deleted_at(&self, doc_id: usize) -> Result<u8>;
+    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)>;
 }
 
 /// Iterator trait for iterating over sorted primary keys for **FTS files**.
