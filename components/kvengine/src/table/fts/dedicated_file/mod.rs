@@ -364,6 +364,22 @@ impl DedicatedFile<(), ()> {
                     .unwrap_or_default()
             );
         }
+        let rank_stride = iblock.get_hblock_handle_rank_stride();
+        if rank_stride == 0 {
+            bail!("iblock broken: handle rank stride must be greater than 0");
+        }
+        let ranks = iblock.get_hblock_handle_rank();
+        if ranks.len() < 2 {
+            bail!("iblock broken: handle rank must have at least 2 entries");
+        }
+        let last = ranks.last().copied().unwrap() as usize;
+        if last != iblock.hblock_start_key.len() {
+            bail!(
+                "iblock broken: handle rank sentinel {} must equal handle block count {}",
+                last,
+                iblock.hblock_start_key.len()
+            );
+        }
 
         Ok(iblock)
     }
@@ -773,16 +789,29 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     /// Find the index of Handle Block that contains the given doc id,
     fn find_hblock_offset_docid(&self, doc_id: usize) -> Result<(usize, usize)> {
         let iblock = self.get_iblock()?;
-        let docids = &iblock.hblock_start_docid;
+        let docids = iblock.get_hblock_start_docid();
+        let ranks = iblock.get_hblock_handle_rank();
+        let stride = iblock.get_hblock_handle_rank_stride() as usize;
+
         let total = docids.last().copied().unwrap_or(0) as usize;
         if doc_id >= total {
             bail!("Doc id {} out of range (total {})", doc_id, total);
         }
-        let pos = crate::table::search(docids.len(), |i| (docids[i] as usize) > doc_id);
-        if pos == 0 {
-            bail!("Unexpected doc id {}", doc_id);
-        }
-        let block_idx = pos - 1;
+
+        let rank_idx = doc_id / stride;
+        let lo = ranks[rank_idx] as usize;
+        let hi = ranks[rank_idx + 1] as usize;
+
+        let block_idx = if hi <= lo + 1 {
+            // Fast path
+            lo
+        } else {
+            // Slow path
+            let relative = docids[lo..=hi]
+                .partition_point(|v| (*v as usize) <= doc_id)
+                .saturating_sub(1);
+            lo + relative
+        };
         let local_idx = doc_id - docids[block_idx] as usize;
         Ok((block_idx, local_idx))
     }
@@ -790,17 +819,13 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     /// Find the index of Handle Block that might contain the given primary key.
     fn find_hblock_offset(&self, pk_encoded: &[u8]) -> Result<Option<usize>> {
         let index_block = self.get_iblock()?;
-        let n = index_block.hblock_start_key.len();
-
-        let pos = crate::table::search(n, |i| {
-            index_block.hblock_start_key[i].as_slice() > pk_encoded
-        });
-
+        let start_keys = index_block.get_hblock_start_key();
+        let pos = start_keys.partition_point(|key| key.as_slice() <= pk_encoded);
         if pos == 0 {
-            return Ok(None);
+            Ok(None)
+        } else {
+            Ok(Some(pos - 1))
         }
-
-        Ok(Some(pos - 1))
     }
 
     async fn access_hblock(&self, block_idx: usize) -> Result<Arc<HBlockAccessor<Pk>>> {

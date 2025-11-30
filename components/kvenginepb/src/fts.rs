@@ -2506,6 +2506,8 @@ pub struct DedFileIBlock {
     pub hblock_start_key: ::protobuf::RepeatedField<::std::vec::Vec<u8>>,
     pub hblock_offsets: ::std::vec::Vec<u64>,
     pub hblock_start_docid: ::std::vec::Vec<u32>,
+    pub hblock_handle_rank_stride: u32,
+    pub hblock_handle_rank: ::std::vec::Vec<u32>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2596,6 +2598,46 @@ impl DedFileIBlock {
     pub fn take_hblock_start_docid(&mut self) -> ::std::vec::Vec<u32> {
         ::std::mem::replace(&mut self.hblock_start_docid, ::std::vec::Vec::new())
     }
+
+    // uint32 hblock_handle_rank_stride = 4;
+
+
+    pub fn get_hblock_handle_rank_stride(&self) -> u32 {
+        self.hblock_handle_rank_stride
+    }
+    pub fn clear_hblock_handle_rank_stride(&mut self) {
+        self.hblock_handle_rank_stride = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_hblock_handle_rank_stride(&mut self, v: u32) {
+        self.hblock_handle_rank_stride = v;
+    }
+
+    // repeated uint32 hblock_handle_rank = 5;
+
+
+    pub fn get_hblock_handle_rank(&self) -> &[u32] {
+        &self.hblock_handle_rank
+    }
+    pub fn clear_hblock_handle_rank(&mut self) {
+        self.hblock_handle_rank.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_hblock_handle_rank(&mut self, v: ::std::vec::Vec<u32>) {
+        self.hblock_handle_rank = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_hblock_handle_rank(&mut self) -> &mut ::std::vec::Vec<u32> {
+        &mut self.hblock_handle_rank
+    }
+
+    // Take field
+    pub fn take_hblock_handle_rank(&mut self) -> ::std::vec::Vec<u32> {
+        ::std::mem::replace(&mut self.hblock_handle_rank, ::std::vec::Vec::new())
+    }
 }
 
 impl ::protobuf::Message for DedFileIBlock {
@@ -2615,6 +2657,16 @@ impl ::protobuf::Message for DedFileIBlock {
                 },
                 3 => {
                     ::protobuf::rt::read_repeated_uint32_into(wire_type, is, &mut self.hblock_start_docid)?;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.hblock_handle_rank_stride = tmp;
+                },
+                5 => {
+                    ::protobuf::rt::read_repeated_uint32_into(wire_type, is, &mut self.hblock_handle_rank)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -2637,6 +2689,12 @@ impl ::protobuf::Message for DedFileIBlock {
         for value in &self.hblock_start_docid {
             my_size += ::protobuf::rt::value_size(3, *value, ::protobuf::wire_format::WireTypeVarint);
         };
+        if self.hblock_handle_rank_stride != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.hblock_handle_rank_stride, ::protobuf::wire_format::WireTypeVarint);
+        }
+        for value in &self.hblock_handle_rank {
+            my_size += ::protobuf::rt::value_size(5, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2651,6 +2709,12 @@ impl ::protobuf::Message for DedFileIBlock {
         };
         for v in &self.hblock_start_docid {
             os.write_uint32(3, *v)?;
+        };
+        if self.hblock_handle_rank_stride != 0 {
+            os.write_uint32(4, self.hblock_handle_rank_stride)?;
+        }
+        for v in &self.hblock_handle_rank {
+            os.write_uint32(5, *v)?;
         };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -2709,6 +2773,16 @@ impl ::protobuf::Message for DedFileIBlock {
                     |m: &DedFileIBlock| { &m.hblock_start_docid },
                     |m: &mut DedFileIBlock| { &mut m.hblock_start_docid },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "hblock_handle_rank_stride",
+                    |m: &DedFileIBlock| { &m.hblock_handle_rank_stride },
+                    |m: &mut DedFileIBlock| { &mut m.hblock_handle_rank_stride },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "hblock_handle_rank",
+                    |m: &DedFileIBlock| { &m.hblock_handle_rank },
+                    |m: &mut DedFileIBlock| { &mut m.hblock_handle_rank },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<DedFileIBlock>(
                     "DedFileIBlock",
                     fields,
@@ -2734,6 +2808,8 @@ impl ::protobuf::Clear for DedFileIBlock {
         self.hblock_start_key.clear();
         self.hblock_offsets.clear();
         self.hblock_start_docid.clear();
+        self.hblock_handle_rank_stride = 0;
+        self.hblock_handle_rank.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2746,6 +2822,8 @@ impl ::protobuf::PbPrint for DedFileIBlock {
         ::protobuf::PbPrint::fmt(&self.hblock_start_key, "hblock_start_key", buf);
         ::protobuf::PbPrint::fmt(&self.hblock_offsets, "hblock_offsets", buf);
         ::protobuf::PbPrint::fmt(&self.hblock_start_docid, "hblock_start_docid", buf);
+        ::protobuf::PbPrint::fmt(&self.hblock_handle_rank_stride, "hblock_handle_rank_stride", buf);
+        ::protobuf::PbPrint::fmt(&self.hblock_handle_rank, "hblock_handle_rank", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2759,6 +2837,8 @@ impl ::std::fmt::Debug for DedFileIBlock {
         ::protobuf::PbPrint::fmt(&self.hblock_start_key, "hblock_start_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.hblock_offsets, "hblock_offsets", &mut s);
         ::protobuf::PbPrint::fmt(&self.hblock_start_docid, "hblock_start_docid", &mut s);
+        ::protobuf::PbPrint::fmt(&self.hblock_handle_rank_stride, "hblock_handle_rank_stride", &mut s);
+        ::protobuf::PbPrint::fmt(&self.hblock_handle_rank, "hblock_handle_rank", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3315,16 +3395,18 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x12,\n\x05store\x18\x06\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
     \x12+\n\x04fast\x18\x07\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
     \x120\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
-    \0:\0\"e\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\
-    \x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\n\
-    \x12hblock_start_docid\x18\x03\x20\x03(\rB\0:\0\"\xf6\x01\n\x10DedFilePr\
-    opBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_ha\
-    ndle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\
-    \0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x12\x12\n\x08pk_total\
-    \x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\
-    \0\x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbigges\
-    t_key\x18\x15\x20\x01(\x0cB\0\x120\n\rtantivy_files\x18\x1e\x20\x01(\x0b\
-    2\x17.enginepb.DedFileTFilesB\0:\0B\0b\x06proto3\
+    \0:\0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\
+    \x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\x12\
+    \x1c\n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_hand\
+    le_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\x18\
+    \x05\x20\x03(\rB\0:\0\"\xf6\x01\n\x10DedFilePropBlock\x12\x10\n\x06lp_ke\
+    y\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\
+    \0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
+    \x18\x04\x20\x01(\x03B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\
+    \x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_k\
+    ey\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0c\
+    B\0\x120\n\rtantivy_files\x18\x1e\x20\x01(\x0b2\x17.enginepb.DedFileTFil\
+    esB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

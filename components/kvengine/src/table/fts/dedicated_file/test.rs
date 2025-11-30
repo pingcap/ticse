@@ -189,6 +189,43 @@ async fn test_finish_handle_block() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_handle_rank() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1;
+    options.handle_rank_stride = 1;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"ranked_lp")?;
+
+    for i in 0..1000 {
+        builder.add_pk(i * 5, 100, false)?;
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+    let iblock = dedicated_file.get_iblock()?;
+
+    let stride = iblock.get_hblock_handle_rank_stride() as usize;
+    assert_eq!(stride, 1);
+    let ranks = iblock.get_hblock_handle_rank();
+    let expected = ((dedicated_file.props().get_pk_total() as usize + stride - 1) / stride) + 1;
+    assert_eq!(ranks.len(), expected);
+    assert_eq!(
+        ranks.last().copied(),
+        Some(iblock.hblock_start_key.len() as u32)
+    );
+
+    for doc_id in 0..1000 {
+        let pk_bytes = dedicated_file.async_encoded_pk_at(doc_id).await?;
+        let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
+        assert_eq!(decoded_pk, (doc_id * 5) as i64);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_docid_accessors() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();

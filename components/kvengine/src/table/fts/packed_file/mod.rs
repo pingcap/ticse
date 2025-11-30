@@ -494,22 +494,15 @@ impl<Info> PackedFile<Info> {
     ///
     /// If a data block is returned, you should further check whether the data
     /// block contains the given logical partition key by yourself.
+    #[inline]
     fn find_data_block_index(
         &self,
         index_block: &ftspb::PackedFileIndexBlock,
         lp_key: &[u8],
     ) -> Option<usize> {
-        let n = index_block.data_block_start_keys.len();
-        let pos = crate::table::search(n, |i| {
-            index_block.data_block_start_keys[i].as_slice() > lp_key
-        });
-        // Now: [..pos), start_key <= lp_key
-        //      [pos..): start_key > lp_key
-        // So pos-1 is what we want.
-        if pos == 0 {
-            return None;
-        }
-        Some(pos - 1)
+        let start_keys = index_block.get_data_block_start_keys();
+        let pos = start_keys.partition_point(|key| key.as_slice() <= lp_key);
+        if pos == 0 { None } else { Some(pos - 1) }
     }
 }
 

@@ -37,6 +37,9 @@ pub struct DedicatedFileBuilderOptions {
     pub handle_block_size: usize,
     /// Checksum algorithm to use.
     pub checksum_type: ChecksumType,
+    /// Number of handles grouped into a single rank entry for fast doc-id
+    /// lookup. Must be greater than 0.
+    pub handle_rank_stride: u32,
 }
 
 impl Default for DedicatedFileBuilderOptions {
@@ -44,6 +47,7 @@ impl Default for DedicatedFileBuilderOptions {
         Self {
             handle_block_size: 8 * 1024 * 1024, // 8 MiB
             checksum_type: ChecksumType::Crc32c,
+            handle_rank_stride: 10_000,
         }
     }
 }
@@ -160,6 +164,9 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         // Check if LP key is empty as soon as it's provided
         if lp_key.is_empty() {
             bail!("Logical partition key cannot be empty");
+        }
+        if options.handle_rank_stride == 0 {
+            bail!("handle_rank_stride must be greater than 0");
         }
 
         let mut footer = DedicatedFileFooter::new();
@@ -397,6 +404,42 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         Ok(())
     }
 
+    fn build_handle_rank(&mut self) -> Result<()> {
+        let stride = self.options.handle_rank_stride;
+        self.iblock.set_hblock_handle_rank_stride(stride);
+        self.iblock.clear_hblock_handle_rank();
+        let total_pk = usize::try_from(self.props.pk_total).map_err(|_| {
+            anyhow!(
+                "pk_total {} exceeds usize::MAX while building handle rank",
+                self.props.pk_total
+            )
+        })?;
+        if total_pk == 0 {
+            self.iblock.hblock_handle_rank.push(0);
+            return Ok(());
+        }
+
+        let stride_usize = stride as usize;
+        let docids = self.iblock.hblock_start_docid.clone();
+        let block_count = self.iblock.hblock_start_key.len();
+        debug_assert_eq!(docids.len(), block_count + 1);
+
+        let mut doc_idx = 0usize;
+        {
+            let rank = self.iblock.mut_hblock_handle_rank();
+            while doc_idx < total_pk {
+                let block_idx = docids
+                    .partition_point(|&v| (v as usize) <= doc_idx)
+                    .saturating_sub(1)
+                    .min(docids.len().saturating_sub(2));
+                rank.push(block_idx as u32);
+                doc_idx = doc_idx.saturating_add(stride_usize);
+            }
+            rank.push(block_count as u32);
+        }
+        Ok(())
+    }
+
     /// Complete the build process, writing all remaining buffered data,
     /// metadata blocks, and footer. Returns the build summary.
     pub fn finish<D: tantivy::Directory + Clone>(
@@ -413,6 +456,7 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
 
         // Add the final offset to ensure N+1 length.
         self.iblock.hblock_offsets.push(self.offset);
+        self.build_handle_rank()?;
 
         // --- Write Data Block (containing all Tantivy files) ---
         let data_block_start_offset = self.offset;
@@ -559,7 +603,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::table::{fts::dedicated_file::test::dummy_tantivy_dir, ChecksumType};
+    use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
@@ -567,7 +611,7 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024, // 1 MiB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
     }
@@ -578,7 +622,7 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024, // 1 MiB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
     }
@@ -591,7 +635,7 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024, // 1 KB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         let mut builder: DedicatedFileBuilder<_, IntPk> =
             DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
@@ -620,7 +664,7 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024, // 1 KB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         let mut builder: DedicatedFileBuilder<_, CommonPk> =
             DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
@@ -750,7 +794,7 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024,
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         let res: Result<DedicatedFileBuilder<_, IntPk>> =
             DedicatedFileBuilder::new(writer, options, 1, 0, lp_key);
