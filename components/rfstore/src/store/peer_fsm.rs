@@ -1870,18 +1870,20 @@ impl<'a> PeerMsgHandler<'a> {
     /// Handle ingest that would go to L0 by triggering manual major compaction.
     ///
     /// When ingest_level == 0, we cannot directly ingest because L0 uses a
-    /// different file format. Instead, we trigger compaction to move data to L3,
-    /// then return ServerIsBusy to allow client retry.
+    /// different file format. Instead, we trigger compaction to move data to
+    /// L3, then return ServerIsBusy to allow client retry.
     ///
     /// Design decisions:
-    /// 1. We return ServerIsBusy immediately without waiting for proposal result
-    ///    to avoid blocking the ingest path
+    /// 1. We return ServerIsBusy immediately without waiting for proposal
+    ///    result to avoid blocking the ingest path
     /// 2. Even if proposal fails, we still return ServerIsBusy because:
     ///    - Transient Raft errors may resolve on retry
-    ///    - Client timeout will eventually stop retries if compaction never succeeds
-    ///    - Metrics (INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER) allow monitoring
-    /// 3. Multiple concurrent requests may all propose compaction, but compaction
-    ///    layer deduplicates (see comment below)
+    ///    - Client timeout will eventually stop retries if compaction never
+    ///      succeeds
+    ///    - Metrics (INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER) allow
+    ///      monitoring
+    /// 3. Multiple concurrent requests may all propose compaction, but
+    ///    compaction layer deduplicates (see comment below)
     fn handle_l0_ingest_overlap(
         &mut self,
         shard_id: u64,
@@ -1945,10 +1947,10 @@ impl<'a> PeerMsgHandler<'a> {
         // Note: We return ServerIsBusy immediately without waiting for proposal
         // result. This is intentional because:
         // 1. Proposal is asynchronous and may take time to commit
-        // 2. Even if proposal fails (e.g., due to transient Raft errors), client
-        //    retry may succeed on next attempt when conditions improve
-        // 3. The alternative (waiting for proposal result) would block the ingest
-        //    path and increase latency
+        // 2. Even if proposal fails (e.g., due to transient Raft errors), client retry
+        //    may succeed on next attempt when conditions improve
+        // 3. The alternative (waiting for proposal result) would block the ingest path
+        //    and increase latency
         // If proposal consistently fails, the client will eventually timeout or
         // the operator can investigate using INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER.
         let region_id = self.region_id();
