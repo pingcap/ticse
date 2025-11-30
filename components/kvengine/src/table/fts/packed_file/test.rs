@@ -163,7 +163,11 @@ async fn test_int_pk() -> Result<()> {
     assert!(lp1.has_newer_version(&IntPk::encode(3), 10, 150).await?);
     assert!(!lp1.has_newer_version(&IntPk::encode(3), 98, 150).await?);
 
-    let expected_lp1 = [(0usize, 1i64, 100u64, 0u8), (1, 2, 99, 0u8), (2, 3, 98, 1u8)];
+    let expected_lp1 = [
+        (0usize, 1i64, 100u64, 0u8),
+        (1, 2, 99, 0u8),
+        (2, 3, 98, 1u8),
+    ];
     for (doc_id, pk, version, deleted) in expected_lp1 {
         let (pk_bytes, ver, del) = lp1.async_at(doc_id).await?;
         assert_eq!(IntPk::decode(pk_bytes.as_ref())?, pk);
