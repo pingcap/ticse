@@ -52,24 +52,13 @@ where
     }
 
     #[inline]
-    async fn async_encoded_pk_at(&self, doc_id: usize) -> Result<Bytes> {
+    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
         let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
         let accessor = self.access_hblock(block_idx).await?;
-        Ok(accessor.encoded_pk_at(local_doc_id))
-    }
-
-    #[inline]
-    async fn async_version_at(&self, doc_id: usize) -> Result<u64> {
-        let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
-        let accessor = self.access_hblock(block_idx).await?;
-        Ok(accessor.version_at(local_doc_id))
-    }
-
-    #[inline]
-    async fn async_is_deleted_at(&self, doc_id: usize) -> Result<u8> {
-        let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
-        let accessor = self.access_hblock(block_idx).await?;
-        Ok(accessor.is_deleted_at(local_doc_id))
+        let pk = accessor.encoded_pk_at(local_doc_id);
+        let version = accessor.version_at(local_doc_id);
+        let is_deleted = accessor.is_deleted_at(local_doc_id);
+        Ok((pk, version, is_deleted))
     }
 }
 

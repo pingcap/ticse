@@ -46,18 +46,11 @@ where
     }
 
     #[inline]
-    async fn async_encoded_pk_at(&self, doc_id: usize) -> Result<Bytes> {
-        Ok(self.encoded_pk_at(doc_id))
-    }
-
-    #[inline]
-    async fn async_version_at(&self, doc_id: usize) -> Result<u64> {
-        Ok(self.version_at(doc_id))
-    }
-
-    #[inline]
-    async fn async_is_deleted_at(&self, doc_id: usize) -> Result<u8> {
-        Ok(self.is_deleted_at(doc_id))
+    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
+        let pk = self.encoded_pk_at(doc_id);
+        let version = self.version_at(doc_id);
+        let is_deleted = self.is_deleted_at(doc_id);
+        Ok((pk, version, is_deleted))
     }
 }
 
