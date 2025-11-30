@@ -33,7 +33,7 @@ compile_error!("DedicatedFile builder can't be compiled on a big-endian platform
 #[serde(rename_all = "kebab-case")]
 pub struct DedicatedFileBuilderOptions {
     /// Target size for Handle Blocks. Blocks may be larger if a single primary
-    /// key's data causes the block to exceed this size. Default is 1 MiB.
+    /// key's data causes the block to exceed this size. Default is 8 MiB.
     pub handle_block_size: usize,
     /// Checksum algorithm to use.
     pub checksum_type: ChecksumType,
@@ -42,7 +42,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 1024 * 1024, // 1 MiB
+            handle_block_size: 8 * 1024 * 1024, // 8 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }

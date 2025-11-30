@@ -95,11 +95,7 @@ async fn test_finish_handle_block() -> Result<()> {
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     let footer = dedicated_file.footer();
     assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
@@ -193,6 +189,38 @@ async fn test_finish_handle_block() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_docid_accessors() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 32;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"docid_lp")?;
+
+    for i in 0..6 {
+        builder.add_pk(i, 100 - i as u64, i % 2 == 1)?;
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+
+    for doc_id in 0..6 {
+        let pk_bytes = dedicated_file.async_encoded_pk_at(doc_id).await?;
+        let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
+        assert_eq!(decoded_pk, doc_id as i64);
+
+        let version = dedicated_file.async_version_at(doc_id).await?;
+        assert_eq!(version, 100 - doc_id as u64);
+
+        let is_deleted = dedicated_file.async_is_deleted_at(doc_id).await?;
+        assert_eq!(is_deleted, if doc_id % 2 == 1 { 1 } else { 0 });
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_int_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
@@ -208,11 +236,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     let result = dedicated_file
         .has_newer_version(&IntPk::encode(100), 40, 50)
@@ -239,11 +263,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract CommonPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Common(f) => f,
-        _ => panic!("Expected CommonPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_common().unwrap();
 
     let result = dedicated_file
         .has_newer_version(handle.as_bytes(), 40, 50)
@@ -276,11 +296,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     // Test cases with both negative and positive handles
     let test_cases = vec![
@@ -347,11 +363,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         // DedicatedFile::new() should succeed because metadata and footer are intact
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&corrupted_buffer).await?;
 
-        // Extract IntPk variant
-        let dedicated_file = match dedicated_file {
-            EDedicatedFile::Int(f) => f,
-            _ => panic!("Expected IntPk variant"),
-        };
+        let dedicated_file = dedicated_file.as_int().unwrap();
 
         // Accessing the corrupted handle block should fail
         let err = dedicated_file
@@ -427,11 +439,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     // Test PKs that should definitely be in the last block
     // We need to test PKs that are >= last_block_start_pk
@@ -504,11 +512,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
-    // Extract CommonPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Common(f) => f,
-        _ => panic!("Expected CommonPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_common().unwrap();
 
     // Test PKs that should definitely be in the last block
     // For common handles, we need to be more careful about which PKs are in the
@@ -573,11 +577,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let cache = HBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
     let dedicated_file_1 = DedicatedFile::new(file, cache.clone())?;
 
-    // Extract IntPk variant
-    let dedicated_file_1 = match dedicated_file_1 {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file_1 = dedicated_file_1.as_int().unwrap();
 
     let handle_index_1 = dedicated_file_1.get_iblock()?;
 
@@ -617,11 +617,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let file = Arc::new(ia_file);
     let dedicated_file_2 = DedicatedFile::new(file, cache.clone())?;
 
-    // Extract IntPk variant
-    let dedicated_file_2 = match dedicated_file_2 {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file_2 = dedicated_file_2.as_int().unwrap();
 
     let handle_index_2 = dedicated_file_2.get_iblock()?;
 

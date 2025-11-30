@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use xorf::Filter;
 
@@ -11,10 +11,11 @@ use crate::table::fts::iter::*;
 
 impl<Info, Pk: PkType> PkReader<Pk> for DedicatedFile<Info, Pk>
 where
-    HBlockAccessor<Pk>: EncodedPkAt<Pk>,
+    HBlockAccessor<Pk>: super::EncodedPkAtInternal,
 {
     type Iterator = DedicatedFilePkIterator<Info, Pk>;
 
+    #[inline]
     fn pk_iter(&self) -> Result<Self::Iterator> {
         DedicatedFilePkIterator::<Info, Pk>::new(self.clone())
     }
@@ -45,40 +46,30 @@ where
             version,
             max_version,
             accessor.n_pk as usize,
-            |i| Ok(accessor.unsafe_versions[i]),
-            |i| accessor.encoded_pk_at(i),
+            |i| Ok(accessor.version_at(i)),
+            |i| Ok(accessor.encoded_pk_at(i)),
         )
     }
-}
 
-impl EncodedPkAt<IntPk> for HBlockAccessor<IntPk> {
-    fn encoded_pk_at(&self, i: usize) -> Result<Bytes> {
-        if i >= self.n_pk as usize {
-            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
-        }
-        let start_offset = i * 8; // Each encoded i64 is exactly 8 bytes
-        let end_offset = start_offset + 8;
-        Ok(self.pk_data.slice(start_offset..end_offset))
+    #[inline]
+    async fn async_encoded_pk_at(&self, doc_id: usize) -> Result<Bytes> {
+        let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
+        let accessor = self.access_hblock(block_idx).await?;
+        Ok(accessor.encoded_pk_at(local_doc_id))
     }
-}
 
-impl EncodedPkAt<CommonPk> for HBlockAccessor<CommonPk> {
-    fn encoded_pk_at(&self, i: usize) -> Result<Bytes> {
-        if i >= self.n_pk as usize {
-            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
-        }
-        // Common PK: use offset array to extract data
-        let start_offset = self.unsafe_pk_common_offsets[i] as usize;
-        let end_offset = self.unsafe_pk_common_offsets[i + 1] as usize;
-        if start_offset > end_offset || end_offset > self.pk_data.len() {
-            bail!(
-                "Invalid PK offsets: start={}, end={}, pk_data_len={}",
-                start_offset,
-                end_offset,
-                self.pk_data.len()
-            );
-        }
-        Ok(self.pk_data.slice(start_offset..end_offset))
+    #[inline]
+    async fn async_version_at(&self, doc_id: usize) -> Result<u64> {
+        let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
+        let accessor = self.access_hblock(block_idx).await?;
+        Ok(accessor.version_at(local_doc_id))
+    }
+
+    #[inline]
+    async fn async_is_deleted_at(&self, doc_id: usize) -> Result<u8> {
+        let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
+        let accessor = self.access_hblock(block_idx).await?;
+        Ok(accessor.is_deleted_at(local_doc_id))
     }
 }
 
@@ -92,6 +83,7 @@ pub struct DedicatedFilePkIterator<Info, Pk: PkType> {
 }
 
 impl<Info, Pk: PkType> DedicatedFilePkIterator<Info, Pk> {
+    #[inline]
     pub fn new(ded_file: DedicatedFile<Info, Pk>) -> Result<Self> {
         let hblock_index = ded_file.get_iblock()?;
         let total_hblocks = hblock_index.hblock_start_key.len();
@@ -109,7 +101,7 @@ impl<Info, Pk: PkType> DedicatedFilePkIterator<Info, Pk> {
 
 impl<Info, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk>
 where
-    HBlockAccessor<Pk>: EncodedPkAt<Pk>,
+    HBlockAccessor<Pk>: super::EncodedPkAtInternal,
 {
     async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>> {
         loop {
@@ -135,9 +127,9 @@ where
             } else {
                 // Get next item from current block
                 let handle_block = self.current_hblock.as_ref().unwrap();
-                let version = handle_block.unsafe_versions[self.next_pk];
-                let is_deleted = handle_block.unsafe_delete_marks[self.next_pk];
-                let pk_bytes = handle_block.encoded_pk_at(self.next_pk)?;
+                let version = handle_block.version_at(self.next_pk);
+                let is_deleted = handle_block.is_deleted_at(self.next_pk);
+                let pk_bytes = handle_block.encoded_pk_at(self.next_pk);
 
                 self.next_pk += 1;
                 return Ok(Some((pk_bytes, version, is_deleted)));
