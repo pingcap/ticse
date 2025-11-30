@@ -17,7 +17,7 @@ use crate::table::fts::{
     dedicated_file::{
         DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
     },
-    iter::{CommonPk, EncodedPkAt, PkReader, PkType},
+    iter::{CommonPk, PkReader, PkType},
     packed_file::{
         EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
         PackedFileBuilderOptions,
@@ -316,7 +316,7 @@ fn write_lp_to_packed<W: std::io::Write>(
         EPackedFileLp::Int(_) => {
             for mapping in &merge_mapping.doc_mapping {
                 let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
-                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
                 let version = lp.version_at(mapping.doc_id as usize);
                 let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
                 let pk = IntPk::decode(pk_encoded.as_ref())?;
@@ -326,7 +326,7 @@ fn write_lp_to_packed<W: std::io::Write>(
         EPackedFileLp::Common(_) => {
             for mapping in &merge_mapping.doc_mapping {
                 let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
-                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
                 let version = lp.version_at(mapping.doc_id as usize);
                 let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
                 builder.add_pk_common(&pk_encoded, version, is_deleted != 0)?;
@@ -367,7 +367,7 @@ fn write_lp_to_dedicated(
         )?;
         for mapping in &merge_mapping.doc_mapping {
             let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
-            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
             let version = lp.version_at(mapping.doc_id as usize);
             let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
             let pk = IntPk::decode(pk_encoded.as_ref())?;
@@ -390,7 +390,7 @@ fn write_lp_to_dedicated(
         )?;
         for mapping in &merge_mapping.doc_mapping {
             let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
-            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize)?;
+            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
             let version = lp.version_at(mapping.doc_id as usize);
             let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
             builder.add_pk(pk_encoded.as_ref(), version, is_deleted != 0)?;
