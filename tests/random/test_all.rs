@@ -27,7 +27,7 @@ use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClientOptions,
     keyspace::make_row_key,
-    oss::{prepare_dfs, ObjectStorageService},
+    oss::{prepare_builtin_dfs, prepare_dfs, ObjectStorageService},
     tidb::TidbCluster,
     util::broadcast_schema_file_request_and_check,
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
@@ -72,6 +72,15 @@ const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to
 
 #[test]
 fn test_random_all() {
+    test_random_all_impl(false);
+}
+
+#[test]
+fn test_random_builtin_all() {
+    test_random_all_impl(true);
+}
+
+fn test_random_all_impl(use_builtin_dfs: bool) {
     init_logger();
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -86,7 +95,11 @@ fn test_random_all() {
     info!("switches: {:?}", switches);
 
     // Prepare.
-    let (_temp_dir, oss, dfs_config) = prepare_dfs("oss_");
+    let (_temp_dir, oss, dfs_config) = if use_builtin_dfs {
+        prepare_builtin_dfs("builtin_")
+    } else {
+        prepare_dfs("oss_")
+    };
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         dfs_config.clone(),
