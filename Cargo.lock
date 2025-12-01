@@ -9297,6 +9297,7 @@ dependencies = [
  "proptest",
  "protobuf",
  "raft",
+ "raft-proto",
  "raft_log_engine",
  "raftstore",
  "rand 0.8.5",
