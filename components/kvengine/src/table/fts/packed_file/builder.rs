@@ -12,7 +12,13 @@ use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row
 use xorf::BinaryFuse8;
 
 use super::PackedFileFooter;
-use crate::{codecutil::next_aligned_offset, table::ChecksumType};
+use crate::{
+    codecutil::next_aligned_offset,
+    table::{
+        fts::{CommonPk, IntPk, PkType},
+        ChecksumType,
+    },
+};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
@@ -325,8 +331,36 @@ impl<W: Write> PackedFileBuilder<W> {
         Ok(())
     }
 
+    #[inline]
+    pub fn add_pk<Pk: PkType>(
+        &mut self,
+        pk: Pk::T<'_>,
+        version: u64,
+        is_deleted: bool,
+    ) -> Result<()> {
+        // This `if` will be eliminated during compilation because TypeId::of()
+        // is const.
+        if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
+            debug_assert_eq!(
+                std::any::TypeId::of::<Pk::T<'_>>(),
+                std::any::TypeId::of::<i64>()
+            );
+            let pk_val = unsafe { *(&pk as *const Pk::T<'_> as *const i64) };
+            self.add_pk_int(pk_val, version, is_deleted)
+        } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
+            debug_assert_eq!(
+                std::any::TypeId::of::<Pk::T<'_>>(),
+                std::any::TypeId::of::<&[u8]>()
+            );
+            let pk_val = unsafe { *(&pk as *const Pk::T<'_> as *const &[u8]) };
+            self.add_pk_common(pk_val, version, is_deleted)
+        } else {
+            panic!("Unsupported Pk type");
+        }
+    }
+
     /// Adds a primary key to the current logical partition (for int PK).
-    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
+    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_deleted: bool) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before adding PKs.");
         }
@@ -335,7 +369,7 @@ impl<W: Write> PackedFileBuilder<W> {
         }
 
         let pk_encoded = crate::table::fts::iter::IntPk::encode(pk);
-        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
+        self.add_pk_encoded_(&pk_encoded, version, is_deleted)?;
 
         self.current_row_key.clear();
         append_row_key(&mut self.current_row_key, self.this_lp.table_id, pk)?;
@@ -349,7 +383,7 @@ impl<W: Write> PackedFileBuilder<W> {
     }
 
     /// Adds a primary key to the current logical partition (for common PK).
-    pub fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
+    pub fn add_pk_common(&mut self, pk: &[u8], version: u64, is_deleted: bool) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before adding PKs.");
         }
@@ -360,7 +394,7 @@ impl<W: Write> PackedFileBuilder<W> {
             bail!("Common PK cannot be empty.");
         }
 
-        self.add_pk_encoded_(pk, version, is_delete)?;
+        self.add_pk_encoded_(pk, version, is_deleted)?;
 
         self.current_row_key.clear();
         append_common_handle_row_key(&mut self.current_row_key, self.this_lp.table_id, pk)?;
