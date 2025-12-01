@@ -51,7 +51,10 @@ impl ThroughputLimiter {
         pd_client: Arc<dyn PdClient>,
         runtime: tokio::runtime::Handle,
     ) -> Result<Self> {
-        info!("create throughput limiter: {}/sec", config.max_throughput);
+        info!(
+            "create throughput limiter: {} MiB/sec",
+            config.max_throughput.as_mb_f64()
+        );
         let limiter = <Limiter>::builder(config.max_throughput.0 as f64)
             .refill(Duration::from_millis(1))
             .build();

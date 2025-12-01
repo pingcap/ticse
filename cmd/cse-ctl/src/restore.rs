@@ -384,7 +384,10 @@ fn show_restore_keyspace_info(
     }
 
     if args.max_throughput.0 > 0 {
-        println!("max_throughput: {} MiB/sec", args.max_throughput.as_mb_f64());
+        println!(
+            "max_throughput: {} MiB/sec",
+            args.max_throughput.as_mb_f64()
+        );
     } else {
         println!("max_throughput: unlimited");
     }
