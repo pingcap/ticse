@@ -9,10 +9,7 @@ use xorf::Filter;
 use super::{DedicatedFile, HBlockAccessor};
 use crate::table::fts::iter::*;
 
-impl<Info, Pk: PkType> PkReader<Pk> for DedicatedFile<Info, Pk>
-where
-    HBlockAccessor<Pk>: super::EncodedPkAtInternal,
-{
+impl<Info, Pk: PkType> PkReader<Pk> for DedicatedFile<Info, Pk> {
     type Iterator = DedicatedFilePkIterator<Info, Pk>;
 
     #[inline]
@@ -88,10 +85,7 @@ impl<Info, Pk: PkType> DedicatedFilePkIterator<Info, Pk> {
     }
 }
 
-impl<Info, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk>
-where
-    HBlockAccessor<Pk>: super::EncodedPkAtInternal,
-{
+impl<Info, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk> {
     async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>> {
         loop {
             // Check if we need to load a new block

@@ -577,18 +577,36 @@ impl<Info> EDedicatedFile<Info> {
     }
 
     #[inline]
-    pub fn as_int(&self) -> Option<&DedicatedFile<Info, IntPk>> {
+    pub fn as_int(&self) -> Result<&DedicatedFile<Info, IntPk>> {
         match self {
-            EDedicatedFile::Int(file) => Some(file),
-            _ => None,
+            EDedicatedFile::Int(file) => Ok(file),
+            _ => Err(anyhow!("Unexpected LP type, expect Int")),
         }
     }
 
     #[inline]
-    pub fn as_common(&self) -> Option<&DedicatedFile<Info, CommonPk>> {
+    pub fn as_common(&self) -> Result<&DedicatedFile<Info, CommonPk>> {
         match self {
-            EDedicatedFile::Common(file) => Some(file),
-            _ => None,
+            EDedicatedFile::Common(file) => Ok(file),
+            _ => Err(anyhow!("Unexpected LP type, expect Common")),
+        }
+    }
+
+    /// Returns the PackedFileLp as the specified Pk type.
+    #[inline]
+    pub fn as_pk<Pk: PkType>(&self) -> Result<&DedicatedFile<Info, Pk>> {
+        // This `if` will be eliminated during compilation because TypeId::of()
+        // is const.
+        if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
+            return self.as_int().map(|lp| unsafe {
+                std::mem::transmute::<&DedicatedFile<Info, IntPk>, &DedicatedFile<Info, Pk>>(lp)
+            });
+        } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
+            return self.as_common().map(|lp| unsafe {
+                std::mem::transmute::<&DedicatedFile<Info, CommonPk>, &DedicatedFile<Info, Pk>>(lp)
+            });
+        } else {
+            Err(anyhow!("Unsupported Pk type"))
         }
     }
 
@@ -980,12 +998,20 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
 
     /// Returns the encoded primary key bytes at the given index.
     #[inline]
-    #[allow(private_bounds)]
-    pub fn encoded_pk_at(&self, local_i: usize) -> Bytes
-    where
-        Self: EncodedPkAtInternal,
-    {
-        self.encoded_pk_at_internal(local_i)
+    pub fn encoded_pk_at(&self, local_i: usize) -> Bytes {
+        // This `if` will be eliminated during compilation because TypeId::of()
+        // is const.
+        if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
+            let start_offset = local_i * 8; // Each encoded i64 is exactly 8 bytes
+            let end_offset = start_offset + 8;
+            self.pk_data.slice(start_offset..end_offset)
+        } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
+            let start_offset = self.unsafe_pk_common_offsets[local_i] as usize;
+            let end_offset = self.unsafe_pk_common_offsets[local_i + 1] as usize;
+            self.pk_data.slice(start_offset..end_offset)
+        } else {
+            panic!("Unsupported Pk type");
+        }
     }
 
     /// Verify the checksum of this Handle Block
@@ -1012,26 +1038,5 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         }
 
         Ok(())
-    }
-}
-
-trait EncodedPkAtInternal {
-    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes;
-}
-
-impl EncodedPkAtInternal for HBlockAccessor<IntPk> {
-    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes {
-        let start_offset = local_doc_id * 8; // Each encoded i64 is exactly 8 bytes
-        let end_offset = start_offset + 8;
-        self.pk_data.slice(start_offset..end_offset)
-    }
-}
-
-impl EncodedPkAtInternal for HBlockAccessor<CommonPk> {
-    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes {
-        // Common PK: use offset array to extract data
-        let start_offset = self.unsafe_pk_common_offsets[local_doc_id] as usize;
-        let end_offset = self.unsafe_pk_common_offsets[local_doc_id + 1] as usize;
-        self.pk_data.slice(start_offset..end_offset)
     }
 }

@@ -116,7 +116,7 @@ impl WrittenSize for Vec<u8> {
 /// The builder checks this order and returns an error if violated.
 /// It buffers at most one Handle Block's worth of data to minimize memory
 /// usage.
-pub struct DedicatedFileBuilder<W: Write, Pk: DedPkExt> {
+pub struct DedicatedFileBuilder<W: Write, Pk: PkType> {
     writer: W,
     options: DedicatedFileBuilderOptions,
     table_id: i64,
@@ -152,7 +152,7 @@ pub struct DedicatedFileBuildSummary {
     pub props: ftspb::DedFilePropBlock,
 }
 
-impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
+impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
     /// Create a new `DedicatedFileBuilder`.
     pub fn new(
         writer: W,
@@ -292,9 +292,9 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         Ok(())
     }
 
-    fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
+    fn add_pk_int(&mut self, pk: i64, version: u64, is_deleted: bool) -> Result<()> {
         let pk_encoded = IntPk::encode(pk);
-        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
+        self.add_pk_encoded_(&pk_encoded, version, is_deleted)?;
         self.current_row_key.clear();
         append_row_key(&mut self.current_row_key, self.table_id, pk)?;
         Self::update_row_key_bounds(
@@ -305,11 +305,11 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         Ok(())
     }
 
-    fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
+    fn add_pk_common(&mut self, pk: &[u8], version: u64, is_deleted: bool) -> Result<()> {
         if pk.is_empty() {
             bail!("Common PK cannot be empty.");
         }
-        self.add_pk_encoded_(pk, version, is_delete)?;
+        self.add_pk_encoded_(pk, version, is_deleted)?;
         self.current_row_key.clear();
         append_common_handle_row_key(&mut self.current_row_key, self.table_id, pk)?;
         Self::update_row_key_bounds(
@@ -322,7 +322,25 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
 
     #[inline]
     pub fn add_pk(&mut self, pk: Pk::T<'_>, version: u64, is_deleted: bool) -> Result<()> {
-        Pk::add_pk(self, pk, version, is_deleted)
+        // This `if` will be eliminated during compilation because TypeId::of()
+        // is const.
+        if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
+            debug_assert_eq!(
+                std::any::TypeId::of::<Pk::T<'_>>(),
+                std::any::TypeId::of::<i64>()
+            );
+            let pk_val = unsafe { *(&pk as *const Pk::T<'_> as *const i64) };
+            self.add_pk_int(pk_val, version, is_deleted)
+        } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
+            debug_assert_eq!(
+                std::any::TypeId::of::<Pk::T<'_>>(),
+                std::any::TypeId::of::<&[u8]>()
+            );
+            let pk_val = unsafe { *(&pk as *const Pk::T<'_> as *const &[u8]) };
+            self.add_pk_common(pk_val, version, is_deleted)
+        } else {
+            panic!("Unsupported Pk type");
+        }
     }
 
     /// Serialize and write the current Handle Block.
@@ -561,40 +579,6 @@ impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
         if next_offset > written {
             buf.put_bytes(0, next_offset - written);
         }
-    }
-}
-
-/// Extension trait that wires PK-type specific add helpers into the builder.
-pub trait DedPkExt: PkType + Sized {
-    fn add_pk<W: Write>(
-        builder: &mut DedicatedFileBuilder<W, Self>,
-        pk: Self::T<'_>,
-        version: u64,
-        is_deleted: bool,
-    ) -> Result<()>;
-}
-
-impl DedPkExt for IntPk {
-    #[inline]
-    fn add_pk<W: Write>(
-        builder: &mut DedicatedFileBuilder<W, IntPk>,
-        pk: i64,
-        version: u64,
-        is_deleted: bool,
-    ) -> Result<()> {
-        builder.add_pk_int(pk, version, is_deleted)
-    }
-}
-
-impl DedPkExt for CommonPk {
-    #[inline]
-    fn add_pk<W: Write>(
-        builder: &mut DedicatedFileBuilder<W, CommonPk>,
-        pk: &[u8],
-        version: u64,
-        is_deleted: bool,
-    ) -> Result<()> {
-        builder.add_pk_common(pk, version, is_deleted)
     }
 }
 

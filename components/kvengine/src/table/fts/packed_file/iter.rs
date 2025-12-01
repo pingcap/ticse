@@ -6,14 +6,11 @@ use kvenginepb::fts as ftspb;
 use xorf::Filter;
 
 use super::{EPackedFileLp, PackedFile, PackedFileDataBlockAccessor, PackedFileLp};
-use crate::table::fts::{iter::*, packed_file::EncodedPkAtInternal};
+use crate::table::fts::iter::*;
 
 // ============= PK Iterators =============
 
-impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk>
-where
-    PackedFileLp<Pk>: EncodedPkAtInternal,
-{
+impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
     type Iterator = PackedFileLpPkIterator<Pk>;
 
     #[inline]
@@ -61,10 +58,7 @@ pub struct PackedFileLpPkIterator<Pk: PkType> {
     current_index: usize,
 }
 
-impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk>
-where
-    PackedFileLp<Pk>: EncodedPkAtInternal,
-{
+impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk> {
     async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>> {
         if self.current_index >= self.lp.props().get_n_pk() as usize {
             return Ok(None);

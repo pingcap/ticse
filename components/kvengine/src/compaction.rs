@@ -65,8 +65,7 @@ use crate::{
             columnar_l0_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, rewrite_dedicated_file,
             rewrite_packed_file, ColumnarToFtsL0Opts, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsBuildOptions, FtsLevels, HBlockCache, InplaceResult, InplaceSpec,
-            KeyRange as FtsKeyRange, L2File, PackedFile, PackedFileBuilderOptions,
-            PackedFileMergeOpt,
+            KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -572,16 +571,6 @@ impl FtsPendingWork {
     }
 }
 
-fn fts_l2_file_size(file: &L2File) -> u64 {
-    if let Some(int_file) = file.as_int() {
-        int_file.file().size()
-    } else if let Some(common_file) = file.as_common() {
-        common_file.file().size()
-    } else {
-        0
-    }
-}
-
 fn collect_fts_trim_overbound_tasks(
     levels: &FtsLevels,
     shard_bound: DataBound<'_>,
@@ -632,7 +621,7 @@ fn collect_fts_trim_overbound_tasks(
             if !shard_bound.overlap_bound(file_bound) {
                 pending.remove_l2.push(file.id());
             } else if !shard_bound.contains_bound(file_bound) {
-                pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+                pending.push_task(FtsInplaceTask::l2(file.id()), file.file().size());
             }
         }
     }
@@ -688,7 +677,7 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
                 .inner_delete_bounds()
                 .any(|range| range.overlap_bound(bound))
             {
-                pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+                pending.push_task(FtsInplaceTask::l2(file.id()), file.file().size());
             }
         }
     }
@@ -708,7 +697,7 @@ fn collect_fts_truncate_tasks(levels: &FtsLevels) -> FtsPendingWork {
     }
     for files in levels.l2().values() {
         for file in files {
-            pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+            pending.push_task(FtsInplaceTask::l2(file.id()), file.file().size());
         }
     }
     pending
