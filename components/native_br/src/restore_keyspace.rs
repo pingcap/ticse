@@ -737,7 +737,7 @@ impl BackupCluster {
         let is_error_can_tolerate = |err: &Error| -> bool {
             if matches!(
                 err,
-                Error::RfengineHttpRequestError(_)
+                Error::RfengineHttpNetworkError(_)
                     | Error::PdError(pd_client::Error::StoreTombstone(_))
             ) {
                 true

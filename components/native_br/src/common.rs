@@ -46,7 +46,7 @@ use tikv_util::{
 use crate::{
     archive::{get_archived_wal_addresses, get_archived_wals_from_addresses, StoreMeta},
     backup::IncrementalBackupFile,
-    error::{Error, HttpRequestError, Result},
+    error::{Error, HttpNetworkError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     wal::{
         assemble_wal_chunks_to_wal_file, AssembledWalData, LocalWal, LocalWalChunks, WalChunkData,
@@ -78,24 +78,24 @@ pub async fn send_request_to_store(
     let uri_str = format!("{}", req.uri());
     let resp = tokio::time::timeout(timeout, client.request(req))
         .await
-        .map_err(|_| HttpRequestError::Timeout(format!("send request to {uri_str}"), timeout))?;
+        .map_err(|_| HttpNetworkError::Timeout(format!("send request to {uri_str}"), timeout))?;
     if let Err(err) = resp {
         error!("send request to store failed"; "store" => store.id, "err" => ?err, "uri" => ?uri_str);
-        return Err(HttpRequestError::Http(uri_str, err).into());
+        return Err(HttpNetworkError::Http(uri_str, err).into());
     }
     let resp = resp.unwrap();
     let is_pb_resp = resp.headers().is_content_type_protobuf();
     let status = resp.status();
     let body = tokio::time::timeout(timeout, hyper::body::to_bytes(resp.into_body()))
         .await
-        .map_err(|_| HttpRequestError::Timeout(format!("read response from {uri_str}"), timeout))?;
+        .map_err(|_| HttpNetworkError::Timeout(format!("read response from {uri_str}"), timeout))?;
     if !status.is_success() {
         let body = body.unwrap_or_default();
         if !is_pb_resp {
             let err_msg = body.to_str_lossy().to_string();
             error!("send request to store failed"; "store" => store.id, "uri" => ?uri_str,
                 "err" => &err_msg, "status" => ?status);
-            return Err(Error::HttpError(status, err_msg));
+            return Err(Error::HttpServerError(status, err_msg));
         } else {
             let mut err = kvproto::errorpb::Error::default();
             err.merge_from_bytes(body.as_ref()).map_err(|e| -> Error {
@@ -114,7 +114,7 @@ pub async fn send_request_to_store(
                 "convert response failed, store {}, err {:?}, uri {:?}",
                 store.id, err, uri_str,
             );
-            Err(HttpRequestError::Http(uri_str, err).into())
+            Err(HttpNetworkError::Http(uri_str, err).into())
         }
     }
 }
@@ -130,7 +130,7 @@ pub async fn send_request_to_store_with_retry<F>(
 where
     F: Fn() -> Request<Body>,
 {
-    let is_error_retryable = |err: &Error| matches!(err, Error::HttpRequestError(_));
+    let is_error_retryable = |err: &Error| matches!(err, Error::HttpNetworkerError(_));
     let client = match security_mgr_or_client {
         Either::Left(security_mgr) => {
             Cow::Owned(security_mgr.http_client(hyper::Client::builder())?)
@@ -344,7 +344,7 @@ async fn fetch_rfengine_wal_chunk(
     send_request_to_store_with_retry(req, store, Either::Left(security_mgr), timeout)
         .await
         .map_err(|err| match err {
-            Error::HttpError(status, msg) => {
+            Error::HttpServerError(status, msg) => {
                 if status == StatusCode::GONE {
                     info!("fetch rfengine wal chunk: epoch overwritten"; "epoch_id" => epoch_id, "msg" => msg);
                     Error::RfengineWalEpochOverwritten {epoch_id}
@@ -352,7 +352,7 @@ async fn fetch_rfengine_wal_chunk(
                     Error::RfengineHttpSvrError(format!("{status}:{msg}"))
                 }
             }
-            Error::HttpRequestError(e) => Error::RfengineHttpRequestError(e),
+            Error::HttpNetworkerError(e) => Error::RfengineHttpNetworkError(e),
             _ => err,
         })
 }

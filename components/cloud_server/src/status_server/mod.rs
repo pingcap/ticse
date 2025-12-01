@@ -897,7 +897,11 @@ impl StatusServer {
             // get all active shard stats lite.
             let all_active_lite = engine.get_all_active_shard_stats_lite();
             res = serde_json::to_string(&all_active_lite);
+        } else if path.starts_with("/kvengine/files_with_type") {
+            let files_with_type = Self::dump_kvengine_files_with_type(req, engine);
+            res = serde_json::to_string(&files_with_type);
         } else if path.starts_with("/kvengine/files") {
+            // NOTE: Must be the last for /kvengine/files... paths.
             let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
                 .get_all_shard_id_vers()
                 .iter()
@@ -916,9 +920,6 @@ impl StatusServer {
                 .collect::<Vec<_>>();
             all_shard_files.push((0, blacklist_file_ids));
             res = serde_json::to_string(&all_shard_files);
-        } else if path.starts_with("/kvengine/files_with_type") {
-            let files_with_type = Self::dump_kvengine_files_with_type(req, engine);
-            res = serde_json::to_string(&files_with_type);
         } else if path.starts_with("/kvengine/compactor") {
             let remote_urls = engine.comp_client.get_remote_compactors();
             res = serde_json::to_string_pretty(&remote_urls);
@@ -2664,6 +2665,22 @@ impl StatusServer {
                                     .kvengine
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
+                            }
+                            (Method::GET, path) if path.starts_with("/kv_files_with_type") => {
+                                // For backward compatibility.
+                                // TODO: remove after all tikv-api are using "/kvengine/files_with_type"
+                                let files_with_type = Self::dump_kvengine_files_with_type(req, &ctx.kvengine);
+                                let resp = match serde_json::to_string(&files_with_type) {
+                                    Ok(json) => Response::builder()
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Body::from(json))
+                                        .unwrap(),
+                                    Err(err) => make_response(StatusCode::INTERNAL_SERVER_ERROR, format!("Internal Server Error: {:?}", err)),
+                                };
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .kvengine
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                Ok(resp)
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {

@@ -43,7 +43,7 @@ use kvengine::{
     },
 };
 use kvproto::metapb::Store;
-use native_br::{common::send_request_to_store_with_retry, error::Error::HttpError};
+use native_br::{common::send_request_to_store_with_retry, error::Error::HttpServerError};
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
@@ -337,7 +337,7 @@ pub(crate) async fn request_major_compact_on_store(
             );
             Ok(())
         }
-        Err(HttpError(status, msg)) if status == StatusCode::NOT_FOUND => {
+        Err(HttpServerError(status, msg)) if status == StatusCode::NOT_FOUND => {
             info!(
                 "{} request_major_compact_on_store: region not found", keyspace_id;
                 "msg" => msg

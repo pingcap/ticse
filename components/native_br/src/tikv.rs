@@ -9,18 +9,24 @@ use std::{
 };
 
 use collections::{HashMap, HashSet};
-use http::Request;
+use http::{Request, StatusCode};
 use hyper::Body;
 use parking_lot::Mutex;
 use pd_client::PdClient;
 use security::HttpClient;
-use tikv_util::{box_err, box_try, box_try_join, error, time::Instant, Either};
+use tikv_util::{box_err, box_try, box_try_join, error, info, time::Instant, Either};
 use tokio::sync::RwLock;
 
 use crate::{
     common::send_request_to_store_with_retry,
     error::{Error, Result},
 };
+
+// TODO: change to use KV_FILES_WITH_TYPE_API when all TiKV support it.
+const KV_FILES_WITH_TYPE_API_COMPATIBLE: &str = "/kv_files_with_type";
+
+#[allow(dead_code)]
+const KV_FILES_WITH_TYPE_API: &str = "/kvengine/files_with_type";
 
 /// Manage the existed files on TiKV servers.
 ///
@@ -172,31 +178,39 @@ impl StoreFiles {
         let store = box_try!(self.pd_client.get_store_async(self.store_id).await);
         let sec_mgr = self.pd_client.get_security_mgr();
         let uri = box_try!(sec_mgr.build_uri(format!(
-            "{}/kvengine/files_with_type?filter=sst",
-            store.status_address
+            "{}{}?filter=sst",
+            store.status_address, KV_FILES_WITH_TYPE_API_COMPATIBLE
         )));
         let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
-        let resp = box_try!(
-            send_request_to_store_with_retry(
-                req,
-                &store,
-                Either::Right(&self.http_client),
-                self.req_timeout
-            )
-            .await
-        );
+        let resp = send_request_to_store_with_retry(
+            req,
+            &store,
+            Either::Right(&self.http_client),
+            self.req_timeout,
+        )
+            .await;
+        match resp {
+            Ok(resp) => {
+                let mut files_with_type_resp: FilesWithTypeResponse = serde_json::from_slice(&resp)
+                    .map_err(|err| -> Error {
+                        box_err!(
+                            "parse files_with_type response from store {} failed: {}",
+                            self.store_id,
+                            err
+                        )
+                    })?;
+                *existed_sst_files = files_with_type_resp.remove("sst").unwrap_or_default();
+            }
+            Err(Error::HttpServerError(status, _)) if status == StatusCode::NOT_FOUND => {
+                info!("files_with_type API is not supported"; "store" => self.store_id);
+                // The interface is not supported.
+                // Consider no files existed on this store.
+                existed_sst_files.clear();
+            }
+            Err(err) => return Err(box_err!(err)),
+        };
 
-        let mut files_with_type_resp: FilesWithTypeResponse = serde_json::from_slice(&resp)
-            .map_err(|err| -> Error {
-                box_err!(
-                    "parse files_with_type response from store {} failed: {}",
-                    self.store_id,
-                    err
-                )
-            })?;
-        *existed_sst_files = files_with_type_resp.remove("sst").unwrap_or_default();
         self.set_update_time(now);
-
         drop(existed_sst_files);
 
         Ok(())
