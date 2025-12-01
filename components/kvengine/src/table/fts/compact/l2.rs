@@ -9,7 +9,7 @@ use futures::TryStreamExt;
 use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes};
 use crate::table::fts::{
     dedicated_file::{
-        DedPkExt, DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
+        DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
     },
     iter::{CommonPk, OrderedPkIterator, PkReader, PkType},
     FtsBuildOptions, IntPk,
@@ -47,11 +47,7 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     table_id: i64,
     lp_key: &[u8],
     index_id: i64,
-) -> Result<Option<super::L2FileOutput>>
-where
-    DedicatedFile<(), Pk>: PkReader<Pk>,
-    Pk: DedPkExt,
-{
+) -> Result<Option<super::L2FileOutput>> {
     let mut mapping_iters = Vec::with_capacity(files.len());
     for file in files {
         mapping_iters.push(file.pk_iter()?);
@@ -153,10 +149,7 @@ pub async fn merge_fts_l2_files(
     if props0.get_is_int_handle() {
         let files: Vec<&DedicatedFile<(), IntPk>> = files
             .iter()
-            .map(|file| {
-                file.as_int()
-                    .ok_or_else(|| anyhow!("int-handle dedicated file expected"))
-            })
+            .map(|file| file.as_int())
             .collect::<Result<_>>()?;
         merge_fts_l2_files_::<IntPk>(
             &files,
@@ -172,10 +165,7 @@ pub async fn merge_fts_l2_files(
     } else {
         let files: Vec<&DedicatedFile<(), CommonPk>> = files
             .iter()
-            .map(|file| {
-                file.as_common()
-                    .ok_or_else(|| anyhow!("common-handle dedicated file expected"))
-            })
+            .map(|file| file.as_common())
             .collect::<Result<_>>()?;
         merge_fts_l2_files_::<CommonPk>(
             &files,

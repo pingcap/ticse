@@ -3,7 +3,16 @@
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-pub trait PkType: Send + Sync + 'static {
+/// We don't allow PkType to be implemented outside this module, so here we use
+/// the sealed trait pattern.
+mod private {
+    pub trait Sealed {}
+}
+
+impl private::Sealed for IntPk {}
+impl private::Sealed for CommonPk {}
+
+pub trait PkType: private::Sealed + Send + Sync + 'static {
     const IS_INT: bool;
     type T<'a>;
 

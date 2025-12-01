@@ -691,18 +691,38 @@ struct PackedFileLpCore<Pk: PkType> {
 
 impl EPackedFileLp {
     /// Returns the PackedFileLp as IntPk type.
+    #[inline]
     pub fn as_int_lp(&self) -> Result<&PackedFileLp<IntPk>> {
         match self {
             EPackedFileLp::Int(lp) => Ok(lp),
-            EPackedFileLp::Common(_) => Err(anyhow!("Unexpected LP type Common")),
+            _ => Err(anyhow!("Unexpected LP type, expect Int")),
         }
     }
 
     /// Returns the PackedFileLp as CommonPk type.
+    #[inline]
     pub fn as_common_lp(&self) -> Result<&PackedFileLp<CommonPk>> {
         match self {
-            EPackedFileLp::Int(_) => Err(anyhow!("Unexpected LP type Int")),
             EPackedFileLp::Common(lp) => Ok(lp),
+            _ => Err(anyhow!("Unexpected LP type, expect Common")),
+        }
+    }
+
+    /// Returns the PackedFileLp as the specified Pk type.
+    #[inline]
+    pub fn as_pk<Pk: PkType>(&self) -> Result<&PackedFileLp<Pk>> {
+        // This `if` will be eliminated during compilation because TypeId::of()
+        // is const.
+        if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
+            return self.as_int_lp().map(|lp| unsafe {
+                std::mem::transmute::<&PackedFileLp<IntPk>, &PackedFileLp<Pk>>(lp)
+            });
+        } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
+            return self.as_common_lp().map(|lp| unsafe {
+                std::mem::transmute::<&PackedFileLp<CommonPk>, &PackedFileLp<Pk>>(lp)
+            });
+        } else {
+            panic!("Unsupported Pk type");
         }
     }
 
@@ -711,6 +731,7 @@ impl EPackedFileLp {
     /// Returns `&Bytes` which can be:
     /// - Used as `&[u8]` via automatic Deref coercion
     /// - Cloned efficiently with `clone()` (just increments Arc refcount)
+    #[inline]
     pub fn lp_key(&self) -> &Bytes {
         match self {
             EPackedFileLp::Int(lp) => lp.lp_key(),
@@ -719,6 +740,7 @@ impl EPackedFileLp {
     }
 
     /// Returns the properties.
+    #[inline]
     pub fn props(&self) -> &ftspb::PackedFileLpProps {
         match self {
             EPackedFileLp::Int(lp) => lp.props(),
@@ -727,6 +749,7 @@ impl EPackedFileLp {
     }
 
     /// Returns the Tantivy index data.
+    #[inline]
     pub fn tantivy_index_data(&self) -> &Bytes {
         match self {
             EPackedFileLp::Int(lp) => lp.tantivy_index_data(),
@@ -735,6 +758,7 @@ impl EPackedFileLp {
     }
 
     /// Returns the serialized size of this LogicalPartition entry in bytes.
+    #[inline]
     pub fn serialized_size(&self) -> usize {
         match self {
             EPackedFileLp::Int(lp) => lp.serialized_size(),
@@ -924,34 +948,20 @@ impl<Pk: PkType> PackedFileLp<Pk> {
 
     /// Returns the encoded primary key bytes at the given index.
     #[inline]
-    #[allow(private_bounds)]
-    pub fn encoded_pk_at(&self, doc_id: usize) -> Bytes
-    where
-        Self: EncodedPkAtInternal,
-    {
-        self.encoded_pk_at_internal(doc_id)
-    }
-}
-
-trait EncodedPkAtInternal {
-    fn encoded_pk_at_internal(&self, doc_id: usize) -> Bytes;
-}
-
-impl EncodedPkAtInternal for PackedFileLp<IntPk> {
-    #[inline]
-    fn encoded_pk_at_internal(&self, doc_id: usize) -> Bytes {
-        let start_offset = doc_id * 8; // Each encoded i64 is exactly 8 bytes
-        let end_offset = start_offset + 8;
-        self.0.pk_data.slice(start_offset..end_offset)
-    }
-}
-
-impl EncodedPkAtInternal for PackedFileLp<CommonPk> {
-    #[inline]
-    fn encoded_pk_at_internal(&self, doc_id: usize) -> Bytes {
-        let offsets = self.0.unsafe_pk_common_offsets;
-        let start_offset = offsets[doc_id] as usize;
-        let end_offset = offsets[doc_id + 1] as usize;
-        self.0.pk_data.slice(start_offset..end_offset)
+    pub fn encoded_pk_at(&self, doc_id: usize) -> Bytes {
+        // This `if` will be eliminated during compilation because TypeId::of()
+        // is const.
+        if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
+            let start_offset = doc_id * 8; // Each encoded i64 is exactly 8 bytes
+            let end_offset = start_offset + 8;
+            self.0.pk_data.slice(start_offset..end_offset)
+        } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
+            let offsets = self.0.unsafe_pk_common_offsets;
+            let start_offset = offsets[doc_id] as usize;
+            let end_offset = offsets[doc_id + 1] as usize;
+            self.0.pk_data.slice(start_offset..end_offset)
+        } else {
+            panic!("Unsupported Pk type");
+        }
     }
 }

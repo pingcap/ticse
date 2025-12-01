@@ -14,7 +14,7 @@ use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row
 use super::merge_utils::{open_tantivy_index_from_bytes, rewrite_single_index};
 use crate::table::fts::{
     dedicated_file::{
-        DedPkExt, DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
+        DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
         DedicatedFileBuilderOptions, EDedicatedFile,
     },
     iter::{CommonPk, IntPk, OrderedPkIterator, PkType},
@@ -258,15 +258,11 @@ pub async fn rewrite_dedicated_file<Info: Clone>(
 }
 
 /// Helper that rewrites a dedicated file.
-async fn rewrite_dedicated<Info, Pk>(
+async fn rewrite_dedicated<Info, Pk: PkType>(
     file: &DedicatedFile<Info, Pk>,
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
-) -> Result<DedicatedInplaceResult>
-where
-    Pk: PkType + DedPkExt,
-    DedicatedFile<Info, Pk>: PkReader<Pk>,
-{
+) -> Result<DedicatedInplaceResult> {
     let table_id = file.props().get_table_id();
     let index_id = file.props().get_index_id();
     let lp_key = file.props().get_lp_key();
@@ -293,12 +289,10 @@ where
                 )?);
             }
             let pk = Pk::decode(pk_encoded.as_ref())?;
-            Pk::add_pk(
-                builder.as_mut().expect("builder initialized"),
-                pk,
-                version,
-                is_deleted != 0,
-            )?;
+            builder
+                .as_mut()
+                .unwrap()
+                .add_pk(pk, version, is_deleted != 0)?;
         } else {
             alive.remove(idx);
             removed_any = true;
