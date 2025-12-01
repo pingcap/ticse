@@ -14,13 +14,13 @@ use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row
 use super::merge_utils::{open_tantivy_index_from_bytes, rewrite_single_index};
 use crate::table::fts::{
     dedicated_file::{
-        DedPkExt, DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
+        DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
         DedicatedFileBuilderOptions, EDedicatedFile,
     },
     iter::{CommonPk, IntPk, OrderedPkIterator, PkType},
     packed_file::{
         EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
-        PackedFileBuilderOptions,
+        PackedFileBuilderOptions, PackedFileLp,
     },
     PkReader,
 };
@@ -135,195 +135,142 @@ enum PackedLpRewrite {
     Rewritten { changed: bool },
 }
 
-async fn rewrite_packed_lp(
-    builder: &mut PackedFileBuilder<Cursor<&mut Vec<u8>>>,
+async fn rewrite_packed_lp<W: Write>(
+    builder: &mut PackedFileBuilder<W>,
     lp: &EPackedFileLp,
     spec: &InplaceSpec,
 ) -> Result<PackedLpRewrite> {
-    match lp {
-        EPackedFileLp::Int(inner) => {
-            let mut iter = inner.pk_iter()?;
-            rewrite_packed_lp_with_iter::<IntPk, _, _>(
-                builder,
-                &mut iter,
-                spec,
-                inner.props().get_table_id(),
-                inner.props().get_index_id(),
-                inner.lp_key().as_ref(),
-                inner.props().get_n_pk(),
-                lp.tantivy_index_data().clone(),
-            )
-            .await
-        }
-        EPackedFileLp::Common(inner) => {
-            let mut iter = inner.pk_iter()?;
-            rewrite_packed_lp_with_iter::<CommonPk, _, _>(
-                builder,
-                &mut iter,
-                spec,
-                inner.props().get_table_id(),
-                inner.props().get_index_id(),
-                inner.lp_key().as_ref(),
-                inner.props().get_n_pk(),
-                lp.tantivy_index_data().clone(),
-            )
-            .await
-        }
-    }
-}
+    async fn inner<Pk: PkType, W: Write>(
+        builder: &mut PackedFileBuilder<W>,
+        lp: &PackedFileLp<Pk>,
+        spec: &InplaceSpec,
+    ) -> Result<PackedLpRewrite> {
+        let mut iter = lp.pk_iter()?;
+        let mut started = false;
+        let mut idx = 0u32;
+        let mut alive = BitSet::with_max_value_and_full(lp.props().get_n_pk());
+        let mut removed_any = false;
 
-async fn rewrite_packed_lp_with_iter<Pk, I, W>(
-    builder: &mut PackedFileBuilder<W>,
-    iter: &mut I,
-    spec: &InplaceSpec,
-    table_id: i64,
-    index_id: i64,
-    lp_key: &[u8],
-    total_docs: u32,
-    tantivy_index_data: Bytes,
-) -> Result<PackedLpRewrite>
-where
-    W: Write,
-    Pk: PkType,
-    I: OrderedPkIterator,
-{
-    let mut started = false;
-    let mut idx = 0u32;
-    let mut alive = BitSet::with_max_value_and_full(total_docs);
-    let mut removed_any = false;
+        let table_id = lp.props().get_table_id();
+        let index_id = lp.props().get_index_id();
+        let lp_key = lp.lp_key().as_ref();
 
-    if Pk::IS_INT {
         while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
             if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if !started {
                     builder.start_lp(table_id, index_id, true, lp_key)?;
                     started = true;
                 }
-                let pk = IntPk::decode(pk_encoded.as_ref())?;
-                builder.add_pk_int(pk, version, is_deleted != 0)?;
+                let pk = Pk::decode(pk_encoded.as_ref())?;
+                builder.add_pk::<Pk>(pk, version, is_deleted != 0)?;
             } else {
                 alive.remove(idx);
                 removed_any = true;
             }
             idx += 1;
         }
-    } else {
-        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
-            if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
-                if !started {
-                    builder.start_lp(table_id, index_id, false, lp_key)?;
-                    started = true;
-                }
-                builder.add_pk_common(pk_encoded.as_ref(), version, is_deleted != 0)?;
-            } else {
-                alive.remove(idx);
-                removed_any = true;
-            }
-            idx += 1;
+
+        if idx == 0 || alive.len() == 0 {
+            return Ok(PackedLpRewrite::Removed { total_docs: idx });
         }
-    }
 
-    if idx == 0 || alive.len() == 0 {
-        return Ok(PackedLpRewrite::Removed { total_docs: idx });
-    }
+        if !removed_any {
+            // No filtering; reuse existing index bytes to avoid rewrite.
+            builder.set_tantivy_index(lp.tantivy_index_data().as_ref())?;
+            builder.finish_lp()?;
+            return Ok(PackedLpRewrite::Rewritten { changed: false });
+        }
 
-    if !removed_any {
-        // No filtering; reuse existing index bytes to avoid rewrite.
-        builder.set_tantivy_index(tantivy_index_data.as_ref())?;
+        let mut buffer = Vec::new();
+        alive.serialize(&mut buffer)?;
+        let index = open_tantivy_index_from_bytes(lp.tantivy_index_data().clone())?;
+        let dir = rewrite_single_index(index, Some(buffer))?;
+        let bytes = dir.merge_files_to_buffer()?;
+        builder.set_tantivy_index(bytes.as_ref())?;
         builder.finish_lp()?;
-        return Ok(PackedLpRewrite::Rewritten { changed: false });
+        Ok(PackedLpRewrite::Rewritten { changed: true })
     }
 
-    let mut buffer = Vec::new();
-    alive.serialize(&mut buffer)?;
-    let index = open_tantivy_index_from_bytes(tantivy_index_data)?;
-    let dir = rewrite_single_index(index, Some(buffer))?;
-    let bytes = dir.merge_files_to_buffer()?;
-    builder.set_tantivy_index(bytes.as_ref())?;
-    builder.finish_lp()?;
-    Ok(PackedLpRewrite::Rewritten { changed: true })
+    match lp {
+        EPackedFileLp::Int(lp) => inner::<IntPk, _>(builder, lp, spec).await,
+        EPackedFileLp::Common(lp) => inner::<CommonPk, _>(builder, lp, spec).await,
+    }
 }
 
 /// Rewrite a dedicated file via trim_overbound/truncate_ts/destroy_range.
-pub async fn rewrite_dedicated_file<Info: Clone>(
+pub async fn rewrite_dedicated_file<Info>(
     file: &EDedicatedFile<Info>,
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
     validate_range_if_needed(spec)?;
-    match file {
-        EDedicatedFile::Int(inner) => rewrite_dedicated(inner, spec, options).await,
-        EDedicatedFile::Common(inner) => rewrite_dedicated(inner, spec, options).await,
-    }
-}
 
-/// Helper that rewrites a dedicated file.
-async fn rewrite_dedicated<Info, Pk>(
-    file: &DedicatedFile<Info, Pk>,
-    spec: &InplaceSpec,
-    options: &DedicatedFileBuilderOptions,
-) -> Result<DedicatedInplaceResult>
-where
-    Pk: PkType + DedPkExt,
-    DedicatedFile<Info, Pk>: PkReader<Pk>,
-{
-    let table_id = file.props().get_table_id();
-    let index_id = file.props().get_index_id();
-    let lp_key = file.props().get_lp_key();
-    let mut iter = file.pk_iter()?;
-    let total_docs_u64 = file.props().get_pk_total();
-    let mut alive = BitSet::with_max_value_and_full(
-        u32::try_from(total_docs_u64)
-            .map_err(|_| anyhow!("pk_total too large: {}", total_docs_u64))?,
-    );
-    let mut removed_any = false;
-    let mut idx = 0u32;
-    let mut buffer = Vec::new();
-    let mut builder: Option<DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>> = None;
+    async fn inner<Info, Pk: PkType>(
+        file: &DedicatedFile<Info, Pk>,
+        spec: &InplaceSpec,
+        options: &DedicatedFileBuilderOptions,
+    ) -> Result<DedicatedInplaceResult> {
+        let table_id = file.props().get_table_id();
+        let index_id = file.props().get_index_id();
+        let lp_key = file.props().get_lp_key();
+        let mut iter = file.pk_iter()?;
+        let total_docs_u64 = file.props().get_pk_total();
+        let mut alive = BitSet::with_max_value_and_full(
+            u32::try_from(total_docs_u64)
+                .map_err(|_| anyhow!("pk_total too large: {}", total_docs_u64))?,
+        );
+        let mut removed_any = false;
+        let mut idx = 0u32;
+        let mut buffer = Vec::new();
+        let mut builder: Option<DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>> = None;
 
-    while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
-        if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
-            if builder.is_none() {
-                builder = Some(DedicatedFileBuilder::new(
-                    Cursor::new(&mut buffer),
-                    *options,
-                    table_id,
-                    index_id,
-                    lp_key,
-                )?);
+        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+            if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
+                if builder.is_none() {
+                    builder = Some(DedicatedFileBuilder::new(
+                        Cursor::new(&mut buffer),
+                        *options,
+                        table_id,
+                        index_id,
+                        lp_key,
+                    )?);
+                }
+                let pk = Pk::decode(pk_encoded.as_ref())?;
+                builder
+                    .as_mut()
+                    .unwrap()
+                    .add_pk(pk, version, is_deleted != 0)?;
+            } else {
+                alive.remove(idx);
+                removed_any = true;
             }
-            let pk = Pk::decode(pk_encoded.as_ref())?;
-            Pk::add_pk(
-                builder.as_mut().expect("builder initialized"),
-                pk,
-                version,
-                is_deleted != 0,
-            )?;
-        } else {
-            alive.remove(idx);
-            removed_any = true;
+            idx += 1;
         }
-        idx += 1;
+
+        if idx == 0 || alive.len() == 0 {
+            return Ok(InplaceResult::Removed);
+        }
+
+        if !removed_any {
+            return Ok(InplaceResult::NoChange);
+        }
+
+        let builder = builder.expect("builder must exist when entries are kept");
+        let mut buffer_alive = Vec::new();
+        alive.serialize(&mut buffer_alive)?;
+        let index = file.open_tantivy_index().await?;
+        let dir = rewrite_single_index(index, Some(buffer_alive))?;
+        let summary = builder.finish(dir.tracked_directory())?;
+        Ok(InplaceResult::Rewritten {
+            data: Bytes::from(buffer),
+            summary,
+        })
     }
 
-    if idx == 0 || alive.len() == 0 {
-        return Ok(InplaceResult::Removed);
+    match file {
+        EDedicatedFile::Int(file) => inner(file, spec, options).await,
+        EDedicatedFile::Common(file) => inner(file, spec, options).await,
     }
-
-    if !removed_any {
-        return Ok(InplaceResult::NoChange);
-    }
-
-    let builder = builder.expect("builder must exist when entries are kept");
-    let mut buffer_alive = Vec::new();
-    alive.serialize(&mut buffer_alive)?;
-    let index = file.open_tantivy_index().await?;
-    let dir = rewrite_single_index(index, Some(buffer_alive))?;
-    let summary = builder.finish(dir.tracked_directory())?;
-    Ok(InplaceResult::Rewritten {
-        data: Bytes::from(buffer),
-        summary,
-    })
 }
 
 fn should_keep_entry<Pk: PkType>(
