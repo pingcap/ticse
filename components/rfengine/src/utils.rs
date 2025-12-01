@@ -166,7 +166,7 @@ pub fn parse_wal_chunk_key(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalChunkMeta {
     pub key: String,
     pub epoch: u32,

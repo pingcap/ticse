@@ -98,7 +98,6 @@ impl CompactWorker {
         lightweight_backup: Option<&(LightweightBackupConfig, Arc<S3Fs>)>,
         rate_limiter: Option<Arc<IoRateLimiter>>,
     ) -> Self {
-        // Create new thread for object storage worker if lightweight backup enabled.
         let (rlog_cache, compress_type) = if let Some((config, _)) = lightweight_backup {
             (
                 RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),

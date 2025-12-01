@@ -137,7 +137,7 @@ fn write_wal_to_epoch(
         let new_epoch = engine.get_epoch_offset().0;
         if new_epoch != current_epoch {
             // avoid dfs worker fall behind and WAL be overwritten.
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(50));
             current_epoch = new_epoch;
         }
     }

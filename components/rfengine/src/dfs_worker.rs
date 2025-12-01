@@ -199,9 +199,9 @@ impl ObjectStorageWorker {
                         .ok()
                 })
                 .collect();
-            let (mut integral_chunks, last_end_off, has_last) =
+            let (integral_chunks, last_end_off, has_last) =
                 get_integral_wal_chunks(&chunk_metas, check_epoch);
-            for chunk in integral_chunks.drain(..) {
+            for chunk in integral_chunks {
                 self.upload_results.push_back((chunk, true));
             }
             if has_last {
@@ -269,6 +269,8 @@ impl ObjectStorageWorker {
             }
             Err(err) => {
                 error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
+                // calling set_unhealthy to update metrics to trigger alarm.
+                self.healthy.set_unhealthy();
                 // trigger snapshot to recover the healthy.
                 self.compact_worker_tx
                     .send(CompactTask::PrepareSnapshot)
@@ -301,7 +303,7 @@ impl ObjectStorageWorker {
                     }
                 }
                 ObjectStorageTask::Rotate { epoch_id, file_off } => {
-                    if self.need_sync(epoch_id, file_off) {
+                    if self.need_sync_on_rotate(epoch_id, file_off) {
                         info!("{} dfs worker need sync before rotate", self.get_engine_id();
                             "current_epoch" => self.epoch_id, "current_sync_off" => self.sync_off,
                             "epoch_id" => epoch_id, "file_off" => file_off,
@@ -428,7 +430,7 @@ impl ObjectStorageWorker {
                     snap.epoch_id, res
                 );
                 if self.is_snap_lag_too_much() {
-                    self.healthy.set_unhealthy();
+                    self.set_unhealthy(snap.epoch_id);
                 }
             }
         }
@@ -476,16 +478,29 @@ impl ObjectStorageWorker {
         Ok(())
     }
 
-    fn need_sync(&self, epoch_id: u32, file_off: u64) -> bool {
-        if epoch_id < self.skip_sync_before_epoch {
-            debug_assert!(!self.healthy.is_healthy());
+    fn need_sync_on_rotate(&self, epoch_id: u32, file_off: u64) -> bool {
+        if self.skip_sync(epoch_id) {
             return false;
         }
         self.epoch_id < epoch_id || (self.epoch_id == epoch_id && self.sync_off < file_off)
     }
 
+    fn skip_sync(&self, epoch_id: u32) -> bool {
+        if epoch_id < self.skip_sync_before_epoch {
+            debug_assert!(
+                !self.healthy.is_healthy(),
+                "{} skip sync epoch {}, skip_sync_before {}",
+                self.get_engine_id(),
+                epoch_id,
+                self.skip_sync_before_epoch,
+            );
+            return true;
+        }
+        false
+    }
+
     fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
-        if !self.need_sync(epoch_id, file_off) {
+        if self.skip_sync(epoch_id) {
             return Ok(());
         }
         let store_id = self.get_engine_id();
@@ -643,8 +658,6 @@ impl ObjectStorageWorker {
         // snapshot by the rlog object.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1840.
         let s3fs = self.s3fs.clone();
-        // We use the same DFS_WORKER_THREAD_NAME thread name to make panic mark file
-        // work.
         let join_handle: JoinHandle<Result<()>> = self.s3fs.get_runtime().spawn_blocking(move || {
                 for obj in [meta_obj, prepared_snap.rlog_obj] {
                     if let Err(err) = s3fs.put_objects(vec![obj]) {

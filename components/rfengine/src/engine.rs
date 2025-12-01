@@ -271,6 +271,7 @@ impl RfEngineCore {
                 } else if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap())
                 {
                     // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
+                    en.dfs_worker_healthy.set_unhealthy();
                     error!(
                         "lightweight backup is enabled, but panic_mark_dfs_worker_file exists, skip init dfs worker thread"
                     );
