@@ -10,9 +10,8 @@ use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes};
 use crate::table::fts::{
     dedicated_file::{
         DedPkExt, DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
-        HBlockAccessor,
     },
-    iter::{CommonPk, EncodedPkAt, OrderedPkIterator, PkReader, PkType},
+    iter::{CommonPk, OrderedPkIterator, PkReader, PkType},
     FtsBuildOptions, IntPk,
 };
 
@@ -50,7 +49,6 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     index_id: i64,
 ) -> Result<Option<super::L2FileOutput>>
 where
-    HBlockAccessor<Pk>: EncodedPkAt<Pk>,
     DedicatedFile<(), Pk>: PkReader<Pk>,
     Pk: DedPkExt,
 {

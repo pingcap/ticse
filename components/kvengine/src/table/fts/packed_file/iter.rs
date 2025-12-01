@@ -1,44 +1,18 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use kvenginepb::fts as ftspb;
 use xorf::Filter;
 
 use super::{EPackedFileLp, PackedFile, PackedFileDataBlockAccessor, PackedFileLp};
-use crate::table::fts::iter::*;
+use crate::table::fts::{iter::*, packed_file::EncodedPkAtInternal};
 
 // ============= PK Iterators =============
 
-impl EncodedPkAt<IntPk> for PackedFileLp<IntPk> {
-    #[inline]
-    fn encoded_pk_at(&self, i: usize) -> Result<Bytes> {
-        let start_offset = i * 8; // Each encoded i64 is exactly 8 bytes
-        let end_offset = start_offset + 8;
-        Ok(self.0.pk_data.slice(start_offset..end_offset))
-    }
-}
-
-impl EncodedPkAt<CommonPk> for PackedFileLp<CommonPk> {
-    #[inline]
-    fn encoded_pk_at(&self, i: usize) -> Result<Bytes> {
-        let start_offset = self.0.unsafe_pk_common_offsets[i] as usize;
-        let end_offset = self.0.unsafe_pk_common_offsets[i + 1] as usize;
-        if start_offset > end_offset || end_offset > self.0.pk_data.len() {
-            bail!(
-                "Invalid PK offsets: start={}, end={}, pk_data_len={}",
-                start_offset,
-                end_offset,
-                self.0.pk_data.len()
-            );
-        }
-        Ok(self.0.pk_data.slice(start_offset..end_offset))
-    }
-}
-
 impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk>
 where
-    PackedFileLp<Pk>: EncodedPkAt<Pk>,
+    PackedFileLp<Pk>: EncodedPkAtInternal,
 {
     type Iterator = PackedFileLpPkIterator<Pk>;
 
@@ -59,7 +33,7 @@ where
             max_version,
             self.0.props.get_n_pk() as usize,
             |i| Ok(self.version_at(i)),
-            |i| self.encoded_pk_at(i),
+            |i| Ok(self.encoded_pk_at(i)),
         )
     }
 
@@ -69,6 +43,14 @@ where
             lp: self.clone(),
             current_index: 0,
         })
+    }
+
+    #[inline]
+    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
+        let pk = self.encoded_pk_at(doc_id);
+        let version = self.version_at(doc_id);
+        let is_deleted = self.is_deleted_at(doc_id);
+        Ok((pk, version, is_deleted))
     }
 }
 
@@ -81,7 +63,7 @@ pub struct PackedFileLpPkIterator<Pk: PkType> {
 
 impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk>
 where
-    PackedFileLp<Pk>: EncodedPkAt<Pk>,
+    PackedFileLp<Pk>: EncodedPkAtInternal,
 {
     async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>> {
         if self.current_index >= self.lp.props().get_n_pk() as usize {
@@ -89,7 +71,7 @@ where
         }
         let version = self.lp.version_at(self.current_index);
         let is_deleted = self.lp.is_deleted_at(self.current_index);
-        let pk_bytes = self.lp.encoded_pk_at(self.current_index)?;
+        let pk_bytes = self.lp.encoded_pk_at(self.current_index);
         self.current_index += 1;
         Ok(Some((pk_bytes, version, is_deleted)))
     }

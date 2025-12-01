@@ -47,13 +47,6 @@ impl PkType for CommonPk {
     }
 }
 
-/// (super) visibility to restrict the usage within this module. It should be
-/// only used by dedicated_file and packed_file modules. It should not be used
-/// by other modules.
-pub(super) trait EncodedPkAt<Pk: PkType> {
-    fn encoded_pk_at(&self, i: usize) -> Result<Bytes>;
-}
-
 #[allow(async_fn_in_trait)]
 pub trait PkReader<Pk: PkType> {
     type Iterator: OrderedPkIterator;
@@ -66,6 +59,8 @@ pub trait PkReader<Pk: PkType> {
     ) -> Result<bool>;
 
     fn pk_iter(&self) -> Result<Self::Iterator>;
+
+    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)>;
 }
 
 /// Iterator trait for iterating over sorted primary keys for **FTS files**.

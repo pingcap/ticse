@@ -344,6 +344,42 @@ impl DedicatedFile<(), ()> {
                 iblock.hblock_offsets.len()
             );
         }
+        if iblock.hblock_start_docid.is_empty() {
+            bail!("iblock broken: hblock_start_docid must not be empty");
+        }
+        if iblock.hblock_start_docid.len() != iblock.hblock_offsets.len() {
+            bail!(
+                "iblock broken: hblock_start_docid.len={} but hblock_offsets.len={}, expected identical length",
+                iblock.hblock_start_docid.len(),
+                iblock.hblock_offsets.len()
+            );
+        }
+        if iblock.hblock_start_docid.first() != Some(&0) {
+            bail!(
+                "iblock broken: first hblock_start_docid must be 0, got {}",
+                iblock
+                    .hblock_start_docid
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+            );
+        }
+        let rank_stride = iblock.get_hblock_handle_rank_stride();
+        if rank_stride == 0 {
+            bail!("iblock broken: handle rank stride must be greater than 0");
+        }
+        let ranks = iblock.get_hblock_handle_rank();
+        if ranks.len() < 2 {
+            bail!("iblock broken: handle rank must have at least 2 entries");
+        }
+        let last = ranks.last().copied().unwrap() as usize;
+        if last != iblock.hblock_start_key.len() {
+            bail!(
+                "iblock broken: handle rank sentinel {} must equal handle block count {}",
+                last,
+                iblock.hblock_start_key.len()
+            );
+        }
 
         Ok(iblock)
     }
@@ -499,6 +535,7 @@ impl<Info> EDedicatedFile<Info> {
     }
 
     /// Returns the metadata attached to this dedicated file.
+    #[inline]
     pub fn info(&self) -> &Info {
         match self {
             EDedicatedFile::Int(file) => file.info(),
@@ -507,6 +544,7 @@ impl<Info> EDedicatedFile<Info> {
     }
 
     /// Build a Tantivy reader from the embedded index data.
+    #[inline]
     pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
         match self {
             EDedicatedFile::Int(f) => f.read_tantivy_index().await,
@@ -515,6 +553,7 @@ impl<Info> EDedicatedFile<Info> {
     }
 
     /// Returns the file ID.
+    #[inline]
     pub fn id(&self) -> u64 {
         match self {
             EDedicatedFile::Int(file) => file.id(),
@@ -522,11 +561,14 @@ impl<Info> EDedicatedFile<Info> {
         }
     }
 
+    /// Returns whether the handle is int.
+    #[inline]
     pub fn is_int_handle(&self) -> bool {
         matches!(self, EDedicatedFile::Int(_))
     }
 
     /// Access the underlying file.
+    #[inline]
     pub fn file(&self) -> &Arc<dyn File> {
         match self {
             EDedicatedFile::Int(file) => file.file(),
@@ -534,6 +576,7 @@ impl<Info> EDedicatedFile<Info> {
         }
     }
 
+    #[inline]
     pub fn as_int(&self) -> Option<&DedicatedFile<Info, IntPk>> {
         match self {
             EDedicatedFile::Int(file) => Some(file),
@@ -541,6 +584,7 @@ impl<Info> EDedicatedFile<Info> {
         }
     }
 
+    #[inline]
     pub fn as_common(&self) -> Option<&DedicatedFile<Info, CommonPk>> {
         match self {
             EDedicatedFile::Common(file) => Some(file),
@@ -548,6 +592,7 @@ impl<Info> EDedicatedFile<Info> {
         }
     }
 
+    #[inline]
     pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
         match self {
             EDedicatedFile::Int(file) => file.open_tantivy_index().await,
@@ -585,6 +630,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     }
 
     /// Returns whether the primary key is int.
+    #[inline]
     pub fn is_pk_int(&self) -> bool {
         Pk::IS_INT
     }
@@ -658,6 +704,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     }
 
     /// Get or load Handle index block.
+    #[inline]
     fn get_iblock(&self) -> Result<Arc<ftspb::DedFileIBlock>> {
         // ... TtlCache get-or-create implementation ...
         self.0
@@ -666,6 +713,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     }
 
     /// Get or load primary key filter.
+    #[inline]
     fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
         // ... TtlCache get-or-create implementation ...
         self.0
@@ -674,22 +722,26 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
     }
 
     /// Get footer.
+    #[inline]
     pub fn footer(&self) -> &DedicatedFileFooter {
         &self.0.footer
     }
 
     /// Get property block.
+    #[inline]
     pub fn props(&self) -> &ftspb::DedFilePropBlock {
         &self.0.props
     }
 
     /// Build a Tantivy reader from the embedded index data.
+    #[inline]
     pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
         let bytes_dir = self.load_tantivy_directory().await?;
         clara_fts::IndexReader::new(bytes_dir)
     }
 
     /// Opens a Tantivy index backed by this dedicated file.
+    #[inline]
     pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
         let bytes_dir = self.load_tantivy_directory().await?;
         Ok(tantivy::Index::open(bytes_dir)?)
@@ -802,20 +854,46 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         Ok(block_accessor)
     }
 
+    /// Find the index of Handle Block that contains the given doc id,
+    fn find_hblock_offset_docid(&self, doc_id: usize) -> Result<(usize, usize)> {
+        let iblock = self.get_iblock()?;
+        let docids = iblock.get_hblock_start_docid();
+        let ranks = iblock.get_hblock_handle_rank();
+        let stride = iblock.get_hblock_handle_rank_stride() as usize;
+
+        let total = docids.last().copied().unwrap_or(0) as usize;
+        if doc_id >= total {
+            bail!("Doc id {} out of range (total {})", doc_id, total);
+        }
+
+        let rank_idx = doc_id / stride;
+        let lo = ranks[rank_idx] as usize;
+        let hi = ranks[rank_idx + 1] as usize;
+
+        let block_idx = if hi <= lo + 1 {
+            // Fast path
+            lo
+        } else {
+            // Slow path
+            let relative = docids[lo..=hi]
+                .partition_point(|v| (*v as usize) <= doc_id)
+                .saturating_sub(1);
+            lo + relative
+        };
+        let local_idx = doc_id - docids[block_idx] as usize;
+        Ok((block_idx, local_idx))
+    }
+
     /// Find the index of Handle Block that might contain the given primary key.
     fn find_hblock_offset(&self, pk_encoded: &[u8]) -> Result<Option<usize>> {
         let index_block = self.get_iblock()?;
-        let n = index_block.hblock_start_key.len();
-
-        let pos = crate::table::search(n, |i| {
-            index_block.hblock_start_key[i].as_slice() > pk_encoded
-        });
-
+        let start_keys = index_block.get_hblock_start_key();
+        let pos = start_keys.partition_point(|key| key.as_slice() <= pk_encoded);
         if pos == 0 {
-            return Ok(None);
+            Ok(None)
+        } else {
+            Ok(Some(pos - 1))
         }
-
-        Ok(Some(pos - 1))
     }
 
     async fn access_hblock(&self, block_idx: usize) -> Result<Arc<HBlockAccessor<Pk>>> {
@@ -954,6 +1032,30 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         })
     }
 
+    /// Returns the version at the given local primary key index.
+    #[inline]
+    pub fn version_at(&self, local_i: usize) -> u64 {
+        // This is safe, because we copy the reference into a value
+        self.unsafe_versions[local_i]
+    }
+
+    /// Returns the delete mark at the given local primary key index.
+    #[inline]
+    pub fn is_deleted_at(&self, local_i: usize) -> u8 {
+        // This is safe, because we copy the reference into a value
+        self.unsafe_delete_marks[local_i]
+    }
+
+    /// Returns the encoded primary key bytes at the given index.
+    #[inline]
+    #[allow(private_bounds)]
+    pub fn encoded_pk_at(&self, local_i: usize) -> Bytes
+    where
+        Self: EncodedPkAtInternal,
+    {
+        self.encoded_pk_at_internal(local_i)
+    }
+
     /// Verify the checksum of this Handle Block
     fn verify_checksum(&self, checksum_type: ChecksumType) -> Result<()> {
         let mut data_clone = self.data.clone();
@@ -998,6 +1100,27 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         }
         let start_offset = self.unsafe_pk_common_offsets[i] as usize;
         let end_offset = self.unsafe_pk_common_offsets[i + 1] as usize;
+        self.pk_data.slice(start_offset..end_offset)
+    }
+}
+
+trait EncodedPkAtInternal {
+    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes;
+}
+
+impl EncodedPkAtInternal for HBlockAccessor<IntPk> {
+    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes {
+        let start_offset = local_doc_id * 8; // Each encoded i64 is exactly 8 bytes
+        let end_offset = start_offset + 8;
+        self.pk_data.slice(start_offset..end_offset)
+    }
+}
+
+impl EncodedPkAtInternal for HBlockAccessor<CommonPk> {
+    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes {
+        // Common PK: use offset array to extract data
+        let start_offset = self.unsafe_pk_common_offsets[local_doc_id] as usize;
+        let end_offset = self.unsafe_pk_common_offsets[local_doc_id + 1] as usize;
         self.pk_data.slice(start_offset..end_offset)
     }
 }
