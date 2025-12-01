@@ -51,7 +51,7 @@ use raftstore::{
             admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState,
             ChangePeerI, ConfChangeKind, Lease, LeaseState,
         },
-        RegionReadProgress, TxnExt,
+        LocksStatus, RegionReadProgress, TxnExt,
     },
 };
 use rfengine::KV_ENGINE_META_KEY;
@@ -1402,10 +1402,16 @@ impl Peer {
                     // A more recent read may happen on the old leader. So max ts should
                     // be updated after a peer becomes leader.
                     self.require_updating_max_ts(&ctx.global.pd_scheduler);
+                    // Activate in-memory pessimistic locks so the scheduler can write
+                    // pessimistic locks to this peer's lock table.
+                    self.activate_in_memory_pessimistic_locks();
                     self.heartbeat_pd(ctx);
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
+                    // Clear in-memory pessimistic locks when losing leadership to prevent
+                    // stale locks from being retained.
+                    self.clear_in_memory_pessimistic_locks();
                     PdRunner::set_storage_size_metric(
                         self.region_id,
                         rfengine::get_region_keyspace_id_u32(self.region()),
@@ -2954,6 +2960,7 @@ impl Peer {
 
         match res {
             Err(e) => {
+                self.post_propose_fail(req_admin_cmd_type);
                 cmd_resp::bind_error(&mut err_resp, e);
                 cb.invoke_with_response(err_resp);
                 false
@@ -2962,6 +2969,7 @@ impl Peer {
                 if !cb.is_none() {
                     self.cmd_epoch_checker.attach_to_conflict_cmd(idx, cb);
                 }
+                self.post_propose_fail(req_admin_cmd_type);
                 false
             }
             Ok(Either::Left(idx)) => {
@@ -3462,7 +3470,11 @@ impl Peer {
         Ok((min_m, min_c))
     }
 
-    fn pre_propose_prepare_merge(&self, req: &mut RaftCmdRequest) -> Result<()> {
+    fn pre_propose_prepare_merge(
+        &mut self,
+        raft_ctx: &mut RaftContext,
+        req: &mut RaftCmdRequest,
+    ) -> Result<()> {
         let last_index = self.raft_group.raft.raft_log.last_index();
         let (min_matched, min_committed) = self.get_min_progress()?;
         if last_index != min_matched {
@@ -3474,6 +3486,12 @@ impl Peer {
                 self.last_sent_snapshot_idx
             ));
         }
+
+        // Propose in-memory pessimistic locks before PrepareMerge.
+        // The entry size limit is 90% of raft_entry_max_size.
+        let entry_size_limit = raft_ctx.cfg.raft_entry_max_size.0 as usize * 9 / 10;
+        self.propose_locks_before_prepare_merge(raft_ctx, entry_size_limit)?;
+
         req.mut_admin_request()
             .mut_prepare_merge()
             .set_min_index(min_matched + 1);
@@ -3481,7 +3499,7 @@ impl Peer {
     }
 
     fn pre_propose(
-        &self,
+        &mut self,
         raft_ctx: &mut RaftContext,
         req: &mut RaftCmdRequest,
     ) -> Result<ProposalContext> {
@@ -3511,7 +3529,7 @@ impl Peer {
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
                 AdminCmdType::PrepareMerge => {
-                    self.pre_propose_prepare_merge(req)?;
+                    self.pre_propose_prepare_merge(raft_ctx, req)?;
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
                 AdminCmdType::CommitMerge | AdminCmdType::RollbackMerge => {
@@ -3896,6 +3914,147 @@ impl Peer {
     pub fn needs_update_last_leader_committed_idx(&self) -> bool {
         self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
     }
+
+    /// Activates in-memory pessimistic locks when this peer becomes leader.
+    ///
+    /// Sets the lock table status to `Normal` and updates the term and version
+    /// to match the current peer state, enabling the scheduler to write
+    /// pessimistic locks to this peer's in-memory lock table.
+    fn activate_in_memory_pessimistic_locks(&self) {
+        fail_point!("activate_in_memory_pessimistic_locks");
+        let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+        pessimistic_locks.status = LocksStatus::Normal;
+        pessimistic_locks.term = self.term();
+        pessimistic_locks.version = self.region().get_region_epoch().get_version();
+    }
+
+    /// Clears in-memory pessimistic locks when this peer loses leadership.
+    ///
+    /// Sets the lock table status to `NotLeader`, clears all locks, and updates
+    /// the term and version. This ensures stale locks are not retained when
+    /// the peer is no longer the leader.
+    fn clear_in_memory_pessimistic_locks(&self) {
+        fail_point!("clear_in_memory_pessimistic_locks");
+        let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+        pessimistic_locks.status = LocksStatus::NotLeader;
+        pessimistic_locks.clear();
+        pessimistic_locks.term = self.term();
+        pessimistic_locks.version = self.region().get_region_epoch().get_version();
+    }
+
+    /// Proposes in-memory pessimistic locks before PrepareMerge.
+    ///
+    /// This ensures locks are persisted before the merge completes. The locks
+    /// will also be carried in CommitMerge to the target region.
+    /// Sets the lock table status to `MergingRegion`.
+    fn propose_locks_before_prepare_merge(
+        &mut self,
+        raft_ctx: &mut RaftContext,
+        size_limit: usize,
+    ) -> Result<()> {
+        fail_point!("propose_locks_before_prepare_merge", |_| Ok(()));
+        let pessimistic_locks = self.txn_ext.pessimistic_locks.read();
+        if pessimistic_locks.is_empty() {
+            drop(pessimistic_locks);
+            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.status = LocksStatus::MergingRegion;
+            return Ok(());
+        }
+
+        // Check that locks are in Normal status - if not, the locks might be
+        // transferring, so we should reject the merge.
+        if pessimistic_locks.status != LocksStatus::Normal {
+            return Err(box_err!(
+                "pessimistic locks status is {:?}, skip merging.",
+                pessimistic_locks.status
+            ));
+        }
+
+        // Check the size to avoid CommitMerge exceeding the size limit of a raft entry.
+        // This check is approximate - we'll check again with protobuf encoding.
+        if pessimistic_locks.memory_size > size_limit {
+            return Err(box_err!(
+                "pessimistic locks size {} exceed size limit {}, skip merging.",
+                pessimistic_locks.memory_size,
+                size_limit
+            ));
+        }
+
+        // Build the lock proposal command using CustomBuilder format.
+        // CSE uses CustomBuilder with CustomRaftLogType::PessimisticLock format
+        // instead of Put requests.
+        // Include ALL locks including deleted ones, because merge should include
+        // all locks that the source region has.
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::PessimisticLock);
+        let mut lock_count = 0;
+        for (key, (lock, _deleted)) in &*pessimistic_locks {
+            // Note: append_lock expects raw key (not encoded key).
+            // Key::to_raw() decodes the key from its internal encoded form.
+            let raw_key = key.to_raw().unwrap();
+            builder.append_lock(&raw_key, &lock.to_lock().to_bytes());
+            lock_count += 1;
+        }
+
+        // Release read lock before taking write lock
+        drop(pessimistic_locks);
+
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_custom_request(builder.build());
+        cmd.mut_header().set_region_id(self.region_id);
+        cmd.mut_header()
+            .set_region_epoch(self.region().get_region_epoch().clone());
+        cmd.mut_header().set_peer(self.peer.clone());
+
+        let proposal_size = cmd.compute_size();
+        if proposal_size as usize > size_limit {
+            return Err(box_err!(
+                "pessimistic locks size {} exceed size limit {}, skip merging.",
+                proposal_size,
+                size_limit
+            ));
+        }
+
+        // Set status to MergingRegion
+        {
+            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.status = LocksStatus::MergingRegion;
+        }
+
+        debug!(
+            "propose pessimistic locks before prepare merge";
+            "region_id" => self.region_id,
+            "lock_count" => lock_count,
+        );
+
+        // Propose the locks - errors will be handled by the caller which will
+        // call post_propose_fail to reset the status.
+        self.propose_normal(raft_ctx, cmd)?;
+        Ok(())
+    }
+
+    /// Handles failure after proposing PrepareMerge.
+    ///
+    /// If the PrepareMerge proposal failed, we need to reset the lock status
+    /// from `MergingRegion` back to `Normal` if we're not actually merging.
+    pub(crate) fn post_propose_fail(&mut self, req_admin_cmd_type: Option<AdminCmdType>) {
+        if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
+            // If we just failed to propose PrepareMerge, the pessimistic locks status
+            // may have become MergingRegion incorrectly. Revert it unless we're
+            // actually in a merge.
+            let is_merging = self.is_merging()
+                || self
+                    .cmd_epoch_checker
+                    .last_cmd_index(AdminCmdType::PrepareMerge)
+                    .is_some();
+            if !is_merging {
+                let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+                if pessimistic_locks.status == LocksStatus::MergingRegion {
+                    pessimistic_locks.status = LocksStatus::Normal;
+                }
+            }
+        }
+    }
 }
 
 /// `RequestPolicy` decides how we handle a request.
@@ -3932,6 +4091,18 @@ pub trait RequestInspector {
         if req.has_custom_request() {
             return RequestPolicy::ProposeNormal;
         }
+
+        // Check for write requests (Put, Delete, etc.)
+        // These must go through raft consensus, not read path.
+        for r in req.get_requests() {
+            match r.get_cmd_type() {
+                CmdType::Put | CmdType::Delete | CmdType::DeleteRange | CmdType::Prewrite => {
+                    return RequestPolicy::ProposeNormal;
+                }
+                _ => {}
+            }
+        }
+
         if req.get_header().get_read_quorum() {
             return RequestPolicy::ReadIndex;
         }

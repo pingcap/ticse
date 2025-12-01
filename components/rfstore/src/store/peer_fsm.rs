@@ -38,7 +38,7 @@ use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::{new_read_index_request, ChangeObserver},
-    util,
+    util, LocksStatus,
 };
 use rand::{thread_rng, Rng};
 use schema::schema::StorageClass;
@@ -70,12 +70,12 @@ use crate::{
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util,
         util::KeysInfoFormatter,
-        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
-        MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
-        ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE,
-        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        RAFT_INIT_LOG_INDEX,
+        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
+        MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
+        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
+        Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE,
+        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, RAFT_INIT_LOG_INDEX,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -86,6 +86,12 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
+
+/// Context used to identify a TransferLeader command reply message.
+/// When pessimistic locks are proposed before leader transfer, the follow-up
+/// TransferLeader message uses this context to indicate it's a reply to the
+/// initial request.
+const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 
 pub struct PeerFsm {
     pub(crate) peer: Peer,
@@ -98,6 +104,9 @@ pub struct PeerFsm {
     // the follower's apply batch is sent to follower apply worker,
     // otherwise follower and leader share the apply worker.
     follower_apply_worker_idx: usize,
+    /// Counter for reactivating in-memory pessimistic locks after leader
+    /// transfer fails.
+    pub(crate) reactivate_memory_lock_ticks: usize,
     // applying_cnt is increased by raft worker and decreased by apply worker.
     // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
     pub(crate) applying_cnt: Arc<AtomicU64>,
@@ -145,6 +154,7 @@ impl PeerFsm {
             apply_worker_idx,
             leader_apply_worker_idx,
             follower_apply_worker_idx,
+            reactivate_memory_lock_ticks: 0,
             applying_cnt: Arc::new(AtomicU64::new(0)),
             ticker: Ticker::new(cfg),
         })
@@ -190,6 +200,7 @@ impl PeerFsm {
             apply_worker_idx,
             leader_apply_worker_idx,
             follower_apply_worker_idx,
+            reactivate_memory_lock_ticks: 0,
             applying_cnt: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -399,6 +410,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if self.ticker.is_on_tick(PEER_TICK_CHECK_LONG) {
             self.on_check_long_tick();
+        }
+        if self.ticker.is_on_tick(PEER_TICK_REACTIVATE_MEMORY_LOCK) {
+            self.on_reactivate_memory_lock_tick();
         }
     }
 
@@ -645,11 +659,175 @@ impl<'a> PeerMsgHandler<'a> {
                     );
                 }
                 None => {
-                    self.fsm.peer.transfer_leader(&from);
+                    // Propose in-memory pessimistic locks before transferring leader.
+                    // Returns true if locks were proposed and transfer should be delayed.
+                    // The external caller (usually PD) will retry the transfer, and by
+                    // then the locks should be committed.
+                    if self.propose_locks_before_transfer_leader(msg) {
+                        info!(
+                            "delay transfer leader to propose locks";
+                            "tag" => self.peer.tag(),
+                            "peer_id" => self.fsm.peer_id(),
+                            "to" => ?from,
+                        );
+                        // Don't initiate transfer yet - let the locks be
+                        // committed first. The PD will
+                        // retry transfer leader and by then locks should
+                        // be committed, and
+                        // propose_locks_before_transfer_leader will
+                        // return false (if status is still TransferringLeader
+                        // and message has
+                        // TRANSFER_LEADER_COMMAND_REPLY_CTX, or if the
+                        // locks map is empty after being proposed).
+                    } else {
+                        self.fsm.peer.transfer_leader(&from);
+                    }
                 }
             }
         } else {
             self.fsm.peer.execute_transfer_leader(self.ctx, msg);
+        }
+    }
+
+    /// Proposes in-memory pessimistic locks before transferring leader.
+    ///
+    /// Returns true if the transfer should be delayed (locks were proposed and
+    /// we need to wait for PD retry). Returns false if we can proceed with
+    /// transfer immediately.
+    ///
+    /// This prevents lock loss during leader transfer by ensuring all in-memory
+    /// pessimistic locks are persisted before the new leader takes over.
+    ///
+    /// Note: Unlike classic TiKV which proposes a TransferLeader command
+    /// through raft to ensure ordering with pending writes, rfstore relies
+    /// on raft's transfer_leader mechanism which waits for log catch-up.
+    /// This means any writes proposed before transfer_leader is called will
+    /// be replicated.
+    fn propose_locks_before_transfer_leader(&mut self, msg: &eraftpb::Message) -> bool {
+        fail_point!("propose_locks_before_transfer_leader", |_| false);
+
+        // Clone to make borrow checker happy when registering ticks.
+        let txn_ext = self.fsm.peer.txn_ext.clone();
+        let mut pessimistic_locks = txn_ext.pessimistic_locks.write();
+
+        // Check if this is a reply to a TransferLeader command we proposed earlier.
+        // If the locks are still in TransferringLeader status, we can proceed with
+        // the transfer.
+        if msg.get_context() == TRANSFER_LEADER_COMMAND_REPLY_CTX
+            && pessimistic_locks.status == LocksStatus::TransferringLeader
+        {
+            return false;
+        }
+
+        // If not writable (e.g., already in TransferringLeader or other state),
+        // the locks have already been proposed. We can proceed with transfer
+        // because raft's transfer_leader will wait for the transferee to catch
+        // up with all logs, including our lock proposal.
+        //
+        // Note: In classic TiKV, this returns true to propose another
+        // TransferLeader command for ordering with pending writes. Since rfstore
+        // doesn't have this mechanism, we return false to proceed. Pending writes
+        // that haven't been proposed yet may fail with NotLeader and retry.
+        if !pessimistic_locks.is_writable() {
+            return false;
+        }
+
+        // Set status to TransferringLeader and register the reactivation tick.
+        pessimistic_locks.status = LocksStatus::TransferringLeader;
+        self.fsm.reactivate_memory_lock_ticks = 0;
+        self.ticker.schedule(PEER_TICK_REACTIVATE_MEMORY_LOCK);
+
+        // If there are no locks to propose, we can proceed with transfer.
+        if pessimistic_locks.is_empty() {
+            return false;
+        }
+
+        // Build a custom raft log to persist the pessimistic locks.
+        // CSE uses CustomBuilder with CustomRaftLogType::PessimisticLock format
+        // instead of Put requests.
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::PessimisticLock);
+        let mut lock_count = 0;
+        for (key, (lock, deleted)) in &*pessimistic_locks {
+            if *deleted {
+                // Skip locks that are marked as deleted by pending writes.
+                continue;
+            }
+            // Note: append_lock expects raw key (not encoded key).
+            // Key::to_raw() decodes the key from its internal encoded form.
+            let raw_key = key.to_raw().unwrap();
+            builder.append_lock(&raw_key, &lock.to_lock().to_bytes());
+            lock_count += 1;
+        }
+        // Release the lock early.
+        drop(pessimistic_locks);
+
+        if lock_count == 0 {
+            // All locks were marked as deleted by pending writes. The writes that
+            // deleted them should complete before transfer (they're in scheduler
+            // or already proposed). We delay the transfer to give them time.
+            //
+            // Note: There's a small race window where PD retry could come before
+            // all pending writes are proposed. In that case, those writes will
+            // fail with NotLeader after transfer and need to retry.
+            return true;
+        }
+
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_custom_request(builder.build());
+        cmd.mut_header().set_region_id(self.region_id());
+        cmd.mut_header()
+            .set_region_epoch(self.region().get_region_epoch().clone());
+        cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
+
+        info!(
+            "propose locks before transferring leader";
+            "tag" => self.peer.tag(),
+            "peer_id" => self.fsm.peer_id(),
+            "lock_count" => lock_count,
+        );
+
+        // Propose the locks.
+        self.propose_raft_command(cmd, TraceContext::default(), Callback::None, None);
+        true
+    }
+
+    /// Handles the reactivation tick for in-memory pessimistic locks.
+    ///
+    /// This tick is scheduled when leader transfer is initiated. If the
+    /// transfer fails (transferee doesn't become leader within the
+    /// timeout), this reactivates the in-memory locks so they can be used
+    /// again.
+    fn on_reactivate_memory_lock_tick(&mut self) {
+        let mut pessimistic_locks = self.fsm.peer.txn_ext.pessimistic_locks.write();
+
+        // Only handle this if we're the leader and in TransferringLeader status.
+        if !self.fsm.peer.is_leader() || pessimistic_locks.status != LocksStatus::TransferringLeader
+        {
+            return;
+        }
+
+        self.fsm.reactivate_memory_lock_ticks += 1;
+        let transferring_leader = self.fsm.peer.raft_group.raft.lead_transferee.is_some();
+
+        // If transfer is no longer in progress and we've waited long enough,
+        // reactivate.
+        if !transferring_leader
+            && self.fsm.reactivate_memory_lock_ticks
+                >= self.ctx.cfg.reactive_memory_lock_timeout_tick
+        {
+            info!(
+                "reactivate in-memory pessimistic locks after transfer timeout";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "ticks" => self.fsm.reactivate_memory_lock_ticks,
+            );
+            pessimistic_locks.status = LocksStatus::Normal;
+            self.fsm.reactivate_memory_lock_ticks = 0;
+        } else {
+            // Continue checking.
+            drop(pessimistic_locks);
+            self.ticker.schedule(PEER_TICK_REACTIVATE_MEMORY_LOCK);
         }
     }
 

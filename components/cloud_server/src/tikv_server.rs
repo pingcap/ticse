@@ -58,6 +58,7 @@ use raftstore::{
         BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
         RawConsistencyCheckObserver,
     },
+    store::TxnExt,
     RegionInfoAccessor,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
@@ -205,6 +206,15 @@ struct Servers {
 impl TikvServer {
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
+    }
+
+    /// Returns the TxnExt for the given region.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
+        let engines = self.engines.as_ref()?;
+        let store_meta = engines.store_meta.lock().ok()?;
+        let reader = store_meta.readers.get(&region_id)?;
+        Some(reader.txn_ext.clone())
     }
 }
 

@@ -27,7 +27,6 @@ pub struct Config {
     /// Whether to enable the pipelined pessimistic lock feature.
     pub pipelined: bool,
 
-    // TOOD: next-gen does not support in-memory pessimistic lock yet.
     /// Whether to enable the in-memory pessimistic lock feature.
     /// It will take effect only if the `pipelined` config is true because we
     /// assume that the success rate of pessimistic transactions is important
@@ -64,7 +63,7 @@ impl Default for Config {
             wait_for_lock_timeout: ReadableDuration::millis(1000),
             wake_up_delay_duration: ReadableDuration::millis(20),
             pipelined: true,
-            in_memory: false,
+            in_memory: true,
         }
     }
 }
@@ -73,10 +72,6 @@ impl Config {
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         if self.wait_for_lock_timeout.as_millis() == 0 {
             return Err("pessimistic-txn.wait-for-lock-timeout can not be 0".into());
-        }
-        if self.in_memory {
-            warn!("Cloud storage engine doesn't support in-memory pessimistic locks");
-            self.in_memory = false;
         }
         Ok(())
     }

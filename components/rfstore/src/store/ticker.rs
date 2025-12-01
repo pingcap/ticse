@@ -31,6 +31,9 @@ impl Ticker {
             TickSchedule::new(config.maintenance_tick_interval.as_millis() / base_interval),
             TickSchedule::new(config.raft_log_gc_tick_interval.as_millis() / base_interval),
             TickSchedule::new(config.peer_long_check_interval.as_millis() / base_interval),
+            TickSchedule::new(
+                config.reactive_memory_lock_tick_interval.as_millis() / base_interval,
+            ),
         ];
         Self { tick: 1, schedules }
     }
@@ -92,6 +95,7 @@ pub(crate) const PEER_TICK_PD_HEARTBEAT: PeerTick = PeerTick { idx: 2 };
 pub(crate) const PEER_TICK_MAINTENANCE: PeerTick = PeerTick { idx: 3 };
 pub(crate) const PEER_TICK_RAFT_LOG_GC: PeerTick = PeerTick { idx: 4 };
 pub(crate) const PEER_TICK_CHECK_LONG: PeerTick = PeerTick { idx: 5 }; // Default is 5 minutes.
+pub(crate) const PEER_TICK_REACTIVATE_MEMORY_LOCK: PeerTick = PeerTick { idx: 6 };
 
 #[derive(Eq, PartialEq)]
 pub struct StoreTick {

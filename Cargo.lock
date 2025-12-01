@@ -9232,6 +9232,7 @@ dependencies = [
  "pd_client",
  "protobuf",
  "quick-xml 0.23.1",
+ "raftstore",
  "rand 0.8.5",
  "regex",
  "reqwest",

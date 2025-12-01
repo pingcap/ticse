@@ -1168,6 +1168,64 @@ impl ServerCluster {
             .find(|s| s.get_store_id() == store_id)
             .and_then(|s| s.get_causal_ts_provider())
     }
+
+    /// Get the current leader of a region.
+    pub fn leader_of_region(&self, region_id: u64) -> Option<Peer> {
+        block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()
+            .map(|(_, leader)| leader)
+    }
+
+    /// Transfer leader to the specified peer.
+    pub fn transfer_leader(&self, region_id: u64, peer: Peer) {
+        self.pd_client
+            .transfer_leader(region_id, peer.clone(), vec![]);
+        self.pd_client.region_leader_must_be(region_id, peer);
+    }
+
+    /// Wait until the specified peer becomes the leader of the region.
+    pub fn wait_leader(&self, region_id: u64, peer: Peer, timeout: Duration) -> bool {
+        try_wait(
+            || {
+                self.leader_of_region(region_id)
+                    .map_or(false, |leader| leader.get_id() == peer.get_id())
+            },
+            timeout.as_secs() as usize,
+        )
+    }
+
+    /// Get a peer that is not the current leader.
+    pub fn get_other_peer(&self, region_id: u64) -> Option<Peer> {
+        let (region, leader) = block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()?;
+        region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() != leader.get_id())
+            .cloned()
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl ServerCluster {
+    /// Get TxnExt for a region from the leader node.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<raftstore::store::TxnExt>> {
+        // Find the leader store
+        let leader = self.leader_of_region(region_id)?;
+        let store_id = leader.get_store_id();
+
+        // Find the server for this store
+        let server = self
+            .servers
+            .values()
+            .find(|s| s.get_store_id() == store_id)?;
+
+        // Get TxnExt from the server
+        server.get_txn_ext(region_id)
+    }
 }
 
 impl Drop for ServerCluster {
