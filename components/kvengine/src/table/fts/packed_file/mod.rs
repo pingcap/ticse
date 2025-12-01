@@ -954,13 +954,4 @@ impl EncodedPkAtInternal for PackedFileLp<CommonPk> {
         let end_offset = offsets[doc_id + 1] as usize;
         self.0.pk_data.slice(start_offset..end_offset)
     }
-
-    pub fn get_handle_by_idx(&self, idx: usize) -> Bytes {
-        if self.props().is_int_handle {
-            return self.0.pk_data.slice(idx * 8..idx * 8 + 8);
-        }
-        let start_offset = self.0.unsafe_pk_common_offsets[idx] as usize;
-        let end_offset = self.0.unsafe_pk_common_offsets[idx + 1] as usize;
-        self.0.pk_data.slice(start_offset..end_offset)
-    }
 }

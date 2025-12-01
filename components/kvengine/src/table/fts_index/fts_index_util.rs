@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use core::cmp::Ordering;
-use std::sync::Arc;
+use std::{convert::TryFrom, sync::Arc};
 
 use bytes::{Buf, Bytes};
 use clara_fts::{IndexReader, Query, ScoredResult};
@@ -112,37 +112,33 @@ impl FtsPartition {
         match self {
             FtsPartition::LpInt(lp) => Ok(lp.props().get_n_pk() as usize),
             FtsPartition::LpCommon(lp) => Ok(lp.props().get_n_pk() as usize),
-            FtsPartition::DedInt(file) => file.total_pk().map_err(|e| Error::Other(e.to_string())),
-            FtsPartition::DedCommon(file) => {
-                file.total_pk().map_err(|e| Error::Other(e.to_string()))
-            }
+            FtsPartition::DedInt(file) => usize::try_from(file.props().get_pk_total())
+                .map_err(|_| Error::Other("pk_total exceeds usize::MAX".into())),
+            FtsPartition::DedCommon(file) => usize::try_from(file.props().get_pk_total())
+                .map_err(|_| Error::Other("pk_total exceeds usize::MAX".into())),
         }
     }
 
-    async fn handle_at(&self, doc_id: usize) -> Bytes {
+    async fn doc_entry_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
         match self {
-            FtsPartition::LpInt(lp) => lp.get_handle_by_idx(doc_id),
-            FtsPartition::LpCommon(lp) => lp.get_handle_by_idx(doc_id),
-            FtsPartition::DedInt(file) => file.get_handle_by_idx(doc_id).await,
-            FtsPartition::DedCommon(file) => file.get_handle_by_idx(doc_id).await,
-        }
-    }
-
-    async fn version_at(&self, doc_id: usize) -> u64 {
-        match self {
-            FtsPartition::LpInt(lp) => lp.version_at(doc_id),
-            FtsPartition::LpCommon(lp) => lp.version_at(doc_id),
-            FtsPartition::DedInt(file) => file.version_at(doc_id).await,
-            FtsPartition::DedCommon(file) => file.version_at(doc_id).await,
-        }
-    }
-
-    async fn is_deleted_at(&self, doc_id: usize) -> u8 {
-        match self {
-            FtsPartition::LpInt(lp) => lp.is_deleted_at(doc_id),
-            FtsPartition::LpCommon(lp) => lp.is_deleted_at(doc_id),
-            FtsPartition::DedInt(file) => file.is_deleted_at(doc_id).await,
-            FtsPartition::DedCommon(file) => file.is_deleted_at(doc_id).await,
+            FtsPartition::LpInt(lp) => Ok((
+                lp.encoded_pk_at(doc_id),
+                lp.version_at(doc_id),
+                lp.is_deleted_at(doc_id),
+            )),
+            FtsPartition::LpCommon(lp) => Ok((
+                lp.encoded_pk_at(doc_id),
+                lp.version_at(doc_id),
+                lp.is_deleted_at(doc_id),
+            )),
+            FtsPartition::DedInt(file) => file
+                .async_at(doc_id)
+                .await
+                .map_err(|e| Error::Other(e.to_string())),
+            FtsPartition::DedCommon(file) => file
+                .async_at(doc_id)
+                .await
+                .map_err(|e| Error::Other(e.to_string())),
         }
     }
 
@@ -323,14 +319,12 @@ async fn extract_items_from_partition(
             continue;
         }
 
-        let handle_bytes = partition.handle_at(doc_id).await;
-
-        let version = partition.version_at(doc_id).await;
+        let (handle_bytes, version, is_deleted) = partition.doc_entry_at(doc_id).await?;
         if version > read_ts {
             continue;
         }
 
-        if partition.is_deleted_at(doc_id).await != 0 {
+        if is_deleted != 0 {
             continue;
         }
 

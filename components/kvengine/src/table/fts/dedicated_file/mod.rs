@@ -635,74 +635,6 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         Pk::IS_INT
     }
 
-    /// Returns the total number of primary keys stored in this file.
-    pub fn total_pk(&self) -> Result<usize> {
-        let iblock = self.get_iblock()?;
-        let total = iblock
-            .get_hblock_handle_num()
-            .iter()
-            .fold(0usize, |acc, count| acc + (*count as usize));
-        Ok(total)
-    }
-
-    /// Returns the version at the given primary key index.
-    #[inline]
-    pub async fn version_at(&self, i: usize) -> u64 {
-        let iblock = self.get_iblock().expect("get DedicatedFile iblock failed.");
-        let mut handle_idx = 0;
-        let mut i_u32 = i as u32;
-        for num in iblock.get_hblock_handle_num() {
-            if i_u32 > *num {
-                i_u32 -= num;
-                handle_idx += 1;
-            }
-        }
-        let accessor = self
-            .access_hblock(handle_idx)
-            .await
-            .expect("get DedicatedFile handle block accessor failed.");
-
-        accessor.version_at(i_u32 as usize)
-    }
-
-    /// Returns the delete mark at the given primary key index.
-    #[inline]
-    pub async fn is_deleted_at(&self, i: usize) -> u8 {
-        let iblock = self.get_iblock().expect("get DedicatedFile iblock failed.");
-        let mut handle_idx = 0;
-        let mut i_u32 = i as u32;
-        for num in iblock.get_hblock_handle_num() {
-            if i_u32 > *num {
-                i_u32 -= num;
-                handle_idx += 1;
-            }
-        }
-        let accessor = self
-            .access_hblock(handle_idx)
-            .await
-            .expect("get DedicatedFile handle block accessor failed.");
-
-        accessor.is_deleted_at(i_u32 as usize)
-    }
-
-    pub async fn get_handle_by_idx(&self, i: usize) -> Bytes {
-        let iblock = self.get_iblock().expect("get DedicatedFile iblock failed.");
-        let mut handle_idx = 0;
-        let mut i_u32 = i as u32;
-        for num in iblock.get_hblock_handle_num() {
-            if i_u32 > *num {
-                i_u32 -= num;
-                handle_idx += 1;
-            }
-        }
-        let accessor = self
-            .access_hblock(handle_idx)
-            .await
-            .expect("get DedicatedFile handle block accessor failed.");
-
-        accessor.get_handle_by_idx(i_u32 as usize)
-    }
-
     /// Get or load Handle index block.
     #[inline]
     fn get_iblock(&self) -> Result<Arc<ftspb::DedFileIBlock>> {
@@ -1080,27 +1012,6 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         }
 
         Ok(())
-    }
-
-    /// Returns the version at the given primary key index.
-    #[inline]
-    pub fn version_at(&self, i: usize) -> u64 {
-        self.unsafe_versions[i]
-    }
-
-    /// Returns the delete mark at the given primary key index.
-    #[inline]
-    pub fn is_deleted_at(&self, i: usize) -> u8 {
-        self.unsafe_delete_marks[i]
-    }
-
-    pub fn get_handle_by_idx(&self, i: usize) -> Bytes {
-        if Pk::IS_INT {
-            return self.pk_data.slice(i * 8..i * 8 + 8);
-        }
-        let start_offset = self.unsafe_pk_common_offsets[i] as usize;
-        let end_offset = self.unsafe_pk_common_offsets[i + 1] as usize;
-        self.pk_data.slice(start_offset..end_offset)
     }
 }
 
