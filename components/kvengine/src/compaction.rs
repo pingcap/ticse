@@ -634,6 +634,9 @@ impl Engine {
             return None;
         }
         store_bool(&shard.compacting, true);
+        fail_point!("kvengine_compact", |_| Some(Err(
+            FallbackLocalCompactorDisabled
+        )));
         match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { .. }) => self.trigger_l0_compaction(&shard).await,
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
@@ -1635,6 +1638,10 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
+        // Failpoint: pause after input files are determined but before compaction
+        // execution. This allows ingest to complete before compaction starts,
+        // creating a race condition for testing.
+        fail_point!("major_compaction_after_input_determined");
         Some(self.comp_client.compact(req).await.map(|mut cs| {
             let major_compaction = cs.mut_major_compaction();
             major_compaction.set_update_inner_key_offset(update_inner_key_offset);
@@ -2905,7 +2912,7 @@ async fn compact_destroy_range_for_columnar(
             if del_prefixes.cover_prefix(inner_key) {
                 continue;
             }
-            if columnar_file.has_table(table_id) {
+            if !columnar_file.has_table(table_id) {
                 continue;
             }
             let schema = schema_file.get_table(table_id).unwrap();
@@ -4370,6 +4377,9 @@ async fn columnar_major_compact_for_clear_tables(
         // the table_ids_to_clear will be deleted.
         for table_id in overlap_tables {
             let schema = schema_file.get_table(table_id).unwrap();
+            if !columnar_table.has_table(table_id) {
+                continue;
+            }
             let reader = ColumnarTableReader::new(
                 &columnar_table,
                 schema.clone(),
@@ -4988,6 +4998,8 @@ async fn update_vector_index(
     }
     let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
     for columnar_file in &columnar_files {
+        // NOTE: columnar_file must have the table, already checked in
+        // trigger_update_vector_index.
         let reader = ColumnarTableReader::new(
             columnar_file,
             vector_col_schema.clone(),

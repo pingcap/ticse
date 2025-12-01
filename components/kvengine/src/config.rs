@@ -75,6 +75,10 @@ pub struct Config {
     /// remote worker.
     pub remote_coprocessor_min_blocks_size: usize,
 
+    /// Always send to remote coprocessor if the number of ranges reach this
+    /// value.
+    pub remote_coprocessor_num_ranges: usize,
+
     /// If enabled, flush large L0 file will split into multiple files.
     pub flush_split_l0: bool,
     /// If enabled, major compaction will update inner key offset from 0 to 4.
@@ -91,6 +95,19 @@ pub struct Config {
 
     /// concurrency per core for loading dfs files.
     pub dfs_load_concurrency_per_core: usize,
+
+    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
+    /// memory limit for file loading based on system memory.
+    pub dfs_load_memory_ratio: f64,
+
+    /// Open-file cache TTL (seconds).
+    /// Controls how long an idle opened file (FD) is kept in the
+    /// kvengine file cache to avoid reopen overhead; once a file is idle
+    /// longer than this (and not pinned by snapshot/recovery), background
+    /// maintenance may close it and reclaim local resources. This does NOT
+    /// delete data files; it only evicts/closes cached open handles.
+    /// Default: 1800s (30 minutes).
+    pub file_ttl: u64,
 
     pub checksum_type: ChecksumType,
 
@@ -121,11 +138,14 @@ impl Default for Config {
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
+            remote_coprocessor_num_ranges: 2048,
             flush_split_l0: true,
             update_inner_key_offset: false,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
+            // Default memory ratio: 25% of system memory
+            dfs_load_memory_ratio: 0.25,
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Moka,
             blob_table_build_options: Default::default(),
@@ -141,6 +161,7 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             read_columnar: false,
+            file_ttl: 1800, // 1800s, i.e., 30 minutes
         }
     }
 }

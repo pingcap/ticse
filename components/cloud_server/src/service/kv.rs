@@ -1,6 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use api_version::KvFormat;
 use futures::{
@@ -48,9 +51,10 @@ use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{unbounded, BatchReceiver, Sender, WakePolicy},
-    time::Instant,
+    time::{nanos_to_secs, Instant},
     worker::Scheduler,
 };
+use tracker::{set_tls_trace_ctx, TrackedFuture};
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
@@ -141,12 +145,15 @@ macro_rules! handle_request {
         fn $fn_name(&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
             forward_unary!(self.proxy, $fn_name, ctx, req, sink);
             let begin_instant = Instant::now_coarse();
-            let keyspace_id = req.get_context().get_keyspace_id();
+	    // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
+	    // That's because there are batch commands, and future_xxx are the common entry for both.
             let resp = $future_name(&self.storage, req);
             let task = async move {
                 let resp = resp.await?;
                 sink.success(resp).await?;
-                record_request_grpc_metrics(stringify!($fn_name), keyspace_id, begin_instant.saturating_elapsed());
+                GRPC_MSG_HISTOGRAM_STATIC
+                    .$fn_name
+                    .observe(begin_instant.saturating_elapsed().as_secs_f64());
                 ServerResult::Ok(())
             }
             .map_err(|e| {
@@ -210,6 +217,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         CheckTxnStatusRequest,
         CheckTxnStatusResponse
     );
+
     handle_request!(
         kv_check_secondary_locks,
         future_check_secondary_locks,
@@ -262,16 +270,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let keyspace_id = req.get_context().get_keyspace_id();
         let future = future_copr(&self.copr, Some(ctx.peer()), req);
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
-            record_request_grpc_metrics(
-                GrpcTypeKind::coprocessor.get_str(),
-                keyspace_id,
-                begin_instant.saturating_elapsed(),
-            );
+            GRPC_MSG_HISTOGRAM_STATIC
+                .coprocessor
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -293,16 +298,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         sink: UnarySink<DelegateResponse>,
     ) {
         let begin_instant = Instant::now_coarse();
-        let keyspace_id = req.get_context().get_keyspace_id();
         let future = self.copr.handle_delegate_request(req);
         let task = async move {
             let resp = future.await;
             sink.success(resp).await?;
-            record_request_grpc_metrics(
-                GrpcTypeKind::delegate_coprocessor.get_str(),
-                keyspace_id,
-                begin_instant.saturating_elapsed(),
-            );
+            GRPC_MSG_HISTOGRAM_STATIC
+                .delegate_coprocessor
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -326,7 +328,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let begin_instant = Instant::now_coarse();
         let start = req.take_start_key();
         let end = req.take_end_key();
-        let keyspace_id = req.get_context().get_keyspace_id();
         // DestroyRange is a very dangerous operation. We don't allow passing MIN_KEY as
         // start, or MAX_KEY as end here.
         if start.is_empty()
@@ -458,11 +459,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 }
             }
             sink.success(resp).await?;
-            record_request_grpc_metrics(
-                GrpcTypeKind::unsafe_destroy_range.get_str(),
-                keyspace_id,
-                begin_instant.saturating_elapsed(),
-            );
+            GRPC_MSG_HISTOGRAM_STATIC
+                .unsafe_destroy_range
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -483,7 +482,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut sink: ServerStreamingSink<Response>,
     ) {
         let begin_instant = Instant::now_coarse();
-        let keyspace_id = req.get_context().get_keyspace_id();
+
         let mut stream = self
             .copr
             .parse_and_handle_stream_request(req, Some(ctx.peer()))
@@ -496,11 +495,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let future = async move {
             match sink.send_all(&mut stream).await.map_err(Error::from) {
                 Ok(_) => {
-                    record_request_grpc_metrics(
-                        GrpcTypeKind::coprocessor_stream.get_str(),
-                        keyspace_id,
-                        begin_instant.saturating_elapsed(),
-                    );
+                    GRPC_MSG_HISTOGRAM_STATIC
+                        .coprocessor_stream
+                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
                     let _ = sink.close().await;
                 }
                 Err(e) => {
@@ -563,22 +560,31 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let store_id = self.store_id;
         let ch = self.ch.clone();
         ctx.spawn(async move {
-            let res = stream.map_err(Error::from).try_for_each(move |mut msgs| {
-                let len = msgs.get_msgs().len();
-                RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
-                RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
-                for msg in msgs.take_msgs().into_iter() {
-                    let to_store_id = msg.get_to_peer().get_store_id();
-                    if to_store_id != store_id {
-                        return future::err(Error::from(RaftStoreError::StoreNotMatch {
-                            to_store_id,
-                            my_store_id: store_id,
-                        }));
+            let res = stream
+                .map_err(Error::from)
+                .try_for_each(move |mut batch_msg| {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as u64;
+                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
+                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+
+                    let len = batch_msg.get_msgs().len();
+                    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
+                    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
+                    for msg in batch_msg.take_msgs().into_iter() {
+                        let to_store_id = msg.get_to_peer().get_store_id();
+                        if to_store_id != store_id {
+                            return future::err(Error::from(RaftStoreError::StoreNotMatch {
+                                to_store_id,
+                                my_store_id: store_id,
+                            }));
+                        }
+                        ch.send_raft_msg(msg);
                     }
-                    ch.send_raft_msg(msg);
-                }
-                future::ok(())
-            });
+                    future::ok(())
+                });
             let status = match res.await {
                 Err(e) => {
                     let msg = format!("{:?}", e);
@@ -602,7 +608,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     ) {
         forward_unary!(self.proxy, split_region, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let keyspace_id = req.get_context().get_keyspace_id();
+
         let region_id = req.get_context().get_region_id();
         let (cb, f) = paired_future_callback();
         let mut split_keys = if !req.get_split_key().is_empty() {
@@ -652,11 +658,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 }
             }
             sink.success(resp).await?;
-            record_request_grpc_metrics(
-                GrpcTypeKind::split_region.get_str(),
-                keyspace_id,
-                begin_instant.saturating_elapsed(),
-            );
+            GRPC_MSG_HISTOGRAM_STATIC
+                .split_region
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -679,7 +683,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     ) {
         forward_unary!(self.proxy, read_index, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let keyspace_id = req.get_context().get_keyspace_id();
+
         let region_id = req.get_context().get_region_id();
         let mut cmd = RaftCmdRequest::default();
         let mut header = RaftRequestHeader::default();
@@ -704,10 +708,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         cmd.set_requests(vec![inner_req].into());
 
         let (cb, f) = paired_future_callback();
+        let trace_ctx = TraceContext::from_proto(
+            req.get_context().get_trace_id(),
+            req.get_context().get_trace_control_flags(),
+        );
 
         // We must deal with all requests which acquire read-quorum in raftstore-thread,
         // so just send it as an command.
-        self.ch.send_command(cmd, Callback::Read(cb));
+        self.ch.send_command(cmd, trace_ctx, Callback::Read(cb));
 
         let task = async move {
             let mut res = f.await?;
@@ -736,11 +744,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 }
             }
             sink.success(resp).await?;
-            record_request_grpc_metrics(
-                GrpcTypeKind::read_index.get_str(),
-                keyspace_id,
-                begin_instant.saturating_elapsed(),
-            );
+            GRPC_MSG_HISTOGRAM_STATIC
+                .read_index
+                .observe(begin_instant.saturating_elapsed_secs());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -813,13 +819,10 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     label,
                     begin,
                     source: _,
-                    keyspace_id,
                 } = measure;
-                record_request_grpc_metrics(
-                    label.get_str(),
-                    keyspace_id,
-                    begin.saturating_elapsed(),
-                );
+                GRPC_MSG_HISTOGRAM_STATIC
+                    .get(label)
+                    .observe(begin.saturating_elapsed_secs());
             }
 
             let mut r = item.batch_resp;
@@ -875,7 +878,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             let regions = resp.await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .check_leader
-                .default
                 .observe(begin_instant.saturating_elapsed().as_secs_f64());
             let mut resp = CheckLeaderResponse::default();
             resp.set_ts(ts);
@@ -1130,7 +1132,6 @@ fn response_batch_commands_request<F, T>(
     tx: Sender<MeasuredSingleResponse>,
     begin: Instant,
     label: GrpcTypeKind,
-    keyspace_id: u32,
 ) where
     MemoryTraceGuard<batch_commands_response::Response>: From<T>,
     F: Future<Output = Result<T, ()>> + Send + 'static,
@@ -1141,7 +1142,6 @@ fn response_batch_commands_request<F, T>(
                 begin,
                 label,
                 source: String::default(),
-                keyspace_id,
             };
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
@@ -1162,7 +1162,6 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
 ) {
-    let begin_instant = Instant::now();
     match req.cmd {
         None => {
             let begin_instant = Instant::now();
@@ -1173,7 +1172,6 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::invalid,
-                0_u32,
             );
         }
         Some(batch_commands_request::request::Cmd::Get(req)) => {
@@ -1183,7 +1181,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
             {
                 batcher.as_mut().unwrap().add_get_request(req, id);
             } else {
-                let keyspace_id = req.get_context().get_keyspace_id();
+                let begin_instant = Instant::now();
                 let resp = future_get(storage, req)
                     .map_ok(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
@@ -1196,12 +1194,11 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                     tx.clone(),
                     begin_instant,
                     GrpcTypeKind::kv_get,
-                    keyspace_id,
                 );
             }
         }
         Some(batch_commands_request::request::Cmd::Coprocessor(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_copr(copr, Some(peer.to_string()), req)
                 .map_ok(|resp| {
                     resp.map(|resp| batch_commands_response::Response {
@@ -1216,11 +1213,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::coprocessor,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::Scan(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_scan(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Scan(resp)),
@@ -1233,11 +1229,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_scan,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::Prewrite(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_prewrite(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Prewrite(resp)),
@@ -1250,11 +1245,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_prewrite,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::Commit(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_commit(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Commit(resp)),
@@ -1267,11 +1261,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_commit,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::Cleanup(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_cleanup(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Cleanup(resp)),
@@ -1284,11 +1277,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_cleanup,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::BatchGet(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_batch_get(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchGet(resp)),
@@ -1301,11 +1293,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_batch_get,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::BatchRollback(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_batch_rollback(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchRollback(resp)),
@@ -1318,11 +1309,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_batch_rollback,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::TxnHeartBeat(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_txn_heart_beat(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::TxnHeartBeat(resp)),
@@ -1335,11 +1325,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_txn_heart_beat,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::CheckTxnStatus(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_check_txn_status(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)),
@@ -1352,11 +1341,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_check_txn_status,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::CheckSecondaryLocks(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_check_secondary_locks(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckSecondaryLocks(
@@ -1371,11 +1359,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_check_secondary_locks,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::ScanLock(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_scan_lock(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ScanLock(resp)),
@@ -1388,11 +1375,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_scan_lock,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::ResolveLock(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_resolve_lock(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ResolveLock(resp)),
@@ -1405,11 +1391,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_resolve_lock,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::Gc(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_gc(req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Gc(resp)),
@@ -1422,11 +1407,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_gc,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::DeleteRange(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_delete_range(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::DeleteRange(resp)),
@@ -1439,11 +1423,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_delete_range,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::PessimisticLock(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_acquire_pessimistic_lock(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticLock(
@@ -1458,11 +1441,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_pessimistic_lock,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::PessimisticRollback(req)) => {
-            let keyspace_id = req.get_context().get_keyspace_id();
+            let begin_instant = Instant::now();
             let resp = future_pessimistic_rollback(storage, req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticRollback(
@@ -1477,10 +1459,10 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_pessimistic_rollback,
-                keyspace_id,
             );
         }
         Some(batch_commands_request::request::Cmd::Empty(req)) => {
+            let begin_instant = Instant::now();
             let resp = future_handle_empty(req)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Empty(resp)),
@@ -1493,7 +1475,6 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::invalid,
-                0_u32,
             );
         }
         Some(batch_commands_request::request::Cmd::Import(_)) => panic!("not implemented"),
@@ -1527,6 +1508,11 @@ fn future_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1587,6 +1573,11 @@ fn future_scan<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1604,7 +1595,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_reverse(),
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let mut resp = ScanResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1639,7 +1630,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1650,11 +1641,16 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -1681,7 +1677,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1692,6 +1688,11 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -1703,7 +1704,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_limit() as usize,
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1715,7 +1716,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1732,6 +1733,11 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let (cb, f) = paired_future_callback();
     let res = storage.delete_range(
         req.take_context(),
@@ -1741,7 +1747,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
         cb,
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = match res {
             Err(e) => Err(e),
             Ok(_) => f.await?,
@@ -1753,7 +1759,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
             resp.set_error(format!("{}", e));
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1765,6 +1771,11 @@ fn future_copr<E: Engine>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let ret = copr.parse_and_handle_unary_request(req, peer);
     async move { Ok(ret.await) }.boxed()
 }
@@ -1776,10 +1787,12 @@ macro_rules! txn_command_future {
             $req: $req_ty,
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
             $prelude
+            let ctx = $req.get_context();
+            set_tls_trace_ctx(TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags()));
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 
-            async move {
+            TrackedFuture::new(async move {
                 let $v = match res {
                     Err(e) => Err(e),
                     Ok(_) => f.await?,
@@ -1791,7 +1804,7 @@ macro_rules! txn_command_future {
                     $else_branch;
                 }
                 Ok($resp)
-            }
+            })
         }
     };
     ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) { $else_branch: expr }) => {
@@ -1935,6 +1948,7 @@ use rfstore::store::StoreMsg;
 use tikv::server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse};
 use tikv_alloc::MemoryTraceGuard;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
+use trace_event::types::TraceContext;
 
 use crate::RaftKv;
 

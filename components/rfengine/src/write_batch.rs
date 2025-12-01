@@ -112,7 +112,6 @@ impl WriteBatch {
         self.peers.values().map(|b| b.encoded_len()).sum()
     }
 
-    #[allow(dead_code)]
     /// Convert `WriteBatch` into a vector of `PeerBatch` to make the iteration
     /// deterministic.
     pub(crate) fn into_vector(self) -> Vec<PeerBatch> {
@@ -123,6 +122,8 @@ impl WriteBatch {
 const PEER_BATCH_HEADER_LEN: usize = 8 /* peer_id */ + 8 /* region_id */ + 8 /* truncated_idx */ + 8 /* start_index */ + 8 /* end_index */ + 4 /* states_len */;
 
 /// `RegionBatch` is a batch of modifications in one region.
+
+#[derive(Clone)]
 pub(crate) struct PeerBatch {
     pub(crate) peer_id: u64,
     pub(crate) meta: PeerMeta,
@@ -327,5 +328,23 @@ mod tests {
         let encoded_len = region_batch.encoded_len();
         region_batch.encode_to(&mut buf);
         assert_eq!(buf.len(), encoded_len);
+    }
+
+    // Ensure that the estimated size of a batch includes both states and raft logs.
+    #[test]
+    fn test_write_batch_size() {
+        let data = vec![b'x'; 1024]; // 1KB
+        let mut wb = WriteBatch::new();
+        for i in 1..=10 {
+            wb.append_raft_log(
+                i + 1000,
+                i,
+                &new_raft_entry(EntryType::EntryNormal, 1, i, &data, 0),
+            );
+            wb.set_state(i + 1000, i, b"meta", &data);
+        }
+
+        // 10 regions * (1KB raft log + 1KB state) ~= around 20KB
+        assert!(wb.estimated_size() > 20 * 1024);
     }
 }

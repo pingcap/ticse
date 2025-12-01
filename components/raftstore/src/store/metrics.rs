@@ -21,6 +21,19 @@ make_auto_flush_static_metric! {
         delete,
         delete_range,
         ingest_sst,
+        ingest_shard,
+        change_set,
+        prewrite,
+        commit,
+        rollback,
+        pessimistic_lock,
+        pessimistic_rollback,
+        one_pc,
+        resolve_lock,
+        engine_meta,
+        switch_mem_table,
+        trigger_trim_over_bound,
+        txn_file_ref,
     }
 
     pub label_enum AdminCmdType {
@@ -203,6 +216,7 @@ make_static_metric! {
         conf_change,
         batch,
         dropped_read_index,
+        change_set,
     }
 
     pub label_enum RaftInvalidProposal {
@@ -311,18 +325,16 @@ make_static_metric! {
 }
 
 lazy_static! {
-    pub static ref STORE_TIME_HISTOGRAM: HistogramVec =
-        register_histogram_vec!(
+    pub static ref STORE_TIME_HISTOGRAM: Histogram =
+        register_histogram!(
             "tikv_raftstore_store_duration_secs",
             "Bucketed histogram of store time duration.",
-            &["keyspace_name"],
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
-    pub static ref APPLY_TIME_HISTOGRAM: HistogramVec =
-        register_histogram_vec!(
+    pub static ref APPLY_TIME_HISTOGRAM: Histogram =
+        register_histogram!(
             "tikv_raftstore_apply_duration_secs",
             "Bucketed histogram of apply time duration.",
-            &["keyspace_name"],
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
@@ -484,19 +496,17 @@ lazy_static! {
     pub static ref PEER_WRITE_CMD_COUNTER: WriteCmdVec =
         auto_flush_from!(PEER_WRITE_CMD_COUNTER_VEC, WriteCmdVec);
 
-    pub static ref PEER_COMMIT_LOG_HISTOGRAM: HistogramVec =
-        register_histogram_vec!(
+    pub static ref PEER_COMMIT_LOG_HISTOGRAM: Histogram =
+        register_histogram!(
             "tikv_raftstore_commit_log_duration_seconds",
             "Bucketed histogram of peer commits logs duration.",
-            &["keyspace_name"],
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
-    pub static ref STORE_APPLY_LOG_HISTOGRAM: HistogramVec =
-        register_histogram_vec!(
+    pub static ref STORE_APPLY_LOG_HISTOGRAM: Histogram =
+        register_histogram!(
             "tikv_raftstore_apply_log_duration_seconds",
             "Bucketed histogram of peer applying log duration.",
-            &["keyspace_name"],
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
@@ -844,7 +854,7 @@ lazy_static! {
     register_int_gauge_vec!(
         "tikv_raftstore_keyspace_gc_safe_points",
         "GC safe points by keyspace that has been received by TiKV",
-        &["keyspace_id"]
+        &["keyspace_name"]
     ).unwrap();
 }
 

@@ -32,7 +32,7 @@ use rfstore::{
         load_last_raft_state, load_raft_truncated_state, prepare_bootstrap_cluster,
         state::{RaftApplyState, RaftState, RaftTruncatedState},
         transport::CasualRouter,
-        Callback, CasualMessage, Engines, RaftBatchSystem, StoreMeta, WriteResponse,
+        Callback, CasualMessage, Engines, RaftBatchSystem, StoreMeta, StoreMsg, WriteResponse,
         INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, PENDING_MSG_CAP,
     },
     Error, Result,
@@ -48,6 +48,7 @@ use test_raftstore::{
 };
 use tikv::config::TikvConfig;
 use tikv_util::{
+    config::VersionTrack,
     debug, error, safe_panic,
     store::new_peer,
     thread_group::GroupProperties,
@@ -170,7 +171,7 @@ impl<T: Simulator> Cluster<T> {
         sim: Arc<RwLock<T>>,
         pd_client: Arc<TestPdClient>,
     ) -> Cluster<T> {
-        let mut cfg = Config::new(TikvConfig::default(), true);
+        let mut cfg: Config = Config::new(TikvConfig::default(), true);
         let cfg_path = cfg.tikv.cfg_path;
         cfg.tikv = new_test_config(cfg.cfg_dir.as_ref().unwrap().path(), id, count, 1.0);
         cfg.tikv.cfg_path = cfg_path;
@@ -257,16 +258,26 @@ impl<T: Simulator> Cluster<T> {
             self.run_node(node_id)?;
         }
 
+        // copy coprocessor config to workaround borrow-checker.
+        let copr_cfg = self.cfg.coprocessor.clone();
+        self.cfg
+            .raft_store
+            .validate(
+                copr_cfg.region_split_size,
+                copr_cfg.region_split_keys,
+                copr_cfg.enable_region_bucket,
+                copr_cfg.region_bucket_size,
+            )
+            .unwrap();
+
         // Try start new nodes.
         for _ in 0..self.count - self.engines.len() {
             let (engines, dir) = self.create_engine();
             // let key_mgr = self.key_managers.last().unwrap().clone();
 
             // Initialize raftstore channels.
-            let mut rfstore_conf =
-                rfstore::store::Config::from_old(&self.cfg.raft_store, &self.cfg.coprocessor);
-            rfstore_conf.enable_inner_key_offset = self.cfg.enable_inner_key_offset;
-            let system = RaftBatchSystem::new(&engines, &rfstore_conf);
+            let conf = Arc::new(VersionTrack::new(self.cfg.raft_store.clone()));
+            let system = RaftBatchSystem::new(&engines, conf);
             let router = system.router();
 
             let store_meta = StoreMeta::new(PENDING_MSG_CAP);
@@ -341,11 +352,20 @@ impl<T: Simulator> Cluster<T> {
         let engines = self.engines[&node_id].clone();
         // let key_mgr = self.key_managers_map[&node_id].clone();
 
+        // copy coprocessor config to workaround borrow-checker.
+        let copr_cfg = self.cfg.coprocessor.clone();
+        self.cfg
+            .raft_store
+            .validate(
+                copr_cfg.region_split_size,
+                copr_cfg.region_split_keys,
+                copr_cfg.enable_region_bucket,
+                copr_cfg.region_bucket_size,
+            )
+            .unwrap();
         // Initialize raftstore channels.
-        let mut rfstore_conf =
-            rfstore::store::Config::from_old(&self.cfg.raft_store, &self.cfg.coprocessor);
-        rfstore_conf.enable_inner_key_offset = self.cfg.enable_inner_key_offset;
-        let system = RaftBatchSystem::new(&engines, &rfstore_conf);
+        let conf = Arc::new(VersionTrack::new(self.cfg.raft_store.clone()));
+        let system = RaftBatchSystem::new(&engines, conf);
         let router = system.router();
 
         let mut cfg = self.cfg.clone();
@@ -1420,7 +1440,7 @@ impl<T: Simulator> Cluster<T> {
         req.mut_header()
             .set_flags(WriteBatchFlags::FLASHBACK.bits());
         let router = self.sim.rl().get_router(store_id).unwrap();
-        router.send_command(req, cb);
+        router.send_command(req, Default::default(), cb);
     }
 
     pub fn must_split(&mut self, region: &metapb::Region, split_key: &[u8]) {
@@ -1672,10 +1692,9 @@ impl<T: Simulator> Cluster<T> {
         );
     }
 
-    pub fn must_send_store_heartbeat(&self, _node_id: u64) {
-        unimplemented!()
-        // let router = self.sim.rl().get_router(node_id).unwrap();
-        // router.send_store_msg(StoreMsg::Tick(StoreTick::PdStoreHeartbeat));
+    pub fn must_send_store_heartbeat(&self, node_id: u64) {
+        let router = self.sim.rl().get_router(node_id).unwrap();
+        router.send_store_msg(StoreMsg::PdStoreHeartbeatTick);
     }
 
     pub fn gc_peer(&mut self, region_id: u64, node_id: u64, peer: metapb::Peer) {

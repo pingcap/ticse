@@ -2,7 +2,6 @@
 
 use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 
-use bytes::Bytes;
 use tikv_util::{info, warn};
 
 use crate::{
@@ -13,31 +12,22 @@ use crate::{
 
 impl RfEngineCore {
     pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<u64> {
+        let timer = tikv_util::time::Instant::now_coarse();
         let mut current_epoch = manifest.epoch_id + 1;
         while wal_exists(self.wal_dir(), current_epoch + 1) {
             current_epoch += 1;
         }
         self.current_epoch_id.store(current_epoch, Ordering::SeqCst);
-        let offload_epoch = calc_offload_epoch(
-            self.in_mem_rlog_epoch_count,
-            &self.current_epoch_id,
-            &self.compacted_epoch,
-        );
+        // NOTE: we do not load peer rlogs file into memory here anymore since
+        // raft log read them from disk on demand.
         for (&peer_id, peer_meta) in &manifest.peers {
-            info!("load peer {}: {:?}", peer_id, peer_meta.files);
+            info!(
+                "load peer {}, truncated_idex: {}, files: {:?}",
+                peer_id, peer_meta.truncated_idx, peer_meta.files
+            );
             let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
             peer_data.meta.merge(peer_meta, false);
-            drop(peer_data);
-            drop(peer_ref);
-            for file in rlog_files_to_load(&peer_meta.files, offload_epoch) {
-                self.load_raft_log_file(
-                    peer_id,
-                    peer_meta.region_id,
-                    file.first_index,
-                    file.last_index,
-                )?;
-            }
         }
         let mut epoch_id = manifest.epoch_id + 1;
         let mut wal_offset = 0;
@@ -59,6 +49,7 @@ impl RfEngineCore {
             let (offset, _) = self.load_wal_file(epoch_id, false)?;
             wal_offset = offset;
         }
+        info!("rfengine loads peers and wal finished"; "duration" => ?timer.saturating_elapsed(), "peers" => manifest.peers.len());
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(epoch_id, wal_offset)?;
         Ok(async_offset)
@@ -69,11 +60,11 @@ impl RfEngineCore {
         let mut async_batch_cnt = 0;
         let mut async_offset = 0;
         if self.is_async_wal_enabled() && load_async {
-            let mut async_it = WalIterator::new(self.dir.to_path_buf(), epoch_id);
-            let iteration_result = async_it.iterate_batch(|_, _| {
+            let mut async_it = WalIterator::new(&self.dir, epoch_id)?;
+            let result = async_it.iterate_batch(|_, _| {
                 async_batch_cnt += 1;
             });
-            match iteration_result {
+            match result {
                 Ok(_) => {
                     async_offset = async_it.offset;
                 }
@@ -90,15 +81,15 @@ impl RfEngineCore {
             }
         }
         let mut sync_batch_idx = 0;
-        let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
-        let sync_iteration_result = it.iterate_batch(|data, _| {
+        let mut it = WalIterator::new(self.wal_dir(), epoch_id)?;
+        let result = it.iterate_batch(|data, _| {
             sync_batch_idx += 1;
             let mut wb = if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
                 Some(WriteBatch::new())
             } else {
                 None
             };
-            WalIterator::iterate_peer_batch(data, |peer_batch| {
+            iterate_peer_batch(data, |peer_batch| {
                 let peer_ref =
                     self.get_or_init_peer_data(peer_batch.peer_id, peer_batch.meta.region_id);
                 let mut peer_data = peer_ref.write().unwrap();
@@ -108,10 +99,12 @@ impl RfEngineCore {
                 }
             });
             if let Some(wb) = wb {
-                self.task_sender.send(ServiceTask::Write { wb }).unwrap();
+                let _ = self.task_sender.send(ServiceTask::Write {
+                    wb: wb.into_vector().into(),
+                });
             }
         });
-        match sync_iteration_result {
+        match result {
             Ok(_) => {}
             Err(Error::Corruption {
                 msg, offset, data, ..
@@ -149,19 +142,19 @@ impl RfEngineCore {
     // snapshot.
     pub fn replay_wal_file(
         &self,
-        file_data: Bytes,
+        reader: Box<dyn std::io::Read>,
         epoch_id: u32,
         end_offset: u64, // u64::MAX means replay all the chunk
         full_restore: bool,
     ) -> Result<()> {
-        let mut it = WalIterator::new_from_chunks(file_data, epoch_id, 0);
+        let mut it = WalIterator::new_from_reader(reader, epoch_id, 0);
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.
             if offset > end_offset {
                 return;
             }
             let mut wb = WriteBatch::new();
-            WalIterator::iterate_peer_batch(data, |peer_batch| {
+            iterate_peer_batch(data, |peer_batch| {
                 wb.peers.insert(peer_batch.peer_id, peer_batch);
             });
             if full_restore {
@@ -175,6 +168,7 @@ impl RfEngineCore {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn load_raft_log_file(
         &mut self,
         peer_id: u64,
@@ -215,6 +209,7 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
 /// compatibility, files without an epoch should also be loaded, unless they
 /// appear before a file that is definitively offloadable (i.e., with `epoch_id
 /// > 0 && epoch_id <= offload_epoch`).
+#[allow(dead_code)]
 pub(crate) fn rlog_files_to_load(
     rlog_files: &VecDeque<PeerFile>,
     offload_epoch: u32,
@@ -258,28 +253,7 @@ mod tests {
     use bytes::Buf;
 
     use super::{config::Config, *};
-    use crate::test_util::{init_logger, make_log_data, make_state_kv, try_wait};
-
-    fn prepare_rfengine(engine: &RfEngine) {
-        let mut wb = WriteBatch::new();
-        for peer_id in 1..=10_u64 {
-            let (key, val) = make_state_kv(2, 1);
-            let region_id = peer_id + 1;
-            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
-        }
-        engine.write(wb).unwrap();
-        for idx in 1..=1050_u64 {
-            let mut wb = WriteBatch::new();
-            for peer_id in 1..=10_u64 {
-                let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
-                let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
-            }
-            engine.write(wb).unwrap();
-        }
-        assert_eq!(engine.peers.len(), 10);
-    }
+    use crate::test_util::{init_logger, make_log_data, make_state_kv, prepare_rfengine, try_wait};
 
     #[test]
     fn test_load_async_corruption() {
@@ -296,9 +270,9 @@ mod tests {
         engine.stop_worker(true);
 
         let writer = engine.writer.lock().unwrap();
-        let current_epoch = writer.epoch_id;
+        let current_epoch = writer.get_epoch_id();
 
-        let mut it = WalIterator::new(dir_path.to_owned(), current_epoch);
+        let mut it = WalIterator::new(dir_path, current_epoch).unwrap();
         it.iterate_batch(|_, _| {
             // Do nothing.
         })
@@ -339,9 +313,9 @@ mod tests {
         engine.stop_worker(true);
 
         let writer = engine.writer.lock().unwrap();
-        let current_epoch = writer.epoch_id;
+        let current_epoch = writer.get_epoch_id();
 
-        let mut async_it = WalIterator::new(dir_path.to_owned(), current_epoch);
+        let mut async_it = WalIterator::new(dir_path, current_epoch).unwrap();
         async_it
             .iterate_batch(|_, _| {
                 // Do nothing.
@@ -359,7 +333,7 @@ mod tests {
         drop(file);
 
         let filename = wal_file_name(&sync_wal_path, current_epoch);
-        let mut sync_it = WalIterator::new(sync_wal_path.to_owned(), current_epoch);
+        let mut sync_it = WalIterator::new(&sync_wal_path, current_epoch).unwrap();
         sync_it
             .iterate_batch(|_, _| {
                 // Do nothing.
@@ -386,7 +360,7 @@ mod tests {
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         assert_eq!(engine.peers.len(), 10);
 
-        let mut sync_it = WalIterator::new(sync_wal_path.to_owned(), current_epoch);
+        let mut sync_it = WalIterator::new(&sync_wal_path, current_epoch).unwrap();
         sync_it.iterate_batch(|_, _| {}).unwrap();
         check_async_wal(
             &engine,
@@ -413,12 +387,10 @@ mod tests {
         // Rollback MANIFEST to the previous backup one.
         fs::copy(&manifest_filename_bak, &manifest_filename).unwrap();
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
-        let (compacted_epoch, current_epoch) = {
+        let compacted_epoch = engine.compacted_epoch.load(Ordering::Relaxed);
+        let current_epoch = {
             let writer = engine.writer.lock().unwrap();
-            (
-                writer.compacted_epoch.load(Ordering::SeqCst),
-                writer.epoch_id,
-            )
+            writer.get_epoch_id()
         };
         engine.stop_worker(false);
         drop(engine);
@@ -431,7 +403,7 @@ mod tests {
 
         // Write corrupted data to `current_epoch - 1` wal file.
         let filename = wal_file_name(&sync_wal_path, current_epoch - 1);
-        let mut sync_it = WalIterator::new(sync_wal_path, current_epoch - 1);
+        let mut sync_it = WalIterator::new(&sync_wal_path, current_epoch - 1).unwrap();
         sync_it.iterate_batch(|_, _| {}).unwrap();
         let file = OpenOptions::new().write(true).open(filename).unwrap();
         let write_offset = sync_it.offset - 4096 + BATCH_HEADER_SIZE as u64;

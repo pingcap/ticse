@@ -9,6 +9,7 @@ use std::{
 use cloud_server::{node::Node, server::Result as ServerResult};
 use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
+use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use raftstore::coprocessor::CoprocessorHost;
 use rfstore::{
@@ -21,7 +22,6 @@ use test_pd_client::TestPdClient;
 use test_raftstore::Config;
 use tikv_util::{
     box_err,
-    config::VersionTrack,
     time::ThreadReadId,
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
@@ -109,16 +109,21 @@ impl Simulator for NodeCluster {
         let simulate_trans = SimulateTransport::new(self.trans.clone());
         let bg_worker = WorkerBuilder::new("background").thread_count(2).create();
 
-        let raft_store = cfg.raft_store.clone();
-        let rf_store_cfg = rfstore::store::Config::from_old(&raft_store, &cfg.coprocessor);
-        let store_cfg_tracker = Arc::new(VersionTrack::new(rf_store_cfg));
+        let mut rf_store_cfg = cfg.raft_store.clone();
+        rf_store_cfg
+            .validate(
+                cfg.coprocessor.region_split_size,
+                cfg.coprocessor.region_split_keys,
+                cfg.coprocessor.enable_region_bucket,
+                cfg.coprocessor.region_bucket_size,
+            )
+            .unwrap();
 
         let mut node = Node::new(
             system,
             &cfg.server,
-            store_cfg_tracker.clone(),
             self.pd_client.clone(),
-            bg_worker,
+            bg_worker.clone(),
             "",
         );
         node.try_bootstrap_store(engines.clone())
@@ -150,6 +155,7 @@ impl Simulator for NodeCluster {
             Arc::new(Mutex::new(store_meta)),
             coprocessor_host,
             importer,
+            HealthController::default(),
             cm,
         )?;
         assert!(node_id == 0 || node_id == node.id());
@@ -202,7 +208,7 @@ impl Simulator for NodeCluster {
         let is_store_msg = request.has_admin_request()
             && request.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge;
         if !is_store_msg {
-            router.send_command(request, cb);
+            router.send_command(request, Default::default(), cb);
         } else {
             router.send_store_msg(StoreMsg::PrepareMerge {
                 region_id: request.get_header().region_id,

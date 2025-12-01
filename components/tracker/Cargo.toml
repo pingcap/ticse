@@ -13,3 +13,5 @@ parking_lot = "0.12"
 pin-project = "1"
 prometheus = "0.13"
 slab = "0.4"
+slog = "2.3"
+trace_event = { workspace = true }

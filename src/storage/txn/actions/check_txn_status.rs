@@ -37,16 +37,8 @@ pub async fn check_txn_status_lock_exists(
     // Never rollback or push forward min_commit_ts in check_txn_status if it's
     // using async commit. Rollback of async-commit locks are done during
     // ResolveLock.
-    if lock.use_async_commit {
-        if force_sync_commit {
-            info!(
-                "fallback is set, check_txn_status treats it as a non-async-commit txn";
-                "start_ts" => reader.start_ts,
-                "primary_key" => ?primary_key,
-            );
-        } else {
-            return Ok((TxnStatus::uncommitted(lock, false), None));
-        }
+    if lock.use_async_commit && !force_sync_commit {
+        return Ok((TxnStatus::uncommitted(lock, false), None));
     }
 
     let is_pessimistic_txn = !lock.for_update_ts.is_zero();

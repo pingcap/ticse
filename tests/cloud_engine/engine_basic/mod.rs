@@ -1,6 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_blob_store;
+mod test_engine_seek_region;
+mod test_engine_snapshot;
 mod test_remote_coprocessor;
 mod test_stats;
 mod test_store;
@@ -290,7 +292,7 @@ fn test_snap_marshal() {
     init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
+        conf.raft_store.enable_inner_key_offset = true;
     });
     let mut client = cluster.new_client();
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key("x123".as_bytes()).unwrap_or_default();
@@ -391,7 +393,7 @@ fn test_cloud_store_reset_range() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
+        conf.raft_store.enable_inner_key_offset = true;
     });
     let mut client = cluster.new_client();
 

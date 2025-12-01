@@ -174,7 +174,7 @@ fn test_restore_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
-            conf.enable_inner_key_offset = true;
+            conf.raft_store.enable_inner_key_offset = true;
             conf.memory.enable_heap_profiling = false;
         },
     );
@@ -257,14 +257,8 @@ fn test_restore_keyspace_impl(
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let s3fs = Arc::new(S3Fs::new(
-        dfs_config.prefix.clone(),
-        dfs_config.s3_endpoint.clone(),
-        dfs_config.s3_key_id.clone(),
-        dfs_config.s3_secret_key.clone(),
-        dfs_config.s3_region.clone(),
-        dfs_config.s3_bucket.clone(),
-    ));
+    let restore_config = RestoreConfig::default_for_test();
+    let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
     let reporter = Arc::new(DummyStepReporter::default());
 
     // Import data.
@@ -437,7 +431,7 @@ fn test_restore_keyspace_impl(
         &snapshot_backup_name,
         None,
         s3fs.clone(),
-        RestoreConfig::default(),
+        restore_config.clone(),
         cluster.get_pd_client(),
         None,
         runtime,
@@ -482,7 +476,7 @@ fn test_restore_keyspace_impl(
             &instant_backup_name,
             None,
             s3fs,
-            RestoreConfig::default(),
+            restore_config,
             cluster.get_pd_client(),
             None,
             runtime,
@@ -539,10 +533,10 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
             conf.coprocessor.region_split_size = ReadableSize::kb(128); // kv_opts.base_size = 8kb
             conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-            conf.rfengine.target_file_size = ReadableSize::kb(128);
+            conf.rfengine.target_file_size = ReadableSize::kb(512);
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
-            conf.enable_inner_key_offset = true;
+            conf.raft_store.enable_inner_key_offset = true;
             conf.security = security_config.clone();
         },
     )
@@ -949,7 +943,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.rfengine.lightweight_backup = true;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
-            conf.enable_inner_key_offset = true;
+            conf.raft_store.enable_inner_key_offset = true;
         },
     )
     .pd(pd_wrapper)
@@ -1072,6 +1066,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         info!("backup_cluster result: {:?}", backup_meta);
     }
 
+    let restore_config = RestoreConfig::default_for_test();
     // Restore keyspace.
     let restore_result = restore_keyspace::restore_keyspace(
         keyspace_id,
@@ -1079,7 +1074,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         &snapshot_backup_name,
         None,
         s3fs,
-        RestoreConfig::default(),
+        restore_config,
         cluster.get_pd_client(),
         None,
         &runtime,
@@ -1166,7 +1161,7 @@ fn test_restore_keyspace_with_no_chunk() {
             conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
+            conf.raft_store.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1201,13 +1196,14 @@ fn test_restore_keyspace_with_no_chunk() {
     }
 
     // Restore keyspace.
+    let restore_config = RestoreConfig::default_for_test();
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
         &snapshot_backup_name,
         None,
         s3fs,
-        RestoreConfig::default(),
+        restore_config,
         cluster.get_pd_client(),
         None,
         &runtime,
@@ -1244,7 +1240,7 @@ fn test_restore_keyspace_with_slow_dfs() {
             conf.rfengine.target_file_size = ReadableSize::kb(512);
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
+            conf.raft_store.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1300,6 +1296,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         info!("backup_cluster result: {:?}", backup_meta);
     }
 
+    let restore_config = RestoreConfig::default_for_test();
     NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR.reset();
     let mut ok = false;
     for _ in 0..30 {
@@ -1310,7 +1307,7 @@ fn test_restore_keyspace_with_slow_dfs() {
             &snapshot_backup_name,
             None,
             s3fs.clone(),
-            RestoreConfig::default(),
+            restore_config.clone(),
             cluster.get_pd_client(),
             None,
             &runtime,
@@ -1359,7 +1356,7 @@ fn test_restore_keyspace_with_schema() {
         |_, conf: &mut TikvConfig| {
             conf.dfs = dfs_config.clone();
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
+            conf.raft_store.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1453,13 +1450,14 @@ fn test_restore_keyspace_with_schema() {
     }
 
     // Restore keyspace.
+    let restore_config = RestoreConfig::default_for_test();
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
         &snapshot_backup_name,
         None,
         s3fs.clone(),
-        RestoreConfig::default(),
+        restore_config,
         cluster.get_pd_client(),
         None,
         &runtime,
@@ -1565,7 +1563,7 @@ fn test_restore_keyspace_with_failed_store(
         conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
         conf.rfengine.lightweight_backup = true;
-        conf.enable_inner_key_offset = true;
+        conf.raft_store.enable_inner_key_offset = true;
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1642,6 +1640,7 @@ fn test_restore_keyspace_with_failed_store(
         timeout_fetch_wal: ReadableDuration::secs(1),
         timeout_restore_snapshot: ReadableDuration::secs(3),
         strict_tolerate: true,
+        lower_memory: RestoreConfig::use_lower_memory(),
         ..Default::default()
     };
 
@@ -1827,7 +1826,7 @@ fn test_restore_packed_backup(
         conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
         conf.rfengine.lightweight_backup = true;
-        conf.enable_inner_key_offset = true;
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
@@ -1935,7 +1934,7 @@ fn test_restore_packed_backup(
             conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
+            conf.raft_store.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -1979,6 +1978,7 @@ fn test_restore_packed_backup(
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
         .unwrap();
+    cluster.stop();
     dfs.oss.shutdown()
 }
 

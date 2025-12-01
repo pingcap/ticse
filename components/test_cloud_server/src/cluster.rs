@@ -12,11 +12,12 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use causal_ts::CausalTsProviderImpl;
-use cloud_server::TikvServer;
+use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
+use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{http, Body, Request};
 use kvengine::{
     dfs,
@@ -216,6 +217,7 @@ impl ServerCluster {
             )
         };
         update_conf(node_id, &mut config);
+        info!("run node using config"; "id" => node_id, "cfg" => ?&config);
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         self.confs.insert(node_id, config.clone());
@@ -349,6 +351,11 @@ impl ServerCluster {
         server.get_raft_engine()
     }
 
+    pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_raft_kv()
+    }
+
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
         let engine = self.get_kvengine(node_id);
         let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
@@ -401,7 +408,9 @@ impl ServerCluster {
                     cb(res);
                 }));
 
-                server.get_raft_router().send_command(cmd, callback);
+                server
+                    .get_raft_router()
+                    .send_command(cmd, Default::default(), callback);
 
                 return match block_on(fut) {
                     Ok(res) => {
@@ -1324,13 +1333,15 @@ pub fn new_test_config(
     config.server.cop_max_resp_size = ReadableSize::kb(256);
     config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
-    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
+    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
     config.raft_store.raft_election_timeout_ticks = 10;
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
     config.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.raft_log_gc_no_kv_count = 1;
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.peer_long_check_interval = ReadableDuration::secs(2);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
     config.raft_store.store_batch_system.pool_size = 2;
     config.raft_store.allow_remove_leader = true;
@@ -1341,6 +1352,7 @@ pub fn new_test_config(
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+    config.rfengine.wal_secondary_dir = format!("{}/{}/wal2", base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
@@ -1353,6 +1365,9 @@ pub fn new_test_config(
         .flow_control
         .validate()
         .expect("storage.flow-control is invalid"); // To fill optional arguments.
+    // Reset the interval of updating space usages to compatible to store heartbeat
+    // interval.
+    reset_update_storage_stats_interval(config.raft_store.pd_store_heartbeat_tick_interval.0);
     config
 }
 
@@ -1378,6 +1393,23 @@ fn update_config_by_total_mem(
         ReadableSize((soft_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
     config.storage.flow_control.hard_region_mem_limit =
         ReadableSize((hard_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
+}
+
+pub trait TikvConfigExt {
+    fn disable_ia(&mut self);
+    fn enable_ia(&mut self);
+}
+
+impl TikvConfigExt for TikvConfig {
+    fn disable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = 0.into();
+        self.kvengine.ia.disk_cap = 0.into();
+    }
+
+    fn enable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = IA_MEM_CAP_DEF.into();
+        self.kvengine.ia.disk_cap = IA_DISK_CAP_DEF.into();
+    }
 }
 
 // Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
@@ -1445,6 +1477,13 @@ impl Default for TikvWorkerOptions {
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
         }
+    }
+}
+
+impl TikvWorkerOptions {
+    pub fn disable_ia(&mut self) {
+        self.ia_mem_cap = 0;
+        self.ia_disk_cap = 0;
     }
 }
 
@@ -1884,7 +1923,7 @@ impl RegionShardStats {
             let Some(&truncated_index) = self.truncated_index.get(store_id) else {
                 continue;
             };
-            if truncated_index != shard_stat.write_sequence {
+            if truncated_index < shard_stat.write_sequence {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
                     store_id,

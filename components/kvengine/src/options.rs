@@ -39,6 +39,9 @@ pub struct Options {
 
     pub max_block_cache_size: i64,
 
+    /// Memory limit in bytes for DFS file loading operations.
+    pub dfs_load_memory_limit: u64,
+
     // Number of compaction workers to run concurrently.
     pub num_compactors: usize,
 
@@ -103,6 +106,9 @@ pub struct Options {
     /// Threshold of low available space. Reject some requests when available
     /// space is lower than this.
     pub low_space_threshold: u64,
+
+    /// File TTL in seconds for idle file expiration.
+    pub file_ttl: u64,
 }
 
 impl Default for Options {
@@ -111,6 +117,7 @@ impl Default for Options {
             local_dir: PathBuf::from("/tmp"),
             base_size: 16 << 20,
             max_block_cache_size: 0,
+            dfs_load_memory_limit: 0, // Will be set at runtime based on system memory
             num_compactors: 3,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
@@ -139,6 +146,7 @@ impl Default for Options {
             build_columnar: AtomicBool::new(false),
             read_columnar: false,
             low_space_threshold: 0,
+            file_ttl: 1800, // 30 minutes
         }
     }
 }

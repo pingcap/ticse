@@ -50,12 +50,13 @@ use tikv_util::{
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
     time::{duration_to_sec, SlowTimer},
-    trace, warn,
+    trace, txn_debug, warn,
     worker::Scheduler,
 };
+use trace_event::types::TraceContext;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask};
+use super::{write_engine_meta, CustomRaftLog, PeerStat, RequestInspector, SchemaTask};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -67,12 +68,14 @@ use crate::{
         peer::{Peer, StaleState},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
-        MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        util as _util,
+        util::KeysInfoFormatter,
+        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
+        MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
+        ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE,
+        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
+        RAFT_INIT_LOG_INDEX,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -128,14 +131,14 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_pool_size);
+        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
         let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_follower_pool_size > 0 {
-            cfg.apply_pool_size + thread_rng().gen_range(0..cfg.apply_follower_pool_size)
+        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
+            cfg.apply_batch_system.pool_size
+                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
         } else {
             0
         };
-
         Ok(PeerFsm {
             peer,
             stopped: false,
@@ -172,14 +175,14 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_pool_size);
+        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
         let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_follower_pool_size > 0 {
-            cfg.apply_pool_size + thread_rng().gen_range(0..cfg.apply_follower_pool_size)
+        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
+            cfg.apply_batch_system.pool_size
+                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
         } else {
             0
         };
-
         Ok(PeerFsm {
             peer,
             stopped: false,
@@ -277,7 +280,7 @@ impl<'a> PeerMsgHandler<'a> {
                         .raft_metrics
                         .propose_wait_time
                         .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
-                    self.propose_raft_command(cmd.request, cmd.callback, None);
+                    self.propose_raft_command(cmd.request, cmd.trace_ctx, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ApplyResult(res) => {
@@ -362,6 +365,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
         }
     }
 
@@ -387,14 +391,14 @@ impl<'a> PeerMsgHandler<'a> {
                 self.check_gc_tombstones();
             }
         }
-        if self.ticker.is_on_tick(PEER_TICK_SWITCH_MEM_TABLE_CHECK) {
-            self.on_switch_mem_table_check_tick();
+        if self.ticker.is_on_tick(PEER_TICK_MAINTENANCE) {
+            self.on_maintenance_tick();
         }
         if self.ticker.is_on_tick(PEER_TICK_RAFT_LOG_GC) {
             self.on_raft_log_gc_tick();
         }
-        if self.ticker.is_on_tick(PEER_TICK_CHECK_STALE_STATE) {
-            self.on_check_peer_stale_state_tick();
+        if self.ticker.is_on_tick(PEER_TICK_CHECK_LONG) {
+            self.on_check_long_tick();
         }
     }
 
@@ -402,9 +406,9 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_RAFT);
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
-        self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
+        self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
-        self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
+        self.ticker.schedule(PEER_TICK_CHECK_LONG);
     }
 
     fn on_leader_callback(&mut self, cb: Callback) {
@@ -413,7 +417,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.region().get_region_epoch().clone(),
             self.fsm.peer.peer.clone(),
         );
-        self.propose_raft_command(msg, cb, None);
+        self.propose_raft_command(msg, TraceContext::default(), cb, None);
     }
 
     fn on_capture_change(
@@ -446,6 +450,7 @@ impl<'a> PeerMsgHandler<'a> {
         let raft_router = self.ctx.global.router.clone();
         self.propose_raft_command(
             msg,
+            TraceContext::default(),
             Callback::Read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
@@ -507,6 +512,17 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.mut_store().flush_cache_metrics();
             return;
         }
+
+        // Update the state whether the peer is pending on applying raft
+        // logs if necesssary.
+        self.on_check_peer_complete_apply_logs();
+
+        // If the peer is busy on apply and missing the last leader committed index,
+        // it should propose a read index to check whether its lag is behind the leader.
+        // It won't generate flooding fetching messages. This proposal will only be sent
+        // out before it gets response and updates the `last_leader_committed_index`.
+        self.try_to_fetch_committed_index();
+
         self.ticker.schedule(PEER_TICK_RAFT);
         let peer = &mut self.fsm.peer;
         // When having pending snapshot, if election timeout is met, it can't pass
@@ -670,6 +686,23 @@ impl<'a> PeerMsgHandler<'a> {
 
         if self.check_msg(&msg) {
             return Ok(());
+        }
+
+        // If this peer is restarting, it may lose some logs, so it should update
+        // the `last_leader_committed_idx` with the commited index of the first
+        // `MsgAppend`` message or the committed index in `MsgReadIndexResp` it received
+        // from leader.
+        let msg_type = msg.get_message().get_msg_type();
+        if self.fsm.peer.needs_update_last_leader_committed_idx()
+            && (MessageType::MsgAppend == msg_type || MessageType::MsgReadIndexResp == msg_type)
+        {
+            let committed_index = cmp::max(
+                msg.get_message().get_commit(), // from MsgAppend
+                msg.get_message().get_index(),  // from MsgReadIndexResp
+            );
+            self.fsm
+                .peer
+                .update_last_leader_committed_idx(committed_index);
         }
 
         if msg.has_extra_msg() {
@@ -1164,12 +1197,33 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn propose_raft_command(
         &mut self,
         msg: RaftCmdRequest,
+        trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
             return;
+        }
+
+        if let Callback::Write { .. } = &cb {
+            let tag = self.peer.tag();
+            let peer_id = self.fsm.peer_id();
+
+            txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
+                "PeerMsgHandler::propose_raft_command called";
+                "tag" => tag,
+                "peer_id" => peer_id,
+                "custom_req" => msg.custom_request
+                    .as_ref()
+                    .and_then(|r| {
+                        if r.data.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}", CustomRaftLog::new_from_data(&r.data)))
+                        }
+                    }).unwrap_or_default()
+            );
         }
 
         match self.pre_propose_raft_command(&msg) {
@@ -1203,7 +1257,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if !msg.get_requests().is_empty() && msg.get_requests()[0].has_ingest_sst() {
-            self.propose_ingest_sst(msg, cb);
+            self.propose_ingest_sst(msg, trace_ctx.clone(), cb);
             return;
         }
 
@@ -1216,13 +1270,13 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, cb, msg, resp);
+        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
     }
 
-    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, cb: Callback) {
+    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, trace_ctx: TraceContext, cb: Callback) {
         // This is a ingest sst request, we need to redirect to worker thread and
         // convert it to cloud engine format.
         let importer = self.ctx.global.importer.clone();
@@ -1242,7 +1296,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut custom_builder = CustomBuilder::new();
                     custom_builder.set_change_set(&cs);
                     cmd.set_custom_request(custom_builder.build());
-                    router.send_command(cmd, cb);
+                    router.send_command(cmd, trace_ctx, cb);
                 }
                 Err(e) => {
                     cb.invoke_with_response(new_error(e));
@@ -1445,20 +1499,20 @@ impl<'a> PeerMsgHandler<'a> {
         self.schedule_ask_split(keys);
     }
 
-    // For idle regions, we need tick to trigger switch mem-table to reduce memory
-    // consumption. Only the applier knows how large the mem-table is and when
-    // the mem-table has been switched, so we don't need to check anything, just
-    // send a message.
-    fn on_switch_mem_table_check_tick(&mut self) {
-        self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
-        if !self.peer.is_leader() {
-            return;
-        }
+    // For idle regions, we need tick to trigger switch mem-table and shrink
+    // lock_cache to reduce memory consumption. Only the applier knows how large
+    // the mem-table is and when the mem-table has been switched, so we don't
+    // need to check anything, just send a message.
+    fn on_maintenance_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_MAINTENANCE);
+        // We also send the message to follower to let follower do periodic maintenance
+        // task.
         let region_id = self.region_id();
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::CheckSwitchMemTable { region_id });
+            .push(ApplyMsg::Maintenance { region_id });
+        self.check_gc_tombstones();
     }
 
     fn on_prepare_split_region(
@@ -1473,7 +1527,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "prepare split error";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
-                "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
+                "split_keys" => %KeysInfoFormatter(split_keys.iter()),
                 "source" => source,
                 "error" => ?e,
             );
@@ -1485,7 +1539,7 @@ impl<'a> PeerMsgHandler<'a> {
             "on split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
-            "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
+            "split_keys" => %KeysInfoFormatter(split_keys.iter()),
             "source" => source,
         );
         let task = PdTask::AskBatchSplit {
@@ -1503,44 +1557,46 @@ impl<'a> PeerMsgHandler<'a> {
         epoch: &metapb::RegionEpoch,
         split_keys: &[Vec<u8>],
     ) -> Result<()> {
+        let tag = self.peer.tag();
         if split_keys.is_empty() {
             error!(
                 "no split key is specified.";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
             );
-            return Err(box_err!(
-                "{} no split key is specified.",
-                self.fsm.peer.tag()
-            ));
+            return Err(box_err!("{} no split key is specified.", tag));
+        }
+        if split_keys.len() > self.ctx.cfg.split_region_max_keys {
+            error!(
+                "number of split keys exceeds limit";
+                "tag" => tag,
+            );
+            return Err(box_err!("{} number of split keys exceeds limit", tag));
         }
         for key in split_keys {
             if key.is_empty() {
                 error!(
                     "split key should not be empty!!!";
-                    "tag" => self.peer.tag(),
+                    "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                 );
-                return Err(box_err!(
-                    "{} split key should not be empty",
-                    self.fsm.peer.tag()
-                ));
+                return Err(box_err!("{} split key should not be empty", tag));
             }
             if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
                 error!(
                     "split key decode error";
-                    "tag" => self.peer.tag(),
+                    "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                     "err" => ?err,
                 );
-                return Err(box_err!("{} split key decode failed", self.fsm.peer.tag()));
+                return Err(box_err!("{} split key decode failed", tag));
             }
         }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
             info!(
                 "not leader, skip.";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
             );
             return Err(Error::NotLeader(
@@ -1558,7 +1614,7 @@ impl<'a> PeerMsgHandler<'a> {
         if latest_epoch.get_version() != epoch.get_version() {
             info!(
                 "epoch changed, retry later";
-                "tag" => self.peer.tag(),
+                "tag" => tag,
                 "peer_id" => self.fsm.peer_id(),
                 "prev_epoch" => ?region.get_region_epoch(),
                 "epoch" => ?epoch,
@@ -1566,9 +1622,7 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(Error::EpochNotMatch(
                 format!(
                     "{} epoch changed {:?} != {:?}, retry later",
-                    self.fsm.peer.tag(),
-                    latest_epoch,
-                    epoch
+                    tag, latest_epoch, epoch
                 ),
                 vec![region.to_owned()],
             ));
@@ -1579,7 +1633,6 @@ impl<'a> PeerMsgHandler<'a> {
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
-                let tag = self.peer.tag();
                 info!("{} prepare split: txn file locks exist, retry later", tag;
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
@@ -1631,7 +1684,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_manual_major_compact(&mut self, major_compact: bool, callback: Callback) {
@@ -1651,7 +1704,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
@@ -1851,7 +1904,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {
@@ -1880,7 +1933,17 @@ impl<'a> PeerMsgHandler<'a> {
                 );
             }
         }));
-        self.propose_raft_command(cmd, cb, None);
+        self.propose_raft_command(cmd, TraceContext::default(), cb, None);
+    }
+
+    fn on_trigger_refresh_shard_states(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::TriggerRefreshShardStates);
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
@@ -1924,7 +1987,8 @@ impl<'a> PeerMsgHandler<'a> {
                 info!("{} proposed meta change event", tag);
             }
         }));
-        self.propose_raft_command(req, cb, None);
+        self.propose_raft_command(req, TraceContext::default(), cb, None);
+        self.ctx.raft_metrics.propose.change_set.inc();
     }
 
     fn new_raft_cmd_request(&self) -> RaftCmdRequest {
@@ -2202,29 +2266,34 @@ impl<'a> PeerMsgHandler<'a> {
             // It's possible that the shard mem-table is empty but the data sequence is
             // smaller. All the entries between persisted_log_idx and last_idx are no kv
             // entries, there is no chance to trigger flush, the data sequence fall behind.
-            if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-                let shard_write_sequence = shard.get_write_sequence();
-                if shard.data_all_persisted() && shard_write_sequence > persisted_log_idx {
-                    // Advance the data sequence to the shard write sequence.
-                    //
-                    // The leader change empty entry doesn't update the shard write sequence.
-                    // So there can be many empty entries that can not be GCed.
-
-                    // Update data sequence to shard write sequence instead of last index because
-                    // we don't want to pay the cost to rewrite shard meta on each leader change.
+            let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) else {
+                return;
+            };
+            if shard.data_all_persisted() {
+                // All raft logs are applied and mem-table is empty, we can safely truncate to
+                // 'to_truncate_idx'. But we don't want to pay the cost of
+                // rewriting shard meta on each leader change. So we tolerate
+                // config.raft_log_gc_no_kv_count to reduce the frequency of shard meta
+                // rewriting.
+                let truncate_no_kv_logs =
+                    persisted_log_idx + self.ctx.cfg.raft_log_gc_no_kv_count < to_truncate_idx;
+                // change set raft logs are less frequent, we can always truncate it.
+                let truncate_change_set_logs = shard.get_write_sequence() > persisted_log_idx;
+                if truncate_no_kv_logs || truncate_change_set_logs {
+                    // Advance the data sequence to to_truncate_idx.
                     let store = self.peer.mut_store();
-                    let term = store.term(shard_write_sequence).unwrap();
+                    let term = store.term(to_truncate_idx).unwrap();
                     // workaround for borrow checker.
                     let mut shard_meta = store.shard_meta.take().unwrap();
-                    shard_meta.data_sequence = shard_write_sequence;
+                    shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
                     write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
                     self.peer.mut_store().shard_meta = Some(shard_meta);
-                    persisted_log_idx = shard_write_sequence;
+                    persisted_log_idx = to_truncate_idx;
                     info!(
                         "{} shard meta advanced data sequence to {}",
                         self.peer.tag(),
-                        shard_write_sequence
+                        to_truncate_idx,
                     );
                 }
             }
@@ -2259,13 +2328,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_check_peer_stale_state_tick(&mut self) {
-        if self.fsm.peer.pending_remove {
-            return;
-        }
-
-        self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
-
+    fn on_check_peer_stale_state(&mut self) {
         if self.fsm.peer.is_applying_snapshot() || self.fsm.peer.has_pending_snapshot() {
             return;
         }
@@ -2329,6 +2392,29 @@ impl<'a> PeerMsgHandler<'a> {
                     )
                 }
             }
+        }
+    }
+
+    fn on_check_long_tick(&mut self) {
+        if self.fsm.peer.pending_remove {
+            return;
+        }
+        self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        self.on_check_peer_stale_state();
+        self.on_check_failed_compaction()
+    }
+
+    fn on_check_failed_compaction(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        let kv = &self.ctx.global.engines.kv;
+        let Some(shard) = kv.get_shard(self.region_id()) else {
+            return;
+        };
+        if shard.has_failed_compaction() {
+            info!("{} re-trigger failed compaction", self.peer.tag());
+            kv.trigger_compact(shard.id_ver());
         }
     }
 
@@ -2569,7 +2655,11 @@ impl<'a> PeerMsgHandler<'a> {
         // proposal forwarding.
         self.ctx.global.router.send(
             target_id,
-            PeerMsg::RaftCommand(RaftCommand::new(request, Callback::None)),
+            PeerMsg::RaftCommand(RaftCommand::new(
+                request,
+                TraceContext::default(),
+                Callback::None,
+            )),
         );
         Ok(())
     }
@@ -2588,7 +2678,7 @@ impl<'a> PeerMsgHandler<'a> {
             request.set_admin_request(admin);
             request
         };
-        self.propose_raft_command(req, Callback::None, None);
+        self.propose_raft_command(req, TraceContext::default(), Callback::None, None);
     }
 
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
@@ -2731,7 +2821,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn check_gc_tombstones(&self) {
@@ -2759,6 +2849,124 @@ impl<'a> PeerMsgHandler<'a> {
                 .message_dropped
                 .region_tombstone_peer
                 .inc();
+        }
+    }
+
+    /// Check whether the peer should send a request to fetch the committed
+    /// index from the leader.
+    fn try_to_fetch_committed_index(&mut self) {
+        // Already completed, skip.
+        if !self.fsm.peer.needs_update_last_leader_committed_idx() || self.fsm.peer.is_leader() {
+            return;
+        }
+        // Construct a MsgReadIndex message and send it to the leader to
+        // fetch the latest committed index of this raft group.
+        let leader_id = self.fsm.peer.leader_id();
+        if leader_id == raft::INVALID_ID {
+            // The leader is unknown, so we can't fetch the committed index.
+            return;
+        }
+        let rctx = ReadIndexContext {
+            id: uuid::Uuid::new_v4(),
+            request: None,
+            locked: None,
+        };
+        self.fsm.peer.raft_group.read_index(rctx.to_bytes());
+        debug!(
+            "try to fetch committed index from leader";
+            "region_id" => self.region_id(),
+            "peer_id" => self.fsm.peer_id()
+        );
+    }
+
+    /// Check whether the peer is pending on applying raft logs.
+    ///
+    /// If busy, the peer will be recorded, until the pending logs are
+    /// applied. And after it completes applying, it will be removed from
+    /// the recording list.
+    fn on_check_peer_complete_apply_logs(&mut self) {
+        // Already completed, skip.
+        if self.fsm.peer.busy_on_apply.is_none() {
+            return;
+        }
+
+        let peer_id = self.fsm.peer.peer_id();
+        // No need to check the applying state if the peer is leader.
+        if self.fsm.peer.is_leader() {
+            self.fsm.peer.busy_on_apply = None;
+            // Clear it from recoding list and update the counter, to avoid
+            // missing it when the peer is changed to leader.
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            meta.busy_apply_peers.remove(&peer_id);
+            if let Some(count) = meta.completed_apply_peers_count.as_mut() {
+                *count += 1;
+            }
+            return;
+        }
+
+        let applied_idx = self.fsm.peer.get_store().applied_index();
+        let mut last_idx = self.fsm.peer.get_store().last_index();
+        // If the peer is newly added or created, no need to check the apply status.
+        if last_idx <= RAFT_INIT_LOG_INDEX {
+            self.fsm.peer.busy_on_apply = None;
+            // And it should be recorded in the `completed_apply_peers_count`.
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            meta.busy_apply_peers.remove(&peer_id);
+            if let Some(count) = meta.completed_apply_peers_count.as_mut() {
+                *count += 1;
+            }
+            debug!(
+                "no need to check uninitialized peer";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+            );
+            return;
+        }
+        assert!(self.fsm.peer.busy_on_apply.is_some());
+
+        // This peer is restarted and the last leader commit index is not set, so
+        // it use `u64::MAX` as the last commit index to make it wait for the update
+        // of the `last_leader_committed_idx` until the `last_leader_committed_idx` has
+        // been updated.
+        last_idx = self.fsm.peer.last_leader_committed_idx.unwrap_or(u64::MAX);
+
+        // If the peer has large unapplied logs, this peer should be recorded until
+        // the lag is less than the given threshold.
+        if last_idx >= applied_idx + self.ctx.cfg.leader_transfer_max_log_lag {
+            if !self.fsm.peer.busy_on_apply.unwrap() {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.busy_apply_peers.insert(peer_id);
+            }
+            self.fsm.peer.busy_on_apply = Some(true);
+            debug!(
+                "peer is busy on applying logs";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+            );
+        } else {
+            // Already finish apply, remove it from recording list.
+            let mut completed_count = 0;
+            {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.busy_apply_peers.remove(&peer_id);
+                if let Some(count) = meta.completed_apply_peers_count.as_mut() {
+                    *count += 1;
+                    completed_count = *count;
+                }
+            }
+            debug!(
+                "peer completes applying logs";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+                "completed_count" => completed_count,
+            );
+            self.fsm.peer.busy_on_apply = None;
         }
     }
 }

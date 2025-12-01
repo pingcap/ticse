@@ -102,7 +102,6 @@ use tikv::{
     },
     storage::{
         self,
-        config_manager::StorageConfigManger,
         mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{EngineFlowController, FlowController},
         Engine,
@@ -314,7 +313,9 @@ where
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         // Initialize raftstore channels.
-        let (router, system) = fsm::create_raft_batch_system(&config.raft_store);
+        let (router, system) = fsm::create_raft_batch_system(
+            &TikvConfig::compatible_adjust_to_raftstore(&config.raft_store),
+        );
 
         let thread_count = config.server.background_thread_count;
         let background_worker = WorkerBuilder::new("background")
@@ -650,6 +651,7 @@ where
                 ),
             ),
             engines.kv.clone(),
+            Some(self.region_info_accessor.clone()),
             self.region_info_accessor.region_leaders(),
         );
 
@@ -689,7 +691,6 @@ where
         )));
         let mut gc_worker = self.init_gc_worker();
         let mut ttl_checker = Box::new(LazyWorker::new("ttl-checker"));
-        let ttl_scheduler = ttl_checker.scheduler();
 
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
@@ -805,7 +806,8 @@ where
         let storage = create_raft_storage::<_, _, _, F, _>(
             engines.engine.clone(),
             &self.config.storage,
-            storage_read_pool_handle,
+            storage_read_pool_handle.clone(),
+            tikv::storage::txn::SchedulerPool::Merged(storage_read_pool_handle),
             lock_mgr.clone(),
             self.concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
@@ -817,17 +819,6 @@ where
             self.causal_ts_provider.clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
-        cfg_controller.register(
-            tikv::config::Module::Storage,
-            Box::new(StorageConfigManger::new(
-                self.tablet_factory.as_ref().unwrap().clone(),
-                self.config.storage.block_cache.shared,
-                ttl_scheduler,
-                flow_controller,
-                storage.get_scheduler(),
-                storage.get_concurrency_manager(),
-            )),
-        );
 
         let (resolver, state) = resolve::new_resolver(
             self.pd_client.clone(),
@@ -931,11 +922,14 @@ where
             .raft_store
             .validate(
                 self.config.coprocessor.region_split_size,
+                self.config.coprocessor.region_split_keys,
                 self.config.coprocessor.enable_region_bucket,
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
+        let raft_store = Arc::new(VersionTrack::new(
+            TikvConfig::compatible_adjust_to_raftstore(&self.config.raft_store),
+        ));
         let health_service = HealthService::default();
         let mut node = Node::new(
             self.system.take().unwrap(),
@@ -952,21 +946,25 @@ where
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
 
         self.snap_mgr = Some(snap_mgr.clone());
+
+        let copr = coprocessor::Endpoint::new(
+            &server_config.value(),
+            cop_read_pool_handle,
+            self.concurrency_manager.clone(),
+            resource_tag_factory,
+            Arc::clone(&self.quota_limiter),
+            None,
+            self.security_mgr.clone(),
+        );
+        let copr_cfg_mgr = copr.config_manager();
+
         // Create server
         let server = Server::new(
             node.id(),
             &server_config,
             &self.security_mgr,
             storage,
-            coprocessor::Endpoint::new(
-                &server_config.value(),
-                cop_read_pool_handle,
-                self.concurrency_manager.clone(),
-                resource_tag_factory,
-                Arc::clone(&self.quota_limiter),
-                None,
-                self.security_mgr.clone(),
-            ),
+            copr,
             coprocessor_v2::Endpoint::new(&self.config.coprocessor_v2),
             self.resolver.clone().unwrap(),
             snap_mgr.clone(),
@@ -981,9 +979,9 @@ where
         cfg_controller.register(
             tikv::config::Module::Server,
             Box::new(ServerConfigManager::new(
-                server.get_snap_worker_scheduler(),
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
+                copr_cfg_mgr,
             )),
         );
 

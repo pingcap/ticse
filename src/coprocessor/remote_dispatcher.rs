@@ -4,12 +4,11 @@ use std::{ops::Deref, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
-use http::header;
+use http::{header, StatusCode};
 use kvengine::{dfs::DFS_REMOTE_CACHE_ADDR_HEADER, SnapAccess, LOCK_CF};
-use kvproto::{coprocessor::Response, kvrpcpb::ExecDetailsV2};
+use kvproto::coprocessor::Response;
 use protobuf::Message;
 use security::SecurityManager;
-use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
 use tikv_util::{
@@ -28,8 +27,6 @@ use crate::{
     },
     storage::txn::check_locks,
 };
-
-const REMOTE_REQUEST_CACHE_CAPACITY: u64 = 64;
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 
@@ -71,14 +68,18 @@ pub async fn remote_request(
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
-                let success = response.status().is_success();
+                let status = response.status();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
-                if !success && !is_pb_resp {
-                    return Err(Error::Other(
-                        String::from_utf8_lossy(body.chunk()).to_string(),
-                    ));
+                if !status.is_success() && !is_pb_resp {
+                    let msg = String::from_utf8_lossy(body.chunk()).to_string();
+                    let err = if status == StatusCode::SERVICE_UNAVAILABLE {
+                        Error::RemoteServiceUnavailable(msg)
+                    } else {
+                        Error::Other(msg)
+                    };
+                    return Err(err);
                 }
                 Ok(body.to_vec())
             })
@@ -97,26 +98,18 @@ pub async fn remote_handle_request(
     deadline: Deadline,
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
-    let key = remote_req.key.clone();
     let req_body = remote_req.req_body.clone();
-    let resp = remote_ctx
-        .remote_request_cache
-        .try_get_with(key, async move {
-            let resp_body = remote_request(
-                remote_ctx,
-                &remote_ctx.remote_worker_url,
-                tag,
-                req_body,
-                deadline,
-            )
-            .await?;
-            let mut resp = Response::default();
-            resp.merge_from_bytes(&resp_body)
-                .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
-            Ok(resp)
-        })
-        .await
-        .map_err(|err: Arc<Error>| err.as_ref().clone())?;
+    let resp_body = remote_request(
+        remote_ctx,
+        &remote_ctx.remote_worker_url,
+        tag,
+        req_body,
+        deadline,
+    )
+    .await?;
+    let mut resp = Response::default();
+    resp.merge_from_bytes(&resp_body)
+        .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
 
     debug_assert!(
         !resp.has_region_error() && !resp.has_locked(),
@@ -138,7 +131,7 @@ pub async fn remote_handle_request_with_retry(
     loop {
         match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline).await {
             Ok(resp) => return Ok(resp),
-            Err(err @ Error::RemoteNetwork(_)) => {
+            Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                 if deadline.check().is_err() {
                     warn!("{}:{}: deadline is exceeded", tag, req_type);
                     return Err(err);
@@ -172,8 +165,8 @@ pub struct RemoteContextCore {
     pub remote_worker_url: String,
     pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
     pub cop_min_blocks_size: usize,
+    pub cop_num_ranges: usize,
     pub runtime: tokio::runtime::Handle,
-    pub remote_request_cache: moka::future::Cache<String, Response>,
     pub client: security::HttpClient,
     status_addr: String,
 }
@@ -200,6 +193,7 @@ impl RemoteContext {
         remote_worker_url: String,
         cop_worker_url: String,
         cop_min_blocks_size: usize,
+        cop_num_ranges: usize,
         security_mgr: Arc<SecurityManager>,
         runtime: tokio::runtime::Handle,
         status_addr: String,
@@ -210,10 +204,6 @@ impl RemoteContext {
         let client = security_mgr
             .http_client(hyper::Client::builder().pool_max_idle_per_host(0).clone())
             .unwrap();
-        let remote_request_cache = moka::future::Cache::builder()
-            .max_capacity(REMOTE_REQUEST_CACHE_CAPACITY)
-            .time_to_live(REMOTE_REQUEST_TIMEOUT * 5)
-            .build();
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             worker_url: cop_worker_url,
         });
@@ -221,9 +211,9 @@ impl RemoteContext {
             core: Arc::new(RemoteContextCore {
                 remote_worker_url,
                 cop_min_blocks_size,
+                cop_num_ranges,
                 cop_worker_provider,
                 runtime,
-                remote_request_cache,
                 client,
                 status_addr,
             }),
@@ -259,7 +249,12 @@ pub(crate) fn try_remote_dag_handler(
         let end = Bytes::copy_from_slice(&ran.end);
         ranges.push((start, end))
     }
-    let blocks_size = snap.estimated_range_blocks_size(&ranges);
+    let blocks_size = if ranges.len() < remote_ctx.cop_num_ranges {
+        snap.estimated_range_blocks_size(&ranges)
+    } else {
+        // skip calculate blocks size if the number of ranges is too large.
+        remote_ctx.cop_min_blocks_size
+    };
     let min_blocks_size =
         calc_min_blocks_size(req_ctx.txn_start_ts, remote_ctx.cop_min_blocks_size);
     if blocks_size < min_blocks_size {
@@ -274,8 +269,10 @@ pub(crate) fn try_remote_dag_handler(
         req_ctx.txn_start_ts.into_inner()
     );
     info!(
-        "{} send remote coprocessor blocks_size:{}",
-        tag, blocks_size
+        "{} send remote coprocessor blocks_size:{} ranges:{}",
+        tag,
+        blocks_size,
+        ranges.len(),
     );
     // reassemble a coprocessor request.
     let mut cop_req = kvproto::coprocessor::Request::default();
@@ -310,7 +307,6 @@ pub struct RemoteDagDispatcher {
     remote_ctx: RemoteContext,
     worker_addr: String,
     tag: String,
-    exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
 }
 
@@ -333,7 +329,6 @@ impl RemoteDagDispatcher {
             remote_ctx,
             worker_addr,
             tag,
-            exec_details: None,
             deadline,
         }
     }
@@ -376,7 +371,7 @@ impl RemoteDagDispatcher {
             .await
             {
                 Ok(data) => return Ok(data),
-                Err(err @ Error::RemoteNetwork(_)) => {
+                Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
@@ -416,7 +411,6 @@ impl RequestHandler for RemoteDagDispatcher {
                     .get_scan_detail_v2()
                     .get_processed_versions_size();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(processed_size);
-                self.exec_details = resp.exec_details_v2.take();
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
@@ -436,23 +430,6 @@ impl RequestHandler for RemoteDagDispatcher {
         &mut self,
     ) -> Result<(Option<kvproto::coprocessor::Response>, bool)> {
         unimplemented!()
-    }
-
-    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size = scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
-            }
-        }
-    }
-
-    fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(time_details) = exec_details_v2.time_detail.as_ref() {
-                dest.time_processed_ns = time_details.process_wall_time_ms as usize * 1000000;
-            }
-        }
     }
 }
 

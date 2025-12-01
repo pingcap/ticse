@@ -31,11 +31,7 @@ use kvproto::{
     raft_serverpb::{ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage},
     *,
 };
-use pd_client::{
-    keyspace::to_keyspace_name, new_bucket_write_stats, simple_merge_bucket_write_stats,
-    BucketMeta, BucketStat,
-};
-use prometheus::local::LocalHistogram;
+use pd_client::{new_bucket_write_stats, simple_merge_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
 use raft::{
     self, Changer, LightReady, ProgressState, ProgressTracker, RawNode, Ready, SnapshotStatus,
@@ -69,6 +65,7 @@ use tikv_util::{
     Either,
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 use txn_types::Key;
 use uuid::Uuid;
 
@@ -525,14 +522,20 @@ pub(crate) struct Peer {
     pub check_stale_peers: Vec<metapb::Peer>,
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
-
     // TODO: finished the implementation of read_progress
     pub read_progress: Arc<RegionReadProgress>,
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
 
-    pub commit_log: LocalHistogram,
-    pub keyspace_name: String,
-    pub last_flush_metrics_time: tikv_util::time::Instant,
+    /// Used for checking whether the peer is busy on apply.
+    /// * `None` => the peer has no pending logs for apply or already finishes
+    ///   applying.
+    /// * `Some(false)` => initial state, not be recorded.
+    /// * `Some(true)` => busy on apply, and already recorded.
+    pub busy_on_apply: Option<bool>,
+    /// The index of last commited idx in the leader. It's used to check whether
+    /// this peer has raft log gaps and whether should be marked busy on
+    /// apply.
+    pub last_leader_committed_idx: Option<u64>,
 }
 
 impl Peer {
@@ -596,13 +599,6 @@ impl Peer {
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let encryption_key = ps.get_encryption_key();
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
-        let keyspace_id = rfengine::get_region_keyspace_id_u32(region).unwrap_or(0);
-        let keyspace_name = to_keyspace_name(keyspace_id)
-            .map(|name| name.to_string())
-            .unwrap_or_default();
-        let commit_log = PEER_COMMIT_LOG_HISTOGRAM
-            .with_label_values(&[&keyspace_name])
-            .local();
         let mut peer = Peer {
             peer,
             region_id: region.get_id(),
@@ -650,9 +646,8 @@ impl Peer {
                 peer_id,
             )),
             txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::Noop)),
-            commit_log,
-            last_flush_metrics_time: tikv_util::time::Instant::now_coarse(),
-            keyspace_name,
+            busy_on_apply: Some(false),
+            last_leader_committed_idx: None,
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
@@ -1358,14 +1353,10 @@ impl Peer {
         }
     }
 
-    pub fn get_keyspace_id(&self) -> Option<u32> {
-        rfengine::get_region_keyspace_id_u32(self.region())
-    }
-
     pub fn notify_role_changed(&self, pd_scheduler: &Scheduler<PdTask>, role: StateRole) {
         if let Err(e) = pd_scheduler.schedule(PdTask::RoleChanged {
             region_id: self.region_id,
-            keyspace_id: self.get_keyspace_id(),
+            keyspace_id: rfengine::get_region_keyspace_id_u32(self.region()),
             role,
         }) {
             error!(
@@ -1741,29 +1732,6 @@ impl Peer {
         self.raft_group.advance_append_async(ready)
     }
 
-    pub fn flush_metrics(&mut self, dur: f64) {
-        self.commit_log.observe(dur);
-        let now = tikv_util::time::Instant::now_coarse();
-        if now - self.last_flush_metrics_time >= Duration::from_secs(1) {
-            self.last_flush_metrics_time = now;
-            self.commit_log.flush();
-            if !self.keyspace_name.is_empty() {
-                return;
-            }
-            let keyspace_id = self.get_keyspace_id().unwrap_or(0);
-            let keyspace_name = to_keyspace_name(keyspace_id)
-                .map(|name| name.to_string())
-                .unwrap_or_default();
-            if self.keyspace_name == keyspace_name {
-                return;
-            }
-            self.keyspace_name = keyspace_name;
-            self.commit_log = PEER_COMMIT_LOG_HISTOGRAM
-                .with_label_values(&[self.keyspace_name.as_ref()])
-                .local();
-        }
-    }
-
     pub(crate) fn handle_raft_committed_entries(
         &mut self,
         ctx: &mut RaftContext,
@@ -1800,10 +1768,9 @@ impl Peer {
                     // thread receives its AppendEntriesResponse and is ready to
                     // calculate its commit-log-duration.
                     ctx.current_time.replace(monotonic_raw_now());
-                    let dur = duration_to_sec(
+                    ctx.raft_metrics.commit_log.observe(duration_to_sec(
                         (ctx.current_time.unwrap() - propose_time).to_std().unwrap(),
-                    );
-                    self.flush_metrics(dur);
+                    ));
                     self.maybe_renew_leader_lease(propose_time, ctx, None);
                     lease_to_be_updated = false;
                 }
@@ -2024,8 +1991,27 @@ impl<'a> PreprocessRef<'a> {
                 check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
                 check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
             }
+        } else if cs.has_compaction() || cs.has_major_compaction() {
+            // Check if compaction output overlaps with existing files
+            // Handles both non-major (L0/L1Plus) and major compaction
+            if let Some((existed_file_id, output_file_id)) =
+                shard_meta.check_overlap_for_compaction(&cs)
+            {
+                rejected = true;
+                warn!(
+                    "compaction output overlaps with existing file";
+                    "region" => tag,
+                    "existed_file_id" => existed_file_id,
+                    "output_file_id" => output_file_id,
+                );
+                err = Some(Error::CompactionOverlap {
+                    region_id,
+                    existed_file_id,
+                    output_file_id,
+                });
+            }
         }
-        if let Some(kv) = ctx.kv.as_ref() {
+        if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
         }
@@ -2550,9 +2536,17 @@ impl<'a> PreprocessRef<'a> {
         }
         let kv = ctx.kv.unwrap();
         let chunk_manager = kv.get_txn_chunk_manager();
-        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
+        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
+        (|| {
+            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
+                all_chunks_exist = false;
+            })
+        })();
+        if all_chunks_exist {
             return Ok(());
         }
+
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,
@@ -2717,7 +2711,8 @@ impl Peer {
                 let (mut req, cb, _) = read.take_cmds().pop().unwrap();
                 assert_eq!(req.requests.len(), 1);
                 req.requests[0].set_read_index(*read_index);
-                let read_cmd = RaftCommand::new(req, cb);
+                // TODO: Pass a proper trace context here.
+                let read_cmd = RaftCommand::new(req, TraceContext::default(), cb);
                 info!(
                     "re-propose read index request because the response is lost";
                     "tag" => self.tag(),
@@ -2920,6 +2915,7 @@ impl Peer {
     pub fn propose(
         &mut self,
         ctx: &mut RaftContext,
+        trace_ctx: TraceContext,
         mut cb: Callback,
         req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
@@ -2989,6 +2985,7 @@ impl Peer {
                     index: idx,
                     term: self.term(),
                     cb,
+                    trace_ctx,
                     propose_time: None,
                     must_pass_epoch_check: has_applied_to_current_term,
                 };
@@ -3409,6 +3406,8 @@ impl Peer {
                     index,
                     term: self.term(),
                     cb: Callback::None,
+                    // TODO: Pass a proper trace context here.
+                    trace_ctx: TraceContext::default(),
                     propose_time: Some(now),
                     must_pass_epoch_check: false,
                 };
@@ -3865,6 +3864,37 @@ impl Peer {
             self.check_stale_conf_ver = check_conf_ver;
             self.check_stale_peers = check_peers;
         }
+    }
+
+    pub fn update_last_leader_committed_idx(&mut self, committed_index: u64) {
+        if self.is_leader() {
+            // Ignore.
+            return;
+        }
+
+        let local_committed_index = self.get_store().commit_index();
+        if committed_index < local_committed_index {
+            debug!(
+                "stale committed index";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        } else {
+            self.last_leader_committed_idx = Some(committed_index);
+            debug!(
+                "update last committed index from leader";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        }
+    }
+
+    pub fn needs_update_last_leader_committed_idx(&self) -> bool {
+        self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
     }
 }
 

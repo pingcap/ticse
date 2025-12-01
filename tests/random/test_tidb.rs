@@ -25,8 +25,8 @@ use security::SecurityConfig;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url, try_wait_async,
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
-    IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
+    ServerCluster, ServerClusterBuilder, TikvConfigExt, TikvWorkerOptions,
+    IA_FREQ_UPDATE_INTERVAL_DEF,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -160,6 +160,7 @@ fn test_random_with_tidb() {
         &tc,
         &keyspace_manager,
         &switches,
+        false,
         &runtime,
         &tables,
         running.clone(),
@@ -269,8 +270,13 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-    let update_conf_fn =
-        generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
+    let update_conf_fn = generate_update_conf_fn(
+        dfs_config,
+        security_conf,
+        &tikv_worker_nodes,
+        switches,
+        false,
+    );
     let pd = PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
         .pd(pd)
@@ -319,20 +325,23 @@ pub(crate) fn generate_update_conf_fn<'a>(
     security_conf: &'a SecurityConfig,
     tikv_worker_nodes: &'a [u16],
     switches: &'a Switches,
+    disable_ia: bool,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
-    let cpu_cores = SysQuota::cpu_cores_quota() as usize;
+    let cpu_cores = SysQuota::cpu_cores_quota() as u64;
+    let rfengine_target_file_size = switches.rfengine_target_file_size;
 
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
         conf.dfs = dfs_config.clone();
         conf.dfs.allow_fallback_local = false;
-        conf.enable_inner_key_offset = true;
+        conf.raft_store.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
 
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
 
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(5);
+        conf.raft_store.peer_long_check_interval = ReadableDuration::secs(5);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(15);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(25);
         conf.raft_store.split_region_check_tick_interval = ReadableDuration::millis(500);
@@ -343,10 +352,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
 
-        conf.rfengine.target_file_size = ReadableSize::mb(8);
+        conf.rfengine.target_file_size = rfengine_target_file_size;
         conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
+        conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 16;
         conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
 
         conf.kvengine.compaction_tombs_count = 100;
@@ -363,15 +372,18 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
 
         conf.kvengine.ia = IaConfig {
-            mem_cap: IA_MEM_CAP_DEF.into(),
-            disk_cap: IA_DISK_CAP_DEF.into(),
             segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             ..Default::default()
         };
+        if disable_ia {
+            conf.disable_ia();
+        } else {
+            conf.enable_ia();
+        }
 
+        conf.storage.scheduler_worker_pool_size = cpu_cores as usize;
         conf.storage.flow_control.enable = true;
-        conf.storage.scheduler_worker_pool_size = cpu_cores;
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
@@ -609,6 +621,7 @@ pub(crate) fn start_workloads(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
+    disable_ia: bool,
     runtime: &Runtime,
     tables: &[Arc<TableMeta>],
     running: Running,
@@ -654,7 +667,7 @@ pub(crate) fn start_workloads(
             running.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if !disable_ia && switches.ia_table_ratio > 0.0 && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),
@@ -916,6 +929,7 @@ pub(crate) struct Switches {
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
     pub txn_check_backup_ts: bool,
+    pub rfengine_target_file_size: ReadableSize,
 }
 
 impl Switches {
@@ -942,8 +956,9 @@ impl Switches {
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
-        let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
-        let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.2);
+        let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
+        let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
+        let rfengine_target_file_size = ReadableSize::mb(8);
 
         Self {
             remote_cop_min_block_size,
@@ -959,6 +974,7 @@ impl Switches {
             async_commit_switch_on,
             ia_table_ratio,
             txn_check_backup_ts,
+            rfengine_target_file_size,
         }
     }
 }

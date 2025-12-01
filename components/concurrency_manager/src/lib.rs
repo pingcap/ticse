@@ -82,6 +82,26 @@ impl<T: PdClient> TsoProvider for T {
     }
 }
 
+// Wrapper that allows Arc<dyn PdClient> to be used as Arc<dyn TsoProvider>
+struct PdClientTsoProviderWrapper(Arc<dyn PdClient>);
+
+impl TsoProvider for PdClientTsoProviderWrapper {
+    fn get_tso(&self) -> PdFuture<TimeStamp> {
+        self.0.get_tso()
+    }
+}
+
+// Extension trait to convert Arc<dyn PdClient> to Arc<dyn TsoProvider>
+pub trait PdClientToTsoProvider {
+    fn as_tso_provider(self) -> Arc<dyn TsoProvider>;
+}
+
+impl PdClientToTsoProvider for Arc<dyn PdClient> {
+    fn as_tso_provider(self) -> Arc<dyn TsoProvider> {
+        Arc::new(PdClientTsoProviderWrapper(self))
+    }
+}
+
 // Pay attention that the async functions of ConcurrencyManager should not hold
 // the mutex.
 #[derive(Clone)]
@@ -245,13 +265,7 @@ impl ConcurrencyManager {
             return Ok(());
         }
 
-        txn_debug!(
-            "ConcurrencyManager::update_max_ts entry";
-            "new_ts" => ?new_ts,
-            "old_max_ts" => ?self.max_ts(),
-            "source" => source.clone().into_error_source()
-        );
-
+        let error_source = source.clone().into_error_source();
         let limit = self.max_ts_limit.load();
 
         // check that new_ts is less than or equal to the limit
@@ -283,11 +297,21 @@ impl ConcurrencyManager {
             }
         }
 
-        MAX_TS_GAUGE.set(
-            self.max_ts
-                .fetch_max(new_ts.into_inner(), Ordering::SeqCst)
-                .max(new_ts.into_inner()) as i64,
-        );
+        let old_max_ts =
+            TimeStamp::new(self.max_ts.fetch_max(new_ts.into_inner(), Ordering::SeqCst));
+        MAX_TS_GAUGE.set(old_max_ts.into_inner().max(new_ts.into_inner()) as i64);
+
+        // Only log when max_ts is successfully updated to a larger value
+        if new_ts > old_max_ts {
+            txn_debug!(
+                trace_event::types::Category::ReqResp,
+                "ConcurrencyManager::update_max_ts successful";
+                "new_ts" => ?new_ts,
+                "old_max_ts" => ?old_max_ts,
+                "source" => format!("{}", error_source)
+            );
+        }
+
         Ok(())
     }
 

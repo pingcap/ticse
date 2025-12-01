@@ -958,7 +958,7 @@ def Server() -> RowPanel:
             ),
             graph_panel(
                 title="Average Thread Pool Schedule Wait Duration",
-                description="The average rate of written keys to Regions per TiKV instance",
+                description="The average schedule wait duration for thread pools",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
                     target(
@@ -968,6 +968,19 @@ def Server() -> RowPanel:
                         ),
                         legend_format="{{name}}-{{priority}}",
                         additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        ),
+                        legend_format="sched-tokio-pool-mean",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_first_poll_delay_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="unified-read-pool-tokio-mean",
                     ),
                 ],
                 thresholds=[GraphThreshold(value=1.0)],
@@ -1344,14 +1357,25 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="KvEngine worker CPU",
+                title="Scheduler pool CPU",
+                description="The CPU utilization of the scheduler pools",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"txn-chunk-worker.*"'],
+                            label_selectors=[
+                                'name=~"sched_tokio_pool.*|sched_yatp_pool.*"'
+                            ],
                         ),
+                        legend_format="{{instance}}-scheduler",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"sched_background.*"'],
+                        ),
+                        legend_format="{{instance}}-background",
                     ),
                 ],
             ),
@@ -1554,6 +1578,18 @@ def ThreadCPU() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel(
+                title="KvEngine worker CPU",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"txn_chunk_worker.*"'],
+                        ),
+                    ),
+                ],
+            ),
             graph_panel(
                 title="Busy Threads (>80%)",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
@@ -2183,6 +2219,66 @@ def RaftPropose() -> RowPanel:
         ]
     )
     layout.row(
+        [
+            graph_panel(
+                title="Raft write apply",
+                description="The number of write apply",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_write_cmd_total",
+                            by_labels=["type"],
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Raft change_set apply",
+                description="The number of change_set apply",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kvengine_apply_change_set_total",
+                            by_labels=["type"],
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Raft change set proposals per server",
+                description="The number of change set proposals which are made by each TiKV instance",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_proposal_total",
+                            label_selectors=['type=~"change_set"'],
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Raft change set apply per server",
+                description="The number of change set apply which are made by each TiKV instance",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_write_cmd_total",
+                            label_selectors=['type=~"change_set|shard_ingest"'],
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="Propose wait duration",
             heatmap_description="The wait time of each proposal",
@@ -2335,91 +2431,82 @@ def RaftProcess() -> RowPanel:
     layout.row(
         [
             heatmap_panel(
+                title="rfstore batch message count",
+                description="Number of messages polled in one batch by the main peer worker",
+                metric="rfstore_receive_msgs_count_bucket",
+            ),
+            heatmap_panel(
+                title="rfstore batch message size",
+                description="Size of messages polled in one batch by the main peer worker",
+                metric="rfstore_receive_msgs_size_bytes_bucket",
+                yaxis=yaxis(format=UNITS.SHORT),
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="rfstore main worker time breakdown",
+                description="Time spent in different steps of the rfstore main worker loop",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_store_msg_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-handle-store-msg-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_receive_msgs_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-receive-msgs-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_sync_aux_worker_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-sync-aux-workers-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_send_aux_task_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-send-aux-tasks-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "rfstore_process_msgs_duration_seconds",
+                            by_labels=["instance"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{instance}}-process-msgs-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                ],
+            ),
+            heatmap_panel(
                 title="Replica read lock checking duration",
                 description="Replica read lock checking duration",
                 yaxis=yaxis(format=UNITS.SECONDS),
                 metric="tikv_replica_read_lock_check_duration_seconds_bucket",
-            ),
-            graph_panel(
-                title="Fsm reschedule ops",
-                description="The number of fsm reschedule ops",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_batch_system_fsm_reschedule_total",
-                            by_labels=["type"],
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm schedule wait duration",
-                description="Duration of store fsm waiting to be polled",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_schedule_wait_seconds_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm schedule wait duration",
-                description="Duration of apply fsm waiting to be polled.e",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_schedule_wait_seconds_bucket",
-                label_selectors=['type="apply"'],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm poll duration",
-                description="Total time for an store FSM to finish processing all messages, potentially over multiple polling rounds.",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_poll_seconds_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm poll duration",
-                description="Total time for an apply FSM to finish processing all messages, potentially over multiple polling rounds",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_batch_system_fsm_poll_seconds_bucket",
-                label_selectors=['type="apply"'],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm poll round",
-                description="Number of polling rounds for an store FSM to finish processing all messages",
-                metric="tikv_batch_system_fsm_poll_rounds_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm poll round",
-                description="Number of polling rounds for an apply FSM to finish processing all messages",
-                metric="tikv_batch_system_fsm_poll_rounds_bucket",
-                label_selectors=['type="apply"'],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Store fsm count per poll",
-                description="Number of store fsm polled in one poll",
-                metric="tikv_batch_system_fsm_count_per_poll_bucket",
-                label_selectors=['type="store"'],
-            ),
-            heatmap_panel(
-                title="Apply fsm count per poll",
-                description="Number of apply fsm polled in one poll",
-                metric="tikv_batch_system_fsm_count_per_poll_bucket",
-                label_selectors=['type="apply"'],
             ),
         ]
     )
@@ -2857,12 +2944,12 @@ def RaftLog() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="Raft log fetch ",
+                title="Raft log fetch",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_raftstore_entry_fetches",
+                            "rfstore_raft_entry_fetches_total",
                             by_labels=["type"],
                         ),
                         additional_groupby=True,
@@ -2880,14 +2967,14 @@ def RaftLog() -> RowPanel:
                     target(
                         expr=expr_histogram_quantile(
                             0.9999,
-                            "tikv_raftstore_entry_fetches_task_duration_seconds",
+                            "rfstore_raft_entry_fetches_task_duration_seconds",
                         ),
                         legend_format="99.99%",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_avg(
-                            "tikv_raftstore_entry_fetches_task_duration_seconds",
+                            "rfstore_raft_entry_fetches_task_duration_seconds",
                             by_labels=["instance"],
                         ),
                         legend_format="avg-{{instance}}",
@@ -2895,7 +2982,7 @@ def RaftLog() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "tikv_worker_pending_task_total",
-                            label_selectors=['name=~"raftlog-fetch-worker"'],
+                            label_selectors=['name=~"async-read-worker"'],
                         ),
                         legend_format="pending-task",
                         additional_groupby=True,
@@ -2954,12 +3041,126 @@ def LocalReader() -> RowPanel:
 
 
 def UnifiedReadPool() -> RowPanel:
-    return YatpPool(
-        title="Unified Read Pool",
-        pool_name_prefix="unified-read",
-        running_task_metric="tikv_unified_read_pool_running_tasks",
-        running_task_metric_label="priority",
+    layout = Layout(title="Unified Read Pool")
+
+    # Row 1: Wait/Schedule Duration + Running Tasks
+    layout.row(
+        [
+            graph_panel(
+                title="Schedule Wait Duration",
+                description="Time from task spawn to first poll",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_pool_schedule_wait_duration",
+                            label_selectors=['name=~"unified-read.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_first_poll_delay_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Running Tasks",
+                description="Number of concurrently running tasks",
+                targets=[
+                    target(
+                        expr=expr_sum_aggr_over_time(
+                            "tikv_unified_read_pool_running_tasks",
+                            "avg",
+                            "1m",
+                            by_labels=["priority"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
     )
+
+    # Row 2: Poll Duration + Scheduled Duration
+    layout.row(
+        [
+            graph_panel(
+                title="Task Poll Duration",
+                description="Time tasks spend executing (being polled)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_task_poll_duration",
+                            label_selectors=['name=~"unified-read.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_poll_duration_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Task Scheduled Duration",
+                description="Time tasks wait to be polled after being woken",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_scheduled_duration_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    # Row 3: Idle Duration + First Poll Count
+    layout.row(
+        [
+            graph_panel(
+                title="Task Idle Duration",
+                description="Time tasks spend idle waiting on external events (I/O)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_tokio_pool_mean_idle_duration_seconds",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="First Poll Count",
+                description="Rate of tasks polled for first time",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_tokio_pool_first_poll_total",
+                            label_selectors=['name="unified-read-pool"'],
+                        ),
+                        legend_format="tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    return layout.row_panel
 
 
 def YatpPool(
@@ -3551,19 +3752,19 @@ def Scheduler() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_scheduler_contex_total",
+                            "tikv_scheduler_context_total",
                         ),
                     ),
                 ],
             ),
             graph_panel(
-                title="Scheduler running commands",
-                description="The count of running commands per TiKV instance",
+                title="Scheduler running tasks",
+                description="Number of tasks being executed in the scheduler pool (excludes tasks not yet polled)",
                 yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_scheduler_running_commands",
+                            "tikv_scheduler_pool_running_tasks",
                         ),
                     ),
                 ],
@@ -3608,11 +3809,25 @@ def Scheduler() -> RowPanel:
     )
     layout.row(
         [
-            heatmap_panel(
-                title="Txn Scheduler Pool Wait Duration",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_yatp_pool_schedule_wait_duration_bucket",
-                label_selectors=['name=~"sched-worker.*"'],
+            graph_panel(
+                title="Scheduler Pool Wait Duration",
+                description="Time tasks wait to be scheduled (YATP or Tokio backend)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_pool_schedule_wait_duration",
+                            label_selectors=['name=~"sched-yatp-pool.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
             ),
         ]
     )
@@ -3620,12 +3835,121 @@ def Scheduler() -> RowPanel:
 
 
 def SchedulerWorkerPool() -> RowPanel:
-    return YatpPool(
-        title="Scheduler Worker Pool",
-        pool_name_prefix="sched-worker",
-        running_task_metric="tikv_scheduler_running_commands",
-        running_task_metric_label="instance",
+    layout = Layout(title="Scheduler Worker Pool")
+
+    # Row 1: Wait/Schedule Duration + Running Tasks
+    layout.row(
+        [
+            graph_panel(
+                title="Schedule Wait Duration",
+                description="Time from task spawn to first poll",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_pool_schedule_wait_duration",
+                            label_selectors=['name=~"sched-yatp-pool.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Running Tasks",
+                description="Number of tasks being executed in the scheduler pool (excludes tasks not yet polled)",
+                targets=[
+                    target(
+                        expr=expr_sum_aggr_over_time(
+                            "tikv_scheduler_pool_running_tasks",
+                            "avg",
+                            "1m",
+                            by_labels=["instance"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
     )
+
+    # Row 2: Poll/Execution Duration
+    layout.row(
+        [
+            graph_panel(
+                title="Task Poll Duration",
+                description="Time tasks spend executing (being polled)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_yatp_task_poll_duration",
+                            label_selectors=['name=~"sched-yatp-pool.*"'],
+                        ),
+                        legend_format="mean-yatp",
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_poll_duration_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Task Scheduled Duration",
+                description="Time tasks wait to be polled after being woken",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_scheduled_duration_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    # Row 3: Idle Duration and First Poll Count
+    layout.row(
+        [
+            graph_panel(
+                title="Task Idle Duration",
+                description="Time tasks spend idle waiting on external events (I/O)",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_scheduler_tokio_pool_mean_idle_duration_seconds",
+                        ),
+                        legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="First Poll Count",
+                description="Rate of tasks polled for first time",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_tokio_pool_first_poll_total",
+                        ),
+                        legend_format="tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    return layout.row_panel
 
 
 def GC() -> RowPanel:
@@ -3689,9 +4013,17 @@ def GC() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
-                            1, "tidb_tikvclient_gc_seconds", by_labels=["instance"]
-                        ).skip_default_instance_selector(),
-                        legend_format="{{instance}}",
+                            1,
+                            "tidb_tikvclient_gc_seconds",
+                            by_labels=[
+                                "instance",
+                                "stage",
+                                "keyspace_name",
+                            ],
+                            skip_default_instance=True,
+                            use_shared_pool=True,
+                        ),
+                        legend_format="{{instance}}-{{keyspace_name}}-{{stage}}",
                     ),
                 ],
             ),
@@ -3702,9 +4034,12 @@ def GC() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tidb_tikvclient_gc_worker_actions_total",
-                            by_labels=["type"],
-                        ).skip_default_instance_selector(),
+                            by_labels=["type", "keyspace_name"],
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}}-{{type}}",
                     ),
                 ],
             ),
@@ -3720,9 +4055,12 @@ def GC() -> RowPanel:
                         expr=expr_max(
                             "tidb_tikvclient_range_task_stats",
                             label_selectors=['type=~"resolve-locks.*"'],
-                            by_labels=["result"],
-                        ).skip_default_instance_selector(),
+                            by_labels=["result", "type", "keyspace_name"],
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}} {{type}} {{result}}",
                     ),
                 ],
             ),
@@ -3766,8 +4104,8 @@ def GC() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="TiKV Auto GC Safe Points",
-                description="The GC safe points used for TiKV's Auto GC",
+                title="TiKV Side GC Safe Points",
+                description="The GC safe points that has been fetched by TiKV",
                 yaxes=yaxes(left_format=UNITS.DATE_TIME_ISO),
                 null_point_mode=NULL_AS_NULL,
                 targets=[
@@ -3783,11 +4121,12 @@ def GC() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_raftstore_keyspace_gc_safe_points",
-                            by_labels=["instance", "keyspace_id"],
+                            by_labels=["instance", "keyspace_name"],
                         )
                         .extra("/ (2^18) != 0")
-                        .skip_default_instance_selector(),
-                        legend_format="{{instance}}-keyspace-{{keyspace_id}}",
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
+                        legend_format="{{instance}}-{{keyspace_name}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -3796,33 +4135,45 @@ def GC() -> RowPanel:
     )
     layout.half_row(
         [
-            stat_panel(
+            graph_panel(
                 title="GC lifetime",
                 description="The lifetime of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_life_time"'],
-                            by_labels=[],
-                        ).skip_default_instance_selector(),
+                            by_labels=["keyspace_name"],
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
-            stat_panel(
+            graph_panel(
                 title="GC interval",
                 description="The interval of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
                             "tidb_tikvclient_gc_config",
                             label_selectors=['type="tikv_gc_run_interval"'],
-                            by_labels=[],
-                        ).skip_default_instance_selector(),
+                            by_labels=["keyspace_name"],
+                        )
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
         ]
     )
@@ -5028,6 +5379,14 @@ def KvEngine() -> RowPanel:
                     ),
                     target(
                         expr=expr_max(
+                            "kv_engine_dfs_load_memory_usage_bytes",
+                            by_labels=[],  # instance-level
+                        ),
+                        legend_format="dfs_load",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
                             "kv_engine_ia_manager_segments_memory_size",
                             by_labels=[],  # override default by instance.
                         ),
@@ -5265,14 +5624,104 @@ def KvEngine() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="Files Count",
-                description="The number of files in KV Engine",
-                yaxes=yaxes(left_format=UNITS.SHORT),
+                title="Shards",
+                description="The number of shards in KV Engine",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
                 targets=[
                     target(
-                        expr=expr_avg(
-                            "kv_engine_open_files",
-                            by_labels=[],
+                        expr=expr_sum(
+                            "kv_engine_shards_total",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="total",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_initial_flushed_shards",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="initial_flushed",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_active_shards",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="active",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_compacting_shards",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="compacting",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_pending_compaction_shards",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="pending_compaction",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_has_del_prefixes_shards",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="has_del_prefixes",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_inner_key_shards",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        hide=True,
+                        legend_format="inner_key",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ready_destroy_range_shards",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="ready_destroy_range",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Files Count",
+                description="The number of files in KV Engine",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_cf_level_num_files",
+                            by_labels=["cf", "level"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Files Size",
+                description="The size of files in KV Engine",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_cf_level_total_sizes_bytes",
+                            by_labels=["cf", "level"],
                         ),
                         additional_groupby=True,
                     ),
@@ -5280,6 +5729,229 @@ def KvEngine() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Memtable Count",
+                description="The count of memtables",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_mem_tables_count",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Memtable Size",
+                description="The size of memtables",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_mem_size_bytes",
+                            label_selectors=[
+                                'db="kv"',
+                                'type="memtable"',
+                            ],  # only select `kv` db
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="L0 Table Count",
+                description="The count of L0 tables",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_l0_tables_count",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="L0 Table Size",
+                description="The size of L0 tables",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_l0_tables_size_bytes",
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Blob Table Count",
+                description="The count of blob tables",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_blob_tables_count",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Blob Table Size",
+                description="The size of blob tables",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_in_use_blob_size_bytes",
+                        ),
+                        legend_format="in_use",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_total_blob_size_bytes",
+                        ),
+                        legend_format="total",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Partial File Count",
+                description="The count of partial files",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_partial_l0_count",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="partial_l0",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_partial_blob_count",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="partial_blob",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_partial_ln_count",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="partial_ln",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Index & Filter Size",
+                description="The size of index and filter files",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_index_size_bytes",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="index",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_filter_size_bytes",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="filter",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Entries Count",
+                description="The count of entries",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_entries",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="entries",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_old_entries",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="old_entries",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_tombstones",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="tombstones",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Top Write Shards ID",
+                description="The shard id of the top write shards",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_top_10_write_shards",
+                            label_selectors=['rank="1"'],
+                        ),
+                        legend_format="top1-{{instance}}",
+                        additional_groupby=False,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_top_10_write_shards",
+                            by_labels=["rank", "instance"],
+                        ),
+                        hide=True,
+                        legend_format="{{rank}}-{{instance}}",
+                        additional_groupby=False,
+                    ),
+                ],
+            ),
+        ]
+    )
+
     layout.row(
         [
             graph_panel(
@@ -5297,6 +5969,21 @@ def KvEngine() -> RowPanel:
                             label_selectors=['dfs_type="s3"'],
                         ),
                         legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Level Write Throughput",
+                description="The throughput of load file at each level",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_level_write_bytes",
+                            by_labels=["level"],
+                        ),
+                        legend_format="{{level}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -5357,6 +6044,40 @@ def KvEngine() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel_histogram_quantiles(
+                title="DFS Load Memory Wait Duration",
+                description="Wait duration when acquiring DFS load memory (only recorded when memory is not immediately available)",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_load_memory_wait_duration_seconds",
+                hide_count=True,
+            ),
+            graph_panel(
+                title="Prepare ChangeSet File Load Source",
+                description="The file load statistic when preparing changeset",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_load_remote_file",
+                            by_labels=[],
+                        ),
+                        legend_format="s3",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_use_local_file",
+                            by_labels=[],
+                        ),
+                        legend_format="local",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel(
                 title="CacheFS Hit",
                 description="Count of CacheFS hit",
@@ -5390,29 +6111,6 @@ def KvEngine() -> RowPanel:
                             ),
                         ),
                         legend_format="rate-{{instance}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Prepare ChangeSet File Load Source",
-                description="The file load statistic when preparing changeset",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_prepare_load_remote_file",
-                            by_labels=[],
-                        ),
-                        legend_format="s3",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_prepare_use_local_file",
-                            by_labels=[],
-                        ),
-                        legend_format="local",
                         additional_groupby=True,
                     ),
                 ],
@@ -5674,7 +6372,8 @@ def RaftEngine() -> RowPanel:
             ),
             graph_panel(
                 title="Write Duration Breakdown " + OPTIONAL_QUANTILE_INPUT,
-                description="99% duration breakdown of write operation",
+                description=OPTIONAL_QUANTILE_INPUT
+                + " duration breakdown of write operation",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
@@ -5683,7 +6382,17 @@ def RaftEngine() -> RowPanel:
                             "raft_engine_wal_write_duration_seconds",
                             is_optional_quantile=True,
                         ),
-                        legend_format="wal-" + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="wal - " + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.999,
+                            "raft_engine_wal_write_throttle_duration_seconds",
+                            by_labels=["type"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="throttling - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
@@ -5692,16 +6401,7 @@ def RaftEngine() -> RowPanel:
                             "raft_engine_apply_duration_seconds",
                             is_optional_quantile=True,
                         ),
-                        legend_format="apply-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "raft_engine_take_snapshot_duration_seconds",
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="snapshot-" + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="apply - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                 ],
@@ -5718,29 +6418,30 @@ def RaftEngine() -> RowPanel:
                 hide_count=True,
             ),
             graph_panel(
-                title="Duration of WAL Operation (999%)",
-                description="999% duration breakdown of WAL write operation",
+                title="Duration of WAL Operation - " + OPTIONAL_QUANTILE_INPUT,
+                description=OPTIONAL_QUANTILE_INPUT
+                + " duration breakdown of WAL write operation",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
                             0.999, "raft_engine_truncate_duration_seconds"
                         ),
-                        legend_format="truncate",
+                        legend_format="truncate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
                             0.999, "raft_engine_rotate_duration_seconds"
                         ),
-                        legend_format="rotate",
+                        legend_format="rotate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
                             0.999, "raft_engine_compact_wal_duration_seconds"
                         ),
-                        legend_format="compact_wal",
+                        legend_format="compact_wal - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                 ],
@@ -5779,6 +6480,15 @@ def RaftEngine() -> RowPanel:
                 + " duration of operations of raft engine",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "raft_engine_take_snapshot_duration_seconds",
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="snapshot - " + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
@@ -5906,12 +6616,70 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Remote Processing Requests",
+                description="Number of remote compaction or coprocessor requests are under processing",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_remote_compact_processing_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="compact-processing",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_remote_cop_processing_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-processing",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Requests Failures",
+                description="The number of remote requests that failed to acquire permit, by failure reason",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_compact_failed_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="compact-{{type}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_failed_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-{{type}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Concurrency Limiter Waiting Length",
                 description="Number of remote requests being waiting, limited by concurrency limiter",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
-                        expr=expr_sum_rate(
+                        expr=expr_sum(
                             "tikv_worker_limiter_waiting_requests_counter",
                             label_selectors=['instance=~"$worker_instance"'],
                             by_labels=["type"],
@@ -5942,64 +6710,6 @@ def CloudWorkerService() -> RowPanel:
         ]
     )
     layout.row(
-        [
-            graph_panel(
-                title="Remote Processing Requests",
-                description="Number of remote compaction or coprocessor requests are under processing",
-                yaxes=yaxes(left_format=UNITS.SHORT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_compact_processing_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="compact-processing",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_processing_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="copr-processing",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Remote Requests Failures",
-                description="The number of remote requests that failed to acquire permit, by failure reason",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_compact_failed_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=["type"],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="compact-failure",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_failed_requests_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=["type"],
-                            skip_default_instance=True,
-                        ),
-                        additional_groupby=True,
-                        legend_format="copr-failure",
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="Snapshot Request duration",
             heatmap_description="The time consumed to handle remote copr snapshot duration",
@@ -6007,6 +6717,18 @@ def CloudWorkerService() -> RowPanel:
             graph_description="The time consumed to handle remote copr snapshot duration",
             yaxis_format=UNITS.SECONDS,
             metric="tikv_worker_remote_cop_snapshot_duration_seconds",
+            label_selectors=['instance=~"$worker_instance"'],
+            skip_default_instance=True,
+        ),
+    )
+    layout.row(
+        heatmap_panel_graph_panel_histogram_quantile_pairs(
+            heatmap_title="Copr Request Process duration",
+            heatmap_description="The time consumed to handle remote copr process duration",
+            graph_title="Copr Request Process duration",
+            graph_description="The time consumed to handle remote copr process duration",
+            yaxis_format=UNITS.SECONDS,
+            metric="tikv_worker_remote_cop_process_duration_seconds",
             label_selectors=['instance=~"$worker_instance"'],
             skip_default_instance=True,
         ),
@@ -6095,6 +6817,24 @@ def CloudWorkerService() -> RowPanel:
                             skip_default_instance=True,
                         ),
                         legend_format="checksum",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Memory Limiter Usage",
+                description="Number of bytes are currently being used by requests limited by memory limiter",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_memory_limiter_current_used",
+                            label_selectors=['instance=~"$worker_instance"'],
+                        ),
                         additional_groupby=True,
                     ),
                 ],
@@ -6218,6 +6958,95 @@ def CloudWorkerService() -> RowPanel:
                 description="Duration of restore snapshot of a shard",
                 metric="native_br_restore_snapshot_request_secs_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def LocalFileGC() -> RowPanel:
+    layout = Layout(title="Local File GC")
+    layout.row(
+        [
+            graph_panel(
+                title="On Disk Files",
+                description="The number of files on disk",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_on_disk",
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Alive Files",
+                description="The number of alive files used by kvengine",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_alive",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="GC Files",
+                description="The number of files garbage collected",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "rfstore_local_file_gc_total",
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Skip GC Files",
+                description="The number of files skipped by GC",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_skip_gc",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Pending GC Files",
+                description="The number of files pending for garbage collection",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_pending_gc",
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="GC Errors",
+                description="The number of local file GC errors",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "rfstore_local_file_error_total",
+                        ),
+                    ),
+                ],
             ),
         ]
     )
@@ -8139,8 +8968,8 @@ def BackupLog() -> RowPanel:
     return layout.row_panel
 
 
-def SlowTrendStatistics() -> RowPanel:
-    layout = Layout(title="Slow Trend Statistics")
+def SlowNodeStatistics() -> RowPanel:
+    layout = Layout(title="Slow Node Statistics")
     layout.row(
         [
             graph_panel(
@@ -8151,11 +8980,21 @@ def SlowTrendStatistics() -> RowPanel:
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
-                            "tikv_raftstore_inspect_duration_seconds",
+                            "store_inspect_disk_duration_seconds",
                             by_labels=["instance", "type"],
                             is_optional_quantile=True,
                         ),
-                        legend_format="{{instance}}-{{type}}-"
+                        legend_format="disk-{{instance}}-{{type}}-"
+                        + OPTIONAL_QUANTILE_INPUT,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "store_inspect_network_duration_seconds",
+                            by_labels=["instance", "target"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="network-{{instance}}-{{target}}-"
                         + OPTIONAL_QUANTILE_INPUT,
                     ),
                 ],
@@ -8166,62 +9005,8 @@ def SlowTrendStatistics() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_raftstore_slow_score",
+                            "store_slow_score",
                             by_labels=["instance", "type"],
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Slow Trend",
-                description="The changing trend of the slowness on I/O operations. 'value > 0' means the related store might have a slow trend.",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend",
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="QPS Changing Trend",
-                description="The changing trend of QPS on each store. 'value < 0' means the QPS has a dropping trend.",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend_result",
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="AVG Sampling Latency",
-                description="The sampling latency of recent queries. A larger value indicates that the store is more likely to be the slowest store.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend_l0",
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="QPS of each store",
-                description="The QPS of each store.",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_slow_trend_result_value",
                         ),
                     ),
                 ],
@@ -8334,6 +9119,7 @@ dashboard = Dashboard(
         KvEngine(),
         InMemoryEngine(),
         CloudWorkerService(),
+        LocalFileGC(),
         # Scheduler and Read Pools
         FlowControl(),
         Scheduler(),
@@ -8348,7 +9134,7 @@ dashboard = Dashboard(
         # Background Tasks
         Task(),
         PD(),
-        SlowTrendStatistics(),
+        SlowNodeStatistics(),
         Snapshot(),
         # Tools
         ResolvedTS(),

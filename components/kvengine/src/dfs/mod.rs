@@ -52,6 +52,9 @@ pub trait Dfs: Any + Sync + Send {
     /// exists checks if the file exists in the DFS.
     async fn exists(&self, file_id: u64, opts: Options) -> Result<bool>;
 
+    /// size gets the total size of the file in bytes.
+    async fn size(&self, file_id: u64, opts: Options) -> Result<u64>;
+
     /// read_file reads the whole file to memory.
     /// It can be used by remote compaction server that doesn't have local disk.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
@@ -117,6 +120,13 @@ impl Dfs for InMemFs {
             } else {
                 return Ok(file.slice(opts.start_off as usize..));
             }
+        }
+        Err(Error::NotExists(file_id))
+    }
+
+    async fn size(&self, file_id: u64, _opts: Options) -> Result<u64> {
+        if let Some(file) = self.files.get(&file_id).as_deref() {
+            return Ok(file.len() as u64);
         }
         Err(Error::NotExists(file_id))
     }
@@ -296,6 +306,13 @@ impl Dfs for CacheFs {
         self.read_file_inner(file_id, opts).await
     }
 
+    async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
+        if let Some(bytes) = self.cache.get(&file_id) {
+            return Ok(bytes.len() as u64);
+        }
+        self.s3_fs.size(file_id, opts).await
+    }
+
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
         panic!("Do not call");
     }
@@ -428,7 +445,7 @@ impl Dfs for LocalFs {
         let mut fd = std::fs::File::open(local_file_name).dfs_ctx(file_id, "open")?;
         let buf = if let Some(end_off) = opts.end_off {
             let mut buf = vec![0; (end_off - opts.start_off) as usize];
-            fd.read_at(&mut buf, opts.start_off)
+            fd.read_exact_at(&mut buf, opts.start_off)
                 .dfs_ctx(file_id, "read")?;
             buf
         } else {
@@ -485,6 +502,12 @@ impl Dfs for LocalFs {
 
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
+        let local_file_name = self.local_file_path(file_id, opts.file_type);
+        let meta = std::fs::metadata(local_file_name)?;
+        Ok(meta.len())
     }
 }
 
@@ -576,6 +599,30 @@ impl<E: Debug> From<rusoto_core::RusotoError<E>> for Error {
     }
 }
 
+pub trait ReservableWriter: std::io::Write {
+    fn reserve_capacity(&mut self, additional: u64);
+}
+
+impl ReservableWriter for Vec<u8> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for bytes::buf::Writer<bytes::BytesMut> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.get_mut().reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for std::fs::File {
+    fn reserve_capacity(&mut self, _additional: u64) {}
+}
+
+impl<W: std::io::Write> ReservableWriter for std::io::BufWriter<W> {
+    fn reserve_capacity(&mut self, _additional: u64) {}
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::MetadataExt;
@@ -608,6 +655,22 @@ mod tests {
         };
         localfs.runtime.spawn(f_exists_before);
         assert!(!rx.recv().unwrap());
+
+        // Test size before create - should return error
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let f_size_before = async move {
+            match fs.size(file_id, opts).await {
+                Ok(_) => {
+                    tx.send(false).unwrap(); // Should not succeed
+                }
+                Err(_) => {
+                    tx.send(true).unwrap(); // Expected: error
+                }
+            }
+        };
+        localfs.runtime.spawn(f_size_before);
+        assert!(rx.recv().unwrap());
 
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -645,6 +708,25 @@ mod tests {
         };
         localfs.runtime.spawn(f_exists_after);
         assert!(rx.recv().unwrap());
+
+        // Test size after create
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let expected_size = file_data.len() as u64;
+        let f_size = async move {
+            match fs.size(file_id, opts).await {
+                Ok(size) => {
+                    tx.send((true, size)).unwrap();
+                }
+                Err(_) => {
+                    tx.send((false, 0)).unwrap();
+                }
+            }
+        };
+        localfs.runtime.spawn(f_size);
+        let (success, size) = rx.recv().unwrap();
+        assert!(success);
+        assert_eq!(size, expected_size);
 
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -695,5 +777,21 @@ mod tests {
         };
         localfs.runtime.spawn(f_exists_after_remove);
         assert!(!rx.recv().unwrap());
+
+        // Test size after remove - should return error
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let f_size_after_remove = async move {
+            match fs.size(file_id, opts).await {
+                Ok(_) => {
+                    tx.send(false).unwrap(); // Should not succeed
+                }
+                Err(_) => {
+                    tx.send(true).unwrap(); // Expected: error
+                }
+            }
+        };
+        localfs.runtime.spawn(f_size_after_remove);
+        assert!(rx.recv().unwrap());
     }
 }

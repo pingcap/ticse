@@ -38,9 +38,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     #[maybe_async]
     async fn get(&self, user_key: &Key, statistics: &mut Statistics) -> Result<Option<Value>> {
         txn_debug!(
+            trace_event::types::Category::ReadDetails,
             "CloudStore::get entry";
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id()
         );
 
@@ -60,9 +62,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         };
 
         txn_debug!(
+            trace_event::types::Category::ReadDetails,
             "CloudStore::get result";
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id(),
             "result" => ?result.as_ref().map(|v| log_wrappers::Value::value(v))
         );
@@ -73,9 +77,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     #[maybe_async]
     async fn incremental_get(&mut self, user_key: &Key) -> Result<Option<Value>> {
         txn_debug!(
+            trace_event::types::Category::ReadDetails,
             "CloudStore::incremental_get entry";
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id()
         );
 
@@ -95,10 +101,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             None
         };
 
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReadDetails,
             "CloudStore::incremental_get result";
             "key" => log_wrappers::Value::key(user_key.as_encoded()),
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id(),
             "result" => ?result.as_ref().map(|v| log_wrappers::Value::value(v))
         );
@@ -120,11 +127,12 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Value>>>> {
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReadDetails,
             "CloudStore::batch_get entry";
             "keys_count" => keys.len(),
             "keys" => ?keys,
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id()
         );
 
@@ -136,10 +144,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             statistics.push(stats);
         }
 
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReadDetails,
             "CloudStore::batch_get result";
             "keys_count" => keys.len(),
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id(),
             "result" => ?res_vec.iter().map(|r| {
                 match r {
@@ -162,10 +171,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<Self::Scanner> {
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReadDetails,
             "CloudStore::scanner entry";
             "desc" => desc,
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
             "region_id" => self.snapshot.get_id(),
             "lower_bound" => ?lower_bound,
             "upper_bound" => ?upper_bound
@@ -189,15 +199,41 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 }
 
 impl<S: Snapshot> CloudStore<S> {
+    #[inline]
     pub fn new(snapshot: S, start_ts: u64, bypass_locks: TsSet, fill_cache: bool) -> Self {
+        Self::new_with_kvengine_snap(
+            snapshot.get_kvengine_snap().unwrap().clone(),
+            start_ts,
+            bypass_locks,
+            fill_cache,
+        )
+    }
+
+    #[inline]
+    pub fn new_with_kvengine_snap(
+        kvengine_snap: SnapAccess,
+        start_ts: u64,
+        bypass_locks: TsSet,
+        fill_cache: bool,
+    ) -> Self {
         Self {
             marker: PhantomData,
-            snapshot: snapshot.get_kvengine_snap().unwrap().clone(),
+            snapshot: kvengine_snap,
             start_ts,
             bypass_locks,
             fill_cache,
             stats: Statistics::default(),
         }
+    }
+
+    #[inline]
+    pub fn is_fill_cache(&self) -> bool {
+        self.fill_cache
+    }
+
+    #[inline]
+    pub fn get_by_pass_locks(&self) -> TsSet {
+        self.bypass_locks.clone()
     }
 
     #[maybe_async::both]
@@ -570,8 +606,8 @@ impl CloudDeltaScanner {
                     || self.lock_iter.key() <= self.current_raw_key.as_slice()
                 {
                     let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
-                    // ignore pessimistic lock.
-                    if lock.lock_type == LockType::Pessimistic {
+                    // ignore pessimistic or SELECT FOR UPDATE lock.
+                    if lock.lock_type == LockType::Pessimistic || lock.lock_type == LockType::Lock {
                         self.lock_iter.next().await;
                         continue;
                     }
@@ -790,9 +826,10 @@ impl super::Scanner for CloudStoreScanner {
             .await?
             .map(|(key, _user_meta, val)| (key, val));
 
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReadDetails,
             "CloudStoreScanner::next";
             "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snap.get_keyspace_id(),
             "region_id" => self.snap.get_id(),
             "result" => ?result.as_ref().map(|(key, value)| {
                 (key, log_wrappers::Value::value(value))

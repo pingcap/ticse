@@ -28,11 +28,9 @@ impl Ticker {
             TickSchedule::new(1),
             TickSchedule::new(config.split_region_check_tick_interval.as_millis() / base_interval),
             TickSchedule::new(config.pd_heartbeat_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(
-                config.switch_mem_table_check_tick_interval.as_millis() / base_interval,
-            ),
+            TickSchedule::new(config.maintenance_tick_interval.as_millis() / base_interval),
             TickSchedule::new(config.raft_log_gc_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.peer_stale_state_check_interval.as_millis() / base_interval),
+            TickSchedule::new(config.peer_long_check_interval.as_millis() / base_interval),
         ];
         Self { tick: 1, schedules }
     }
@@ -91,9 +89,9 @@ pub(crate) struct PeerTick {
 pub(crate) const PEER_TICK_RAFT: PeerTick = PeerTick { idx: 0 };
 pub(crate) const PEER_TICK_SPLIT_CHECK: PeerTick = PeerTick { idx: 1 };
 pub(crate) const PEER_TICK_PD_HEARTBEAT: PeerTick = PeerTick { idx: 2 };
-pub(crate) const PEER_TICK_SWITCH_MEM_TABLE_CHECK: PeerTick = PeerTick { idx: 3 };
+pub(crate) const PEER_TICK_MAINTENANCE: PeerTick = PeerTick { idx: 3 };
 pub(crate) const PEER_TICK_RAFT_LOG_GC: PeerTick = PeerTick { idx: 4 };
-pub(crate) const PEER_TICK_CHECK_STALE_STATE: PeerTick = PeerTick { idx: 5 };
+pub(crate) const PEER_TICK_CHECK_LONG: PeerTick = PeerTick { idx: 5 }; // Default is 5 minutes.
 
 #[derive(Eq, PartialEq)]
 pub struct StoreTick {

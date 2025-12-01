@@ -10,12 +10,12 @@ use std::{
 
 use async_trait::async_trait;
 use bstr::ByteSlice;
-use bytes::{Buf, Bytes};
+use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
-use http::{header::CONTENT_RANGE, StatusCode};
+use http::StatusCode;
 use hyper_tls::HttpsConnector;
 use regex::Regex;
 use rusoto_core::{
@@ -32,15 +32,15 @@ use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, KVENGINE_DFS_LATENCY,
-    KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER,
-    KVENGINE_DFS_THROUGHPUT,
+    self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, ReservableWriter,
+    KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER,
+    KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
 };
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(300);
 const READ_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -738,20 +738,50 @@ impl S3FsCore {
     }
 
     async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
+        let (writer, _) = self
+            .read_body_to_writer(resp, &|| Ok(BytesMut::new().writer()))
+            .await?;
+        Ok(writer.into_inner().freeze())
+    }
+
+    async fn read_body_to_writer<'a, W, F>(
+        &self,
+        resp: &mut Response,
+        build_writer: &'a F,
+    ) -> Result<(W, u64 /* read_len */), HttpDispatchError>
+    where
+        W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
+    {
+        let mut writer =
+            build_writer().map_err(|e| HttpDispatchError::new(format!("build_writer: {:?}", e)))?;
+        // Some interfaces may not return Content-Length header, e.g. ListObjects.
         let cap = resp
             .headers
-            .remove("Content-Length")
-            .map(|value| value.parse::<usize>().unwrap())
+            .get("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
-        let mut buf = Vec::with_capacity(cap);
+        debug!("headers: {:?}, cap: {}", resp.headers, cap);
+        if cap > 0 {
+            writer.reserve_capacity(cap);
+        }
+        let mut read_len = 0;
         while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
             .await
             .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
         {
             let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
-            buf.extend_from_slice(chunk.chunk());
+            read_len += chunk.len() as u64;
+            writer
+                .write_all(&chunk)
+                .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
         }
-        Ok(Bytes::from(buf))
+        if cap > 0 && read_len != cap {
+            warn!("content length mismatch";
+                "content_length" => cap, "read_len" => read_len);
+            debug_assert!(false);
+        }
+        Ok((writer, read_len))
     }
 
     pub async fn get_object(
@@ -760,17 +790,23 @@ impl S3FsCore {
         file_name: String,
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
-        let (data, _) = self.get_object_ext(key, file_name, opts, false).await?;
-        Ok(data)
+        let (writer, _) = self
+            .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
+            .await?;
+        Ok(writer.into_inner().freeze())
     }
 
-    pub async fn get_object_ext(
+    pub async fn get_object_to_writer<W, F>(
         &self,
         key: String,
         file_name: String,
         opts: GetObjectOptions,
-        need_complete_length: bool,
-    ) -> crate::dfs::Result<(Bytes, Option<u64> /* complete_length */)> {
+        build_writer: F,
+    ) -> crate::dfs::Result<(W, u64)>
+    where
+        W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
+    {
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
@@ -784,33 +820,22 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body = self.read_body(&mut resp).await;
-                match body {
-                    Ok(data) => {
+                let res = self.read_body_to_writer(&mut resp, &build_writer).await;
+                match res {
+                    Ok((writer, object_len)) => {
                         info!(
                             "read file {}, size {}, takes {:?}, retry {}",
                             &file_name,
-                            data.len(),
+                            object_len,
                             start_time.saturating_elapsed(),
                             retry_cnt
                         );
-
-                        let complete_length = if need_complete_length {
-                            if opts.is_full_range() {
-                                Some(data.len() as u64)
-                            } else {
-                                parse_content_range(resp.headers.get(CONTENT_RANGE))
-                            }
-                        } else {
-                            None
-                        };
-
                         let duration = start_time.saturating_elapsed();
                         KVENGINE_DFS_THROUGHPUT
                             .s3
                             .get
                             .get(MetricsFileType::from(file_type))
-                            .inc_by(data.len() as u64);
+                            .inc_by(object_len);
                         KVENGINE_DFS_LATENCY
                             .get
                             .get(MetricsFileType::from(file_type))
@@ -824,8 +849,7 @@ impl S3FsCore {
                             .get
                             .get(MetricsFileType::from(file_type))
                             .inc();
-
-                        return Ok((data, complete_length));
+                        return Ok((writer, object_len));
                     }
                     Err(err) => result = Err(err.into()),
                 }
@@ -1237,36 +1261,37 @@ impl ObjectStorage for S3Fs {
         &self,
         keys: Vec<(String, GetObjectOptions)>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let runtime = self.get_runtime();
-        let len = keys.len();
-        let mut handles = Vec::with_capacity(len);
-        for (key, opts) in keys {
+        let get_object = |key: String, opts: GetObjectOptions| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
-            handles.push(runtime.spawn(async move {
-                fs.get_object(full_key, key.clone(), opts)
-                    .await
-                    .map_err(|err| format!("put {} failed {:?}", &key, err))
-                    .map(|data| (key.clone(), data))
-            }));
-        }
-
-        let mut objects = vec![];
-        let mut errs = vec![];
-        for res in runtime.block_on(futures::future::join_all(handles)) {
-            match res.unwrap() {
-                Ok((key, data)) => {
-                    objects.push((key, data));
-                }
-                Err(err) => {
-                    errs.push(err);
+            async move {
+                match fs.get_object(full_key, key.clone(), opts).await {
+                    Ok(data) => Ok((key, data)),
+                    Err(err) => Err(format!("get {} failed {:?}", &key, err)),
                 }
             }
+        };
+
+        let runtime = self.get_runtime();
+        if keys.len() == 1 {
+            let mut keys = keys;
+            let (key, opts) = keys.pop().unwrap();
+            let res = runtime.block_on(get_object(key, opts))?;
+            return Ok(vec![res]);
         }
-        if !errs.is_empty() {
-            return Err(format!("{:?}", errs));
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (key, opts) in keys {
+            join_set.spawn_on(get_object(key, opts), runtime.handle());
         }
-        Ok(objects)
+
+        runtime.block_on(async move {
+            let mut objects: Vec<(String, Bytes)> = vec![];
+            while let Some(res) = join_set.join_next().await {
+                objects.push(res.expect("task panic")?);
+            }
+            Ok(objects)
+        })
     }
 
     fn list_objects(
@@ -1367,6 +1392,78 @@ impl Dfs for S3Fs {
 
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
+        // Use HEAD to check and get size from Content-Length where possible
+        let key = self.file_key(file_id, opts.file_type);
+        let name = format!("{}.{}", file_id, opts.file_type.suffix());
+        let mut retry_cnt = 0;
+        let file_type = self.get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let req = self.new_request("HEAD", &key);
+            let result = self.dispatch(req, HeadObjectError::from_response).await;
+            match result {
+                Ok(resp) => {
+                    // Try to parse Content-Length
+                    let len = match resp
+                        .headers
+                        .get("Content-Length")
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        Some(len) => len,
+                        None => {
+                            error!(
+                                "missing or invalid Content-Length header for file {}",
+                                &name
+                            );
+                            return Err(dfs::Error::Other(format!(
+                                "missing or invalid Content-Length header for file {}",
+                                &name
+                            )));
+                        }
+                    };
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    return Ok(len);
+                }
+                Err(err) => {
+                    if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
+                        error!("file {} not exist, err msg {}", &name, err_msg);
+                        return Err(dfs::Error::NoSuchKey(format!("file {} not exist,", &name)));
+                    }
+                    if self.is_err_not_found(&err) {
+                        error!("file {} not exist, err {}", &name, err.to_string());
+                        return Err(dfs::Error::NoSuchKey(format!("file {} not exist,", &name)));
+                    }
+                    if self.is_err_retryable(&err)
+                        && self.sleep_for_retry(&mut retry_cnt, &name).await
+                    {
+                        KVENGINE_DFS_RETRY_COUNTER
+                            .head
+                            .get(MetricsFileType::from(file_type))
+                            .inc();
+                        warn!("retry head file {}, error {:?}", &name, &err);
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
     }
 }
 
@@ -1488,25 +1585,6 @@ impl Debug for Response {
     }
 }
 
-/// Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range
-///
-/// Examples:
-///
-/// - bytes 0-499/1234
-/// - bytes 42-1233/*
-/// - bytes */1234 (when response with 416 Range Not Satisfiable)
-fn parse_content_range<S: AsRef<str>>(content_range: Option<S>) -> Option<u64> {
-    let content_range = content_range?;
-    let content_range = content_range.as_ref();
-    if content_range.starts_with("bytes ") {
-        let parts: Vec<&str> = content_range.split('/').collect();
-        if parts.len() == 2 {
-            return parts[1].parse::<u64>().ok();
-        }
-    }
-    None
-}
-
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::sync::{Arc, Mutex};
@@ -1537,12 +1615,13 @@ pub mod test_util {
             Box::pin(async move {
                 match method.as_str() {
                     "HEAD" => {
-                        let created = {
+                        let (created, file_len) = {
                             let state = state.lock().unwrap();
-                            state.created
+                            (state.created, state.file_data.len())
                         };
                         if created {
                             MockRequestDispatcher::with_status(200)
+                                .with_header("Content-Length", &file_len.to_string())
                                 .dispatch(request, _timeout)
                                 .await
                         } else {
@@ -1567,6 +1646,10 @@ pub mod test_util {
                         };
                         if created {
                             MockRequestDispatcher::with_status(200)
+                                .with_header(
+                                    http::header::CONTENT_LENGTH.as_str(),
+                                    &file_data.len().to_string(),
+                                )
                                 .with_body(std::str::from_utf8(&file_data).unwrap())
                                 .dispatch(request, _timeout)
                                 .await
@@ -1647,6 +1730,22 @@ mod tests {
         s3fs.runtime.spawn(f_exists_before);
         assert!(!rx_exists_before.recv().unwrap());
 
+        // Test size before create - should return error
+        let fs = s3fs.clone();
+        let (tx_size_before, rx_size_before) = tikv_util::mpsc::bounded(1);
+        let f_size_before = async move {
+            match fs.size(file_id, opts).await {
+                Ok(_) => {
+                    tx_size_before.send(false).unwrap(); // Should not succeed
+                }
+                Err(_) => {
+                    tx_size_before.send(true).unwrap(); // Expected: error
+                }
+            }
+        };
+        s3fs.runtime.spawn(f_size_before);
+        assert!(rx_size_before.recv().unwrap());
+
         let fs = s3fs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let file_data_clone_create = file_data.clone();
@@ -1684,6 +1783,25 @@ mod tests {
         };
         s3fs.runtime.spawn(f_exists_after);
         assert!(rx_exists_after.recv().unwrap());
+
+        // Test size after create
+        let fs = s3fs.clone();
+        let (tx_size_after, rx_size_after) = tikv_util::mpsc::bounded(1);
+        let expected_size = file_data.len() as u64;
+        let f_size_after = async move {
+            match fs.size(file_id, opts).await {
+                Ok(size) => {
+                    tx_size_after.send((true, size)).unwrap();
+                }
+                Err(_err) => {
+                    tx_size_after.send((false, 0)).unwrap();
+                }
+            }
+        };
+        s3fs.runtime.spawn(f_size_after);
+        let (success, size) = rx_size_after.recv().unwrap();
+        assert!(success);
+        assert_eq!(size, expected_size);
 
         let fs = s3fs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -1860,20 +1978,5 @@ mod tests {
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
         );
-    }
-
-    #[test]
-    fn test_parse_content_range() {
-        let cases = [
-            (None, None),
-            (Some(""), None),
-            (Some("bytes"), None),
-            (Some("bytes 0-499/1234"), Some(1234)),
-            (Some("bytes 42-1233/*"), None),
-            (Some("bytes */1234"), Some(1234)),
-        ];
-        for (content_range, expected) in cases {
-            assert_eq!(parse_content_range(content_range), expected);
-        }
     }
 }

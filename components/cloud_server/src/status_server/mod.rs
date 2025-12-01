@@ -17,6 +17,7 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
+use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
@@ -39,9 +40,11 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
+    table::file::File,
     util::new_table_create_pb,
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
+use kvenginepb::ChangeSet;
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
 use openssl::{
@@ -79,7 +82,7 @@ use tikv_util::{
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
-    spawn_anonymous_thread_with,
+    shutdown_runtimes, spawn_anonymous_thread_with,
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     timer::GLOBAL_TIMER_HANDLE,
     GLOBAL_SERVER_READINESS,
@@ -244,6 +247,7 @@ impl StatusServer {
         index: u64,
         term: u64,
         inner_key_off: u32,
+        new_cs: Option<ChangeSet>,
     ) -> Result<kvenginepb::ChangeSet> {
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
@@ -258,7 +262,7 @@ impl StatusServer {
         let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
         let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
 
-        let mut cs = kvenginepb::ChangeSet::new();
+        let mut cs = new_cs.unwrap_or_default();
         cs.set_shard_id(region_id);
         cs.set_shard_ver(ver);
         cs.set_sequence(index);
@@ -1109,6 +1113,9 @@ impl StatusServer {
 
     // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
+    // The request body can be empty or a DelegateResponse protobuf message.
+    // If the request body is provided, it only support single region clear, and the
+    // ChangeSet in the body will be used instead of empty ChangeSet.
     async fn unsafe_recover(
         req: Request<Body>,
         rf: rfengine::RfEngine,
@@ -1184,6 +1191,38 @@ impl StatusServer {
 
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let cs_snap = if !body.is_empty() {
+            if target_regions_len != 1 {
+                return Ok(bad_request_resp(
+                    "body not empty only support single region clear",
+                ));
+            }
+            let (_, target_shard_id, target_shard_ver) = target_regions[0];
+            let mut delegate_resp = DelegateResponse::default();
+            delegate_resp.merge_from_bytes(body.chunk()).unwrap();
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set
+                .merge_from_bytes(delegate_resp.get_snapshot())
+                .unwrap();
+            if change_set.get_shard_id() != target_shard_id {
+                return Ok(bad_request_resp(&format!(
+                    "body shard_id {} not match target {}",
+                    change_set.get_shard_id(),
+                    target_shard_id
+                )));
+            }
+            if change_set.get_shard_ver() != target_shard_ver {
+                return Ok(bad_request_resp(&format!(
+                    "body shard_ver {} not match target {}",
+                    change_set.get_shard_ver(),
+                    target_shard_ver
+                )));
+            }
+            Some(change_set)
+        } else {
+            None
+        };
         for (peer_id, region_id, region_version) in target_regions {
             let shard_stats = engine.get_shard_stat(region_id);
             info!(
@@ -1248,6 +1287,7 @@ impl StatusServer {
                 last_index,
                 term,
                 inner_key_off,
+                cs_snap.clone(),
             ) {
                 Ok(cs) => {
                     info!(
@@ -1404,18 +1444,67 @@ impl StatusServer {
         u64::from_str(last).ok()
     }
 
+    /// Handle meta request: return file metadata in JSON format.
+    async fn handle_meta(
+        id: u64,
+        file_type: FileType,
+        ctx: &StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let (callback, future) = paired_future_callback();
+        let kvengine = ctx.kvengine.clone();
+        spawn_anonymous_thread_with!(move || {
+            let res = match file_type {
+                FileType::TxnChunk => kvengine
+                    .get_txn_chunk_manager()
+                    .read_local_chunk(id)
+                    .map(|chunk| chunk.len() as u64),
+                _ => kvengine
+                    .open_local_file(id, file_type)
+                    .map(|file| file.size()),
+            };
+            callback(res)
+        });
+        let res = future.await.unwrap();
+        Ok(match res {
+            Ok(size) => make_meta_response(size),
+            // Handle IO NotFound error
+            Err(kvengine::Error::Io { err, .. }) if err.kind() == std::io::ErrorKind::NotFound => {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            // Handle table NotFound error
+            Err(kvengine::Error::TableError(ref e))
+                if matches!(e, kvengine::table::Error::NotFound) =>
+            {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            // Handle table IO error with NotFound message
+            Err(kvengine::Error::TableError(kvengine::table::Error::Io(ref msg)))
+                if msg.contains("NotFound") || msg.contains("No such file") =>
+            {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            Err(e) => {
+                error!("Error getting file metadata: {:?}", e);
+                make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Error getting file metadata",
+                )
+            }
+        })
+    }
+
     fn get_dfs_read_args(
         req: &Request<Body>,
     ) -> (
         FileType,
         u64,         // start_off
         Option<u64>, // end_off
-        bool,        // check_exists_only
+        bool,        // meta
     ) {
         let mut file_type: Option<FileType> = None;
         let mut start_off: Option<u64> = None;
         let mut end_off: Option<u64> = None;
-        let mut check_exists_only: Option<bool> = None;
+        let mut meta: Option<bool> = None;
         if let Some(query) = req.uri().query() {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1428,15 +1517,13 @@ impl StatusServer {
             end_off = query_pairs
                 .get("end_off")
                 .and_then(|s| s.parse::<u64>().ok());
-            check_exists_only = query_pairs
-                .get("check_exists_only")
-                .and_then(|s| s.parse::<bool>().ok());
+            meta = query_pairs.get("meta").and_then(|s| s.parse::<bool>().ok());
         }
         (
             file_type.unwrap_or(FileType::Sst),
             start_off.unwrap_or_default(),
             end_off,
-            check_exists_only.unwrap_or(false),
+            meta.unwrap_or(false),
         )
     }
 
@@ -1451,34 +1538,11 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
         }
         let id = id_opt.unwrap();
-        let (file_type, start_off, end_off, check_exists_only) = Self::get_dfs_read_args(&req);
+        let (file_type, start_off, end_off, meta) = Self::get_dfs_read_args(&req);
 
-        if check_exists_only {
-            let (callback, future) = paired_future_callback();
-            let kvengine = ctx.kvengine.clone();
-            spawn_anonymous_thread_with!(move || {
-                let res = match file_type {
-                    FileType::TxnChunk => kvengine
-                        .get_txn_chunk_manager()
-                        .read_local_chunk(id)
-                        .map(|_| ()),
-                    _ => kvengine.open_local_file(id, file_type).map(|_| ()),
-                };
-                callback(res)
-            });
-            let res = future.await.unwrap();
-            return Ok(match res {
-                Ok(_) => make_response(StatusCode::OK, ""),
-                Err(kvengine::Error::Io { err, .. })
-                    if err.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    make_response(StatusCode::NOT_FOUND, "")
-                }
-                Err(_) => make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Error checking file existence",
-                ),
-            });
+        if meta {
+            // Handle meta query: return file metadata as JSON
+            return Self::handle_meta(id, file_type, ctx).await;
         }
         let handle_res = tokio::runtime::Handle::try_current();
         if let Err(handle_err) = handle_res {
@@ -1954,21 +2018,11 @@ impl StatusServer {
     }
 
     pub fn stop(self) {
-        let timeout = Duration::from_secs(3);
         let _ = self.tx.send(());
-        self.thread_pool.shutdown_timeout(timeout);
+        self.thread_pool.shutdown_timeout(Duration::from_secs(3));
         // SAFETY: won't access s3fs pool after stopped.
         let s3fs_pool = self.s3fs_pool.unwrap();
-        let ts = Instant::now();
-        while ts.elapsed() <= timeout {
-            let s3fs_pool = s3fs_pool.clone();
-            if let Some(runtime) = Arc::into_inner(s3fs_pool) {
-                // The final referee could shutdown all background tasks.
-                runtime.shutdown_background();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        shutdown_runtimes!(self.hyper_pool, s3fs_pool);
     }
 
     // Return listening address, this may only be used for outer test
@@ -2037,7 +2091,7 @@ impl StatusServer {
         };
 
         let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
-            (Ok(start), Ok(end)) if end.is_empty() || start <= end => (start, end),
+            (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
             _ => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
@@ -2371,10 +2425,7 @@ impl StatusServer {
                 let _ = rx.await;
             })
             .map_err(|e| error!("Status server error: {:?}", e));
-        let hyper_pool = self.hyper_pool.clone();
-        spawn_anonymous_thread_with!(move || {
-            let _ = hyper_pool.block_on(graceful);
-        });
+        self.thread_pool.spawn(graceful);
     }
 
     pub fn start(&mut self, status_addr: String) -> Result<()> {
@@ -2654,6 +2705,19 @@ where
     Response::builder()
         .status(status_code)
         .body(message.into())
+        .unwrap()
+}
+
+/// Create a meta response with file metadata in JSON format.
+///
+/// Returns a JSON response containing file metadata like size.
+fn make_meta_response(file_size: u64) -> Response<Body> {
+    let info = BuiltinDfsFileMeta { size: file_size };
+    let json = serde_json::to_string(&info).unwrap();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json))
         .unwrap()
 }
 
