@@ -71,6 +71,10 @@ use crate::{
     },
     limiter::ThroughputLimiter,
     lock::LockResolver,
+    metrics::{
+        NATIVE_BR_RESTORED_DATA_SIZE, NATIVE_BR_RESTORED_KV_SIZE,
+        NATIVE_BR_RESTORE_PENDING_DATA_SIZE,
+    },
     restore::RestoreConfig,
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
@@ -2845,11 +2849,21 @@ async fn request_restore_snapshot(
             .unwrap();
 
         let snapshot_size = if let Some(limiter) = limiter.as_ref() {
-            match limiter.consume_snapshot(cs, &region).await {
-                Ok(snapshot_size) => snapshot_size,
+            match limiter.estimate_snapshot_size(cs, &region).await {
+                Ok(snapshot_size) => {
+                    info!(
+                        "{} request_restore_snapshot: estimate snapshot size: {} bytes, region: {:?}",
+                        tag, snapshot_size, region
+                    );
+                    if snapshot_size > 0 {
+                        NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(snapshot_size as i64);
+                        limiter.consume_snapshot_size(snapshot_size).await;
+                    }
+                    snapshot_size
+                }
                 Err(err) => {
                     let err_msg = format!(
-                        "{} request_restore_snapshot #{retry_cnt}: limiter consume error: {:?}, region: {:?}",
+                        "{} request_restore_snapshot #{retry_cnt}: estimate snapshot size error: {:?}, region: {:?}",
                         tag, err, region
                     );
                     warn!("{}", err_msg);
@@ -2861,11 +2875,18 @@ async fn request_restore_snapshot(
         } else {
             0
         };
+        tikv_util::defer!({
+            if snapshot_size > 0 {
+                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(snapshot_size as i64);
+            }
+        });
 
         match send_request_to_store(req, &store, &client, timeout / 2).await {
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);
+                NATIVE_BR_RESTORED_DATA_SIZE.inc_by(snapshot_size);
+                NATIVE_BR_RESTORED_KV_SIZE.inc_by(resp.restore_bytes);
                 return Ok(resp);
             }
             Err(Error::HttpPbError(status, mut err)) => {
@@ -2886,7 +2907,9 @@ async fn request_restore_snapshot(
                 } else {
                     Duration::from_millis(500)
                 };
-                if let Some(limiter) = limiter.as_ref() {
+                if let Some(limiter) = limiter.as_ref()
+                    && snapshot_size > 0
+                {
                     limiter.unconsume(snapshot_size);
                 }
                 tokio::time::sleep(sleep_dur).await;
@@ -2900,7 +2923,9 @@ async fn request_restore_snapshot(
                 );
                 warn!("{}", err_msg);
                 last_err = Some(Err(box_err!(err_msg)));
-                if let Some(limiter) = limiter.as_ref() {
+                if let Some(limiter) = limiter.as_ref()
+                    && snapshot_size > 0
+                {
                     limiter.unconsume(snapshot_size);
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;

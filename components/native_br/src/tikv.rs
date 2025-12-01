@@ -188,7 +188,7 @@ impl StoreFiles {
             Either::Right(&self.http_client),
             self.req_timeout,
         )
-            .await;
+        .await;
         match resp {
             Ok(resp) => {
                 let mut files_with_type_resp: FilesWithTypeResponse = serde_json::from_slice(&resp)

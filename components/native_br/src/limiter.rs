@@ -2,9 +2,11 @@
 
 use std::{sync::Arc, time::Duration};
 
+use kvengine::{get_shard_property, STORAGE_CLASS_KEY};
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole};
 use pd_client::PdClient;
+use schema::schema::StorageClassSpec;
 use tikv_util::{
     box_try,
     config::{ReadableDuration, ReadableSize},
@@ -63,18 +65,27 @@ impl ThroughputLimiter {
         })
     }
 
-    async fn estimate_snapshot_data_size(
+    pub async fn estimate_snapshot_size(
         &self,
         cs: &pb::ChangeSet,
         region: &metapb::Region,
     ) -> Result<u64> {
-        if !cs.has_snapshot() {
+        if !cs.has_restore_shard() {
             debug_assert!(false);
             return Ok(0);
         }
 
+        let snap = cs.get_restore_shard();
+
+        let sc_spec = StorageClassSpec::unmarshal(
+            get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
+        );
+        if sc_spec.must_be_ia() {
+            let data_size = Self::estimate_snapshot_data_size_for_ia(snap);
+            return Ok(data_size);
+        }
+
         let mut files: Vec<FileWithSize> = vec![];
-        let snap = cs.get_snapshot();
         files.extend(
             snap.get_l0_creates()
                 .iter()
@@ -110,14 +121,13 @@ impl ThroughputLimiter {
         Ok(total_size)
     }
 
-    pub async fn consume_snapshot(
-        &self,
-        cs: &pb::ChangeSet,
-        region: &metapb::Region,
-    ) -> Result<u64 /* snapshot_size */> {
-        let snapshot_size = self.estimate_snapshot_data_size(cs, region).await?;
+    fn estimate_snapshot_data_size_for_ia(snap: &pb::Snapshot) -> u64 {
+        // Consider only meta size of IA tables.
+        snap.get_table_creates().len() as u64 * AVG_TABLE_META_SIZE
+    }
+
+    pub async fn consume_snapshot_size(&self, snapshot_size: u64) {
         self.limiter.consume(snapshot_size as usize).await;
-        Ok(snapshot_size)
     }
 
     pub fn unconsume(&self, snapshot_size: u64) {
@@ -145,6 +155,8 @@ impl From<&pb::L0Create> for FileWithSize {
         }
     }
 }
+
+const AVG_TABLE_META_SIZE: u64 = 360 * 1024; // 360KB
 
 /// Used to estimate table file size based on meta offset.
 ///
