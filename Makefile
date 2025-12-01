@@ -170,8 +170,8 @@ endif
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
-.PHONY: pre-test pre-coverage-report coverage-report
-.PHONY: test-cloud-engine test-cloud-engine-integration test-random test-cloud-engine-with-report
+.PHONY: pre-test test-cloud-engine test-cloud-engine-integration
+.PHONY: pre-coverage-report test-with-coverage post-coverage-report coverage-report
 
 
 default: release
@@ -474,38 +474,49 @@ x-build-dist-debug:
 
 pre-test:
 	@which cargo-nextest &> /dev/null || cargo install -q cargo-nextest@0.9.85 --locked
-	@which cargo-llvm-cov &> /dev/null || cargo install -q cargo-llvm-cov@0.6.15 --locked
+
+UNIT_TEST_PACKAGES := \
+	kvengine rfstore rfengine \
+	cse-ctl tikv-worker cloud_worker \
+	test_cloud_server test_pd_client \
+	native_br load_data cloud_encryption \
+	cloud_server pd_client api_version \
+	concurrency_manager
+UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
 test-cloud-engine: pre-test
-	cargo llvm-cov nextest -P ci \
-		-p kvengine -p rfstore -p rfengine \
-		-p cse-ctl -p tikv-worker -p cloud_worker \
-		-p test_cloud_server -p test_pd_client \
-		-p native_br -p load_data -p cloud_encryption \
-		-p cloud_server -p pd_client -p api_version \
-		-p concurrency_manager \
-		--tests \
-		--no-report
+	cargo nextest run -P ci \
+		$(UNIT_TEST_PACKAGES_STR) \
+		--tests
 
 test-cloud-engine-integration: pre-test
+	cargo nextest run -P ci -p tests \
+		--test cloud_engine --test cloud_engine_failpoints \
+		--test-threads=4 \
+		--features jemalloc
+
+coverage-report: pre-coverage-report test-with-coverage post-coverage-report
+
+pre-coverage-report:
+	@which cargo-llvm-cov &> /dev/null || cargo install -q cargo-llvm-cov@0.6.15 --locked
+	cargo llvm-cov clean --workspace
+
+test-with-coverage: pre-test
+	cargo llvm-cov nextest -P ci \
+		$(UNIT_TEST_PACKAGES_STR) \
+		--tests \
+		--no-report
 	cargo llvm-cov nextest -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
 		--test-threads=4 \
 		--features jemalloc \
 		--no-report
-
-test-random: pre-test
 	LOG_FILE=$(CURDIR)/random_test.log \
 		cargo llvm-cov test -p tests \
 		--test random test_random_all \
 		--features jemalloc \
 		--no-report
 
-test-cloud-engine-with-report: pre-coverage-report test-cloud-engine test-cloud-engine-integration test-random coverage-report
-
-pre-coverage-report: pre-test
-	cargo llvm-cov clean --workspace
-
-coverage-report:
+post-coverage-report:
 	cargo llvm-cov report --html --output-dir coverage/
 	cargo llvm-cov report --lcov --output-path coverage/lcov.info
