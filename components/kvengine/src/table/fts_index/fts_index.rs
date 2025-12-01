@@ -27,6 +27,10 @@ use crate::table::{
     Error, Result, SnapVersion,
 };
 
+use crate::ia::manager::IaManager;
+use core::time::Duration;
+use tikv_util::info;
+
 #[derive(Debug)]
 pub struct FtsItem {
     pub handle: Vec<u8>,
@@ -525,6 +529,20 @@ impl FtsOtherColumnReader {
 
 #[async_trait]
 impl ColumnarFilterReader for FtsOtherColumnReader {
+    fn reset(&mut self) {
+        self.inner_reader.reset();
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> crate::table::Result<Option<f64>>{
+        self.inner_reader.prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout).await
+    }
+
     async fn set_handle_range(
         &mut self,
         start_handle: &[u8],
