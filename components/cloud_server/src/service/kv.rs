@@ -140,13 +140,31 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     }
 }
 
+macro_rules! log_non_traced_req {
+    ($rpc_ctx: expr, $req: expr, $req_type: ident) => {
+        {
+            let __ctx = $req.get_context();
+            if __ctx.get_trace_id().is_empty() {
+                info!("untraced rpc request received";
+                    "req_type" => stringify!($req_type),
+                    "peer" => ($rpc_ctx).peer(),
+                    "target_region" => __ctx.get_region_id(),
+                    "target_region_epoch" => ?__ctx.get_region_epoch(),
+                    "target_keyspace_id" => __ctx.get_keyspace_id()
+                );
+            }
+        }
+    }
+}
+
 macro_rules! handle_request {
     ($fn_name: ident, $future_name: ident, $req_ty: ident, $resp_ty: ident) => {
         fn $fn_name(&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
             forward_unary!(self.proxy, $fn_name, ctx, req, sink);
+            log_non_traced_req!(ctx, req, $req_ty);
             let begin_instant = Instant::now_coarse();
-	    // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
-	    // That's because there are batch commands, and future_xxx are the common entry for both.
+            // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
+            // That's because there are batch commands, and future_xxx are the common entry for both.
             let resp = $future_name(&self.storage, req);
             let task = async move {
                 let resp = resp.await?;
@@ -269,6 +287,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
+        log_non_traced_req!(ctx, req, coprocessor);
         let begin_instant = Instant::now_coarse();
         let future = future_copr(&self.copr, Some(ctx.peer()), req);
         let task = async move {
@@ -297,6 +316,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         req: DelegateRequest,
         sink: UnarySink<DelegateResponse>,
     ) {
+        log_non_traced_req!(ctx, req, delegate_coprocessor);
         let begin_instant = Instant::now_coarse();
         let future = self.copr.handle_delegate_request(req);
         let task = async move {
@@ -325,6 +345,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut req: UnsafeDestroyRangeRequest,
         sink: UnarySink<UnsafeDestroyRangeResponse>,
     ) {
+        log_non_traced_req!(ctx, req, unsafe_destroy_range);
         let begin_instant = Instant::now_coarse();
         let start = req.take_start_key();
         let end = req.take_end_key();
@@ -481,6 +502,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         req: Request,
         mut sink: ServerStreamingSink<Response>,
     ) {
+        log_non_traced_req!(ctx, req, coprocessor_stream);
         let begin_instant = Instant::now_coarse();
 
         let mut stream = self
