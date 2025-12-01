@@ -158,16 +158,23 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
-        spawn_create_keyspace(
+    ];
+
+    if !use_builtin_dfs {
+        handles.push(spawn_create_keyspace(
             cluster.get_pd_client(),
             keyspace_manager.clone(),
             &s3fs,
             INITIAL_TABLE_COUNT,
             TABLE_SCHEMA_ENABLE_RATIO,
             TIMEOUT,
-        ),
-        spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
-    ];
+        ))
+    }
+    handles.push(spawn_major_compact(
+        cluster.get_pd_client(),
+        keyspace_manager.clone(),
+        TIMEOUT,
+    ));
 
     let restore_config = RestoreConfig {
         dfs: dfs_config.clone(),
@@ -182,37 +189,41 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         lower_memory: switches.restore_lower_memory,
         ..Default::default()
     };
-    let object_cache = cluster.create_object_cache_randomly();
-    for _ in 0..RESTORE_CONCURRENCY {
-        handles.push(spawn_restore_keyspace(
-            cluster.get_pd_client(),
-            runtime.block_on(cluster.new_keyspace_client()),
-            restore_config.clone(),
-            keyspace_manager.clone(),
-            &s3fs,
-            switches.enable_oss_chaos,
-            object_cache.clone(),
-            TIMEOUT,
-        ));
-    }
-    let load_data_task_timeout = Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 90));
-    for _i in 0..LOAD_DATA_CONCURRENCY {
-        let load_data_config = load_data_config.clone();
-        handles.push(spawn_load_data(
-            cluster.get_pd_client(),
-            runtime.block_on(cluster.new_keyspace_client()),
-            dfs_config.clone(),
-            security_conf.clone(),
-            load_data_config.clone(),
-            keyspace_manager.clone(),
-            load_data_task_timeout,
-            Duration::from_secs(15),
-            TIMEOUT,
-        ));
+    if !use_builtin_dfs {
+        let object_cache = cluster.create_object_cache_randomly();
+        for _ in 0..RESTORE_CONCURRENCY {
+            handles.push(spawn_restore_keyspace(
+                cluster.get_pd_client(),
+                runtime.block_on(cluster.new_keyspace_client()),
+                restore_config.clone(),
+                keyspace_manager.clone(),
+                &s3fs,
+                switches.enable_oss_chaos,
+                object_cache.clone(),
+                TIMEOUT,
+            ));
+        }
+        let load_data_task_timeout =
+            Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 90));
+        for _i in 0..LOAD_DATA_CONCURRENCY {
+            let load_data_config = load_data_config.clone();
+            handles.push(spawn_load_data(
+                cluster.get_pd_client(),
+                runtime.block_on(cluster.new_keyspace_client()),
+                dfs_config.clone(),
+                security_conf.clone(),
+                load_data_config.clone(),
+                keyspace_manager.clone(),
+                load_data_task_timeout,
+                Duration::from_secs(15),
+                TIMEOUT,
+            ));
+        }
     }
 
-    let mut async_handles = vec![
-        spawn_backup(
+    let mut async_handles = vec![];
+    if !use_builtin_dfs {
+        async_handles.push(spawn_backup(
             cluster.new_client(),
             keyspace_manager.clone(),
             backup_config,
@@ -220,14 +231,15 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             &s3fs,
             Duration::from_secs(5),
             TIMEOUT,
-        ),
-        spawn_gc_worker(
-            runtime.block_on(cluster.new_txn_client()),
-            pd_client.clone(),
-            keyspace_manager.clone(),
-            TIMEOUT,
-        ),
-    ];
+        ));
+    }
+    async_handles.push(spawn_gc_worker(
+        runtime.block_on(cluster.new_txn_client()),
+        pd_client.clone(),
+        keyspace_manager.clone(),
+        TIMEOUT,
+    ));
+
     for _ in 0..DROP_TABLE_CONCURRENCY {
         async_handles.push(spawn_drop_table(
             runtime.block_on(cluster.new_keyspace_client()),
@@ -244,17 +256,19 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             TIMEOUT,
         ));
     }
-    for i in 0..TXN_FILE_WRITE_CONCURRENCY {
-        handles.push(spawn_txn_file_write(
-            WRITE_CONCURRENCY,
-            i,
-            cluster.new_client_opt(ClusterClientOptions {
-                txn_file_max_chunk_size: Some(TXN_CHUNK_MAX_SIZE),
-                ..Default::default()
-            }),
-            keyspace_manager.clone(),
-            TIMEOUT,
-        ));
+    if !use_builtin_dfs {
+        for i in 0..TXN_FILE_WRITE_CONCURRENCY {
+            handles.push(spawn_txn_file_write(
+                WRITE_CONCURRENCY,
+                i,
+                cluster.new_client_opt(ClusterClientOptions {
+                    txn_file_max_chunk_size: Some(TXN_CHUNK_MAX_SIZE),
+                    ..Default::default()
+                }),
+                keyspace_manager.clone(),
+                TIMEOUT,
+            ));
+        }
     }
 
     if switches.enable_oss_chaos {
