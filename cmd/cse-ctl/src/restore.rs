@@ -7,6 +7,7 @@ use clap::{Args, Subcommand};
 use kvengine::dfs::{Dfs, S3Fs};
 use native_br::{
     common::{create_pd_client, now},
+    limiter::{RateLimitConfig, ThroughputLimiter},
     restore,
     restore::{restore_pd, restore_tikv, RestoreConfig},
     restore_keyspace::{
@@ -131,6 +132,9 @@ pub struct RestoreKeyspaceArgs {
     /// Keep silent and NO confirmation when restore. Use with caution.
     #[clap(long)]
     pub silent: bool,
+    /// Max throughput for restore process, e.g. 500GiB. 0 to disable the limit.
+    #[clap(long, default_value = "500MiB")]
+    pub max_throughput: ReadableSize,
 }
 
 pub fn execute_restore_command(cmd: RestoreCommand) {
@@ -219,6 +223,7 @@ fn execute_restore_keyspace_impl(
         .build()
         .unwrap();
     let reporter = Arc::new(CliRestoreStepReporter::default());
+    let limiter = box_try!(create_limiter(args, &pd_client, &runtime));
 
     let target_keyspace_name = args
         .target_keyspace_name
@@ -236,7 +241,7 @@ fn execute_restore_keyspace_impl(
         args.truncate_ts,
         reporter,
         None,
-        None, // no rate limit.
+        limiter,
     )
 }
 
@@ -302,6 +307,26 @@ pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> Rest
     config
 }
 
+fn create_limiter(
+    args: &RestoreKeyspaceArgs,
+    pd_client: &Arc<dyn PdClient>,
+    runtime: &tokio::runtime::Runtime,
+) -> native_br::Result<Option<Arc<ThroughputLimiter>>> {
+    let limiter = if args.max_throughput.0 > 0 {
+        let rate_limit_cfg = RateLimitConfig {
+            enable: true,
+            max_throughput: args.max_throughput,
+            ..Default::default()
+        };
+        let limiter =
+            ThroughputLimiter::new(&rate_limit_cfg, pd_client.clone(), runtime.handle().clone())?;
+        Some(Arc::new(limiter))
+    } else {
+        None
+    };
+    Ok(limiter)
+}
+
 #[derive(Default)]
 struct CliRestoreStepReporter {}
 
@@ -357,6 +382,13 @@ fn show_restore_keyspace_info(
         println!("truncate_ts: {}", truncate_ts);
         println!();
     }
+
+    if args.max_throughput.0 > 0 {
+        println!("max_throughput: {} MiB/sec", args.max_throughput.as_mb_f64());
+    } else {
+        println!("max_throughput: unlimited");
+    }
+    println!();
 }
 
 fn show_keyspace(ks: &KeyspaceMeta, indent: usize) {

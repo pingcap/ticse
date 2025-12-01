@@ -10,6 +10,7 @@ use schema::schema::StorageClassSpec;
 use tikv_util::{
     box_try,
     config::{ReadableDuration, ReadableSize},
+    info,
     time::Limiter,
 };
 
@@ -50,6 +51,7 @@ impl ThroughputLimiter {
         pd_client: Arc<dyn PdClient>,
         runtime: tokio::runtime::Handle,
     ) -> Result<Self> {
+        info!("create throughput limiter: {}/sec", config.max_throughput);
         let limiter = <Limiter>::builder(config.max_throughput.0 as f64)
             .refill(Duration::from_millis(1))
             .build();
