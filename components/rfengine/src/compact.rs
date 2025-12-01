@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(subcompaction_pool.worker.pool_size(), 1);
         let subcompaction_scheduler = subcompaction_pool.create_scheduler(
             tmp_path.to_path_buf(),
-            1024 * 1,
+            1024,
             rate_limiter,
             rlog_cache,
         );
