@@ -95,7 +95,7 @@ pub(crate) struct BgServiceWorker {
     sub_compaction_scheduler: Scheduler<SubCompactionTask>,
     compaction_batch_size: usize,
 
-    statistic: Arc<DfsStatistic>,
+    statistic: Arc<DfsMeter>,
 }
 
 impl BgServiceWorker {
@@ -113,7 +113,7 @@ impl BgServiceWorker {
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
         sub_compaction_pool: SubCompactionPool,
         compaction_batch_size: usize,
-        statistic: Arc<DfsStatistic>,
+        statistic: Arc<DfsMeter>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
@@ -513,8 +513,7 @@ impl BgServiceWorker {
                         error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
                         return Err((epoch_id, err));
                     }
-                    stat.uploaded_bytes.fetch_add(length as u64, Ordering::Relaxed);
-                    stat.request_count.fetch_add(1, Ordering::Relaxed);
+                    stat.observe_request(length as u64);
                 }
                 Ok(epoch_id)
             })
