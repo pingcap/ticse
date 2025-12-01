@@ -18,7 +18,9 @@ use crate::{codecutil::next_aligned_offset, table::ChecksumType};
 compile_error!("PackedFile builder can't be compiled on a big-endian platform.");
 
 /// Options for building a `PackedFile`.
-#[derive(Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct PackedFileBuilderOptions {
     /// The target size of data blocks. A block can be larger if a single
     /// logical partition exceeds this size. Defaults to 64 KiB.
@@ -44,6 +46,7 @@ struct CurrentLp {
     is_int_pk: bool,
     lp_key: Vec<u8>,
     table_id: i64,
+    index_id: i64,
 
     tantivy_index_data: Vec<u8>,
 
@@ -61,6 +64,7 @@ struct CurrentLp {
     versions: Vec<u64>,
     delete_marks: Vec<u8>,
     pk_count: u32,
+    live_unique_count: u64,
 
     // State for order checking (encoded form for both IntPk and CommonPk)
     last_pk_encoded: Vec<u8>,
@@ -79,6 +83,8 @@ impl CurrentLp {
         self.is_touched = false;
         self.is_int_pk = false;
         self.lp_key.clear();
+        self.table_id = 0;
+        self.index_id = 0;
         self.tantivy_index_data.clear();
         self.unique_pk_hashes.clear();
         self.pk_data.clear();
@@ -86,6 +92,7 @@ impl CurrentLp {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
+        self.live_unique_count = 0;
         self.last_pk_encoded.clear();
         self.last_version = 0;
         self.serialized_buf.clear();
@@ -153,6 +160,8 @@ pub struct PackedFileBuilder<W: Write> {
     // For tracking smallest and biggest row keys across all tables/LPs
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
+    smallest_table_index: Option<(i64, i64)>,
+    largest_table_index: Option<(i64, i64)>,
 
     // For checking order of LP keys
     last_lp_key: Vec<u8>,
@@ -195,6 +204,8 @@ impl<W: Write> PackedFileBuilder<W> {
             table_ids: HashSet::default(),
             smallest_key: Vec::new(),
             biggest_key: Vec::new(),
+            smallest_table_index: None,
+            largest_table_index: None,
             last_lp_key: Vec::new(),
             current_row_key: Vec::new(),
             this_data_block: CurrentDataBlock::default(),
@@ -204,7 +215,13 @@ impl<W: Write> PackedFileBuilder<W> {
 
     /// Starts building a new logical partition with the given key.
     /// This will automatically finalize the previous LP if one was in progress.
-    pub fn start_lp(&mut self, table_id: i64, is_int_pk: bool, lp_key: &[u8]) -> Result<()> {
+    pub fn start_lp(
+        &mut self,
+        table_id: i64,
+        index_id: i64,
+        is_int_pk: bool,
+        lp_key: &[u8],
+    ) -> Result<()> {
         if self.this_lp.is_touched {
             bail!("Must call finish_lp() before starting a new one.");
         }
@@ -223,6 +240,7 @@ impl<W: Write> PackedFileBuilder<W> {
         self.this_lp.is_int_pk = is_int_pk;
         self.this_lp.lp_key.extend_from_slice(lp_key);
         self.this_lp.table_id = table_id;
+        self.this_lp.index_id = index_id;
         self.this_lp.pk_common_offsets.push(0); // The first offset is always 0.
 
         // Track this table_id for efficient has_table() lookups
@@ -262,9 +280,19 @@ impl<W: Write> PackedFileBuilder<W> {
             }
         }
 
+        let is_new_pk =
+            self.this_lp.pk_count == 0 || pk_encoded != self.this_lp.last_pk_encoded.as_slice();
+        if is_new_pk && !is_delete {
+            self.this_lp.live_unique_count = self
+                .this_lp
+                .live_unique_count
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Too many live PKs in a single LP"))?;
+        }
+
         // Update props
-        self.props.total_keys += 1;
         self.props.total_keys_bytes += pk_encoded.len() as u32;
+        self.props.pk_total += 1;
 
         // Append PK data to the appropriate buffer
         self.this_lp.pk_data.extend_from_slice(pk_encoded);
@@ -277,9 +305,11 @@ impl<W: Write> PackedFileBuilder<W> {
         // Common metadata
         self.this_lp.versions.push(version);
         self.this_lp.delete_marks.push(is_delete as u8);
-        self.this_lp
-            .unique_pk_hashes
-            .insert(farmhash::fingerprint64(pk_encoded));
+        if is_new_pk {
+            self.this_lp
+                .unique_pk_hashes
+                .insert(farmhash::fingerprint64(pk_encoded));
+        }
 
         self.this_lp.pk_count = self
             .this_lp
@@ -381,6 +411,7 @@ impl<W: Write> PackedFileBuilder<W> {
         props.set_n_pk(lp.pk_count);
         props.set_is_int_handle(lp.is_int_pk);
         props.set_table_id(lp.table_id);
+        props.set_index_id(lp.index_id);
         let props_data = props.write_to_bytes()?;
         buf.put_u32_le(u32::try_from(props_data.len())?);
         buf.put_slice(&props_data);
@@ -455,6 +486,13 @@ impl<W: Write> PackedFileBuilder<W> {
                 self.props.largest_lp_key.extend_from_slice(lp_key);
             }
             self.props.total_lps += 1;
+            self.props.pk_live_unique = self
+                .props
+                .pk_live_unique
+                .checked_add(self.this_lp.live_unique_count)
+                .ok_or_else(|| anyhow!("Too many live PKs in PackedFile"))?;
+
+            self.update_table_index_bounds(self.this_lp.table_id, self.this_lp.index_id);
         }
 
         self.serialize_lp_entry()?;
@@ -591,6 +629,26 @@ impl<W: Write> PackedFileBuilder<W> {
         Ok(())
     }
 
+    fn update_table_index_bounds(&mut self, table_id: i64, index_id: i64) {
+        let pair = (table_id, index_id);
+        match self.smallest_table_index {
+            None => self.smallest_table_index = Some(pair),
+            Some(current) => {
+                if pair < current {
+                    self.smallest_table_index = Some(pair);
+                }
+            }
+        }
+        match self.largest_table_index {
+            None => self.largest_table_index = Some(pair),
+            Some(current) => {
+                if pair > current {
+                    self.largest_table_index = Some(pair);
+                }
+            }
+        }
+    }
+
     /// Returns the current size of the file being built.
     /// If there is a LP being built, its size is not included.
     pub fn written_size(&self) -> u64 {
@@ -649,7 +707,7 @@ impl<W: Write> PackedFileBuilder<W> {
         }
         if !self.biggest_key.is_empty() {
             self.props
-                .set_largest_key(std::mem::take(&mut self.biggest_key));
+                .set_biggest_key(std::mem::take(&mut self.biggest_key));
         }
 
         // Set table_ids for efficient has_table() lookups (sorted, deduplicated)
@@ -658,7 +716,18 @@ impl<W: Write> PackedFileBuilder<W> {
             table_ids.sort_unstable();
             self.props.set_table_ids(table_ids);
         }
-
+        if let Some((table_id, index_id)) = self.smallest_table_index {
+            let mut bound = ftspb::TableIndexId::new();
+            bound.set_table_id(table_id);
+            bound.set_index_id(index_id);
+            self.props.set_smallest_table_index(bound);
+        }
+        if let Some((table_id, index_id)) = self.largest_table_index {
+            let mut bound = ftspb::TableIndexId::new();
+            bound.set_table_id(table_id);
+            bound.set_index_id(index_id);
+            self.props.set_largest_table_index(bound);
+        }
         self.footer.prop_offset = u32::try_from(self.offset)?;
         let props_data = self.props.write_to_bytes()?;
         if !props_data.is_empty() {
@@ -707,7 +776,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        let result = builder.start_lp(1, true, b"");
+        let result = builder.start_lp(1, 0, true, b"");
         assert!(result.is_err());
         assert!(
             result
@@ -725,12 +794,12 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, true, b"lp2").unwrap();
+        builder.start_lp(1, 0, true, b"lp2").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
         builder.finish_lp().unwrap();
 
         // Try to add LP with smaller key
-        let result = builder.start_lp(1, true, b"lp1");
+        let result = builder.start_lp(1, 0, true, b"lp1");
         assert!(result.is_err());
         assert!(
             result
@@ -766,7 +835,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, true, b"lp1").unwrap(); // int PK
+        builder.start_lp(1, 0, true, b"lp1").unwrap(); // int PK
 
         let result = builder.add_pk_common(b"pk1", 100, false);
         assert!(result.is_err());
@@ -786,7 +855,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, true, b"lp1").unwrap();
+        builder.start_lp(1, 0, true, b"lp1").unwrap();
         builder.add_pk_int(2, 100, false).unwrap();
 
         // Try to add smaller PK
@@ -803,7 +872,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, true, b"lp1").unwrap();
+        builder.start_lp(1, 0, true, b"lp1").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
 
         // Try to add larger version for same PK
@@ -820,7 +889,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, false, b"lp1").unwrap(); // common PK
+        builder.start_lp(1, 0, false, b"lp1").unwrap(); // common PK
 
         let result = builder.add_pk_common(b"", 100, false);
         assert!(result.is_err());
@@ -848,7 +917,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, true, b"lp1").unwrap();
+        builder.start_lp(1, 0, true, b"lp1").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
         // Don't finish LP
 
@@ -870,11 +939,11 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, true, b"lp1").unwrap();
+        builder.start_lp(1, 0, true, b"lp1").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
 
         // Try to start another LP without finishing the first
-        let result = builder.start_lp(1, true, b"lp2");
+        let result = builder.start_lp(1, 0, true, b"lp2");
         assert!(result.is_err());
         assert!(
             result
@@ -892,7 +961,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        builder.start_lp(1, true, b"lp1").unwrap();
+        builder.start_lp(1, 0, true, b"lp1").unwrap();
         // No PKs added
         let result = builder.finish_lp();
         assert!(result.is_err());
@@ -902,5 +971,26 @@ mod tests {
                 .to_string()
                 .contains("LP must have at least one PK")
         );
+    }
+
+    #[test]
+    fn test_packed_file_pk_stats() {
+        let mut buffer = Vec::new();
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions::default(),
+        );
+
+        builder.start_lp(42, 0, true, b"lp-a").unwrap();
+        builder.add_pk_int(1, 10, false).unwrap();
+        builder.add_pk_int(1, 9, true).unwrap();
+        builder.add_pk_int(2, 8, true).unwrap();
+        builder.add_pk_int(3, 7, false).unwrap();
+        builder.set_tantivy_index(&[]).unwrap();
+        builder.finish_lp().unwrap();
+
+        let summary = builder.finish().unwrap();
+        assert_eq!(summary.props.pk_total, 4);
+        assert_eq!(summary.props.pk_live_unique, 2);
     }
 }

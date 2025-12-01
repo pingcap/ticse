@@ -177,6 +177,9 @@ impl EngineCore {
         for file in cs.get_fts_update().get_l1_add_files() {
             ids.insert(file.get_id(), FileMeta::from_fts_l1_file(file));
         }
+        for file in cs.get_fts_update().get_l2_add_files() {
+            ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
+        }
 
         let mut encryption_key = encryption_key;
         let mut prepare_type = prepare_type;
@@ -286,6 +289,9 @@ impl EngineCore {
         }
         for file in snap.get_fts_l1_files() {
             ids.insert(file.id, FileMeta::from_fts_l1_file(file));
+        }
+        for file in snap.get_fts_l2_files() {
+            ids.insert(file.id, FileMeta::from_fts_l2_file(file));
         }
     }
 
@@ -567,7 +573,8 @@ impl EngineCore {
                     }
                 }
                 FileType::FtsDedicatedFile => {
-                    unimplemented!("FTS dedicated files are not handled in prepare yet");
+                    let l2_file = cs.fts_l2_files.get(&id).unwrap().clone();
+                    new_fts_levels.insert_l2_file(l2_file);
                 }
             }
         }

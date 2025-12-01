@@ -1,13 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    convert::TryFrom,
-    io::Write,
-};
+use std::{collections::HashSet, convert::TryFrom, io::Write};
 
 use anyhow::{anyhow, bail, Result};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
@@ -32,19 +28,26 @@ use crate::{
 compile_error!("DedicatedFile builder can't be compiled on a big-endian platform.");
 
 /// Options for building a `DedicatedFile`.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct DedicatedFileBuilderOptions {
     /// Target size for Handle Blocks. Blocks may be larger if a single primary
-    /// key's data causes the block to exceed this size. Default is 1 MiB.
+    /// key's data causes the block to exceed this size. Default is 8 MiB.
     pub handle_block_size: usize,
     /// Checksum algorithm to use.
     pub checksum_type: ChecksumType,
+    /// Number of handles grouped into a single rank entry for fast doc-id
+    /// lookup. Must be greater than 0.
+    pub handle_rank_stride: u32,
 }
 
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 1024 * 1024, // 1 MiB
+            handle_block_size: 8 * 1024 * 1024, // 8 MiB
             checksum_type: ChecksumType::Crc32c,
+            handle_rank_stride: 10_000,
         }
     }
 }
@@ -113,7 +116,7 @@ impl WrittenSize for Vec<u8> {
 /// The builder checks this order and returns an error if violated.
 /// It buffers at most one Handle Block's worth of data to minimize memory
 /// usage.
-pub struct DedicatedFileBuilder<W: Write, Pk: PkType> {
+pub struct DedicatedFileBuilder<W: Write, Pk: DedPkExt> {
     writer: W,
     options: DedicatedFileBuilderOptions,
     table_id: i64,
@@ -138,17 +141,32 @@ pub struct DedicatedFileBuilder<W: Write, Pk: PkType> {
     _marker: std::marker::PhantomData<Pk>,
 }
 
-impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
+/// Summary describing the DedicatedFile produced by a builder.
+#[derive(Clone, Debug)]
+pub struct DedicatedFileBuildSummary {
+    /// Total bytes written to the underlying writer (including footer).
+    pub written_bytes: u64,
+    /// Offset of the metadata section within the file.
+    pub meta_offset: u32,
+    /// Property block generated for the dedicated file.
+    pub props: ftspb::DedFilePropBlock,
+}
+
+impl<W: Write, Pk: DedPkExt> DedicatedFileBuilder<W, Pk> {
     /// Create a new `DedicatedFileBuilder`.
     pub fn new(
         writer: W,
         options: DedicatedFileBuilderOptions,
         table_id: i64,
+        index_id: i64,
         lp_key: &[u8],
     ) -> Result<Self> {
         // Check if LP key is empty as soon as it's provided
         if lp_key.is_empty() {
             bail!("Logical partition key cannot be empty");
+        }
+        if options.handle_rank_stride == 0 {
+            bail!("handle_rank_stride must be greater than 0");
         }
 
         let mut footer = DedicatedFileFooter::new();
@@ -157,6 +175,11 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         let mut props = ftspb::DedFilePropBlock::new();
         props.set_is_int_handle(Pk::IS_INT);
         props.set_lp_key(lp_key.to_vec());
+        props.set_table_id(table_id);
+        props.set_index_id(index_id);
+
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_start_docid.push(0);
 
         Ok(Self {
             writer,
@@ -164,7 +187,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             table_id,
             offset: 0,
             footer,
-            iblock: ftspb::DedFileIBlock::new(),
+            iblock,
             pk_hashes: HashSet::new(),
             props,
             smallest_key: Vec::new(),
@@ -188,26 +211,6 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             biggest_key.clear();
             biggest_key.extend_from_slice(row_key);
         }
-    }
-
-    /// Adds an encoded primary key with the corresponding row key.
-    /// This is useful when the caller already has the encoded PK and row key.
-    pub fn add_pk_encoded(
-        &mut self,
-        pk_encoded: &[u8],
-        row_key: &[u8],
-        version: u64,
-        is_delete: bool,
-    ) -> Result<()> {
-        if pk_encoded.is_empty() {
-            bail!("PK cannot be empty.");
-        }
-
-        self.add_pk_encoded_(pk_encoded, version, is_delete)?;
-
-        Self::update_row_key_bounds(row_key, &mut self.smallest_key, &mut self.biggest_key);
-
-        Ok(())
     }
 
     /// Internal method to add an encoded PK with version and delete mark.
@@ -257,8 +260,20 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             .pk_count
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
+        self.props.pk_total = self
+            .props
+            .pk_total
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Too many PK versions in DedicatedFile"))?;
 
         let is_new_pk = block.pk_count == 1 || pk_encoded != block.last_pk_encoded.as_slice();
+        if is_new_pk && !is_delete {
+            self.props.pk_live_unique = self
+                .props
+                .pk_live_unique
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Too many live PKs in DedicatedFile"))?;
+        }
         let should_flush = is_new_pk && block.current_size >= self.options.handle_block_size;
 
         self.pk_hashes.insert(farmhash::fingerprint64(pk_encoded));
@@ -275,6 +290,39 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         }
 
         Ok(())
+    }
+
+    fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
+        let pk_encoded = IntPk::encode(pk);
+        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
+        self.current_row_key.clear();
+        append_row_key(&mut self.current_row_key, self.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+        Ok(())
+    }
+
+    fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
+        if pk.is_empty() {
+            bail!("Common PK cannot be empty.");
+        }
+        self.add_pk_encoded_(pk, version, is_delete)?;
+        self.current_row_key.clear();
+        append_common_handle_row_key(&mut self.current_row_key, self.table_id, pk)?;
+        Self::update_row_key_bounds(
+            &self.current_row_key,
+            &mut self.smallest_key,
+            &mut self.biggest_key,
+        );
+        Ok(())
+    }
+
+    #[inline]
+    pub fn add_pk(&mut self, pk: Pk::T<'_>, version: u64, is_deleted: bool) -> Result<()> {
+        Pk::add_pk(self, pk, version, is_deleted)
     }
 
     /// Serialize and write the current Handle Block.
@@ -345,12 +393,59 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // Clear current block state for the next block
         block.clear();
 
+        let pk_total = u32::try_from(self.props.pk_total).map_err(|_| {
+            anyhow!(
+                "Too many PKs in DedicatedFile (pk total {} exceeds u32::MAX)",
+                self.props.pk_total
+            )
+        })?;
+        self.iblock.hblock_start_docid.push(pk_total);
+
+        Ok(())
+    }
+
+    fn build_handle_rank(&mut self) -> Result<()> {
+        let stride = self.options.handle_rank_stride;
+        self.iblock.set_hblock_handle_rank_stride(stride);
+        self.iblock.clear_hblock_handle_rank();
+        let total_pk = usize::try_from(self.props.pk_total).map_err(|_| {
+            anyhow!(
+                "pk_total {} exceeds usize::MAX while building handle rank",
+                self.props.pk_total
+            )
+        })?;
+        if total_pk == 0 {
+            self.iblock.hblock_handle_rank.push(0);
+            return Ok(());
+        }
+
+        let stride_usize = stride as usize;
+        let docids = self.iblock.hblock_start_docid.clone();
+        let block_count = self.iblock.hblock_start_key.len();
+        debug_assert_eq!(docids.len(), block_count + 1);
+
+        let mut doc_idx = 0usize;
+        {
+            let rank = self.iblock.mut_hblock_handle_rank();
+            while doc_idx < total_pk {
+                let block_idx = docids
+                    .partition_point(|&v| (v as usize) <= doc_idx)
+                    .saturating_sub(1)
+                    .min(docids.len().saturating_sub(2));
+                rank.push(block_idx as u32);
+                doc_idx = doc_idx.saturating_add(stride_usize);
+            }
+            rank.push(block_count as u32);
+        }
         Ok(())
     }
 
     /// Complete the build process, writing all remaining buffered data,
-    /// metadata blocks, and footer. Returns the total file size.
-    pub fn finish(mut self, tantivy_files: BTreeMap<String, Vec<u8>>) -> Result<u64> {
+    /// metadata blocks, and footer. Returns the build summary.
+    pub fn finish<D: tantivy::Directory + Clone>(
+        mut self,
+        tantivy_files: &clara_fts::TrackedDirectory<D>,
+    ) -> Result<DedicatedFileBuildSummary> {
         // Check if there's at least one PK
         if self.pk_hashes.is_empty() {
             bail!("At least one primary key is required to build DedicatedFile");
@@ -359,56 +454,46 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // Flush the last Handle Block (if it has data)
         self.finish_handle_block()?;
 
-        // Add the final offset to hblock_offsets to ensure N+1 length.
-        // This represents the end of the last handle block.
+        // Add the final offset to ensure N+1 length.
         self.iblock.hblock_offsets.push(self.offset);
+        self.build_handle_rank()?;
 
         // --- Write Data Block (containing all Tantivy files) ---
-        let mut tantivy_props = ftspb::DedFileTFiles::new();
         let data_block_start_offset = self.offset;
 
         // Set data block offset in footer
         self.footer.data_block_offset = data_block_start_offset;
 
-        // Ensure files are written in fixed order for reading
-        let file_order = [
-            "json0", // meta.json
-            "json1", // .managed.json
-            "term",
-            "idx",
-            "pos",
-            "store",
-            "fast",
-            "fieldnorm",
-        ];
-        for name in file_order {
-            if let Some(data) = tantivy_files.get(name) {
-                let mut range = ftspb::DedFileTFileRange::new();
-                range.set_offset(self.offset - data_block_start_offset);
-                range.set_size(data.len() as u64);
-
-                match name {
-                    "json0" => tantivy_props.set_meta(range),
-                    "json1" => tantivy_props.set_managed(range),
-                    "term" => tantivy_props.set_term(range),
-                    "idx" => tantivy_props.set_idx(range),
-                    "pos" => tantivy_props.set_pos(range),
-                    "store" => tantivy_props.set_store(range),
-                    "fast" => tantivy_props.set_fast(range),
-                    "fieldnorm" => tantivy_props.set_fieldnorm(range),
-                    _ => bail!("match not exist file in tantivy meta files"),
-                }
-
-                self.writer.write_all(data)?;
-                self.offset += data.len() as u64;
-
-                // Align each file for mmap safety
-                let padding = [0u8; 8];
-                let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
-                self.writer.write_all(&padding[..pad_len])?;
-                self.offset += pad_len as u64;
+        let mut write_sub_file = |b: Bytes| -> Result<ftspb::DedFileTFileRange> {
+            if b.is_empty() {
+                return Ok(ftspb::DedFileTFileRange::new());
             }
-        }
+
+            let mut range = ftspb::DedFileTFileRange::new();
+            range.set_offset(self.offset - data_block_start_offset);
+            range.set_size(b.len() as u64);
+
+            self.writer.write_all(&b)?;
+            self.offset += b.len() as u64;
+
+            let padding = [0u8; 8];
+            let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
+            self.writer.write_all(&padding[..pad_len])?;
+            self.offset += pad_len as u64;
+
+            Ok(range)
+        };
+
+        let tantivy_files = super::BytesDirRO::from_directory(tantivy_files)?;
+        let mut tantivy_props = ftspb::DedFileTFiles::new();
+        tantivy_props.set_meta(write_sub_file(tantivy_files.meta_json)?);
+        tantivy_props.set_managed(write_sub_file(tantivy_files.managed_json)?);
+        tantivy_props.set_term(write_sub_file(tantivy_files.term)?);
+        tantivy_props.set_idx(write_sub_file(tantivy_files.idx)?);
+        tantivy_props.set_pos(write_sub_file(tantivy_files.pos)?);
+        tantivy_props.set_store(write_sub_file(tantivy_files.store)?);
+        tantivy_props.set_fast(write_sub_file(tantivy_files.fast)?);
+        tantivy_props.set_fieldnorm(write_sub_file(tantivy_files.fieldnorm)?);
         self.props.set_tantivy_files(tantivy_props);
 
         // --- Write metadata blocks ---
@@ -445,7 +530,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         }
         if !self.biggest_key.is_empty() {
             self.props
-                .set_largest_key(std::mem::take(&mut self.biggest_key));
+                .set_biggest_key(std::mem::take(&mut self.biggest_key));
         }
 
         self.footer.prop_offset = self.offset;
@@ -462,7 +547,11 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         let n = self.footer.marshal(&mut self.writer)?;
         self.offset += n as u64;
 
-        Ok(self.offset)
+        Ok(DedicatedFileBuildSummary {
+            written_bytes: self.offset,
+            meta_offset: self.footer.metadata_offset() as u32,
+            props: std::mem::take(&mut self.props),
+        })
     }
 
     /// Append zero padding to buffer to meet alignment requirements.
@@ -475,37 +564,37 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
     }
 }
 
-impl<W: Write> DedicatedFileBuilder<W, IntPk> {
-    /// Add an integer primary key.
-    pub fn add_pk(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
-        let pk_encoded = IntPk::encode(pk);
-        self.add_pk_encoded_(&pk_encoded, version, is_delete)?;
-        self.current_row_key.clear();
-        append_row_key(&mut self.current_row_key, self.table_id, pk)?;
-        Self::update_row_key_bounds(
-            &self.current_row_key,
-            &mut self.smallest_key,
-            &mut self.biggest_key,
-        );
-        Ok(())
+/// Extension trait that wires PK-type specific add helpers into the builder.
+pub trait DedPkExt: PkType + Sized {
+    fn add_pk<W: Write>(
+        builder: &mut DedicatedFileBuilder<W, Self>,
+        pk: Self::T<'_>,
+        version: u64,
+        is_deleted: bool,
+    ) -> Result<()>;
+}
+
+impl DedPkExt for IntPk {
+    #[inline]
+    fn add_pk<W: Write>(
+        builder: &mut DedicatedFileBuilder<W, IntPk>,
+        pk: i64,
+        version: u64,
+        is_deleted: bool,
+    ) -> Result<()> {
+        builder.add_pk_int(pk, version, is_deleted)
     }
 }
 
-impl<W: Write> DedicatedFileBuilder<W, CommonPk> {
-    /// Add a common primary key.
-    pub fn add_pk(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
-        if pk.is_empty() {
-            bail!("Common PK cannot be empty.");
-        }
-        self.add_pk_encoded_(pk, version, is_delete)?;
-        self.current_row_key.clear();
-        append_common_handle_row_key(&mut self.current_row_key, self.table_id, pk)?;
-        Self::update_row_key_bounds(
-            &self.current_row_key,
-            &mut self.smallest_key,
-            &mut self.biggest_key,
-        );
-        Ok(())
+impl DedPkExt for CommonPk {
+    #[inline]
+    fn add_pk<W: Write>(
+        builder: &mut DedicatedFileBuilder<W, CommonPk>,
+        pk: &[u8],
+        version: u64,
+        is_deleted: bool,
+    ) -> Result<()> {
+        builder.add_pk_common(pk, version, is_deleted)
     }
 }
 
@@ -514,7 +603,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::table::ChecksumType;
+    use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
@@ -522,9 +611,9 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024, // 1 MiB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
-        DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes()).unwrap()
+        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
     }
 
     /// Create a test DedicatedFileBuilder for CommonPk
@@ -533,9 +622,9 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024, // 1 MiB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
-        DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes()).unwrap()
+        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
     }
 
     // ==================== Error handling tests ====================
@@ -546,10 +635,10 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024, // 1 KB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes())?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
 
         for i in 0..1000 {
             builder.add_pk(100, 2000 - i as u64, false)?;
@@ -559,6 +648,12 @@ mod tests {
 
         // same handle should be in one handle block.
         assert_eq!(builder.iblock.hblock_start_key.len(), 1);
+        assert_eq!(builder.iblock.hblock_start_docid.len(), 2);
+        assert_eq!(builder.iblock.hblock_start_docid[0], 0);
+        assert_eq!(
+            builder.iblock.hblock_start_docid[1],
+            u32::try_from(builder.props.pk_total).unwrap()
+        );
 
         Ok(())
     }
@@ -569,10 +664,10 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024, // 1 KB
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         let mut builder: DedicatedFileBuilder<_, CommonPk> =
-            DedicatedFileBuilder::new(writer, options, 1, lp_key.as_bytes())?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
 
         for i in 0..1000 {
             builder.add_pk("common_bytes".as_bytes(), 2000 - i as u64, false)?;
@@ -582,6 +677,12 @@ mod tests {
 
         // same handle should be in one handle block.
         assert_eq!(builder.iblock.hblock_start_key.len(), 1);
+        assert_eq!(builder.iblock.hblock_start_docid.len(), 2);
+        assert_eq!(builder.iblock.hblock_start_docid[0], 0);
+        assert_eq!(
+            builder.iblock.hblock_start_docid[1],
+            u32::try_from(builder.props.pk_total).unwrap()
+        );
 
         Ok(())
     }
@@ -673,8 +774,9 @@ mod tests {
         let builder = create_int_builder();
 
         // Trying to finish build without adding any PKs should fail
-        let tantivy_files = BTreeMap::new();
-        let result = builder.finish(tantivy_files);
+        let result = builder.finish(&clara_fts::TrackedDirectory::wrap(
+            tantivy::directory::RamDirectory::default(),
+        ));
         assert!(result.is_err());
         assert!(
             result
@@ -692,10 +794,10 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions {
             handle_block_size: 1024 * 1024,
-            checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         };
         let res: Result<DedicatedFileBuilder<_, IntPk>> =
-            DedicatedFileBuilder::new(writer, options, 1, lp_key);
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key);
         assert!(res.is_err());
 
         if let Err(err) = res {
@@ -704,5 +806,24 @@ mod tests {
                     .contains("Logical partition key cannot be empty")
             );
         }
+    }
+
+    #[test]
+    fn test_dedicated_file_pk_stats() -> Result<()> {
+        let lp_key = b"lp";
+        let writer = Vec::new();
+        let options = DedicatedFileBuilderOptions::default();
+        let mut builder: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key)?;
+
+        builder.add_pk(1, 10, false)?;
+        builder.add_pk(1, 9, true)?;
+        builder.add_pk(2, 8, true)?;
+        builder.add_pk(3, 7, false)?;
+
+        let summary = builder.finish(&dummy_tantivy_dir())?;
+        assert_eq!(summary.props.pk_total, 4);
+        assert_eq!(summary.props.pk_live_unique, 2);
+        Ok(())
     }
 }

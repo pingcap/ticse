@@ -41,7 +41,7 @@ crc32c = { workspace = true }
 crc32fast = "1.4.0"
 crossbeam = "0.8"
 crossbeam-queue = "0.3.12"
-dashmap = "6.1"
+dashmap = "4.0"
 dyn-clone = "1.0"
 engine_panic = { path = "../engine_panic" }
 engine_rocks = { workspace = true }
@@ -71,6 +71,7 @@ maybe-async = { workspace = true }
 memmap2 = "0.9"
 nix = "0.24"
 num_cpus = "1"
+ordered-float = "5.0.0"
 papaya = "0.2"
 parking_lot = "0.12"
 prometheus = { version = "0.13", features = ["nightly"] }

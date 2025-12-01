@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::io::Cursor;
+use std::{collections::HashSet, io::Cursor};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -13,7 +13,8 @@ use super::{lp_key, merge_fts_l0_l1, PackedFileMergeOpt};
 use crate::{
     ia::manager::tests::IaFileTester,
     table::fts::{
-        iter::{IntPk, OrderedPkIterator, PkReader},
+        dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
+        iter::{IntPk, OrderedPkIterator, PkReader, PkType},
         packed_file::{EPackedFileLp, PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
     },
 };
@@ -53,6 +54,19 @@ fn build_tantivy_index(docs: &[&str]) -> Result<Vec<u8>> {
     writer.finalize()
 }
 
+fn merge_opt() -> PackedFileMergeOpt {
+    PackedFileMergeOpt {
+        max_pack_file_size: 96 * 1024 * 1024,
+        min_l2_lp_size: 64 * 1024 * 1024,
+        pack_opt: PackedFileBuilderOptions::default(),
+        ded_opt: DedicatedFileBuilderOptions::default(),
+    }
+}
+
+fn tracked(pairs: &[(i64, i64)]) -> HashSet<(i64, i64)> {
+    pairs.iter().copied().collect()
+}
+
 fn index_doc_count(index_bytes: &Bytes) -> Result<u32> {
     let directory = MergedFileAsDirectory::from_bytes(index_bytes.clone())?;
     let index = tantivy::Index::open(directory)?;
@@ -72,8 +86,11 @@ fn search_doc_ids(index_bytes: &Bytes, term: &str) -> Result<Vec<u32>> {
 
 #[tokio::test]
 async fn merge_empty_sources() -> Result<()> {
-    let outputs = merge_fts_l0_l1(&[], PackedFileMergeOpt::default(), 0).await?;
-    assert!(outputs.is_empty());
+    let existing = HashSet::new();
+    let tracked = HashSet::new();
+    let outputs = merge_fts_l0_l1(&[], merge_opt(), 0, &existing, &tracked).await?;
+    assert!(outputs.l1_files.is_empty());
+    assert!(outputs.l2_files.is_empty());
     Ok(())
 }
 
@@ -82,13 +99,13 @@ async fn merge_single_source() -> Result<()> {
     let lp1 = lp_key(10, 1);
     let lp2 = lp_key(10, 2);
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(10, true, &lp1)?;
+        builder.start_lp(10, 1, true, &lp1)?;
         builder.add_pk_int(10, 100, false)?;
         let index = build_tantivy_index(&["doc10"])?;
         builder.set_tantivy_index(&index)?;
         builder.finish_lp()?;
 
-        builder.start_lp(10, true, &lp2)?;
+        builder.start_lp(10, 2, true, &lp2)?;
         builder.add_pk_int(20, 200, false)?;
         let index = build_tantivy_index(&["doc20"])?;
         builder.set_tantivy_index(&index)?;
@@ -97,13 +114,16 @@ async fn merge_single_source() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file], PackedFileMergeOpt::default(), 0).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(10, 1), (10, 2)]);
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, summary) = &outputs[0];
+    let super::L1FileOutput { data, summary } = &outputs.l1_files[0];
     assert_eq!(summary.props.get_total_lps(), 2);
 
-    let (_out_guard, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let (_out_guard, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let mut iter = merged.lp_iter()?;
 
     let lp = iter.next_lp().await?.unwrap();
@@ -131,6 +151,90 @@ async fn merge_single_source() -> Result<()> {
 }
 
 #[tokio::test]
+async fn merge_skips_untracked_indexes() -> Result<()> {
+    let lp1 = lp_key(20, 1);
+    let lp2 = lp_key(20, 2);
+    let (_guard, file) = build_packed_file(|builder| {
+        builder.start_lp(20, 1, true, &lp1)?;
+        builder.add_pk_int(10, 100, false)?;
+        let index = build_tantivy_index(&["keep"])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+
+        builder.start_lp(20, 2, true, &lp2)?;
+        builder.add_pk_int(20, 200, false)?;
+        let index = build_tantivy_index(&["drop"])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+        Ok(())
+    })
+    .await?;
+
+    let existing = HashSet::new();
+    let tracked = tracked(&[(20, 1)]);
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let mut iter = merged.lp_iter()?;
+    let lp = iter.next_lp().await?.unwrap();
+    let lp = lp.as_int_lp().unwrap();
+    assert_eq!(lp.props().get_index_id(), 1);
+    assert!(iter.next_lp().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_skips_untracked_even_if_large() -> Result<()> {
+    let lp = lp_key(21, 1);
+    let (_guard, file) = build_packed_file(|builder| {
+        builder.start_lp(21, 1, true, &lp)?;
+        builder.add_pk_int(1, 100, false)?;
+        builder.add_pk_int(2, 90, false)?;
+        builder.add_pk_int(3, 80, false)?;
+        let index = build_tantivy_index(&["x", "y", "z"])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+        Ok(())
+    })
+    .await?;
+
+    let existing = HashSet::new();
+    let tracked = HashSet::new();
+    let mut opt = merge_opt();
+    opt.min_l2_lp_size = 0; // Would normally force L2 promotion.
+    let outputs = merge_fts_l0_l1(&[file], opt, 0, &existing, &tracked).await?;
+    assert!(outputs.l1_files.is_empty());
+    assert!(outputs.l2_files.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_skips_untracked_even_if_existing_l2() -> Result<()> {
+    let lp = lp_key(22, 1);
+    let (_guard, file) = build_packed_file(|builder| {
+        builder.start_lp(22, 1, true, &lp)?;
+        builder.add_pk_int(1, 100, false)?;
+        builder.add_pk_int(2, 90, false)?;
+        let index = build_tantivy_index(&["doc"])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+        Ok(())
+    })
+    .await?;
+
+    let mut existing = HashSet::new();
+    existing.insert(lp.to_vec());
+    let tracked = HashSet::new();
+
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    assert!(outputs.l1_files.is_empty());
+    assert!(outputs.l2_files.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     let lp1 = lp_key(1, 1);
     let lp2 = lp_key(1, 2);
@@ -138,13 +242,13 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     let lp4 = lp_key(2, 1);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp1)?;
+        builder.start_lp(1, 1, true, &lp1)?;
         builder.add_pk_int(11, 100, false)?;
         let index = build_tantivy_index(&["lp1doc"])?;
         builder.set_tantivy_index(&index)?;
         builder.finish_lp()?;
 
-        builder.start_lp(1, true, &lp3)?;
+        builder.start_lp(1, 3, true, &lp3)?;
         builder.add_pk_int(33, 300, false)?;
         let index = build_tantivy_index(&["lp3doc"])?;
         builder.set_tantivy_index(&index)?;
@@ -154,13 +258,13 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp2)?;
+        builder.start_lp(1, 2, true, &lp2)?;
         builder.add_pk_int(22, 200, false)?;
         let index = build_tantivy_index(&["lp2doc"])?;
         builder.set_tantivy_index(&index)?;
         builder.finish_lp()?;
 
-        builder.start_lp(2, true, &lp4)?;
+        builder.start_lp(2, 1, true, &lp4)?;
         builder.add_pk_int(44, 400, false)?;
         let index = build_tantivy_index(&["lp4doc"])?;
         builder.set_tantivy_index(&index)?;
@@ -169,13 +273,16 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file1, file2], PackedFileMergeOpt::default(), 0).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(1, 1), (1, 2), (1, 3), (2, 1)]);
+    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, summary) = &outputs[0];
+    let super::L1FileOutput { data, summary } = &outputs.l1_files[0];
     assert_eq!(summary.props.get_total_lps(), 4);
 
-    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let mut iter = merged.lp_iter()?;
 
     let expected = [
@@ -203,7 +310,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
     let lp = lp_key(1, 99);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp)?;
+        builder.start_lp(1, 99, true, &lp)?;
         builder.add_pk_int(10, 300, false)?;
         builder.add_pk_int(10, 100, true)?;
         builder.add_pk_int(30, 200, false)?;
@@ -215,7 +322,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(1, true, &lp)?;
+        builder.start_lp(1, 99, true, &lp)?;
         builder.add_pk_int(10, 250, false)?;
         builder.add_pk_int(20, 220, false)?;
         let index = build_tantivy_index(&["pk10v250", "pk20v220"])?;
@@ -225,11 +332,14 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file1, file2], PackedFileMergeOpt::default(), 0).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(1, 99)]);
+    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, _props) = &outputs[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let lp = merged.get_logical_partition(&lp).await?.unwrap();
 
     let lp = lp.as_int_lp().unwrap();
@@ -281,7 +391,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
     let lp = lp_key(3, 1);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 1, true, &lp)?;
         builder.add_pk_int(10, 300, false)?;
         builder.add_pk_int(10, 150, true)?;
         let index = build_tantivy_index(&["pk10v300", "pk10deleted"])?;
@@ -292,7 +402,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 1, true, &lp)?;
         builder.add_pk_int(20, 220, false)?;
         let index = build_tantivy_index(&["pk20v220"])?;
         builder.set_tantivy_index(&index)?;
@@ -301,11 +411,14 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file1, file2], PackedFileMergeOpt::default(), 200).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(3, 1)]);
+    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 200, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, _props) = &outputs[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let lp = merged.get_logical_partition(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -337,7 +450,7 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 2);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 2, true, &lp)?;
         builder.add_pk_int(10, 100, false)?;
         builder.add_pk_int(10, 95, false)?;
         builder.add_pk_int(10, 80, false)?;
@@ -355,11 +468,14 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file], PackedFileMergeOpt::default(), 85).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(3, 2)]);
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 85, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, _props) = &outputs[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let lp = merged.get_logical_partition(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -402,7 +518,7 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 3);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(3, true, &lp)?;
+        builder.start_lp(3, 3, true, &lp)?;
         builder.add_pk_int(10, 100, false)?;
         builder.add_pk_int(10, 95, false)?;
         builder.add_pk_int(10, 80, true)?;
@@ -427,11 +543,14 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file], PackedFileMergeOpt::default(), 85).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(3, 3)]);
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 85, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, _props) = &outputs[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let lp = merged.get_logical_partition(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -473,7 +592,7 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
     let lp = lp_key(4, 1);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(4, true, &lp)?;
+        builder.start_lp(4, 1, true, &lp)?;
         builder.add_pk_int(100, 500, false)?;
         builder.add_pk_int(100, 100, true)?;
         let index = build_tantivy_index(&["alive", "tombstone"])?;
@@ -483,11 +602,14 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file], PackedFileMergeOpt::default(), 200).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(4, 1)]);
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 200, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, _props) = &outputs[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let lp = merged.get_logical_partition(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -512,7 +634,7 @@ async fn merge_single_lp_all_filtered_by_safe_ts() -> Result<()> {
     let lp = lp_key(4, 2);
 
     let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(4, true, &lp)?;
+        builder.start_lp(4, 2, true, &lp)?;
         builder.add_pk_int(200, 150, true)?;
         let index = build_tantivy_index(&["only_tombstone"])?;
         builder.set_tantivy_index(&index)?;
@@ -521,8 +643,77 @@ async fn merge_single_lp_all_filtered_by_safe_ts() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file], PackedFileMergeOpt::default(), 200).await?;
-    assert!(outputs.is_empty());
+    let existing = HashSet::new();
+    let tracked = tracked(&[(4, 2)]);
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 200, &existing, &tracked).await?;
+    assert!(outputs.l1_files.is_empty());
+    assert!(outputs.l2_files.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_promotes_large_lp_to_l2() -> Result<()> {
+    let lp = lp_key(6, 1);
+    let (_guard, file) = build_packed_file(|builder| {
+        builder.start_lp(6, 1, true, &lp)?;
+        builder.add_pk_int(1, 100, false)?;
+        builder.add_pk_int(2, 90, false)?;
+        let index = build_tantivy_index(&["doc1", "doc2"])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+        Ok(())
+    })
+    .await?;
+
+    let mut opt = merge_opt();
+    opt.min_l2_lp_size = 0; // Force promotion for any LP.
+    let existing = HashSet::new();
+    let tracked = tracked(&[(6, 1)]);
+    let outputs = merge_fts_l0_l1(&[file], opt, 0, &existing, &tracked).await?;
+
+    assert!(outputs.l1_files.is_empty());
+    assert_eq!(outputs.l2_files.len(), 1);
+
+    let l2 = &outputs.l2_files[0];
+    assert_eq!(l2.lp_key.as_ref(), lp.as_slice());
+    assert_eq!(l2.summary.props.get_lp_key(), lp.to_vec());
+
+    let (_tester, dedicated) = DedicatedFile::from_buffer(l2.data.as_ref()).await?;
+    match dedicated {
+        EDedicatedFile::Int(file) => {
+            assert_eq!(file.props().get_lp_key(), lp.to_vec());
+            assert_eq!(file.props().get_is_int_handle(), true);
+        }
+        _ => panic!("expected Int dedicated file"),
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_routes_existing_l2_lp_to_dedicated() -> Result<()> {
+    let lp = lp_key(6, 2);
+    let (_guard, file) = build_packed_file(|builder| {
+        builder.start_lp(6, 2, true, &lp)?;
+        builder.add_pk_int(10, 50, false)?;
+        builder.add_pk_int(20, 40, false)?;
+        let index = build_tantivy_index(&["doc10", "doc20"])?;
+        builder.set_tantivy_index(&index)?;
+        builder.finish_lp()?;
+        Ok(())
+    })
+    .await?;
+
+    let mut existing = HashSet::new();
+    existing.insert(lp.to_vec());
+
+    let tracked = tracked(&[(6, 2)]);
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    assert!(outputs.l1_files.is_empty());
+    assert_eq!(outputs.l2_files.len(), 1);
+
+    let l2 = &outputs.l2_files[0];
+    assert_eq!(l2.lp_key.as_ref(), lp.as_slice());
     Ok(())
 }
 
@@ -531,7 +722,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
     let lp = lp_key(2, 3);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(2, false, &lp)?;
+        builder.start_lp(2, 3, false, &lp)?;
         builder.add_pk_common(b"alpha", 300, false)?;
         builder.add_pk_common(b"delta", 100, true)?;
         let index = build_tantivy_index(&["alpha", "delta"])?;
@@ -542,7 +733,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(2, false, &lp)?;
+        builder.start_lp(2, 3, false, &lp)?;
         builder.add_pk_common(b"alpha", 250, false)?;
         builder.add_pk_common(b"beta", 200, false)?;
         let index = build_tantivy_index(&["alpha2", "beta"])?;
@@ -552,11 +743,14 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
     })
     .await?;
 
-    let outputs = merge_fts_l0_l1(&[file1, file2], PackedFileMergeOpt::default(), 0).await?;
-    assert_eq!(outputs.len(), 1);
+    let existing = HashSet::new();
+    let tracked = tracked(&[(2, 3)]);
+    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
+    assert_eq!(outputs.l1_files.len(), 1);
+    assert!(outputs.l2_files.is_empty());
 
-    let (bytes, _props) = &outputs[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
     let lp = merged.get_logical_partition(&lp).await?.unwrap();
 
     let lp = lp.as_common_lp().unwrap();
@@ -591,7 +785,7 @@ async fn merge_splits_when_size_limit_reached() -> Result<()> {
     let lp_keys: Vec<_> = (0..4).map(|i| lp_key(5, i)).collect();
     let (_guard, file) = build_packed_file(|builder| {
         for (i, lp) in lp_keys.iter().enumerate() {
-            builder.start_lp(5, true, lp)?;
+            builder.start_lp(5, i as i64, true, lp)?;
             builder.add_pk_int(i as i64, (i as u64) + 1, false)?;
             let index = build_tantivy_index(&["payload"])?;
             builder.set_tantivy_index(&index)?;
@@ -601,20 +795,24 @@ async fn merge_splits_when_size_limit_reached() -> Result<()> {
     })
     .await?;
 
+    let existing = HashSet::new();
+    let tracked = tracked(&[(5, 0), (5, 1), (5, 2), (5, 3)]);
     let outputs = merge_fts_l0_l1(
         &[file],
         PackedFileMergeOpt {
-            max_packed_file_size: 0, // force rotation after every LP
-            build_opt: PackedFileBuilderOptions::default(),
+            max_pack_file_size: 0,
+            ..merge_opt()
         },
         0,
+        &existing,
+        &tracked,
     )
     .await?;
-    assert_eq!(outputs.len(), lp_keys.len());
+    assert_eq!(outputs.l1_files.len(), lp_keys.len());
 
     let mut seen = 0;
-    for (bytes, _props) in &outputs {
-        let (_guard_out, file) = PackedFile::from_buffer(bytes.as_ref()).await?;
+    for super::L1FileOutput { data, .. } in &outputs.l1_files {
+        let (_guard_out, file) = PackedFile::from_buffer(data.as_ref()).await?;
         let mut iter = file.lp_iter()?;
         if let Some(lp_entry) = iter.next_lp().await? {
             seen += 1;
@@ -636,7 +834,7 @@ async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
     let lp = lp_key(8, 8);
 
     let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(8, true, &lp)?;
+        builder.start_lp(8, 8, true, &lp)?;
         builder.add_pk_int(1, 100, false)?;
         let index = build_tantivy_index(&["int"])?;
         builder.set_tantivy_index(&index)?;
@@ -646,7 +844,7 @@ async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
     .await?;
 
     let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(8, false, &lp)?;
+        builder.start_lp(8, 8, false, &lp)?;
         builder.add_pk_common(b"c", 90, false)?;
         let index = build_tantivy_index(&["common"])?;
         builder.set_tantivy_index(&index)?;
@@ -655,7 +853,9 @@ async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
     })
     .await?;
 
-    let err = merge_fts_l0_l1(&[file1, file2], PackedFileMergeOpt::default(), 0)
+    let existing = HashSet::new();
+    let tracked = tracked(&[(8, 8)]);
+    let err = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked)
         .await
         .unwrap_err();
     assert!(

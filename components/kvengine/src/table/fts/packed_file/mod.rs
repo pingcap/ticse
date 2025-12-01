@@ -494,22 +494,15 @@ impl<Info> PackedFile<Info> {
     ///
     /// If a data block is returned, you should further check whether the data
     /// block contains the given logical partition key by yourself.
+    #[inline]
     fn find_data_block_index(
         &self,
         index_block: &ftspb::PackedFileIndexBlock,
         lp_key: &[u8],
     ) -> Option<usize> {
-        let n = index_block.data_block_start_keys.len();
-        let pos = crate::table::search(n, |i| {
-            index_block.data_block_start_keys[i].as_slice() > lp_key
-        });
-        // Now: [..pos), start_key <= lp_key
-        //      [pos..): start_key > lp_key
-        // So pos-1 is what we want.
-        if pos == 0 {
-            return None;
-        }
-        Some(pos - 1)
+        let start_keys = index_block.get_data_block_start_keys();
+        let pos = start_keys.partition_point(|key| key.as_slice() <= lp_key);
+        if pos == 0 { None } else { Some(pos - 1) }
     }
 }
 
@@ -662,8 +655,8 @@ impl<Pk: PkType> Clone for PackedFileLp<Pk> {
 }
 
 struct PackedFileLpCore<Pk: PkType> {
-    _entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
-                         * fields' lifetime is valid */
+    entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
+                        * fields' lifetime is valid */
 
     #[allow(unused)]
     source_guard: FileMmapGuard,
@@ -738,6 +731,14 @@ impl EPackedFileLp {
         match self {
             EPackedFileLp::Int(lp) => lp.tantivy_index_data(),
             EPackedFileLp::Common(lp) => lp.tantivy_index_data(),
+        }
+    }
+
+    /// Returns the serialized size of this LogicalPartition entry in bytes.
+    pub fn serialized_size(&self) -> usize {
+        match self {
+            EPackedFileLp::Int(lp) => lp.serialized_size(),
+            EPackedFileLp::Common(lp) => lp.serialized_size(),
         }
     }
 
@@ -843,7 +844,7 @@ impl EPackedFileLp {
         if is_pk_int {
             Ok(EPackedFileLp::Int(PackedFileLp::<IntPk>(Arc::new(
                 PackedFileLpCore {
-                    _entry_data: entry_data,
+                    entry_data,
                     source_guard,
                     lp_key,
                     props,
@@ -862,7 +863,7 @@ impl EPackedFileLp {
         } else {
             Ok(EPackedFileLp::Common(PackedFileLp::<CommonPk>(Arc::new(
                 PackedFileLpCore {
-                    _entry_data: entry_data,
+                    entry_data,
                     source_guard,
                     lp_key,
                     props,
@@ -901,26 +902,56 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         &self.0.props
     }
 
+    /// Returns the serialized size of this LogicalPartition entry in bytes.
+    #[inline]
+    pub fn serialized_size(&self) -> usize {
+        self.0.entry_data.len()
+    }
+
     /// Returns the version at the given primary key index.
     #[inline]
-    pub fn version_at(&self, i: usize) -> u64 {
+    pub fn version_at(&self, doc_id: usize) -> u64 {
         // This is safe, because we copy the reference into a value
-        self.0.unsafe_versions[i]
+        self.0.unsafe_versions[doc_id]
     }
 
     /// Returns the delete mark at the given primary key index.
     #[inline]
-    pub fn delete_mark_at(&self, i: usize) -> u8 {
+    pub fn is_deleted_at(&self, doc_id: usize) -> u8 {
         // This is safe, because we copy the reference into a value
-        self.0.unsafe_delete_marks[i]
+        self.0.unsafe_delete_marks[doc_id]
     }
 
-    pub fn get_handle_by_idx(&self, idx: usize) -> &[u8] {
-        if self.props().is_int_handle {
-            return &self.0.pk_data[idx * 8 .. idx * 8 + 8];
-        }
-        let start_offset = self.0.unsafe_pk_common_offsets[idx] as usize;
-        let end_offset = self.0.unsafe_pk_common_offsets[idx+1] as usize;
-        return &self.0.pk_data[start_offset .. end_offset];
+    /// Returns the encoded primary key bytes at the given index.
+    #[inline]
+    #[allow(private_bounds)]
+    pub fn encoded_pk_at(&self, doc_id: usize) -> Bytes
+    where
+        Self: EncodedPkAtInternal,
+    {
+        self.encoded_pk_at_internal(doc_id)
+    }
+}
+
+trait EncodedPkAtInternal {
+    fn encoded_pk_at_internal(&self, doc_id: usize) -> Bytes;
+}
+
+impl EncodedPkAtInternal for PackedFileLp<IntPk> {
+    #[inline]
+    fn encoded_pk_at_internal(&self, doc_id: usize) -> Bytes {
+        let start_offset = doc_id * 8; // Each encoded i64 is exactly 8 bytes
+        let end_offset = start_offset + 8;
+        self.0.pk_data.slice(start_offset..end_offset)
+    }
+}
+
+impl EncodedPkAtInternal for PackedFileLp<CommonPk> {
+    #[inline]
+    fn encoded_pk_at_internal(&self, doc_id: usize) -> Bytes {
+        let offsets = self.0.unsafe_pk_common_offsets;
+        let start_offset = offsets[doc_id] as usize;
+        let end_offset = offsets[doc_id + 1] as usize;
+        self.0.pk_data.slice(start_offset..end_offset)
     }
 }

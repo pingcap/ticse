@@ -451,7 +451,6 @@ impl CloudHelper {
                     start.saturating_elapsed_secs()
                 );
                 let reader = CloudColumnarReaders::new(
-                    self.runtime.handle().clone(),
                     snap,
                     tables,
                     columns.to_vec(),
@@ -460,7 +459,6 @@ impl CloudHelper {
                     fts_query_info,
                     self.ia_ctx.clone(),
                     start_ts,
-                    self.read_concurrency,
                 );
                 let elapsed = start.saturating_elapsed_secs();
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);

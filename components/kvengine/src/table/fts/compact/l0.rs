@@ -185,15 +185,17 @@ pub async fn columnar_l0_to_fts_l0(
 
     // The builder is fine to build empty files but we should never inject those
     // into levels. It will break overlap checks in other compactions.
-    if summary.props.total_keys == 0 {
+    if summary.props.pk_total == 0 {
         return Ok(None);
     }
-    if summary.props.smallest_key.is_empty() || summary.props.largest_key.is_empty() {
+    if summary.props.smallest_key.is_empty() || summary.props.biggest_key.is_empty() {
         bail!("Unexpected empty smallest/largest row key in the props");
     }
     if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
         bail!("Unexpected empty smallest/largest LP key in the props");
     }
+
+    // TODO (wenxuan): Split if too large
 
     Ok(Some((Bytes::from(target_buffer), summary)))
 }
@@ -291,10 +293,11 @@ async fn columnar_l0_to_fts_l0_for_table(
 
     // Now all data is consumed, let's build by logical partition.
     for (indexer_i, mut indexer) in indexers.into_iter().enumerate() {
-        let lp_key = super::lp_key(table_id, ordered_indexes[indexer_i].inner.index_id);
+        let index_id = ordered_indexes[indexer_i].inner.index_id;
+        let lp_key = super::lp_key(table_id, index_id);
         let index_data = indexer.finalize()?;
 
-        builder.start_lp(table_id, !schema.is_common_handle(), &lp_key)?;
+        builder.start_lp(table_id, index_id, !schema.is_common_handle(), &lp_key)?;
         builder.set_tantivy_index(&index_data)?;
 
         if schema.is_common_handle() {

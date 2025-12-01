@@ -374,6 +374,9 @@ impl Shard {
             for l1_file in snap.get_fts_l1_files() {
                 ids.insert(l1_file.id, FileMeta::from_fts_l1_file(l1_file));
             }
+            for l2_file in snap.get_fts_l2_files() {
+                ids.insert(l2_file.id, FileMeta::from_fts_l2_file(l2_file));
+            }
         }
         ids
     }
@@ -864,6 +867,7 @@ impl Shard {
         files.extend(data.get_txn_chunks());
         files.extend(data.get_all_col_files());
         files.extend(data.get_all_vec_idx_files());
+        files.extend(data.get_all_fts_files());
         files.extend(self.get_schema_file().map(|f| f.get_file_id()));
         files
     }
@@ -898,8 +902,13 @@ impl Shard {
         data.get_all_vec_idx_files()
     }
 
+    pub fn get_all_fts_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_fts_files()
+    }
+
     #[cfg(feature = "testexport")]
-    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 2] {
+    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 3] {
         let data = self.get_data();
         data.fts_levels.get_all_file_ids()
     }
@@ -1464,6 +1473,8 @@ impl Shard {
         self.get_fts_add_index_priority(data)
             .or_else(|| self.get_fts_incremental_update_priority(data))
             .or_else(|| self.get_fts_l0_compact_priority(data))
+            .or_else(|| self.get_fts_l2_compact_priority(data))
+            .or_else(|| self.get_fts_cleanup_priority(data))
     }
 
     fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -1540,7 +1551,6 @@ impl Shard {
         // indexing
         let l0_watermark = data.fts_levels.l0_snap_version;
         let mut col_file_ids = vec![];
-        let mut total_size = 0;
 
         // Filter columnar L0 files >= current snap_version
         // Columnar l0 files are sorted by version descendingly, so we can stop once
@@ -1549,7 +1559,6 @@ impl Shard {
             if let Some(l0_version) = col_file.get_snap_version().map(|ver| ver.into_inner()) {
                 if l0_version > l0_watermark {
                     col_file_ids.push(col_file.id());
-                    total_size += col_file.size();
                 } else {
                     break;
                 }
@@ -1563,7 +1572,6 @@ impl Shard {
 
         Some(CompactionPriority::FtsCreateL0 {
             col_file_ids,
-            total_size,
             active_tracked_indexes: new_active_indexes,
             snap_version: max_columnar_l0_version,
         })
@@ -1581,6 +1589,98 @@ impl Shard {
             return None;
         }
         Some(CompactionPriority::FtsCompactL0)
+    }
+
+    /// Expose for test only.
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_l2_compact_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_l2_compact_priority(&data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_incremental_update_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_incremental_update_priority(&data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_add_index_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_add_index_priority(&data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_cleanup_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_cleanup_priority(&data)
+    }
+
+    fn get_fts_l2_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let l2 = data.fts_levels.l2();
+        if l2.is_empty() {
+            return None;
+        }
+
+        let opts = &self.opt.fts_build_options;
+        if opts.l2_max_files_per_lp == 0 {
+            return None;
+        }
+
+        let tracked_indexes: HashSet<(i64, i64)> = data
+            .fts_levels
+            .iter_tracked_indexes()
+            .flat_map(|(table_id, indexes)| {
+                indexes.iter().map(move |index_id| (*table_id, *index_id))
+            })
+            .collect();
+        if tracked_indexes.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(Vec<u8>, Vec<u64>)> = None;
+
+        for (lp_key, files) in l2 {
+            let candidates: Vec<crate::table::fts::LogMergeCandidate> = files
+                .iter()
+                .filter(|f| {
+                    tracked_indexes.contains(&(f.props().get_table_id(), f.props().get_index_id()))
+                })
+                .map(|f| crate::table::fts::LogMergeCandidate {
+                    id: f.id(),
+                    pk_total: f.props().get_pk_total(),
+                    size: f.file().size(),
+                })
+                .collect();
+
+            if candidates.len() < opts.l2_min_merge_files {
+                continue;
+            }
+
+            if let Some(file_ids) = crate::table::fts::pick_l2_merge_files(&candidates, opts) {
+                let replace = match &best {
+                    None => true,
+                    Some((_, prev_ids)) => file_ids.len() > prev_ids.len(),
+                };
+                if replace {
+                    best = Some((lp_key.clone(), file_ids));
+                }
+            }
+        }
+
+        best.map(|(lp_key, file_ids)| CompactionPriority::FtsCompactL2 { lp_key, file_ids })
+    }
+
+    fn get_fts_cleanup_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let (l1_file_ids, l2_file_ids) = data.fts_levels.collect_cleanup_candidates();
+        if l1_file_ids.is_empty() && l2_file_ids.is_empty() {
+            None
+        } else {
+            Some(CompactionPriority::FtsCleanup {
+                l1_file_ids,
+                l2_file_ids,
+            })
+        }
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -2406,6 +2506,20 @@ impl ShardDataCore {
         vec_idx_file_ids
     }
 
+    pub(crate) fn get_all_fts_files(&self) -> Vec<u64> {
+        let mut fts_file_ids = vec![];
+        for fts_l0_file in self.fts_levels.l0() {
+            fts_file_ids.push(fts_l0_file.id());
+        }
+        for fts_l1_file in self.fts_levels.l1() {
+            fts_file_ids.push(fts_l1_file.id());
+        }
+        for fts_l2_file in self.fts_levels.l2().values() {
+            fts_file_ids.extend(fts_l2_file.iter().map(|file| file.id()));
+        }
+        fts_file_ids
+    }
+
     #[inline]
     pub(crate) fn has_txn_file_locks(&self) -> bool {
         !self.lock_txn_files.is_empty()
@@ -2641,6 +2755,33 @@ impl ShardDataCore {
                 if !shard_bound.contains_bound(col_file.data_bound()) {
                     return true;
                 }
+            }
+        }
+        if self.has_over_bound_fts_data() {
+            return true;
+        }
+
+        false
+    }
+
+    fn has_over_bound_fts_data(&self) -> bool {
+        let shard_bound = self.data_bound();
+        for fts_l0_file in self.fts_levels.l0() {
+            if !shard_bound.contains_bound(fts_l0_file.data_bound()) {
+                return true;
+            }
+        }
+        for fts_l1_file in self.fts_levels.l1() {
+            if !shard_bound.contains_bound(fts_l1_file.data_bound()) {
+                return true;
+            }
+        }
+        for fts_l2_file in self.fts_levels.l2().values() {
+            if fts_l2_file
+                .iter()
+                .any(|file| !shard_bound.contains_bound(file.data_bound()))
+            {
+                return true;
             }
         }
         false

@@ -12,10 +12,10 @@ use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
+use self::bytes_directory::BytesDirRO;
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
-    ia::ia_file::IaFile,
     table::{
         file::{File, TtlCache},
         fts::{HBlockCache, HBlockCacheKey},
@@ -27,11 +27,11 @@ mod builder;
 mod bytes_directory;
 mod iter;
 
-#[cfg(test)]
-mod test;
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
+pub mod test;
 
 pub use builder::*;
-pub use bytes_directory::*;
 pub use iter::*;
 
 /// Magic number for FTS DedicatedFile format
@@ -204,9 +204,19 @@ impl DedicatedFileFooter {
 }
 
 /// Enum wrapper for DedicatedFile that determines PK type at runtime.
+#[derive(Debug)]
 pub enum EDedicatedFile<Info> {
     Int(DedicatedFile<Info, IntPk>),
     Common(DedicatedFile<Info, CommonPk>),
+}
+
+impl<Info: Clone> Clone for EDedicatedFile<Info> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Int(file) => Self::Int(file.clone()),
+            Self::Common(file) => Self::Common(file.clone()),
+        }
+    }
 }
 
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
@@ -222,7 +232,7 @@ impl<Info, Pk> Clone for DedicatedFile<Info, Pk> {
 
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Info, Pk> {
-    file: Arc<IaFile>,
+    file: Arc<dyn File>,
 
     iblock: TtlCache<ftspb::DedFileIBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
@@ -242,7 +252,7 @@ struct DedicatedFileCore<Info, Pk> {
 // Static helper methods on DedicatedFile<(), ()>
 impl DedicatedFile<(), ()> {
     /// Load the footer from the packed file.
-    fn load_footer(file: &IaFile) -> Result<DedicatedFileFooter> {
+    fn load_footer(file: &dyn File) -> Result<DedicatedFileFooter> {
         let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
         let footer = DedicatedFileFooter::unmarshal(footer_data.as_ref())?;
         Self::verify_meta_checksum(file, &footer)?;
@@ -253,7 +263,10 @@ impl DedicatedFile<(), ()> {
     /// Property block is the last metadata block, located between prop_offset
     /// and footer. According to DedicatedFileBuilder write order: Handle
     /// Index -> PK Filter -> Property -> Footer
-    fn load_props(file: &IaFile, footer: &DedicatedFileFooter) -> Result<ftspb::DedFilePropBlock> {
+    fn load_props(
+        file: &dyn File,
+        footer: &DedicatedFileFooter,
+    ) -> Result<ftspb::DedFilePropBlock> {
         let prop_offset = footer.prop_offset;
         let file_size = file.size();
         let footer_start = file_size - FTS_DEDICATED_FILE_FOOTER_SIZE as u64;
@@ -290,7 +303,7 @@ impl DedicatedFile<(), ()> {
     /// The checksum covers metadata blocks in order: handle index, pk filter,
     /// and property blocks. This matches the order used in
     /// DedicatedFileBuilder::finish().
-    fn verify_meta_checksum(file: &IaFile, footer: &DedicatedFileFooter) -> Result<()> {
+    fn verify_meta_checksum(file: &dyn File, footer: &DedicatedFileFooter) -> Result<()> {
         let mut meta_checksum = 0u32;
 
         let file_size = file.size();
@@ -313,7 +326,7 @@ impl DedicatedFile<(), ()> {
     }
 
     /// Load the handle index block from the dedicated file.
-    fn load_iblock(file: &IaFile, footer: &DedicatedFileFooter) -> Result<ftspb::DedFileIBlock> {
+    fn load_iblock(file: &dyn File, footer: &DedicatedFileFooter) -> Result<ftspb::DedFileIBlock> {
         let offset = footer.iblock_offset;
         let length = footer.pk_filter_block_offset - footer.iblock_offset;
         let data = file.read_table_meta(offset, length as usize)?;
@@ -331,12 +344,48 @@ impl DedicatedFile<(), ()> {
                 iblock.hblock_offsets.len()
             );
         }
+        if iblock.hblock_start_docid.is_empty() {
+            bail!("iblock broken: hblock_start_docid must not be empty");
+        }
+        if iblock.hblock_start_docid.len() != iblock.hblock_offsets.len() {
+            bail!(
+                "iblock broken: hblock_start_docid.len={} but hblock_offsets.len={}, expected identical length",
+                iblock.hblock_start_docid.len(),
+                iblock.hblock_offsets.len()
+            );
+        }
+        if iblock.hblock_start_docid.first() != Some(&0) {
+            bail!(
+                "iblock broken: first hblock_start_docid must be 0, got {}",
+                iblock
+                    .hblock_start_docid
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+            );
+        }
+        let rank_stride = iblock.get_hblock_handle_rank_stride();
+        if rank_stride == 0 {
+            bail!("iblock broken: handle rank stride must be greater than 0");
+        }
+        let ranks = iblock.get_hblock_handle_rank();
+        if ranks.len() < 2 {
+            bail!("iblock broken: handle rank must have at least 2 entries");
+        }
+        let last = ranks.last().copied().unwrap() as usize;
+        if last != iblock.hblock_start_key.len() {
+            bail!(
+                "iblock broken: handle rank sentinel {} must equal handle block count {}",
+                last,
+                iblock.hblock_start_key.len()
+            );
+        }
 
         Ok(iblock)
     }
 
     /// Load the PK filter block from the dedicated file.
-    fn load_pk_filter(file: &IaFile, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
+    fn load_pk_filter(file: &dyn File, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
         let offset = footer.pk_filter_block_offset;
         let length = footer.prop_offset - footer.pk_filter_block_offset;
         let data = file.read_table_meta(offset, length as usize)?;
@@ -347,7 +396,7 @@ impl DedicatedFile<(), ()> {
     }
 
     /// Create a new DedicatedFile from a remote file.
-    pub fn new(file: Arc<IaFile>, hblock_cache: HBlockCache) -> Result<EDedicatedFile<()>> {
+    pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<EDedicatedFile<()>> {
         EDedicatedFile::<()>::new_with_info(file, hblock_cache, ())
     }
 
@@ -358,7 +407,7 @@ impl DedicatedFile<(), ()> {
     /// DedicatedFile layout: Handle Blocks -> Data Block -> Metadata Blocks ->
     /// Footer We need to create segments that respect both handle block
     /// boundaries and the large data block.
-    pub fn generate_ia_segment_boundaries(file: &IaFile, segment_size: u64) -> Result<Vec<u64>> {
+    pub fn generate_ia_segment_boundaries(file: &dyn File, segment_size: u64) -> Result<Vec<u64>> {
         let footer = DedicatedFile::load_footer(file)?;
         let iblock = DedicatedFile::load_iblock(file, &footer)?;
 
@@ -433,8 +482,8 @@ impl DedicatedFile<(), ()> {
 
 impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DedicateddFile")
-            .field("file", &self.0.file)
+        f.debug_struct("DedicatedFile")
+            .field("file_id", &self.0.file.id())
             .field("props", &self.0.props)
             .field("info", &self.0.additional_info)
             .finish()
@@ -443,18 +492,10 @@ impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
 
 impl<Info> EDedicatedFile<Info> {
     pub fn new_with_info(
-        file: Arc<IaFile>,
+        file: Arc<dyn File>,
         hblock_cache: HBlockCache,
         additional_info: Info,
     ) -> Result<Self> {
-        if file.is_sync() {
-            // Currently local file is not supported.
-            bail!(
-                "FtsDedicatedFile can be only accessed via IaFile, got {:?}",
-                file.path()
-            );
-        }
-
         let footer = DedicatedFile::load_footer(file.as_ref())?;
         let props = DedicatedFile::load_props(file.as_ref(), &footer)?;
 
@@ -492,38 +533,207 @@ impl<Info> EDedicatedFile<Info> {
             ))))
         }
     }
+
+    /// Returns the metadata attached to this dedicated file.
+    #[inline]
+    pub fn info(&self) -> &Info {
+        match self {
+            EDedicatedFile::Int(file) => file.info(),
+            EDedicatedFile::Common(file) => file.info(),
+        }
+    }
+
+    /// Build a Tantivy reader from the embedded index data.
+    #[inline]
+    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        match self {
+            EDedicatedFile::Int(f) => f.read_tantivy_index().await,
+            EDedicatedFile::Common(f) => f.read_tantivy_index().await,
+        }
+    }
+
+    /// Returns the file ID.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        match self {
+            EDedicatedFile::Int(file) => file.id(),
+            EDedicatedFile::Common(file) => file.id(),
+        }
+    }
+
+    /// Returns whether the handle is int.
+    #[inline]
+    pub fn is_int_handle(&self) -> bool {
+        matches!(self, EDedicatedFile::Int(_))
+    }
+
+    /// Access the underlying file.
+    #[inline]
+    pub fn file(&self) -> &Arc<dyn File> {
+        match self {
+            EDedicatedFile::Int(file) => file.file(),
+            EDedicatedFile::Common(file) => file.file(),
+        }
+    }
+
+    #[inline]
+    pub fn as_int(&self) -> Option<&DedicatedFile<Info, IntPk>> {
+        match self {
+            EDedicatedFile::Int(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_common(&self) -> Option<&DedicatedFile<Info, CommonPk>> {
+        match self {
+            EDedicatedFile::Common(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
+        match self {
+            EDedicatedFile::Int(file) => file.open_tantivy_index().await,
+            EDedicatedFile::Common(file) => file.open_tantivy_index().await,
+        }
+    }
+
+    /// Returns the property block of this dedicated file.
+    #[inline]
+    pub fn props(&self) -> &ftspb::DedFilePropBlock {
+        match self {
+            EDedicatedFile::Int(file) => file.props(),
+            EDedicatedFile::Common(file) => file.props(),
+        }
+    }
 }
 
 impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
+    /// Returns the additional info stored with this DedicatedFile.
+    #[inline]
+    pub fn info(&self) -> &Info {
+        &self.0.additional_info
+    }
+
+    /// Returns the file ID of the underlying IA file.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.0.file.id()
+    }
+
+    /// Access the underlying file.
+    #[inline]
+    pub fn file(&self) -> &Arc<dyn File> {
+        &self.0.file
+    }
+
     /// Returns whether the primary key is int.
+    #[inline]
     pub fn is_pk_int(&self) -> bool {
         Pk::IS_INT
     }
 
     /// Get or load Handle index block.
+    #[inline]
     fn get_iblock(&self) -> Result<Arc<ftspb::DedFileIBlock>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .iblock
-            .get(|| DedicatedFile::load_iblock(&self.0.file, &self.0.footer))
+            .get(|| DedicatedFile::load_iblock(self.0.file.as_ref(), &self.0.footer))
     }
 
     /// Get or load primary key filter.
+    #[inline]
     fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .pk_filter
-            .get(|| DedicatedFile::load_pk_filter(&self.0.file, &self.0.footer))
+            .get(|| DedicatedFile::load_pk_filter(self.0.file.as_ref(), &self.0.footer))
     }
 
     /// Get footer.
+    #[inline]
     pub fn footer(&self) -> &DedicatedFileFooter {
         &self.0.footer
     }
 
     /// Get property block.
+    #[inline]
     pub fn props(&self) -> &ftspb::DedFilePropBlock {
         &self.0.props
+    }
+
+    /// Build a Tantivy reader from the embedded index data.
+    #[inline]
+    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        let bytes_dir = self.load_tantivy_directory().await?;
+        clara_fts::IndexReader::new(bytes_dir)
+    }
+
+    /// Opens a Tantivy index backed by this dedicated file.
+    #[inline]
+    pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
+        let bytes_dir = self.load_tantivy_directory().await?;
+        Ok(tantivy::Index::open(bytes_dir)?)
+    }
+
+    async fn load_tantivy_directory(&self) -> Result<BytesDirRO> {
+        let props = self.props();
+        let footer = self.footer();
+        let data_off = footer.data_block_offset;
+        let t_files = props.get_tantivy_files();
+
+        let load_range = |off: u64, size: u64| async move {
+            if size == 0 {
+                return Ok(Bytes::new());
+            }
+            self.file()
+                .mmap_range(data_off + off, size as usize)
+                .await
+                .map(|(b, _)| b)
+        };
+
+        let (meta_json, managed_json, term, idx, pos, store, fast, fieldnorm) = tokio::try_join!(
+            load_range(
+                t_files.get_meta().get_offset(),
+                t_files.get_meta().get_size()
+            ),
+            load_range(
+                t_files.get_managed().get_offset(),
+                t_files.get_managed().get_size()
+            ),
+            load_range(
+                t_files.get_term().get_offset(),
+                t_files.get_term().get_size()
+            ),
+            load_range(t_files.get_idx().get_offset(), t_files.get_idx().get_size()),
+            load_range(t_files.get_pos().get_offset(), t_files.get_pos().get_size()),
+            load_range(
+                t_files.get_store().get_offset(),
+                t_files.get_store().get_size()
+            ),
+            load_range(
+                t_files.get_fast().get_offset(),
+                t_files.get_fast().get_size()
+            ),
+            load_range(
+                t_files.get_fieldnorm().get_offset(),
+                t_files.get_fieldnorm().get_size()
+            ),
+        )?;
+
+        Ok(BytesDirRO {
+            meta_json,
+            managed_json,
+            term,
+            idx,
+            pos,
+            store,
+            fast,
+            fieldnorm,
+        })
     }
 
     /// Load handle block from disk with checksum verification
@@ -576,20 +786,46 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         Ok(block_accessor)
     }
 
+    /// Find the index of Handle Block that contains the given doc id,
+    fn find_hblock_offset_docid(&self, doc_id: usize) -> Result<(usize, usize)> {
+        let iblock = self.get_iblock()?;
+        let docids = iblock.get_hblock_start_docid();
+        let ranks = iblock.get_hblock_handle_rank();
+        let stride = iblock.get_hblock_handle_rank_stride() as usize;
+
+        let total = docids.last().copied().unwrap_or(0) as usize;
+        if doc_id >= total {
+            bail!("Doc id {} out of range (total {})", doc_id, total);
+        }
+
+        let rank_idx = doc_id / stride;
+        let lo = ranks[rank_idx] as usize;
+        let hi = ranks[rank_idx + 1] as usize;
+
+        let block_idx = if hi <= lo + 1 {
+            // Fast path
+            lo
+        } else {
+            // Slow path
+            let relative = docids[lo..=hi]
+                .partition_point(|v| (*v as usize) <= doc_id)
+                .saturating_sub(1);
+            lo + relative
+        };
+        let local_idx = doc_id - docids[block_idx] as usize;
+        Ok((block_idx, local_idx))
+    }
+
     /// Find the index of Handle Block that might contain the given primary key.
     fn find_hblock_offset(&self, pk_encoded: &[u8]) -> Result<Option<usize>> {
         let index_block = self.get_iblock()?;
-        let n = index_block.hblock_start_key.len();
-
-        let pos = crate::table::search(n, |i| {
-            index_block.hblock_start_key[i].as_slice() > pk_encoded
-        });
-
+        let start_keys = index_block.get_hblock_start_key();
+        let pos = start_keys.partition_point(|key| key.as_slice() <= pk_encoded);
         if pos == 0 {
-            return Ok(None);
+            Ok(None)
+        } else {
+            Ok(Some(pos - 1))
         }
-
-        Ok(Some(pos - 1))
     }
 
     async fn access_hblock(&self, block_idx: usize) -> Result<Arc<HBlockAccessor<Pk>>> {
@@ -728,6 +964,30 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         })
     }
 
+    /// Returns the version at the given local primary key index.
+    #[inline]
+    pub fn version_at(&self, local_i: usize) -> u64 {
+        // This is safe, because we copy the reference into a value
+        self.unsafe_versions[local_i]
+    }
+
+    /// Returns the delete mark at the given local primary key index.
+    #[inline]
+    pub fn is_deleted_at(&self, local_i: usize) -> u8 {
+        // This is safe, because we copy the reference into a value
+        self.unsafe_delete_marks[local_i]
+    }
+
+    /// Returns the encoded primary key bytes at the given index.
+    #[inline]
+    #[allow(private_bounds)]
+    pub fn encoded_pk_at(&self, local_i: usize) -> Bytes
+    where
+        Self: EncodedPkAtInternal,
+    {
+        self.encoded_pk_at_internal(local_i)
+    }
+
     /// Verify the checksum of this Handle Block
     fn verify_checksum(&self, checksum_type: ChecksumType) -> Result<()> {
         let mut data_clone = self.data.clone();
@@ -752,5 +1012,26 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         }
 
         Ok(())
+    }
+}
+
+trait EncodedPkAtInternal {
+    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes;
+}
+
+impl EncodedPkAtInternal for HBlockAccessor<IntPk> {
+    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes {
+        let start_offset = local_doc_id * 8; // Each encoded i64 is exactly 8 bytes
+        let end_offset = start_offset + 8;
+        self.pk_data.slice(start_offset..end_offset)
+    }
+}
+
+impl EncodedPkAtInternal for HBlockAccessor<CommonPk> {
+    fn encoded_pk_at_internal(&self, local_doc_id: usize) -> Bytes {
+        // Common PK: use offset array to extract data
+        let start_offset = self.unsafe_pk_common_offsets[local_doc_id] as usize;
+        let end_offset = self.unsafe_pk_common_offsets[local_doc_id + 1] as usize;
+        self.pk_data.slice(start_offset..end_offset)
     }
 }

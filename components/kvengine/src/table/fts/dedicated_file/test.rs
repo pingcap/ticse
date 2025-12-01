@@ -1,14 +1,16 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, io::Cursor, sync::Arc};
+use std::{io::Cursor, path::Path, sync::Arc};
 
 use anyhow::Result;
+use tantivy::Directory;
 use tikv_util::codec::number::NumberEncoder;
 
 use super::*;
 use crate::{
     ia::manager::tests::IaFileTester,
     table::{
+        file::File,
         fts::{
             iter::{CommonPk, IntPk, PkReader},
             CacheType, HBlockCacheKey,
@@ -29,7 +31,7 @@ impl DedicatedFile<(), ()> {
                 crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
             )
             .await;
-        let file = Arc::new(ia_file);
+        let file: Arc<dyn File> = Arc::new(ia_file);
         let cache = HBlockCache::new(CacheType::None, 0);
         Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after
@@ -45,12 +47,30 @@ impl DedicatedFile<(), ()> {
                 crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
             )
             .await;
-        let file = Arc::new(ia_file);
+        let file: Arc<dyn File> = Arc::new(ia_file);
         let cache = HBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
         Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after
         // packed_file
     }
+}
+
+pub fn dummy_tantivy_dir() -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
+    let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
+    let files = [
+        ("meta.json", b"{}" as &[u8]),
+        (".managed.json", b"{}"),
+        ("seg_1.term", b"term"),
+        ("seg_1.idx", b"idx"),
+        ("seg_1.pos", b"pos"),
+        ("seg_1.store", b"store"),
+        ("seg_1.fast", b"fast"),
+        ("seg_1.fieldnorm", b"fieldnorm"),
+    ];
+    for (name, data) in files {
+        dir.atomic_write(Path::new(name), data).unwrap();
+    }
+    dir
 }
 
 #[tokio::test]
@@ -61,7 +81,7 @@ async fn test_finish_handle_block() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
 
     // Add enough data to trigger handle block flushing
     // Each integer PK requires approximately 8 + 8 + 1 = 17 bytes (PK + version +
@@ -71,16 +91,11 @@ async fn test_finish_handle_block() -> Result<()> {
         builder.add_pk(i, 1000, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     let footer = dedicated_file.footer();
     assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
@@ -101,6 +116,7 @@ async fn test_finish_handle_block() -> Result<()> {
 
     // Verify the hblock_offsets array
     let hblock_offsets = &iblock.hblock_offsets;
+    let hblock_docids = &iblock.hblock_start_docid;
 
     // Since we added 100,000 PKs, each approximately 17 bytes, plus overhead,
     // the total data size is approximately 1.7MB. Therefore, multiple handle blocks
@@ -121,6 +137,24 @@ async fn test_finish_handle_block() -> Result<()> {
             hblock_offsets[i],
             i - 1,
             hblock_offsets[i - 1]
+        );
+    }
+
+    assert_eq!(
+        hblock_docids.len(),
+        hblock_offsets.len(),
+        "Doc ID array must align with hblock offsets",
+    );
+    assert_eq!(hblock_docids.first().copied(), Some(0));
+    assert_eq!(u64::from(*hblock_docids.last().unwrap()), props.pk_total);
+    for i in 1..hblock_docids.len() {
+        assert!(
+            hblock_docids[i] > hblock_docids[i - 1],
+            "Doc IDs must be strictly increasing: docid[{}]={} should be > docid[{}]={}",
+            i,
+            hblock_docids[i],
+            i - 1,
+            hblock_docids[i - 1]
         );
     }
 
@@ -155,27 +189,91 @@ async fn test_finish_handle_block() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_handle_rank() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 1;
+    options.handle_rank_stride = 1;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"ranked_lp")?;
+
+    for i in 0..1000 {
+        builder.add_pk(i * 5, 100, false)?;
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+    let iblock = dedicated_file.get_iblock()?;
+
+    let stride = iblock.get_hblock_handle_rank_stride() as usize;
+    assert_eq!(stride, 1);
+    let ranks = iblock.get_hblock_handle_rank();
+    let expected = ((dedicated_file.props().get_pk_total() as usize + stride - 1) / stride) + 1;
+    assert_eq!(ranks.len(), expected);
+    assert_eq!(
+        ranks.last().copied(),
+        Some(iblock.hblock_start_key.len() as u32)
+    );
+
+    for doc_id in 0..1000 {
+        let (pk_bytes, version, is_deleted) = dedicated_file.async_at(doc_id).await?;
+        assert_eq!(version, 100);
+        assert_eq!(is_deleted, 0u8);
+        let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
+        assert_eq!(decoded_pk, (doc_id * 5) as i64);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_docid_accessors() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 32;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"docid_lp")?;
+
+    for i in 0..6 {
+        builder.add_pk(i, 100 - i as u64, i % 2 == 1)?;
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+
+    for doc_id in 0..6 {
+        let expected_deleted = if doc_id % 2 == 1 { 1u8 } else { 0u8 };
+
+        let (pk_bytes, version, deleted) = dedicated_file.async_at(doc_id).await?;
+        let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
+        assert_eq!(decoded_pk, doc_id as i64);
+        assert_eq!(version, 100 - doc_id as u64);
+        assert_eq!(deleted, expected_deleted);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_int_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
 
     for i in 0..20 {
         builder.add_pk(100, 50 - i as u64, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     let result = dedicated_file
         .has_newer_version(&IntPk::encode(100), 40, 50)
@@ -191,23 +289,18 @@ async fn test_common_handle_newer_version() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, CommonPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
 
     let handle = "handle_111";
     for i in 0..20 {
         builder.add_pk(handle.as_bytes(), 50 - i as u64, false)?; // version=100, delete_mark=false
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract CommonPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Common(f) => f,
-        _ => panic!("Expected CommonPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_common().unwrap();
 
     let result = dedicated_file
         .has_newer_version(handle.as_bytes(), 40, 50)
@@ -221,8 +314,13 @@ async fn test_common_handle_newer_version() -> Result<()> {
 async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<()> {
     let mut buffer = Vec::new();
     let options = builder::DedicatedFileBuilderOptions::default();
-    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp_mixed")?;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        0,
+        b"test_lp_mixed",
+    )?;
 
     // Add mixed negative and positive integer PKs in ascending order
     // Range: -75000 to +74999 (total 150,000 PKs)
@@ -231,16 +329,11 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         builder.add_pk(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     // Test cases with both negative and positive handles
     let test_cases = vec![
@@ -288,15 +381,14 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
     let mut buffer = Vec::new();
     let options = builder::DedicatedFileBuilderOptions::default();
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, b"test_lp_checksum")?;
+        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"test_lp_checksum")?;
 
     // Add some test data
     for i in 0..1000 {
         builder.add_pk(i, 10000 - i as u64, i % 50 == 0)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Test Case 1: Handle Block Corruption
     {
@@ -308,11 +400,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         // DedicatedFile::new() should succeed because metadata and footer are intact
         let (_g, dedicated_file) = DedicatedFile::from_buffer(&corrupted_buffer).await?;
 
-        // Extract IntPk variant
-        let dedicated_file = match dedicated_file {
-            EDedicatedFile::Int(f) => f,
-            _ => panic!("Expected IntPk variant"),
-        };
+        let dedicated_file = dedicated_file.as_int().unwrap();
 
         // Accessing the corrupted handle block should fail
         let err = dedicated_file
@@ -375,7 +463,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
 
     // Add enough data to create multiple handle blocks
     // With small block size, this should create several blocks
@@ -383,17 +471,12 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         builder.add_pk(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
-    // Extract IntPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_int().unwrap();
 
     // Test PKs that should definitely be in the last block
     // We need to test PKs that are >= last_block_start_pk
@@ -449,6 +532,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
             &mut buffer, // Use &mut buffer instead of Cursor
             options,
             1,
+            0,
             b"test_lp",
         )?;
 
@@ -460,17 +544,12 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         builder.add_pk(pk_str.as_bytes(), 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
 
-    // Extract CommonPk variant
-    let dedicated_file = match dedicated_file {
-        EDedicatedFile::Common(f) => f,
-        _ => panic!("Expected CommonPk variant"),
-    };
+    let dedicated_file = dedicated_file.as_common().unwrap();
 
     // Test PKs that should definitely be in the last block
     // For common handles, we need to be more careful about which PKs are in the
@@ -515,14 +594,13 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"test_lp")?;
 
     for i in 0..1000 {
         builder.add_pk(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder.finish(tantivy_files)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     let tester = IaFileTester::default();
     let ia_file = tester
@@ -536,11 +614,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let cache = HBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
     let dedicated_file_1 = DedicatedFile::new(file, cache.clone())?;
 
-    // Extract IntPk variant
-    let dedicated_file_1 = match dedicated_file_1 {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file_1 = dedicated_file_1.as_int().unwrap();
 
     let handle_index_1 = dedicated_file_1.get_iblock()?;
 
@@ -562,14 +636,13 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder2: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(&mut buffer2, options, 1, b"test_lp_2")?;
+        builder::DedicatedFileBuilder::new(&mut buffer2, options, 1, 0, b"test_lp_2")?;
 
     for i in 2000..3000 {
         builder2.add_pk(i, 200, false)?;
     }
 
-    let tantivy_files = BTreeMap::new();
-    builder2.finish(tantivy_files)?;
+    let _summary = builder2.finish(&dummy_tantivy_dir())?;
 
     let ia_file = tester
         .new_ia_file(
@@ -581,11 +654,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
     let file = Arc::new(ia_file);
     let dedicated_file_2 = DedicatedFile::new(file, cache.clone())?;
 
-    // Extract IntPk variant
-    let dedicated_file_2 = match dedicated_file_2 {
-        EDedicatedFile::Int(f) => f,
-        _ => panic!("Expected IntPk variant"),
-    };
+    let dedicated_file_2 = dedicated_file_2.as_int().unwrap();
 
     let handle_index_2 = dedicated_file_2.get_iblock()?;
 
