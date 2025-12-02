@@ -28,7 +28,7 @@ use api_version::{dispatch_api_version, KvFormat};
 use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::from_rocks_compression_type;
-use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
+use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
 };
