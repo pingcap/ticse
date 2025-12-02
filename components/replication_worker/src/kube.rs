@@ -391,7 +391,9 @@ fn test_sts_create() {
         let pvc_res = api.pvc_api.get(&KubeApi::pvc_name(&pd_name)).await;
         info!("pd_pvc: {:?}", pvc_res);
 
-        api.create_cdc("http", 1).await.unwrap();
+        api.create_cdc("http", 1, Duration::from_secs(86400))
+            .await
+            .unwrap();
         let cdc_name = api.cdc_sts_name(1);
         let sts_res = api.sts_api.get(&cdc_name).await;
         info!("cdc_sts: {:?}", sts_res);
