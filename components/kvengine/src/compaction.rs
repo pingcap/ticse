@@ -2391,18 +2391,25 @@ impl Engine {
         fn ranges_overlap(a_start: &[u8], a_end: &[u8], b_start: &[u8], b_end: &[u8]) -> bool {
             !(a_end < b_start || b_end < a_start)
         }
+        let tag = shard.tag();
 
         let data = shard.get_data();
         let levels = &data.fts_levels;
-        if levels.l0().is_empty() {
+        let has_overlapping_l1_files = levels
+            .l1()
+            .windows(2)
+            .any(|w| w[0].props().get_largest_lp_key() == w[1].props().get_smallest_lp_key());
+        if levels.l0().is_empty() && !has_overlapping_l1_files {
+            info!(
+                "{} no FTS L0 files to compact and no overlapping L1 files, skip",
+                tag
+            );
             return None;
         }
 
         // We first collect the min/max lp keys from all L0 files,
         // Then, all L1 files overlapped with [min_lp, max_lp] will be compacted
         // together with L0 files to form new L1 files.
-
-        let tag = shard.tag();
 
         let mut min_lp = levels.l0()[0].props().get_smallest_lp_key().to_vec();
         let mut max_lp = levels.l0()[0].props().get_largest_lp_key().to_vec();
@@ -2430,7 +2437,7 @@ impl Engine {
             }
             let l1_begin = l1_file.props().get_smallest_lp_key();
             let l1_end = l1_file.props().get_largest_lp_key();
-            if ranges_overlap(&min_lp, &max_lp, l1_begin, l1_end) {
+            if has_overlapping_l1_files || ranges_overlap(&min_lp, &max_lp, l1_begin, l1_end) {
                 l1_file_ids.insert(l1_file.id());
             }
         }

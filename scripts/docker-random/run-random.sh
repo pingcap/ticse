@@ -12,6 +12,8 @@ KEEP_TMP_ON_ERROR=0
 LOG_PATH="/random"
 MEMORY_PROFILE=0
 
+TEST_DURATION=120 # seconds
+
 USE_TIFLASH=1
 GLOBAL_TXN_FILE=1
 USE_REMOTE_COP=1
@@ -56,6 +58,10 @@ while [ $# -gt 0 ]; do
         ;;
     --memory-profile)
         MEMORY_PROFILE=1
+        ;;
+    --test-duration)
+        TEST_DURATION="$2"
+        shift
         ;;
     --no-tiflash)
         USE_TIFLASH=0
@@ -173,6 +179,7 @@ export ASYNC_COMMIT_RATIO
 export TXN_CHECK_BACKUP_TS
 export OSS_CHAOS_RATIO
 
+export TEST_DURATION
 export TEST_DUR_BEFORE_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_DOWNGRADE="$UPGRADE_TEST_DURATION"
