@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
-
 use anyhow::{bail, Result};
 
 /// IndexReader reads index file for full text searching.
@@ -44,26 +42,6 @@ impl IndexReader {
             index,
             index_reader,
         })
-    }
-
-    /// Creates a new `IndexReader` from index file.
-    /// Parameters use simple primitive types for FFI compatibility.
-    pub fn new_mmap(index_file_path: &str) -> Result<Self> {
-        let directory = crate::MergedFileAsDirectory::from_mmap_file(Path::new(index_file_path))?;
-        Self::new(directory)
-    }
-
-    /// Creates a new `IndexReader` from a memory buffer which holds the index.
-    /// Parameters use simple primitive types for FFI compatibility.
-    pub fn new_memory(index_buffer: Vec<u8>) -> Result<Self> {
-        let directory = crate::MergedFileAsDirectory::from_buffer(index_buffer)?;
-        Self::new(directory)
-    }
-
-    /// Creates a new `IndexReader` from a byte buffer which holds the index.
-    pub fn new_bytes(index_buffer: bytes::Bytes) -> Result<Self> {
-        let directory = crate::MergedFileAsDirectory::from_bytes(index_buffer)?;
-        Self::new(directory)
     }
 
     /// Returns the underlying Tantivy index object.
@@ -241,10 +219,7 @@ mod tests {
     use paste::paste;
 
     use super::*;
-    use crate::{
-        query::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo},
-        IndexWriterInMemory, IndexWriterOnDisk,
-    };
+    use crate::query::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
 
     fn assert_doc_ids_eq(results: &[ScoredResult], expected_doc_ids: &[u32]) {
         let doc_ids: Vec<u32> = results.iter().map(|r| r.doc_id).collect();
@@ -255,32 +230,12 @@ mod tests {
         ($test_name:ident, $get_writer:ident, $finalize:ident, $body:expr) => {
             paste! {
                 #[test]
-                fn [< $test_name _on_disk >]() -> Result<()> {
-                    // On-disk test
-                    let dir_guard = tempfile::tempdir()?;
-                    let $get_writer = || {
-                        IndexWriterOnDisk::new(
-                            "STANDARD_V1",
-                            dir_guard.path().join("test.index").to_str().unwrap(),
-                        )
-                    };
-                    let $finalize = |mut w: IndexWriterOnDisk| {
-                        w.finalize()?;
-                        IndexReader::new_mmap(
-                            dir_guard.path().join("test.index").to_str().unwrap(),
-                        )
-                    };
-                    $body;
-                    Ok(())
-                }
-
-                #[test]
                 fn [< $test_name _in_memory >]() -> Result<()> {
                     // In-memory test
-                    let $get_writer = || IndexWriterInMemory::new("STANDARD_V1");
-                    let $finalize = |mut w: IndexWriterInMemory| {
-                        let buffer = w.finalize()?;
-                        IndexReader::new_memory(buffer)
+                    let $get_writer = || crate::TantivyIndexWriter::new_in_memory("STANDARD_V1");
+                    let $finalize = |w: crate::TantivyIndexWriter<crate::TrackedDirectory<tantivy::directory::RamDirectory>>| {
+                        let idx = w.finalize()?;
+                        IndexReader::from_tantivy_index(idx)
                     };
                     $body;
                     Ok(())
@@ -681,82 +636,9 @@ mod tests {
     });
 
     #[test]
-    fn test_on_disk_abandon_cleanup() -> Result<()> {
-        let dir_guard = tempfile::tempdir()?;
-        let mut w = IndexWriterOnDisk::new(
-            "STANDARD_V1",
-            dir_guard.path().join("test.index").to_str().unwrap(),
-        )?;
-        w.add_document("Being too popular can be such a hassle")?;
-        assert!(dir_guard.path().read_dir()?.count() > 0);
-
-        // w.finalize() is not called. Immediate files should be cleaned up.
-        drop(w);
-        assert_eq!(0, dir_guard.path().read_dir()?.count());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_on_disk_overwrite() -> Result<()> {
-        let dir_guard = tempfile::tempdir()?;
-        let mut w = IndexWriterOnDisk::new(
-            "STANDARD_V1",
-            dir_guard.path().join("test.index").to_str().unwrap(),
-        )?;
-        w.add_document("Being too popular can be such a hassle")?;
-        w.finalize()?;
-
-        // There should be only one test.index file in the directory.
-        assert_eq!(1, dir_guard.path().read_dir()?.count());
-
-        // Overwrite the index in serial is allowed. The later one takes effect.
-        let mut w = IndexWriterOnDisk::new(
-            "STANDARD_V1",
-            dir_guard.path().join("test.index").to_str().unwrap(),
-        )?;
-        w.add_document("Who knew the people would adore me so much?")?;
-        w.finalize()?;
-        assert_eq!(1, dir_guard.path().read_dir()?.count());
-
-        let reader = IndexReader::new_mmap(dir_guard.path().join("test.index").to_str().unwrap())?;
-        let mut results = Vec::new();
-        reader.search(
-            &make_unscored_query(&PlainFtsQueryInfo {
-                query: "popular".to_string(),
-                tokenizer: "STANDARD_V1".to_string(),
-                ..Default::default()
-            }),
-            &mut results,
-        )?;
-        assert!(results.is_empty());
-        reader.search(
-            &make_unscored_query(&PlainFtsQueryInfo {
-                query: "people".to_string(),
-                ..Default::default()
-            }),
-            &mut results,
-        )?;
-        assert_doc_ids_eq(&results, &[0]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_on_disk_open_invalid() -> Result<()> {
-        let dir_guard = tempfile::tempdir()?;
-
-        // Open a non-index file should fail.
-        let reader = IndexReader::new_mmap(dir_guard.path().join("test.index2").to_str().unwrap());
-        assert!(reader.is_err());
-
-        Ok(())
-    }
-
-    #[test]
     #[rustfmt::skip]
     fn test_tokenizer() -> Result<()> {
-        let mut w = IndexWriterInMemory::new("MULTILINGUAL_V1")?;
+        let mut w = crate::TantivyIndexWriter::new_in_memory("MULTILINGUAL_V1")?;
         w.add_document(/* 0 */ "· 中办国办印发《逐步把永久基本农田建成高标准农田实施方案》")?;
         w.add_document(/* 1 */ "· 现象级创新，中国后劲如何？（读者点题·共同关注）")?;
         w.add_document(/* 2 */ "· 陕西新能源汽车产业争创新优势")?;
@@ -771,7 +653,7 @@ mod tests {
         w.add_document(/* 11 */ "· 中方救援队成功救出幸存者")?;
         w.add_document(/* 12 */ "· 加强文明对话 促进理解信任（聚焦博鳌亚洲论坛2025年年会）")?;
 
-        let reader = IndexReader::new_memory(w.finalize()?)?;
+        let reader = IndexReader::from_tantivy_index(w.finalize()?)?;
 
         let mut results = Vec::new();
         reader.search(&make_unscored_query(&PlainFtsQueryInfo {

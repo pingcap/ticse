@@ -86,7 +86,7 @@ async fn merge_fts_l2_files_<Pk: PkType>(
         }
 
         let dir = merge_tantivy_indexes(tantivy_indexes, &merge_mapping)?;
-        builder.finish(dir.tracked_directory())?
+        builder.finish(&dir)?
     };
     let data = Bytes::from(buffer);
 

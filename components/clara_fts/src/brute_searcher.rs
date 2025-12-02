@@ -245,10 +245,8 @@ mod tests {
     use crate::query::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
 
     fn is_index_match(src: &str, query: &str) -> Result<bool> {
-        let mut index_writer = crate::IndexWriterInMemory::new("STANDARD_V1")?;
-        index_writer.add_document(src)?;
-        let buffer = index_writer.finalize()?;
-        let index_reader = crate::IndexReader::new_memory(buffer)?;
+        let idx = crate::index_for_test(&[src])?.finalize()?;
+        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
         let mut results = Vec::new();
         index_reader.search(
             &make_unscored_query(&PlainFtsQueryInfo {
@@ -329,12 +327,8 @@ mod tests {
     ];
 
     fn assert_scores_eq(query: &str) -> Result<()> {
-        let mut index_writer = crate::IndexWriterInMemory::new("STANDARD_V1")?;
-        for doc in SCORE_SAMPLE_DOCS {
-            index_writer.add_document(doc)?;
-        }
-        let buffer = index_writer.finalize()?;
-        let index_reader = crate::IndexReader::new_memory(buffer)?;
+        let idx = crate::index_for_test(SCORE_SAMPLE_DOCS)?.finalize()?;
+        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
         let mut results_index = Vec::new();
         index_reader.search(
             &make_scored_query(&PlainFtsQueryInfo {
@@ -455,13 +449,13 @@ mod benches {
     #[ignore]
     fn bench_scored_tantivy_searcher_prebuilt(b: &mut test::Bencher) {
         let data = prepare_bench_data();
+        let data_str = data.iter().map(|s| s.as_str()).collect::<Vec<_>>();
 
-        let mut idx_writer = crate::index_writer::IndexWriterInMemory::new("STANDARD_V1").unwrap();
-        for d in &data {
-            idx_writer.add_document(d).unwrap();
-        }
-        let idx_data = idx_writer.finalize().unwrap();
-        let idx_reader = crate::IndexReader::new_memory(idx_data).unwrap();
+        let idx = crate::index_for_test(&data_str)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
 
         let mut results = Vec::new();
         let query_obj = make_scored_query(&PlainFtsQueryInfo {
@@ -482,6 +476,7 @@ mod benches {
     #[ignore]
     fn bench_scored_tantivy_searcher_on_demand(b: &mut test::Bencher) {
         let data = prepare_bench_data();
+        let data_str = data.iter().map(|s| s.as_str()).collect::<Vec<_>>();
 
         let mut results = Vec::new();
         let query_obj = make_scored_query(&PlainFtsQueryInfo {
@@ -491,13 +486,11 @@ mod benches {
         });
 
         b.iter(|| {
-            let mut idx_writer =
-                crate::index_writer::IndexWriterInMemory::new("STANDARD_V1").unwrap();
-            for d in &data {
-                idx_writer.add_document(d).unwrap();
-            }
-            let idx_data = idx_writer.finalize().unwrap();
-            let idx_reader = crate::IndexReader::new_memory(idx_data).unwrap();
+            let idx = crate::index_for_test(&data_str)
+                .unwrap()
+                .finalize()
+                .unwrap();
+            let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
             idx_reader.search(&query_obj, &mut results).unwrap();
             let matches = results.len();
             black_box(matches);

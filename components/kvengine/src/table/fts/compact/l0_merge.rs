@@ -336,7 +336,7 @@ fn write_lp_to_packed<W: std::io::Write>(
         .map(|lp| Ok(lp.read_tantivy_index()?.tantivy_index().clone()))
         .collect::<Result<Vec<_>>>()?;
     let dir = merge_tantivy_indexes(&indexes, merge_mapping)?;
-    builder.finish_lp(dir.tracked_directory())?;
+    builder.finish_lp(&dir)?;
     Ok(())
 }
 
@@ -384,7 +384,7 @@ fn write_lp_to_dedicated(
             .map(|lp| Ok(lp.read_tantivy_index()?.tantivy_index().clone()))
             .collect::<Result<Vec<_>>>()?;
         let dir = merge_tantivy_indexes(&indexes, merge_mapping)?;
-        let summary = builder.finish(dir.tracked_directory())?;
+        let summary = builder.finish(&dir)?;
         Ok((Bytes::from(buffer), summary))
     }
 }

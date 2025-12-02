@@ -176,14 +176,14 @@ async fn rewrite_packed_lp<W: Write>(
         let index = lp.read_tantivy_index()?.tantivy_index().clone();
         if !removed_any {
             let dir = rewrite_single_index(index, None)?;
-            builder.finish_lp(dir.tracked_directory())?;
+            builder.finish_lp(&dir)?;
             return Ok(PackedLpRewrite::Rewritten { changed: false });
         }
 
         let mut buffer = Vec::new();
         alive.serialize(&mut buffer)?;
         let dir = rewrite_single_index(index, Some(buffer))?;
-        builder.finish_lp(dir.tracked_directory())?;
+        builder.finish_lp(&dir)?;
         Ok(PackedLpRewrite::Rewritten { changed: true })
     }
 
@@ -256,7 +256,7 @@ pub async fn rewrite_dedicated_file<Info>(
         alive.serialize(&mut buffer_alive)?;
         let index = file.read_tantivy_index().await?.tantivy_index().clone();
         let dir = rewrite_single_index(index, Some(buffer_alive))?;
-        let summary = builder.finish(dir.tracked_directory())?;
+        let summary = builder.finish(&dir)?;
         Ok(InplaceResult::Rewritten {
             data: Bytes::from(buffer),
             summary,
