@@ -8,11 +8,8 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use clara_fts::MergedFileFromDirectory;
 
-use super::merge_utils::{
-    compute_merge_mapping, merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping,
-};
+use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes, MergeMapping};
 use crate::table::fts::{
     dedicated_file::{
         DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
@@ -336,12 +333,10 @@ fn write_lp_to_packed<W: std::io::Write>(
 
     let indexes = lps
         .iter()
-        .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+        .map(|lp| Ok(lp.read_tantivy_index()?.tantivy_index().clone()))
         .collect::<Result<Vec<_>>>()?;
-    let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
-    let bytes = dir.merge_files_to_buffer()?;
-    builder.set_tantivy_index(bytes.as_ref())?;
-    builder.finish_lp()?;
+    let dir = merge_tantivy_indexes(&indexes, merge_mapping)?;
+    builder.finish_lp(dir.tracked_directory())?;
     Ok(())
 }
 
@@ -386,9 +381,9 @@ fn write_lp_to_dedicated(
         }
         let indexes = lps
             .iter()
-            .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+            .map(|lp| Ok(lp.read_tantivy_index()?.tantivy_index().clone()))
             .collect::<Result<Vec<_>>>()?;
-        let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
+        let dir = merge_tantivy_indexes(&indexes, merge_mapping)?;
         let summary = builder.finish(dir.tracked_directory())?;
         Ok((Bytes::from(buffer), summary))
     }

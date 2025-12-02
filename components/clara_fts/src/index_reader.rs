@@ -18,6 +18,7 @@ use anyhow::{bail, Result};
 
 /// IndexReader reads index file for full text searching.
 pub struct IndexReader {
+    index: tantivy::Index,
     index_reader: tantivy::IndexReader,
 }
 
@@ -39,7 +40,10 @@ impl IndexReader {
                 bail!("Unexpected field id for body");
             }
         }
-        Ok(Self { index_reader })
+        Ok(Self {
+            index,
+            index_reader,
+        })
     }
 
     /// Creates a new `IndexReader` from index file.
@@ -60,6 +64,24 @@ impl IndexReader {
     pub fn new_bytes(index_buffer: bytes::Bytes) -> Result<Self> {
         let directory = crate::MergedFileAsDirectory::from_bytes(index_buffer)?;
         Self::new(directory)
+    }
+
+    /// Returns the underlying Tantivy index object.
+    #[inline]
+    pub fn tantivy_index(&self) -> &tantivy::Index {
+        &self.index
+    }
+
+    /// Returns the underlying Tantivy index reader object.
+    #[inline]
+    pub fn tantivy_reader(&self) -> &tantivy::IndexReader {
+        &self.index_reader
+    }
+
+    /// Returns the number of documents in the index.
+    #[inline]
+    pub fn n_docs(&self) -> usize {
+        self.index_reader.searcher().num_docs() as usize
     }
 
     /// Returns the stored content for a doc id.
@@ -91,6 +113,7 @@ impl IndexReader {
     /// Searches the index for documents matching the query.
     /// If the document is not matching at all, it will not be returned.
     /// The returned documents do not have a pre-defined order.
+    #[inline]
     pub fn search(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
         match query.info().get_query_type() {
             tipb::FtsQueryType::FtsQueryTypeNoScore => self.search_no_score(query, results),

@@ -41,7 +41,7 @@ async fn advance_iter_to_doc<I: OrderedPkIterator>(
 async fn merge_fts_l2_files_<Pk: PkType>(
     files: &[&DedicatedFile<(), Pk>],
     lp_n_docs: &[u32],
-    tantivy_indexes: Vec<tantivy::Index>,
+    tantivy_indexes: &[tantivy::Index],
     safe_ts: u64,
     builder_opt: DedicatedFileBuilderOptions,
     table_id: i64,
@@ -141,7 +141,9 @@ pub async fn merge_fts_l2_files(
 
     let tantivy_indexes = files
         .iter()
-        .map(|file| async move { file.open_tantivy_index().await })
+        .map(|file| async move {
+            Ok::<_, anyhow::Error>(file.read_tantivy_index().await?.tantivy_index().clone())
+        })
         .collect::<futures::stream::FuturesUnordered<_>>()
         .try_collect::<Vec<_>>()
         .await?;
@@ -154,7 +156,7 @@ pub async fn merge_fts_l2_files(
         merge_fts_l2_files_::<IntPk>(
             &files,
             &lp_n_docs,
-            tantivy_indexes,
+            &tantivy_indexes,
             safe_ts,
             builder_opt,
             props0.get_table_id(),
@@ -170,7 +172,7 @@ pub async fn merge_fts_l2_files(
         merge_fts_l2_files_::<CommonPk>(
             &files,
             &lp_n_docs,
-            tantivy_indexes,
+            &tantivy_indexes,
             safe_ts,
             builder_opt,
             props0.get_table_id(),

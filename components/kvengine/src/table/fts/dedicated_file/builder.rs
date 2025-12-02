@@ -462,7 +462,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
     /// metadata blocks, and footer. Returns the build summary.
     pub fn finish<D: tantivy::Directory + Clone>(
         mut self,
-        tantivy_files: &clara_fts::TrackedDirectory<D>,
+        tantivy_dir: &clara_fts::TrackedDirectory<D>,
     ) -> Result<DedicatedFileBuildSummary> {
         // Check if there's at least one PK
         if self.pk_hashes.is_empty() {
@@ -482,12 +482,12 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // Set data block offset in footer
         self.footer.data_block_offset = data_block_start_offset;
 
-        let mut write_sub_file = |b: Bytes| -> Result<ftspb::DedFileTFileRange> {
+        let mut write_sub_file = |b: Bytes| -> Result<ftspb::OffsetSize> {
             if b.is_empty() {
-                return Ok(ftspb::DedFileTFileRange::new());
+                return Ok(ftspb::OffsetSize::new());
             }
 
-            let mut range = ftspb::DedFileTFileRange::new();
+            let mut range = ftspb::OffsetSize::new();
             range.set_offset(self.offset - data_block_start_offset);
             range.set_size(b.len() as u64);
 
@@ -502,17 +502,17 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             Ok(range)
         };
 
-        let tantivy_files = super::BytesDirRO::from_directory(tantivy_files)?;
-        let mut tantivy_props = ftspb::DedFileTFiles::new();
-        tantivy_props.set_meta(write_sub_file(tantivy_files.meta_json)?);
-        tantivy_props.set_managed(write_sub_file(tantivy_files.managed_json)?);
-        tantivy_props.set_term(write_sub_file(tantivy_files.term)?);
-        tantivy_props.set_idx(write_sub_file(tantivy_files.idx)?);
-        tantivy_props.set_pos(write_sub_file(tantivy_files.pos)?);
-        tantivy_props.set_store(write_sub_file(tantivy_files.store)?);
-        tantivy_props.set_fast(write_sub_file(tantivy_files.fast)?);
-        tantivy_props.set_fieldnorm(write_sub_file(tantivy_files.fieldnorm)?);
-        self.props.set_tantivy_files(tantivy_props);
+        let dir = super::BytesDirRO::from_directory(tantivy_dir)?;
+        let mut layout = ftspb::TantivyIndexLayout::new();
+        layout.set_meta(write_sub_file(dir.meta_json)?);
+        layout.set_managed(write_sub_file(dir.managed_json)?);
+        layout.set_term(write_sub_file(dir.term)?);
+        layout.set_idx(write_sub_file(dir.idx)?);
+        layout.set_pos(write_sub_file(dir.pos)?);
+        layout.set_store(write_sub_file(dir.store)?);
+        layout.set_fast(write_sub_file(dir.fast)?);
+        layout.set_fieldnorm(write_sub_file(dir.fieldnorm)?);
+        self.props.set_tantivy_layout(layout);
 
         // --- Write metadata blocks ---
         let mut meta_checksum = 0;

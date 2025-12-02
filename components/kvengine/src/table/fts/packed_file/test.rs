@@ -7,7 +7,10 @@ use crate::{
     ia::manager::tests::IaFileTester,
     table::{
         file::LocalFile,
-        fts::iter::{IntPk, PkReader},
+        fts::{
+            dedicated_file::test::dummy_tantivy_dir,
+            iter::{IntPk, PkReader},
+        },
     },
 };
 
@@ -46,8 +49,8 @@ async fn from_local_file() -> Result<()> {
     builder.start_lp(15, 0, true, b"lp_local")?;
     builder.add_pk_int(1, 10, false)?;
     builder.add_pk_int(2, 9, true)?;
-    builder.set_tantivy_index(b"local_tantivy")?;
-    builder.finish_lp()?;
+    let tantivy_layout = dummy_tantivy_dir();
+    builder.finish_lp(&tantivy_layout)?;
     builder.finish()?;
 
     let file = LocalFile::open(2024, file_path.clone(), None, false)?;
@@ -135,8 +138,8 @@ async fn test_int_pk() -> Result<()> {
     builder.add_pk_int(1, 100, false)?;
     builder.add_pk_int(2, 99, false)?;
     builder.add_pk_int(3, 98, true)?;
-    builder.set_tantivy_index(b"tantivy_data_1")?;
-    builder.finish_lp()?;
+    let tantivy_layout = dummy_tantivy_dir();
+    builder.finish_lp(&tantivy_layout)?;
 
     // Second LP: lp2
     builder.start_lp(1, 1, true, b"lp2")?;
@@ -145,8 +148,8 @@ async fn test_int_pk() -> Result<()> {
     builder.add_pk_int(1, 60, false)?;
     builder.add_pk_int(10, 50, false)?;
     builder.add_pk_int(20, 49, false)?;
-    builder.set_tantivy_index(b"tantivy_data_2")?;
-    builder.finish_lp()?;
+    let tantivy_layout = dummy_tantivy_dir();
+    builder.finish_lp(&tantivy_layout)?;
 
     builder.finish()?;
 
@@ -204,8 +207,8 @@ async fn test_common_pk() -> Result<()> {
     builder.add_pk_common(b"pk_a", 200, false)?;
     builder.add_pk_common(b"pk_b", 199, false)?;
     builder.add_pk_common(b"pk_c", 198, true)?;
-    builder.set_tantivy_index(b"tantivy_common_1")?;
-    builder.finish_lp()?;
+    let tantivy_layout = dummy_tantivy_dir();
+    builder.finish_lp(&tantivy_layout)?;
 
     builder.finish()?;
 
@@ -259,15 +262,15 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     builder.add_pk_common(b"a_key", 450, false)?; // older same key
     builder.add_pk_common(b"b_key", 400, true)?;
     builder.add_pk_common(b"c_key", 350, false)?;
-    builder.set_tantivy_index(b"idx_comm")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     builder.start_lp(1, 0, true, b"lp_int")?;
     builder.add_pk_int(10, 300, false)?; // Newest
     builder.add_pk_int(10, 250, false)?; // Older version same PK
     builder.add_pk_int(11, 200, true)?; // A delete mark PK
-    builder.set_tantivy_index(b"idx_int")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     builder.finish()?;
 
@@ -357,24 +360,24 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     builder.start_lp(1, 0, true, b"lp_a")?;
     builder.add_pk_int(1, 300, false)?; // Single version
     builder.add_pk_int(2, 250, true)?; // Delete mark
-    builder.set_tantivy_index(b"tantivy_lp_a")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     // LP 2: lp_b
     builder.start_lp(1, 1, true, b"lp_b")?;
     builder.add_pk_int(10, 200, false)?;
     builder.add_pk_int(20, 190, false)?;
     builder.add_pk_int(30, 180, true)?;
-    builder.set_tantivy_index(b"tantivy_lp_b")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     // LP 3: lp_c with duplicate PK versions
     builder.start_lp(1, 2, true, b"lp_c")?;
     builder.add_pk_int(100, 160, false)?; // Newest
     builder.add_pk_int(100, 150, false)?; // Older version same PK
     builder.add_pk_int(110, 140, true)?;
-    builder.set_tantivy_index(b"tantivy_lp_c")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     builder.finish()?;
 
@@ -458,7 +461,7 @@ async fn test_empty_lp_not_allowed() -> Result<()> {
     let mut buffer = Vec::new();
     let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
     builder.start_lp(1, 0, true, b"lp1")?;
-    assert!(builder.finish_lp().is_err());
+    assert!(builder.finish_lp(&dummy_tantivy_dir()).is_err());
 
     Ok(())
 }
@@ -477,21 +480,21 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     builder.start_lp(1, 0, true, b"lp1")?;
     builder.add_pk_int(1, 100, false)?;
     builder.add_pk_int(2, 99, false)?;
-    builder.set_tantivy_index(b"tantivy_data_for_lp1")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     builder.start_lp(1, 1, false, b"lp2")?;
     builder.add_pk_common(b"key_a", 200, false)?;
     builder.add_pk_common(b"key_b", 199, true)?;
-    builder.set_tantivy_index(b"tantivy_data_for_lp2")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     builder.start_lp(1, 2, true, b"lp3")?;
     builder.add_pk_int(10, 300, false)?;
     builder.add_pk_int(20, 299, false)?;
     builder.add_pk_int(30, 298, true)?;
-    builder.set_tantivy_index(b"tantivy_data_for_lp3")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     builder.finish()?;
 
@@ -534,7 +537,7 @@ async fn test_checksum_data_block_corruption() -> Result<()> {
 
     builder.start_lp(1, 0, true, b"lp1")?;
     builder.add_pk_int(1, 100, false)?;
-    builder.finish_lp()?;
+    builder.finish_lp(&dummy_tantivy_dir())?;
     builder.finish()?;
 
     // Corrupt a byte in the data block
@@ -564,11 +567,11 @@ async fn test_get_lp_edge_cases() -> Result<()> {
 
     builder.start_lp(1, 1, true, b"lp_b")?;
     builder.add_pk_int(1, 100, false)?;
-    builder.finish_lp()?;
+    builder.finish_lp(&dummy_tantivy_dir())?;
 
     builder.start_lp(1, 3, true, b"lp_d")?;
     builder.add_pk_int(2, 200, false)?;
-    builder.finish_lp()?;
+    builder.finish_lp(&dummy_tantivy_dir())?;
 
     builder.finish()?;
 
@@ -615,24 +618,24 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     builder.start_lp(100, 1, true, &lp1)?;
     builder.add_pk_int(5, 100, false)?;
     builder.add_pk_int(10, 101, false)?;
-    builder.set_tantivy_index(b"index_data_1")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     // Table 200, Index 2, PK range: 1-3 (should be smallest overall)
     let lp2 = lp_key(200, 2);
     builder.start_lp(200, 2, true, &lp2)?;
     builder.add_pk_int(1, 200, false)?;
     builder.add_pk_int(3, 201, false)?;
-    builder.set_tantivy_index(b"index_data_2")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     // Table 300, Index 3, PK range: 15-20 (should be biggest overall)
     let lp3 = lp_key(300, 3);
     builder.start_lp(300, 3, true, &lp3)?;
     builder.add_pk_int(15, 300, false)?;
     builder.add_pk_int(20, 301, false)?;
-    builder.set_tantivy_index(b"index_data_3")?;
-    builder.finish_lp()?;
+    let dir = dummy_tantivy_dir();
+    builder.finish_lp(&dir)?;
 
     let _file_size = builder.finish()?;
 

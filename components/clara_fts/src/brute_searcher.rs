@@ -406,8 +406,6 @@ mod tests {
 mod benches {
     use std::{fs, hint::black_box, io};
 
-    use tantivy::directory::DirectoryClone;
-
     use super::*;
     use crate::query::test_util::{make_scored_query, PlainFtsQueryInfo};
 
@@ -458,16 +456,12 @@ mod benches {
     fn bench_scored_tantivy_searcher_prebuilt(b: &mut test::Bencher) {
         let data = prepare_bench_data();
 
-        let mut idx_writer = crate::index_writer::TantivyIndexWriter::new(
-            "STANDARD_V1",
-            tantivy::directory::RamDirectory::create().box_clone(),
-        )
-        .unwrap();
+        let mut idx_writer = crate::index_writer::IndexWriterInMemory::new("STANDARD_V1").unwrap();
         for d in &data {
             idx_writer.add_document(d).unwrap();
         }
-        let idx = idx_writer.finalize().unwrap();
-        let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
+        let idx_data = idx_writer.finalize().unwrap();
+        let idx_reader = crate::IndexReader::new_memory(idx_data).unwrap();
 
         let mut results = Vec::new();
         let query_obj = make_scored_query(&PlainFtsQueryInfo {
@@ -497,16 +491,13 @@ mod benches {
         });
 
         b.iter(|| {
-            let mut idx_writer = crate::index_writer::TantivyIndexWriter::new(
-                "STANDARD_V1",
-                tantivy::directory::RamDirectory::create().box_clone(),
-            )
-            .unwrap();
+            let mut idx_writer =
+                crate::index_writer::IndexWriterInMemory::new("STANDARD_V1").unwrap();
             for d in &data {
                 idx_writer.add_document(d).unwrap();
             }
-            let idx = idx_writer.finalize().unwrap();
-            let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
+            let idx_data = idx_writer.finalize().unwrap();
+            let idx_reader = crate::IndexReader::new_memory(idx_data).unwrap();
             idx_reader.search(&query_obj, &mut results).unwrap();
             let matches = results.len();
             black_box(matches);

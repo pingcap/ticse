@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use clara_fts::{MergedFileAsDirectory, MergedFileFromDirectory, MergedFileFromRamDirectory};
+use clara_fts::{MergedFileFromDirectory, MergedFileFromRamDirectory};
 use tantivy::{directory::OwnedBytes, fastfield::AliveBitSet};
 
 use crate::table::fts::iter::OrderedPkIterator;
@@ -186,17 +186,10 @@ where
     })
 }
 
-/// Opens a Tantivy index from merged file bytes.
-pub fn open_tantivy_index_from_bytes(data: Bytes) -> Result<tantivy::Index> {
-    let directory = MergedFileAsDirectory::from_bytes(data)?;
-    let index = tantivy::Index::open(directory)?;
-    Ok(index)
-}
-
 /// Merge one or more Tantivy indexes into a single in-memory directory using
 /// the provided mapping and optional alive bitsets.
 pub fn merge_tantivy_indexes(
-    indexes: Vec<tantivy::Index>,
+    indexes: &[tantivy::Index],
     merge_mapping: &MergeMapping,
 ) -> Result<MergedFileFromRamDirectory> {
     if indexes.is_empty() {
@@ -366,23 +359,12 @@ fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) ->
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use clara_fts::IndexWriterInMemory;
     use tantivy::{common::BitSet, DocAddress};
 
     use super::*;
 
     fn build_index(docs: &[&str]) -> Result<tantivy::Index> {
-        let mut writer = IndexWriterInMemory::new("STANDARD_V1")?;
-        for doc in docs {
-            if doc.is_empty() {
-                writer.add_null()?;
-            } else {
-                writer.add_document(doc)?;
-            }
-        }
-        let bytes = writer.finalize()?;
-        open_tantivy_index_from_bytes(Bytes::from(bytes))
+        clara_fts::index_for_test(docs)?.finalize()
     }
 
     fn alive_bitset(max_doc: u32, keep: &[u32]) -> Option<Vec<u8>> {
@@ -430,7 +412,7 @@ mod tests {
             ],
             src_alive_bitsets: vec![alive_bitset(3, &[0, 2])],
         };
-        let merged_dir = merge_tantivy_indexes(vec![index], &mapping)?;
+        let merged_dir = merge_tantivy_indexes(&[index], &mapping)?;
         let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
         assert_eq!(doc_texts(&merged_index)?, vec!["a", "c"]);
         Ok(())
@@ -447,7 +429,7 @@ mod tests {
             ],
             src_alive_bitsets: vec![alive_bitset(2, &[1]), alive_bitset(2, &[1])],
         };
-        let merged_dir = merge_tantivy_indexes(vec![index1, index2], &mapping)?;
+        let merged_dir = merge_tantivy_indexes(&[index1, index2], &mapping)?;
         let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
         assert_eq!(doc_texts(&merged_index)?, vec!["b", "d"]);
         Ok(())
@@ -468,7 +450,7 @@ mod tests {
             // Bitset claims larger max_doc than segment.
             src_alive_bitsets: vec![alive_bitset(max_doc + 1, &[0])],
         };
-        let err = merge_tantivy_indexes(vec![index], &mapping);
+        let err = merge_tantivy_indexes(&[index], &mapping);
         assert!(err.is_err());
         Ok(())
     }
@@ -491,7 +473,7 @@ mod tests {
             // Bitset claims smaller max_doc than segment.
             src_alive_bitsets: vec![Some(alive)],
         };
-        let err = merge_tantivy_indexes(vec![index], &mapping);
+        let err = merge_tantivy_indexes(&[index], &mapping);
         assert!(err.is_err());
         Ok(())
     }
@@ -514,7 +496,7 @@ mod tests {
                 alive_bitset(1, &[]),  // C remove all
             ],
         };
-        let merged_dir = merge_tantivy_indexes(vec![index_a, index_b, index_c], &mapping)?;
+        let merged_dir = merge_tantivy_indexes(&[index_a, index_b, index_c], &mapping)?;
         let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
         assert_eq!(doc_texts(&merged_index)?, vec!["a0", "b1", "a1"]);
         Ok(())
@@ -527,7 +509,7 @@ mod tests {
             doc_mapping: vec![],
             src_alive_bitsets: vec![alive_bitset(2, &[])],
         };
-        let merged_dir = merge_tantivy_indexes(vec![index], &mapping)?;
+        let merged_dir = merge_tantivy_indexes(&[index], &mapping)?;
         let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
         let reader = merged_index.reader()?;
         assert_eq!(reader.searcher().num_docs(), 0);
@@ -541,7 +523,7 @@ mod tests {
             doc_mapping: vec![DocAddress::new(0, 0), DocAddress::new(0, 1)],
             src_alive_bitsets: vec![None],
         };
-        let merged_dir = merge_tantivy_indexes(vec![index], &mapping)?;
+        let merged_dir = merge_tantivy_indexes(&[index], &mapping)?;
         let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
         assert_eq!(doc_texts(&merged_index)?, vec!["p", "q"]);
         Ok(())
@@ -560,7 +542,7 @@ mod tests {
             ],
             src_alive_bitsets: vec![None, None],
         };
-        let merged_dir = merge_tantivy_indexes(vec![index1, index2], &mapping)?;
+        let merged_dir = merge_tantivy_indexes(&[index1, index2], &mapping)?;
         let merged_index = tantivy::Index::open(merged_dir.directory().box_clone())?;
         assert_eq!(doc_texts(&merged_index)?, vec!["a", "c", "b", "d"]);
         Ok(())
