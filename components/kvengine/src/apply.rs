@@ -47,18 +47,24 @@ pub struct ChangeSet {
 
     /// This field is set before loading files, so that when we meet a
     /// PackedFile after loading the file we can know which level to put into.
-    unsafe_fts_l0_info: HashMap<u64, &'static kvenginepb::FtsL0Info>, /* file id
-                                                                       * ->
-                                                                       * info in self.
-                                                                       * change_set */
-    unsafe_fts_l1_info: HashMap<u64, &'static kvenginepb::FtsL1Info>, /* file id
-                                                                       * ->
-                                                                       * info in self.
-                                                                       * change_set */
-    unsafe_fts_l2_info: HashMap<u64, &'static kvenginepb::FtsL2Info>, /* file id
-                                                                       * ->
-                                                                       * info in self.
-                                                                       * change_set */
+    unsafe_fts_l0_info: HashMap<u64, &'static kvenginepb::FtsPackedFileInfo>, /* file
+                                                                               * id ->
+                                                                               * info
+                                                                               * in
+                                                                               * self.
+                                                                               * change_set */
+    unsafe_fts_l1_info: HashMap<u64, &'static kvenginepb::FtsPackedFileInfo>, /* file
+                                                                               * id ->
+                                                                               * info
+                                                                               * in
+                                                                               * self.
+                                                                               * change_set */
+    unsafe_fts_l2_info: HashMap<u64, &'static kvenginepb::FtsDedFileInfo>, /* file
+                                                                            * id ->
+                                                                            * info
+                                                                            * in
+                                                                            * self.
+                                                                            * change_set */
 
     /// This field is set after loading files.
     pub fts_l0_files: HashMap<u64, L0File>,
@@ -124,18 +130,18 @@ impl ChangeSet {
         // for the file preparation.
         let mut packed_file_info_l0 = HashMap::new();
         let mut packed_file_info_l1 = HashMap::new();
-        let mut fill_fts_l0 = |files: &[kvenginepb::FtsL0Info]| {
+        let mut fill_fts_l0 = |files: &[kvenginepb::FtsPackedFileInfo]| {
             for info in files.iter() {
                 packed_file_info_l0.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
             }
         };
-        let mut fill_fts_l1 = |files: &[kvenginepb::FtsL1Info]| {
+        let mut fill_fts_l1 = |files: &[kvenginepb::FtsPackedFileInfo]| {
             for info in files.iter() {
                 packed_file_info_l1.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
             }
         };
         let mut packed_file_info_l2 = HashMap::new();
-        let mut fill_fts_l2 = |files: &[kvenginepb::FtsL2Info]| {
+        let mut fill_fts_l2 = |files: &[kvenginepb::FtsDedFileInfo]| {
             for info in files.iter() {
                 packed_file_info_l2.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
             }

@@ -70,11 +70,11 @@ pub struct ShardMeta {
     /// it is incremental update or index add.
     pub fts_indexes: HashSet<(i64 /* table_id */, i64 /* index_id */)>,
     /// FTS Level 0 files (order is not guaranteed).
-    pub fts_l0_files: Vec<kvenginepb::FtsL0Info>,
+    pub fts_l0_files: Vec<kvenginepb::FtsPackedFileInfo>,
     /// FTS Level 1 packed partitions (order is not guaranteed).
-    pub fts_l1_files: Vec<kvenginepb::FtsL1Info>,
+    pub fts_l1_files: Vec<kvenginepb::FtsPackedFileInfo>,
     /// FTS Level 2 dedicated partitions grouped by logical partition.
-    pub fts_l2_files: Vec<kvenginepb::FtsL2Info>,
+    pub fts_l2_files: Vec<kvenginepb::FtsDedFileInfo>,
 
     /// The following are memory-based field(s).
     ///
@@ -1962,7 +1962,7 @@ impl FileMeta {
         )
     }
 
-    pub fn from_fts_l0_file(fts_file: &kvenginepb::FtsL0Info) -> Self {
+    pub fn from_fts_l0_file(fts_file: &kvenginepb::FtsPackedFileInfo) -> Self {
         Self::new(
             0,
             0,
@@ -1974,7 +1974,7 @@ impl FileMeta {
         )
     }
 
-    pub fn from_fts_l1_file(fts_file: &kvenginepb::FtsL1Info) -> Self {
+    pub fn from_fts_l1_file(fts_file: &kvenginepb::FtsPackedFileInfo) -> Self {
         Self::new(
             0,
             0,
@@ -1986,7 +1986,7 @@ impl FileMeta {
         )
     }
 
-    pub fn from_fts_l2_file(fts_file: &kvenginepb::FtsL2Info) -> Self {
+    pub fn from_fts_l2_file(fts_file: &kvenginepb::FtsDedFileInfo) -> Self {
         Self::new(
             0,
             0,
@@ -2700,13 +2700,13 @@ mod tests {
         target.fts_indexes.insert((table_id, 1));
         target
             .fts_l0_files
-            .push(new_fts_l0_info(8000, table_id, 0, 40, 5));
+            .push(new_fts_packed_info(8000, table_id, 0, 40, Some(5)));
         target
             .fts_l1_files
-            .push(new_fts_l1_info(8100, table_id, 0, 40));
+            .push(new_fts_packed_info(8100, table_id, 0, 40, None));
         target
             .fts_l2_files
-            .push(new_fts_l2_info(8200, table_id, 0, 40));
+            .push(new_fts_ded_info(8200, table_id, 0, 40));
 
         let mut source = new_shard_meta_for_range(keyspace_id, table_id, 50, 100, 30);
         source.fts_l0_snap_version = 9;
@@ -2715,16 +2715,16 @@ mod tests {
         let incoming_l0_id = 8300;
         source
             .fts_l0_files
-            .push(new_fts_l0_info(incoming_l0_id, table_id, 60, 90, 9));
+            .push(new_fts_packed_info(incoming_l0_id, table_id, 60, 90, Some(9)));
         source
             .fts_l1_files
-            .push(new_fts_l1_info(8400, table_id, 60, 95));
+            .push(new_fts_packed_info(8400, table_id, 60, 95, None));
         source
             .fts_l2_files
-            .push(new_fts_l2_info(8500, table_id, 60, 95));
+            .push(new_fts_ded_info(8500, table_id, 60, 95));
         source
             .fts_l2_files
-            .push(new_fts_l2_info(8600, table_id + 1, 60, 95));
+            .push(new_fts_ded_info(8600, table_id + 1, 60, 95));
 
         target.commit_merge(&source, 500);
 
@@ -2785,39 +2785,39 @@ mod tests {
         let other_l0_id = 9002;
         parent
             .fts_l0_files
-            .push(new_fts_l0_info(left_l0_id, table_id, 0, 40, 11));
+            .push(new_fts_packed_info(left_l0_id, table_id, 0, 40, Some(11)));
         parent
             .fts_l0_files
-            .push(new_fts_l0_info(right_l0_id, table_id, 60, 95, 11));
+            .push(new_fts_packed_info(right_l0_id, table_id, 60, 95, Some(11)));
         parent
             .fts_l0_files
-            .push(new_fts_l0_info(other_l0_id, table_id + 1, 0, 40, 11));
+            .push(new_fts_packed_info(other_l0_id, table_id + 1, 0, 40, Some(11)));
 
         let left_l1_id = 9100;
         let right_l1_id = 9101;
         let other_l1_id = 9102;
         parent
             .fts_l1_files
-            .push(new_fts_l1_info(left_l1_id, table_id, 0, 40));
+            .push(new_fts_packed_info(left_l1_id, table_id, 0, 40, None));
         parent
             .fts_l1_files
-            .push(new_fts_l1_info(right_l1_id, table_id, 60, 95));
+            .push(new_fts_packed_info(right_l1_id, table_id, 60, 95, None));
         parent
             .fts_l1_files
-            .push(new_fts_l1_info(other_l1_id, table_id + 1, 0, 40));
+            .push(new_fts_packed_info(other_l1_id, table_id + 1, 0, 40, None));
 
         let left_l2_id = 9200;
         let right_l2_id = 9201;
         let other_l2_id = 9202;
         parent
             .fts_l2_files
-            .push(new_fts_l2_info(left_l2_id, table_id, 0, 40));
+            .push(new_fts_ded_info(left_l2_id, table_id, 0, 40));
         parent
             .fts_l2_files
-            .push(new_fts_l2_info(right_l2_id, table_id, 60, 95));
+            .push(new_fts_ded_info(right_l2_id, table_id, 60, 95));
         parent
             .fts_l2_files
-            .push(new_fts_l2_info(other_l2_id, table_id + 1, 0, 40));
+            .push(new_fts_ded_info(other_l2_id, table_id + 1, 0, 40));
 
         let split_key = outer_row_key(keyspace_id, table_id, 50);
         let mut split = kvenginepb::Split::new();
@@ -3002,41 +3002,30 @@ mod tests {
         meta
     }
 
-    fn new_fts_l0_info(
+    fn new_fts_packed_info(
         id: u64,
         table_id: i64,
         smallest_handle: i64,
         biggest_handle: i64,
-        snap_version: u64,
-    ) -> kvenginepb::FtsL0Info {
-        let mut info = kvenginepb::FtsL0Info::new();
+        snap_version: Option<u64>,
+    ) -> kvenginepb::FtsPackedFileInfo {
+        let mut info = kvenginepb::FtsPackedFileInfo::new();
         info.set_id(id);
         info.set_smallest(encode_row_key(table_id, smallest_handle));
         info.set_biggest(encode_row_key(table_id, biggest_handle));
-        info.set_snap_version(snap_version);
+        if let Some(snap_version) = snap_version {
+            info.set_snap_version(snap_version);
+        }
         info
     }
 
-    fn new_fts_l1_info(
+    fn new_fts_ded_info(
         id: u64,
         table_id: i64,
         smallest_handle: i64,
         biggest_handle: i64,
-    ) -> kvenginepb::FtsL1Info {
-        let mut info = kvenginepb::FtsL1Info::new();
-        info.set_id(id);
-        info.set_smallest(encode_row_key(table_id, smallest_handle));
-        info.set_biggest(encode_row_key(table_id, biggest_handle));
-        info
-    }
-
-    fn new_fts_l2_info(
-        id: u64,
-        table_id: i64,
-        smallest_handle: i64,
-        biggest_handle: i64,
-    ) -> kvenginepb::FtsL2Info {
-        let mut info = kvenginepb::FtsL2Info::new();
+    ) -> kvenginepb::FtsDedFileInfo {
+        let mut info = kvenginepb::FtsDedFileInfo::new();
         info.set_id(id);
         info.set_smallest(encode_row_key(table_id, smallest_handle));
         info.set_biggest(encode_row_key(table_id, biggest_handle));

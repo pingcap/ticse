@@ -37,7 +37,7 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
         prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    util::{dedicated_summary_to_l2_info, packed_summary_to_l0_info, packed_summary_to_l1_info},
+    util::{dedicated_summary_to_info, packed_summary_to_info},
     DeletePrefixes, FileMeta, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
 };
 
@@ -1656,7 +1656,7 @@ fn build_packed(
         ))
         .unwrap();
 
-    let info = packed_summary_to_l0_info(file_id, summary, snap_version);
+    let info = packed_summary_to_info(file_id, summary, Some(snap_version));
     let packed = PackedFile::new_with_info(raw_file, info).unwrap();
 
     (file_id, L0File::new(packed))
@@ -1699,7 +1699,7 @@ fn build_l1_file(
             dfs::Options::default().with_type(FileType::FtsPackedFile),
         ))
         .unwrap();
-    let info = packed_summary_to_l1_info(file_id, summary);
+    let info = packed_summary_to_info(file_id, summary, None);
     let packed = PackedFile::new_with_info(raw_file, info).unwrap();
     (file_id, L1File::new(packed))
 }
@@ -1740,7 +1740,7 @@ fn build_dedicated(
             dfs::Options::default().with_type(FileType::FtsDedicatedFile),
         ))
         .unwrap();
-    let info = dedicated_summary_to_l2_info(file_id, summary.clone());
+    let info = dedicated_summary_to_info(file_id, summary.clone());
     let file_meta = FileMeta {
         cf: 0,
         level: 0,

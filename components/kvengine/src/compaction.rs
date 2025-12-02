@@ -75,9 +75,9 @@ use crate::{
     },
     table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
     util::{
-        append_fts_update, dedicated_summary_to_l2_info, new_blob_create_pb,
+        append_fts_update, dedicated_summary_to_info, new_blob_create_pb,
         new_columnar_create_pb, new_table_create_pb, new_vector_index_file_pb,
-        packed_summary_to_l0_info, packed_summary_to_l1_info, patch_remove_to_fts_update,
+        packed_summary_to_info, patch_remove_to_fts_update,
     },
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
@@ -3778,11 +3778,9 @@ async fn compact_fts_inplace(
                             .create(new_id, data, packed_dfs_opts)
                             .await
                             .map_err(Error::DfsError)?;
-                        update.mut_l0_add_files().push(packed_summary_to_l0_info(
-                            new_id,
-                            summary,
-                            snap_version,
-                        ));
+                        update
+                            .mut_l0_add_files()
+                            .push(packed_summary_to_info(new_id, summary, Some(snap_version)));
                         update.mut_l0_remove_files().push(task.id);
                     }
                 }
@@ -3808,7 +3806,7 @@ async fn compact_fts_inplace(
                             .map_err(Error::DfsError)?;
                         update
                             .mut_l1_add_files()
-                            .push(packed_summary_to_l1_info(new_id, summary));
+                            .push(packed_summary_to_info(new_id, summary, None));
                         update.mut_l1_remove_files().push(task.id);
                     }
                 }
@@ -3834,7 +3832,7 @@ async fn compact_fts_inplace(
                             .map_err(Error::DfsError)?;
                         update
                             .mut_l2_add_files()
-                            .push(dedicated_summary_to_l2_info(new_id, summary));
+                            .push(dedicated_summary_to_info(new_id, summary));
                         update.mut_l2_remove_files().push(task.id);
                     }
                 }
@@ -6411,12 +6409,9 @@ async fn fts_create_l0_update(
 
     fs.create(file_id, fts_data, dfs_opts).await?;
 
-    // Create FtsL0Info for the new FTS file
-    ret.mut_l0_add_files().push(packed_summary_to_l0_info(
-        file_id,
-        summary,
-        req.snap_version,
-    ));
+    // Create FtsPackedFileInfo for the new FTS file
+    ret.mut_l0_add_files()
+        .push(packed_summary_to_info(file_id, summary, Some(req.snap_version)));
 
     ret.set_set_snap_version(req.snap_version);
 
@@ -6509,13 +6504,10 @@ async fn fts_add_index_update(
 
     fs.create(file_id, fts_data, dfs_opts).await?;
 
-    // Create FtsL0Info for the new FTS file
+    // Create FtsPackedFileInfo for the new FTS file
     // Use current_snap_version since this is historical data
-    ret.mut_l0_add_files().push(packed_summary_to_l0_info(
-        file_id,
-        summary,
-        req.current_snap_version,
-    ));
+    ret.mut_l0_add_files()
+        .push(packed_summary_to_info(file_id, summary, Some(req.current_snap_version)));
 
     info!(
         "FTS add index result: created file {} for {} new indexes",
@@ -6606,7 +6598,7 @@ async fn fts_l0_compact(
         ctx.dfs.create(file_id, f.data.clone(), dfs_opts).await?;
 
         ret.mut_l1_add_files()
-            .push(packed_summary_to_l1_info(file_id, f.summary));
+            .push(packed_summary_to_info(file_id, f.summary, None));
     }
 
     for f in merge_outputs.l2_files.into_iter() {
@@ -6616,7 +6608,7 @@ async fn fts_l0_compact(
             .await?;
 
         ret.mut_l2_add_files()
-            .push(dedicated_summary_to_l2_info(file_id, f.summary));
+            .push(dedicated_summary_to_info(file_id, f.summary));
     }
 
     Ok(ret)
@@ -6688,7 +6680,7 @@ async fn fts_l2_compact(
     }
 
     ret.mut_l2_add_files()
-        .push(dedicated_summary_to_l2_info(file_id, summary));
+        .push(dedicated_summary_to_info(file_id, summary));
 
     Ok(ret)
 }

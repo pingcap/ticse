@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use kvenginepb::{FtsL0Info, FtsL1Info, FtsL2Info};
+use kvenginepb::{FtsDedFileInfo, FtsPackedFileInfo};
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
 use crate::table::{BoundedDataSet, DataBound, InnerKey};
@@ -11,17 +11,17 @@ use crate::table::{BoundedDataSet, DataBound, InnerKey};
 /// It is a light wrapper over PackedFile with some additional L0 metadata which
 /// is not recorded in the file.
 #[derive(Clone, Debug)]
-pub struct L0File(PackedFile<FtsL0Info>);
+pub struct L0File(PackedFile<FtsPackedFileInfo>);
 
 impl L0File {
     /// Create a new L0 file wrapper from a PackedFile
-    pub fn new(packed_file: PackedFile<FtsL0Info>) -> Self {
+    pub fn new(packed_file: PackedFile<FtsPackedFileInfo>) -> Self {
         Self(packed_file)
     }
 }
 
 impl std::ops::Deref for L0File {
-    type Target = PackedFile<FtsL0Info>;
+    type Target = PackedFile<FtsPackedFileInfo>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -40,16 +40,16 @@ impl BoundedDataSet for L0File {
 
 /// The in-memory representation of a single FTS L1 packed file.
 #[derive(Clone, Debug)]
-pub struct L1File(PackedFile<FtsL1Info>);
+pub struct L1File(PackedFile<FtsPackedFileInfo>);
 
 impl L1File {
-    pub fn new(packed_file: PackedFile<FtsL1Info>) -> Self {
+    pub fn new(packed_file: PackedFile<FtsPackedFileInfo>) -> Self {
         Self(packed_file)
     }
 }
 
 impl std::ops::Deref for L1File {
-    type Target = PackedFile<FtsL1Info>;
+    type Target = PackedFile<FtsPackedFileInfo>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -68,16 +68,16 @@ impl BoundedDataSet for L1File {
 
 /// The in-memory representation of a single FTS L2 dedicated file.
 #[derive(Clone, Debug)]
-pub struct L2File(EDedicatedFile<FtsL2Info>);
+pub struct L2File(EDedicatedFile<FtsDedFileInfo>);
 
 impl L2File {
-    pub fn new(file: EDedicatedFile<FtsL2Info>) -> Self {
+    pub fn new(file: EDedicatedFile<FtsDedFileInfo>) -> Self {
         Self(file)
     }
 }
 
 impl std::ops::Deref for L2File {
-    type Target = EDedicatedFile<FtsL2Info>;
+    type Target = EDedicatedFile<FtsDedFileInfo>;
 
     fn deref(&self) -> &Self::Target {
         &self.0

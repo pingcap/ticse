@@ -131,9 +131,9 @@ message Snapshot {
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;
   uint64 fts_l0_snap_version = 41;
-  repeated FtsL0Info fts_l0_files = 45;
-  repeated FtsL1Info fts_l1_files = 46;
-  repeated FtsL2Info fts_l2_files = 47;
+  repeated FtsPackedFileInfo fts_l0_files = 45;
+  repeated FtsPackedFileInfo fts_l1_files = 46;
+  repeated FtsDedFileInfo fts_l2_files = 47;
 }
 
 message L0Create {
@@ -283,25 +283,18 @@ message VectorIndexDef {
   repeated bytes spec_values = 5;
 }
 
-message FtsL0Info {
+message FtsPackedFileInfo {
   uint64 id = 1;
   uint32 meta_offset = 2;
 
   bytes smallest = 3;
   bytes biggest = 4;
+
+  // Only available for FTS L0 files.
   uint64 snap_version = 5;
 }
 
-message FtsL1Info {
-  uint64 id = 1;
-  uint32 meta_offset = 2;
-
-  // Row key range covered by this file.
-  bytes smallest = 3;
-  bytes biggest = 4;
-}
-
-message FtsL2Info {
+message FtsDedFileInfo {
   uint64 id = 1;
   uint32 meta_offset = 2;
 
@@ -311,17 +304,22 @@ message FtsL2Info {
 }
 
 message FtsUpdate {
-  uint64 set_snap_version = 1; // Optional watermark update
-  repeated TableIndexId add_tracked_indexes =
-      2; // Addition - add new indexes to existing configuration
-  repeated FtsL0Info l0_add_files = 3; // Addition - add new FTS L0 files
-  repeated uint64 l0_remove_files = 4; // Removal - remove old FTS L0 files
-  repeated FtsL1Info l1_add_files = 5; // Addition - add new FTS L1 files
-  repeated uint64 l1_remove_files = 6; // Removal - remove old FTS L1 files
-  repeated FtsL2Info l2_add_files =
-      7; // Addition - add new FTS L2 dedicated files
-  repeated uint64 l2_remove_files =
-      8; // Removal - remove old FTS L2 dedicated files
+  // Optional watermark update
+  uint64 set_snap_version = 1;
+  // Addition - add new indexes to existing configuration
+  repeated TableIndexId add_tracked_indexes = 2;
+  // Addition - add new FTS L0 files
+  repeated FtsPackedFileInfo l0_add_files = 3;
+  // Removal - remove old FTS L0 files
+  repeated uint64 l0_remove_files = 4;
+  // Addition - add new FTS L1 files
+  repeated FtsPackedFileInfo l1_add_files = 5;
+  // Removal - remove old FTS L1 files
+  repeated uint64 l1_remove_files = 6;
+  // Addition - add new FTS L2 dedicated files
+  repeated FtsDedFileInfo l2_add_files = 7;
+  // Removal - remove old FTS L2 dedicated files
+  repeated uint64 l2_remove_files = 8;
 }
 
 message ClearColumnar { uint64 restore_version = 1; }
