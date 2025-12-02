@@ -6,8 +6,6 @@ use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
 
-use crate::*;
-
 make_static_metric! {
     pub label_enum LogQueueKind {
         rewrite,

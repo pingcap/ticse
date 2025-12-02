@@ -10,7 +10,7 @@ use kvproto::{
 };
 use raft::eraftpb::Entry;
 
-use crate::{metrics::*, RfEngine, WriteBatch};
+use crate::{RfEngine, WriteBatch};
 
 impl RaftEngineReadOnly for RfEngine {
     fn is_empty(&self) -> Result<bool> {
