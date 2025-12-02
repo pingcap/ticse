@@ -34,6 +34,11 @@ impl RfstoreConfigManager {
     pub fn get_config(&self) -> Config {
         self.config.value().clone()
     }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn apply_pool(&self) -> FuturePool {
+        self.apply_pool.clone()
+    }
 }
 
 impl ConfigManager for RfstoreConfigManager {

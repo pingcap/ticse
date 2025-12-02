@@ -127,5 +127,20 @@ fn test_rfstore_online_config() {
             .unwrap();
     }
 
+    // test change apply pool size
+    let apply_pool = rfstore_cfg_mgr.apply_pool();
+    for size in [1, 2, 1, 2] {
+        let mut change = HashMap::new();
+        // NOTE: the origin input `apply_pool_size` is converted to
+        // `apply_batch_system.pool_size` in function `serde_to_online_config`
+        change.insert(
+            "apply_batch_system.pool_size".to_string(),
+            ConfigValue::Usize(size),
+        );
+        rfstore_cfg_mgr.dispatch(change).unwrap();
+
+        assert_eq!(apply_pool.get_pool_size(), size);
+    }
+
     // TODO: test more configs here.
 }
