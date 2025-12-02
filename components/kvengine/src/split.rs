@@ -799,8 +799,8 @@ fn split_fts_levels(
     for file in old_levels.l0() {
         if fts_file_overlaps(
             shard_bound,
-            file.info().get_smallest(),
-            file.info().get_biggest(),
+            file.props().get_smallest_key(),
+            file.props().get_biggest_key(),
         ) {
             l0_files.push(file.clone());
         }
@@ -812,8 +812,8 @@ fn split_fts_levels(
     for file in old_levels.l1() {
         if fts_file_overlaps(
             shard_bound,
-            file.info().get_smallest(),
-            file.info().get_biggest(),
+            file.props().get_smallest_key(),
+            file.props().get_biggest_key(),
         ) {
             l1_files.push(file.clone());
         }

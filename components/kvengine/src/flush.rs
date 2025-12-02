@@ -341,7 +341,7 @@ impl Engine {
                             .fts_levels
                             .l0()
                             .iter()
-                            .map(|file| file.info().clone())
+                            .map(|file| file.build_info())
                             .collect::<Vec<_>>()
                             .into(),
                     );
@@ -351,7 +351,7 @@ impl Engine {
                             .fts_levels
                             .l1()
                             .iter()
-                            .map(|file| file.info().clone())
+                            .map(|file| file.build_info())
                             .collect::<Vec<_>>()
                             .into(),
                     );

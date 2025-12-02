@@ -189,7 +189,6 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 pub fn packed_summary_to_info(
     file_id: u64,
     summary: PackedFileBuildSummary,
-    snap_version: Option<u64>, // Required for L0 files
 ) -> kvenginepb::FtsPackedFileInfo {
     let mut props = summary.props;
     kvenginepb::FtsPackedFileInfo {
@@ -197,7 +196,7 @@ pub fn packed_summary_to_info(
         meta_offset: summary.meta_offset,
         smallest: props.take_smallest_key(),
         biggest: props.take_biggest_key(),
-        snap_version: snap_version.unwrap_or(0),
+        snap_version: props.get_snap_version(),
 
         // We use explicit fields to avoid missing new fields in the future.
         unknown_fields: Default::default(),

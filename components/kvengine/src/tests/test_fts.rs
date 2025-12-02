@@ -27,9 +27,9 @@ use crate::{
         file::{File, InMemFile},
         fts::{
             lp_key, test_util::SchemaBuilder, CacheType, DedicatedFileBuilder,
-            DedicatedFileBuilderOptions, EDedicatedFile, FtsLevels, HBlockCache, IntPk, L0File,
-            L1File, L2File, OrderedPkIterator, PackedFile, PackedFileBuilder,
-            PackedFileBuilderOptions, PkReader, PkType,
+            DedicatedFileBuilderOptions, EDedicatedFile, FtsLevels, HBlockCache, IntPk, L2File,
+            OrderedPkIterator, PackedFile, PackedFileBuilder, PackedFileBuilderOptions, PkReader,
+            PkType,
         },
         schema_file::{build_schema_file, SchemaFile},
     },
@@ -37,7 +37,7 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
         prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    util::{dedicated_summary_to_info, packed_summary_to_info},
+    util::dedicated_summary_to_info,
     DeletePrefixes, FileMeta, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
 };
 
@@ -872,15 +872,17 @@ fn test_fts_cleanup_compaction_removes_orphans() {
         Doc::new(200, 800, false, "orphan date"),
     ];
 
-    let (tracked_l1_id, tracked_l1) = build_l1_file(
+    let (tracked_l1_id, tracked_l1) = build_packed(
         &engine,
         &mut allocate_id,
         &[(table_id, tracked_index, tracked_docs.clone())],
+        0,
     );
-    let (orphan_l1_id, orphan_l1) = build_l1_file(
+    let (orphan_l1_id, orphan_l1) = build_packed(
         &engine,
         &mut allocate_id,
         &[(table_id, orphan_index, orphan_docs.clone())],
+        0,
     );
     let (tracked_l2_id, tracked_l2) = build_dedicated(
         &engine,
@@ -1515,14 +1517,14 @@ fn test_fts_split_merge() {
         levels_low
             .l0()
             .iter()
-            .map(|file| file.info().clone())
+            .map(|file| file.build_info())
             .collect(),
     );
     snap.set_fts_l1_files(
         levels_low
             .l1()
             .iter()
-            .map(|file| file.info().clone())
+            .map(|file| file.build_info())
             .collect(),
     );
     let fts_l2_files = levels_low
@@ -1572,7 +1574,7 @@ fn test_fts_split_merge() {
     );
 }
 
-fn collect_packed_handles(file: &L0File, table_id: i64) -> Vec<i64> {
+fn collect_packed_handles(file: &PackedFile, table_id: i64) -> Vec<i64> {
     block_on(async {
         let mut iter = file.lp_iter().unwrap();
         let mut handles = Vec::new();
@@ -1622,10 +1624,10 @@ fn build_packed(
     allocate_id: &mut dyn FnMut() -> u64,
     lps: &[(i64, i64, Vec<Doc>)],
     snap_version: u64,
-) -> (u64, L0File) {
+) -> (u64, PackedFile) {
     let file_id = allocate_id();
     let mut buffer = Vec::new();
-    let summary = {
+    {
         let mut builder = PackedFileBuilder::new(
             Cursor::new(&mut buffer),
             PackedFileBuilderOptions::default(),
@@ -1642,8 +1644,8 @@ fn build_packed(
             let index_dir = build_index(docs);
             builder.finish_lp(&index_dir).unwrap();
         }
-        builder.finish().unwrap()
-    };
+        builder.finish(snap_version).unwrap();
+    }
     let raw_file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, Bytes::from(buffer)));
     let data = raw_file.read(0, raw_file.size() as usize).unwrap();
     engine
@@ -1656,52 +1658,9 @@ fn build_packed(
         ))
         .unwrap();
 
-    let info = packed_summary_to_info(file_id, summary, Some(snap_version));
-    let packed = PackedFile::new_with_info(raw_file, info).unwrap();
+    let packed = PackedFile::new(raw_file).unwrap();
 
-    (file_id, L0File::new(packed))
-}
-
-fn build_l1_file(
-    engine: &TestEngine,
-    allocate_id: &mut dyn FnMut() -> u64,
-    lps: &[(i64, i64, Vec<Doc>)],
-) -> (u64, L1File) {
-    let file_id = allocate_id();
-    let mut buffer = Vec::new();
-    let summary = {
-        let mut builder = PackedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            PackedFileBuilderOptions::default(),
-        );
-        for (table_id, index_id, docs) in lps.iter() {
-            builder
-                .start_lp(*table_id, *index_id, true, &lp_key(*table_id, *index_id))
-                .unwrap();
-            for doc in docs {
-                builder
-                    .add_pk_int(doc.handle, doc.version, doc.deleted)
-                    .unwrap();
-            }
-            let index_dir = build_index(docs);
-            builder.finish_lp(&index_dir).unwrap();
-        }
-        builder.finish().unwrap()
-    };
-    let raw_file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, Bytes::from(buffer)));
-    let data = raw_file.read(0, raw_file.size() as usize).unwrap();
-    engine
-        .fs
-        .get_runtime()
-        .block_on(engine.fs.clone().create(
-            file_id,
-            data,
-            dfs::Options::default().with_type(FileType::FtsPackedFile),
-        ))
-        .unwrap();
-    let info = packed_summary_to_info(file_id, summary, None);
-    let packed = PackedFile::new_with_info(raw_file, info).unwrap();
-    (file_id, L1File::new(packed))
+    (file_id, packed)
 }
 
 fn build_dedicated(
@@ -1763,11 +1722,7 @@ fn build_dedicated(
     (file_id, L2File::new(dedicated))
 }
 
-fn search_packed<T, Info>(file: &T, table_id: i64, index_id: i64, term: &str) -> Vec<u32>
-where
-    T: std::ops::Deref<Target = PackedFile<Info>>,
-    Info: Clone,
-{
+fn search_packed(file: &PackedFile, table_id: i64, index_id: i64, term: &str) -> Vec<u32> {
     block_on(async {
         let mut iter = file.lp_iter().unwrap();
         while let Some(lp) = iter.next_lp().await.unwrap() {

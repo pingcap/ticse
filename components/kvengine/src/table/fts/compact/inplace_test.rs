@@ -144,7 +144,7 @@ async fn test_fts_destroy_range() -> Result<()> {
 // ---------- Helpers ----------
 
 async fn check_packed(
-    file: &PackedFile<()>,
+    file: &PackedFile,
     spec: &InplaceSpec,
     expect: ExpectOutcome<'_>,
 ) -> Result<()> {
@@ -197,7 +197,7 @@ async fn build_packed_int_file(
     table_id: i64,
     lp_key_bytes: [u8; 16],
     entries: &[TestIntEntry],
-) -> Result<(crate::ia::manager::tests::IaFileTester, PackedFile<()>)> {
+) -> Result<(crate::ia::manager::tests::IaFileTester, PackedFile)> {
     let mut buffer = Vec::new();
     {
         let mut builder = PackedFileBuilder::new(
@@ -210,7 +210,7 @@ async fn build_packed_int_file(
         }
         let index_dir = index_for_test(&vec!["doc"; entries.len()])?.finalize_as_dir()?;
         builder.finish_lp(&index_dir)?;
-        builder.finish()?;
+        builder.finish(0)?;
     }
     PackedFile::from_buffer(&buffer).await
 }

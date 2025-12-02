@@ -2713,9 +2713,13 @@ mod tests {
         source.fts_indexes.insert((table_id, 2));
         source.fts_indexes.insert((table_id + 1, 1));
         let incoming_l0_id = 8300;
-        source
-            .fts_l0_files
-            .push(new_fts_packed_info(incoming_l0_id, table_id, 60, 90, Some(9)));
+        source.fts_l0_files.push(new_fts_packed_info(
+            incoming_l0_id,
+            table_id,
+            60,
+            90,
+            Some(9),
+        ));
         source
             .fts_l1_files
             .push(new_fts_packed_info(8400, table_id, 60, 95, None));
@@ -2789,9 +2793,13 @@ mod tests {
         parent
             .fts_l0_files
             .push(new_fts_packed_info(right_l0_id, table_id, 60, 95, Some(11)));
-        parent
-            .fts_l0_files
-            .push(new_fts_packed_info(other_l0_id, table_id + 1, 0, 40, Some(11)));
+        parent.fts_l0_files.push(new_fts_packed_info(
+            other_l0_id,
+            table_id + 1,
+            0,
+            40,
+            Some(11),
+        ));
 
         let left_l1_id = 9100;
         let right_l1_id = 9101;

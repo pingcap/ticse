@@ -21,9 +21,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
-        fts::{
-            CacheType, EDedicatedFile, FtsLevels, HBlockCache, L0File, L1File, L2File, PackedFile,
-        },
+        fts::{CacheType, EDedicatedFile, FtsLevels, HBlockCache, L2File, PackedFile},
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
@@ -67,8 +65,8 @@ pub struct ChangeSet {
                                                                             * change_set */
 
     /// This field is set after loading files.
-    pub fts_l0_files: HashMap<u64, L0File>,
-    pub fts_l1_files: HashMap<u64, L1File>,
+    pub fts_l0_files: HashMap<u64, PackedFile>,
+    pub fts_l1_files: HashMap<u64, PackedFile>,
     pub fts_l2_files: HashMap<u64, L2File>,
 }
 
@@ -225,25 +223,15 @@ impl ChangeSet {
             }
             FileType::FtsPackedFile => {
                 if self.unsafe_fts_l0_info.contains_key(&id) {
-                    self.fts_l0_files.insert(
-                        id,
-                        L0File::new(
-                            PackedFile::new_with_info(file, self.unsafe_fts_l0_info[&id].clone())
-                                .map_err(|e| {
-                                Error::ErrOpen(format!("Failed to open FTS L0 file {}: {}", id, e))
-                            })?,
-                        ),
-                    );
+                    let packed = PackedFile::new(file).map_err(|e| {
+                        Error::ErrOpen(format!("Failed to open FTS L0 file {}: {}", id, e))
+                    })?;
+                    self.fts_l0_files.insert(id, packed);
                 } else if self.unsafe_fts_l1_info.contains_key(&id) {
-                    self.fts_l1_files.insert(
-                        id,
-                        L1File::new(
-                            PackedFile::new_with_info(file, self.unsafe_fts_l1_info[&id].clone())
-                                .map_err(|e| {
-                                Error::ErrOpen(format!("Failed to open FTS L1 file {}: {}", id, e))
-                            })?,
-                        ),
-                    );
+                    let packed = PackedFile::new(file).map_err(|e| {
+                        Error::ErrOpen(format!("Failed to open FTS L1 file {}: {}", id, e))
+                    })?;
+                    self.fts_l1_files.insert(id, packed);
                 } else {
                     return Err(Error::ErrOpen(format!("Unknown FTSPackedFile id {}", id)));
                 }

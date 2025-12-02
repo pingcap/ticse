@@ -8,7 +8,7 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
 use hexhex::hex;
-use kvenginepb::fts as ftspb;
+use kvenginepb::{fts as ftspb, FtsPackedFileInfo};
 use protobuf::Message;
 use xorf::{BinaryFuse8, Filter};
 
@@ -18,7 +18,7 @@ use crate::{
     table::{
         file::{File, FileMmapGuard, TtlCache},
         fts::dedicated_file::BytesDirRO,
-        ChecksumType,
+        BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
 
@@ -196,10 +196,10 @@ impl PackedFileFooter {
 /// - Property block:  Some additional properties (in Protobuf)
 /// - Footer:          Metadata
 #[derive(Clone)]
-pub struct PackedFile<Info>(Arc<PackedFileCore<Info>>);
+pub struct PackedFile(Arc<PackedFileCore>);
 
 /// Core implementation of PackedFile
-struct PackedFileCore<Info> {
+struct PackedFileCore {
     file: Arc<dyn File>,
 
     index_block: TtlCache<ftspb::PackedFileIndexBlock>,
@@ -207,14 +207,21 @@ struct PackedFileCore<Info> {
     props: ftspb::PackedFilePropBlock,
     footer: PackedFileFooter,
     data_block_checked: RwLock<Vec<bool>>,
-
-    additional_info: Info,
 }
 
-impl PackedFile<()> {
+impl PackedFile {
     /// Create a new PackedFile from a file handle.
-    pub fn new(file: Arc<dyn File>) -> Result<PackedFile<()>> {
-        PackedFile::<()>::new_with_info(file, ())
+    pub fn new(file: Arc<dyn File>) -> Result<PackedFile> {
+        let footer = PackedFile::load_footer(file.as_ref())?;
+        let props = PackedFile::load_props(file.as_ref(), &footer)?;
+        Ok(Self(Arc::new(PackedFileCore {
+            file,
+            index_block: TtlCache::default(),
+            lp_filter: TtlCache::default(),
+            props,
+            footer,
+            data_block_checked: RwLock::new(vec![]),
+        })))
     }
 
     /// Calculate segment offsets for an FTS packed file based on data blocks.
@@ -350,38 +357,26 @@ impl PackedFile<()> {
     }
 }
 
-impl<Info: Debug> Debug for PackedFile<Info> {
+impl BoundedDataSet for PackedFile {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.props().get_smallest_key()),
+            InnerKey::from_inner_buf(self.props().get_biggest_key()),
+            true,
+        )
+    }
+}
+
+impl Debug for PackedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackedFile")
             .field("file_id", &self.0.file.id())
             .field("props", &self.0.props)
-            .field("info", &self.0.additional_info)
             .finish()
     }
 }
 
-impl<Info> PackedFile<Info> {
-    pub fn new_with_info(file: Arc<dyn File>, additional_info: Info) -> Result<PackedFile<Info>> {
-        let footer = PackedFile::load_footer(file.as_ref())?;
-        let props = PackedFile::load_props(file.as_ref(), &footer)?;
-        Ok(Self(Arc::new(PackedFileCore::<_> {
-            file,
-            index_block: TtlCache::default(),
-            lp_filter: TtlCache::default(),
-            props,
-            footer,
-            data_block_checked: RwLock::new(vec![]),
-
-            additional_info,
-        })))
-    }
-
-    /// Get the additional info stored with this PackedFile
-    #[inline]
-    pub fn info(&self) -> &Info {
-        &self.0.additional_info
-    }
-
+impl PackedFile {
     /// Get the file ID of the underlying file
     #[inline]
     pub fn id(&self) -> u64 {
@@ -418,6 +413,21 @@ impl<Info> PackedFile<Info> {
     #[inline]
     pub fn props(&self) -> &ftspb::PackedFilePropBlock {
         &self.0.props
+    }
+
+    /// Builds a protobuf info message describing this packed file.
+    pub fn build_info(&self) -> FtsPackedFileInfo {
+        kvenginepb::FtsPackedFileInfo {
+            id: self.id(),
+            meta_offset: self.0.footer.metadata_offset() as u32,
+            smallest: self.0.props.get_smallest_key().to_vec(),
+            biggest: self.0.props.get_biggest_key().to_vec(),
+            snap_version: self.0.props.get_snap_version(),
+
+            // We use explicit fields to avoid missing new fields in the future.
+            unknown_fields: Default::default(),
+            cached_size: Default::default(),
+        }
     }
 
     /// Return the number of data blocks.
