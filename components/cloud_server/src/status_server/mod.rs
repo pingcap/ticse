@@ -1525,11 +1525,27 @@ impl StatusServer {
                 table_key.clear();
                 table_key.put_u8(b't');
                 table_key.encode_i64(*table_id).unwrap();
-                if shard
-                    .data_bound()
-                    .overlap_key(InnerKey::from_inner_buf(&table_key))
-                {
-                    target_regions.push(shard_id);
+                let mut matched = false;
+                // Check the generic table prefix plus the common row/index sub prefixes.
+                let mut prefixes = Vec::with_capacity(3);
+                prefixes.push(table_key.clone());
+                let mut row_prefix = table_key.clone();
+                row_prefix.put_u8(b'r');
+                prefixes.push(row_prefix);
+                let mut index_prefix = table_key.clone();
+                index_prefix.put_u8(b'i');
+                prefixes.push(index_prefix);
+                for prefix in prefixes {
+                    if shard
+                        .data_bound()
+                        .overlap_key(InnerKey::from_inner_buf(&prefix))
+                    {
+                        target_regions.push(shard_id);
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
                     break;
                 }
             }
