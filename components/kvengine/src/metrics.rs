@@ -27,8 +27,6 @@ make_static_metric! {
     }
 }
 
-pub fn flush_engine_properties(_engine: &Engine, _name: &str) {}
-
 lazy_static! {
     pub static ref ENGINE_ARENA_GROW_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_arena_grow_duration_seconds",

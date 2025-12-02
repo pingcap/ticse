@@ -25,8 +25,6 @@ make_static_metric! {
     }
 }
 
-pub fn flush_engine_properties(_engine: &RfEngine, _name: &str) {}
-
 lazy_static! {
     pub static ref ENGINE_PERSIST_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "raft_engine_persist_duration_seconds",

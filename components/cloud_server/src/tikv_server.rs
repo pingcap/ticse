@@ -934,13 +934,9 @@ impl TikvServer {
 
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
         let mut io_metrics = IoMetricsManager::new(fetcher);
-        let kv = self.raw_engines.kv.clone();
-        let raft = self.raw_engines.raft.clone();
         self.background_worker
             .spawn_interval_task(DEFAULT_METRICS_FLUSH_INTERVAL, move || {
                 let now = Instant::now();
-                KvEngine::flush_metrics(&kv, "kv");
-                RaftEngine::flush_metrics(&raft, "raft");
                 io_metrics.flush(now);
             });
     }
