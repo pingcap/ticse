@@ -17,6 +17,7 @@ use crate::{
     codecutil::{next_aligned_offset, BytesExt},
     table::{
         file::{File, FileMmapGuard, TtlCache},
+        fts::dedicated_file::BytesDirRO,
         ChecksumType,
     },
 };
@@ -376,16 +377,19 @@ impl<Info> PackedFile<Info> {
     }
 
     /// Get the additional info stored with this PackedFile
+    #[inline]
     pub fn info(&self) -> &Info {
         &self.0.additional_info
     }
 
     /// Get the file ID of the underlying file
+    #[inline]
     pub fn id(&self) -> u64 {
         self.0.file.id()
     }
 
     /// Access the underlying file handle.
+    #[inline]
     pub fn file(&self) -> &Arc<dyn File> {
         &self.0.file
     }
@@ -393,6 +397,7 @@ impl<Info> PackedFile<Info> {
     /// Get or load the index block.
     /// Index block can be used to quickly find which data block contains the
     /// given logical partition key.
+    #[inline]
     fn get_index_block(&self) -> Result<Arc<ftspb::PackedFileIndexBlock>> {
         self.0
             .index_block
@@ -402,6 +407,7 @@ impl<Info> PackedFile<Info> {
     /// Get or load the LogicalPartition filter.
     /// LogicalPartition filter can be used to quickly check whether this packed
     /// file contains a logical partition key.
+    #[inline]
     fn get_lp_filter(&self) -> Result<Arc<BinaryFuse8>> {
         self.0
             .lp_filter
@@ -409,17 +415,20 @@ impl<Info> PackedFile<Info> {
     }
 
     /// Returns the property block.
+    #[inline]
     pub fn props(&self) -> &ftspb::PackedFilePropBlock {
         &self.0.props
     }
 
     /// Return the number of data blocks.
+    #[inline]
     pub fn n_data_blocks(&self) -> Result<usize> {
         Ok(self.get_index_block()?.data_block_start_keys.len())
     }
 
     /// Check if this file contains data for the specified table.
     /// Uses the precomputed table_ids from property block for O(log n) lookup.
+    #[inline]
     pub fn has_table(&self, table_id: i64) -> bool {
         // Use binary search on sorted table_ids for efficient lookup
         self.props().table_ids.binary_search(&table_id).is_ok()
@@ -585,6 +594,7 @@ impl PackedFileDataBlockAccessor {
     }
 
     /// Gets the logical partition at the given index within this data block.
+    #[inline]
     fn lp_at(&self, i: usize) -> Result<EPackedFileLp> {
         let entry_data = self.entry_data_at(i)?;
         EPackedFileLp::new(entry_data, self.source_guard.clone())
@@ -626,8 +636,9 @@ impl PackedFileDataBlockAccessor {
 /// ...    Primary Key Data Bytes (ordered by PK in ascending order)
 /// u32    Primary Key Filter Length
 /// ...    Primary Key Filter Bytes
-/// u32    Tantivy Index Data Length
-/// ...    Tantivy Index Data Bytes
+/// u32    Tantivy Data Length
+/// ...    (Align to 8 bytes)
+/// ...    Tantivy Data Bytes
 /// ...    (Align to 8 bytes)
 ///
 /// For example, we may have such data (unordered):
@@ -748,12 +759,12 @@ impl EPackedFileLp {
         }
     }
 
-    /// Returns the Tantivy index data.
+    /// Build a Tantivy reader backed by this LP.
     #[inline]
-    pub fn tantivy_index_data(&self) -> &Bytes {
+    pub fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
         match self {
-            EPackedFileLp::Int(lp) => lp.tantivy_index_data(),
-            EPackedFileLp::Common(lp) => lp.tantivy_index_data(),
+            EPackedFileLp::Int(f) => f.read_tantivy_index(),
+            EPackedFileLp::Common(f) => f.read_tantivy_index(),
         }
     }
 
@@ -852,7 +863,7 @@ impl EPackedFileLp {
         // Read Primary Key Filter Length and Filter Bytes
         let pk_filter_len = entry_data.try_get_u32_le()? as usize;
         let pk_filter_data = entry_data.try_get_first(pk_filter_len)?;
-        current_offset += pk_filter_len;
+        current_offset += 4 + pk_filter_len;
 
         let pk_filter = BinaryFuse8::try_from_bytes(&pk_filter_data)
             .map_err(|e| anyhow!("Bad PK filter: {}", e))?;
@@ -860,6 +871,11 @@ impl EPackedFileLp {
         // Read Tantivy Index Data Length and Index Data Bytes
         let tantivy_len = entry_data.try_get_u32_le()? as usize;
         current_offset += 4;
+        let next_offset = next_aligned_offset(current_offset, 8);
+        if next_offset > current_offset {
+            entry_data.advance(next_offset - current_offset);
+            current_offset = next_offset;
+        }
         let tantivy_index_data = entry_data.try_get_first(tantivy_len)?;
 
         // Make lint happy
@@ -914,12 +930,6 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         &self.0.lp_key
     }
 
-    /// Returns the Tantivy index data of this LogicalPartition.
-    #[inline]
-    pub fn tantivy_index_data(&self) -> &Bytes {
-        &self.0.tantivy_index_data
-    }
-
     /// Returns the properties of this LogicalPartition.
     #[inline]
     pub fn props(&self) -> &ftspb::PackedFileLpProps {
@@ -962,6 +972,35 @@ impl<Pk: PkType> PackedFileLp<Pk> {
             self.0.pk_data.slice(start_offset..end_offset)
         } else {
             panic!("Unsupported Pk type");
+        }
+    }
+
+    /// Build a Tantivy reader backed by this LP.
+    #[inline]
+    pub fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+        let bytes_dir = self.tantivy_directory();
+        clara_fts::IndexReader::new(bytes_dir)
+    }
+
+    fn tantivy_directory(&self) -> BytesDirRO {
+        let layout = self.0.props.get_tantivy_layout();
+        let slice = |range: &ftspb::OffsetSize| -> Bytes {
+            if range.size == 0 {
+                return Bytes::new();
+            }
+            self.0
+                .tantivy_index_data
+                .slice(range.offset as usize..(range.offset + range.size) as usize)
+        };
+        BytesDirRO {
+            meta_json: slice(layout.get_meta()),
+            managed_json: slice(layout.get_managed()),
+            term: slice(layout.get_term()),
+            idx: slice(layout.get_idx()),
+            pos: slice(layout.get_pos()),
+            store: slice(layout.get_store()),
+            fast: slice(layout.get_fast()),
+            fieldnorm: slice(layout.get_fieldnorm()),
         }
     }
 }

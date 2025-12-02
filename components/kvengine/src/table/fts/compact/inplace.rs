@@ -7,11 +7,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use clara_fts::MergedFileFromDirectory;
 use tantivy::common::BitSet;
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 
-use super::merge_utils::{open_tantivy_index_from_bytes, rewrite_single_index};
+use super::merge_utils::rewrite_single_index;
 use crate::table::fts::{
     dedicated_file::{
         DedicatedFile, DedicatedFileBuildSummary, DedicatedFileBuilder,
@@ -174,20 +173,17 @@ async fn rewrite_packed_lp<W: Write>(
             return Ok(PackedLpRewrite::Removed { total_docs: idx });
         }
 
+        let index = lp.read_tantivy_index()?.tantivy_index().clone();
         if !removed_any {
-            // No filtering; reuse existing index bytes to avoid rewrite.
-            builder.set_tantivy_index(lp.tantivy_index_data().as_ref())?;
-            builder.finish_lp()?;
+            let dir = rewrite_single_index(index, None)?;
+            builder.finish_lp(&dir)?;
             return Ok(PackedLpRewrite::Rewritten { changed: false });
         }
 
         let mut buffer = Vec::new();
         alive.serialize(&mut buffer)?;
-        let index = open_tantivy_index_from_bytes(lp.tantivy_index_data().clone())?;
         let dir = rewrite_single_index(index, Some(buffer))?;
-        let bytes = dir.merge_files_to_buffer()?;
-        builder.set_tantivy_index(bytes.as_ref())?;
-        builder.finish_lp()?;
+        builder.finish_lp(&dir)?;
         Ok(PackedLpRewrite::Rewritten { changed: true })
     }
 
@@ -258,9 +254,9 @@ pub async fn rewrite_dedicated_file<Info>(
         let builder = builder.expect("builder must exist when entries are kept");
         let mut buffer_alive = Vec::new();
         alive.serialize(&mut buffer_alive)?;
-        let index = file.open_tantivy_index().await?;
+        let index = file.read_tantivy_index().await?.tantivy_index().clone();
         let dir = rewrite_single_index(index, Some(buffer_alive))?;
-        let summary = builder.finish(dir.tracked_directory())?;
+        let summary = builder.finish(&dir)?;
         Ok(InplaceResult::Rewritten {
             data: Bytes::from(buffer),
             summary,

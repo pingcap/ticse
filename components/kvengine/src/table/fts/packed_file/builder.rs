@@ -3,7 +3,8 @@
 use std::{convert::TryFrom, io::Write};
 
 use anyhow::{anyhow, bail, Result};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
+use clara_fts::TrackedDirectory;
 use collections::HashSet;
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
@@ -15,7 +16,7 @@ use super::PackedFileFooter;
 use crate::{
     codecutil::next_aligned_offset,
     table::{
-        fts::{CommonPk, IntPk, PkType},
+        fts::{dedicated_file::BytesDirRO, CommonPk, IntPk, PkType},
         ChecksumType,
     },
 };
@@ -54,8 +55,6 @@ struct CurrentLp {
     table_id: i64,
     index_id: i64,
 
-    tantivy_index_data: Vec<u8>,
-
     // Data for building the PK filter
     // XORF does not support duplicate hashes, so we need to ensure uniqueness.
     unique_pk_hashes: HashSet<u64>,
@@ -91,7 +90,6 @@ impl CurrentLp {
         self.lp_key.clear();
         self.table_id = 0;
         self.index_id = 0;
-        self.tantivy_index_data.clear();
         self.unique_pk_hashes.clear();
         self.pk_data.clear();
         self.pk_common_offsets.clear();
@@ -407,20 +405,12 @@ impl<W: Write> PackedFileBuilder<W> {
         Ok(())
     }
 
-    /// Sets the Tantivy index data for the current logical partition.
-    /// Index data is supposed to be built by `clara_fts::IndexWriterInMemory`
-    /// or `clara_fts::IndexWriterOnDisk`.
-    pub fn set_tantivy_index(&mut self, data: &[u8]) -> Result<()> {
-        if !self.this_lp.is_touched {
-            bail!("Must call start_lp() before setting index data.");
-        }
-        self.this_lp.tantivy_index_data.clear();
-        self.this_lp.tantivy_index_data.extend_from_slice(data);
-        Ok(())
-    }
-
     /// Serializes all data for the current LP into `this_lp.serialized_buf`.
-    fn serialize_lp_entry(&mut self) -> Result<()> {
+    fn serialize_lp_entry(
+        &mut self,
+        tantivy_layout: &ftspb::TantivyIndexLayout,
+        tantivy_data: &[u8],
+    ) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before serializing LP.");
         }
@@ -446,6 +436,7 @@ impl<W: Write> PackedFileBuilder<W> {
         props.set_is_int_handle(lp.is_int_pk);
         props.set_table_id(lp.table_id);
         props.set_index_id(lp.index_id);
+        props.set_tantivy_layout(tantivy_layout.clone());
         let props_data = props.write_to_bytes()?;
         buf.put_u32_le(u32::try_from(props_data.len())?);
         buf.put_slice(&props_data);
@@ -486,8 +477,9 @@ impl<W: Write> PackedFileBuilder<W> {
         buf.put_slice(&filter_data);
 
         // --- Tantivy Index Data ---
-        buf.put_u32_le(u32::try_from(lp.tantivy_index_data.len())?);
-        buf.put_slice(&lp.tantivy_index_data);
+        buf.put_u32_le(u32::try_from(tantivy_data.len())?);
+        Self::write_align_padding(buf, 8);
+        buf.put_slice(tantivy_data);
 
         // --- End padding ---
         Self::write_align_padding(buf, 8);
@@ -497,14 +489,20 @@ impl<W: Write> PackedFileBuilder<W> {
 
     /// Serializes the current LP data and adds it to the current data block
     /// buffer.
-    pub fn finish_lp(&mut self) -> Result<()> {
+    pub fn finish_lp<D: tantivy::Directory + Clone>(
+        &mut self,
+        tantivy_dir: &TrackedDirectory<D>,
+    ) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("No active LP to finish.");
         }
 
+        let dir = BytesDirRO::from_directory(tantivy_dir)?;
+        let (tantivy_data, tantivy_layout) = serialize_tantivy_dir(dir)?;
+
         {
             // Props
-            self.props.total_index_bytes += u32::try_from(self.this_lp.tantivy_index_data.len())?;
+            self.props.total_index_bytes += u32::try_from(tantivy_data.len())?;
 
             let lp_key = self.this_lp.lp_key.as_slice();
             if self.props.smallest_lp_key.is_empty() {
@@ -529,7 +527,7 @@ impl<W: Write> PackedFileBuilder<W> {
             self.update_table_index_bounds(self.this_lp.table_id, self.this_lp.index_id);
         }
 
-        self.serialize_lp_entry()?;
+        self.serialize_lp_entry(&tantivy_layout, &tantivy_data)?;
         let entry_len = self.this_lp.serialized_buf.len();
 
         // Each data block records the start key of the first LP in it.
@@ -795,12 +793,41 @@ impl<W: Write> PackedFileBuilder<W> {
     }
 }
 
+fn serialize_tantivy_dir(dir: BytesDirRO) -> Result<(Vec<u8>, ftspb::TantivyIndexLayout)> {
+    fn append(buf: &mut Vec<u8>, data: &Bytes) -> Result<ftspb::OffsetSize> {
+        let mut range = ftspb::OffsetSize::new();
+        if data.is_empty() {
+            return Ok(range);
+        }
+        range.set_offset(buf.len() as u64);
+        range.set_size(data.len() as u64);
+        buf.extend_from_slice(data);
+        let pad_len = next_aligned_offset(buf.len(), 8) - buf.len();
+        buf.resize(buf.len() + pad_len, 0);
+        Ok(range)
+    }
+
+    let mut layout = ftspb::TantivyIndexLayout::new();
+    let mut buffer = Vec::new();
+    layout.set_meta(append(&mut buffer, &dir.meta_json)?);
+    layout.set_managed(append(&mut buffer, &dir.managed_json)?);
+    layout.set_term(append(&mut buffer, &dir.term)?);
+    layout.set_idx(append(&mut buffer, &dir.idx)?);
+    layout.set_pos(append(&mut buffer, &dir.pos)?);
+    layout.set_store(append(&mut buffer, &dir.store)?);
+    layout.set_fast(append(&mut buffer, &dir.fast)?);
+    layout.set_fieldnorm(append(&mut buffer, &dir.fieldnorm)?);
+
+    Ok((buffer, layout))
+}
+
 #[cfg(test)]
 mod tests {
     // Additional comprehensive tests for builder and roundtrip functionality
     use std::io::Cursor;
 
     use super::*;
+    use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
 
     #[test]
     fn test_builder_error_empty_lp_key() {
@@ -830,7 +857,7 @@ mod tests {
 
         builder.start_lp(1, 0, true, b"lp2").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
-        builder.finish_lp().unwrap();
+        builder.finish_lp(&dummy_tantivy_dir()).unwrap();
 
         // Try to add LP with smaller key
         let result = builder.start_lp(1, 0, true, b"lp1");
@@ -938,7 +965,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        let result = builder.finish_lp();
+        let result = builder.finish_lp(&dummy_tantivy_dir());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No active LP"));
     }
@@ -997,7 +1024,7 @@ mod tests {
 
         builder.start_lp(1, 0, true, b"lp1").unwrap();
         // No PKs added
-        let result = builder.finish_lp();
+        let result = builder.finish_lp(&dummy_tantivy_dir());
         assert!(result.is_err());
         assert!(
             result
@@ -1020,8 +1047,7 @@ mod tests {
         builder.add_pk_int(1, 9, true).unwrap();
         builder.add_pk_int(2, 8, true).unwrap();
         builder.add_pk_int(3, 7, false).unwrap();
-        builder.set_tantivy_index(&[]).unwrap();
-        builder.finish_lp().unwrap();
+        builder.finish_lp(&dummy_tantivy_dir()).unwrap();
 
         let summary = builder.finish().unwrap();
         assert_eq!(summary.props.pk_total, 4);

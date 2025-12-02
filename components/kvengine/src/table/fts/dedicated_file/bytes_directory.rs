@@ -15,6 +15,8 @@ use tantivy::directory::{
     WritePtr,
 };
 
+// TODO: Move into clara_fts crate.
+
 /// A read-only Tantivy directory backed by Bytes.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::upper_case_acronyms)]

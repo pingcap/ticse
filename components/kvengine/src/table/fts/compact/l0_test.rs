@@ -4,10 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bytes::Bytes;
-use clara_fts::{
-    test_util::{make_unscored_query, PlainFtsQueryInfo},
-    IndexReader,
-};
+use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
 use kvenginepb::fts::FullTextIndexDef;
 
 use super::{columnar_l0_to_fts_l0, ColumnarToFtsL0Opts};
@@ -113,10 +110,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     assert!(lp.props().get_n_pk() > 0, "Should have documents");
 
     // Test Tantivy index reading and searching
-    let index_data = lp.tantivy_index_data();
-    assert!(!index_data.is_empty(), "Index data should not be empty");
-
-    let reader = IndexReader::new_bytes(index_data.clone())?;
+    let reader = lp.read_tantivy_index()?;
     let mut results = Vec::new();
 
     // Test searching for "abc" - should find documents containing the pattern from
@@ -411,8 +405,8 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
     );
 
     // Test search isolation between indexes
-    let reader_1 = IndexReader::new_bytes(lp_index_1.tantivy_index_data().clone())?;
-    let reader_3 = IndexReader::new_bytes(lp_index_3.tantivy_index_data().clone())?;
+    let reader_1 = lp_index_1.read_tantivy_index()?;
+    let reader_3 = lp_index_3.read_tantivy_index()?;
 
     let mut results_1 = Vec::new();
     let mut results_3 = Vec::new();
@@ -490,8 +484,7 @@ async fn test_multiple_columnar_files() -> Result<()> {
     );
 
     // Test MVCC with different versions
-    let index_data = lp.tantivy_index_data();
-    let reader = IndexReader::new_bytes(index_data.clone())?;
+    let reader = lp.read_tantivy_index()?;
     let mut results = Vec::new();
 
     let query = make_unscored_query(&PlainFtsQueryInfo {
@@ -660,8 +653,7 @@ async fn test_index_id_filtering() -> Result<()> {
     assert!(lp_2.props().get_n_pk() > 0, "Index 2 should have documents");
 
     // Verify search works on index 2
-    let index_data = lp_2.tantivy_index_data();
-    let reader = IndexReader::new_bytes(index_data.clone())?;
+    let reader = lp_2.read_tantivy_index()?;
     let mut results = Vec::new();
 
     let query = make_unscored_query(&PlainFtsQueryInfo {

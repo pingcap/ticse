@@ -4,8 +4,7 @@ use std::io::Cursor;
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use clara_fts::{IndexWriterInMemory, MergedFileAsDirectory, MergedFileDecoder, TrackedDirectory};
-use tantivy::Directory;
+use clara_fts::index_for_test;
 use tidb_query_datatype::codec::table::append_row_key;
 
 use super::{
@@ -144,13 +143,6 @@ async fn test_fts_destroy_range() -> Result<()> {
 
 // ---------- Helpers ----------
 
-fn index_doc_count(index_bytes: &Bytes) -> Result<u32> {
-    let directory = MergedFileAsDirectory::from_bytes(index_bytes.clone())?;
-    let index = tantivy::Index::open(directory)?;
-    let reader = index.reader()?;
-    Ok(reader.searcher().num_docs() as u32)
-}
-
 async fn check_packed(
     file: &PackedFile<()>,
     spec: &InplaceSpec,
@@ -216,9 +208,8 @@ async fn build_packed_int_file(
         for entry in entries {
             builder.add_pk_int(entry.handle, entry.version, entry.deleted)?;
         }
-        let index_bytes = build_tantivy_index(entries.len())?;
-        builder.set_tantivy_index(&index_bytes)?;
-        builder.finish_lp()?;
+        let index_dir = index_for_test(&vec!["doc"; entries.len()])?.finalize_as_dir()?;
+        builder.finish_lp(&index_dir)?;
         builder.finish()?;
     }
     PackedFile::from_buffer(&buffer).await
@@ -240,34 +231,9 @@ async fn build_dedicated_int_file(
     for entry in entries {
         builder.add_pk(entry.handle, entry.version, entry.deleted)?;
     }
-    let index_bytes = build_tantivy_index(entries.len())?;
-    let dir = tracked_dir_from_bytes(&index_bytes)?;
+    let dir = index_for_test(&vec!["doc"; entries.len()])?.finalize_as_dir()?;
     let _summary = builder.finish(&dir)?;
     DedicatedFile::from_buffer(&buffer).await
-}
-
-fn build_tantivy_index(n_docs: usize) -> Result<Vec<u8>> {
-    let mut writer = IndexWriterInMemory::new("STANDARD_V1")?;
-    if n_docs == 0 {
-        writer.add_null()?;
-    } else {
-        for i in 0..n_docs {
-            writer.add_document(&format!("doc_{i}"))?;
-        }
-    }
-    writer.finalize()
-}
-
-fn tracked_dir_from_bytes(
-    bytes: &[u8],
-) -> Result<TrackedDirectory<tantivy::directory::RamDirectory>> {
-    let decoder = MergedFileDecoder::from_bytes(Bytes::copy_from_slice(bytes))?;
-    let dir = TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
-    for entry in decoder.list_files() {
-        let data = decoder.get(&entry).expect("file must exist");
-        dir.atomic_write(entry.as_path(), data.as_slice())?;
-    }
-    Ok(dir)
 }
 
 async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
@@ -275,10 +241,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     let mut lp_iter = file.lp_iter()?;
     let lp = lp_iter.next_lp().await?.expect("lp expected");
     let lp = lp.as_int_lp()?;
-    assert_eq!(
-        index_doc_count(lp.tantivy_index_data())?,
-        expected.len() as u32
-    );
+    assert_eq!(lp.read_tantivy_index()?.n_docs(), expected.len());
     let mut iter = lp.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {
@@ -290,20 +253,8 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
 
 async fn assert_dedicated_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     let (_guard, file) = DedicatedFile::from_buffer(data.as_ref()).await?;
-    let file = match file {
-        EDedicatedFile::Int(f) => f,
-        EDedicatedFile::Common(_) => bail!("expected int file"),
-    };
-    assert_eq!(
-        file.open_tantivy_index()
-            .await
-            .unwrap()
-            .reader()
-            .unwrap()
-            .searcher()
-            .num_docs(),
-        expected.len() as u64
-    );
+    let file = file.as_int()?;
+    assert_eq!(file.read_tantivy_index().await?.n_docs(), expected.len());
     let mut iter = file.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {
