@@ -129,4 +129,10 @@ lazy_static! {
             "Is raft process busy or not",
             &["type"]
         ).unwrap();
+
+    pub static ref LOCK_CACHE_LEN: IntGauge =
+        register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
+    pub static ref LOCK_CACHE_CAPCITY: IntGauge =
+        register_int_gauge!("rfstore_lock_cache_capacity", "The capacity of lock cache").unwrap();
+
 }

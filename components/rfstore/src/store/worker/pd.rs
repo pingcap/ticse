@@ -64,6 +64,7 @@ use tikv_util::{
     worker::{Runnable, Scheduler},
     Either, GLOBAL_SERVER_READINESS,
 };
+use trace_event::types::TraceContext;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
@@ -1028,7 +1029,7 @@ impl PdRunner {
                 let header = req.mut_header();
                 header.set_flag_data(encode_split_flag_encryption_metas(encryption_metas));
             }
-            router.send_command(req, callback);
+            router.send_command(req, TraceContext::default(), callback);
         };
         remote.spawn(f);
     }
@@ -1313,6 +1314,7 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
+        let mut dfs_measure = None;
         if let Some(store_info) = store_info {
             // Update the timestap for reporting heratbeat.
             // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
@@ -1320,14 +1322,16 @@ impl PdRunner {
             // marking current TiKV node in normal state.
             self.store_stat.last_report_ts = UnixSecs::now();
 
-            let engine_dfs_stat = store_info.rf_engine.take_dfs_stats();
+            let dfs_meter = store_info.rf_engine.dfs_stats().clone();
+            let measure = dfs_meter.measure();
             let mut rf_dfs_stat = DfsStatItem::default();
             let scope = rf_dfs_stat.mut_scope();
             scope.set_component("rfengine".to_owned());
             scope.set_is_global(true);
-            rf_dfs_stat.set_write_requests(engine_dfs_stat.requests);
-            rf_dfs_stat.set_written_bytes(engine_dfs_stat.uploaded_bytes);
+            rf_dfs_stat.set_write_requests(measure.request_count);
+            rf_dfs_stat.set_written_bytes(measure.uploaded_bytes);
             stats.mut_dfs().push(rf_dfs_stat);
+            dfs_measure = Some(measure);
         }
 
         // Set slow score for this node.
@@ -1347,6 +1351,10 @@ impl PdRunner {
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
+                    if let Some(dfs_measure) = dfs_measure {
+                        dfs_measure.acknowledge();
+                    }
+
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
                     if GLOBAL_SERVER_READINESS
@@ -1768,6 +1776,8 @@ impl PdRunner {
                         "keyspace_gc_safe_points" => ?cluster_gc_states
                             .keyspace_gc_states
                             .iter()
+                            // Do not print null keyspace as it's actually never used in next gen.
+                            .filter(|(id, _)| **id != NULL_KEYSPACE_ID)
                             .map(|(k, v)| (*k, v.gc_safe_point))
                             .collect::<Vec<_>>(),
                     );
@@ -2298,7 +2308,7 @@ fn send_admin_request(
     callback: Callback,
 ) {
     let req = new_admin_command(region_id, epoch, peer, request);
-    router.send_command(req, callback);
+    router.send_command(req, TraceContext::default(), callback);
 }
 
 /// Sends a raft message to destroy the specified stale Peer
