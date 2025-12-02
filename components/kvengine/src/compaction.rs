@@ -2463,7 +2463,6 @@ impl Engine {
 
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
-        req.compaction_tp = CompactionType::FtsCompactL0(plan.clone());
 
         info!(
             "{} trigger FTS L0 compact", tag;
@@ -2474,6 +2473,8 @@ impl Engine {
             "tracked_indexes" => plan.tracked_indexes.len(),
             "total_size" => total_size,
         );
+
+        req.compaction_tp = CompactionType::FtsCompactL0(plan);
 
         Some(self.comp_client.compact(req).await)
     }
