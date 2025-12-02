@@ -38,8 +38,47 @@ const COLUMNAR_TABLE_NAME: &str = "columnar_table";
 const EMBEDDED_DOC_TABLE_NAME: &str = "embedded_documents";
 const DYNAMIC_TABLE_NAME: &str = "dynamic_columns_test";
 const PARTITION_TABLE_NAME: &str = "partition_test_table";
+const FULLTEXT_TABLE_NAME: &str = "fulltext_documents";
+const FULLTEXT_INSERT_BATCH_SIZE: usize = 5;
+const FULLTEXT_DELETE_BATCH_SIZE: usize = 2;
+const FULLTEXT_QUERY_LIMIT: usize = 10;
 const WORKLOAD_CONCURRENCY: usize = 1;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FULLTEXT_SAMPLE_TITLES: &[&str] = &[
+    "イヤホン bluetooth ワイヤレスイヤホン ",
+    "完全ワイヤレスイヤホン/ウルトラノイズキャンセリング 2.0 ",
+    "ワイヤレス ヘッドホン Bluetooth 5.3 65時間再生 ヘッドホン 40mm HD ",
+    "楽器用 オンイヤーヘッドホン 密閉型【国内正規品】",
+    "ワイヤレスイヤホン ハイブリッドANC搭載 40dBまでアクティブノイズキャンセル",
+    "Lightweight Bluetooth Earbuds with 48 Hours Playtime",
+    "True Wireless Noise Cancelling Earbuds - Compatible with Apple & Android, Built-in Microphone",
+    "In-Ear Earbud Headphones with Mic, Black",
+    "Wired Headphones, HD Bass Driven Audio, Lightweight Aluminum Wired in Ear Earbud Headphones",
+    "LED Light Bar, Music Sync RGB Light Bar, USB Ambient Lamp",
+    "无线消噪耳机-黑色 手势触控蓝牙降噪 主动降噪头戴式耳机（智能降噪 长久续航）",
+    "专业版USB7.1声道游戏耳机电竞耳麦头戴式电脑网课办公麦克风带线控",
+    "投影仪家用智能投影机便携卧室手机投影",
+    "无线蓝牙耳机超长续航42小时快速充电 流光金属耳机",
+    "皎月银 国家补贴 心率血氧监测 蓝牙通话 智能手表 男女表",
+];
+const FULLTEXT_QUERY_KEYWORDS: &[&str] = &[
+    "bluetoothイヤホン",
+    "蓝牙耳机",
+    "Noise Cancelling",
+    "ワイヤレスイヤホン",
+    "耳机",
+    "wireless earbuds",
+];
+const FULLTEXT_TAGS: &[&str] = &[
+    "earbuds",
+    "headphones",
+    "gaming",
+    "speaker",
+    "wearable",
+    "travel",
+];
+const FULLTEXT_LANG_CODES: &[&str] = &["ja", "zh", "en"];
+const FULLTEXT_EXTRA_WORDS: &[&str] = &["premium", "wireless", "降噪", "长续航", "audio", "smart"];
 
 // Generate a random vector dimension between 1 and 64.
 lazy_static::lazy_static! {
@@ -51,6 +90,7 @@ pub(crate) async fn prepare_columnar(
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     vector_common_handle: bool,
+    enable_fulltext_workload: bool,
 ) {
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
@@ -82,7 +122,7 @@ pub(crate) async fn prepare_columnar(
     };
     let dimension = *VECTOR_DIMENSION;
 
-    let sqls = vec![
+    let mut sqls = vec![
         format!("drop database if exists `{COLUMNAR_DB_NAME}`"),
         format!("create database `{COLUMNAR_DB_NAME}`"),
         format!(
@@ -132,6 +172,23 @@ pub(crate) async fn prepare_columnar(
         ),
     ];
 
+    if enable_fulltext_workload {
+        sqls.push(format!(
+            "create table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT,
+            tags VARCHAR(128),
+            lang VARCHAR(8),
+            created_at DATETIME,
+            FULLTEXT INDEX idx_fulltext (description) WITH PARSER MULTILINGUAL
+            )"
+        ));
+        sqls.push(format!(
+            "alter table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` set tiflash replica 1"
+        ));
+    }
+
     for sql in sqls {
         info!("{} prepare columnar table: executing sql", tag; "sql" => &sql);
         sqlx::query(&sql).execute(&pool).await.unwrap();
@@ -154,6 +211,17 @@ pub(crate) async fn prepare_columnar(
         COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
     )
     .await;
+
+    if enable_fulltext_workload {
+        wait_tiflash_or_columnar_replicas_available(
+            &tag,
+            &pool,
+            COLUMNAR_DB_NAME,
+            FULLTEXT_TABLE_NAME,
+            COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
+        )
+        .await;
+    }
 }
 
 async fn trigger_columnar_major_compaction(pool: &Pool<MySql>) {
@@ -249,6 +317,17 @@ pub(crate) async fn run_columnar_workload(
         }));
     }
 
+    if switches.enable_columnar_fulltext_workload {
+        info!("run_columnar_workload, run fulltext search workload");
+        let pool_copy = pool.clone();
+        let running_copy = running.clone();
+        handles.push(tokio::spawn(async move {
+            let fulltext_workload =
+                FulltextSearchWorkload::new(pool_copy, running_copy, keyspace_id);
+            fulltext_workload.run_workload().await;
+        }));
+    }
+
     join_all(handles).await;
 }
 
@@ -257,6 +336,10 @@ fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
     (1..=real_len)
         .map(|_| rng.sample(rand::distributions::Alphanumeric) as char)
         .collect()
+}
+
+fn escape_sql_string(input: &str) -> String {
+    input.replace('\'', "''")
 }
 
 fn generate_insert_sqls(max_count: usize) -> Vec<String> {
@@ -1787,6 +1870,280 @@ impl DynamicColumnWorkload {
         }
 
         info!("{} query workload exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
+}
+
+struct FulltextDocument {
+    title: String,
+    description: String,
+    tags: String,
+    lang: String,
+    created_at: NaiveDateTime,
+}
+
+impl FulltextDocument {
+    fn random(rng: &mut ThreadRng) -> Self {
+        let base_title = FULLTEXT_SAMPLE_TITLES.choose(rng).unwrap();
+        let snippet = FULLTEXT_SAMPLE_TITLES.choose(rng).unwrap();
+        let keyword = FULLTEXT_QUERY_KEYWORDS.choose(rng).unwrap();
+        let extra_word = FULLTEXT_EXTRA_WORDS.choose(rng).unwrap();
+        let title = format!("{} {} {}", base_title, keyword, extra_word);
+        let description = format!(
+            "{snippet} {keyword} {extra_word} {}",
+            random_str(rng, 8, true)
+        );
+        let tags = format!(
+            "{}|{}|{}",
+            FULLTEXT_TAGS.choose(rng).unwrap(),
+            FULLTEXT_TAGS.choose(rng).unwrap(),
+            keyword
+        );
+        let lang = FULLTEXT_LANG_CODES.choose(rng).unwrap().to_string();
+        let created_at =
+            NaiveDateTime::from_timestamp_opt(rng.gen_range(1_577_836_800..1_893_456_000), 0)
+                .unwrap_or(NaiveDateTime::MIN);
+        Self {
+            title,
+            description,
+            tags,
+            lang,
+            created_at,
+        }
+    }
+}
+
+struct FulltextSearchWorkload {
+    pool: Pool<MySql>,
+    running: Running,
+    keyspace_id: u32,
+    max_id: Arc<AtomicU64>,
+}
+
+impl FulltextSearchWorkload {
+    fn new(pool: Pool<MySql>, running: Running, keyspace_id: u32) -> Self {
+        Self {
+            pool,
+            running,
+            keyspace_id,
+            max_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn clone_for_workload(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            running: self.running.clone(),
+            keyspace_id: self.keyspace_id,
+            max_id: self.max_id.clone(),
+        }
+    }
+
+    async fn run_workload(&self) {
+        let tag = format!("fulltext-workload-{}", self.keyspace_id);
+        info!("{} starting fulltext workload", tag);
+        let mut handles = Vec::new();
+
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_insert_delete_loop().await;
+        }));
+
+        // TODO: enable fulltext search workload
+        // let self_clone = self.clone_for_workload();
+        // handles.push(tokio::spawn(async move {
+        //     self_clone.run_search_loop().await;
+        // }));
+
+        join_all(handles).await;
+        info!("{} workload completed", tag);
+    }
+
+    async fn run_insert_delete_loop(&self) {
+        let tag = format!("fulltext-insert-delete-{}", self.keyspace_id);
+        while self.running.get() {
+            let mut sqls = vec!["begin pessimistic".to_string()];
+            {
+                let mut rng = rand::thread_rng();
+                sqls.extend(self.generate_insert_sqls(&mut rng));
+            }
+            sqls.extend(self.generate_delete_sqls());
+            match insert_delete_random_records(&tag, &self.pool, &sqls).await {
+                Ok(true) => {
+                    self.max_id
+                        .fetch_add(FULLTEXT_INSERT_BATCH_SIZE as u64, Relaxed);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    error!("{} insert/delete error: {}", tag, err);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        info!("{} insert/delete loop exit", tag);
+    }
+
+    fn generate_insert_sqls(&self, rng: &mut ThreadRng) -> Vec<String> {
+        (0..FULLTEXT_INSERT_BATCH_SIZE)
+            .map(|_| {
+                let document = FulltextDocument::random(rng);
+                let created_at = document.created_at.format("%Y-%m-%d %H:%M:%S");
+                format!(
+                    "INSERT INTO `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                    (title, description, tags, lang, created_at) \
+                    VALUES ('{}', '{}', '{}', '{}', '{}');",
+                    escape_sql_string(&document.title),
+                    escape_sql_string(&document.description),
+                    escape_sql_string(&document.tags),
+                    escape_sql_string(&document.lang),
+                    created_at
+                )
+            })
+            .collect()
+    }
+
+    fn generate_delete_sqls(&self) -> Vec<String> {
+        let mut rng = rand::thread_rng();
+        let mut sqls = Vec::new();
+        let max_id = self.max_id.load(Relaxed);
+        if max_id == 0 || FULLTEXT_DELETE_BATCH_SIZE == 0 {
+            return sqls;
+        }
+        for _ in 0..FULLTEXT_DELETE_BATCH_SIZE {
+            let id = rng.gen_range(1..=max_id);
+            sqls.push(format!(
+                "DELETE FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE id = {id};"
+            ));
+        }
+        sqls
+    }
+
+    #[allow(unused)]
+    async fn run_search_loop(&self) {
+        let tag = format!("fulltext-search-{}", self.keyspace_id);
+        while self.running.get() {
+            if let Err(err) = self.run_single_search_round().await {
+                error!("{} search round error: {}", tag, err);
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        info!("{} search loop exit", tag);
+    }
+
+    async fn run_single_search_round(&self) -> Result<()> {
+        let (keyword, column) = {
+            let mut rng = rand::thread_rng();
+            let keyword = FULLTEXT_QUERY_KEYWORDS
+                .choose(&mut rng)
+                .unwrap()
+                .to_string();
+            let column = if rng.gen_bool(0.3) {
+                "description"
+            } else {
+                "title"
+            };
+            (keyword, column)
+        };
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("fulltext search begin tx")?;
+        let row_sql = self.build_search_sql(false, &keyword, column);
+        let col_sql = self.build_search_sql(true, &keyword, column);
+
+        let row_rows = sqlx::query(&row_sql)
+            .fetch_all(&mut tx)
+            .await
+            .with_context(|| format!("row search keyword {}", keyword))?;
+        let col_rows = sqlx::query(&col_sql)
+            .fetch_all(&mut tx)
+            .await
+            .with_context(|| format!("column search keyword {}", keyword))?;
+
+        self.compare_search_results(&keyword, column, &row_rows, &col_rows)?;
+
+        let row_count: i64 = sqlx::query(&self.build_count_sql(false, &keyword, column))
+            .fetch_one(&mut tx)
+            .await
+            .with_context(|| format!("row count keyword {}", keyword))?
+            .get("cnt");
+        let col_count: i64 = sqlx::query(&self.build_count_sql(true, &keyword, column))
+            .fetch_one(&mut tx)
+            .await
+            .with_context(|| format!("column count keyword {}", keyword))?
+            .get("cnt");
+        if row_count != col_count {
+            return Err(anyhow::anyhow!(
+                "keyword {} column {} count mismatch: row {}, column {}",
+                keyword,
+                column,
+                row_count,
+                col_count
+            ));
+        }
+
+        tx.commit().await.context("fulltext search commit")?;
+        Ok(())
+    }
+
+    fn build_search_sql(&self, use_tiflash: bool, keyword: &str, column: &str) -> String {
+        let escaped_keyword = escape_sql_string(keyword);
+        format!(
+            "SELECT {hint} id, title, fts_match_word('{keyword}', {column}) AS score \
+            FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+            WHERE fts_match_word('{keyword}', {column}) \
+            ORDER BY score DESC, id ASC \
+            LIMIT {limit}",
+            hint = get_engine_hint(use_tiflash, FULLTEXT_TABLE_NAME),
+            keyword = escaped_keyword,
+            column = column,
+            limit = FULLTEXT_QUERY_LIMIT
+        )
+    }
+
+    fn build_count_sql(&self, use_tiflash: bool, keyword: &str, column: &str) -> String {
+        let escaped_keyword = escape_sql_string(keyword);
+        format!(
+            "SELECT {hint} COUNT(*) as cnt \
+            FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+            WHERE fts_match_word('{keyword}', {column})",
+            hint = get_engine_hint(use_tiflash, FULLTEXT_TABLE_NAME),
+            keyword = escaped_keyword,
+            column = column
+        )
+    }
+
+    fn compare_search_results(
+        &self,
+        keyword: &str,
+        column: &str,
+        row_rows: &[sqlx::mysql::MySqlRow],
+        col_rows: &[sqlx::mysql::MySqlRow],
+    ) -> Result<()> {
+        if row_rows.len() != col_rows.len() {
+            return Err(anyhow::anyhow!(
+                "keyword {} column {} result count mismatch row {} column {}",
+                keyword,
+                column,
+                row_rows.len(),
+                col_rows.len()
+            ));
+        }
+        for (row, col) in row_rows.iter().zip(col_rows.iter()) {
+            let row_id: i64 = row.get("id");
+            let col_id: i64 = col.get("id");
+            if row_id != col_id {
+                return Err(anyhow::anyhow!(
+                    "keyword {} column {} id mismatch row {} column {}",
+                    keyword,
+                    column,
+                    row_id,
+                    col_id
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
