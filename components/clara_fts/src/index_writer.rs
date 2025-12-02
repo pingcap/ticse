@@ -47,7 +47,7 @@ impl<D: Directory> TantivyIndexWriter<D> {
         Ok(schema_builder.build())
     }
 
-    pub fn new(tokenizer_name: &str, dir: D) -> Result<Self> {
+    fn new(tokenizer_name: &str, dir: D) -> Result<Self> {
         let schema = Self::build_schema(tokenizer_name)?;
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(crate::tokenizer::TOKENIZERS.clone())
