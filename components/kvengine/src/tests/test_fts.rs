@@ -3,13 +3,9 @@
 use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
-use clara_fts::{
-    test_util::{make_unscored_query, PlainFtsQueryInfo},
-    IndexReader, IndexWriterInMemory, MergedFileDecoder, TrackedDirectory,
-};
+use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
 use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
-use tantivy::Directory;
 use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableSize};
 
@@ -1643,9 +1639,8 @@ fn build_packed(
                     .add_pk_int(doc.handle, doc.version, doc.deleted)
                     .unwrap();
             }
-            let index_bytes = build_tantivy_index(docs);
-            builder.set_tantivy_index(&index_bytes).unwrap();
-            builder.finish_lp().unwrap();
+            let index_dir = build_index(docs);
+            builder.finish_lp(&index_dir).unwrap();
         }
         builder.finish().unwrap()
     };
@@ -1688,9 +1683,8 @@ fn build_l1_file(
                     .add_pk_int(doc.handle, doc.version, doc.deleted)
                     .unwrap();
             }
-            let index_bytes = build_tantivy_index(docs);
-            builder.set_tantivy_index(&index_bytes).unwrap();
-            builder.finish_lp().unwrap();
+            let index_dir = build_index(docs);
+            builder.finish_lp(&index_dir).unwrap();
         }
         builder.finish().unwrap()
     };
@@ -1734,8 +1728,7 @@ fn build_dedicated(
             .add_pk(doc.handle, doc.version, doc.deleted)
             .unwrap();
     }
-    let index_bytes = build_tantivy_index(docs);
-    let dir = tracked_dir_from_bytes(&index_bytes);
+    let dir = build_index(docs);
     let summary = builder.finish(&dir).unwrap();
     let file_bytes = Bytes::from(buffer);
     engine
@@ -1784,11 +1777,10 @@ where
             if lp.props().get_n_pk() == 0 {
                 return Vec::new();
             }
-            let index_data = lp.tantivy_index_data();
-            if index_data.is_empty() {
+            if lp.props().get_tantivy_layout().get_meta().get_size() == 0 {
                 return Vec::new();
             }
-            let reader = IndexReader::new_bytes(index_data.clone()).unwrap();
+            let reader = lp.read_tantivy_index().unwrap();
             let mut results = Vec::new();
             let query = make_unscored_query(&PlainFtsQueryInfo {
                 query: term.to_string(),
@@ -1860,26 +1852,12 @@ fn build_columnar_l0(
     Arc::new(InMemFile::new(file_id, Bytes::from(file_data)))
 }
 
-fn build_tantivy_index(docs: &[Doc]) -> Vec<u8> {
-    let mut writer = IndexWriterInMemory::new("STANDARD_V1").unwrap();
-    if docs.is_empty() {
-        writer.add_null().unwrap();
-    } else {
-        for doc in docs {
-            writer.add_document(&doc.text).unwrap();
-        }
-    }
-    writer.finalize().unwrap()
-}
-
-fn tracked_dir_from_bytes(bytes: &[u8]) -> TrackedDirectory<tantivy::directory::RamDirectory> {
-    let decoder = MergedFileDecoder::from_bytes(Bytes::copy_from_slice(bytes)).unwrap();
-    let dir = TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
-    for entry in decoder.list_files() {
-        let data = decoder.get(&entry).expect("file must exist");
-        dir.atomic_write(entry.as_path(), data.as_slice()).unwrap();
-    }
-    dir
+fn build_index(docs: &[Doc]) -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
+    let docs = docs.iter().map(|doc| doc.text.as_str()).collect::<Vec<_>>();
+    clara_fts::index_for_test(&docs)
+        .unwrap()
+        .finalize_as_dir()
+        .unwrap()
 }
 
 fn new_test_ia_manager(engine: &TestEngine) -> IaManager {

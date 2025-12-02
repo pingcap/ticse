@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use clara_fts::IndexWriterInMemory;
+use clara_fts::TantivyIndexWriter;
 use cloud_encryption::EncryptionKey;
 
 use crate::table::{
@@ -235,10 +235,10 @@ async fn columnar_l0_to_fts_l0_for_table(
     merge_reader.seek(&[]).await?;
 
     // One Tantivy indexer for each index
-    let mut indexers = Vec::with_capacity(ordered_indexes.len());
-    for index_def in ordered_indexes {
-        indexers.push(IndexWriterInMemory::new(&index_def.inner.parser_type)?);
-    }
+    let mut indexers = ordered_indexes
+        .iter()
+        .map(|index_def| TantivyIndexWriter::new_in_memory(&index_def.inner.parser_type))
+        .collect::<Result<Vec<_>>>()?;
 
     let mut is_data_indexed = false;
 
@@ -292,13 +292,10 @@ async fn columnar_l0_to_fts_l0_for_table(
     }
 
     // Now all data is consumed, let's build by logical partition.
-    for (indexer_i, mut indexer) in indexers.into_iter().enumerate() {
+    for (indexer_i, indexer) in indexers.into_iter().enumerate() {
         let index_id = ordered_indexes[indexer_i].inner.index_id;
         let lp_key = super::lp_key(table_id, index_id);
-        let index_data = indexer.finalize()?;
-
         builder.start_lp(table_id, index_id, !schema.is_common_handle(), &lp_key)?;
-        builder.set_tantivy_index(&index_data)?;
 
         if schema.is_common_handle() {
             for row_index in 0..buf_handles.length() {
@@ -318,7 +315,8 @@ async fn columnar_l0_to_fts_l0_for_table(
             }
         }
 
-        builder.finish_lp()?;
+        let dir = indexer.finalize_as_dir()?;
+        builder.finish_lp(&dir)?;
     }
 
     Ok(())

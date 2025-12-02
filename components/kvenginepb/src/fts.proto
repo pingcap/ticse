@@ -76,6 +76,8 @@ message PackedFileLpProps {
   int64 table_id = 3;
   // Index ID that this logical partition belongs to
   int64 index_id = 4;
+  // Location information of all Tantivy files within the LP entry.
+  TantivyIndexLayout tantivy_layout = 5;
 }
 
 message TableIndexId {
@@ -86,23 +88,22 @@ message TableIndexId {
 
 // ----------------- DedicatedFile -----------------
 
-// Defines a byte range [offset, offset+size) in a file.
-message DedFileTFileRange {
+message OffsetSize {
   uint64 offset = 1;
   uint64 size = 2;
 }
 
 // Describes the locations of various Tantivy index file components within the
-// Data Block.
-message DedFileTFiles {
-  DedFileTFileRange meta = 1;      // meta.json
-  DedFileTFileRange managed = 2;   // .managed.json
-  DedFileTFileRange term = 3;      // .term
-  DedFileTFileRange idx = 4;       // .idx
-  DedFileTFileRange pos = 5;       // .pos
-  DedFileTFileRange store = 6;     // .store
-  DedFileTFileRange fast = 7;      // .fast
-  DedFileTFileRange fieldnorm = 8; // .fieldnorm
+// a data block. (always starts at offset == 0)
+message TantivyIndexLayout {
+  OffsetSize meta = 1;      // meta.json
+  OffsetSize managed = 2;   // .managed.json
+  OffsetSize term = 3;      // .term
+  OffsetSize idx = 4;       // .idx
+  OffsetSize pos = 5;       // .pos
+  OffsetSize store = 6;     // .store
+  OffsetSize fast = 7;      // .fast
+  OffsetSize fieldnorm = 8; // .fieldnorm
 }
 
 // Handle Index Block
@@ -153,7 +154,8 @@ message DedFilePropBlock {
   // Biggest row key in the file
   // Used for key range filtering similar to vector index
   bytes biggest_key = 21;
+
   // Location information of all Tantivy index files within the Data Block.
-  DedFileTFiles tantivy_files = 30;
+  TantivyIndexLayout tantivy_layout = 30;
 }
 // ----------------- DedicatedFile -----------------

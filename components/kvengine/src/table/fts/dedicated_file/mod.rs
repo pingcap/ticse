@@ -12,7 +12,6 @@ use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
-use self::bytes_directory::BytesDirRO;
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
@@ -25,6 +24,7 @@ use crate::{
 
 mod builder;
 mod bytes_directory;
+pub use bytes_directory::BytesDirRO;
 mod iter;
 
 #[cfg(any(test, feature = "testexport"))]
@@ -438,19 +438,19 @@ impl DedicatedFile<(), ()> {
         //    data_block
         // Load props to get Tantivy file information
         let props = DedicatedFile::load_props(file, &footer)?;
-        let tantivy_files = props.get_tantivy_files();
+        let layout = props.get_tantivy_layout();
 
         // Collect boundaries of all Tantivy files
         let mut tantivy_file_boundaries = Vec::new();
         let file_ranges = [
-            tantivy_files.get_meta(),
-            tantivy_files.get_managed(),
-            tantivy_files.get_term(),
-            tantivy_files.get_idx(),
-            tantivy_files.get_pos(),
-            tantivy_files.get_store(),
-            tantivy_files.get_fast(),
-            tantivy_files.get_fieldnorm(),
+            layout.get_meta(),
+            layout.get_managed(),
+            layout.get_term(),
+            layout.get_idx(),
+            layout.get_pos(),
+            layout.get_store(),
+            layout.get_fast(),
+            layout.get_fieldnorm(),
         ];
 
         for file_range in file_ranges {
@@ -543,7 +543,7 @@ impl<Info> EDedicatedFile<Info> {
         }
     }
 
-    /// Build a Tantivy reader from the embedded index data.
+    /// Build a Tantivy reader backed by this dedicated file.
     #[inline]
     pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
         match self {
@@ -607,14 +607,6 @@ impl<Info> EDedicatedFile<Info> {
             });
         } else {
             Err(anyhow!("Unsupported Pk type"))
-        }
-    }
-
-    #[inline]
-    pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
-        match self {
-            EDedicatedFile::Int(file) => file.open_tantivy_index().await,
-            EDedicatedFile::Common(file) => file.open_tantivy_index().await,
         }
     }
 
@@ -683,27 +675,20 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         &self.0.props
     }
 
-    /// Build a Tantivy reader from the embedded index data.
+    /// Build a Tantivy reader backed by this dedicated file.
     #[inline]
     pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
         let bytes_dir = self.load_tantivy_directory().await?;
         clara_fts::IndexReader::new(bytes_dir)
     }
 
-    /// Opens a Tantivy index backed by this dedicated file.
-    #[inline]
-    pub async fn open_tantivy_index(&self) -> Result<tantivy::Index> {
-        let bytes_dir = self.load_tantivy_directory().await?;
-        Ok(tantivy::Index::open(bytes_dir)?)
-    }
-
     async fn load_tantivy_directory(&self) -> Result<BytesDirRO> {
         let props = self.props();
         let footer = self.footer();
         let data_off = footer.data_block_offset;
-        let t_files = props.get_tantivy_files();
+        let layout = props.get_tantivy_layout();
 
-        let load_range = |off: u64, size: u64| async move {
+        let load = |off: u64, size: u64| async move {
             if size == 0 {
                 return Ok(Bytes::new());
             }
@@ -714,32 +699,14 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
         };
 
         let (meta_json, managed_json, term, idx, pos, store, fast, fieldnorm) = tokio::try_join!(
-            load_range(
-                t_files.get_meta().get_offset(),
-                t_files.get_meta().get_size()
-            ),
-            load_range(
-                t_files.get_managed().get_offset(),
-                t_files.get_managed().get_size()
-            ),
-            load_range(
-                t_files.get_term().get_offset(),
-                t_files.get_term().get_size()
-            ),
-            load_range(t_files.get_idx().get_offset(), t_files.get_idx().get_size()),
-            load_range(t_files.get_pos().get_offset(), t_files.get_pos().get_size()),
-            load_range(
-                t_files.get_store().get_offset(),
-                t_files.get_store().get_size()
-            ),
-            load_range(
-                t_files.get_fast().get_offset(),
-                t_files.get_fast().get_size()
-            ),
-            load_range(
-                t_files.get_fieldnorm().get_offset(),
-                t_files.get_fieldnorm().get_size()
-            ),
+            load(layout.get_meta().offset, layout.get_meta().size),
+            load(layout.get_managed().offset, layout.get_managed().size),
+            load(layout.get_term().offset, layout.get_term().size),
+            load(layout.get_idx().offset, layout.get_idx().size),
+            load(layout.get_pos().offset, layout.get_pos().size),
+            load(layout.get_store().offset, layout.get_store().size),
+            load(layout.get_fast().offset, layout.get_fast().size),
+            load(layout.get_fieldnorm().offset, layout.get_fieldnorm().size),
         )?;
 
         Ok(BytesDirRO {

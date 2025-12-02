@@ -16,8 +16,6 @@ This is `clara_fts`, a full-text search library built on top of Tantivy. It prov
 
 **Directory System:**
 
-- `MergedFileAsDirectory` - Read-only directory implementation that loads from a single merged file
-- `MergedFileFromDirectory` - Writes multiple Tantivy files into a single merged file
 - `TrackedDirectory` - Wrapper that tracks file operations for debugging/monitoring
 
 **Tokenizers:**
