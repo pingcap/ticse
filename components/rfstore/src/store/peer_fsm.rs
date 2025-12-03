@@ -2259,6 +2259,10 @@ impl<'a> PeerMsgHandler<'a> {
         // Shouldn't truncate unapplied logs.
         let applied_idx = self.peer.get_store().applied_index();
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
+        // Avoid compacting unpersisted raft logs when persist is far behind apply.
+        if to_truncate_idx > self.fsm.peer.raft_group.raft.raft_log.persisted {
+            to_truncate_idx = self.fsm.peer.raft_group.raft.raft_log.persisted;
+        }
 
         // Shouldn't truncate unpersisted logs.
         let mut persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
