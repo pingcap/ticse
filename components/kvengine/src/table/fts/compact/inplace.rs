@@ -194,15 +194,15 @@ async fn rewrite_packed_lp<W: Write>(
 }
 
 /// Rewrite a dedicated file via trim_overbound/truncate_ts/destroy_range.
-pub async fn rewrite_dedicated_file<Info>(
-    file: &EDedicatedFile<Info>,
+pub async fn rewrite_dedicated_file(
+    file: &EDedicatedFile,
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
     validate_range_if_needed(spec)?;
 
-    async fn inner<Info, Pk: PkType>(
-        file: &DedicatedFile<Info, Pk>,
+    async fn inner<Pk: PkType>(
+        file: &DedicatedFile<Pk>,
         spec: &InplaceSpec,
         options: &DedicatedFileBuilderOptions,
     ) -> Result<DedicatedInplaceResult> {

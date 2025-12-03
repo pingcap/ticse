@@ -8,7 +8,7 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
 use hexhex::hex;
-use kvenginepb::fts as ftspb;
+use kvenginepb::{fts as ftspb, FtsDedFileInfo};
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
@@ -18,7 +18,7 @@ use crate::{
     table::{
         file::{File, TtlCache},
         fts::{HBlockCache, HBlockCacheKey},
-        ChecksumType,
+        BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
 
@@ -205,12 +205,12 @@ impl DedicatedFileFooter {
 
 /// Enum wrapper for DedicatedFile that determines PK type at runtime.
 #[derive(Debug)]
-pub enum EDedicatedFile<Info> {
-    Int(DedicatedFile<Info, IntPk>),
-    Common(DedicatedFile<Info, CommonPk>),
+pub enum EDedicatedFile {
+    Int(DedicatedFile<IntPk>),
+    Common(DedicatedFile<CommonPk>),
 }
 
-impl<Info: Clone> Clone for EDedicatedFile<Info> {
+impl Clone for EDedicatedFile {
     fn clone(&self) -> Self {
         match self {
             Self::Int(file) => Self::Int(file.clone()),
@@ -222,16 +222,16 @@ impl<Info: Clone> Clone for EDedicatedFile<Info> {
 /// An in-memory FtsDedicatedFile. Only minimal metadata is kept in memory.
 /// Main data is accessed through mmap, accelerated data is cached through
 /// TtlCache.
-pub struct DedicatedFile<Info, Pk>(Arc<DedicatedFileCore<Info, Pk>>);
+pub struct DedicatedFile<Pk>(Arc<DedicatedFileCore<Pk>>);
 
-impl<Info, Pk> Clone for DedicatedFile<Info, Pk> {
+impl<Pk> Clone for DedicatedFile<Pk> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
 /// Core implementation of DedicatedFile
-struct DedicatedFileCore<Info, Pk> {
+struct DedicatedFileCore<Pk> {
     file: Arc<dyn File>,
 
     iblock: TtlCache<ftspb::DedFileIBlock>,
@@ -244,13 +244,11 @@ struct DedicatedFileCore<Info, Pk> {
 
     // Tantivy index cache - Caches initialized tantivy Index.
     // tantivy_index_cache: OnceCell<tantivy::Index>,
-    additional_info: Info,
-
     _marker: std::marker::PhantomData<Pk>,
 }
 
-// Static helper methods on DedicatedFile<(), ()>
-impl DedicatedFile<(), ()> {
+// Static helper methods on DedicatedFile<()>
+impl DedicatedFile<()> {
     /// Load the footer from the packed file.
     fn load_footer(file: &dyn File) -> Result<DedicatedFileFooter> {
         let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
@@ -396,8 +394,8 @@ impl DedicatedFile<(), ()> {
     }
 
     /// Create a new DedicatedFile from a remote file.
-    pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<EDedicatedFile<()>> {
-        EDedicatedFile::<()>::new_with_info(file, hblock_cache, ())
+    pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<EDedicatedFile> {
+        EDedicatedFile::new(file, hblock_cache)
     }
 
     /// Calculate IA segment offsets for an FTS dedicated file based on handle
@@ -480,22 +478,36 @@ impl DedicatedFile<(), ()> {
     }
 }
 
-impl<Info: Debug, Pk: PkType> Debug for DedicatedFile<Info, Pk> {
+impl<Pk: PkType> Debug for DedicatedFile<Pk> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DedicatedFile")
             .field("file_id", &self.0.file.id())
             .field("props", &self.0.props)
-            .field("info", &self.0.additional_info)
             .finish()
     }
 }
 
-impl<Info> EDedicatedFile<Info> {
-    pub fn new_with_info(
-        file: Arc<dyn File>,
-        hblock_cache: HBlockCache,
-        additional_info: Info,
-    ) -> Result<Self> {
+impl<Pk: PkType> BoundedDataSet for DedicatedFile<Pk> {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.props().get_smallest_key()),
+            InnerKey::from_inner_buf(self.props().get_biggest_key()),
+            true,
+        )
+    }
+}
+
+impl BoundedDataSet for EDedicatedFile {
+    fn data_bound(&self) -> DataBound<'_> {
+        match self {
+            EDedicatedFile::Int(file) => file.data_bound(),
+            EDedicatedFile::Common(file) => file.data_bound(),
+        }
+    }
+}
+
+impl EDedicatedFile {
+    pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<Self> {
         let footer = DedicatedFile::load_footer(file.as_ref())?;
         let props = DedicatedFile::load_props(file.as_ref(), &footer)?;
 
@@ -511,7 +523,6 @@ impl<Info> EDedicatedFile<Info> {
                     footer,
                     hblock_checked: RwLock::new(vec![]),
                     hblock_accessor_cache: hblock_cache,
-                    additional_info,
 
                     _marker: std::marker::PhantomData,
                 },
@@ -526,20 +537,10 @@ impl<Info> EDedicatedFile<Info> {
                     footer,
                     hblock_checked: RwLock::new(vec![]),
                     hblock_accessor_cache: hblock_cache,
-                    additional_info,
 
                     _marker: std::marker::PhantomData,
                 },
             ))))
-        }
-    }
-
-    /// Returns the metadata attached to this dedicated file.
-    #[inline]
-    pub fn info(&self) -> &Info {
-        match self {
-            EDedicatedFile::Int(file) => file.info(),
-            EDedicatedFile::Common(file) => file.info(),
         }
     }
 
@@ -577,7 +578,7 @@ impl<Info> EDedicatedFile<Info> {
     }
 
     #[inline]
-    pub fn as_int(&self) -> Result<&DedicatedFile<Info, IntPk>> {
+    pub fn as_int(&self) -> Result<&DedicatedFile<IntPk>> {
         match self {
             EDedicatedFile::Int(file) => Ok(file),
             _ => Err(anyhow!("Unexpected LP type, expect Int")),
@@ -585,7 +586,7 @@ impl<Info> EDedicatedFile<Info> {
     }
 
     #[inline]
-    pub fn as_common(&self) -> Result<&DedicatedFile<Info, CommonPk>> {
+    pub fn as_common(&self) -> Result<&DedicatedFile<CommonPk>> {
         match self {
             EDedicatedFile::Common(file) => Ok(file),
             _ => Err(anyhow!("Unexpected LP type, expect Common")),
@@ -594,16 +595,16 @@ impl<Info> EDedicatedFile<Info> {
 
     /// Returns the PackedFileLp as the specified Pk type.
     #[inline]
-    pub fn as_pk<Pk: PkType>(&self) -> Result<&DedicatedFile<Info, Pk>> {
+    pub fn as_pk<Pk: PkType>(&self) -> Result<&DedicatedFile<Pk>> {
         // This `if` will be eliminated during compilation because TypeId::of()
         // is const.
         if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
             return self.as_int().map(|lp| unsafe {
-                std::mem::transmute::<&DedicatedFile<Info, IntPk>, &DedicatedFile<Info, Pk>>(lp)
+                std::mem::transmute::<&DedicatedFile<IntPk>, &DedicatedFile<Pk>>(lp)
             });
         } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
             return self.as_common().map(|lp| unsafe {
-                std::mem::transmute::<&DedicatedFile<Info, CommonPk>, &DedicatedFile<Info, Pk>>(lp)
+                std::mem::transmute::<&DedicatedFile<CommonPk>, &DedicatedFile<Pk>>(lp)
             });
         } else {
             Err(anyhow!("Unsupported Pk type"))
@@ -618,13 +619,28 @@ impl<Info> EDedicatedFile<Info> {
             EDedicatedFile::Common(file) => file.props(),
         }
     }
+
+    /// Builds a protobuf info message describing this dedicated file.
+    pub fn build_info(&self) -> FtsDedFileInfo {
+        match self {
+            EDedicatedFile::Int(file) => file.build_info(),
+            EDedicatedFile::Common(file) => file.build_info(),
+        }
+    }
 }
 
-impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
-    /// Returns the additional info stored with this DedicatedFile.
-    #[inline]
-    pub fn info(&self) -> &Info {
-        &self.0.additional_info
+impl<Pk: PkType> DedicatedFile<Pk> {
+    /// Builds a protobuf info message describing this dedicated file.
+    pub fn build_info(&self) -> FtsDedFileInfo {
+        FtsDedFileInfo {
+            id: self.id(),
+            meta_offset: self.0.footer.metadata_offset() as u32,
+            smallest: self.0.props.get_smallest_key().to_vec(),
+            biggest: self.0.props.get_biggest_key().to_vec(),
+
+            unknown_fields: Default::default(),
+            cached_size: Default::default(),
+        }
     }
 
     /// Returns the file ID of the underlying IA file.
@@ -743,7 +759,7 @@ impl<Info, Pk: PkType> DedicatedFile<Info, Pk> {
             .await?;
 
         // Use HBlockAccessor to search within the block
-        // The Pk type parameter is already known from DedicatedFile<Info, Pk>
+        // The Pk type parameter is already known from DedicatedFile<Pk>
         let block_accessor = HBlockAccessor::<Pk>::new(data)?;
 
         // Verify checksum if not already verified

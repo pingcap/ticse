@@ -165,7 +165,7 @@ async fn check_packed(
 }
 
 async fn check_dedicated(
-    file: &EDedicatedFile<()>,
+    file: &EDedicatedFile,
     spec: &InplaceSpec,
     expect: ExpectOutcome<'_>,
 ) -> Result<()> {
@@ -219,7 +219,7 @@ async fn build_dedicated_int_file(
     table_id: i64,
     lp_key: &[u8],
     entries: &[TestIntEntry],
-) -> Result<(crate::ia::manager::tests::IaFileTester, EDedicatedFile<()>)> {
+) -> Result<(crate::ia::manager::tests::IaFileTester, EDedicatedFile)> {
     let mut buffer = Vec::new();
     let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),

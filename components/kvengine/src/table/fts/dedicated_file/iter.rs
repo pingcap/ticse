@@ -9,12 +9,12 @@ use xorf::Filter;
 use super::{DedicatedFile, HBlockAccessor};
 use crate::table::fts::iter::*;
 
-impl<Info, Pk: PkType> PkReader<Pk> for DedicatedFile<Info, Pk> {
-    type Iterator = DedicatedFilePkIterator<Info, Pk>;
+impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
+    type Iterator = DedicatedFilePkIterator<Pk>;
 
     #[inline]
     fn pk_iter(&self) -> Result<Self::Iterator> {
-        DedicatedFilePkIterator::<Info, Pk>::new(self.clone())
+        DedicatedFilePkIterator::<Pk>::new(self.clone())
     }
 
     async fn has_newer_version(
@@ -59,8 +59,8 @@ impl<Info, Pk: PkType> PkReader<Pk> for DedicatedFile<Info, Pk> {
     }
 }
 
-pub struct DedicatedFilePkIterator<Info, Pk: PkType> {
-    file: DedicatedFile<Info, Pk>,
+pub struct DedicatedFilePkIterator<Pk: PkType> {
+    file: DedicatedFile<Pk>,
     current_hblock: Option<Arc<HBlockAccessor<Pk>>>,
     next_hblock: usize, // Index of current handle block
     next_pk: usize,     // Index within current block
@@ -68,9 +68,9 @@ pub struct DedicatedFilePkIterator<Info, Pk: PkType> {
     _marker: std::marker::PhantomData<Pk>,
 }
 
-impl<Info, Pk: PkType> DedicatedFilePkIterator<Info, Pk> {
+impl<Pk: PkType> DedicatedFilePkIterator<Pk> {
     #[inline]
-    pub fn new(ded_file: DedicatedFile<Info, Pk>) -> Result<Self> {
+    pub fn new(ded_file: DedicatedFile<Pk>) -> Result<Self> {
         let hblock_index = ded_file.get_iblock()?;
         let total_hblocks = hblock_index.hblock_start_key.len();
 
@@ -85,7 +85,7 @@ impl<Info, Pk: PkType> DedicatedFilePkIterator<Info, Pk> {
     }
 }
 
-impl<Info, Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Info, Pk> {
+impl<Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Pk> {
     async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>> {
         loop {
             // Check if we need to load a new block

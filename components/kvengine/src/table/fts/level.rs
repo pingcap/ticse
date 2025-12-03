@@ -2,38 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use kvenginepb::FtsDedFileInfo;
-
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
-use crate::table::{BoundedDataSet, DataBound, InnerKey};
-
-/// The in-memory representation of a single FTS L2 dedicated file.
-#[derive(Clone, Debug)]
-pub struct L2File(EDedicatedFile<FtsDedFileInfo>);
-
-impl L2File {
-    pub fn new(file: EDedicatedFile<FtsDedFileInfo>) -> Self {
-        Self(file)
-    }
-}
-
-impl std::ops::Deref for L2File {
-    type Target = EDedicatedFile<FtsDedFileInfo>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl BoundedDataSet for L2File {
-    fn data_bound(&self) -> DataBound<'_> {
-        DataBound::new(
-            InnerKey::from_inner_buf(self.info().get_smallest()),
-            InnerKey::from_inner_buf(self.info().get_biggest()),
-            true,
-        )
-    }
-}
 
 /// Management structure for FTS files across all levels
 #[derive(Clone, Default)]
@@ -45,9 +14,9 @@ pub struct FtsLevels {
     /// incremental processing. This is a watermark and never moves backwards.
     pub l0_snap_version: u64,
 
-    l0: Vec<PackedFile>,                // Order by snap_version ascending
-    l1: Vec<PackedFile>,                // Order by smallest_lp_key ascending
-    l2: BTreeMap<Vec<u8>, Vec<L2File>>, // Grouped by LP key
+    l0: Vec<PackedFile>,                        // Order by snap_version ascending
+    l1: Vec<PackedFile>,                        // Order by smallest_lp_key ascending
+    l2: BTreeMap<Vec<u8>, Vec<EDedicatedFile>>, // Grouped by LP key
 }
 
 impl std::fmt::Debug for FtsLevels {
@@ -151,12 +120,12 @@ impl FtsLevels {
         &self.l1
     }
 
-    pub fn l2(&self) -> &BTreeMap<Vec<u8>, Vec<L2File>> {
+    pub fn l2(&self) -> &BTreeMap<Vec<u8>, Vec<EDedicatedFile>> {
         &self.l2
     }
 
     /// Inserts a new L2 file into the levels structure.
-    pub fn insert_l2_file(&mut self, file: L2File) {
+    pub fn insert_l2_file(&mut self, file: EDedicatedFile) {
         let lp_key = file.props().get_lp_key().to_vec();
         let files = self.l2.entry(lp_key).or_default();
         files.push(file);

@@ -823,10 +823,11 @@ fn split_fts_levels(
     }
     for files in old_levels.l2().values() {
         for file in files {
+            let props = file.props();
             if fts_file_overlaps(
                 shard_bound,
-                file.info().get_smallest(),
-                file.info().get_biggest(),
+                props.get_smallest_key(),
+                props.get_biggest_key(),
             ) {
                 new_levels.insert_l2_file(file.clone());
             }

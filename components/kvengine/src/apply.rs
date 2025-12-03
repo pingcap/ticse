@@ -21,7 +21,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
-        fts::{CacheType, EDedicatedFile, FtsLevels, HBlockCache, L2File, PackedFile},
+        fts::{CacheType, EDedicatedFile, FtsLevels, HBlockCache, PackedFile},
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
@@ -57,17 +57,12 @@ pub struct ChangeSet {
                                                                                * in
                                                                                * self.
                                                                                * change_set */
-    unsafe_fts_l2_info: HashMap<u64, &'static kvenginepb::FtsDedFileInfo>, /* file
-                                                                            * id ->
-                                                                            * info
-                                                                            * in
-                                                                            * self.
-                                                                            * change_set */
+    unsafe_fts_l2_ids: HashSet<u64>, // file id -> presence check in self.change_set
 
     /// This field is set after loading files.
     pub fts_l0_files: HashMap<u64, PackedFile>,
     pub fts_l1_files: HashMap<u64, PackedFile>,
-    pub fts_l2_files: HashMap<u64, L2File>,
+    pub fts_l2_files: HashMap<u64, EDedicatedFile>,
 }
 
 impl Deref for ChangeSet {
@@ -138,10 +133,10 @@ impl ChangeSet {
                 packed_file_info_l1.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
             }
         };
-        let mut packed_file_info_l2 = HashMap::new();
+        let mut l2_file_ids = HashSet::new();
         let mut fill_fts_l2 = |files: &[kvenginepb::FtsDedFileInfo]| {
             for info in files.iter() {
-                packed_file_info_l2.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
+                l2_file_ids.insert(info.id);
             }
         };
         if change_set.has_fts_update() {
@@ -176,7 +171,7 @@ impl ChangeSet {
 
             unsafe_fts_l0_info: packed_file_info_l0,
             unsafe_fts_l1_info: packed_file_info_l1,
-            unsafe_fts_l2_info: packed_file_info_l2,
+            unsafe_fts_l2_ids: l2_file_ids,
             fts_l0_files: HashMap::new(),
             fts_l1_files: HashMap::new(),
             fts_l2_files: HashMap::new(),
@@ -237,17 +232,18 @@ impl ChangeSet {
                 }
             }
             FileType::FtsDedicatedFile => {
-                let info = (*self.unsafe_fts_l2_info.get(&id).ok_or_else(|| {
-                    Error::ErrOpen(format!("Unknown FTSDedicatedFile id {}", id))
-                })?)
-                .clone();
-                let dedicated = EDedicatedFile::new_with_info(
+                if !self.unsafe_fts_l2_ids.contains(&id) {
+                    return Err(Error::ErrOpen(format!(
+                        "Unknown FTSDedicatedFile id {}",
+                        id
+                    )));
+                }
+                let dedicated = EDedicatedFile::new(
                     file,
                     HBlockCache::new(CacheType::None, 0), // FIXME: use proper cache
-                    info,
                 )
                 .map_err(|e| Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e)))?;
-                self.fts_l2_files.insert(id, L2File::new(dedicated));
+                self.fts_l2_files.insert(id, dedicated);
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }

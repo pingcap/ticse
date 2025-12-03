@@ -602,10 +602,10 @@ fn collect_fts_trim_overbound_tasks(
     }
     for files in levels.l2().values() {
         for file in files {
-            let info = file.info();
+            let props = file.props();
             let (lower, upper) = (
-                InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_biggest()),
+                InnerKey::from_inner_buf(props.get_smallest_key()),
+                InnerKey::from_inner_buf(props.get_biggest_key()),
             );
             let file_bound = DataBound::new(lower, upper, true);
             info!(
@@ -659,10 +659,10 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
     }
     for files in levels.l2().values() {
         for file in files {
-            let info = file.info();
+            let props = file.props();
             let (lower, upper) = (
-                InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_biggest()),
+                InnerKey::from_inner_buf(props.get_smallest_key()),
+                InnerKey::from_inner_buf(props.get_biggest_key()),
             );
             let bound = DataBound::new(lower, upper, true);
             if del_prefixes.cover_range(lower, upper) {
@@ -3734,9 +3734,9 @@ async fn compact_fts_inplace(
         .await?;
         for file in files {
             let file_id = file.id();
-            let dedicated = EDedicatedFile::new_with_info(file, HBlockCache::None, ()).map_err(
-                |e| -> Error { box_err!("Failed to open FTS dedicated file {}: {}", file_id, e) },
-            )?;
+            let dedicated = EDedicatedFile::new(file, HBlockCache::None).map_err(|e| -> Error {
+                box_err!("Failed to open FTS dedicated file {}: {}", file_id, e)
+            })?;
             dedicated_files.insert(file_id, dedicated);
         }
     }
@@ -6630,7 +6630,7 @@ async fn fts_l2_compact(
 
     let mut dedicated_files = Vec::with_capacity(files.len());
     for file in files {
-        let dedicated = EDedicatedFile::new_with_info(file, HBlockCache::None, ())
+        let dedicated = EDedicatedFile::new(file, HBlockCache::None)
             .map_err(|e| -> Error { box_err!("Failed to open dedicated file: {}", e) })?;
         dedicated_files.push(dedicated);
     }

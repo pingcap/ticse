@@ -362,7 +362,7 @@ impl Engine {
                             .l2()
                             .values()
                             .flat_map(|files| files.iter())
-                            .map(|file| file.info().clone())
+                            .map(|file| file.build_info())
                             .collect::<Vec<_>>()
                             .into(),
                     );
