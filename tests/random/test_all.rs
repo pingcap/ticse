@@ -62,7 +62,8 @@ const TIKV_WORKERS_COUNT: usize = 2;
 
 const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
-const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(3);
+const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
+const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
@@ -110,6 +111,7 @@ fn test_random_all() {
             backup_config.clone(),
             pd_client.clone(),
             PERIODIC_BACKUP_INTERVAL,
+            BACKUP_BATCH_INTERVAL,
         ))
     };
     let load_data_config = {
@@ -381,6 +383,7 @@ fn prepare_cluster(
     let dfs = dfs_config.clone();
     let enable_ia = switches.ia_table_ratio > 0.0;
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
+        let mut rng = rand::thread_rng();
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
@@ -399,8 +402,9 @@ fn prepare_cluster(
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
 
         conf.rfengine.target_file_size = rfengine_target_file_size;
-        conf.rfengine.batch_compression_threshold =
-            ReadableSize::kb(rand::thread_rng().gen_range(0..2));
+        conf.rfengine.rlog_file_size =
+            rfengine_target_file_size / *[2, 8, 32].choose(&mut rng).unwrap();
+        conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 8;
         conf.rfengine.dfs_worker_memory_limit = dfs_worker_memory_limit.into();
@@ -588,6 +592,8 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
     verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(30));
+    verify_region_info_accessor(cluster);
+    verify_rfengine_keyspace_id(cluster);
 
     check_br();
     check_load_data();

@@ -8,24 +8,17 @@ use std::{
     env::args,
     error::Error as StdError,
     net::SocketAddr,
-    pin::Pin,
     str::{self, FromStr},
     sync::Arc,
-    task::{Context, Poll},
     time::Duration,
 };
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
-use async_stream::stream;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
-use futures::{
-    compat::Compat01As03,
-    future::{ok, poll_fn},
-    prelude::*,
-};
+use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
     self, header,
     header::{HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
@@ -37,6 +30,8 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, Method, Request, Response, Server, StatusCode,
 };
+use hyper_rustls::acceptor::TlsStream;
+use keys::next_key;
 use kvengine::{
     dfs::FileType,
     table::{BoundedDataSet, InnerKey, SnapVersion},
@@ -52,12 +47,7 @@ use kvproto::{
     raft_serverpb::{PeerState, StoreIdent},
 };
 use online_config::OnlineConfig;
-use openssl::{
-    ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
-    x509::X509,
-};
 use pd_client::PdClient;
-use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
@@ -94,6 +84,7 @@ use tikv_util::{
     sys::thread::ThreadBuildWrapper,
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
+    Either,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -104,7 +95,6 @@ use tokio::{
     },
     task::JoinSet,
 };
-use tokio_openssl::SslStream;
 use txn_types::TsSet;
 
 use crate::{
@@ -233,6 +223,7 @@ impl StatusServer {
         peer_id: u64,
         region_id: u64,
         ver: u64,
+        keyspace_id: u32,
         index: u64,
         term: u64,
         inner_key_off: u32,
@@ -278,7 +269,7 @@ impl StatusServer {
         }
 
         let cs_val = cs.write_to_bytes().unwrap();
-        write_engine_meta_bytes(wb, peer_id, region_id, &cs_val);
+        write_engine_meta_bytes(wb, peer_id, region_id, keyspace_id, &cs_val);
         Ok(cs)
     }
 
@@ -286,6 +277,7 @@ impl StatusServer {
         wb: &mut WriteBatch,
         peer_id: u64,
         region_id: u64,
+        keyspace_id: u32,
         index: u64,
         term: u64,
     ) {
@@ -293,7 +285,13 @@ impl StatusServer {
         ts_val.put_u64_le(term);
         ts_val.put_u64_le(index);
         let ts = ts_val.freeze();
-        wb.set_state(peer_id, region_id, RAFT_TRUNCATED_STATE_KEY, ts.chunk());
+        wb.set_state(
+            peer_id,
+            region_id,
+            keyspace_id,
+            RAFT_TRUNCATED_STATE_KEY,
+            ts.chunk(),
+        );
     }
 
     fn write_raft_state(
@@ -301,6 +299,7 @@ impl StatusServer {
         peer_id: u64,
         region_id: u64,
         ver: u64,
+        keyspace_id: u32,
         index: u64,
         term: u64,
     ) -> RaftState {
@@ -312,7 +311,7 @@ impl StatusServer {
         rs_val.put_u64_le(index);
         let rs = rs_val.freeze();
         let key = raft_state_key(ver);
-        wb.set_state(peer_id, region_id, key.chunk(), rs.chunk());
+        wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), rs.chunk());
         let mut raft_state = RaftState::default();
         raft_state.unmarshal(rs.chunk());
         raft_state
@@ -575,7 +574,7 @@ impl StatusServer {
 
     // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
     // Collect the columnar replica status of the table
-    async fn collect_columnar_status(
+    fn collect_columnar_status(
         req: Request<Body>,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
@@ -606,36 +605,11 @@ impl StatusServer {
         };
         let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
-        let encoded_table_prefix_key = Bytes::from(encode_bytes(&table_prefix_key));
-        let (cb, fut) = paired_future_callback();
-        let Ok(()) = ctx.region_info_accessor.seek_region(
-            &encoded_table_prefix_key.clone(),
-            Box::new(move |iter| {
-                let mut ids = vec![];
-                for region in iter {
-                    ids.push(region.region.id);
-                    if !region
-                        .region
-                        .end_key
-                        .starts_with(encoded_table_prefix_key.chunk())
-                    {
-                        break;
-                    }
-                }
-                cb(ids);
-            }),
-        ) else {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "region info accessor seek_region error".to_string(),
-            ));
-        };
-        let Ok(ids) = fut.await else {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "region info accessor seek_region callback error".to_string(),
-            ));
-        };
+        let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
+        let encoded_table_prefix_end_key = next_key(&encoded_table_prefix_key);
+        let ids = ctx
+            .region_info_accessor
+            .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
         let resp = ctx
             .kvengine
             .collect_columnar_status(keyspace_id, table_id, index_id, ids);
@@ -1208,7 +1182,11 @@ impl StatusServer {
                             format!("region {} peer {} not exists", region_id, peer_id).as_str(),
                         ));
                     }
-                    vec![(peer_id, region_id, cs.unwrap().shard_ver)]
+                    let cs = cs.unwrap();
+                    let keyspace_id =
+                        ApiV2::get_u32_keyspace_id_by_key(&cs.get_snapshot().outer_start)
+                            .unwrap_or_default();
+                    vec![(peer_id, region_id, cs.shard_ver, keyspace_id)]
                 }
                 None => {
                     return Ok(bad_request_resp(
@@ -1248,7 +1226,7 @@ impl StatusServer {
                     "body not empty only support single region clear",
                 ));
             }
-            let (_, target_shard_id, target_shard_ver) = target_regions[0];
+            let (_, target_shard_id, target_shard_ver, _) = target_regions[0];
             let mut delegate_resp = DelegateResponse::default();
             delegate_resp.merge_from_bytes(body.chunk()).unwrap();
             let mut change_set = kvenginepb::ChangeSet::default();
@@ -1273,7 +1251,7 @@ impl StatusServer {
         } else {
             None
         };
-        for (peer_id, region_id, region_version) in target_regions {
+        for (peer_id, region_id, region_version, keyspace_id) in target_regions {
             let shard_stats = engine.get_shard_stat(region_id);
             info!(
                 "unsafe recover region {} peer {} shard_stats {:?}",
@@ -1306,7 +1284,7 @@ impl StatusServer {
                 "unsafe_recover region: {} peer: {} truncate raft log to {}",
                 region_id, peer_id, last_index
             );
-            wb.truncate_raft_log(peer_id, region_id, last_index);
+            wb.truncate_raft_log(peer_id, region_id, keyspace_id, last_index);
 
             let raft_log_term = rf
                 .get_term(peer_id, origin_last_index)
@@ -1336,6 +1314,7 @@ impl StatusServer {
                 peer_id,
                 region_id,
                 region_version,
+                keyspace_id,
                 last_index,
                 term,
                 inner_key_off,
@@ -1352,7 +1331,7 @@ impl StatusServer {
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
 
-            Self::write_truncated_state(&mut wb, peer_id, region_id, last_index, term);
+            Self::write_truncated_state(&mut wb, peer_id, region_id, keyspace_id, last_index, term);
             info!(
                 "unsafe_recover region: {} peer: {} reset truncated state to truncated_index: {} truncated_term: {}",
                 region_id, peer_id, last_index, term
@@ -1363,6 +1342,7 @@ impl StatusServer {
                 peer_id,
                 region_id,
                 region_version,
+                keyspace_id,
                 last_index,
                 term,
             );
@@ -1456,7 +1436,7 @@ impl StatusServer {
             if let Some(regions) = collect_prefix_regions(rf, &prefix) {
                 regions
                     .into_iter()
-                    .map(|(_, region_id, _)| region_id)
+                    .map(|(_, region_id, ..)| region_id)
                     .collect::<Vec<_>>()
             } else {
                 return Ok(not_found_resp("collect none region with prefix"));
@@ -2376,36 +2356,19 @@ impl StatusServer {
             }
         };
 
-        let (callback, future) = paired_future_callback();
-        if let Err(e) = ctx
-            .region_info_accessor
-            .find_region_by_id(region_id, callback)
-        {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            ));
-        }
-        match future.await {
-            Ok(resp) => {
-                let body = if debug {
-                    format!("{:?}", resp).into_bytes()
-                } else {
-                    Self::make_sync_region_resp(
-                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
-                        ctx.rfengine.get_engine_id(),
-                        resp.as_slice(),
-                    )
-                    .write_to_bytes()
-                    .unwrap()
-                };
-                Ok(Response::new(body.into()))
-            }
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            )),
-        }
+        let resp = ctx.region_info_accessor.find_region_by_id(region_id);
+        let body = if debug {
+            format!("{:?}", resp).into_bytes()
+        } else {
+            Self::make_sync_region_resp(
+                ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                ctx.rfengine.get_engine_id(),
+                resp.as_slice(),
+            )
+            .write_to_bytes()
+            .unwrap()
+        };
+        Ok(Response::new(body.into()))
     }
 
     async fn handle_sync_region(
@@ -2451,36 +2414,21 @@ impl StatusServer {
             end.extend(GLOBAL_SHARD_END_KEY);
         }
         let end = encode_bytes(&end);
-        let (callback, future) = paired_future_callback();
-        if let Err(e) = ctx
+        let resp = ctx
             .region_info_accessor
-            .get_regions_in_range_opt(&start, &end, reverse, limit, callback)
-        {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            ));
-        }
-        match future.await {
-            Ok(resp) => {
-                let body = if debug {
-                    format!("{:#?}", resp).into_bytes()
-                } else {
-                    Self::make_sync_region_resp(
-                        ctx.stores_info.pd_client.get_cluster_id().unwrap(),
-                        ctx.rfengine.get_engine_id(),
-                        &resp,
-                    )
-                    .write_to_bytes()
-                    .unwrap()
-                };
-                Ok(Response::new(body.into()))
-            }
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
-            )),
-        }
+            .get_regions_in_range_opt(&start, &end, true, reverse, limit);
+        let body = if debug {
+            format!("{:#?}", resp).into_bytes()
+        } else {
+            Self::make_sync_region_resp(
+                ctx.stores_info.pd_client.get_cluster_id().unwrap(),
+                ctx.rfengine.get_engine_id(),
+                &resp,
+            )
+            .write_to_bytes()
+            .unwrap()
+        };
+        Ok(Response::new(body.into()))
     }
 
     fn make_sync_region_resp(
@@ -2682,7 +2630,7 @@ impl StatusServer {
                                 let res = if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
-                                    Self::collect_columnar_status(req, &ctx).await
+                                    Self::collect_columnar_status(req, &ctx)
                                 } else if path.starts_with("/kvengine/columnar_index_stats") {
                                     Self::collect_columnar_index_stats(req, &ctx).await
                                 } else if path.starts_with("/kvengine/meta/") {
@@ -2813,26 +2761,19 @@ impl StatusServer {
         incoming.set_nodelay(true);
 
         self.addr = Some(incoming.local_addr());
-        if !self.security_config.cert_path.is_empty()
-            && !self.security_config.key_path.is_empty()
-            && !self.security_config.ca_path.is_empty()
-        {
-            let mut acceptor = SslAcceptor::mozilla_modern(SslMethod::tls())?;
-            acceptor.set_ca_file(&self.security_config.ca_path)?;
-            acceptor.set_certificate_chain_file(&self.security_config.cert_path)?;
-            acceptor.set_private_key_file(&self.security_config.key_path, SslFiletype::PEM)?;
-            if !self.security_config.cert_allowed_cn.is_empty() {
-                acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+
+        match self.pd_client.get_security_mgr().acceptor(incoming)? {
+            Either::Left(addr_incoming) => {
+                let server =
+                    Server::builder(addr_incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
+                self.start_serve(server);
             }
-            let acceptor = acceptor.build();
-            let tls_incoming = tls_incoming(acceptor, incoming);
-            let server =
-                Server::builder(tls_incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
-            self.start_serve(server);
-        } else {
-            let server = Server::builder(incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
-            self.start_serve(server);
-        }
+            Either::Right(tls_acceptor) => {
+                let server =
+                    Server::builder(tls_acceptor).http1_header_read_timeout(SERVER_READ_TIMEOUT);
+                self.start_serve(server);
+            }
+        };
         Ok(())
     }
 }
@@ -2855,9 +2796,10 @@ trait ServerConnection {
     fn get_x509(&self) -> Option<X509>;
 }
 
-impl ServerConnection for SslStream<AddrStream> {
+impl ServerConnection for TlsStream<AddrStream> {
     fn get_x509(&self) -> Option<X509> {
-        self.ssl().peer_certificate()
+        // TODO: support return x509
+        None
     }
 }
 
@@ -2867,97 +2809,27 @@ impl ServerConnection for AddrStream {
     }
 }
 
+#[derive(Clone)]
+struct X509 {
+    common_name: String,
+}
+
 // Check if the peer's x509 certificate meets the requirements, this should
 // be called where the access should be controlled.
 //
 // For now, the check only verifies the role of the peer certificate.
-fn check_cert(security_config: &SecurityConfig, cert: Option<X509>) -> bool {
+fn check_cert(security_config: &SecurityConfig, x509: Option<X509>) -> bool {
     // if `cert_allowed_cn` is empty, skip check and return true
     if !security_config.cert_allowed_cn.is_empty() {
-        if let Some(x509) = cert {
-            if let Some(name) = x509
-                .subject_name()
-                .entries_by_nid(openssl::nid::Nid::COMMONNAME)
-                .next()
-            {
-                let data = name.data().as_slice();
-                // Check common name in peer cert
-                return security::match_peer_names(
-                    &security_config.cert_allowed_cn,
-                    std::str::from_utf8(data).unwrap(),
-                );
-            }
+        if let Some(x509) = x509 {
+            // Check common name in peer cert
+            return security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name);
         }
         false
     } else {
         true
     }
 }
-
-fn tls_incoming(
-    acceptor: SslAcceptor,
-    mut incoming: AddrIncoming,
-) -> impl Accept<Conn = SslStream<AddrStream>, Error = std::io::Error> {
-    let context = acceptor.into_context();
-    let s = stream! {
-        loop {
-            let stream = match poll_fn(|cx| Pin::new(&mut incoming).poll_accept(cx)).await {
-                Some(Ok(stream)) => stream,
-                Some(Err(e)) => {
-                    yield Err(e);
-                    continue;
-                }
-                None => break,
-            };
-            let ssl = match Ssl::new(&context) {
-                Ok(ssl) => ssl,
-                Err(err) => {
-                    error!("Status server error: {}", err);
-                    continue;
-                }
-            };
-            match tokio_openssl::SslStream::new(ssl, stream) {
-                Ok(mut ssl_stream) => match Pin::new(&mut ssl_stream).accept().await {
-                    Err(e) => {
-                        error!(
-                            "Status server error: TLS handshake error";
-                            "remote_addr" => ssl_stream.get_ref().remote_addr(),
-                            "err" => e.to_string()
-                        );
-                        continue;
-                    },
-                    Ok(()) => {
-                        yield Ok(ssl_stream);
-                    },
-                }
-                Err(err) => {
-                    error!("Status server error: {}", err);
-                    continue;
-                }
-            };
-        }
-    };
-    TlsIncoming(s)
-}
-
-#[pin_project]
-struct TlsIncoming<S>(#[pin] S);
-
-impl<S> Accept for TlsIncoming<S>
-where
-    S: Stream<Item = std::io::Result<SslStream<AddrStream>>>,
-{
-    type Conn = SslStream<AddrStream>;
-    type Error = std::io::Error;
-
-    fn poll_accept(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::io::Result<Self::Conn>>> {
-        self.project().0.poll_next(cx)
-    }
-}
-
 // For handling fail points related requests
 #[cfg(feature = "failpoints")]
 async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Response<Body>> {

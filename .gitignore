@@ -43,3 +43,8 @@ core.*
 
 # Ignore all logs
 *.log
+
+.claude/
+
+# Coverage directory
+coverage/

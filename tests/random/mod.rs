@@ -45,12 +45,14 @@ use kvengine::{
 use kvproto::metapb::Store;
 use native_br::{common::send_request_to_store_with_retry, error::Error::HttpError};
 use pd_client::PdClient;
+use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
+    must_wait_result,
     oss::ObjectStorageService,
     scheduler::Scheduler,
     tidb::TidbCluster,
@@ -65,7 +67,7 @@ use tidb_query_datatype::{
 };
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt;
-use tikv_util::{box_err, error, info, time::Instant, warn};
+use tikv_util::{box_err, codec::bytes::encode_bytes, error, info, time::Instant, warn};
 use tokio::sync::{OwnedRwLockWriteGuard, Semaphore};
 use txn_types::Key;
 
@@ -709,6 +711,68 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
     });
 }
 
+pub(crate) fn verify_region_info_accessor(cluster: &ServerCluster) {
+    let nodes = cluster.get_nodes();
+    for &node_id in &nodes {
+        let accessor = cluster.get_region_info_accessor(node_id);
+        let kvengine = cluster.get_kvengine(node_id);
+        let id_vers = must_wait_result(
+            || {
+                let id_vers = kvengine.get_all_shard_id_vers();
+                if id_vers.len() == accessor.map_len() && id_vers.len() == accessor.skl_len() {
+                    Ok(id_vers)
+                } else {
+                    Err(())
+                }
+            },
+            30,
+            || "region count not match".into(),
+        );
+        for id_ver in id_vers {
+            let shard = kvengine.get_shard(id_ver.id).unwrap();
+            let region = accessor.find_region_by_id(id_ver.id).unwrap_or_else(|| {
+                panic!(
+                    "region {} not found in region info accessor on node {}",
+                    id_ver, node_id
+                )
+            });
+            let region_version = region.region.get_region_epoch().get_version();
+            assert_eq!(shard.ver, region_version, "shard {}", id_ver);
+            assert_eq!(shard.is_active(), region.is_leader(), "shard {}", id_ver);
+            let encoded_start_key = encode_bytes(&shard.outer_start);
+            let Ok(region2) = accessor.find_region_by_key(&encoded_start_key) else {
+                panic!(
+                    "region for start key {:?} not found in region info accessor on node {}",
+                    shard.outer_start, node_id
+                )
+            };
+            assert_eq!(shard.id, region2.id, "shard {}", id_ver);
+        }
+    }
+}
+
+pub(crate) fn verify_rfengine_keyspace_id(cluster: &ServerCluster) {
+    let nodes = cluster.get_nodes();
+    for &node_id in &nodes {
+        let raft = cluster.get_rfengine(node_id);
+        let region_peer_map = raft.get_region_peer_map();
+        let kvengine = cluster.get_kvengine(node_id);
+        let id_vers = kvengine.get_all_shard_id_vers();
+        for id_ver in id_vers {
+            let shard = kvengine.get_shard(id_ver.id).unwrap();
+            let peer_id = region_peer_map.get(&id_ver.id).cloned().unwrap();
+            let peer_stat = raft.get_peer_stats(peer_id);
+            assert_eq!(
+                peer_stat.keyspace_id,
+                shard.keyspace_id,
+                "shard {}:{}",
+                raft.get_engine_id(),
+                id_ver
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Running(Arc<AtomicBool>);
 
@@ -749,6 +813,53 @@ pub(crate) fn init_logger() {
     cloud_server::setup::initial_logger(&tikv_config);
 }
 
+#[cfg(feature = "env-logger")]
+fn get_log_level() -> slog::Level {
+    get_log_level_from_rust_log()
+}
+
+#[cfg(any(feature = "env-logger", test))]
+fn get_log_level_from_rust_log() -> slog::Level {
+    // Critical < Error < Warning < Info < Debug < Trace.
+    let mut max_level = None;
+    if let Ok(log_env) = std::env::var("RUST_LOG") {
+        // E.g., "info,raft=debug"
+        for part in log_env.split(',') {
+            let level = part.split('=').last().unwrap_or(part);
+            if let Ok(level) = level.parse::<slog::Level>() {
+                if max_level.map_or(true, |x| x < level) {
+                    max_level = Some(level);
+                }
+            }
+        }
+    }
+    max_level.unwrap_or(slog::Level::Info)
+}
+
+#[cfg(not(feature = "env-logger"))]
+fn get_log_level() -> slog::Level {
+    slog::Level::Info
+}
+
 pub(crate) fn test_id() -> String {
     std::env::var("TEST_ID").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_log_level() {
+        let cases = vec![
+            ("info", slog::Level::Info),
+            ("warn", slog::Level::Warning),
+            ("info,raft=debug", slog::Level::Debug),
+            ("error,raft=warn,tikv=info", slog::Level::Info),
+        ];
+        for (rust_log, expected_level) in cases {
+            std::env::set_var("RUST_LOG", rust_log);
+            assert_eq!(get_log_level_from_rust_log(), expected_level);
+        }
+    }
 }

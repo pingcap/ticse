@@ -120,6 +120,7 @@ fn test_serde_custom_tikv_config() {
         heavy_load_threshold: 25,
         heavy_load_wait_duration: Some(ReadableDuration::millis(2)),
         enable_request_batch: false,
+        enable_index_lookup_pushdown: false,
         background_thread_count: 999,
         end_point_slow_log_threshold: ReadableDuration::secs(1),
         forward_max_connections_per_address: 5,
@@ -271,6 +272,7 @@ fn test_serde_custom_tikv_config() {
         kv_engine_meta_diff_rewrite_percent: 20,
         raft_worker_max_batch_size: ReadableSize::mb(1),
         io_worker_min_write_duration: ReadableDuration::millis(1),
+        skip_store_size_metrics_threshold: ReadableSize::mb(50),
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {

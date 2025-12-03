@@ -7,9 +7,9 @@ use chrono::Utc;
 use cloud_worker::CloudWorker;
 use futures::executor::block_on;
 use log_wrappers::Value as LogValue;
-use native_br::backup;
+use native_br::{backup, backup_worker};
 use pd_client::{PdClient, RpcClient};
-use replication_worker::{KeyspacesResp, LocalProvider};
+use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig};
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
@@ -38,10 +38,7 @@ const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
 #[test]
 fn test_random_replication() {
     init_logger();
-    // Log level is controlled by "RUST_LOG". The log level here should not be
-    // higher than "RUST_LOG".
-    // TODO: auto adjust log level according to "RUST_LOG".
-    logger::set_log_level(slog::Level::Debug);
+    logger::set_log_level(get_log_level());
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -66,8 +63,9 @@ fn test_random_replication() {
     let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
     let rep_dir = rep_dir.path();
     let rep_dir_copy = rep_dir.to_path_buf();
+    let rep_log_level = switches.rep_log_level.clone();
     let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000);
+        let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000, rep_log_level);
         local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
         local_provider
     });
@@ -88,22 +86,24 @@ fn test_random_replication() {
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
     start_components(&tc, tikv_worker_addr, &switches, &dfs_conf, &runtime);
 
+    let pd_client = cluster.get_pure_pd_client();
+    let client = cluster.new_client();
+
     let backup_config = backup::BackupConfig {
         dfs: dfs_conf.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let client = cluster.new_client();
-    let backup_ts = client.get_ts().into_inner();
-    backup::backup_cluster_with_ts(
+    let mut backup_worker = backup_worker::BackupWorker::new(
         backup_config,
-        backup::BackupType::Lightweight,
-        "".into(),
-        cluster.get_pure_pd_client().as_ref(),
-        backup_ts,
-        None,
-    )
-    .expect("backup::backup_cluster");
+        pd_client.clone(),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+    let backup_ts = runtime
+        .block_on(backup_worker.instant_backup())
+        .unwrap()
+        .backup_ts;
 
     // Prepare workloads.
     info!("prepare workloads");
@@ -144,6 +144,11 @@ fn test_random_replication() {
 
     // Start replication worker.
     info!("start replication worker");
+    let rfengine_wal_target_size = cluster
+        .get_any_node_config()
+        .unwrap()
+        .rfengine
+        .target_file_size;
     let mut worker_conf = cloud_worker::Config::default();
     worker_conf.data_dir = rep_dir.to_str().unwrap().to_string();
     worker_conf.addr = "127.0.0.1:5998".to_string();
@@ -153,14 +158,29 @@ fn test_random_replication() {
     let rep_config = &mut worker_conf.replication_worker;
     rep_config.override_from_env();
     rep_config.enabled = true;
+    rep_config.update_stores_wal_size_limit =
+        (rfengine_wal_target_size * NODES_COUNT as u64).into();
+    rep_config.incr_scan_concurrency_limit = *[8, 32, 1024].choose(&mut rng).unwrap();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
+    rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
+    // 0s: always fetch target from backup.
+    let (min_wal_target_time_span, max_wal_target_time_span) =
+        *[(0, 10), (10, 20), (30, 60)].choose(&mut rng).unwrap();
+    rep_config.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
+    rep_config.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
+    rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.
+    rep_config.safepoint = SafepointConfig {
+        gc_ttl: ReadableDuration(WAIT_SYNC_TIMEOUT),
+        create_changefeed_gc_ttl: ReadableDuration::secs(60),
+        sync_safepoint_interval: ReadableDuration::secs(10),
+        sync_ticdc_timeout: ReadableDuration::secs(3), // Small value for easy to timeout.
+    };
     rep_config.merged_engine.block_cache_size = ReadableSize::mb(64).into();
     rep_config.merged_engine.mem_table_size = cluster.get_mem_table_size();
     rep_config.merged_engine.raft_write_batch_size = ReadableSize::kb(256);
 
-    let pd_client = cluster.get_pure_pd_client();
     let mut worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
     worker.start();
     let worker_addr = worker.addr().to_string();
@@ -173,7 +193,7 @@ fn test_random_replication() {
     let worker_base_url = format!("http://{}/cdc", worker_addr);
     let cdc_addr = local_provider.cdc_server_addr();
     // add keyspace before add task.
-    let add_keyspace_url = format!("{}/keyspace?keyspace_id=1", worker_base_url);
+    let add_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
     let add_keyspace_body = format!(r#"{{"pd_url":"{pd_url}","cdc_addr":"{cdc_addr}"}}"#);
     dispatch_http(&worker_client, add_keyspace_url, "POST", add_keyspace_body).unwrap();
 
@@ -181,7 +201,7 @@ fn test_random_replication() {
     let get_keyspace_url = format!("{}/keyspace", worker_base_url);
     let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
-    assert_eq!(keyspaces.keyspace_ids.len(), 1);
+    assert_eq!(keyspaces.keyspace_ids, vec![KEYSPACE_ID]);
 
     // Prepare downstream TiDB.
     let opts_downstream = sqlx::mysql::MySqlConnectOptions::new()
@@ -208,7 +228,7 @@ fn test_random_replication() {
     let sink_uri = "mysql://root@127.0.0.1:9001".to_string();
     let start_ts = backup_ts;
     let changefeed_id = "rep-task";
-    let add_task_url = format!("{}/api/v2/changefeeds?keyspace_id=1", worker_base_url);
+    let add_task_url = format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={KEYSPACE_ID}");
     let task_params = ChangefeedParams {
         changefeed_id: changefeed_id.into(),
         sink_uri,
@@ -220,12 +240,37 @@ fn test_random_replication() {
         },
     };
     let add_task_body = serde_json::to_string(&task_params).unwrap();
-    let resp = dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
+    let add_task_tolerated_errs = ["replication worker not ready", "start_ts too large"];
+    let resp = must_wait_result(
+        || {
+            // Wait for replication worker to initialize (recover from backup).
+            dispatch_http(
+                &worker_client,
+                add_task_url.clone(),
+                "POST",
+                add_task_body.clone(),
+            )
+            .map_err(|err| {
+                info!("add task failed: {:?}", err);
+                assert!(add_task_tolerated_errs.iter().any(|x| err.contains(x)),);
+                err
+            })
+        },
+        30,
+        || "wait for add task".into(),
+    );
     info!("add task resp: {}", resp);
 
     // Get task list has rep-task.
-    let get_task_list_url = format!("{}/api/v2/changefeeds?keyspace_id=1", worker_base_url);
-    let resp = dispatch_http(&worker_client, get_task_list_url, "GET", "".to_string()).unwrap();
+    let get_task_list_url =
+        format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={KEYSPACE_ID}");
+    let resp = dispatch_http(
+        &worker_client,
+        get_task_list_url.clone(),
+        "GET",
+        "".to_string(),
+    )
+    .unwrap();
     info!("get task resp: {}", resp);
     assert!(resp.contains(changefeed_id));
 
@@ -273,53 +318,99 @@ fn test_random_replication() {
         thread::sleep(Duration::from_millis(500));
     }
 
-    // Pause the changefeed.
-    info!("pause changefeed");
-    let pause_task_url =
-        format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id=1");
-    dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
+    let pause = rng.gen_bool(0.5); // Pause or remove keyspace.
+    if pause {
+        // Pause the changefeed.
+        info!("pause changefeed");
+        let pause_task_url = format!(
+            "{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id={KEYSPACE_ID}"
+        );
+        dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
+    } else {
+        info!("remove task");
+        let remove_task_url = format!(
+            "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id={KEYSPACE_ID}",
+            worker_base_url
+        );
+        dispatch_http(&worker_client, remove_task_url, "DELETE", "".to_string()).unwrap();
+
+        // Remove keyspace.
+        info!("remove keyspace");
+        let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
+        dispatch_http(
+            &worker_client,
+            remove_keyspace_url,
+            "DELETE",
+            "".to_string(),
+        )
+        .unwrap();
+    }
 
     // Restart the rep-pd and wait for the rep-pd region has leader.
     info!("restart rep-pd");
     local_provider.restart_local_pd().unwrap();
-    let rep_pd_cli = new_rep_pd_client(local_provider.pd_client_url());
-    must_wait(
-        || {
-            let region = match rep_pd_cli.get_region_info(&[]) {
-                Ok(region) => region,
-                Err(e) => {
-                    // Should be caused by region role during split.
-                    warn!("rep-pd get region failed: {:?}", e);
-                    return false;
-                }
-            };
-            info!("rep-pd region: {:?}", region);
-            region.leader.is_some()
-        },
-        30,
-        || "wait for rep-pd region leader".into(),
-    );
+    if pause {
+        let rep_pd_cli = new_rep_pd_client(local_provider.pd_client_url());
+        must_wait(
+            || {
+                let region = match rep_pd_cli.get_region_info(&[]) {
+                    Ok(region) => region,
+                    Err(e) => {
+                        // Should be caused by region role during split.
+                        warn!("rep-pd get region failed: {:?}", e);
+                        return false;
+                    }
+                };
+                info!("rep-pd region: {:?}", region);
+                region.leader.is_some()
+            },
+            30,
+            || "wait for rep-pd region leader".into(),
+        );
+    }
 
-    // Resume the changefeed.
-    info!("resume changefeed");
     let resume_ts = client.get_ts().into_inner();
     runtime.block_on(sync_differ.skip_until(resume_ts));
-    let resume_task_url =
-        format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id=1");
-    must_wait_result(
-        || {
-            // TiCDC may return error when PD is just up.
-            dispatch_http(
-                &worker_client,
-                &resume_task_url,
-                "POST",
-                // r#"{"overwrite_checkpoint_ts": 0}"#.to_string(),
-                r#"{}"#.to_string(),
-            )
-        },
-        30,
-        || "wait for resume changefeed".into(),
-    );
+    if pause {
+        // Resume the changefeed.
+        info!("resume changefeed");
+        let resume_task_url = format!(
+            "{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id={KEYSPACE_ID}"
+        );
+        must_wait_result(
+            || {
+                // TiCDC may return error when PD is just up.
+                dispatch_http(
+                    &worker_client,
+                    &resume_task_url,
+                    "POST",
+                    // r#"{"overwrite_checkpoint_ts": 0}"#.to_string(),
+                    r#"{}"#.to_string(),
+                )
+            },
+            30,
+            || "wait for resume changefeed".into(),
+        );
+    } else {
+        info!("add keyspace");
+        let add_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
+        let add_keyspace_body = format!(r#"{{"pd_url":"{pd_url}","cdc_addr":"{cdc_addr}"}}"#);
+        dispatch_http(&worker_client, add_keyspace_url, "POST", add_keyspace_body).unwrap();
+
+        // Verify keyspace is added.
+        let get_keyspace_url = format!("{worker_base_url}/keyspace");
+        let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
+        let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
+        assert_eq!(keyspaces.keyspace_ids, vec![KEYSPACE_ID]);
+
+        info!("add task");
+        let resp = dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
+        info!("add task resp: {}", resp);
+
+        let resp = dispatch_http(&worker_client, get_task_list_url, "GET", "".to_string()).unwrap();
+        info!("get task resp: {}", resp);
+        assert!(resp.contains(changefeed_id));
+    }
 
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
@@ -426,19 +517,19 @@ fn test_random_replication() {
     // Remove task.
     info!("remove task");
     let remove_task_url = format!(
-        "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id=1",
+        "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id={KEYSPACE_ID}",
         worker_base_url
     );
     dispatch_http(&worker_client, remove_task_url, "DELETE", "".to_string()).unwrap();
 
     // Get task list doesn't have rep-task.
-    let get_task_list_rul = format!("{}/keyspace?keyspace_id=1", worker_base_url);
+    let get_task_list_rul = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}",);
     let resp = dispatch_http(&worker_client, get_task_list_rul, "GET", "".to_string()).unwrap();
     assert!(!resp.contains(changefeed_id));
 
     // Remove keyspace.
     info!("remove keyspace");
-    let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id=1");
+    let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
     dispatch_http(
         &worker_client,
         remove_keyspace_url,
@@ -465,6 +556,7 @@ fn test_random_replication() {
         verify_cluster(&mut cluster, &switches, &tables).await;
     });
 
+    backup_worker.stop();
     cluster.stop();
     let region_number = pd_client.get_regions_number();
     tc.pd.stop_all();

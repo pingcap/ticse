@@ -28,7 +28,7 @@ use api_version::{dispatch_api_version, KvFormat};
 use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::from_rocks_compression_type;
-use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
+use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
 };
@@ -696,6 +696,7 @@ impl TikvServer {
             resource_tag_factory.clone(),
             Arc::clone(&self.quota_limiter),
             self.pd_client.feature_gate().clone(),
+            Some(self.region_info_accessor.clone()),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
@@ -731,10 +732,16 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
 
+        let region_info_accessor = if self.config.server.enable_index_lookup_pushdown {
+            Some(self.region_info_accessor.clone())
+        } else {
+            None
+        };
         let mut copr = coprocessor::Endpoint::new(
             &server_config.value(),
             cop_read_pool_handle,
             self.concurrency_manager.clone(),
+            region_info_accessor,
             resource_tag_factory,
             Arc::new(QuotaLimiter::default()),
             Some(self.overload_protector.clone()),
@@ -927,13 +934,9 @@ impl TikvServer {
 
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
         let mut io_metrics = IoMetricsManager::new(fetcher);
-        let kv = self.raw_engines.kv.clone();
-        let raft = self.raw_engines.raft.clone();
         self.background_worker
             .spawn_interval_task(DEFAULT_METRICS_FLUSH_INTERVAL, move || {
                 let now = Instant::now();
-                KvEngine::flush_metrics(&kv, "kv");
-                RaftEngine::flush_metrics(&raft, "raft");
                 io_metrics.flush(now);
             });
     }
@@ -1018,6 +1021,10 @@ impl TikvServer {
 
     pub fn get_raft_engine(&self) -> rfengine::RfEngine {
         self.raw_engines.raft.clone()
+    }
+
+    pub fn get_region_info_accessor(&self) -> RegionInfoAccessor {
+        self.region_info_accessor.clone()
     }
 
     pub fn get_store_id(&self) -> u64 {

@@ -386,6 +386,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
 
         conf.rfengine.target_file_size = rfengine_target_file_size;
+        conf.rfengine.rlog_file_size =
+            rfengine_target_file_size / *[2, 8, 32].choose(&mut rng).unwrap();
         conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 16;
@@ -758,9 +760,18 @@ pub(crate) fn start_workloads(
 }
 
 pub(crate) async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
+    // Disable scheduler limit config.
+    let configs = vec![
+        ("merge-schedule-limit", "0"),
+        ("region-schedule-limit", "0"),
+        ("replica-schedule-limit", "0"),
+        ("leader-schedule-limit", "0"),
+        ("hot-region-schedule-limit", "0"),
+    ];
+    pd_ctl.set_config(&configs).await.unwrap();
     // Pause all schedulers to make stats stable.
     pd_ctl
-        .pause_or_resume_scheduler("all", Duration::MAX)
+        .pause_or_resume_scheduler("all", Duration::from_secs(3600))
         .await
         .expect("pause schedulers failed");
     let all_schedulers = pd_ctl.list_schedulers(None).await.unwrap();
@@ -847,6 +858,8 @@ pub(crate) async fn verify_cluster(
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
     verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(60));
+    verify_region_info_accessor(cluster);
+    verify_rfengine_keyspace_id(cluster);
 
     if switches.tpc_switch_on {
         check_tpc();
@@ -1063,6 +1076,7 @@ pub(crate) struct Switches {
     pub enable_columnar_normal_workload: bool,
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
+    pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
 }
 
 impl Switches {
@@ -1096,6 +1110,7 @@ impl Switches {
         let enable_columnar_normal_workload = env_switch("ENABLE_COLUMNAR_NORMAL_WORKLOAD");
         let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
+        let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
 
         Self {
             remote_cop_min_block_size,
@@ -1121,6 +1136,7 @@ impl Switches {
             enable_columnar_normal_workload,
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
+            rep_log_level,
         }
     }
 }

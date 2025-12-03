@@ -4,7 +4,10 @@ use std::{
     convert::TryFrom,
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -42,12 +45,116 @@ pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
 pub const STORAGE_CLASS_INTELLIGENT_TIERING: &str = "INTELLIGENT_TIERING";
 pub const STORAGE_CLASS_STANDARD: &str = "STANDARD";
 pub const STORAGE_CLASS_STANDARD_IA: &str = "STANDARD_IA";
-pub const STORAGE_CLASS_GLACIER: &str = "GLACIER";
 pub const STORAGE_CLASS_GLACIER_IR: &str = "GLACIER_IR";
 
-const AWS_DOMAIN_STRING: &str = "amazonaws";
+// In Amazon S3, the Standard storage class is referred to as STANDARD, the
+// Infrequent Access (IA) storage class is referred to as STANDARD_IA, and the
+// Archive storage class is referred to as GLACIER. You can convert the storage
+// class of OSS objects based on your requirements.
+// ref: https://www.alibabacloud.com/help/en/oss/developer-reference/compatibility-with-amazon-s3
+// and https://www.alibabacloud.com/help/en/oss/user-guide/overview-53/
+pub const OSS_STORAGE_CLASS_DEFAULT: &str = OSS_STORAGE_CLASS_STANDARD;
+pub const OSS_STORAGE_CLASS_STANDARD: &str = "Standard";
+pub const OSS_STORAGE_CLASS_IA: &str = "IA";
+pub const OSS_STORAGE_CLASS_ARCHIVE: &str = "Archive";
+
+const AWS_DOMAIN_STRING: &str = "amazonaws.com";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageClass {
+    Standard,
+    InfrequentAccess,
+    GlacierInstantRetrieval,
+    IntelligentTiering,
+    Default,
+}
+
+impl StorageClass {
+    fn from_str(s: &str) -> Self {
+        match s.to_ascii_uppercase().as_str() {
+            "STANDARD" => Self::Standard,
+            "STANDARD_IA" | "IA" => Self::InfrequentAccess,
+            "GLACIER_IR" | "ARCHIVE" => Self::GlacierInstantRetrieval,
+            "INTELLIGENT_TIERING" => Self::IntelligentTiering,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// Supported S3-compatible or cloud object storage providers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudProvider {
+    Aws,
+    Aliyun,
+    Unknown,
+}
+
+impl CloudProvider {
+    /// Try to infer the cloud provider based on the endpoint.
+    pub fn from_endpoint(endpoint: &str) -> Self {
+        let lower = endpoint.to_ascii_lowercase();
+        if lower.contains(AWS_DOMAIN_STRING) {
+            CloudProvider::Aws
+        } else if lower.contains(aliyun::DOMAIN_STRING) {
+            CloudProvider::Aliyun
+        } else {
+            CloudProvider::Unknown
+        }
+    }
+
+    /// Returns the provider-specific header prefix.
+    pub fn header_prefix(&self) -> &'static str {
+        match self {
+            CloudProvider::Aws => "x-amz-",
+            CloudProvider::Aliyun => "x-oss-",
+            _ => "x-amz-",
+        }
+    }
+
+    /// Builds a full header key name given a suffix.
+    pub fn build_header_key(&self, key: &str) -> String {
+        format!("{}{}", self.header_prefix(), key)
+    }
+
+    /// Set the corresponding cloud-specific headers.
+    pub fn add_provider_header(&self, req: &mut SignedRequest, key: &str, value: &str) {
+        let value = if key.ends_with("storage-class") {
+            self.storage_class_str(StorageClass::from_str(value))
+        } else {
+            value
+        };
+        let key_suffix = key
+            .strip_prefix(CloudProvider::Aws.header_prefix())
+            .unwrap_or(key);
+        req.add_header(self.build_header_key(key_suffix), value);
+    }
+
+    /// Convert to the provider-specific storage class string.
+    /// Alibaba cloud only support "Standard", "IA" and "Archive",
+    /// Unknown storage class will be treated as "Standard".
+    /// ref: https://www.alibabacloud.com/help/en/oss/developer-reference/compatibility-with-amazon-s3
+    pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
+        match self {
+            CloudProvider::Aliyun => match storage_class {
+                StorageClass::Standard | StorageClass::IntelligentTiering => {
+                    OSS_STORAGE_CLASS_STANDARD
+                }
+                StorageClass::InfrequentAccess => OSS_STORAGE_CLASS_IA,
+                StorageClass::GlacierInstantRetrieval => OSS_STORAGE_CLASS_ARCHIVE,
+                StorageClass::Default => OSS_STORAGE_CLASS_DEFAULT,
+            },
+            _ => match storage_class {
+                StorageClass::Standard => STORAGE_CLASS_STANDARD,
+                StorageClass::InfrequentAccess => STORAGE_CLASS_STANDARD_IA,
+                StorageClass::GlacierInstantRetrieval => STORAGE_CLASS_GLACIER_IR,
+                StorageClass::IntelligentTiering => STORAGE_CLASS_INTELLIGENT_TIERING,
+                StorageClass::Default => STORAGE_CLASS_DEFAULT,
+            },
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct S3Fs {
@@ -115,9 +222,11 @@ pub struct S3FsCore {
     bucket: String,
     prefix: String,
     runtime: Option<tokio::runtime::Runtime>,
+    provider: CloudProvider,
     virtual_host: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
+    verifier: OperationVerifier,
 }
 
 impl S3FsCore {
@@ -197,6 +306,7 @@ impl S3FsCore {
             .find("://")
             .map(|p| &endpoint[p + 3..])
             .unwrap_or(&endpoint);
+        let provider = CloudProvider::from_endpoint(&endpoint);
         // local deployed s3 service like minio does not support virtual host
         // addressing, it always has a port defined at the end.
         let virtual_host = !no_schema_endpoint.contains(':');
@@ -216,9 +326,11 @@ impl S3FsCore {
             bucket,
             prefix,
             runtime: Some(runtime),
+            provider,
             virtual_host,
             opts: options,
             read_only,
+            verifier: OperationVerifier::new(1000),
         }
     }
 
@@ -251,11 +363,15 @@ impl S3FsCore {
     }
 
     pub fn is_on_aws(&self) -> bool {
-        self.hostname.contains(AWS_DOMAIN_STRING)
+        self.provider == CloudProvider::Aws
     }
 
     pub fn is_on_aliyun(&self) -> bool {
-        self.hostname.contains(aliyun::DOMAIN_STRING)
+        self.provider == CloudProvider::Aliyun
+    }
+
+    pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
+        self.provider.storage_class_str(storage_class)
     }
 
     // parse the sst file's suffix with format {idx}/{file_id}.sst
@@ -502,21 +618,63 @@ impl S3FsCore {
     }
 
     pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
+        match self.head_object(key, file_name).await {
+            Ok(_) => Ok(true),
+            Err(dfs::Error::NoSuchKey(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn object_size(&self, key: String, file_name: String) -> Result<u64, dfs::Error> {
+        match self.head_object(key.clone(), file_name).await {
+            Ok(headers) => {
+                if let Some(content_length) = headers.get("Content-Length") {
+                    if let Ok(length) = content_length.parse::<u64>() {
+                        return Ok(length);
+                    }
+                    Err(dfs::Error::Other(format!(
+                        "failed to parse {} Content-Length {}",
+                        key, content_length
+                    )))
+                } else {
+                    Err(dfs::Error::Other(format!(
+                        "failed to get Content-Length from {}",
+                        key
+                    )))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn head_object(
+        &self,
+        key: String,
+        file_name: String,
+    ) -> Result<http::HeaderMap<String>, dfs::Error> {
         let mut retry_cnt = 0;
+        let start_time = Instant::now_coarse();
         loop {
             let req = self.new_request("HEAD", &key);
             let result = self.dispatch(req, HeadObjectError::from_response).await;
             if result.is_ok() {
-                return Ok(true);
+                let resp = result.unwrap();
+                info!(
+                    "head object {}, takes {:?}, retry {}",
+                    &file_name,
+                    start_time.saturating_elapsed(),
+                    retry_cnt
+                );
+                return Ok(resp.headers.clone());
             }
             let err = result.unwrap_err();
             if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
                 warn!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Ok(false);
+                return Err(dfs::Error::NoSuchKey(err_msg.to_string()));
             }
             if self.is_err_not_found(&err) {
                 warn!("file {} not exist, err {}", &file_name, err.to_string());
-                return Ok(false);
+                return Err(dfs::Error::NoSuchKey(err.to_string()));
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
@@ -721,6 +879,7 @@ impl S3FsCore {
                 warn!("retry read file {}, error {:?}", &file_name, &err);
                 continue;
             }
+            error!("read file {}, error {:?}", &file_name, err);
             return Err(err.into());
         }
     }
@@ -767,7 +926,11 @@ impl S3FsCore {
             }
             if let Some(storage_class) = storage_class.as_ref() {
                 if self.is_on_aws() || self.is_on_aliyun() {
-                    req.add_header("x-amz-storage-class", storage_class);
+                    self.provider.add_provider_header(
+                        &mut req,
+                        "x-amz-storage-class",
+                        storage_class,
+                    );
                 } else {
                     debug!(
                         "{} ignore storage_class {} which is not supported by {}",
@@ -907,9 +1070,11 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let full_source_key = format!("{}/{}", self.bucket, source_key);
+        let start_time = Instant::now_coarse();
+        let full_source_key = format!("/{}/{}", self.bucket, source_key);
         loop {
             let mut req = self.new_request("PUT", target_key);
+            // `x-oss-copy-source` not effective on Aliyun, but `x-amz-copy-source` works.
             req.add_header("x-amz-copy-source", &full_source_key);
             req.add_header("x-amz-metadata-directive", "REPLACE");
             if let Some(target_tagging) = target_tagging {
@@ -918,7 +1083,11 @@ impl S3FsCore {
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
                 if self.is_on_aws() || self.is_on_aliyun() {
-                    req.add_header("x-amz-storage-class", target_storage_class);
+                    self.provider.add_provider_header(
+                        &mut req,
+                        "x-amz-storage-class",
+                        target_storage_class,
+                    );
                 } else {
                     debug!(
                         "{} ignore target_storage_class {} which is not supported by {}",
@@ -945,6 +1114,25 @@ impl S3FsCore {
                     return Err(dfs::Error::S3(err_msg));
                 }
             }
+            info!(
+                "copy object {} from {}, takes {:?}, retry {}",
+                target_key,
+                source_key,
+                start_time.saturating_elapsed(),
+                retry_cnt
+            );
+            if self.verifier.should_verify() {
+                let size = self
+                    .object_size(target_key.to_string(), target_key.to_string())
+                    .await
+                    .unwrap_or_default();
+                if size == 0 {
+                    return Err(dfs::Error::S3(format!(
+                        "failed to copy object from {} to {}",
+                        source_key, target_key
+                    )));
+                }
+            }
             return Ok(());
         }
     }
@@ -956,7 +1144,7 @@ impl S3FsCore {
                 file_key,
                 file_key,
                 Some(&empty_tagging),
-                Some(STORAGE_CLASS_DEFAULT),
+                Some(self.storage_class_str(StorageClass::Default)),
             )
             .await?;
         }
@@ -968,9 +1156,9 @@ impl S3FsCore {
         // STORAGE_CLASS_STANDARD_IA is more cost efficient than STORAGE_CLASS_STANDARD
         // for NOT small files.
         if file_len.is_some() && file_len.unwrap() > SMALL_FILE_THRESHOLD_BYTES {
-            STORAGE_CLASS_STANDARD_IA
+            self.storage_class_str(StorageClass::InfrequentAccess)
         } else {
-            STORAGE_CLASS_DEFAULT
+            self.storage_class_str(StorageClass::Default)
         }
     }
 }
@@ -993,13 +1181,14 @@ impl ObjectStorage for S3Fs {
             } else {
                 None
             };
+            let storage_class_default = self.storage_class_str(StorageClass::Default);
             async move {
                 fs.put_object_with_options(
                     full_key,
                     data,
                     key.clone(),
                     None,
-                    Some(STORAGE_CLASS_INTELLIGENT_TIERING),
+                    Some(storage_class_default),
                     checksum,
                 )
                 .await
@@ -1122,7 +1311,7 @@ impl Dfs for S3Fs {
             data,
             format!("{}.{}", file_id, opts.file_type.suffix()),
             None,
-            Some(STORAGE_CLASS_INTELLIGENT_TIERING),
+            Some(self.storage_class_str(StorageClass::Default)),
             checksum,
         )
         .await
@@ -1135,7 +1324,8 @@ impl Dfs for S3Fs {
         // Only AWS supports storage class.
         let target_storage_class = if self.is_on_aws() || self.is_on_aliyun() {
             let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
-            (new_storage_class != STORAGE_CLASS_DEFAULT).then_some(new_storage_class)
+            (new_storage_class != self.storage_class_str(StorageClass::Default))
+                .then_some(new_storage_class)
         } else {
             None
         };
@@ -1289,6 +1479,28 @@ impl DerefMut for Response {
 impl Debug for Response {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.resp.status)
+    }
+}
+
+pub struct OperationVerifier {
+    counter: AtomicUsize,
+    limit: usize,
+}
+
+impl OperationVerifier {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            counter: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    pub fn should_verify(&self) -> bool {
+        if self.counter.load(Ordering::Relaxed) > self.limit {
+            return false;
+        }
+        let count = self.counter.fetch_add(1, Ordering::Relaxed);
+        count <= self.limit
     }
 }
 
