@@ -952,9 +952,6 @@ impl MergedEngine {
                 continue;
             };
 
-            let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
-                    .unwrap_or_default();
             let region_progress = region_progresses
                 .entry(region_id)
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
