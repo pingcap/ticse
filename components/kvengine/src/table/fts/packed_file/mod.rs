@@ -415,19 +415,33 @@ impl PackedFile {
         &self.0.props
     }
 
-    /// Builds a protobuf info message describing this packed file.
-    pub fn build_info(&self) -> FtsPackedFileInfo {
+    /// Builds a protobuf info message for a packed file based on the provided
+    /// metadata.
+    pub fn info(
+        file_id: u64,
+        meta_offset: u32,
+        mut props: ftspb::PackedFilePropBlock,
+    ) -> FtsPackedFileInfo {
         kvenginepb::FtsPackedFileInfo {
-            id: self.id(),
-            meta_offset: self.0.footer.metadata_offset() as u32,
-            smallest: self.0.props.get_smallest_key().to_vec(),
-            biggest: self.0.props.get_biggest_key().to_vec(),
-            snap_version: self.0.props.get_snap_version(),
+            id: file_id,
+            meta_offset,
+            smallest: props.take_smallest_key(),
+            biggest: props.take_biggest_key(),
+            snap_version: props.get_snap_version(),
 
             // We use explicit fields to avoid missing new fields in the future.
             unknown_fields: Default::default(),
             cached_size: Default::default(),
         }
+    }
+
+    /// Builds a protobuf info message describing this packed file.
+    pub fn build_info(&self) -> FtsPackedFileInfo {
+        Self::info(
+            self.id(),
+            self.0.footer.metadata_offset() as u32,
+            self.0.props.clone(),
+        )
     }
 
     /// Return the number of data blocks.

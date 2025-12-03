@@ -323,6 +323,24 @@ impl DedicatedFile<()> {
         Ok(())
     }
 
+    /// Builds a protobuf info message for a dedicated file based on metadata.
+    pub fn info(
+        file_id: u64,
+        meta_offset: u32,
+        mut props: ftspb::DedFilePropBlock,
+    ) -> FtsDedFileInfo {
+        FtsDedFileInfo {
+            id: file_id,
+            meta_offset,
+            smallest: props.take_smallest_key(),
+            biggest: props.take_biggest_key(),
+
+            // We use explicit fields to avoid missing new fields in the future.
+            unknown_fields: Default::default(),
+            cached_size: Default::default(),
+        }
+    }
+
     /// Load the handle index block from the dedicated file.
     fn load_iblock(file: &dyn File, footer: &DedicatedFileFooter) -> Result<ftspb::DedFileIBlock> {
         let offset = footer.iblock_offset;
@@ -632,15 +650,11 @@ impl EDedicatedFile {
 impl<Pk: PkType> DedicatedFile<Pk> {
     /// Builds a protobuf info message describing this dedicated file.
     pub fn build_info(&self) -> FtsDedFileInfo {
-        FtsDedFileInfo {
-            id: self.id(),
-            meta_offset: self.0.footer.metadata_offset() as u32,
-            smallest: self.0.props.get_smallest_key().to_vec(),
-            biggest: self.0.props.get_biggest_key().to_vec(),
-
-            unknown_fields: Default::default(),
-            cached_size: Default::default(),
-        }
+        DedicatedFile::info(
+            self.id(),
+            self.0.footer.metadata_offset() as u32,
+            self.0.props.clone(),
+        )
     }
 
     /// Returns the file ID of the underlying IA file.

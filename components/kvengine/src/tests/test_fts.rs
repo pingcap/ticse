@@ -26,7 +26,7 @@ use crate::{
         },
         file::{File, InMemFile},
         fts::{
-            lp_key, test_util::SchemaBuilder, CacheType, DedicatedFileBuilder,
+            lp_key, test_util::SchemaBuilder, CacheType, DedicatedFile, DedicatedFileBuilder,
             DedicatedFileBuilderOptions, EDedicatedFile, FtsLevels, HBlockCache, IntPk,
             OrderedPkIterator, PackedFile, PackedFileBuilder, PackedFileBuilderOptions, PkReader,
             PkType,
@@ -37,7 +37,6 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
         prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    util::dedicated_summary_to_info,
     DeletePrefixes, FileMeta, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
 };
 
@@ -1699,7 +1698,9 @@ fn build_dedicated(
             dfs::Options::default().with_type(FileType::FtsDedicatedFile),
         ))
         .unwrap();
-    let info = dedicated_summary_to_info(file_id, summary.clone());
+    let meta_offset = summary.meta_offset;
+    let props = summary.props;
+    let info = DedicatedFile::info(file_id, meta_offset, props);
     let file_meta = FileMeta {
         cf: 0,
         level: 0,
@@ -1709,7 +1710,7 @@ fn build_dedicated(
         l0_size: 0,
         table_meta_off: info.get_meta_offset() as u32,
     };
-    let meta_offset = summary.meta_offset as usize;
+    let meta_offset = meta_offset as usize;
     let meta_bytes = file_bytes.slice(meta_offset..);
     let meta_file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, meta_bytes));
     let ia_file = IaFile::open(file_id, &file_meta, meta_file, ia_mgr.clone()).unwrap();
