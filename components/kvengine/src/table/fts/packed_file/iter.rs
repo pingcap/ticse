@@ -6,14 +6,11 @@ use kvenginepb::fts as ftspb;
 use xorf::Filter;
 
 use super::{EPackedFileLp, PackedFile, PackedFileDataBlockAccessor, PackedFileLp};
-use crate::table::fts::{iter::*, packed_file::EncodedPkAtInternal};
+use crate::table::fts::iter::*;
 
 // ============= PK Iterators =============
 
-impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk>
-where
-    PackedFileLp<Pk>: EncodedPkAtInternal,
-{
+impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
     type Iterator = PackedFileLpPkIterator<Pk>;
 
     #[inline]
@@ -61,10 +58,7 @@ pub struct PackedFileLpPkIterator<Pk: PkType> {
     current_index: usize,
 }
 
-impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk>
-where
-    PackedFileLp<Pk>: EncodedPkAtInternal,
-{
+impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk> {
     async fn next(&mut self) -> Result<Option<(Bytes, u64, u8)>> {
         if self.current_index >= self.lp.props().get_n_pk() as usize {
             return Ok(None);
@@ -148,7 +142,7 @@ mod tests {
     use codec::number::NumberCodec;
 
     use super::*;
-    use crate::table::fts::packed_file::*;
+    use crate::table::fts::{dedicated_file::test::dummy_tantivy_dir, packed_file::*};
 
     #[tokio::test]
     async fn test_int_pk_iterator() -> Result<()> {
@@ -164,8 +158,8 @@ mod tests {
         builder.add_pk_int(1, 50, true)?; // pk=1, version=50, deleted (older version)
         builder.add_pk_int(3, 200, false)?; // pk=3, version=200, not deleted
         builder.add_pk_int(5, 300, true)?; // pk=5, version=300, deleted
-        builder.set_tantivy_index(b"test_index")?;
-        builder.finish_lp()?;
+        let tantivy_layout = dummy_tantivy_dir();
+        builder.finish_lp(&tantivy_layout)?;
 
         builder.finish()?;
 
@@ -233,8 +227,8 @@ mod tests {
         builder.add_pk_common(b"key_a", 50, true)?; // pk="key_a", version=50, deleted (older version)
         builder.add_pk_common(b"key_b", 200, false)?; // pk="key_b", version=200, not deleted
         builder.add_pk_common(b"key_c", 300, true)?; // pk="key_c", version=300, deleted
-        builder.set_tantivy_index(b"test_common_index")?;
-        builder.finish_lp()?;
+        let tantivy_layout = dummy_tantivy_dir();
+        builder.finish_lp(&tantivy_layout)?;
 
         builder.finish()?;
 
@@ -289,8 +283,8 @@ mod tests {
         // Create LP with single PK to avoid "must have at least one PK" error
         builder.start_lp(1, 0, true, b"lp_single")?;
         builder.add_pk_int(42, 100, false)?;
-        builder.set_tantivy_index(b"single_index")?;
-        builder.finish_lp()?;
+        let tantivy_layout = dummy_tantivy_dir();
+        builder.finish_lp(&tantivy_layout)?;
 
         builder.finish()?;
 
@@ -332,20 +326,20 @@ mod tests {
         let lp1 = lp_key(1, 1);
         builder.start_lp(1, 1, true, &lp1)?;
         builder.add_pk_int(10, 100, false)?;
-        builder.set_tantivy_index(b"tantivy_1")?;
-        builder.finish_lp()?;
+        let dir = dummy_tantivy_dir();
+        builder.finish_lp(&dir)?;
 
         let lp2 = lp_key(1, 2);
         builder.start_lp(1, 2, true, &lp2)?;
         builder.add_pk_int(20, 200, false)?;
-        builder.set_tantivy_index(b"tantivy_2")?;
-        builder.finish_lp()?;
+        let dir = dummy_tantivy_dir();
+        builder.finish_lp(&dir)?;
 
         let lp3 = lp_key(2, 1);
         builder.start_lp(2, 1, true, &lp3)?;
         builder.add_pk_int(30, 300, false)?;
-        builder.set_tantivy_index(b"tantivy_3")?;
-        builder.finish_lp()?;
+        let dir = dummy_tantivy_dir();
+        builder.finish_lp(&dir)?;
 
         builder.finish()?;
 
@@ -408,8 +402,8 @@ mod tests {
         builder.start_lp(5, 0, false, &lp1)?;
         builder.add_pk_common(b"key_a", 100, false)?;
         builder.add_pk_common(b"key_b", 99, true)?;
-        builder.set_tantivy_index(b"test_index")?;
-        builder.finish_lp()?;
+        let dir = dummy_tantivy_dir();
+        builder.finish_lp(&dir)?;
 
         builder.finish()?;
 

@@ -9,7 +9,7 @@ use futures::TryStreamExt;
 use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes};
 use crate::table::fts::{
     dedicated_file::{
-        DedPkExt, DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
+        DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
     },
     iter::{CommonPk, OrderedPkIterator, PkReader, PkType},
     FtsBuildOptions, IntPk,
@@ -41,17 +41,13 @@ async fn advance_iter_to_doc<I: OrderedPkIterator>(
 async fn merge_fts_l2_files_<Pk: PkType>(
     files: &[&DedicatedFile<(), Pk>],
     lp_n_docs: &[u32],
-    tantivy_indexes: Vec<tantivy::Index>,
+    tantivy_indexes: &[tantivy::Index],
     safe_ts: u64,
     builder_opt: DedicatedFileBuilderOptions,
     table_id: i64,
     lp_key: &[u8],
     index_id: i64,
-) -> Result<Option<super::L2FileOutput>>
-where
-    DedicatedFile<(), Pk>: PkReader<Pk>,
-    Pk: DedPkExt,
-{
+) -> Result<Option<super::L2FileOutput>> {
     let mut mapping_iters = Vec::with_capacity(files.len());
     for file in files {
         mapping_iters.push(file.pk_iter()?);
@@ -90,7 +86,7 @@ where
         }
 
         let dir = merge_tantivy_indexes(tantivy_indexes, &merge_mapping)?;
-        builder.finish(dir.tracked_directory())?
+        builder.finish(&dir)?
     };
     let data = Bytes::from(buffer);
 
@@ -145,7 +141,9 @@ pub async fn merge_fts_l2_files(
 
     let tantivy_indexes = files
         .iter()
-        .map(|file| async move { file.open_tantivy_index().await })
+        .map(|file| async move {
+            Ok::<_, anyhow::Error>(file.read_tantivy_index().await?.tantivy_index().clone())
+        })
         .collect::<futures::stream::FuturesUnordered<_>>()
         .try_collect::<Vec<_>>()
         .await?;
@@ -153,15 +151,12 @@ pub async fn merge_fts_l2_files(
     if props0.get_is_int_handle() {
         let files: Vec<&DedicatedFile<(), IntPk>> = files
             .iter()
-            .map(|file| {
-                file.as_int()
-                    .ok_or_else(|| anyhow!("int-handle dedicated file expected"))
-            })
+            .map(|file| file.as_int())
             .collect::<Result<_>>()?;
         merge_fts_l2_files_::<IntPk>(
             &files,
             &lp_n_docs,
-            tantivy_indexes,
+            &tantivy_indexes,
             safe_ts,
             builder_opt,
             props0.get_table_id(),
@@ -172,15 +167,12 @@ pub async fn merge_fts_l2_files(
     } else {
         let files: Vec<&DedicatedFile<(), CommonPk>> = files
             .iter()
-            .map(|file| {
-                file.as_common()
-                    .ok_or_else(|| anyhow!("common-handle dedicated file expected"))
-            })
+            .map(|file| file.as_common())
             .collect::<Result<_>>()?;
         merge_fts_l2_files_::<CommonPk>(
             &files,
             &lp_n_docs,
-            tantivy_indexes,
+            &tantivy_indexes,
             safe_ts,
             builder_opt,
             props0.get_table_id(),
