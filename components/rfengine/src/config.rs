@@ -168,6 +168,10 @@ impl Config {
                 self.epoch_rotate_len, wal_file_count
             );
             self.epoch_rotate_len = wal_file_count;
+            if self.delay_compaction_epoches + MIN_EPOCH_ROTATE_LEN > self.epoch_rotate_len {
+                // adjust delay_compaction_epoches as well.
+                self.delay_compaction_epoches = self.epoch_rotate_len - MIN_EPOCH_ROTATE_LEN;
+            }
         }
         if self.delay_compaction_epoches + MIN_EPOCH_ROTATE_LEN > self.epoch_rotate_len {
             return Err(format!(
