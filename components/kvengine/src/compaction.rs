@@ -2398,7 +2398,7 @@ impl Engine {
         let has_overlapping_l1_files = levels
             .l1()
             .windows(2)
-            .any(|w| w[0].props().get_largest_lp_key() == w[1].props().get_smallest_lp_key());
+            .any(|w| w[0].props().get_largest_lp_key() >= w[1].props().get_smallest_lp_key());
         if levels.l0().is_empty() && !has_overlapping_l1_files {
             info!(
                 "{} no FTS L0 files to compact and no overlapping L1 files, skip",

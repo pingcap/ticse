@@ -1586,7 +1586,7 @@ impl Shard {
         let has_overlapping_l1_files = levels
             .l1()
             .windows(2)
-            .any(|w| w[0].props().get_largest_lp_key() == w[1].props().get_smallest_lp_key());
+            .any(|w| w[0].props().get_largest_lp_key() >= w[1].props().get_smallest_lp_key());
         if has_overlapping_l1_files {
             return Some(CompactionPriority::FtsCompactL0);
         }
