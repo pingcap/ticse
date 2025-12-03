@@ -1977,7 +1977,7 @@ impl FileMeta {
     pub fn from_fts_l1_file(fts_file: &kvenginepb::FtsPackedFileInfo) -> Self {
         Self::new(
             0,
-            0,
+            1,
             FileType::FtsPackedFile,
             fts_file.get_smallest(),
             fts_file.get_biggest(),
@@ -1989,7 +1989,7 @@ impl FileMeta {
     pub fn from_fts_l2_file(fts_file: &kvenginepb::FtsDedFileInfo) -> Self {
         Self::new(
             0,
-            0,
+            2,
             FileType::FtsDedicatedFile,
             fts_file.get_smallest(),
             fts_file.get_biggest(),

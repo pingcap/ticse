@@ -124,33 +124,37 @@ impl FtsLevels {
         &self.l2
     }
 
-    /// Inserts a new L2 file into the levels structure.
-    pub fn insert_l2_file(&mut self, file: EDedicatedFile) {
-        let lp_key = file.props().get_lp_key().to_vec();
-        let files = self.l2.entry(lp_key).or_default();
-        files.push(file);
-        files.sort_by_key(|f| f.id()); // FIXME: Improve performance
+    /// Inserts multiple new L2 files into the levels structure.
+    pub fn insert_l2_files(&mut self, files: impl IntoIterator<Item = EDedicatedFile>) {
+        let mut touched_lps = HashSet::new();
+        for file in files.into_iter() {
+            let lp_key = file.props().get_lp_key();
+            touched_lps.insert(lp_key.to_vec());
+            let files_in_lp = self.l2.entry(lp_key.to_vec()).or_default();
+            files_in_lp.push(file);
+        }
+        for lp_key in touched_lps {
+            self.l2.get_mut(&lp_key).unwrap().sort_by_key(|f| f.id());
+        }
     }
 
-    pub fn remove_l2_file(&mut self, file_id: u64) -> bool {
-        // FIXME: Simplify
-        let mut empty_key: Option<Vec<u8>> = None;
-        let mut removed = false;
-        for (lp_key, files) in self.l2.iter_mut() {
-            let len_before = files.len();
-            files.retain(|file| file.id() != file_id);
-            if files.len() != len_before {
-                removed = true;
-                if files.is_empty() {
-                    empty_key = Some(lp_key.clone());
-                }
-                break;
-            }
+    /// Inserts a new L2 file into the levels structure.
+    pub fn insert_l2_file(&mut self, file: EDedicatedFile) {
+        self.insert_l2_files(std::iter::once(file));
+    }
+
+    /// Removes multiple L2 files from the levels structure.
+    pub fn remove_l2_files(&mut self, file_ids: impl IntoIterator<Item = u64>) {
+        let id_set = file_ids.into_iter().collect::<HashSet<u64>>();
+        for files in self.l2.values_mut() {
+            files.retain(|file| !id_set.contains(&file.id()));
         }
-        if let Some(key) = empty_key {
-            self.l2.remove(&key);
-        }
-        removed
+        self.l2.retain(|_, files| !files.is_empty());
+    }
+
+    /// Removes a specific L2 file from the levels structure.
+    pub fn remove_l2_file(&mut self, file_id: u64) {
+        self.remove_l2_files(std::iter::once(file_id));
     }
 
     /// Check if a specific index is tracked.
