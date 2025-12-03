@@ -179,26 +179,46 @@ impl FtsLevels {
     /// Use this function to modify the L1 files.
     pub fn mut_l1(&mut self, f: impl FnOnce(&mut Vec<L1File>)) {
         f(&mut self.l1);
+        // Sort by smallest_lp_key first, then by smallest_key when lp_key is the same
         self.l1.sort_by(|a, b| {
-            a.props()
-                .get_smallest_lp_key()
-                .cmp(b.props().get_smallest_lp_key())
+            (
+                a.props().get_smallest_lp_key(),
+                a.props().get_smallest_key(),
+            )
+                .cmp(&(
+                    b.props().get_smallest_lp_key(),
+                    b.props().get_smallest_key(),
+                ))
         });
-        // Check that L1 files do not overlap after modification
-        for i in 1..self.l1.len() {
-            let prev = &self.l1[i - 1];
-            let curr = &self.l1[i];
-            if prev.props().get_largest_lp_key() >= curr.props().get_smallest_lp_key() {
-                panic!(
-                    "Overlapping L1 files after modification: id={} [{}, {}] overlap id={} [{}, {}]",
-                    prev.id(),
-                    hexhex::hex(prev.props().get_smallest_lp_key()),
-                    hexhex::hex(prev.props().get_largest_lp_key()),
-                    curr.id(),
-                    hexhex::hex(curr.props().get_smallest_lp_key()),
-                    hexhex::hex(curr.props().get_largest_lp_key()),
-                );
-            }
+        // Check that L1 files do not have invalid overlaps after modification.
+        // LP key overlap is allowed temporarily, but key ranges must be ordered
+        // properly. The l1 files with overlapping lp key will be compacted
+        // later.
+        for w in self.l1.windows(2) {
+            let (prev, curr) = (&w[0], &w[1]);
+            let (prev_props, curr_props) = (prev.props(), curr.props());
+            let has_invalid_overlap = (
+                prev_props.get_largest_lp_key(),
+                prev_props.get_biggest_key(),
+            ) > (
+                curr_props.get_smallest_lp_key(),
+                curr_props.get_smallest_key(),
+            );
+            assert!(
+                !has_invalid_overlap,
+                "Overlapping L1 files after modification: id={} [lp: {}, {}] [key: {}, {}] \
+                 overlap id={} [lp: {}, {}] [key: {}, {}]",
+                prev.id(),
+                hexhex::hex(prev_props.get_smallest_lp_key()),
+                hexhex::hex(prev_props.get_largest_lp_key()),
+                hexhex::hex(prev_props.get_smallest_key()),
+                hexhex::hex(prev_props.get_biggest_key()),
+                curr.id(),
+                hexhex::hex(curr_props.get_smallest_lp_key()),
+                hexhex::hex(curr_props.get_largest_lp_key()),
+                hexhex::hex(curr_props.get_smallest_key()),
+                hexhex::hex(curr_props.get_biggest_key()),
+            );
         }
     }
 
