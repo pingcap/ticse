@@ -8,11 +8,8 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use clara_fts::MergedFileFromDirectory;
 
-use super::merge_utils::{
-    compute_merge_mapping, merge_tantivy_indexes, open_tantivy_index_from_bytes, MergeMapping,
-};
+use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes, MergeMapping};
 use crate::table::fts::{
     dedicated_file::{
         DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
@@ -312,36 +309,34 @@ fn write_lp_to_packed<W: std::io::Write>(
         first_lp.lp_key(),
     )?;
 
+    #[inline]
+    fn inner<W: std::io::Write, Pk: PkType>(
+        builder: &mut PackedFileBuilder<W>,
+        lps: &[EPackedFileLp],
+        merge_mapping: &MergeMapping,
+    ) -> Result<()> {
+        for mapping in &merge_mapping.doc_mapping {
+            let lp = lps[mapping.segment_ord as usize].as_pk::<Pk>()?;
+            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
+            let version = lp.version_at(mapping.doc_id as usize);
+            let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
+            let pk = Pk::decode(pk_encoded.as_ref())?;
+            builder.add_pk::<Pk>(pk, version, is_deleted != 0)?;
+        }
+        Ok(())
+    }
+
     match first_lp {
-        EPackedFileLp::Int(_) => {
-            for mapping in &merge_mapping.doc_mapping {
-                let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
-                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
-                let version = lp.version_at(mapping.doc_id as usize);
-                let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
-                let pk = IntPk::decode(pk_encoded.as_ref())?;
-                builder.add_pk_int(pk, version, is_deleted != 0)?;
-            }
-        }
-        EPackedFileLp::Common(_) => {
-            for mapping in &merge_mapping.doc_mapping {
-                let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
-                let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
-                let version = lp.version_at(mapping.doc_id as usize);
-                let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
-                builder.add_pk_common(&pk_encoded, version, is_deleted != 0)?;
-            }
-        }
+        EPackedFileLp::Int(_) => inner::<_, IntPk>(builder, lps, merge_mapping)?,
+        EPackedFileLp::Common(_) => inner::<_, CommonPk>(builder, lps, merge_mapping)?,
     }
 
     let indexes = lps
         .iter()
-        .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+        .map(|lp| Ok(lp.read_tantivy_index()?.tantivy_index().clone()))
         .collect::<Result<Vec<_>>>()?;
-    let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
-    let bytes = dir.merge_files_to_buffer()?;
-    builder.set_tantivy_index(bytes.as_ref())?;
-    builder.finish_lp()?;
+    let dir = merge_tantivy_indexes(&indexes, merge_mapping)?;
+    builder.finish_lp(&dir)?;
     Ok(())
 }
 
@@ -351,14 +346,25 @@ fn write_lp_to_dedicated(
     merge_mapping: &MergeMapping,
     opt: DedicatedFileBuilderOptions,
 ) -> Result<(Bytes, DedicatedFileBuildSummary)> {
-    let first_lp = &lps[0];
-    let lp_key = first_lp.lp_key();
-    let table_id = first_lp.props().get_table_id();
-    let index_id = first_lp.props().get_index_id();
-    let mut buffer = Vec::new();
+    if lps[0].props().get_is_int_handle() {
+        return inner::<IntPk>(lps, merge_mapping, opt);
+    } else {
+        return inner::<CommonPk>(lps, merge_mapping, opt);
+    }
 
-    if first_lp.props().get_is_int_handle() {
-        let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
+    #[inline]
+    fn inner<Pk: PkType>(
+        lps: &[EPackedFileLp],
+        merge_mapping: &MergeMapping,
+        opt: DedicatedFileBuilderOptions,
+    ) -> Result<(Bytes, DedicatedFileBuildSummary)> {
+        let first_lp = &lps[0];
+        let lp_key = first_lp.lp_key();
+        let table_id = first_lp.props().get_table_id();
+        let index_id = first_lp.props().get_index_id();
+        let mut buffer = Vec::new();
+
+        let mut builder: DedicatedFileBuilder<_, Pk> = DedicatedFileBuilder::new(
             Cursor::new(&mut buffer),
             opt,
             table_id,
@@ -366,41 +372,19 @@ fn write_lp_to_dedicated(
             lp_key.as_ref(),
         )?;
         for mapping in &merge_mapping.doc_mapping {
-            let lp = lps[mapping.segment_ord as usize].as_int_lp()?;
+            let lp = lps[mapping.segment_ord as usize].as_pk::<Pk>()?;
             let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
             let version = lp.version_at(mapping.doc_id as usize);
             let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
-            let pk = IntPk::decode(pk_encoded.as_ref())?;
+            let pk = Pk::decode(pk_encoded.as_ref())?;
             builder.add_pk(pk, version, is_deleted != 0)?;
         }
         let indexes = lps
             .iter()
-            .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
+            .map(|lp| Ok(lp.read_tantivy_index()?.tantivy_index().clone()))
             .collect::<Result<Vec<_>>>()?;
-        let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
-        let summary = builder.finish(dir.tracked_directory())?;
-        Ok((Bytes::from(buffer), summary))
-    } else {
-        let mut builder: DedicatedFileBuilder<_, CommonPk> = DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            opt,
-            table_id,
-            index_id,
-            lp_key.as_ref(),
-        )?;
-        for mapping in &merge_mapping.doc_mapping {
-            let lp = lps[mapping.segment_ord as usize].as_common_lp()?;
-            let pk_encoded = lp.encoded_pk_at(mapping.doc_id as usize);
-            let version = lp.version_at(mapping.doc_id as usize);
-            let is_deleted = lp.is_deleted_at(mapping.doc_id as usize);
-            builder.add_pk(pk_encoded.as_ref(), version, is_deleted != 0)?;
-        }
-        let indexes = lps
-            .iter()
-            .map(|lp| open_tantivy_index_from_bytes(lp.tantivy_index_data().clone()))
-            .collect::<Result<Vec<_>>>()?;
-        let dir = merge_tantivy_indexes(indexes, merge_mapping)?;
-        let summary = builder.finish(dir.tracked_directory())?;
+        let dir = merge_tantivy_indexes(&indexes, merge_mapping)?;
+        let summary = builder.finish(&dir)?;
         Ok((Bytes::from(buffer), summary))
     }
 }

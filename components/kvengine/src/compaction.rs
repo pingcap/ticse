@@ -65,8 +65,7 @@ use crate::{
             columnar_l0_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, rewrite_dedicated_file,
             rewrite_packed_file, ColumnarToFtsL0Opts, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsBuildOptions, FtsLevels, HBlockCache, InplaceResult, InplaceSpec,
-            KeyRange as FtsKeyRange, L2File, PackedFile, PackedFileBuilderOptions,
-            PackedFileMergeOpt,
+            KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -572,16 +571,6 @@ impl FtsPendingWork {
     }
 }
 
-fn fts_l2_file_size(file: &L2File) -> u64 {
-    if let Some(int_file) = file.as_int() {
-        int_file.file().size()
-    } else if let Some(common_file) = file.as_common() {
-        common_file.file().size()
-    } else {
-        0
-    }
-}
-
 fn collect_fts_trim_overbound_tasks(
     levels: &FtsLevels,
     shard_bound: DataBound<'_>,
@@ -632,7 +621,7 @@ fn collect_fts_trim_overbound_tasks(
             if !shard_bound.overlap_bound(file_bound) {
                 pending.remove_l2.push(file.id());
             } else if !shard_bound.contains_bound(file_bound) {
-                pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+                pending.push_task(FtsInplaceTask::l2(file.id()), file.file().size());
             }
         }
     }
@@ -688,7 +677,7 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
                 .inner_delete_bounds()
                 .any(|range| range.overlap_bound(bound))
             {
-                pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+                pending.push_task(FtsInplaceTask::l2(file.id()), file.file().size());
             }
         }
     }
@@ -708,7 +697,7 @@ fn collect_fts_truncate_tasks(levels: &FtsLevels) -> FtsPendingWork {
     }
     for files in levels.l2().values() {
         for file in files {
-            pending.push_task(FtsInplaceTask::l2(file.id()), fts_l2_file_size(file));
+            pending.push_task(FtsInplaceTask::l2(file.id()), file.file().size());
         }
     }
     pending
@@ -2402,18 +2391,25 @@ impl Engine {
         fn ranges_overlap(a_start: &[u8], a_end: &[u8], b_start: &[u8], b_end: &[u8]) -> bool {
             !(a_end < b_start || b_end < a_start)
         }
+        let tag = shard.tag();
 
         let data = shard.get_data();
         let levels = &data.fts_levels;
-        if levels.l0().is_empty() {
+        let has_overlapping_l1_files = levels
+            .l1()
+            .windows(2)
+            .any(|w| w[0].props().get_largest_lp_key() >= w[1].props().get_smallest_lp_key());
+        if levels.l0().is_empty() && !has_overlapping_l1_files {
+            info!(
+                "{} no FTS L0 files to compact and no overlapping L1 files, skip",
+                tag
+            );
             return None;
         }
 
         // We first collect the min/max lp keys from all L0 files,
         // Then, all L1 files overlapped with [min_lp, max_lp] will be compacted
         // together with L0 files to form new L1 files.
-
-        let tag = shard.tag();
 
         let mut min_lp = levels.l0()[0].props().get_smallest_lp_key().to_vec();
         let mut max_lp = levels.l0()[0].props().get_largest_lp_key().to_vec();
@@ -2441,7 +2437,7 @@ impl Engine {
             }
             let l1_begin = l1_file.props().get_smallest_lp_key();
             let l1_end = l1_file.props().get_largest_lp_key();
-            if ranges_overlap(&min_lp, &max_lp, l1_begin, l1_end) {
+            if has_overlapping_l1_files || ranges_overlap(&min_lp, &max_lp, l1_begin, l1_end) {
                 l1_file_ids.insert(l1_file.id());
             }
         }
@@ -2474,7 +2470,6 @@ impl Engine {
 
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
-        req.compaction_tp = CompactionType::FtsCompactL0(plan.clone());
 
         info!(
             "{} trigger FTS L0 compact", tag;
@@ -2485,6 +2480,8 @@ impl Engine {
             "tracked_indexes" => plan.tracked_indexes.len(),
             "total_size" => total_size,
         );
+
+        req.compaction_tp = CompactionType::FtsCompactL0(plan);
 
         Some(self.comp_client.compact(req).await)
     }

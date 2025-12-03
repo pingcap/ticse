@@ -1463,6 +1463,22 @@ impl EngineCore {
         for table_index_id in update.get_add_tracked_indexes() {
             new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
         }
+
+        // Apply remove files first to avoid overlapping with add files.
+        if !update.get_l0_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
+            new_levels.mut_l0(|l0| l0.retain(|file| !remove.contains(&file.id())));
+        }
+        if !update.get_l1_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();
+            new_levels.mut_l1(|l1| l1.retain(|file| !remove.contains(&file.id())));
+        }
+        if !update.get_l2_remove_files().is_empty() {
+            for file_id in update.get_l2_remove_files() {
+                new_levels.remove_l2_file(*file_id);
+            }
+        }
+
         new_levels.mut_l0(|l0_files| {
             for fts_l0_file_ref in update.get_l0_add_files() {
                 let fts_l0_file = cs
@@ -1491,19 +1507,7 @@ impl EngineCore {
                 .expect("missing FTS L2 file in changeset");
             new_levels.insert_l2_file(file);
         }
-        if !update.get_l0_remove_files().is_empty() {
-            let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
-            new_levels.mut_l0(|l0| l0.retain(|file| !remove.contains(&file.id())));
-        }
-        if !update.get_l1_remove_files().is_empty() {
-            let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();
-            new_levels.mut_l1(|l1| l1.retain(|file| !remove.contains(&file.id())));
-        }
-        if !update.get_l2_remove_files().is_empty() {
-            for file_id in update.get_l2_remove_files() {
-                new_levels.remove_l2_file(*file_id);
-            }
-        }
+
         if update.get_set_snap_version() > 0 {
             new_levels.l0_snap_version = update.get_set_snap_version();
         }

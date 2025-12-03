@@ -14,7 +14,7 @@ use super::fts_index::FtsItem;
 use crate::table::{
     fts::{
         CommonPk, DedicatedFile, EDedicatedFile, EPackedFileLp, FtsLevels, IntPk, PackedFileLp,
-        PkReader,
+        PkReader, PkType,
     },
     Error, Result,
 };
@@ -88,8 +88,8 @@ pub(crate) enum FtsPartition {
 impl FtsPartition {
     async fn build_index_reader(&self) -> Result<Arc<IndexReader>> {
         match self {
-            FtsPartition::LpInt(lp) => build_reader_from_bytes(lp.tantivy_index_data().clone()),
-            FtsPartition::LpCommon(lp) => build_reader_from_bytes(lp.tantivy_index_data().clone()),
+            FtsPartition::LpInt(lp) => build_reader_from_lp(lp),
+            FtsPartition::LpCommon(lp) => build_reader_from_lp(lp),
             FtsPartition::DedInt(file) => {
                 let reader = file
                     .read_tantivy_index()
@@ -398,7 +398,9 @@ fn build_l0_tasks(l0_partitions: &[(FtsPartition, usize)]) -> Vec<FtsSearchTask>
         .collect()
 }
 
-fn build_reader_from_bytes(bytes: Bytes) -> Result<Arc<IndexReader>> {
-    let reader = IndexReader::new_bytes(bytes).map_err(|e| Error::Other(e.to_string()))?;
+fn build_reader_from_lp<Pk: PkType>(lp: &PackedFileLp<Pk>) -> Result<Arc<IndexReader>> {
+    let reader = lp
+        .read_tantivy_index()
+        .map_err(|e| Error::Other(e.to_string()))?;
     Ok(Arc::new(reader))
 }

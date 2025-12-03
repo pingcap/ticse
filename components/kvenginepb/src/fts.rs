@@ -1179,6 +1179,7 @@ pub struct PackedFileLpProps {
     pub is_int_handle: bool,
     pub table_id: i64,
     pub index_id: i64,
+    pub tantivy_layout: ::protobuf::SingularPtrField<TantivyIndexLayout>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1254,10 +1255,48 @@ impl PackedFileLpProps {
     pub fn set_index_id(&mut self, v: i64) {
         self.index_id = v;
     }
+
+    // .enginepb.TantivyIndexLayout tantivy_layout = 5;
+
+
+    pub fn get_tantivy_layout(&self) -> &TantivyIndexLayout {
+        self.tantivy_layout.as_ref().unwrap_or_else(|| TantivyIndexLayout::default_instance())
+    }
+    pub fn clear_tantivy_layout(&mut self) {
+        self.tantivy_layout.clear();
+    }
+
+    pub fn has_tantivy_layout(&self) -> bool {
+        self.tantivy_layout.is_some()
+    }
+
+    // Param is passed by value, moved
+    pub fn set_tantivy_layout(&mut self, v: TantivyIndexLayout) {
+        self.tantivy_layout = ::protobuf::SingularPtrField::some(v);
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_tantivy_layout(&mut self) -> &mut TantivyIndexLayout {
+        if self.tantivy_layout.is_none() {
+            self.tantivy_layout.set_default();
+        }
+        self.tantivy_layout.as_mut().unwrap()
+    }
+
+    // Take field
+    pub fn take_tantivy_layout(&mut self) -> TantivyIndexLayout {
+        self.tantivy_layout.take().unwrap_or_else(|| TantivyIndexLayout::new())
+    }
 }
 
 impl ::protobuf::Message for PackedFileLpProps {
     fn is_initialized(&self) -> bool {
+        for v in &self.tantivy_layout {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         true
     }
 
@@ -1293,6 +1332,9 @@ impl ::protobuf::Message for PackedFileLpProps {
                     let tmp = is.read_int64()?;
                     self.index_id = tmp;
                 },
+                5 => {
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_layout)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -1317,6 +1359,10 @@ impl ::protobuf::Message for PackedFileLpProps {
         if self.index_id != 0 {
             my_size += ::protobuf::rt::value_size(4, self.index_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if let Some(ref v) = self.tantivy_layout.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1334,6 +1380,11 @@ impl ::protobuf::Message for PackedFileLpProps {
         }
         if self.index_id != 0 {
             os.write_int64(4, self.index_id)?;
+        }
+        if let Some(ref v) = self.tantivy_layout.as_ref() {
+            os.write_tag(5, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1397,6 +1448,11 @@ impl ::protobuf::Message for PackedFileLpProps {
                     |m: &PackedFileLpProps| { &m.index_id },
                     |m: &mut PackedFileLpProps| { &mut m.index_id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TantivyIndexLayout>>(
+                    "tantivy_layout",
+                    |m: &PackedFileLpProps| { &m.tantivy_layout },
+                    |m: &mut PackedFileLpProps| { &mut m.tantivy_layout },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedFileLpProps>(
                     "PackedFileLpProps",
                     fields,
@@ -1423,6 +1479,7 @@ impl ::protobuf::Clear for PackedFileLpProps {
         self.is_int_handle = false;
         self.table_id = 0;
         self.index_id = 0;
+        self.tantivy_layout.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1436,6 +1493,7 @@ impl ::protobuf::PbPrint for PackedFileLpProps {
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
         ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
+        ::protobuf::PbPrint::fmt(&self.tantivy_layout, "tantivy_layout", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1450,6 +1508,7 @@ impl ::std::fmt::Debug for PackedFileLpProps {
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.tantivy_layout, "tantivy_layout", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -1675,7 +1734,7 @@ impl ::protobuf::reflect::ProtobufValue for TableIndexId {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct DedFileTFileRange {
+pub struct OffsetSize {
     // message fields
     pub offset: u64,
     pub size: u64,
@@ -1684,14 +1743,14 @@ pub struct DedFileTFileRange {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a DedFileTFileRange {
-    fn default() -> &'a DedFileTFileRange {
-        <DedFileTFileRange as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a OffsetSize {
+    fn default() -> &'a OffsetSize {
+        <OffsetSize as ::protobuf::Message>::default_instance()
     }
 }
 
-impl DedFileTFileRange {
-    pub fn new() -> DedFileTFileRange {
+impl OffsetSize {
+    pub fn new() -> OffsetSize {
         ::std::default::Default::default()
     }
 
@@ -1726,7 +1785,7 @@ impl DedFileTFileRange {
     }
 }
 
-impl ::protobuf::Message for DedFileTFileRange {
+impl ::protobuf::Message for OffsetSize {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -1809,8 +1868,8 @@ impl ::protobuf::Message for DedFileTFileRange {
         Self::descriptor_static()
     }
 
-    fn new() -> DedFileTFileRange {
-        DedFileTFileRange::new()
+    fn new() -> OffsetSize {
+        OffsetSize::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -1823,16 +1882,16 @@ impl ::protobuf::Message for DedFileTFileRange {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "offset",
-                    |m: &DedFileTFileRange| { &m.offset },
-                    |m: &mut DedFileTFileRange| { &mut m.offset },
+                    |m: &OffsetSize| { &m.offset },
+                    |m: &mut OffsetSize| { &mut m.offset },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "size",
-                    |m: &DedFileTFileRange| { &m.size },
-                    |m: &mut DedFileTFileRange| { &mut m.size },
+                    |m: &OffsetSize| { &m.size },
+                    |m: &mut OffsetSize| { &mut m.size },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<DedFileTFileRange>(
-                    "DedFileTFileRange",
+                ::protobuf::reflect::MessageDescriptor::new::<OffsetSize>(
+                    "OffsetSize",
                     fields,
                     file_descriptor_proto()
                 )
@@ -1840,18 +1899,18 @@ impl ::protobuf::Message for DedFileTFileRange {
         }
     }
 
-    fn default_instance() -> &'static DedFileTFileRange {
-        static mut instance: ::protobuf::lazy::Lazy<DedFileTFileRange> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static OffsetSize {
+        static mut instance: ::protobuf::lazy::Lazy<OffsetSize> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const DedFileTFileRange,
+            ptr: 0 as *const OffsetSize,
         };
         unsafe {
-            instance.get(DedFileTFileRange::new)
+            instance.get(OffsetSize::new)
         }
     }
 }
 
-impl ::protobuf::Clear for DedFileTFileRange {
+impl ::protobuf::Clear for OffsetSize {
     fn clear(&mut self) {
         self.offset = 0;
         self.size = 0;
@@ -1859,7 +1918,7 @@ impl ::protobuf::Clear for DedFileTFileRange {
     }
 }
 
-impl ::protobuf::PbPrint for DedFileTFileRange {
+impl ::protobuf::PbPrint for OffsetSize {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -1872,7 +1931,7 @@ impl ::protobuf::PbPrint for DedFileTFileRange {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for DedFileTFileRange {
+impl ::std::fmt::Debug for OffsetSize {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -1882,44 +1941,44 @@ impl ::std::fmt::Debug for DedFileTFileRange {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for DedFileTFileRange {
+impl ::protobuf::reflect::ProtobufValue for OffsetSize {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct DedFileTFiles {
+pub struct TantivyIndexLayout {
     // message fields
-    pub meta: ::protobuf::SingularPtrField<DedFileTFileRange>,
-    pub managed: ::protobuf::SingularPtrField<DedFileTFileRange>,
-    pub term: ::protobuf::SingularPtrField<DedFileTFileRange>,
-    pub idx: ::protobuf::SingularPtrField<DedFileTFileRange>,
-    pub pos: ::protobuf::SingularPtrField<DedFileTFileRange>,
-    pub store: ::protobuf::SingularPtrField<DedFileTFileRange>,
-    pub fast: ::protobuf::SingularPtrField<DedFileTFileRange>,
-    pub fieldnorm: ::protobuf::SingularPtrField<DedFileTFileRange>,
+    pub meta: ::protobuf::SingularPtrField<OffsetSize>,
+    pub managed: ::protobuf::SingularPtrField<OffsetSize>,
+    pub term: ::protobuf::SingularPtrField<OffsetSize>,
+    pub idx: ::protobuf::SingularPtrField<OffsetSize>,
+    pub pos: ::protobuf::SingularPtrField<OffsetSize>,
+    pub store: ::protobuf::SingularPtrField<OffsetSize>,
+    pub fast: ::protobuf::SingularPtrField<OffsetSize>,
+    pub fieldnorm: ::protobuf::SingularPtrField<OffsetSize>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a DedFileTFiles {
-    fn default() -> &'a DedFileTFiles {
-        <DedFileTFiles as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a TantivyIndexLayout {
+    fn default() -> &'a TantivyIndexLayout {
+        <TantivyIndexLayout as ::protobuf::Message>::default_instance()
     }
 }
 
-impl DedFileTFiles {
-    pub fn new() -> DedFileTFiles {
+impl TantivyIndexLayout {
+    pub fn new() -> TantivyIndexLayout {
         ::std::default::Default::default()
     }
 
-    // .enginepb.DedFileTFileRange meta = 1;
+    // .enginepb.OffsetSize meta = 1;
 
 
-    pub fn get_meta(&self) -> &DedFileTFileRange {
-        self.meta.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_meta(&self) -> &OffsetSize {
+        self.meta.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_meta(&mut self) {
         self.meta.clear();
@@ -1930,13 +1989,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_meta(&mut self, v: DedFileTFileRange) {
+    pub fn set_meta(&mut self, v: OffsetSize) {
         self.meta = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_meta(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_meta(&mut self) -> &mut OffsetSize {
         if self.meta.is_none() {
             self.meta.set_default();
         }
@@ -1944,15 +2003,15 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_meta(&mut self) -> DedFileTFileRange {
-        self.meta.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_meta(&mut self) -> OffsetSize {
+        self.meta.take().unwrap_or_else(|| OffsetSize::new())
     }
 
-    // .enginepb.DedFileTFileRange managed = 2;
+    // .enginepb.OffsetSize managed = 2;
 
 
-    pub fn get_managed(&self) -> &DedFileTFileRange {
-        self.managed.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_managed(&self) -> &OffsetSize {
+        self.managed.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_managed(&mut self) {
         self.managed.clear();
@@ -1963,13 +2022,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_managed(&mut self, v: DedFileTFileRange) {
+    pub fn set_managed(&mut self, v: OffsetSize) {
         self.managed = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_managed(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_managed(&mut self) -> &mut OffsetSize {
         if self.managed.is_none() {
             self.managed.set_default();
         }
@@ -1977,15 +2036,15 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_managed(&mut self) -> DedFileTFileRange {
-        self.managed.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_managed(&mut self) -> OffsetSize {
+        self.managed.take().unwrap_or_else(|| OffsetSize::new())
     }
 
-    // .enginepb.DedFileTFileRange term = 3;
+    // .enginepb.OffsetSize term = 3;
 
 
-    pub fn get_term(&self) -> &DedFileTFileRange {
-        self.term.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_term(&self) -> &OffsetSize {
+        self.term.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_term(&mut self) {
         self.term.clear();
@@ -1996,13 +2055,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_term(&mut self, v: DedFileTFileRange) {
+    pub fn set_term(&mut self, v: OffsetSize) {
         self.term = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_term(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_term(&mut self) -> &mut OffsetSize {
         if self.term.is_none() {
             self.term.set_default();
         }
@@ -2010,15 +2069,15 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_term(&mut self) -> DedFileTFileRange {
-        self.term.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_term(&mut self) -> OffsetSize {
+        self.term.take().unwrap_or_else(|| OffsetSize::new())
     }
 
-    // .enginepb.DedFileTFileRange idx = 4;
+    // .enginepb.OffsetSize idx = 4;
 
 
-    pub fn get_idx(&self) -> &DedFileTFileRange {
-        self.idx.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_idx(&self) -> &OffsetSize {
+        self.idx.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_idx(&mut self) {
         self.idx.clear();
@@ -2029,13 +2088,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_idx(&mut self, v: DedFileTFileRange) {
+    pub fn set_idx(&mut self, v: OffsetSize) {
         self.idx = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_idx(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_idx(&mut self) -> &mut OffsetSize {
         if self.idx.is_none() {
             self.idx.set_default();
         }
@@ -2043,15 +2102,15 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_idx(&mut self) -> DedFileTFileRange {
-        self.idx.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_idx(&mut self) -> OffsetSize {
+        self.idx.take().unwrap_or_else(|| OffsetSize::new())
     }
 
-    // .enginepb.DedFileTFileRange pos = 5;
+    // .enginepb.OffsetSize pos = 5;
 
 
-    pub fn get_pos(&self) -> &DedFileTFileRange {
-        self.pos.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_pos(&self) -> &OffsetSize {
+        self.pos.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_pos(&mut self) {
         self.pos.clear();
@@ -2062,13 +2121,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_pos(&mut self, v: DedFileTFileRange) {
+    pub fn set_pos(&mut self, v: OffsetSize) {
         self.pos = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_pos(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_pos(&mut self) -> &mut OffsetSize {
         if self.pos.is_none() {
             self.pos.set_default();
         }
@@ -2076,15 +2135,15 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_pos(&mut self) -> DedFileTFileRange {
-        self.pos.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_pos(&mut self) -> OffsetSize {
+        self.pos.take().unwrap_or_else(|| OffsetSize::new())
     }
 
-    // .enginepb.DedFileTFileRange store = 6;
+    // .enginepb.OffsetSize store = 6;
 
 
-    pub fn get_store(&self) -> &DedFileTFileRange {
-        self.store.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_store(&self) -> &OffsetSize {
+        self.store.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_store(&mut self) {
         self.store.clear();
@@ -2095,13 +2154,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_store(&mut self, v: DedFileTFileRange) {
+    pub fn set_store(&mut self, v: OffsetSize) {
         self.store = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_store(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_store(&mut self) -> &mut OffsetSize {
         if self.store.is_none() {
             self.store.set_default();
         }
@@ -2109,15 +2168,15 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_store(&mut self) -> DedFileTFileRange {
-        self.store.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_store(&mut self) -> OffsetSize {
+        self.store.take().unwrap_or_else(|| OffsetSize::new())
     }
 
-    // .enginepb.DedFileTFileRange fast = 7;
+    // .enginepb.OffsetSize fast = 7;
 
 
-    pub fn get_fast(&self) -> &DedFileTFileRange {
-        self.fast.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_fast(&self) -> &OffsetSize {
+        self.fast.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_fast(&mut self) {
         self.fast.clear();
@@ -2128,13 +2187,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_fast(&mut self, v: DedFileTFileRange) {
+    pub fn set_fast(&mut self, v: OffsetSize) {
         self.fast = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_fast(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_fast(&mut self) -> &mut OffsetSize {
         if self.fast.is_none() {
             self.fast.set_default();
         }
@@ -2142,15 +2201,15 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_fast(&mut self) -> DedFileTFileRange {
-        self.fast.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_fast(&mut self) -> OffsetSize {
+        self.fast.take().unwrap_or_else(|| OffsetSize::new())
     }
 
-    // .enginepb.DedFileTFileRange fieldnorm = 8;
+    // .enginepb.OffsetSize fieldnorm = 8;
 
 
-    pub fn get_fieldnorm(&self) -> &DedFileTFileRange {
-        self.fieldnorm.as_ref().unwrap_or_else(|| DedFileTFileRange::default_instance())
+    pub fn get_fieldnorm(&self) -> &OffsetSize {
+        self.fieldnorm.as_ref().unwrap_or_else(|| OffsetSize::default_instance())
     }
     pub fn clear_fieldnorm(&mut self) {
         self.fieldnorm.clear();
@@ -2161,13 +2220,13 @@ impl DedFileTFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_fieldnorm(&mut self, v: DedFileTFileRange) {
+    pub fn set_fieldnorm(&mut self, v: OffsetSize) {
         self.fieldnorm = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_fieldnorm(&mut self) -> &mut DedFileTFileRange {
+    pub fn mut_fieldnorm(&mut self) -> &mut OffsetSize {
         if self.fieldnorm.is_none() {
             self.fieldnorm.set_default();
         }
@@ -2175,12 +2234,12 @@ impl DedFileTFiles {
     }
 
     // Take field
-    pub fn take_fieldnorm(&mut self) -> DedFileTFileRange {
-        self.fieldnorm.take().unwrap_or_else(|| DedFileTFileRange::new())
+    pub fn take_fieldnorm(&mut self) -> OffsetSize {
+        self.fieldnorm.take().unwrap_or_else(|| OffsetSize::new())
     }
 }
 
-impl ::protobuf::Message for DedFileTFiles {
+impl ::protobuf::Message for TantivyIndexLayout {
     fn is_initialized(&self) -> bool {
         for v in &self.meta {
             if !v.is_initialized() {
@@ -2373,8 +2432,8 @@ impl ::protobuf::Message for DedFileTFiles {
         Self::descriptor_static()
     }
 
-    fn new() -> DedFileTFiles {
-        DedFileTFiles::new()
+    fn new() -> TantivyIndexLayout {
+        TantivyIndexLayout::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -2385,48 +2444,48 @@ impl ::protobuf::Message for DedFileTFiles {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "meta",
-                    |m: &DedFileTFiles| { &m.meta },
-                    |m: &mut DedFileTFiles| { &mut m.meta },
+                    |m: &TantivyIndexLayout| { &m.meta },
+                    |m: &mut TantivyIndexLayout| { &mut m.meta },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "managed",
-                    |m: &DedFileTFiles| { &m.managed },
-                    |m: &mut DedFileTFiles| { &mut m.managed },
+                    |m: &TantivyIndexLayout| { &m.managed },
+                    |m: &mut TantivyIndexLayout| { &mut m.managed },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "term",
-                    |m: &DedFileTFiles| { &m.term },
-                    |m: &mut DedFileTFiles| { &mut m.term },
+                    |m: &TantivyIndexLayout| { &m.term },
+                    |m: &mut TantivyIndexLayout| { &mut m.term },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "idx",
-                    |m: &DedFileTFiles| { &m.idx },
-                    |m: &mut DedFileTFiles| { &mut m.idx },
+                    |m: &TantivyIndexLayout| { &m.idx },
+                    |m: &mut TantivyIndexLayout| { &mut m.idx },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "pos",
-                    |m: &DedFileTFiles| { &m.pos },
-                    |m: &mut DedFileTFiles| { &mut m.pos },
+                    |m: &TantivyIndexLayout| { &m.pos },
+                    |m: &mut TantivyIndexLayout| { &mut m.pos },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "store",
-                    |m: &DedFileTFiles| { &m.store },
-                    |m: &mut DedFileTFiles| { &mut m.store },
+                    |m: &TantivyIndexLayout| { &m.store },
+                    |m: &mut TantivyIndexLayout| { &mut m.store },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "fast",
-                    |m: &DedFileTFiles| { &m.fast },
-                    |m: &mut DedFileTFiles| { &mut m.fast },
+                    |m: &TantivyIndexLayout| { &m.fast },
+                    |m: &mut TantivyIndexLayout| { &mut m.fast },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<OffsetSize>>(
                     "fieldnorm",
-                    |m: &DedFileTFiles| { &m.fieldnorm },
-                    |m: &mut DedFileTFiles| { &mut m.fieldnorm },
+                    |m: &TantivyIndexLayout| { &m.fieldnorm },
+                    |m: &mut TantivyIndexLayout| { &mut m.fieldnorm },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<DedFileTFiles>(
-                    "DedFileTFiles",
+                ::protobuf::reflect::MessageDescriptor::new::<TantivyIndexLayout>(
+                    "TantivyIndexLayout",
                     fields,
                     file_descriptor_proto()
                 )
@@ -2434,18 +2493,18 @@ impl ::protobuf::Message for DedFileTFiles {
         }
     }
 
-    fn default_instance() -> &'static DedFileTFiles {
-        static mut instance: ::protobuf::lazy::Lazy<DedFileTFiles> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static TantivyIndexLayout {
+        static mut instance: ::protobuf::lazy::Lazy<TantivyIndexLayout> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const DedFileTFiles,
+            ptr: 0 as *const TantivyIndexLayout,
         };
         unsafe {
-            instance.get(DedFileTFiles::new)
+            instance.get(TantivyIndexLayout::new)
         }
     }
 }
 
-impl ::protobuf::Clear for DedFileTFiles {
+impl ::protobuf::Clear for TantivyIndexLayout {
     fn clear(&mut self) {
         self.meta.clear();
         self.managed.clear();
@@ -2459,7 +2518,7 @@ impl ::protobuf::Clear for DedFileTFiles {
     }
 }
 
-impl ::protobuf::PbPrint for DedFileTFiles {
+impl ::protobuf::PbPrint for TantivyIndexLayout {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -2478,7 +2537,7 @@ impl ::protobuf::PbPrint for DedFileTFiles {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for DedFileTFiles {
+impl ::std::fmt::Debug for TantivyIndexLayout {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -2494,7 +2553,7 @@ impl ::std::fmt::Debug for DedFileTFiles {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for DedFileTFiles {
+impl ::protobuf::reflect::ProtobufValue for TantivyIndexLayout {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -2860,7 +2919,7 @@ pub struct DedFilePropBlock {
     pub pk_live_unique: u64,
     pub smallest_key: ::std::vec::Vec<u8>,
     pub biggest_key: ::std::vec::Vec<u8>,
-    pub tantivy_files: ::protobuf::SingularPtrField<DedFileTFiles>,
+    pub tantivy_layout: ::protobuf::SingularPtrField<TantivyIndexLayout>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -3030,43 +3089,43 @@ impl DedFilePropBlock {
         ::std::mem::replace(&mut self.biggest_key, ::std::vec::Vec::new())
     }
 
-    // .enginepb.DedFileTFiles tantivy_files = 30;
+    // .enginepb.TantivyIndexLayout tantivy_layout = 30;
 
 
-    pub fn get_tantivy_files(&self) -> &DedFileTFiles {
-        self.tantivy_files.as_ref().unwrap_or_else(|| DedFileTFiles::default_instance())
+    pub fn get_tantivy_layout(&self) -> &TantivyIndexLayout {
+        self.tantivy_layout.as_ref().unwrap_or_else(|| TantivyIndexLayout::default_instance())
     }
-    pub fn clear_tantivy_files(&mut self) {
-        self.tantivy_files.clear();
+    pub fn clear_tantivy_layout(&mut self) {
+        self.tantivy_layout.clear();
     }
 
-    pub fn has_tantivy_files(&self) -> bool {
-        self.tantivy_files.is_some()
+    pub fn has_tantivy_layout(&self) -> bool {
+        self.tantivy_layout.is_some()
     }
 
     // Param is passed by value, moved
-    pub fn set_tantivy_files(&mut self, v: DedFileTFiles) {
-        self.tantivy_files = ::protobuf::SingularPtrField::some(v);
+    pub fn set_tantivy_layout(&mut self, v: TantivyIndexLayout) {
+        self.tantivy_layout = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_tantivy_files(&mut self) -> &mut DedFileTFiles {
-        if self.tantivy_files.is_none() {
-            self.tantivy_files.set_default();
+    pub fn mut_tantivy_layout(&mut self) -> &mut TantivyIndexLayout {
+        if self.tantivy_layout.is_none() {
+            self.tantivy_layout.set_default();
         }
-        self.tantivy_files.as_mut().unwrap()
+        self.tantivy_layout.as_mut().unwrap()
     }
 
     // Take field
-    pub fn take_tantivy_files(&mut self) -> DedFileTFiles {
-        self.tantivy_files.take().unwrap_or_else(|| DedFileTFiles::new())
+    pub fn take_tantivy_layout(&mut self) -> TantivyIndexLayout {
+        self.tantivy_layout.take().unwrap_or_else(|| TantivyIndexLayout::new())
     }
 }
 
 impl ::protobuf::Message for DedFilePropBlock {
     fn is_initialized(&self) -> bool {
-        for v in &self.tantivy_files {
+        for v in &self.tantivy_layout {
             if !v.is_initialized() {
                 return false;
             }
@@ -3123,7 +3182,7 @@ impl ::protobuf::Message for DedFilePropBlock {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.biggest_key)?;
                 },
                 30 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_files)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_layout)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -3161,7 +3220,7 @@ impl ::protobuf::Message for DedFilePropBlock {
         if !self.biggest_key.is_empty() {
             my_size += ::protobuf::rt::bytes_size(21, &self.biggest_key);
         }
-        if let Some(ref v) = self.tantivy_files.as_ref() {
+        if let Some(ref v) = self.tantivy_layout.as_ref() {
             let len = v.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
@@ -3195,7 +3254,7 @@ impl ::protobuf::Message for DedFilePropBlock {
         if !self.biggest_key.is_empty() {
             os.write_bytes(21, &self.biggest_key)?;
         }
-        if let Some(ref v) = self.tantivy_files.as_ref() {
+        if let Some(ref v) = self.tantivy_layout.as_ref() {
             os.write_tag(30, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -3282,10 +3341,10 @@ impl ::protobuf::Message for DedFilePropBlock {
                     |m: &DedFilePropBlock| { &m.biggest_key },
                     |m: &mut DedFilePropBlock| { &mut m.biggest_key },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DedFileTFiles>>(
-                    "tantivy_files",
-                    |m: &DedFilePropBlock| { &m.tantivy_files },
-                    |m: &mut DedFilePropBlock| { &mut m.tantivy_files },
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TantivyIndexLayout>>(
+                    "tantivy_layout",
+                    |m: &DedFilePropBlock| { &m.tantivy_layout },
+                    |m: &mut DedFilePropBlock| { &mut m.tantivy_layout },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<DedFilePropBlock>(
                     "DedFilePropBlock",
@@ -3317,7 +3376,7 @@ impl ::protobuf::Clear for DedFilePropBlock {
         self.pk_live_unique = 0;
         self.smallest_key.clear();
         self.biggest_key.clear();
-        self.tantivy_files.clear();
+        self.tantivy_layout.clear();
         self.unknown_fields.clear();
     }
 }
@@ -3335,7 +3394,7 @@ impl ::protobuf::PbPrint for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", buf);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", buf);
         ::protobuf::PbPrint::fmt(&self.biggest_key, "biggest_key", buf);
-        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", buf);
+        ::protobuf::PbPrint::fmt(&self.tantivy_layout, "tantivy_layout", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -3354,7 +3413,7 @@ impl ::std::fmt::Debug for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.biggest_key, "biggest_key", &mut s);
-        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", &mut s);
+        ::protobuf::PbPrint::fmt(&self.tantivy_layout, "tantivy_layout", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3380,33 +3439,34 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     k_total\x18\t\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\
     \x04B\0\x126\n\x14smallest_table_index\x18\x0b\x20\x01(\x0b2\x16.enginep\
     b.TableIndexIdB\0\x125\n\x13largest_table_index\x18\x0c\x20\x01(\x0b2\
-    \x16.enginepb.TableIndexIdB\0:\0\"f\n\x11PackedFileLpProps\x12\x0e\n\x04\
-    n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08\
-    B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
-    \x18\x04\x20\x01(\x03B\0:\0\"8\n\x0cTableIndexId\x12\x12\n\x08table_id\
-    \x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0:\
-    \0\"7\n\x11DedFileTFileRange\x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\
-    \x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\x80\x03\n\rDedFileTFiles\
-    \x12+\n\x04meta\x18\x01\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
-    \x12.\n\x07managed\x18\x02\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
-    \0\x12+\n\x04term\x18\x03\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
-    \0\x12*\n\x03idx\x18\x04\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
-    \x12*\n\x03pos\x18\x05\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
-    \x12,\n\x05store\x18\x06\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
-    \x12+\n\x04fast\x18\x07\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\0\
-    \x120\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x1b.enginepb.DedFileTFileRangeB\
-    \0:\0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\
-    \x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\x12\
-    \x1c\n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_hand\
-    le_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\x18\
-    \x05\x20\x03(\rB\0:\0\"\xf6\x01\n\x10DedFilePropBlock\x12\x10\n\x06lp_ke\
-    y\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\
-    \0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
-    \x18\x04\x20\x01(\x03B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\
-    \x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_k\
-    ey\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0c\
-    B\0\x120\n\rtantivy_files\x18\x1e\x20\x01(\x0b2\x17.enginepb.DedFileTFil\
-    esB\0:\0B\0b\x06proto3\
+    \x16.enginepb.TableIndexIdB\0:\0\"\x9e\x01\n\x11PackedFileLpProps\x12\
+    \x0e\n\x04n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\
+    \x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\
+    \x08index_id\x18\x04\x20\x01(\x03B\0\x126\n\x0etantivy_layout\x18\x05\
+    \x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0:\0\"8\n\x0cTableIndexI\
+    d\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\
+    \x18\x02\x20\x01(\x03B\0:\0\"0\n\nOffsetSize\x12\x10\n\x06offset\x18\x01\
+    \x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\xcd\x02\
+    \n\x12TantivyIndexLayout\x12$\n\x04meta\x18\x01\x20\x01(\x0b2\x14.engine\
+    pb.OffsetSizeB\0\x12'\n\x07managed\x18\x02\x20\x01(\x0b2\x14.enginepb.Of\
+    fsetSizeB\0\x12$\n\x04term\x18\x03\x20\x01(\x0b2\x14.enginepb.OffsetSize\
+    B\0\x12#\n\x03idx\x18\x04\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\
+    \n\x03pos\x18\x05\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12%\n\x05sto\
+    re\x18\x06\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04fast\x18\
+    \x07\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12)\n\tfieldnorm\x18\x08\
+    \x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0:\0\"\xa8\x01\n\rDedFileIBlock\
+    \x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblo\
+    ck_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\n\x12hblock_start_docid\x18\
+    \x03\x20\x03(\rB\0\x12#\n\x19hblock_handle_rank_stride\x18\x04\x20\x01(\
+    \rB\0\x12\x1c\n\x12hblock_handle_rank\x18\x05\x20\x03(\rB\0:\0\"\xfc\x01\
+    \n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\
+    \x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\
+    \x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x12\
+    \x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\
+    \x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\x0cB\0\
+    \x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etantivy_layo\
+    ut\x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0:\0B\0b\x06pr\
+    oto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

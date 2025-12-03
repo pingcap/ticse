@@ -3,42 +3,13 @@
 use std::io::Cursor;
 
 use anyhow::Result;
-use clara_fts::{IndexWriterInMemory, MergedFileDecoder};
-use tantivy::Directory;
+use clara_fts::index_for_test;
 
 use super::merge_fts_l2_files;
 use crate::table::fts::{
     dedicated_file::{DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions},
     iter::IntPk,
 };
-
-fn build_tantivy_index(docs: &[&str]) -> Result<Vec<u8>> {
-    let mut writer = IndexWriterInMemory::new("STANDARD_V1")?;
-    if docs.is_empty() {
-        writer.add_null()?;
-    } else {
-        for doc in docs {
-            if doc.is_empty() {
-                writer.add_null()?;
-            } else {
-                writer.add_document(doc)?;
-            }
-        }
-    }
-    writer.finalize()
-}
-
-fn tracked_dir_from_index_bytes(
-    bytes: Vec<u8>,
-) -> Result<clara_fts::TrackedDirectory<tantivy::directory::RamDirectory>> {
-    let decoder = MergedFileDecoder::from_buffer(bytes)?;
-    let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
-    for path in decoder.list_files() {
-        let data = decoder.get(&path).expect("file data");
-        dir.atomic_write(path.as_path(), data.as_ref())?;
-    }
-    Ok(dir)
-}
 
 #[tokio::test]
 async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
@@ -53,7 +24,7 @@ async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
         )?;
         builder.add_pk(1, 100, false)?;
         builder.add_pk(2, 90, false)?;
-        let dir = tracked_dir_from_index_bytes(build_tantivy_index(&["doc1", "doc2"])?)?;
+        let dir = index_for_test(&["doc1", "doc2"])?.finalize_as_dir()?;
         builder.finish(&dir)?;
     }
 
@@ -68,7 +39,7 @@ async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
         )?;
         builder.add_pk(1, 110, false)?;
         builder.add_pk(3, 80, true)?;
-        let dir = tracked_dir_from_index_bytes(build_tantivy_index(&["doc3", "doc4"])?)?;
+        let dir = index_for_test(&["doc3", "doc4"])?.finalize_as_dir()?;
         builder.finish(&dir)?;
     }
 
