@@ -181,14 +181,14 @@ impl FtsLevels {
         f(&mut self.l1);
         // Sort by smallest_lp_key first, then by smallest_key when lp_key is the same
         self.l1.sort_by(|a, b| {
-            a.props()
-                .get_smallest_lp_key()
-                .cmp(b.props().get_smallest_lp_key())
-                .then_with(|| {
-                    a.props()
-                        .get_smallest_key()
-                        .cmp(b.props().get_smallest_key())
-                })
+            (
+                a.props().get_smallest_lp_key(),
+                a.props().get_smallest_key(),
+            )
+                .cmp(&(
+                    b.props().get_smallest_lp_key(),
+                    b.props().get_smallest_key(),
+                ))
         });
         // Check that L1 files do not have invalid overlaps after modification.
         // LP key overlap is allowed temporarily, but key ranges must be ordered
