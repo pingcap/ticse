@@ -75,15 +75,15 @@ impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk> {
 
 /// Iterator for iterating over all logical partitions in a PackedFile.
 /// Logical partitions are yielded in sorted order by LP key.
-pub struct PackedFileLpIterator<Info> {
-    packed_file: PackedFile<Info>,
+pub struct PackedFileLpIterator {
+    packed_file: PackedFile,
     index_block: std::sync::Arc<ftspb::PackedFileIndexBlock>,
     current_data_block_idx: usize,
     current_entry_idx: usize,
     current_data_block: Option<PackedFileDataBlockAccessor>,
 }
 
-impl<Info> PackedFileLpIterator<Info> {
+impl PackedFileLpIterator {
     /// Returns the next logical partition, or None if iteration is complete.
     pub async fn next_lp(&mut self) -> Result<Option<EPackedFileLp>> {
         loop {
@@ -116,13 +116,10 @@ impl<Info> PackedFileLpIterator<Info> {
     }
 }
 
-impl<Info> PackedFile<Info> {
+impl PackedFile {
     /// Creates an iterator over all logical partitions in this PackedFile.
     /// Logical partitions are returned in sorted order by LP key.
-    pub fn lp_iter(&self) -> Result<PackedFileLpIterator<Info>>
-    where
-        Info: Clone,
-    {
+    pub fn lp_iter(&self) -> Result<PackedFileLpIterator> {
         let index_block = self.get_index_block()?;
         Ok(PackedFileLpIterator {
             packed_file: self.clone(),
@@ -161,7 +158,7 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let lp = packed_file
@@ -230,7 +227,7 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let lp = packed_file
@@ -286,7 +283,7 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let lp = packed_file
@@ -341,7 +338,7 @@ mod tests {
         let dir = dummy_tantivy_dir();
         builder.finish_lp(&dir)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let mut iter = packed_file.lp_iter()?;
@@ -377,7 +374,7 @@ mod tests {
             Cursor::new(&mut buffer),
             PackedFileBuilderOptions::default(),
         );
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let mut iter = packed_file.lp_iter()?;
@@ -405,7 +402,7 @@ mod tests {
         let dir = dummy_tantivy_dir();
         builder.finish_lp(&dir)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let mut iter = packed_file.lp_iter()?;

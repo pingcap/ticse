@@ -77,7 +77,7 @@ pub type DedicatedInplaceResult = InplaceResult<DedicatedFileBuildSummary>;
 
 /// Rewrite a packed file by trim_overbound/truncate_ts/destroy_range.
 pub async fn rewrite_packed_file(
-    source: &PackedFile<()>,
+    source: &PackedFile,
     spec: &InplaceSpec,
     options: &PackedFileBuilderOptions,
 ) -> Result<PackedInplaceResult> {
@@ -122,7 +122,7 @@ pub async fn rewrite_packed_file(
         return Ok(InplaceResult::NoChange);
     }
 
-    let summary = builder.finish()?;
+    let summary = builder.finish(source.props().snap_version)?;
     Ok(InplaceResult::Rewritten {
         data: Bytes::from(buffer),
         summary,
@@ -194,15 +194,15 @@ async fn rewrite_packed_lp<W: Write>(
 }
 
 /// Rewrite a dedicated file via trim_overbound/truncate_ts/destroy_range.
-pub async fn rewrite_dedicated_file<Info>(
-    file: &EDedicatedFile<Info>,
+pub async fn rewrite_dedicated_file(
+    file: &EDedicatedFile,
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
     validate_range_if_needed(spec)?;
 
-    async fn inner<Info, Pk: PkType>(
-        file: &DedicatedFile<Info, Pk>,
+    async fn inner<Pk: PkType>(
+        file: &DedicatedFile<Pk>,
         spec: &InplaceSpec,
         options: &DedicatedFileBuilderOptions,
     ) -> Result<DedicatedInplaceResult> {

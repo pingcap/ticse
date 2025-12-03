@@ -16,8 +16,8 @@ use crate::{
 
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
-impl PackedFile<()> {
-    pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, PackedFile<()>)> {
+impl PackedFile {
+    pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, PackedFile)> {
         let tester = IaFileTester::default();
         let ia_file = tester
             .new_ia_file(
@@ -51,7 +51,7 @@ async fn from_local_file() -> Result<()> {
     builder.add_pk_int(2, 9, true)?;
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
-    builder.finish()?;
+    builder.finish(0)?;
 
     let file = LocalFile::open(2024, file_path.clone(), None, false)?;
     let packed = PackedFile::new(Arc::new(file))?;
@@ -151,7 +151,7 @@ async fn test_int_pk() -> Result<()> {
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
@@ -210,7 +210,7 @@ async fn test_common_pk() -> Result<()> {
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
@@ -272,7 +272,7 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
@@ -379,7 +379,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
@@ -441,7 +441,7 @@ async fn test_empty_file() -> Result<()> {
 
     let mut buffer = Vec::new();
     let builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
     assert!(
@@ -496,7 +496,7 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
@@ -538,7 +538,7 @@ async fn test_checksum_data_block_corruption() -> Result<()> {
     builder.start_lp(1, 0, true, b"lp1")?;
     builder.add_pk_int(1, 100, false)?;
     builder.finish_lp(&dummy_tantivy_dir())?;
-    builder.finish()?;
+    builder.finish(0)?;
 
     // Corrupt a byte in the data block
     buffer[5] ^= 0xFF;
@@ -573,7 +573,7 @@ async fn test_get_lp_edge_cases() -> Result<()> {
     builder.add_pk_int(2, 200, false)?;
     builder.finish_lp(&dummy_tantivy_dir())?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
@@ -637,7 +637,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    let _file_size = builder.finish()?;
+    let _file_size = builder.finish(0)?;
 
     // Read back the file and check properties
     let (_tester, packed_file) = PackedFile::from_buffer(&buffer).await?;

@@ -44,7 +44,7 @@ pub struct PackedFileMergeOpt {
 
 /// Merges FTS L0 and L1 PackedFiles into new L1/L2 outputs.
 pub async fn merge_fts_l0_l1(
-    source_files: &[PackedFile<()>], // L0 and L1 PackedFiles
+    source_files: &[PackedFile], // L0 and L1 PackedFiles
     options: PackedFileMergeOpt,
     safe_ts: u64, // For removing tombstones
     existing_l2_lp_keys: &HashSet<Vec<u8>>,
@@ -188,7 +188,8 @@ pub async fn merge_fts_l0_l1(
                 // Check if we should start a new file
                 // We check after finishing the LP to ensure we split at LP boundaries
                 if l1_builder.written_size() > max_pack_file_size {
-                    let summary = l1_builder.finish()?;
+                    // L1 does not have snap_version.
+                    let summary = l1_builder.finish(0)?;
                     check_new_packed(&summary)?;
                     let data = Bytes::from(std::mem::take(&mut l1_buffer));
                     outputs.l1_files.push(L1FileOutput { data, summary });
@@ -208,7 +209,8 @@ pub async fn merge_fts_l0_l1(
     }
 
     {
-        let summary = l1_builder.finish()?;
+        // L1 does not have snap_version.
+        let summary = l1_builder.finish(0)?;
         if summary.props.pk_total > 0 {
             check_new_packed(&summary)?;
             let data = Bytes::from(l1_buffer);
