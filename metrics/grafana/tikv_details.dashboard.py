@@ -6998,9 +6998,12 @@ def LocalFileGC() -> RowPanel:
                 yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
                 targets=[
                     target(
-                        expr=expr_sum(
+                        expr=expr_sum_rate(
                             "rfstore_local_file_error_total",
+                            by_labels=["error"],
                         ),
+                        legend_format="{{error}}",
+                        additional_groupby=True,
                     ),
                 ],
             ),
