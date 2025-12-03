@@ -909,14 +909,8 @@ fn init_raft_state(
     if let Some(val) = rs_val {
         rs.unmarshal(&val);
     } else {
-        // new split region.
-        rs.last_index = RAFT_INIT_LOG_INDEX;
-        rs.term = RAFT_INIT_LOG_TERM;
-        rs.commit = RAFT_INIT_LOG_INDEX;
-        rs.last_preprocessed_index = RAFT_INIT_LOG_INDEX;
-        let mut wb = rfengine::WriteBatch::new();
-        wb.set_state(peer_id, region.id, rs_key.chunk(), rs.marshal().chunk());
-        raft_engine.write(wb)?;
+        // newly split region must have initialized raft state in preprocess.
+        debug_assert!(false);
     }
     Ok(rs)
 }
