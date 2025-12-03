@@ -16,8 +16,8 @@ use kvengine::{
     context::IaCtx,
     ia::gc::{IaGcConfig, IaGcRunner},
     table::sstable,
-    IoContext, COLUMNAR_FILE_SUFFIX, LOCK_FILE_SUFFIX, SCHEMA_FILE_SUFFIX, SST_FILE_SUFFIX,
-    TEMP_FILE_SUFFIX, TXN_FILE_SUFFIX, VECTOR_INDEX_FILE_SUFFIX,
+    IoContext, COLUMNAR_FILE_SUFFIX, DICT_FILE_SUFFIX, LOCK_FILE_SUFFIX, SCHEMA_FILE_SUFFIX,
+    SST_FILE_SUFFIX, TEMP_FILE_SUFFIX, TXN_FILE_SUFFIX, VECTOR_INDEX_FILE_SUFFIX,
 };
 use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
@@ -40,6 +40,7 @@ enum LocalFileType {
     Col,
     Schema,
     VecIdx,
+    Dict,
     Temp,
 }
 
@@ -52,6 +53,7 @@ impl LocalFileType {
             LocalFileType::Col => "col",
             LocalFileType::Schema => "schema",
             LocalFileType::VecIdx => "vec",
+            LocalFileType::Dict => "dict",
             LocalFileType::Temp => "tmp",
         }
     }
@@ -412,6 +414,21 @@ impl GcRunner {
                 "gc.vec.metadata",
                 "gc.vec.remove_file",
             );
+        } else if path_str.ends_with(DICT_FILE_SUFFIX) {
+            // Encryption dict files are managed by EncryptionKeyManager outside
+            // shard metadata, so we treat them as garbage if they exceed timeout.
+            let id = Self::parse_file_id(path, DICT_FILE_SUFFIX.len())?;
+            let _guard = self.kv.lock_file(id);
+            if blacklist_file_ids.contains(&id) {
+                return Ok(false);
+            }
+            let meta = fs::metadata(path).table_ctx(id, "gc.dict.metadata")?;
+            if !self.is_old_file(meta) {
+                return Ok(false);
+            }
+            Self::remove_file(store_id, path, LocalFileType::Dict)
+                .table_ctx(id, "gc.dict.remove_file")?;
+            return Ok(true);
         } else if !path_str.ends_with(LOCK_FILE_SUFFIX) {
             warn!("unexpected file {:?}", path);
         }

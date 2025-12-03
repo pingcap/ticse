@@ -4,8 +4,8 @@ use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use collections::HashSet;
 use kvengine::{
-    new_columnar_filename, new_schema_filename, new_tmp_filename, new_vector_index_filename,
-    table::sstable::new_filename, ShardStats,
+    new_columnar_filename, new_encryption_dict_filename, new_schema_filename, new_tmp_filename,
+    new_vector_index_filename, table::sstable::new_filename, ShardStats,
 };
 use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
 use pd_client::PdClient;
@@ -49,6 +49,12 @@ fn test_local_file_gc() {
         .join(new_vector_index_filename(new_file_id));
     fs::write(&new_vector_index_file_path, "mno").unwrap();
     let new_file_id = client.get_ts().into_inner();
+    let new_dict_file_path = kv
+        .opts
+        .local_dir
+        .join(new_encryption_dict_filename(new_file_id));
+    fs::write(&new_dict_file_path, "dict_data").unwrap();
+    let new_file_id = client.get_ts().into_inner();
     let txn_dir = kv.opts.local_dir.join("txn");
     fs::create_dir_all(&txn_dir).unwrap();
     let new_txn_file_path = txn_dir.join(format!("{:016x}.txn", new_file_id));
@@ -90,6 +96,7 @@ fn test_local_file_gc() {
             && !new_txn_file_path.exists()
             && !new_txn_tmp_file_path.exists()
             && !new_importer_file_path.exists()
+            && !new_dict_file_path.exists()
         {
             break;
         }
@@ -103,6 +110,7 @@ fn test_local_file_gc() {
     assert!(!new_txn_file_path.exists());
     assert!(!new_txn_tmp_file_path.exists());
     assert!(!new_importer_file_path.exists());
+    assert!(!new_dict_file_path.exists());
     cluster.stop();
 }
 

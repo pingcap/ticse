@@ -387,11 +387,20 @@ impl S3FsCore {
 
     // Expected file key format:
     // "/{prefix}/{file_type}/{idx}/{file_id}.{file_type}".
+    // Special case: encryption dict files use "encryption" subdir but ".dict"
+    // extension
     pub fn try_parse_other_file_id(&self, key: &str) -> Option<(u64, FileType)> {
         lazy_static::lazy_static! {
             static ref RE: Regex = Regex::new(r"/(?<subdir>[a-z]+)/[0-9a-f]{2}/(?<fileid>[0-9a-f]{16})\.(?<filetype>[a-z]+)$").unwrap();
         }
         let caps = RE.captures(key)?;
+
+        // Encryption dict files use "encryption" subdirectory but ".dict" extension,
+        // unlike other file types where subdir matches the extension.
+        if &caps["subdir"] == "encryption" && &caps["filetype"] == "dict" {
+            let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
+            return Some((file_id, FileType::EncryptionDict));
+        }
 
         if caps["filetype"] != caps["subdir"] {
             return None;

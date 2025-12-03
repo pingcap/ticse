@@ -230,6 +230,7 @@ impl TryFrom<&str> for FileType {
             "col" => FileType::Columnar,
             "blob" => FileType::Blob,
             "vec" => FileType::VectorIndex,
+            "dict" | "encdict" => FileType::EncryptionDict,
             _ => {
                 return Err(format!("invalid suffix: {value}"));
             }

@@ -96,4 +96,5 @@ pub const TXN_FILE_SUFFIX: &str = ".txn";
 pub const COLUMNAR_FILE_SUFFIX: &str = ".col";
 pub const SCHEMA_FILE_SUFFIX: &str = ".schema";
 pub const VECTOR_INDEX_FILE_SUFFIX: &str = ".vec";
+pub const DICT_FILE_SUFFIX: &str = ".dict";
 pub const LOCK_FILE_SUFFIX: &str = "LOCK";

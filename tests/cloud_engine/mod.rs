@@ -26,6 +26,7 @@ mod builtin_dfs;
 mod columnar;
 mod delete_range;
 mod delta_scanner;
+mod dfs_gc;
 mod engine_basic;
 mod gc;
 mod ia_file;
