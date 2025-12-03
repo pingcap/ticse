@@ -64,6 +64,9 @@ message PackedFilePropBlock {
   TableIndexId smallest_table_index = 11;
   // Lexicographically largest (table_id, index_id) pair covered by this file.
   TableIndexId largest_table_index = 12;
+  // L0 snap version associated with this packed file. Only available for L0
+  // files.
+  uint64 snap_version = 13;
 }
 
 // Properties for a single logical partition entry within a PackedFile

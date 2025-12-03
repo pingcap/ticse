@@ -22,7 +22,7 @@ use crate::{
 
 /// Helper to create a PackedFile from builder operations.
 /// Returns both the guard and the PackedFile - the guard MUST be kept alive.
-async fn build_packed_file<F>(build_fn: F) -> Result<(IaFileTester, PackedFile<()>)>
+async fn build_packed_file<F>(build_fn: F) -> Result<(IaFileTester, PackedFile)>
 where
     F: FnOnce(&mut PackedFileBuilder<Cursor<&mut Vec<u8>>>) -> Result<()>,
 {
@@ -33,7 +33,7 @@ where
             PackedFileBuilderOptions::default(),
         );
         build_fn(&mut builder)?;
-        builder.finish()?;
+        builder.finish(0)?;
     }
     let (guard, packed_file) = PackedFile::from_buffer(&buffer).await?;
     Ok((guard, packed_file))

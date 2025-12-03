@@ -63,8 +63,8 @@ use crate::{
         file::{File, InMemFile, LocalFile},
         fts::{
             columnar_l0_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, rewrite_dedicated_file,
-            rewrite_packed_file, ColumnarToFtsL0Opts, DedicatedFileBuilderOptions, EDedicatedFile,
-            FtsBuildOptions, FtsLevels, HBlockCache, InplaceResult, InplaceSpec,
+            rewrite_packed_file, ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions,
+            EDedicatedFile, FtsBuildOptions, FtsLevels, HBlockCache, InplaceResult, InplaceSpec,
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
         },
         get_local_dir,
@@ -75,9 +75,8 @@ use crate::{
     },
     table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
     util::{
-        append_fts_update, dedicated_summary_to_l2_info, new_blob_create_pb,
-        new_columnar_create_pb, new_table_create_pb, new_vector_index_file_pb,
-        packed_summary_to_l0_info, packed_summary_to_l1_info, patch_remove_to_fts_update,
+        append_fts_update, new_blob_create_pb, new_columnar_create_pb, new_table_create_pb,
+        new_vector_index_file_pb, patch_remove_to_fts_update,
     },
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
@@ -502,7 +501,7 @@ pub struct InPlaceCompactionCtx {
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy)]
 pub enum FtsFileKind {
-    L0 { snap_version: u64 },
+    L0,
     L1,
     L2,
 }
@@ -514,10 +513,10 @@ pub struct FtsInplaceTask {
 }
 
 impl FtsInplaceTask {
-    pub fn l0(id: u64, snap_version: u64) -> Self {
+    pub fn l0(id: u64) -> Self {
         Self {
             id,
-            kind: FtsFileKind::L0 { snap_version },
+            kind: FtsFileKind::L0,
         }
     }
 
@@ -578,23 +577,20 @@ fn collect_fts_trim_overbound_tasks(
     let mut pending = FtsPendingWork::default();
     for file in levels.l0() {
         let (lower, upper) = (
-            InnerKey::from_inner_buf(file.info().get_smallest()),
-            InnerKey::from_inner_buf(file.info().get_biggest()),
+            InnerKey::from_inner_buf(file.props().get_smallest_key()),
+            InnerKey::from_inner_buf(file.props().get_biggest_key()),
         );
         let file_bound = DataBound::new(lower, upper, true);
         if !shard_bound.overlap_bound(file_bound) {
             pending.remove_l0.push(file.id());
         } else if !shard_bound.contains_bound(file_bound) {
-            pending.push_task(
-                FtsInplaceTask::l0(file.id(), file.info().get_snap_version()),
-                file.file().size(),
-            );
+            pending.push_task(FtsInplaceTask::l0(file.id()), file.file().size());
         }
     }
     for file in levels.l1() {
         let (lower, upper) = (
-            InnerKey::from_inner_buf(file.info().get_smallest()),
-            InnerKey::from_inner_buf(file.info().get_biggest()),
+            InnerKey::from_inner_buf(file.props().get_smallest_key()),
+            InnerKey::from_inner_buf(file.props().get_biggest_key()),
         );
         let file_bound = DataBound::new(lower, upper, true);
         if !shard_bound.overlap_bound(file_bound) {
@@ -605,10 +601,10 @@ fn collect_fts_trim_overbound_tasks(
     }
     for files in levels.l2().values() {
         for file in files {
-            let info = file.info();
+            let props = file.props();
             let (lower, upper) = (
-                InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_biggest()),
+                InnerKey::from_inner_buf(props.get_smallest_key()),
+                InnerKey::from_inner_buf(props.get_biggest_key()),
             );
             let file_bound = DataBound::new(lower, upper, true);
             info!(
@@ -632,8 +628,8 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
     let mut pending = FtsPendingWork::default();
     for file in levels.l0() {
         let (lower, upper) = (
-            InnerKey::from_inner_buf(file.info().get_smallest()),
-            InnerKey::from_inner_buf(file.info().get_biggest()),
+            InnerKey::from_inner_buf(file.props().get_smallest_key()),
+            InnerKey::from_inner_buf(file.props().get_biggest_key()),
         );
         let bound = DataBound::new(lower, upper, true);
         if del_prefixes.cover_range(lower, upper) {
@@ -642,16 +638,13 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
             .inner_delete_bounds()
             .any(|range| range.overlap_bound(bound))
         {
-            pending.push_task(
-                FtsInplaceTask::l0(file.id(), file.info().get_snap_version()),
-                file.file().size(),
-            );
+            pending.push_task(FtsInplaceTask::l0(file.id()), file.file().size());
         }
     }
     for file in levels.l1() {
         let (lower, upper) = (
-            InnerKey::from_inner_buf(file.info().get_smallest()),
-            InnerKey::from_inner_buf(file.info().get_biggest()),
+            InnerKey::from_inner_buf(file.props().get_smallest_key()),
+            InnerKey::from_inner_buf(file.props().get_biggest_key()),
         );
         let bound = DataBound::new(lower, upper, true);
         if del_prefixes.cover_range(lower, upper) {
@@ -665,10 +658,10 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
     }
     for files in levels.l2().values() {
         for file in files {
-            let info = file.info();
+            let props = file.props();
             let (lower, upper) = (
-                InnerKey::from_inner_buf(info.get_smallest()),
-                InnerKey::from_inner_buf(info.get_biggest()),
+                InnerKey::from_inner_buf(props.get_smallest_key()),
+                InnerKey::from_inner_buf(props.get_biggest_key()),
             );
             let bound = DataBound::new(lower, upper, true);
             if del_prefixes.cover_range(lower, upper) {
@@ -687,10 +680,7 @@ fn collect_fts_destroy_tasks(levels: &FtsLevels, del_prefixes: &DeletePrefixes) 
 fn collect_fts_truncate_tasks(levels: &FtsLevels) -> FtsPendingWork {
     let mut pending = FtsPendingWork::default();
     for file in levels.l0() {
-        pending.push_task(
-            FtsInplaceTask::l0(file.id(), file.info().get_snap_version()),
-            file.file().size(),
-        );
+        pending.push_task(FtsInplaceTask::l0(file.id()), file.file().size());
     }
     for file in levels.l1() {
         pending.push_task(FtsInplaceTask::l1(file.id()), file.file().size());
@@ -3750,9 +3740,9 @@ async fn compact_fts_inplace(
         .await?;
         for file in files {
             let file_id = file.id();
-            let dedicated = EDedicatedFile::new_with_info(file, HBlockCache::None, ()).map_err(
-                |e| -> Error { box_err!("Failed to open FTS dedicated file {}: {}", file_id, e) },
-            )?;
+            let dedicated = EDedicatedFile::new(file, HBlockCache::None).map_err(|e| -> Error {
+                box_err!("Failed to open FTS dedicated file {}: {}", file_id, e)
+            })?;
             dedicated_files.insert(file_id, dedicated);
         }
     }
@@ -3766,7 +3756,7 @@ async fn compact_fts_inplace(
 
     for task in tasks {
         match task.kind {
-            FtsFileKind::L0 { snap_version } => {
+            FtsFileKind::L0 => {
                 let file = packed_files.get(&task.id).ok_or_else(|| -> Error {
                     box_err!("missing packed file {} for FTS compaction", task.id)
                 })?;
@@ -3785,11 +3775,8 @@ async fn compact_fts_inplace(
                             .create(new_id, data, packed_dfs_opts)
                             .await
                             .map_err(Error::DfsError)?;
-                        update.mut_l0_add_files().push(packed_summary_to_l0_info(
-                            new_id,
-                            summary,
-                            snap_version,
-                        ));
+                        let info = PackedFile::info(new_id, summary.meta_offset, summary.props);
+                        update.mut_l0_add_files().push(info);
                         update.mut_l0_remove_files().push(task.id);
                     }
                 }
@@ -3813,9 +3800,8 @@ async fn compact_fts_inplace(
                             .create(new_id, data, packed_dfs_opts)
                             .await
                             .map_err(Error::DfsError)?;
-                        update
-                            .mut_l1_add_files()
-                            .push(packed_summary_to_l1_info(new_id, summary));
+                        let info = PackedFile::info(new_id, summary.meta_offset, summary.props);
+                        update.mut_l1_add_files().push(info);
                         update.mut_l1_remove_files().push(task.id);
                     }
                 }
@@ -3839,9 +3825,8 @@ async fn compact_fts_inplace(
                             .create(new_id, data, dedicated_dfs_opts)
                             .await
                             .map_err(Error::DfsError)?;
-                        update
-                            .mut_l2_add_files()
-                            .push(dedicated_summary_to_l2_info(new_id, summary));
+                        let info = DedicatedFile::info(new_id, summary.meta_offset, summary.props);
+                        update.mut_l2_add_files().push(info);
                         update.mut_l2_remove_files().push(task.id);
                     }
                 }
@@ -6392,6 +6377,7 @@ async fn fts_create_l0_update(
         schema_file,
         index_pairs: &req.fts_indexes,
         encryption_key: ctx.encryption_key.clone(),
+        snap_version: req.snap_version,
     };
 
     let convert_result = columnar_l0_to_fts_l0(conversion_opts)
@@ -6418,12 +6404,9 @@ async fn fts_create_l0_update(
 
     fs.create(file_id, fts_data, dfs_opts).await?;
 
-    // Create FtsL0Info for the new FTS file
-    ret.mut_l0_add_files().push(packed_summary_to_l0_info(
-        file_id,
-        summary,
-        req.snap_version,
-    ));
+    // Create FtsPackedFileInfo for the new FTS file
+    let info = PackedFile::info(file_id, summary.meta_offset, summary.props);
+    ret.mut_l0_add_files().push(info);
 
     ret.set_set_snap_version(req.snap_version);
 
@@ -6481,6 +6464,7 @@ async fn fts_add_index_update(
         schema_file,
         index_pairs: &req.fts_indexes_to_add,
         encryption_key: ctx.encryption_key.clone(),
+        snap_version: req.current_snap_version,
     };
 
     let convert_result = columnar_l0_to_fts_l0(conversion_opts)
@@ -6516,13 +6500,9 @@ async fn fts_add_index_update(
 
     fs.create(file_id, fts_data, dfs_opts).await?;
 
-    // Create FtsL0Info for the new FTS file
-    // Use current_snap_version since this is historical data
-    ret.mut_l0_add_files().push(packed_summary_to_l0_info(
-        file_id,
-        summary,
-        req.current_snap_version,
-    ));
+    // Create FtsPackedFileInfo for the new FTS file
+    let info = PackedFile::info(file_id, summary.meta_offset, summary.props);
+    ret.mut_l0_add_files().push(info);
 
     info!(
         "FTS add index result: created file {} for {} new indexes",
@@ -6569,10 +6549,7 @@ async fn fts_l0_compact(
 
     let mut packed_files = Vec::with_capacity(files.len());
     for file in files {
-        // Important: We load a PackedFile without any additional info, to be compatible
-        // with merge_fts_l0_l1 function. Actually additional info is only a memory
-        // data so it doesn't matter.
-        let packed = PackedFile::new_with_info(file, ())
+        let packed = PackedFile::new(file)
             .map_err(|e| -> Error { box_err!("Failed to open FTS packed file: {}", e) })?;
         packed_files.push(packed);
     }
@@ -6612,8 +6589,8 @@ async fn fts_l0_compact(
 
         ctx.dfs.create(file_id, f.data.clone(), dfs_opts).await?;
 
-        ret.mut_l1_add_files()
-            .push(packed_summary_to_l1_info(file_id, f.summary));
+        let info = PackedFile::info(file_id, f.summary.meta_offset, f.summary.props);
+        ret.mut_l1_add_files().push(info);
     }
 
     for f in merge_outputs.l2_files.into_iter() {
@@ -6622,8 +6599,8 @@ async fn fts_l0_compact(
             .create(file_id, f.data.clone(), dfs_opts_ded)
             .await?;
 
-        ret.mut_l2_add_files()
-            .push(dedicated_summary_to_l2_info(file_id, f.summary));
+        let info = DedicatedFile::info(file_id, f.summary.meta_offset, f.summary.props);
+        ret.mut_l2_add_files().push(info);
     }
 
     Ok(ret)
@@ -6656,7 +6633,7 @@ async fn fts_l2_compact(
 
     let mut dedicated_files = Vec::with_capacity(files.len());
     for file in files {
-        let dedicated = EDedicatedFile::new_with_info(file, HBlockCache::None, ())
+        let dedicated = EDedicatedFile::new(file, HBlockCache::None)
             .map_err(|e| -> Error { box_err!("Failed to open dedicated file: {}", e) })?;
         dedicated_files.push(dedicated);
     }
@@ -6694,8 +6671,8 @@ async fn fts_l2_compact(
         ));
     }
 
-    ret.mut_l2_add_files()
-        .push(dedicated_summary_to_l2_info(file_id, summary));
+    let info = DedicatedFile::info(file_id, summary.meta_offset, summary.props);
+    ret.mut_l2_add_files().push(info);
 
     Ok(ret)
 }

@@ -34,6 +34,9 @@ pub struct ColumnarToFtsL0Opts<'a> {
 
     /// Encryption key (if any)
     pub encryption_key: Option<EncryptionKey>,
+
+    /// The snap version associated with the resulting packed file.
+    pub snap_version: u64,
 }
 
 /// Converts Columnar L0 files to FTS L0 file based on the FullTextIndex
@@ -180,7 +183,7 @@ pub async fn columnar_l0_to_fts_l0(
 
     // Finish building the FTS L0 file
     let summary = builder
-        .finish()
+        .finish(opts.snap_version)
         .context("Failed to finish building FTS L0 file")?;
 
     // The builder is fine to build empty files but we should never inject those

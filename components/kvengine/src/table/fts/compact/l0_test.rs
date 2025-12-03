@@ -75,6 +75,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 1)], // Specify the explicit index_id from fts_index definition
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -191,6 +192,7 @@ async fn test_edge_cases() -> Result<()> {
         schema_file: schema_file.clone(),
         index_pairs: &[], // Empty index pairs list
         encryption_key: None,
+        snap_version: 0,
     };
     let file_data_empty = columnar_l0_to_fts_l0(opts_empty).await?;
     assert!(
@@ -204,6 +206,7 @@ async fn test_edge_cases() -> Result<()> {
         schema_file,
         index_pairs: &[(999, 1)], // Non-existent table ID
         encryption_key: None,
+        snap_version: 0,
     };
     let file_data_nonexistent = columnar_l0_to_fts_l0(opts_nonexistent).await?;
     assert!(
@@ -251,6 +254,7 @@ async fn test_multiple_columnar_tables() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id_1, 1), (table_id_2, 2)], // Specify both (table, index) pairs
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -350,6 +354,7 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 1), (table_id, 3)], // Specify both index IDs for the same table
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -457,6 +462,7 @@ async fn test_multiple_columnar_files() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 1)], // Specify the explicit index_id
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -620,6 +626,7 @@ async fn test_index_id_filtering() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 2)], // Only index_id=2, NOT 1 or 3
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;

@@ -2,97 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use kvenginepb::{FtsL0Info, FtsL1Info, FtsL2Info};
-
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
-use crate::table::{BoundedDataSet, DataBound, InnerKey};
-
-/// The in-memory representation of a single FTS L0 file.
-/// It is a light wrapper over PackedFile with some additional L0 metadata which
-/// is not recorded in the file.
-#[derive(Clone, Debug)]
-pub struct L0File(PackedFile<FtsL0Info>);
-
-impl L0File {
-    /// Create a new L0 file wrapper from a PackedFile
-    pub fn new(packed_file: PackedFile<FtsL0Info>) -> Self {
-        Self(packed_file)
-    }
-}
-
-impl std::ops::Deref for L0File {
-    type Target = PackedFile<FtsL0Info>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl BoundedDataSet for L0File {
-    fn data_bound(&self) -> DataBound<'_> {
-        DataBound::new(
-            InnerKey::from_inner_buf(self.info().get_smallest()),
-            InnerKey::from_inner_buf(self.info().get_biggest()),
-            true,
-        )
-    }
-}
-
-/// The in-memory representation of a single FTS L1 packed file.
-#[derive(Clone, Debug)]
-pub struct L1File(PackedFile<FtsL1Info>);
-
-impl L1File {
-    pub fn new(packed_file: PackedFile<FtsL1Info>) -> Self {
-        Self(packed_file)
-    }
-}
-
-impl std::ops::Deref for L1File {
-    type Target = PackedFile<FtsL1Info>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl BoundedDataSet for L1File {
-    fn data_bound(&self) -> DataBound<'_> {
-        DataBound::new(
-            InnerKey::from_inner_buf(self.info().get_smallest()),
-            InnerKey::from_inner_buf(self.info().get_biggest()),
-            true,
-        )
-    }
-}
-
-/// The in-memory representation of a single FTS L2 dedicated file.
-#[derive(Clone, Debug)]
-pub struct L2File(EDedicatedFile<FtsL2Info>);
-
-impl L2File {
-    pub fn new(file: EDedicatedFile<FtsL2Info>) -> Self {
-        Self(file)
-    }
-}
-
-impl std::ops::Deref for L2File {
-    type Target = EDedicatedFile<FtsL2Info>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl BoundedDataSet for L2File {
-    fn data_bound(&self) -> DataBound<'_> {
-        DataBound::new(
-            InnerKey::from_inner_buf(self.info().get_smallest()),
-            InnerKey::from_inner_buf(self.info().get_biggest()),
-            true,
-        )
-    }
-}
 
 /// Management structure for FTS files across all levels
 #[derive(Clone, Default)]
@@ -104,9 +14,9 @@ pub struct FtsLevels {
     /// incremental processing. This is a watermark and never moves backwards.
     pub l0_snap_version: u64,
 
-    l0: Vec<L0File>,                    // Order by snap_version ascending
-    l1: Vec<L1File>,                    // Order by smallest_lp_key ascending
-    l2: BTreeMap<Vec<u8>, Vec<L2File>>, // Grouped by LP key
+    l0: Vec<PackedFile>,                        // Order by snap_version ascending
+    l1: Vec<PackedFile>,                        // Order by smallest_lp_key ascending
+    l2: BTreeMap<Vec<u8>, Vec<EDedicatedFile>>, // Grouped by LP key
 }
 
 impl std::fmt::Debug for FtsLevels {
@@ -118,7 +28,7 @@ impl std::fmt::Debug for FtsLevels {
                 let mut list = f.debug_list();
                 for file in &self.l0 {
                     list.entry_with(|f| {
-                        write!(f, "{} @{}", file.id(), file.info().get_snap_version())
+                        write!(f, "{} @{}", file.id(), file.props().get_snap_version())
                     });
                 }
                 list.finish()
@@ -156,12 +66,12 @@ impl FtsLevels {
     /// Use this function to modify the L0 files.
     /// After modification, snap_version will be updated accordingly
     /// (advance only).
-    pub fn mut_l0(&mut self, f: impl FnOnce(&mut Vec<L0File>)) {
+    pub fn mut_l0(&mut self, f: impl FnOnce(&mut Vec<PackedFile>)) {
         f(&mut self.l0);
         self.l0.sort_by(|a, b| {
-            a.info()
+            a.props()
                 .get_snap_version()
-                .cmp(&b.info().get_snap_version())
+                .cmp(&b.props().get_snap_version())
         });
 
         // We only advance l0_snap_version and never move it backwards, because
@@ -169,7 +79,7 @@ impl FtsLevels {
         // already been indexed should not be indexed again.
         // When new L0 files are added, l0_snap_version will be advanced.
         // When L0 files are removed, l0_snap_version remains unchanged.
-        if let Some(new_version) = self.l0.last().map(|file| file.info().get_snap_version()) {
+        if let Some(new_version) = self.l0.last().map(|file| file.props().get_snap_version()) {
             if new_version > self.l0_snap_version {
                 self.l0_snap_version = new_version;
             }
@@ -177,7 +87,7 @@ impl FtsLevels {
     }
 
     /// Use this function to modify the L1 files.
-    pub fn mut_l1(&mut self, f: impl FnOnce(&mut Vec<L1File>)) {
+    pub fn mut_l1(&mut self, f: impl FnOnce(&mut Vec<PackedFile>)) {
         f(&mut self.l1);
         // Sort by smallest_lp_key first, then by smallest_key when lp_key is the same
         self.l1.sort_by(|a, b| {
@@ -222,45 +132,49 @@ impl FtsLevels {
         }
     }
 
-    pub fn l0(&self) -> &[L0File] {
+    pub fn l0(&self) -> &[PackedFile] {
         &self.l0
     }
 
-    pub fn l1(&self) -> &[L1File] {
+    pub fn l1(&self) -> &[PackedFile] {
         &self.l1
     }
 
-    pub fn l2(&self) -> &BTreeMap<Vec<u8>, Vec<L2File>> {
+    pub fn l2(&self) -> &BTreeMap<Vec<u8>, Vec<EDedicatedFile>> {
         &self.l2
     }
 
-    /// Inserts a new L2 file into the levels structure.
-    pub fn insert_l2_file(&mut self, file: L2File) {
-        let lp_key = file.props().get_lp_key().to_vec();
-        let files = self.l2.entry(lp_key).or_default();
-        files.push(file);
-        files.sort_by_key(|f| f.id()); // FIXME: Improve performance
+    /// Inserts multiple new L2 files into the levels structure.
+    pub fn insert_l2_files(&mut self, files: impl IntoIterator<Item = EDedicatedFile>) {
+        let mut touched_lps = HashSet::new();
+        for file in files.into_iter() {
+            let lp_key = file.props().get_lp_key();
+            touched_lps.insert(lp_key.to_vec());
+            let files_in_lp = self.l2.entry(lp_key.to_vec()).or_default();
+            files_in_lp.push(file);
+        }
+        for lp_key in touched_lps {
+            self.l2.get_mut(&lp_key).unwrap().sort_by_key(|f| f.id());
+        }
     }
 
-    pub fn remove_l2_file(&mut self, file_id: u64) -> bool {
-        // FIXME: Simplify
-        let mut empty_key: Option<Vec<u8>> = None;
-        let mut removed = false;
-        for (lp_key, files) in self.l2.iter_mut() {
-            let len_before = files.len();
-            files.retain(|file| file.id() != file_id);
-            if files.len() != len_before {
-                removed = true;
-                if files.is_empty() {
-                    empty_key = Some(lp_key.clone());
-                }
-                break;
-            }
+    /// Inserts a new L2 file into the levels structure.
+    pub fn insert_l2_file(&mut self, file: EDedicatedFile) {
+        self.insert_l2_files(std::iter::once(file));
+    }
+
+    /// Removes multiple L2 files from the levels structure.
+    pub fn remove_l2_files(&mut self, file_ids: impl IntoIterator<Item = u64>) {
+        let id_set = file_ids.into_iter().collect::<HashSet<u64>>();
+        for files in self.l2.values_mut() {
+            files.retain(|file| !id_set.contains(&file.id()));
         }
-        if let Some(key) = empty_key {
-            self.l2.remove(&key);
-        }
-        removed
+        self.l2.retain(|_, files| !files.is_empty());
+    }
+
+    /// Removes a specific L2 file from the levels structure.
+    pub fn remove_l2_file(&mut self, file_id: u64) {
+        self.remove_l2_files(std::iter::once(file_id));
     }
 
     /// Check if a specific index is tracked.
@@ -367,7 +281,7 @@ impl FtsLevels {
     }
 }
 
-fn should_remove_l1(file: &L1File, tracked: &HashSet<(i64, i64)>) -> bool {
+fn should_remove_l1(file: &PackedFile, tracked: &HashSet<(i64, i64)>) -> bool {
     let props = file.props();
     debug_assert!(
         props.has_smallest_table_index() && props.has_largest_table_index(),

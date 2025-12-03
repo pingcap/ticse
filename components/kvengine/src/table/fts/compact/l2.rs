@@ -39,7 +39,7 @@ async fn advance_iter_to_doc<I: OrderedPkIterator>(
 }
 
 async fn merge_fts_l2_files_<Pk: PkType>(
-    files: &[&DedicatedFile<(), Pk>],
+    files: &[&DedicatedFile<Pk>],
     lp_n_docs: &[u32],
     tantivy_indexes: &[tantivy::Index],
     safe_ts: u64,
@@ -99,7 +99,7 @@ async fn merge_fts_l2_files_<Pk: PkType>(
 
 /// Merge multiple L2 dedicated files of the same logical partition.
 pub async fn merge_fts_l2_files(
-    files: &[EDedicatedFile<()>],
+    files: &[EDedicatedFile],
     safe_ts: u64,
     builder_opt: DedicatedFileBuilderOptions,
 ) -> Result<Option<super::L2FileOutput>> {
@@ -149,7 +149,7 @@ pub async fn merge_fts_l2_files(
         .await?;
 
     if props0.get_is_int_handle() {
-        let files: Vec<&DedicatedFile<(), IntPk>> = files
+        let files: Vec<&DedicatedFile<IntPk>> = files
             .iter()
             .map(|file| file.as_int())
             .collect::<Result<_>>()?;
@@ -165,7 +165,7 @@ pub async fn merge_fts_l2_files(
         )
         .await
     } else {
-        let files: Vec<&DedicatedFile<(), CommonPk>> = files
+        let files: Vec<&DedicatedFile<CommonPk>> = files
             .iter()
             .map(|file| file.as_common())
             .collect::<Result<_>>()?;

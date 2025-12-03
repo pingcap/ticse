@@ -525,6 +525,7 @@ pub struct PackedFilePropBlock {
     pub pk_live_unique: u64,
     pub smallest_table_index: ::protobuf::SingularPtrField<TableIndexId>,
     pub largest_table_index: ::protobuf::SingularPtrField<TableIndexId>,
+    pub snap_version: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -810,6 +811,21 @@ impl PackedFilePropBlock {
     pub fn take_largest_table_index(&mut self) -> TableIndexId {
         self.largest_table_index.take().unwrap_or_else(|| TableIndexId::new())
     }
+
+    // uint64 snap_version = 13;
+
+
+    pub fn get_snap_version(&self) -> u64 {
+        self.snap_version
+    }
+    pub fn clear_snap_version(&mut self) {
+        self.snap_version = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_snap_version(&mut self, v: u64) {
+        self.snap_version = v;
+    }
 }
 
 impl ::protobuf::Message for PackedFilePropBlock {
@@ -887,6 +903,13 @@ impl ::protobuf::Message for PackedFilePropBlock {
                 12 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.largest_table_index)?;
                 },
+                13 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.snap_version = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -937,6 +960,9 @@ impl ::protobuf::Message for PackedFilePropBlock {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
+        if self.snap_version != 0 {
+            my_size += ::protobuf::rt::value_size(13, self.snap_version, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -982,6 +1008,9 @@ impl ::protobuf::Message for PackedFilePropBlock {
             os.write_tag(12, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
+        }
+        if self.snap_version != 0 {
+            os.write_uint64(13, self.snap_version)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1085,6 +1114,11 @@ impl ::protobuf::Message for PackedFilePropBlock {
                     |m: &PackedFilePropBlock| { &m.largest_table_index },
                     |m: &mut PackedFilePropBlock| { &mut m.largest_table_index },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "snap_version",
+                    |m: &PackedFilePropBlock| { &m.snap_version },
+                    |m: &mut PackedFilePropBlock| { &mut m.snap_version },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedFilePropBlock>(
                     "PackedFilePropBlock",
                     fields,
@@ -1119,6 +1153,7 @@ impl ::protobuf::Clear for PackedFilePropBlock {
         self.pk_live_unique = 0;
         self.smallest_table_index.clear();
         self.largest_table_index.clear();
+        self.snap_version = 0;
         self.unknown_fields.clear();
     }
 }
@@ -1140,6 +1175,7 @@ impl ::protobuf::PbPrint for PackedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", buf);
         ::protobuf::PbPrint::fmt(&self.smallest_table_index, "smallest_table_index", buf);
         ::protobuf::PbPrint::fmt(&self.largest_table_index, "largest_table_index", buf);
+        ::protobuf::PbPrint::fmt(&self.snap_version, "snap_version", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1162,6 +1198,7 @@ impl ::std::fmt::Debug for PackedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest_table_index, "smallest_table_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.largest_table_index, "largest_table_index", &mut s);
+        ::protobuf::PbPrint::fmt(&self.snap_version, "snap_version", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3429,7 +3466,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     x_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\
     \x12\x15\n\x0bparser_type\x18\n\x20\x01(\tB\0:\0\"W\n\x14PackedFileIndex\
     Block\x12\x1f\n\x15data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\
-    \n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\xfb\x02\n\x13PackedF\
+    \n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\x93\x03\n\x13PackedF\
     ilePropBlock\x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\
     \x18\n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\
     \x18\x03\x20\x01(\rB\0\x12\x1b\n\x11total_index_bytes\x18\x04\x20\x01(\r\
@@ -3439,34 +3476,34 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     k_total\x18\t\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\
     \x04B\0\x126\n\x14smallest_table_index\x18\x0b\x20\x01(\x0b2\x16.enginep\
     b.TableIndexIdB\0\x125\n\x13largest_table_index\x18\x0c\x20\x01(\x0b2\
-    \x16.enginepb.TableIndexIdB\0:\0\"\x9e\x01\n\x11PackedFileLpProps\x12\
-    \x0e\n\x04n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\
-    \x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\
-    \x08index_id\x18\x04\x20\x01(\x03B\0\x126\n\x0etantivy_layout\x18\x05\
-    \x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0:\0\"8\n\x0cTableIndexI\
-    d\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\
-    \x18\x02\x20\x01(\x03B\0:\0\"0\n\nOffsetSize\x12\x10\n\x06offset\x18\x01\
-    \x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\xcd\x02\
-    \n\x12TantivyIndexLayout\x12$\n\x04meta\x18\x01\x20\x01(\x0b2\x14.engine\
-    pb.OffsetSizeB\0\x12'\n\x07managed\x18\x02\x20\x01(\x0b2\x14.enginepb.Of\
-    fsetSizeB\0\x12$\n\x04term\x18\x03\x20\x01(\x0b2\x14.enginepb.OffsetSize\
-    B\0\x12#\n\x03idx\x18\x04\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\
-    \n\x03pos\x18\x05\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12%\n\x05sto\
-    re\x18\x06\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04fast\x18\
-    \x07\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12)\n\tfieldnorm\x18\x08\
-    \x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0:\0\"\xa8\x01\n\rDedFileIBlock\
-    \x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblo\
-    ck_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\n\x12hblock_start_docid\x18\
-    \x03\x20\x03(\rB\0\x12#\n\x19hblock_handle_rank_stride\x18\x04\x20\x01(\
-    \rB\0\x12\x1c\n\x12hblock_handle_rank\x18\x05\x20\x03(\rB\0:\0\"\xfc\x01\
-    \n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\
-    \x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\
-    \x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x12\
-    \x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\
-    \x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\x0cB\0\
-    \x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etantivy_layo\
-    ut\x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0:\0B\0b\x06pr\
-    oto3\
+    \x16.enginepb.TableIndexIdB\0\x12\x16\n\x0csnap_version\x18\r\x20\x01(\
+    \x04B\0:\0\"\x9e\x01\n\x11PackedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\
+    \x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\
+    \n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\
+    \x01(\x03B\0\x126\n\x0etantivy_layout\x18\x05\x20\x01(\x0b2\x1c.enginepb\
+    .TantivyIndexLayoutB\0:\0\"8\n\x0cTableIndexId\x12\x12\n\x08table_id\x18\
+    \x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0:\0\"0\
+    \n\nOffsetSize\x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04\
+    size\x18\x02\x20\x01(\x04B\0:\0\"\xcd\x02\n\x12TantivyIndexLayout\x12$\n\
+    \x04meta\x18\x01\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12'\n\x07mana\
+    ged\x18\x02\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04term\x18\
+    \x03\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03idx\x18\x04\x20\
+    \x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03pos\x18\x05\x20\x01(\x0b\
+    2\x14.enginepb.OffsetSizeB\0\x12%\n\x05store\x18\x06\x20\x01(\x0b2\x14.e\
+    nginepb.OffsetSizeB\0\x12$\n\x04fast\x18\x07\x20\x01(\x0b2\x14.enginepb.\
+    OffsetSizeB\0\x12)\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x14.enginepb.Offse\
+    tSizeB\0:\0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\
+    \x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\
+    \x12\x1c\n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_\
+    handle_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\
+    \x18\x05\x20\x03(\rB\0:\0\"\xfc\x01\n\x10DedFilePropBlock\x12\x10\n\x06l\
+    p_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\
+    \x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index\
+    _id\x18\x04\x20\x01(\x03B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\
+    \x12\x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmalle\
+    st_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\
+    \x0cB\0\x126\n\x0etantivy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb.Tant\
+    ivyIndexLayoutB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
