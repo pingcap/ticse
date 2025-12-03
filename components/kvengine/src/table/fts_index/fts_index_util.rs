@@ -1,15 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use core::cmp::Ordering;
-use std::{convert::TryFrom, sync::Arc};
+use std::{convert::TryFrom, sync::Arc, thread};
 
 use bytes::{Buf, Bytes};
 use clara_fts::{IndexReader, Query, ScoredResult};
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::{channel::oneshot, stream::FuturesUnordered, StreamExt};
 use kvenginepb::FtsL2Info;
 use ordered_float::OrderedFloat;
 use tipb::FtsQueryInfo;
-use tokio::task;
 
 use super::fts_index::FtsItem;
 use crate::table::{
@@ -286,18 +285,22 @@ async fn search_partition(
     reader: Arc<IndexReader>,
     query_info: Arc<FtsQueryInfo>,
 ) -> Result<Vec<ScoredResult>> {
-    let scored = task::spawn_blocking(move || {
-        let query = Query::new((*query_info).clone()).map_err(|e| Error::Other(e.to_string()))?;
-        let mut scored = Vec::new();
-        reader
-            .search(&query, &mut scored)
-            .map_err(|e| Error::Other(e.to_string()))?;
-        Ok::<_, Error>(scored)
-    })
-    .await
-    .map_err(|e| Error::Other(format!("spawn_blocking panicked: {e}")))??;
+    let (tx, rx) = oneshot::channel();
+    thread::spawn(move || {
+        let result = (|| -> Result<Vec<ScoredResult>> {
+            let query =
+                Query::new((*query_info).clone()).map_err(|e| Error::Other(e.to_string()))?;
+            let mut scored = Vec::new();
+            reader
+                .search(&query, &mut scored)
+                .map_err(|e| Error::Other(e.to_string()))?;
+            Ok(scored)
+        })();
+        let _ = tx.send(result);
+    });
 
-    Ok(scored)
+    rx.await
+        .map_err(|_| Error::Other("search thread exited unexpectedly".to_string()))?
 }
 
 async fn extract_items_from_partition(
