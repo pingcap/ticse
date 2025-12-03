@@ -1579,6 +1579,18 @@ impl Shard {
 
     fn get_fts_l0_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         let levels = &data.fts_levels;
+
+        // Check if there has any l1 files with same lp_key overlap due to region merge.
+        // If there are, we need to compact L0 and L1 files together to make sure there
+        // are no overlapping lp_key in l1 files.
+        let has_overlapping_l1_files = levels
+            .l1()
+            .windows(2)
+            .any(|w| w[0].props().get_largest_lp_key() >= w[1].props().get_smallest_lp_key());
+        if has_overlapping_l1_files {
+            return Some(CompactionPriority::FtsCompactL0);
+        }
+
         if levels.l0().is_empty() {
             return None;
         }
