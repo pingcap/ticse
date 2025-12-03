@@ -1,0 +1,181 @@
+// Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+
+// # Split and Merge Fixups
+//
+// Splits and merges are performed as a series of atomic steps that
+// incrementally mutate the index, while still leaving it in a well-defined
+// state that supports searches, inserts, and deletes. Crucially, the
+// incremental operations avoid transactions that can contend with foreground
+// operations, preferring to instead temporarily duplicate data so that
+// foreground operations are not blocked. Each step is designed to be idempotent
+// so that it is safe for multiple workers to concurrently attempt the same
+// step - only one will win the race, and the others will no-op (or duplicate
+// data in harmless ways).
+//
+// # Idempotency
+//
+// Idempotency is made possible by taking advantage of the ConditionalPut (CPut)
+// operation supported by the KV layer. CPut only writes a KV key if its current
+// value matches an expected value. Each partition has a metadata record that is
+// used as an expected value. Only if the metadata is in the expected state will
+// the fixup operation proceed; if it has changed, then some other agent must
+// have intervened. In addition, the fixup operations define state machines for
+// the partitions involved in the operation. Each state defines rules about
+// what's allowed by that partition, e.g. whether vectors can be added to the
+// partition.
+//
+// # Duplicates
+//
+// In order to avoid contending with foreground operations, fixup operations use
+// a variant of the read-copy-update (RCU) pattern that copies vectors to new
+// partitions in one step, and then deletes the vectors from the old partitions
+// in another step. Between steps, the vectors exist in both partitions, meaning
+// that searches can return duplicates. The search machinery expects this, and
+// contains de-duplication logic to handle it. Note that in rare cases where
+// vectors are rapidly copied across multiple partitions, it's possible for
+// duplicates to remain in the index for arbitrary amounts of time - this is an
+// acceptable trade-off for the benefit of greatly reduced contention.
+//
+// # Testing
+//
+// Testing a complex state machine is challenging. To make this easier, each
+// complex fixup operation supports "stepping". After each mutating step, the
+// operation will abort the fixup. This gives tests a chance to perform other
+// operations like searches, inserts, splits, or merges, that might interfere
+// with the aborted operation. After updating the index, the aborted operation
+// can be resumed and the test can validate it handles the interference as
+// expected.
+
+use std::{fmt::Display, sync::Arc};
+
+use rand::{SeedableRng, rngs::StdRng};
+use slog_global::error;
+use tokio::sync::watch::Receiver;
+
+use crate::{
+    fixup::processor::{FixupProcessor, FixupType},
+    index::Index,
+    partition::Partition,
+    partition_meta::PartitionKey,
+    store_error,
+};
+
+/// `FixupWorker` is a background worker that processes queued fixups.
+/// Multiple workers can run at a time in parallel.
+/// Once started, a worker continually processes fixups until its context is
+/// canceled.
+///
+/// NOTE: `FixupWorker` is *not* thread-safe.
+pub struct FixupWorker {
+    /// `fp` points back to the processor that spawned this worker.
+    pub(crate) fp: Arc<FixupProcessor>,
+    /// `index` points back to the vector index to which fixups are applied.
+    pub(crate) index: Arc<Index>,
+    pub(crate) rng: StdRng,
+
+    /// `single_step`, if true, causes split and merge fixups to abort after
+    /// each step in their execution. This is used for testing, in order to
+    /// deterministically interleave multiple fixups together in the same tree.
+    pub(crate) single_step: bool,
+}
+
+#[derive(Debug)]
+pub enum FixupError {
+    StoreError(store_error::Error),
+    Aborted(String),
+    NotImplemented,
+}
+
+impl Display for FixupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FixupError::StoreError(e) => write!(f, "store error during fixup: {}", e),
+            FixupError::Aborted(e) => write!(f, "fixup aborted: {}", e),
+            FixupError::NotImplemented => write!(f, "fixup not implemented"),
+        }
+    }
+}
+
+pub type FixupResult<T> = std::result::Result<T, FixupError>;
+
+/// Maps store-layer errors to fixup control-flow errors.
+pub fn map_store_error(err: store_error::Error) -> FixupError {
+    match err {
+        store_error::Error::ConditionFailed => {
+            FixupError::Aborted("partition metadata changed concurrently".to_string())
+        }
+        store_error::Error::PartitionNotFound => {
+            FixupError::Aborted("partition not found".to_string())
+        }
+        _ => FixupError::StoreError(err),
+    }
+}
+
+impl FixupWorker {
+    /// `new` returns a new worker for the given processor.
+    pub fn new(fp: Arc<FixupProcessor>) -> Self {
+        let index = fp.index.upgrade().expect("index should still be alive");
+        let rng = if fp.seed != 0 {
+            StdRng::seed_from_u64(fp.seed)
+        } else {
+            StdRng::from_entropy()
+        };
+        Self {
+            index,
+            fp,
+            rng,
+            single_step: false,
+        }
+    }
+
+    /// `start` continually processes queued fixups until a shutdown signal is
+    /// received.
+    pub async fn start(&mut self, mut close_rx: Receiver<()>) {
+        loop {
+            let next = tokio::select! {
+                next = self.fp.next_fixup() => {
+                    if let Some(next) = next {
+                        next
+                    } else {
+                        // Channel closed, so we're done.
+                        break;
+                    }
+                }
+                _ = close_rx.changed() => {
+                    // Shutdown signal received.
+                    break;
+                }
+            };
+
+            self.single_step = next.single_step;
+
+            let result = match next.typ {
+                FixupType::Split => {
+                    self.split_partition(next.parent_partition_key, next.partition_key)
+                        .await
+                }
+                FixupType::Merge => Err(FixupError::NotImplemented),
+            };
+
+            if let Err(e) = result {
+                // This is a background task, so just log error and continue.
+                // TODO: Create a backoff mechanism so that bugs don't cause rapid retries.
+                error!("{:?}", e);
+            }
+
+            // Delete already-processed fixup from its pending map, even if the fixup
+            // failed, in order to avoid looping over the same fixup.
+            self.fp.remove_fixup(next).await;
+        }
+    }
+
+    /// gets the partition with the given key.
+    pub async fn get_partition(&self, p_key: PartitionKey) -> FixupResult<Option<Partition>> {
+        let res = self.index.store.try_get_partition(p_key).await;
+        match res {
+            Ok(partition) => Ok(Some(partition)),
+            Err(store_error::Error::PartitionNotFound) => Ok(None),
+            Err(e) => Err(FixupError::StoreError(e)),
+        }
+    }
+}

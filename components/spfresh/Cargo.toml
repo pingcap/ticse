@@ -1,0 +1,31 @@
+[package]
+name = "spfresh"
+version = "0.0.1"
+authors = ["The TiKV Authors"]
+license = "Apache-2.0"
+edition = "2018"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+api_version = { workspace = true }
+async-channel = "1.4"
+async-trait = "0.1"
+bytemuck = "1.14.3"
+bytes = "1.1"
+dashmap = "5"
+num_cpus = "1"
+ordered-float = "5.0.0"
+rand = "0.8"
+simsimd = "6.2.3"
+slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
+slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+tidb_query_datatype = { workspace = true }
+tikv-client = { workspace = true }
+tikv_util = { workspace = true }
+tokio = { version = "1.5", features = ["full"] }
+tokio-util = "0.7.8"
+
+[dev-dependencies]
+gob = "0.1.0"
+serde = { version = "1.0", features = ["derive"] }

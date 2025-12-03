@@ -178,6 +178,7 @@ tokio-timer = { workspace = true }
 toml = "0.5"
 tracker = { workspace = true }
 txn_types = { workspace = true }
+spfresh = { workspace = true }
 url = "2"
 uuid = { version = "0.8.1", features = ["serde", "v4"] }
 walkdir = "2"
@@ -301,6 +302,7 @@ members = [
     "components/tipb_helper",
     "components/tracker",
     "components/txn_types",
+    "components/spfresh",
     "fuzz",
     "fuzz/fuzzer-afl",
     "fuzz/fuzzer-honggfuzz",
@@ -395,6 +397,7 @@ tikv_util = { path = "components/tikv_util" }
 tipb_helper = { path = "components/tipb_helper" }
 tracker = { path = "components/tracker" }
 txn_types = { path = "components/txn_types" }
+spfresh = { path = "components/spfresh" }
 # External libs
 grpcio = { version = "0.10.4", default-features = false, features = [
     "openssl-vendored",

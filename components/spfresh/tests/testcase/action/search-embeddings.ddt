@@ -1,0 +1,323 @@
+# ----------------------------------------------------------------------
+# Load 1000 512-dimension OpenAI embeddings and search them. Use small
+# partition size to ensure a deeper tree.
+# ----------------------------------------------------------------------
+new-index dataset=images-512d-10k.gob train-count=1000 min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 1000 vectors with 512 dimensions.
+
+# Search with small beam size.
+search max-results=1 use-dataset=5000 beam-size=1
+----
+vec25: 0.761
+11 leaf vectors, 30 vectors, 3 partitions
+
+# Search for additional results.
+search max-results=6 use-dataset=5000 beam-size=1
+----
+vec25: 0.761
+vec704: 0.7916
+vec457: 0.8084
+vec202: 0.8218
+vec199: 0.8304
+vec803: 0.8385
+11 leaf vectors, 30 vectors, 3 partitions
+
+# Use a larger beam size.
+search max-results=6 use-dataset=5000 beam-size=4
+----
+vec356: 0.5976
+vec117: 0.7576
+vec25: 0.761
+vec11: 0.777
+vec340: 0.7858
+vec704: 0.7916
+43 leaf vectors, 76 vectors, 7 partitions
+
+# Return top 25 results with large beam size.
+search max-results=25 use-dataset=5000 beam-size=16
+----
+vec771: 0.5624
+vec356: 0.5976
+vec640: 0.6525
+vec302: 0.6601
+vec329: 0.6871
+vec95: 0.7008
+vec249: 0.7268
+vec309: 0.7311
+vec633: 0.7513
+vec117: 0.7576
+vec25: 0.761
+vec872: 0.7707
+vec859: 0.7708
+vec240: 0.7723
+vec347: 0.7745
+vec11: 0.777
+vec340: 0.7858
+vec704: 0.7916
+vec848: 0.7958
+vec637: 0.8039
+vec410: 0.8062
+vec457: 0.8084
+vec590: 0.8131
+vec493: 0.8184
+vec525: 0.8184
+186 leaf vectors, 286 vectors, 25 partitions
+
+# Search for an "easy" result, where adaptive search inspects less partitions.
+recall topk=20 use-dataset=8601 beam-size=8
+----
+90.00% recall@20
+
+# Search for a "hard" result, where adaptive search inspects more partitions.
+recall topk=20 use-dataset=2717 beam-size=8
+----
+45.00% recall@20
+
+# Test recall at different beam sizes.
+recall topk=10 beam-size=2 samples=64
+----
+39.38% recall@10
+
+recall topk=10 beam-size=4 samples=64
+----
+55.78% recall@10
+
+recall topk=10 beam-size=8 samples=64
+----
+74.06% recall@10
+
+recall topk=10 beam-size=16 samples=64
+----
+88.59% recall@10
+
+recall topk=10 beam-size=32 samples=64
+----
+96.88% recall@10
+
+# ----------------------------------------------------------------------
+# Compare orderings of same dataset with different distance metrics.
+# ----------------------------------------------------------------------
+# L2Squared.
+new-index dataset=fashion-784d-1k.gob train-count=1000 distance-metric=L2Squared min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 1000 vectors with 784 dimensions.
+
+# Brute force the search to get perfect matches to compare against.
+search max-results=10 use-dataset=999 beam-size=256
+----
+vec999: 0
+vec409: 3008262
+vec984: 3107759
+vec968: 3186131
+vec161: 3206090
+vec130: 3392299
+vec610: 3558417
+vec152: 3574788
+vec611: 3682006
+vec420: 3781823
+1000 leaf vectors, 1104 vectors, 105 partitions
+
+# Now use lower beam size.
+search max-results=10 use-dataset=999 beam-size=8
+----
+vec999: 0
+vec409: 3008262
+vec984: 3107759
+vec968: 3186131
+vec161: 3206090
+vec130: 3392299
+vec610: 3558417
+vec152: 3574788
+vec611: 3682006
+vec420: 3781823
+74 leaf vectors, 126 vectors, 13 partitions
+
+# Cosine.
+new-index dataset=fashion-784d-1k.gob train-count=1000 distance-metric=Cosine min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 1000 vectors with 784 dimensions.
+
+# Brute force the search to get perfect matches to compare against.
+search max-results=10 use-dataset=999 beam-size=256
+----
+vec999: 0
+vec984: 0.0923
+vec968: 0.1013
+vec610: 0.1045
+vec811: 0.1123
+vec660: 0.1129
+vec409: 0.1185
+vec144: 0.1197
+vec476: 0.124
+vec109: 0.1273
+1000 leaf vectors, 1104 vectors, 105 partitions
+
+# Now use lower beam size.
+search max-results=10 use-dataset=999 beam-size=8
+----
+vec999: 0
+vec984: 0.0923
+vec968: 0.1013
+vec610: 0.1045
+vec811: 0.1123
+vec660: 0.1129
+vec409: 0.1185
+vec144: 0.1197
+vec476: 0.124
+vec109: 0.1273
+87 leaf vectors, 136 vectors, 13 partitions
+
+# InnerProduct.
+new-index dataset=fashion-784d-1k.gob train-count=1000 distance-metric=InnerProduct min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 1000 vectors with 784 dimensions.
+
+# Brute force the search to get perfect matches to compare against.
+# NOTE: With InnerProduct "distance", a vector can be "closer" to another vector
+# than it is to itself! This is why vector 999 is not the top result, as with
+# L2Squared and Cosine distances.
+search max-results=10 use-dataset=999 beam-size=256
+----
+vec773: -14979871
+vec7: -14608286
+vec109: -14526173
+vec289: -14343052
+vec811: -14265605
+vec216: -14251070
+vec312: -14063724
+vec197: -14040257
+vec476: -13816669
+vec311: -13589641
+1000 leaf vectors, 1111 vectors, 112 partitions
+
+# Now use lower beam size.
+search max-results=10 use-dataset=999 beam-size=8
+----
+vec811: -14265605
+vec476: -13816669
+vec660: -13573067
+vec984: -13534513
+vec610: -13491291
+vec461: -13344030
+vec968: -13060514
+vec999: -12779612
+vec446: -12720746
+vec458: -12629881
+61 leaf vectors, 114 vectors, 13 partitions
+
+# ----------------------------------------------------------------------
+# Load 950 1536-dimension image embeddings and search them using Cosine
+# distance.
+# ----------------------------------------------------------------------
+
+new-index dataset=dbpedia-1536d-1k.gob train-count=950 distance-metric=Cosine min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 950 vectors with 1536 dimensions.
+
+recall topk=10 beam-size=4 samples=50
+----
+63.80% recall@10
+
+recall topk=10 beam-size=8 samples=50
+----
+80.20% recall@10
+
+recall topk=10 beam-size=16 samples=50
+----
+93.00% recall@10
+
+recall topk=10 beam-size=32 samples=50
+----
+98.40% recall@10
+
+# ----------------------------------------------------------------------
+# Load 950 768-dimension image embeddings and search them using
+# InnerProduct distance.
+# ----------------------------------------------------------------------
+
+new-index dataset=laion-768d-1k.gob train-count=950 distance-metric=InnerProduct min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 950 vectors with 768 dimensions.
+
+recall topk=10 beam-size=4 samples=50
+----
+28.80% recall@10
+
+recall topk=10 beam-size=8 samples=50
+----
+40.20% recall@10
+
+recall topk=10 beam-size=16 samples=50
+----
+57.00% recall@10
+
+recall topk=10 beam-size=32 samples=50
+----
+71.60% recall@10
+
+# ----------------------------------------------------------------------
+# Load 1000 512-dimension image embeddings generated with a multi-modal
+# model and search them using text embeddings generated with the same
+# model. This will result in low accuracy due to the modality gap.
+# ----------------------------------------------------------------------
+
+new-index dataset=clip-512d-1050.gob train-count=1000 distance-metric=InnerProduct min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 1000 vectors with 512 dimensions.
+
+recall topk=10 beam-size=4 samples=50
+----
+14.20% recall@10
+
+recall topk=10 beam-size=8 samples=50
+----
+21.60% recall@10
+
+recall topk=10 beam-size=16 samples=50
+----
+35.00% recall@10
+
+recall topk=10 beam-size=32 samples=50
+----
+56.80% recall@10
+
+recall topk=10 beam-size=64 samples=50
+----
+83.00% recall@10
+
+# Accuracy tops out here because of quantization error due to an incomplete
+# RaBitQ error bounds implementation.
+recall topk=10 beam-size=128 samples=50
+----
+100.00% recall@10
+
+# Do not fetch extra results for reranking. Expect recall to drop significantly.
+recall topk=10 beam-size=32 samples=50 rerank-multiplier=0
+----
+57.00% recall@10
+
+# ----------------------------------------------------------------------
+# Search 950 100-dimension word embeddings generated by the GloVe model.
+# This model is older; it's challenging to get good search accuracies.
+# ----------------------------------------------------------------------
+
+new-index dataset=glove-100d-1k.gob train-count=950 distance-metric=Cosine min-partition-size=4 max-partition-size=16 beam-size=4
+----
+Created index with 950 vectors with 100 dimensions.
+
+recall topk=10 beam-size=4 samples=50
+----
+35.80% recall@10
+
+recall topk=10 beam-size=8 samples=50
+----
+55.80% recall@10
+
+recall topk=10 beam-size=16 samples=50
+----
+71.40% recall@10
+
+recall topk=10 beam-size=32 samples=50
+----
+86.00% recall@10
