@@ -222,7 +222,7 @@ impl FtsIndexReader {
     /// caller must ensure `init()` was run.
     pub fn get_items(&self) -> Result<&[FtsItem]> {
         self.items.as_deref().ok_or_else(|| {
-            Error::Other("FtsIndexReader 的 items 尚未初始化，请先调用 self.init()".into())
+            Error::Other("The items of FtsIndexReader have not been initialized yet. Please call self.init() first.".into())
         })
     }
 
