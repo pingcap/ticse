@@ -83,7 +83,6 @@ impl PeerInbox {
         if !ctx.apply_msgs.msgs.is_empty() {
             let msgs = mem::take(&mut ctx.apply_msgs.msgs);
             maybe_send_apply(
-                &mut peer_fsm,
                 &self.peer.pending_state,
                 &self.peer.applier,
                 apply_pool,
@@ -390,14 +389,7 @@ impl RaftWorker {
                 if !self.ctx.apply_msgs.msgs.is_empty() {
                     let peer = self.ctx.get_peer(apply_region);
                     let msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
-                    let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-                    maybe_send_apply(
-                        &mut peer_fsm,
-                        &peer.pending_state,
-                        &peer.applier,
-                        &self.apply_pool,
-                        msgs,
-                    );
+                    maybe_send_apply(&peer.pending_state, &peer.applier, &self.apply_pool, msgs);
                 }
             }
         }
@@ -543,7 +535,6 @@ impl RaftWorker {
 }
 
 fn maybe_send_apply(
-    peer_fsm: &mut PeerFsm,
     pending_state: &Arc<Mutex<ApplyTaskState>>,
     applier: &Arc<Mutex<Applier>>,
     apply_pool: &FuturePool,
@@ -552,7 +543,6 @@ fn maybe_send_apply(
     if msgs.is_empty() {
         return;
     }
-    peer_fsm.may_change_apply_worker();
     let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
 
     let apply_task = ApplyTask {
@@ -877,7 +867,7 @@ impl std::future::Future for ApplyFuture {
         });
         loop {
             let mut batch = {
-                let mut pending_state = this.pending_state.lock().unwrap();
+                let mut pending_state = this.apply_task_state.lock().unwrap();
                 assert_eq!(pending_state.is_running, true);
                 match pending_state.pending_msgs.pop_front() {
                     Some(t) => t,
