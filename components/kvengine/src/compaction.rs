@@ -773,7 +773,6 @@ pub struct FtsCompactL2Update {
 /// to any tracked FTS index.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FtsCleanupUpdate {
-    clear_all: bool, // If true, all tracked FTS indexes and files will be cleared.
     l1_file_ids: Vec<u64>,
     l2_file_ids: Vec<u64>,
 }
@@ -2547,7 +2546,6 @@ impl Engine {
         }
         req.input_size = input_size;
         let plan = FtsCleanupUpdate {
-            clear_all: false,
             l1_file_ids,
             l2_file_ids,
         };
