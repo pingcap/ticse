@@ -574,7 +574,7 @@ fn maybe_send_apply(
     if need_spawn {
         let apply_fut = ApplyFuture {
             applier: applier.clone(),
-            pending_state: pending_state.clone(),
+            apply_task_state: pending_state.clone(),
         };
 
         // this call can never fail as the thread poll use
@@ -855,8 +855,7 @@ thread_local! {
 #[pin_project]
 pub(crate) struct ApplyFuture {
     pub(crate) applier: Arc<Mutex<Applier>>,
-
-    pending_state: Arc<Mutex<ApplyTaskState>>,
+    apply_task_state: Arc<Mutex<ApplyTaskState>>,
 }
 
 impl std::future::Future for ApplyFuture {
