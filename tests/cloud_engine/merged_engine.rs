@@ -137,8 +137,17 @@ fn test_merged_engine_once() {
             let truncated_index = merged_raft.get_truncated_index(region_id).unwrap();
             if progress.truncated_index() != truncated_index {
                 if let Some(cs) = load_raft_engine_meta(&merged_raft, region_id) {
-                    // When the shard is not initial flushed, the truncated index is not updated.
-                    assert!(cs.has_parent());
+                    // When the shard has parent/dependents, raft logs are not truncated to
+                    // `progress.truncated_index`.
+                    let has_dependents = merged_raft.has_dependents(region_id);
+                    assert!(
+                        cs.has_parent() || has_dependents,
+                        "truncated index mismatch: cs: {:?}, has_dependents {}, progress: {:?}, truncated_index: {}",
+                        cs,
+                        has_dependents,
+                        progress,
+                        truncated_index
+                    );
                 }
             }
         }
