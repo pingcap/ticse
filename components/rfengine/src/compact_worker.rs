@@ -553,10 +553,11 @@ impl CompactWorker {
                 .and_modify(|k| k.append(&mut files))
                 .or_insert_with(|| files);
         }
+        let delayed_to_epoch_id = manifest.get_epoch_id() + manifest.get_delayed_epoches();
         let object_key = if is_snapshot {
-            snapshot_rlog_key(store_id, manifest.get_epoch_id())
+            snapshot_rlog_key(store_id, delayed_to_epoch_id)
         } else {
-            store_raft_log_file_key(store_id, manifest.get_epoch_id())
+            store_raft_log_file_key(store_id, delayed_to_epoch_id)
         };
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
         let mut object = BytesMut::with_capacity(raft_log_size + 10 * 1024 * 1024);
@@ -1149,7 +1150,8 @@ mod tests {
         let (key, object) = worker
             .backup_raft_log_files(&cs, &mut store_meta, false)
             .unwrap();
-        let raft_file_key = store_raft_log_file_key(engine_id, epoch);
+        let delayed_to_epoch = get_delayed_to_epoch_id(&cs);
+        let raft_file_key = store_raft_log_file_key(engine_id, delayed_to_epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
         let size = object.len();
@@ -1301,7 +1303,8 @@ mod tests {
         let (key, object) = worker
             .backup_raft_log_files(&cs, &mut store_meta, false)
             .unwrap();
-        let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
+        let delayed_to_epoch_id = get_delayed_to_epoch_id(&cs);
+        let raft_file_key = store_raft_log_file_key(engine_id, delayed_to_epoch_id);
         assert_eq!(raft_file_key, key);
 
         let mut raft_meta = StoreRaftLogBackupMeta::default();

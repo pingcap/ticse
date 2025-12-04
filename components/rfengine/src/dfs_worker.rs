@@ -34,7 +34,7 @@ use crate::{
     get_integral_wal_chunks, get_lz4_decompressed_size, last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
-    parse_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_key,
+    parse_delayed_to_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_key,
     wal_chunk_file_prefix, wal_file_name,
     writer::EPOCH_SNAPSHOT_LEN,
     Error, Result, WalChunkMeta, MAX_EPOCH_BACKWARD,
@@ -146,7 +146,7 @@ pub(crate) struct ObjectStorageWorker {
     background_uploads: VecDeque<BackgroundWal>,
     upload_results: VecDeque<(WalChunkMeta, bool)>,
     snapshot_state: SnapshotState,
-    persisted_snap_epoch: u32,
+    persisted_snap_delayed_to_epoch: u32,
 
     // When dfs worker failed to persist chunk, the healthy would be set to false and it will
     // not be recovered until next success snapshot, so we skip the epoch before the next
@@ -195,7 +195,7 @@ impl ObjectStorageWorker {
             background_uploads: Default::default(),
             upload_results: Default::default(),
             snapshot_state: SnapshotState::Idle,
-            persisted_snap_epoch: 0,
+            persisted_snap_delayed_to_epoch: 0,
             skip_sync_before_epoch: 0,
         }
     }
@@ -213,10 +213,10 @@ impl ObjectStorageWorker {
         if self.is_snap_lag_too_much() {
             return Err(Error::Dfs("snapshot lag too much".to_string()));
         }
-        // We start to check WAL integrity from the persisted_snap_epoch + 1, so if
-        // there is chunk missing and we not able to rebuild, the init failed and
-        // the healthy would be remain false.
-        let mut check_epoch = self.persisted_snap_epoch + 1;
+        // We start to check WAL integrity from the persisted_snap_delayed_to_epoch + 1,
+        // so if there is chunk missing and we not able to rebuild, the init
+        // failed and the healthy would be remain false.
+        let mut check_epoch = self.persisted_snap_delayed_to_epoch + 1;
         let store_id = self.get_engine_id();
         loop {
             if check_epoch >= self.epoch_id {
@@ -268,7 +268,7 @@ impl ObjectStorageWorker {
     }
 
     fn need_snapshot_after_init(&self) -> bool {
-        self.persisted_snap_epoch + EPOCH_SNAPSHOT_LEN <= self.epoch_id
+        self.persisted_snap_delayed_to_epoch + EPOCH_SNAPSHOT_LEN <= self.epoch_id
     }
 
     fn init_snapshot(&mut self) {
@@ -276,8 +276,10 @@ impl ObjectStorageWorker {
         let store_id = self.get_engine_id();
         match find_latest_snapshot(self.s3fs.clone(), &prefix, store_id, self.epoch_id) {
             Ok(snap_key) => {
-                if let Some(snap_epoch) = parse_epoch_from_snapshot_key(snap_key.as_deref()) {
-                    self.persisted_snap_epoch = snap_epoch;
+                if let Some(snap_delayed_to_epoch) =
+                    parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref())
+                {
+                    self.persisted_snap_delayed_to_epoch = snap_delayed_to_epoch;
                 }
             }
             Err(err) => {
@@ -459,7 +461,7 @@ impl ObjectStorageWorker {
                     "{} dfs worker joined snapshot recovery",
                     self.get_engine_id()
                 );
-                self.persisted_snap_epoch = snap.epoch_id;
+                self.persisted_snap_delayed_to_epoch = snap.epoch_id;
                 if !self.healthy.is_healthy() {
                     for (chunk, success) in self.upload_results.iter() {
                         if !success {
@@ -691,7 +693,7 @@ impl ObjectStorageWorker {
     }
 
     fn is_snap_lag_too_much(&self) -> bool {
-        self.persisted_snap_epoch + MAX_EPOCH_BACKWARD <= self.epoch_id
+        self.persisted_snap_delayed_to_epoch + MAX_EPOCH_BACKWARD <= self.epoch_id
     }
 
     fn handle_snapshot(&mut self, prepared_snap: PreparedSnapshot) {
@@ -726,7 +728,8 @@ impl ObjectStorageWorker {
             return;
         }
         // Also need snapshot backup_meta.
-        let meta_key = snapshot_store_meta_key(engine_id, epoch_id);
+        // Use delayed_to_epoch_id
+        let meta_key = snapshot_store_meta_key(engine_id, delayed_to_epoch_id);
         let meta_data = prepared_snap.store_meta.write_to_bytes().unwrap();
         let meta_obj = (meta_key, Bytes::from(meta_data));
 
