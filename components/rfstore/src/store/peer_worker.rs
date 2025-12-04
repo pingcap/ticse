@@ -841,7 +841,7 @@ pub(crate) struct ApplyTask {
 #[derive(Default)]
 pub(crate) struct ApplyTaskState {
     pub(crate) pending_msgs: VecDeque<ApplyTask>,
-    // ture means an `ApplyFuture` is spawned but not finished yet.
+    // true means an `ApplyFuture` is spawned but not finished yet.
     // PeerWorker should only set it to true and spawn a new `ApplyFuture`
     // iff it's false. ApplyFuture should reset it to false after finishing
     // running.

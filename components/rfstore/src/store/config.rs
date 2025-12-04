@@ -777,7 +777,7 @@ impl Config {
         }
 
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
-        // limit to MAX(2, CPU_CORES/2) to avoid creting useless threads.
+        // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
         if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
             return Err(box_err!(
