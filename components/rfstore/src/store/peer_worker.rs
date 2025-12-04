@@ -40,7 +40,7 @@ use crate::RaftRouter;
 #[derive(Clone)]
 pub(crate) struct PeerStates {
     pub(crate) applier: Arc<Mutex<Applier>>,
-    pub(crate) pending_state: Arc<Mutex<ApplyTaskState>>,
+    pub(crate) apply_task_state: Arc<Mutex<ApplyTaskState>>,
     pub(crate) peer_fsm: Arc<Mutex<PeerFsm>>,
 }
 
@@ -48,7 +48,7 @@ impl PeerStates {
     pub(crate) fn new(applier: Applier, peer_fsm: PeerFsm) -> Self {
         Self {
             applier: Arc::new(Mutex::new(applier)),
-            pending_state: Arc::default(),
+            apply_task_state: Arc::default(),
             peer_fsm: Arc::new(Mutex::new(peer_fsm)),
         }
     }
@@ -83,7 +83,7 @@ impl PeerInbox {
         if !ctx.apply_msgs.msgs.is_empty() {
             let msgs = mem::take(&mut ctx.apply_msgs.msgs);
             maybe_send_apply(
-                &self.peer.pending_state,
+                &self.peer.apply_task_state,
                 &self.peer.applier,
                 apply_pool,
                 msgs,
@@ -389,7 +389,7 @@ impl RaftWorker {
                 if !self.ctx.apply_msgs.msgs.is_empty() {
                     let peer = self.ctx.get_peer(apply_region);
                     let msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
-                    maybe_send_apply(&peer.pending_state, &peer.applier, &self.apply_pool, msgs);
+                    maybe_send_apply(&peer.apply_task_state, &peer.applier, &self.apply_pool, msgs);
                 }
             }
         }
