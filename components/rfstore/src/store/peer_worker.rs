@@ -389,7 +389,12 @@ impl RaftWorker {
                 if !self.ctx.apply_msgs.msgs.is_empty() {
                     let peer = self.ctx.get_peer(apply_region);
                     let msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
-                    maybe_send_apply(&peer.apply_task_state, &peer.applier, &self.apply_pool, msgs);
+                    maybe_send_apply(
+                        &peer.apply_task_state,
+                        &peer.applier,
+                        &self.apply_pool,
+                        msgs,
+                    );
                 }
             }
         }
