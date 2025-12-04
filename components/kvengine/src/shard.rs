@@ -1470,6 +1470,9 @@ impl Shard {
     }
 
     fn get_fts_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        if !self.opt.build_fts_index() {
+            return None;
+        }
         self.get_fts_add_index_priority(data)
             .or_else(|| self.get_fts_incremental_update_priority(data))
             .or_else(|| self.get_fts_l0_compact_priority(data))

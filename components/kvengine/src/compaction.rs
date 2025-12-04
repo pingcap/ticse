@@ -773,6 +773,7 @@ pub struct FtsCompactL2Update {
 /// to any tracked FTS index.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FtsCleanupUpdate {
+    clear_all: bool, // If true, all tracked FTS indexes and files will be cleared.
     l1_file_ids: Vec<u64>,
     l2_file_ids: Vec<u64>,
 }
@@ -2263,6 +2264,7 @@ impl Engine {
         let tag = shard.tag();
         let data = shard.get_data();
         let current_fts_snap_version = data.fts_levels.l0_snap_version;
+        let is_first_fts_index = current_fts_snap_version == 0;
 
         let schema_file = match shard.get_schema_file() {
             Some(sf) => sf,
@@ -2281,17 +2283,25 @@ impl Engine {
         // Collect historical columnar files: { L0 <= current_snap_version, L1, L2 }
         let mut col_file_ids = Vec::new();
         let mut total_size = 0;
+        let mut update_snap_version =
+            current_fts_snap_version.max(data.col_levels.l2_snap_version.into_inner());
 
         for col_level in &data.col_levels.levels {
             for col_file in &col_level.files {
                 let should_process = match col_level.level {
                     0 => {
-                        // L0: Only files <= current FTS snap_version
+                        // L0: Only files <= current FTS snap_version. For the first FTS index, we
+                        // need to process all L0 files.
                         let l0_version = col_file
                             .get_snap_version()
                             .map(|ver| ver.into_inner())
                             .unwrap_or(0);
-                        l0_version <= current_fts_snap_version
+                        if is_first_fts_index || l0_version <= current_fts_snap_version {
+                            update_snap_version = update_snap_version.max(l0_version);
+                            true
+                        } else {
+                            false
+                        }
                     }
                     1 | 2 => {
                         // L1, L2: Process all files (historical data)
@@ -2359,16 +2369,17 @@ impl Engine {
             fts_indexes_to_add: new_indexes,
             schema_file_id: schema_file.get_file_id(),
             col_file_ids,
-            current_snap_version: current_fts_snap_version,
+            current_snap_version: update_snap_version,
         });
 
         info!(
-            "{} trigger FTS add index: {} new indexes, {} columnar files, current_snap_version: {}",
+            "{} trigger FTS add index: {} new indexes, {} columnar files, fts_snap_version: {} -> {}, total_size: {}",
             tag,
             n_fts_indexes,
             n_col_files,
-            current_fts_snap_version;
-            "total_size" => total_size
+            current_fts_snap_version,
+            update_snap_version,
+            total_size,
         );
 
         Some(self.comp_client.compact(req).await)
@@ -2550,6 +2561,7 @@ impl Engine {
         }
         req.input_size = input_size;
         let plan = FtsCleanupUpdate {
+            clear_all: false,
             l1_file_ids,
             l2_file_ids,
         };
@@ -6467,6 +6479,9 @@ async fn fts_add_index_update(
         snap_version: req.current_snap_version,
     };
 
+    // TODO: support splitting multiple FTS files from columnar files of L0/L1/L2.
+    // The `columnar_files` could be too large, so we need to split it into multiple
+    // FTS files.
     let convert_result = columnar_l0_to_fts_l0(conversion_opts)
         .await
         .map_err(|e| -> Error {

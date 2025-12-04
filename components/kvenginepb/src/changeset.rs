@@ -11334,6 +11334,7 @@ pub struct FtsUpdate {
     pub l1_remove_files: ::std::vec::Vec<u64>,
     pub l2_add_files: ::protobuf::RepeatedField<FtsDedFileInfo>,
     pub l2_remove_files: ::std::vec::Vec<u64>,
+    pub clear_all: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -11539,6 +11540,21 @@ impl FtsUpdate {
     pub fn take_l2_remove_files(&mut self) -> ::std::vec::Vec<u64> {
         ::std::mem::replace(&mut self.l2_remove_files, ::std::vec::Vec::new())
     }
+
+    // bool clear_all = 9;
+
+
+    pub fn get_clear_all(&self) -> bool {
+        self.clear_all
+    }
+    pub fn clear_clear_all(&mut self) {
+        self.clear_all = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_clear_all(&mut self, v: bool) {
+        self.clear_all = v;
+    }
 }
 
 impl ::protobuf::Message for FtsUpdate {
@@ -11598,6 +11614,13 @@ impl ::protobuf::Message for FtsUpdate {
                 8 => {
                     ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.l2_remove_files)?;
                 },
+                9 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.clear_all = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -11638,6 +11661,9 @@ impl ::protobuf::Message for FtsUpdate {
         for value in &self.l2_remove_files {
             my_size += ::protobuf::rt::value_size(8, *value, ::protobuf::wire_format::WireTypeVarint);
         };
+        if self.clear_all != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -11676,6 +11702,9 @@ impl ::protobuf::Message for FtsUpdate {
         for v in &self.l2_remove_files {
             os.write_uint64(8, *v)?;
         };
+        if self.clear_all != false {
+            os.write_bool(9, self.clear_all)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -11758,6 +11787,11 @@ impl ::protobuf::Message for FtsUpdate {
                     |m: &FtsUpdate| { &m.l2_remove_files },
                     |m: &mut FtsUpdate| { &mut m.l2_remove_files },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "clear_all",
+                    |m: &FtsUpdate| { &m.clear_all },
+                    |m: &mut FtsUpdate| { &mut m.clear_all },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<FtsUpdate>(
                     "FtsUpdate",
                     fields,
@@ -11788,6 +11822,7 @@ impl ::protobuf::Clear for FtsUpdate {
         self.l1_remove_files.clear();
         self.l2_add_files.clear();
         self.l2_remove_files.clear();
+        self.clear_all = false;
         self.unknown_fields.clear();
     }
 }
@@ -11805,6 +11840,7 @@ impl ::protobuf::PbPrint for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l1_remove_files, "l1_remove_files", buf);
         ::protobuf::PbPrint::fmt(&self.l2_add_files, "l2_add_files", buf);
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", buf);
+        ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -11823,6 +11859,7 @@ impl ::std::fmt::Debug for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l1_remove_files, "l1_remove_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.l2_add_files, "l2_add_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", &mut s);
+        ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -12149,15 +12186,16 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \0:\0\"^\n\x0eFtsDedFileInfo\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\
     \x15\n\x0bmeta_offset\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\
     \x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0:\0\"\
-    \xcd\x02\n\tFtsUpdate\x12\x1a\n\x10set_snap_version\x18\x01\x20\x01(\x04\
+    \xe2\x02\n\tFtsUpdate\x12\x1a\n\x10set_snap_version\x18\x01\x20\x01(\x04\
     B\0\x125\n\x13add_tracked_indexes\x18\x02\x20\x03(\x0b2\x16.enginepb.Tab\
     leIndexIdB\0\x123\n\x0cl0_add_files\x18\x03\x20\x03(\x0b2\x1b.enginepb.F\
     tsPackedFileInfoB\0\x12\x19\n\x0fl0_remove_files\x18\x04\x20\x03(\x04B\0\
     \x123\n\x0cl1_add_files\x18\x05\x20\x03(\x0b2\x1b.enginepb.FtsPackedFile\
     InfoB\0\x12\x19\n\x0fl1_remove_files\x18\x06\x20\x03(\x04B\0\x120\n\x0cl\
     2_add_files\x18\x07\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\0\x12\x19\
-    \n\x0fl2_remove_files\x18\x08\x20\x03(\x04B\0:\0\",\n\rClearColumnar\x12\
-    \x19\n\x0frestore_version\x18\x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    \n\x0fl2_remove_files\x18\x08\x20\x03(\x04B\0\x12\x13\n\tclear_all\x18\t\
+    \x20\x01(\x08B\0:\0\",\n\rClearColumnar\x12\x19\n\x0frestore_version\x18\
+    \x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
