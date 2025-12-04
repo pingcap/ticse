@@ -1,6 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, time::Duration};
+use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use collections::HashSet;
 use kvengine::{
@@ -17,6 +17,7 @@ use tikv_util::{
     info,
     time::Instant,
 };
+use uuid::Uuid;
 
 use crate::alloc_node_id;
 
@@ -47,6 +48,21 @@ fn test_local_file_gc() {
         .local_dir
         .join(new_vector_index_filename(new_file_id));
     fs::write(&new_vector_index_file_path, "mno").unwrap();
+    let new_file_id = client.get_ts().into_inner();
+    let txn_dir = kv.opts.local_dir.join("txn");
+    fs::create_dir_all(&txn_dir).unwrap();
+    let new_txn_file_path = txn_dir.join(format!("{:016x}.txn", new_file_id));
+    fs::write(&new_txn_file_path, "pqr").unwrap();
+    // Create txn tmp file
+    let new_txn_tmp_file_path = txn_dir.join(format!("{:016x}.1.tmp", new_file_id));
+    fs::write(&new_txn_tmp_file_path, "txn_tmp").unwrap();
+    // Create importer file
+    let config = cluster.get_node_config(node_id);
+    let import_dir = Path::new(&config.storage.data_dir).join("import");
+    fs::create_dir_all(&import_dir).unwrap();
+    let uuid = Uuid::new_v4();
+    let new_importer_file_path = import_dir.join(format!("{}_{}_{}_{}_default.sst", uuid, 1, 1, 1));
+    fs::write(&new_importer_file_path, "importer_sst_data").unwrap();
     cluster.wait_pd_region_count(1);
     client.put_kv(0..1000, gen_key, gen_val);
     client.split(&gen_key(500));
@@ -69,7 +85,12 @@ fn test_local_file_gc() {
         assert!(file_path.exists());
     }
     for _ in 0..20 {
-        if !new_file_path.exists() && !new_tmp_file_path.exists() {
+        if !new_file_path.exists()
+            && !new_tmp_file_path.exists()
+            && !new_txn_file_path.exists()
+            && !new_txn_tmp_file_path.exists()
+            && !new_importer_file_path.exists()
+        {
             break;
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -79,6 +100,9 @@ fn test_local_file_gc() {
     assert!(!new_columnar_file_path.exists());
     assert!(!new_schema_file_path.exists());
     assert!(!new_vector_index_file_path.exists());
+    assert!(!new_txn_file_path.exists());
+    assert!(!new_txn_tmp_file_path.exists());
+    assert!(!new_importer_file_path.exists());
     cluster.stop();
 }
 
