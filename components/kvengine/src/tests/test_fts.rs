@@ -26,8 +26,8 @@ use crate::{
         },
         file::{File, InMemFile},
         fts::{
-            lp_key, test_util::SchemaBuilder, CacheType, DedicatedFile, DedicatedFileBuilder,
-            DedicatedFileBuilderOptions, EDedicatedFile, FtsLevels, HBlockCache, IntPk,
+            lp_key, test_util::SchemaBuilder, DedicatedFile, DedicatedFileBuilder,
+            DedicatedFileBuilderOptions, EDedicatedFile, FtsCache, FtsLevels, IntPk,
             OrderedPkIterator, PackedFile, PackedFileBuilder, PackedFileBuilderOptions, PkReader,
             PkType,
         },
@@ -1657,7 +1657,7 @@ fn build_packed(
         ))
         .unwrap();
 
-    let packed = PackedFile::new(raw_file).unwrap();
+    let packed = PackedFile::new(raw_file, FtsCache::disabled()).unwrap();
 
     (file_id, packed)
 }
@@ -1714,8 +1714,7 @@ fn build_dedicated(
     let meta_bytes = file_bytes.slice(meta_offset..);
     let meta_file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, meta_bytes));
     let ia_file = IaFile::open(file_id, &file_meta, meta_file, ia_mgr.clone()).unwrap();
-    let dedicated =
-        EDedicatedFile::new(Arc::new(ia_file), HBlockCache::new(CacheType::None, 0)).unwrap();
+    let dedicated = EDedicatedFile::new(Arc::new(ia_file), FtsCache::disabled()).unwrap();
     (file_id, dedicated)
 }
 
@@ -1748,7 +1747,7 @@ fn search_packed(file: &PackedFile, table_id: i64, index_id: i64, term: &str) ->
 fn search_l2(file: &EDedicatedFile, term: &str) -> Vec<u32> {
     block_on(async {
         let dedicated = file.as_int().unwrap();
-        let reader = dedicated.read_tantivy_index().await.unwrap();
+        let reader = dedicated.cached_read_index().await.unwrap();
         let mut results = Vec::new();
         let query = make_unscored_query(&PlainFtsQueryInfo {
             query: term.to_string(),

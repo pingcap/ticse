@@ -142,7 +142,7 @@ pub async fn merge_fts_l2_files(
     let tantivy_indexes = files
         .iter()
         .map(|file| async move {
-            Ok::<_, anyhow::Error>(file.read_tantivy_index().await?.tantivy_index().clone())
+            Ok::<_, anyhow::Error>(file.cached_read_index().await?.tantivy_index().clone())
         })
         .collect::<futures::stream::FuturesUnordered<_>>()
         .try_collect::<Vec<_>>()
