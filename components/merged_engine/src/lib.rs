@@ -164,6 +164,7 @@ pub struct RegionProgress {
     pub region_id: u64,
     pub entries: HashMap<u64 /* log_index */, RaftLogOpWithCounter>,
     pub synced_index: u64,
+    // Use `commit_index()`/`update_commit_index()` to read/write.
     commit_index: u64,
 
     pub truncated_index: TruncatedIndex,
@@ -609,7 +610,6 @@ impl MergedEngine {
 
         let mut region_progresses = HashMap::default();
         let mut regions_raft_progress = RegionsRaftProgress::default();
-        let mut regions_raft_logs_state = RegionsMergedRaftLogsState::default();
         let mut store_progresses = HashMap::default();
         let mut raftdb_paths = Vec::new();
         let mut raft_wb = rfengine::WriteBatch::new();
@@ -696,8 +696,10 @@ impl MergedEngine {
 
                 // Fetch entries, and insert them into region progress, so that they
                 // will be replayed when commit index advances (during sync_merged).
+                // Entries earlier than truncated index of latest peer are also fetched, as they
+                // would be required by dependents.
                 {
-                    let low_idx = cmp::max(merged_commit_index, origin_truncated_index) + 1;
+                    let low_idx = origin_truncated_index + 1;
                     let high_idx = raft_state.get_last_index() + 1;
                     debug!(
                         "{} recover_from_backup: fetch entries: [{}, {})",
@@ -716,41 +718,6 @@ impl MergedEngine {
                                 tag, low_idx, high_idx, err, origin_tag
                             );
                         }
-
-                        regions_raft_logs_state.update_first_log_index(region_id, low_idx);
-                    }
-                }
-
-                // Fetch earlier entries.
-                // The entries would be earlier than truncated index of latest peer, but
-                // required by dependants.
-                {
-                    let previous_first_log_index = regions_raft_logs_state
-                        .get_first_log_index(region_id)
-                        .unwrap_or(u64::MAX);
-
-                    let low_idx = origin_truncated_index + 1;
-                    let high_idx = previous_first_log_index.min(raft_state.get_last_index() + 1);
-                    debug!(
-                        "{} recover_from_backup: fetch early entries: [{}, {})",
-                        tag, low_idx, high_idx;
-                        "origin" => %origin_tag, "progress" => ?region_progress);
-                    if low_idx < high_idx {
-                        if let Err(err) = fetch_raft_entries_to_region_progress(
-                            tag,
-                            &origin,
-                            peer_id,
-                            low_idx,
-                            high_idx,
-                            region_progress,
-                        ) {
-                            panic!(
-                                "{} recover_from_backup: fetch early entries failed, low: {}, high: {}, err: {}, origin: {}",
-                                tag, low_idx, high_idx, err, origin_tag
-                            );
-                        }
-
-                        regions_raft_logs_state.update_first_log_index(region_id, low_idx);
                     }
                 }
 
@@ -803,8 +770,6 @@ impl MergedEngine {
                             );
                         }
 
-                        regions_raft_logs_state.set_has_dependents(parent.id);
-
                         debug!("{} recover_from_backup: set parent states", tag;
                             "origin" => %origin_tag, "parent" => %parent_tag, "parent_peer" => parent_peer_id);
                     }
@@ -843,44 +808,26 @@ impl MergedEngine {
             let region_id = progress.region_id;
             let keyspace_id = progress.keyspace_id;
 
-            if progress.entries.is_empty() {
-                // Always truncate raft log to properly set truncated index.
-                raft_wb.truncate_raft_log(
-                    region_id,
-                    region_id,
-                    keyspace_id,
-                    progress.truncated_index(),
-                );
-                continue;
-            }
+            if !progress.entries.is_empty() {
+                let commit_index = progress.commit_index();
+                let mut committed_entries = vec![];
+                progress.entries.retain(|_, v| {
+                    if v.index <= commit_index {
+                        committed_entries.push(v.to_entry());
+                    }
+                    // Retain not-synced, so that they will be replayed when commit index advances
+                    // (during sync_merged).
+                    v.index > progress.synced_index
+                });
 
-            let merged_logs = regions_raft_logs_state.get(region_id);
-            let low_idx = if merged_logs.has_dependents {
-                debug_assert!(merged_logs.first_log_index.is_some());
-                merged_logs
-                    .first_log_index
-                    .unwrap_or(RAFT_INIT_LOG_INDEX + 1)
-            } else {
-                progress.truncated_index() + 1
-            };
-            let commit_index = progress.commit_index();
-
-            let mut committed_entries = vec![];
-            progress.entries.retain(|_, v| {
-                if low_idx <= v.index && v.index <= commit_index {
-                    committed_entries.push(v.to_entry());
+                committed_entries.sort_unstable_by_key(|e| e.index);
+                for entry in committed_entries {
+                    raft_wb.append_raft_log(region_id, region_id, keyspace_id, &entry);
                 }
-                // Retain not-synced, so that they will be replayed when commit index advances
-                // (during sync_merged).
-                v.index > progress.synced_index
-            });
-
-            committed_entries.sort_unstable_by_key(|e| e.index);
-            for entry in committed_entries {
-                raft_wb.append_raft_log(region_id, region_id, keyspace_id, &entry);
             }
+
             // Always truncate raft log to properly set truncated index.
-            raft_wb.truncate_raft_log(region_id, region_id, keyspace_id, low_idx.saturating_sub(1));
+            raft_wb.truncate_raft_log(region_id, region_id, keyspace_id, RAFT_INIT_LOG_INDEX);
             if raft_wb.estimated_size() >= ctx.config.raft_write_batch_size.0 as usize {
                 merged_raft
                     .write(mem::take(&mut raft_wb))
@@ -2215,38 +2162,4 @@ fn cs_is_restored_from_snapshot(cs: &kvenginepb::ChangeSet, commit_index: u64) -
 
 fn shard_meta_is_restored_from_snapshot(shard_meta: &ShardMeta, commit_index: u64) -> bool {
     shard_meta.seq > commit_index
-}
-
-#[derive(Clone, Copy, Default)]
-struct MergedRaftLogsState {
-    // `first_log_index` is `None` when there is no raft logs.
-    first_log_index: Option<u64>,
-    has_dependents: bool,
-}
-
-#[derive(Default)]
-struct RegionsMergedRaftLogsState {
-    inner: HashMap<u64 /* region_id */, MergedRaftLogsState>,
-}
-
-impl RegionsMergedRaftLogsState {
-    fn update_first_log_index(&mut self, region_id: u64, first_log_index: u64) {
-        let curr = self.inner.entry(region_id).or_default();
-        curr.first_log_index = Some(cmp::min(
-            first_log_index,
-            curr.first_log_index.unwrap_or(first_log_index),
-        ));
-    }
-
-    fn get_first_log_index(&self, region_id: u64) -> Option<u64> {
-        self.inner.get(&region_id)?.first_log_index
-    }
-
-    fn set_has_dependents(&mut self, region_id: u64) {
-        self.inner.entry(region_id).or_default().has_dependents = true;
-    }
-
-    fn get(&self, region_id: u64) -> MergedRaftLogsState {
-        self.inner.get(&region_id).cloned().unwrap_or_default()
-    }
 }
