@@ -133,9 +133,11 @@ fn test_rfstore_online_config() {
         let mut change = HashMap::new();
         // NOTE: the origin input `apply_pool_size` is converted to
         // `apply_batch_system.pool_size` in function `serde_to_online_config`
+        let mut apply_batch_change = HashMap::new();
+        apply_batch_change.insert("pool_size".to_string(), ConfigValue::Usize(size));
         change.insert(
-            "apply_batch_system.pool_size".to_string(),
-            ConfigValue::Usize(size),
+            "apply_batch_system".to_string(),
+            ConfigValue::Module(apply_batch_change),
         );
         rfstore_cfg_mgr.dispatch(change).unwrap();
 
