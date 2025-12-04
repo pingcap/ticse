@@ -282,6 +282,7 @@ impl ReadExecutor for LocalReader {
                     .unwrap_or(TxnExtraOp::Noop);
                 let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
                 snapshot.txn_extra_op = extra_op;
+                return Ok(snapshot);
             }
         }
         Err(Error::StaleCommand)
