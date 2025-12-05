@@ -7,6 +7,7 @@ mod iter;
 mod level;
 mod options;
 mod packed_file;
+mod reader;
 
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
@@ -19,3 +20,4 @@ pub use iter::*;
 pub use level::*;
 pub use options::*;
 pub use packed_file::*;
+pub use reader::*;
