@@ -3981,7 +3981,7 @@ impl Peer {
 
     #[allow(unused)]
     // TODO: support dynamic configuration changes.
-    pub fn adjust_cfg_if_changed<T>(&mut self, ctx: &RaftContext) {
+    pub fn adjust_cfg_if_changed(&mut self, ctx: &RaftContext) {
         self.raft_group.raft.r.max_msg_size = ctx.cfg.raft_max_size_per_msg.0;
         self.max_apply_unpersisted_log_limit = ctx.cfg.max_apply_unpersisted_log_limit;
         if self
