@@ -2256,6 +2256,108 @@ impl StatusServer {
         }
     }
 
+    /// Clear fts index of the specified keyspace or shard.
+    ///
+    /// If keyspace_id is 0, clear all fts index of all shards.
+    /// POST /clear_fts_index?
+    /// [&keyspace_id=xxx][&shard_id=1][&confirm_all=true|false]
+    async fn handle_clear_fts_index(
+        req: Request<Body>,
+        router: &RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if !query_pairs.contains_key("keyspace_id") && !query_pairs.contains_key("shard_id") {
+            return Ok(bad_request_resp("keyspace_id or shard_id not found"));
+        }
+        let mut shard_ids = vec![];
+        if query_pairs.contains_key("keyspace_id") {
+            let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
+                Some(keyspace_id) => keyspace_id,
+                None => {
+                    return Ok(bad_request_resp("keyspace_id not found"));
+                }
+            };
+            // If keyspace_id is 0, clear all fts index of all shards. To avoid mistake,
+            // we require confirm_all to be true.
+            let (start, end) = if keyspace_id == 0 {
+                // Check confirm_all to avoid mistake.
+                if !query_pairs.contains_key("confirm_all") {
+                    return Ok(bad_request_resp("param confirm_all not found"));
+                }
+                let confirmed = match get_bool_param(&query_pairs, "confirm_all") {
+                    Some(confirmed) => confirmed,
+                    None => return Ok(bad_request_resp("param confirm_all must be true or false")),
+                };
+                if !confirmed {
+                    return Ok(bad_request_resp(
+                        "please set param confirm_all to true to clear all fts index",
+                    ));
+                }
+                (vec![TXN_KEY_PREFIX], GLOBAL_SHARD_END_KEY.to_vec())
+            } else {
+                ApiV2::get_txn_keyspace_range(keyspace_id as u32)
+            };
+            let (callback, future) = paired_future_callback();
+            router.send_store_msg(StoreMsg::GetRegionsInRange {
+                start,
+                end,
+                callback,
+            });
+            let res = future.await;
+            if let Err(err) = res {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to get regions in range: {err:?}"),
+                ));
+            }
+            let region_id_vers = res.unwrap();
+            for region_id_ver in region_id_vers {
+                shard_ids.push(region_id_ver.id());
+                router.send_casual_msg(region_id_ver.id(), CasualMessage::ClearFtsIndex);
+            }
+        } else {
+            let shard_id = match get_uint_param(&query_pairs, "shard_id") {
+                Some(shard_id) => shard_id,
+                None => {
+                    return Ok(bad_request_resp("shard_id not found"));
+                }
+            };
+            shard_ids.push(shard_id);
+            router.send_casual_msg(shard_id, CasualMessage::ClearFtsIndex);
+        }
+
+        Ok(Response::new(Body::from(format!(
+            "clear fts index success, shard_ids: {:?}\n",
+            shard_ids
+        ))))
+    }
+
+    /// Enable/disable to build fts index
+    ///
+    /// POST /build_fts_index?switch=true|false
+    async fn handle_build_fts_index(
+        req: Request<Body>,
+        engine: &kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if let Some(switch) = get_bool_param(&query_pairs, "switch") {
+            let previous = engine.opts.set_build_fts_index(switch);
+            info!("build fts index switch: {} -> {}", previous, switch);
+            Ok(make_response(
+                StatusCode::OK,
+                format!("build fts index: {} -> {}", previous, switch),
+            ))
+        } else {
+            Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "param switch not found",
+            ))
+        }
+    }
+
     pub fn stop(self) {
         let _ = self.close_tx.send(());
         let _ = self.close_handle.unwrap().join();
@@ -2680,6 +2782,12 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/build_columnar") => {
                                 Self::handle_build_columnar(req, &ctx.kvengine).await
+                            }
+                            (Method::POST, path) if path.starts_with("/clear_fts_index") => {
+                                Self::handle_clear_fts_index(req, &ctx.router).await
+                            }
+                            (Method::POST, path) if path.starts_with("/build_fts_index") => {
+                                Self::handle_build_fts_index(req, &ctx.kvengine).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_read(req, &ctx).await
