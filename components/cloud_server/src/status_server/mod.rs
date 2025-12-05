@@ -66,7 +66,9 @@ use rfstore::{
 };
 use security::{self, SecurityConfig};
 use serde_json::Value;
-use tidb_query_datatype::codec::table::encode_row_key_prefix;
+use tidb_query_datatype::codec::table::{
+    encode_row_key_prefix, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP,
+};
 use tikv::{
     config::{ConfigController, LogLevel},
     server::status_server::profile::start_one_cpu_profile,
@@ -1525,11 +1527,23 @@ impl StatusServer {
                 table_key.clear();
                 table_key.put_u8(b't');
                 table_key.encode_i64(*table_id).unwrap();
-                if shard
-                    .data_bound()
-                    .overlap_key(InnerKey::from_inner_buf(&table_key))
-                {
-                    target_regions.push(shard_id);
+                let mut matched = false;
+                // Check the generic table prefix plus the common row/index sub prefixes.
+                let mut row_prefix = table_key.clone();
+                row_prefix.put_slice(RECORD_PREFIX_SEP);
+                let mut index_prefix = table_key.clone();
+                index_prefix.put_slice(INDEX_PREFIX_SEP);
+                for prefix in [&table_key, &row_prefix, &index_prefix] {
+                    if shard
+                        .data_bound()
+                        .overlap_key(InnerKey::from_inner_buf(prefix))
+                    {
+                        target_regions.push(shard_id);
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
                     break;
                 }
             }
