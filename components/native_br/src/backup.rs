@@ -417,45 +417,6 @@ fn get_rf_backup_config(
     }
 }
 
-#[cfg(test)]
-fn check_backup_meta_consistency(backup_meta: &ClusterBackupMeta, stores: &[Store]) -> Result<()> {
-    // Backup must not have more than 1 tolerated error of store.
-    const BACKUP_MAX_TOLERATED_ERROR: usize = 1;
-    if backup_meta.tolerated_err > BACKUP_MAX_TOLERATED_ERROR as u32 {
-        error!("check_backup_meta_consistency: Tolerated error exceeds limit"; "backup" => ?backup_meta);
-        return Err(Error::BackupError(format!(
-            "Tolerated error {} exceeds limit {}",
-            backup_meta.tolerated_err, BACKUP_MAX_TOLERATED_ERROR
-        )));
-    }
-
-    if stores.len() != backup_meta.stores.len() + backup_meta.tolerated_err as usize {
-        return Err(Error::TopoChanged(format!(
-            "Stores' count changed during backup, cur: {}, backed up: {}",
-            stores.len(),
-            backup_meta.stores.len()
-        )));
-    }
-    let remain_stores: Vec<u64> = stores
-        .iter()
-        .filter(|s| {
-            !backup_meta
-                .stores
-                .iter()
-                .any(|s_meta| s_meta.store_id == s.id)
-        })
-        .map(|s| s.id)
-        .collect();
-    if remain_stores.len() == backup_meta.tolerated_err as usize {
-        Ok(())
-    } else {
-        Err(Error::TopoChanged(format!(
-            "Check backup meta fails, have no meta for store: {:?}",
-            remain_stores
-        )))
-    }
-}
-
 fn check_backup_meta_intact(
     backup_meta: &ClusterBackupMeta,
     stores: Vec<Store>,
@@ -694,7 +655,6 @@ impl IncrementalBackupFile {
 mod tests {
     use chrono::{DateTime, NaiveDateTime, Utc};
     use kvengine::dfs::Dfs;
-    use kvproto::metapb::Store;
     use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
     use test_cloud_server::oss::prepare_dfs;
     use test_pd_client::TestPdClient;
@@ -736,46 +696,6 @@ mod tests {
         merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
-    }
-
-    #[test]
-    fn test_check_backup_meta_consistency() {
-        let mut meta = ClusterBackupMeta::new();
-        let mut stores = vec![];
-        for i in 0..3 {
-            stores.push(Store {
-                id: i,
-                ..Default::default()
-            });
-        }
-        check_backup_meta_consistency(&meta, &stores).unwrap_err();
-
-        for i in 0..3 {
-            meta.mut_stores().push(StoreBackupMeta {
-                store_id: i + 1,
-                ..Default::default()
-            });
-        }
-        check_backup_meta_consistency(&meta, &stores).unwrap_err();
-
-        meta.clear_stores();
-        for i in 0..3 {
-            meta.mut_stores().push(StoreBackupMeta {
-                store_id: i,
-                ..Default::default()
-            });
-        }
-        check_backup_meta_consistency(&meta, &stores).unwrap();
-
-        stores.push(Store {
-            id: 10,
-            ..Default::default()
-        });
-        check_backup_meta_consistency(&meta, &stores).unwrap_err();
-        meta.set_tolerated_err(1);
-        check_backup_meta_consistency(&meta, &stores).unwrap();
-        stores.first_mut().unwrap().id = 11;
-        check_backup_meta_consistency(&meta, &stores).unwrap_err();
     }
 
     #[test]
