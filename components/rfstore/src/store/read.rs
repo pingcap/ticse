@@ -280,17 +280,16 @@ impl ReadExecutor for LocalReader {
                 return Err(Error::NotLeader(region_id, None));
             }
 
-            if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
-                if snap.get_version() == region_ver {
-                    let extra_op = self
-                        .delegates
-                        .get_no_promote(&region_id)
-                        .map(|d| d.txn_extra_op.load())
-                        .unwrap_or(TxnExtraOp::Noop);
-                    let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
-                    snapshot.txn_extra_op = extra_op;
-                    return Ok(snapshot);
-                }
+            let snap = shard.new_snap_access();
+            if snap.get_version() == region_ver {
+                let extra_op = self
+                    .delegates
+                    .get_no_promote(&region_id)
+                    .map(|d| d.txn_extra_op.load())
+                    .unwrap_or(TxnExtraOp::Noop);
+                let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
+                snapshot.txn_extra_op = extra_op;
+                return Ok(snapshot);
             }
         }
         Err(Error::StaleCommand)
