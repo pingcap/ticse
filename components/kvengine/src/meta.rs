@@ -1213,7 +1213,6 @@ impl ShardMeta {
     /// Applies a combined FTS update to the current ShardMeta.
     pub fn apply_fts_update(&mut self, update: &pb::FtsUpdate) {
         if update.get_clear_all() {
-            info!("{} shard_meta apply clear_fts_index", self.tag());
             self.fts_indexes.clear();
             self.fts_l0_files.clear();
             self.fts_l1_files.clear();
