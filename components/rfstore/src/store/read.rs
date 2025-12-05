@@ -273,16 +273,24 @@ pub struct LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
-            if snap.get_version() == region_ver {
-                let extra_op = self
-                    .delegates
-                    .get_no_promote(&region_id)
-                    .map(|d| d.txn_extra_op.load())
-                    .unwrap_or(TxnExtraOp::Noop);
-                let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
-                snapshot.txn_extra_op = extra_op;
-                return Ok(snapshot);
+        if let Ok(shard) = self.kv_engine.get_shard_with_ver(region_id, region_ver) {
+            // If the shard is not leader shard (already evicted by scheduling), skips this
+            // get snapshot action.
+            if !shard.is_active() {
+                return Err(Error::NotLeader(region_id, None));
+            }
+
+            if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
+                if snap.get_version() == region_ver {
+                    let extra_op = self
+                        .delegates
+                        .get_no_promote(&region_id)
+                        .map(|d| d.txn_extra_op.load())
+                        .unwrap_or(TxnExtraOp::Noop);
+                    let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
+                    snapshot.txn_extra_op = extra_op;
+                    return Ok(snapshot);
+                }
             }
         }
         Err(Error::StaleCommand)
