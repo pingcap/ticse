@@ -1392,6 +1392,13 @@ impl EngineCore {
     fn apply_fts_update(&self, shard: &Shard, cs: &ChangeSet) {
         let data = shard.get_data();
         let update = cs.get_fts_update();
+        if update.get_clear_all() {
+            info!("{} shard apply clear_fts_index", shard.tag());
+            let mut builder = ShardDataBuilder::new(data);
+            builder.set_fts_levels(FtsLevels::default());
+            shard.set_data(builder.build());
+            return;
+        }
 
         let mut new_levels = data.fts_levels.clone();
 

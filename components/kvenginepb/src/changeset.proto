@@ -320,6 +320,8 @@ message FtsUpdate {
   repeated FtsDedFileInfo l2_add_files = 7;
   // Removal - remove old FTS L2 dedicated files
   repeated uint64 l2_remove_files = 8;
+  // Clear all tracked FTS indexes and files
+  bool clear_all = 9;
 }
 
 message ClearColumnar { uint64 restore_version = 1; }
