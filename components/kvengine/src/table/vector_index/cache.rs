@@ -67,10 +67,7 @@ impl VectorIndexCache {
         handle: tokio::runtime::Handle,
         ia_mgr: IaManager,
     ) -> Self {
-        let cache_cap = config
-            .cache_cap
-            .as_disks_size(ia_mgr.main_store_paths())
-            .unwrap();
+        let cache_cap = config.cache_cap.as_memory_size();
         info!(
             "create vector index cache using config: {:?}, calcualted cache_cap: {}",
             config, cache_cap
