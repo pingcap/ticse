@@ -2350,6 +2350,17 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RestoreShard { cs } => {
                         self.on_restore_shard_result(cs);
                     }
+                    ExecResult::TransferLeader { term } => {
+                        // The new leader has applied the TransferLeader command.
+                        // Send ack message back to the old leader with the context
+                        // to signal that it's safe to proceed with the transfer.
+                        // The message will be sent when handle_raft_ready is called below.
+                        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+                        // Verify term hasn't changed since the command was proposed
+                        if term == peer_fsm.peer.term() {
+                            peer_fsm.peer.ack_transfer_leader_msg(true);
+                        }
+                    }
                 }
             }
             {
@@ -2542,6 +2553,12 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "commit_index" => commit,
             );
+            // Clear merge fence on rollback - this is critical to avoid liveness issues.
+            // The fence was set when PrepareMerge started but now the merge is being
+            // rolled back, so we must clear it to allow new proposals.
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+
             // Reset in-memory pessimistic lock status after rollback merge.
             // The locks were set to MergingRegion status before PrepareMerge.
             {

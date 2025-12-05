@@ -661,24 +661,36 @@ impl<'a> PeerMsgHandler<'a> {
                 None => {
                     // Propose in-memory pessimistic locks before transferring leader.
                     // Returns true if locks were proposed and transfer should be delayed.
-                    // The external caller (usually PD) will retry the transfer, and by
-                    // then the locks should be committed.
                     if self.propose_locks_before_transfer_leader(msg) {
+                        // If some pessimistic locks are just proposed, we propose another
+                        // TransferLeader command instead of transferring leader immediately.
+                        // This command acts as a fence - when the follower applies it,
+                        // everything before it (including locks) is committed. The follower
+                        // then sends back a reply with TRANSFER_LEADER_COMMAND_REPLY_CTX.
                         info!(
-                            "delay transfer leader to propose locks";
+                            "propose transfer leader command";
                             "tag" => self.peer.tag(),
                             "peer_id" => self.fsm.peer_id(),
                             "to" => ?from,
                         );
-                        // Don't initiate transfer yet - let the locks be
-                        // committed first. The PD will
-                        // retry transfer leader and by then locks should
-                        // be committed, and
-                        // propose_locks_before_transfer_leader will
-                        // return false (if status is still TransferringLeader
-                        // and message has
-                        // TRANSFER_LEADER_COMMAND_REPLY_CTX, or if the
-                        // locks map is empty after being proposed).
+                        // Use AdminCmdType::TransferLeader command which goes through raft
+                        // replication. When the target peer applies it, an ack is sent back.
+                        let mut cmd = RaftCmdRequest::default();
+                        cmd.mut_header().set_region_id(self.region_id());
+                        cmd.mut_header()
+                            .set_region_epoch(self.region().get_region_epoch().clone());
+                        cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
+                        cmd.mut_admin_request()
+                            .set_cmd_type(AdminCmdType::TransferLeader);
+                        cmd.mut_admin_request()
+                            .mut_transfer_leader()
+                            .set_peer(from.clone());
+                        self.propose_raft_command(
+                            cmd,
+                            TraceContext::default(),
+                            Callback::None,
+                            None,
+                        );
                     } else {
                         self.fsm.peer.transfer_leader(&from);
                     }
@@ -720,16 +732,43 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         // If not writable (e.g., already in TransferringLeader or other state),
-        // the locks have already been proposed. We can proceed with transfer
-        // because raft's transfer_leader will wait for the transferee to catch
-        // up with all logs, including our lock proposal.
-        //
-        // Note: In classic TiKV, this returns true to propose another
-        // TransferLeader command for ordering with pending writes. Since rfstore
-        // doesn't have this mechanism, we return false to proceed. Pending writes
-        // that haven't been proposed yet may fail with NotLeader and retry.
+        // the locks have already been proposed. But we still need to return true to
+        // propose another TransferLeader command. Otherwise, some write requests that
+        // have marked some locks as deleted will fail because raft rejects more
+        // proposals.
+        // It is OK to return true here if it's in other states like MergingRegion or
+        // NotLeader. In those cases, the locks will fail to propose and nothing will
+        // happen.
         if !pessimistic_locks.is_writable() {
-            return false;
+            return true;
+        }
+
+        // Check if there are deleted locks with in-flight writes.
+        // If so, we need to wait for those writes to be applied before transferring.
+        // This prevents the race condition where:
+        // 1. Lock L is marked deleted (write in-flight but not yet proposed)
+        // 2. We skip L in the lock proposal
+        // 3. Transfer completes before write is proposed
+        // 4. Lock L is lost on new leader
+        let has_deleted_locks = (&*pessimistic_locks)
+            .into_iter()
+            .any(|(_, (_, deleted))| *deleted);
+        if has_deleted_locks {
+            let last_index = self.fsm.peer.raft_group.raft.raft_log.last_index();
+            let applied_index = self.fsm.peer.get_store().applied_index();
+            if applied_index < last_index {
+                // There are in-flight writes. Wait for them to be applied.
+                debug!(
+                    "delaying leader transfer due to deleted locks with in-flight writes";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "last_index" => last_index,
+                    "applied_index" => applied_index,
+                );
+                // Don't set TransferringLeader status yet - we want new locks to be
+                // accepted while we wait. Return true to let PD retry.
+                return true;
+            }
         }
 
         // Set status to TransferringLeader and register the reactivation tick.
@@ -751,6 +790,8 @@ impl<'a> PeerMsgHandler<'a> {
         for (key, (lock, deleted)) in &*pessimistic_locks {
             if *deleted {
                 // Skip locks that are marked as deleted by pending writes.
+                // At this point, we've verified above that all in-flight writes
+                // have been applied, so deleted locks have been properly removed.
                 continue;
             }
             // Note: append_lock expects raw key (not encoded key).
@@ -763,13 +804,8 @@ impl<'a> PeerMsgHandler<'a> {
         drop(pessimistic_locks);
 
         if lock_count == 0 {
-            // All locks were marked as deleted by pending writes. The writes that
-            // deleted them should complete before transfer (they're in scheduler
-            // or already proposed). We delay the transfer to give them time.
-            //
-            // Note: There's a small race window where PD retry could come before
-            // all pending writes are proposed. In that case, those writes will
-            // fail with NotLeader after transfer and need to retry.
+            // All locks were marked as deleted. Propose a TransferLeader command to
+            // ensure ordering with writes that removed them.
             return true;
         }
 

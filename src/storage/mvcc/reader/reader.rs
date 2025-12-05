@@ -49,6 +49,7 @@ pub struct SnapshotReader<EngineSnapshot> {
     // return an error instead of reading stale data.
     txn_ext: Option<Arc<TxnExt>>,
     term: u64,
+    version: u64,
 }
 
 impl<S: EngineSnapshot> SnapshotReader<S> {
@@ -57,12 +58,14 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         let cloud_reader = CloudReader::new(snap.clone(), fill_cache);
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
+        let version = snapshot.ext().get_data_version().unwrap_or(0);
         SnapshotReader {
             start_ts,
             cloud_reader,
             _phantom: std::marker::PhantomData,
             txn_ext,
             term,
+            version,
         }
     }
 
@@ -71,12 +74,14 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         let cloud_reader = CloudReader::new(snap.clone(), !ctx.get_not_fill_cache());
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
+        let version = snapshot.ext().get_data_version().unwrap_or(0);
         SnapshotReader {
             start_ts,
             cloud_reader,
             _phantom: std::marker::PhantomData,
             txn_ext,
             term,
+            version,
         }
     }
 
@@ -104,23 +109,25 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
 
     /// Loads an in-memory pessimistic lock for the given key.
     /// Returns None if no in-memory lock exists, or returns an error if the
-    /// term has changed (indicating the lock table may have been cleared
-    /// due to leadership change).
+    /// term or region version has changed (indicating the lock table may have
+    /// been modified due to leadership change or region split/merge).
     ///
-    /// Note: We only check term, not region epoch version. Version changes
-    /// happen during split/merge, and the lock table is properly
-    /// transferred during those operations, so checking version is not
-    /// necessary and could cause issues with request retries.
+    /// We check both term and version:
+    /// - Term change: Leadership changed, lock table may have been cleared.
+    /// - Version change: Region split/merge happened, locks may have been
+    ///   redistributed. The reader should retry with updated epoch.
     fn load_in_memory_pessimistic_lock(&self, key: &Key) -> Result<Option<Lock>> {
         self.txn_ext
             .as_ref()
             .and_then(|txn_ext| {
-                // If the term has changed, do not read the lock table.
+                // If the term or version has changed, do not read the lock table.
                 // Instead, return a StaleCommand error, so the client will retry
                 // and not receive a false error because the lock table has been
-                // cleared.
+                // modified.
                 let locks = txn_ext.pessimistic_locks.read();
-                if self.term != 0 && locks.term != self.term {
+                if (self.term != 0 && locks.term != self.term)
+                    || (self.version != 0 && locks.version != self.version)
+                {
                     let mut err = errorpb::Error::default();
                     err.set_stale_command(StaleCommand::default());
                     return Some(Err(KvError::from(err).into()));

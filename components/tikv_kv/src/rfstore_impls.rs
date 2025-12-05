@@ -25,7 +25,12 @@ pub struct RegionSnapshotExt<'a> {
 impl<'a> SnapshotExt for RegionSnapshotExt<'a> {
     #[inline]
     fn get_data_version(&self) -> Option<u64> {
-        None
+        // Return the region epoch version for in-memory pessimistic lock validation.
+        // This ensures we don't read stale locks after region split/merge.
+        self.snapshot
+            .region
+            .as_ref()
+            .map(|region| region.get_region_epoch().get_version())
     }
 
     fn is_max_ts_synced(&self) -> bool {

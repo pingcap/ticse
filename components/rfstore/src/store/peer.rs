@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     cmp,
     collections::VecDeque,
+    mem,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
@@ -516,6 +517,14 @@ pub(crate) struct Peer {
     /// The peers who want to rollback merge.
     pub want_rollback_merge_peers: HashSet<u64>,
 
+    /// Fence for in-memory pessimistic locks during region merge.
+    /// When non-zero, we are waiting for all in-flight writes to be applied
+    /// before proposing PrepareMerge. This ensures that locks marked as
+    /// "deleted" are actually deleted before we propose the lock snapshot.
+    pub prepare_merge_fence: u64,
+    /// Pending PrepareMerge request waiting for the fence condition to be met.
+    pub pending_prepare_merge: Option<RaftCmdRequest>,
+
     /// The known newest conf version and its corresponding peer list
     /// Send to these peers to check whether itself is stale.
     pub check_stale_conf_ver: u64,
@@ -635,6 +644,8 @@ impl Peer {
             bucket_version: 0,
             pending_merge_state: None,
             want_rollback_merge_peers: Default::default(),
+            prepare_merge_fence: 0,
+            pending_prepare_merge: None,
             check_stale_conf_ver: 0,
             check_stale_peers: vec![],
             encryption_key,
@@ -2646,6 +2657,33 @@ impl Peer {
             let mut reader = ctx.global.readers.get_mut(&self.region_id).unwrap();
             self.maybe_update_read_progress(reader.value_mut(), progress);
         }
+
+        // If a merge fence was set and the apply index has caught up, retry the pending
+        // PrepareMerge immediately instead of waiting for an external retry.
+        if self.prepare_merge_fence > 0 && applied_index >= self.prepare_merge_fence {
+            if let Some(req) = self.pending_prepare_merge.take() {
+                // Restore lock status before retrying PrepareMerge.
+                {
+                    let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+                    if pessimistic_locks.status == LocksStatus::MergingRegion {
+                        pessimistic_locks.status = LocksStatus::Normal;
+                    }
+                }
+                info!(
+                    "merge fence condition met, retrying PrepareMerge";
+                    "region_id" => self.region_id,
+                    "fence" => self.prepare_merge_fence,
+                    "applied_index" => applied_index,
+                );
+                self.prepare_merge_fence = 0;
+                let mut resp = RaftCmdResponse::default();
+                cmd_resp::bind_term(&mut resp, self.term());
+                // Internal retry; no callback.
+                self.propose(ctx, TraceContext::default(), Callback::None, req, resp);
+            } else {
+                self.prepare_merge_fence = 0;
+            }
+        }
     }
 
     fn response_read(
@@ -3158,6 +3196,31 @@ impl Peer {
         self.raft_group.transfer_leader(peer.get_id());
     }
 
+    /// Acknowledges a TransferLeader message. This is called on the follower
+    /// that will become the new leader after applying a TransferLeader
+    /// admin command.
+    ///
+    /// If `reply_cmd` is true, the message context is set to indicate this is a
+    /// reply to a TransferLeader command. The leader uses this context to know
+    /// that the follower has applied the command (and therefore all preceding
+    /// entries including pessimistic locks) and it's safe to proceed with
+    /// the actual leadership transfer.
+    pub(crate) fn ack_transfer_leader_msg(&mut self, reply_cmd: bool) {
+        // Context used to identify a TransferLeader command reply message.
+        const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
+
+        let mut msg = eraftpb::Message::new();
+        msg.set_from(self.peer_id());
+        msg.set_to(self.leader_id());
+        msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
+        msg.set_index(self.get_store().applied_index());
+        msg.set_log_term(self.term());
+        if reply_cmd {
+            msg.set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
+        }
+        self.raft_group.raft.msgs.push(msg);
+    }
+
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
@@ -3475,9 +3538,37 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         req: &mut RaftCmdRequest,
     ) -> Result<()> {
+        // Existing fence: require applied_index catch up before retrying PrepareMerge.
+        if self.prepare_merge_fence > 0 {
+            let applied_index = self.get_store().applied_index();
+            if applied_index >= self.prepare_merge_fence {
+                self.prepare_merge_fence = 0;
+                self.pending_prepare_merge = None;
+                // Reset lock status so subsequent merge attempt can proceed.
+                let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+                if pessimistic_locks.status == LocksStatus::MergingRegion {
+                    pessimistic_locks.status = LocksStatus::Normal;
+                }
+            } else {
+                self.pending_prepare_merge = Some(mem::take(req));
+                info!(
+                    "reject PrepareMerge because applied_index has not reached prepare_merge_fence";
+                    "region_id" => self.region_id,
+                    "applied_index" => applied_index,
+                    "prepare_merge_fence" => self.prepare_merge_fence
+                );
+                return Err(Error::PendingPrepareMerge(self.region_id));
+            }
+        }
+
         let last_index = self.raft_group.raft.raft_log.last_index();
         let (min_matched, min_committed) = self.get_min_progress()?;
-        if last_index != min_matched {
+        if min_matched == 0
+            || min_committed == 0
+            || last_index - min_matched > raft_ctx.cfg.merge_max_log_gap
+            || last_index - min_committed > raft_ctx.cfg.merge_max_log_gap * 2
+            || min_matched < self.last_sent_snapshot_idx
+        {
             return Err(box_err!(
                 "log gap too large, skip merge: matched: {}, committed: {}, last index: {}, last_snapshot: {}",
                 min_matched,
@@ -3485,6 +3576,32 @@ impl Peer {
                 last_index,
                 self.last_sent_snapshot_idx
             ));
+        }
+
+        // If in-memory locks exist and in-flight writes are pending, set a fence and
+        // wait.
+        {
+            let pessimistic_locks = self.txn_ext.pessimistic_locks.read();
+            if !pessimistic_locks.is_empty() {
+                if pessimistic_locks.status != LocksStatus::Normal {
+                    return Err(box_err!(
+                        "pessimistic locks status is {:?}, skip merging.",
+                        pessimistic_locks.status
+                    ));
+                }
+                let applied_index = self.get_store().applied_index();
+                if applied_index < last_index {
+                    drop(pessimistic_locks);
+                    self.prepare_merge_fence = last_index;
+                    self.pending_prepare_merge = Some(mem::take(req));
+                    info!(
+                        "start rejecting new proposals before prepare merge";
+                        "region_id" => self.region_id,
+                        "prepare_merge_fence" => last_index
+                    );
+                    return Err(Error::PendingPrepareMerge(self.region_id));
+                }
+            }
         }
 
         // Propose in-memory pessimistic locks before PrepareMerge.
@@ -3567,6 +3684,20 @@ impl Peer {
                 if !cs.has_initial_flush() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
+            }
+        }
+
+        // When prepare_merge_fence is active, reject non-PrepareMerge proposals.
+        // This ensures no new writes happen while we're waiting for in-flight
+        // writes to complete before proposing locks for merge.
+        if self.prepare_merge_fence > 0 {
+            let is_prepare_merge = req.has_admin_request()
+                && req.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge;
+            let is_rollback_merge = req.has_admin_request()
+                && req.get_admin_request().get_cmd_type() == AdminCmdType::RollbackMerge;
+            // Allow PrepareMerge (to retry) and RollbackMerge (to cancel)
+            if !is_prepare_merge && !is_rollback_merge {
+                return Err(Error::ProposalInMergingMode(self.region_id));
             }
         }
 
@@ -3920,8 +4051,19 @@ impl Peer {
     /// Sets the lock table status to `Normal` and updates the term and version
     /// to match the current peer state, enabling the scheduler to write
     /// pessimistic locks to this peer's in-memory lock table.
-    fn activate_in_memory_pessimistic_locks(&self) {
+    fn activate_in_memory_pessimistic_locks(&mut self) {
         fail_point!("activate_in_memory_pessimistic_locks");
+        // Clear any pending merge fence when becoming leader.
+        // The new leader starts fresh and any previous merge attempt is abandoned.
+        self.prepare_merge_fence = 0;
+        self.pending_prepare_merge = None;
+        {
+            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            if pessimistic_locks.status == LocksStatus::MergingRegion {
+                pessimistic_locks.status = LocksStatus::Normal;
+            }
+        }
+
         let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
         pessimistic_locks.status = LocksStatus::Normal;
         pessimistic_locks.term = self.term();
@@ -3933,8 +4075,19 @@ impl Peer {
     /// Sets the lock table status to `NotLeader`, clears all locks, and updates
     /// the term and version. This ensures stale locks are not retained when
     /// the peer is no longer the leader.
-    fn clear_in_memory_pessimistic_locks(&self) {
+    fn clear_in_memory_pessimistic_locks(&mut self) {
         fail_point!("clear_in_memory_pessimistic_locks");
+        // Clear any pending merge fence when losing leadership.
+        // The merge cannot proceed without leadership.
+        self.prepare_merge_fence = 0;
+        self.pending_prepare_merge = None;
+        {
+            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            if pessimistic_locks.status == LocksStatus::MergingRegion {
+                pessimistic_locks.status = LocksStatus::Normal;
+            }
+        }
+
         let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
         pessimistic_locks.status = LocksStatus::NotLeader;
         pessimistic_locks.clear();
@@ -4048,6 +4201,12 @@ impl Peer {
                     .last_cmd_index(AdminCmdType::PrepareMerge)
                     .is_some();
             if !is_merging {
+                // Clear merge fence on proposal failure - this is critical to avoid
+                // liveness issues. The fence was set in anticipation of the merge but
+                // now it failed, so we must clear it.
+                self.prepare_merge_fence = 0;
+                self.pending_prepare_merge = None;
+
                 let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
                 if pessimistic_locks.status == LocksStatus::MergingRegion {
                     pessimistic_locks.status = LocksStatus::Normal;
