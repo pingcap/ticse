@@ -102,6 +102,8 @@ pub enum Error {
     EntriesUnavailable,
     #[error("The entries of region is compacted")]
     EntriesCompacted,
+    #[error("max batch size exceeded")]
+    MaxBatchSizeExceeded,
     #[error("Other error: {0}")]
     Other(String),
 }

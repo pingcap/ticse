@@ -50,12 +50,13 @@ use tikv_util::{
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
     time::{duration_to_sec, SlowTimer},
-    trace, warn,
+    trace, txn_debug, warn,
     worker::Scheduler,
 };
+use trace_event::types::TraceContext;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask};
+use super::{write_engine_meta, CustomRaftLog, PeerStat, RequestInspector, SchemaTask};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -67,12 +68,14 @@ use crate::{
         peer::{Peer, StaleState},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
-        MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK, RAFT_INIT_LOG_INDEX,
+        util as _util,
+        util::KeysInfoFormatter,
+        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
+        MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
+        ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE,
+        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
+        RAFT_INIT_LOG_INDEX,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -277,7 +280,7 @@ impl<'a> PeerMsgHandler<'a> {
                         .raft_metrics
                         .propose_wait_time
                         .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
-                    self.propose_raft_command(cmd.request, cmd.callback, None);
+                    self.propose_raft_command(cmd.request, cmd.trace_ctx, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ApplyResult(res) => {
@@ -388,8 +391,8 @@ impl<'a> PeerMsgHandler<'a> {
                 self.check_gc_tombstones();
             }
         }
-        if self.ticker.is_on_tick(PEER_TICK_SWITCH_MEM_TABLE_CHECK) {
-            self.on_switch_mem_table_check_tick();
+        if self.ticker.is_on_tick(PEER_TICK_MAINTENANCE) {
+            self.on_maintenance_tick();
         }
         if self.ticker.is_on_tick(PEER_TICK_RAFT_LOG_GC) {
             self.on_raft_log_gc_tick();
@@ -403,7 +406,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_RAFT);
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
-        self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
+        self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
     }
@@ -414,7 +417,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.region().get_region_epoch().clone(),
             self.fsm.peer.peer.clone(),
         );
-        self.propose_raft_command(msg, cb, None);
+        self.propose_raft_command(msg, TraceContext::default(), cb, None);
     }
 
     fn on_capture_change(
@@ -447,6 +450,7 @@ impl<'a> PeerMsgHandler<'a> {
         let raft_router = self.ctx.global.router.clone();
         self.propose_raft_command(
             msg,
+            TraceContext::default(),
             Callback::Read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
@@ -1193,12 +1197,33 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn propose_raft_command(
         &mut self,
         msg: RaftCmdRequest,
+        trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
             return;
+        }
+
+        if let Callback::Write { .. } = &cb {
+            let tag = self.peer.tag();
+            let peer_id = self.fsm.peer_id();
+
+            txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
+                "PeerMsgHandler::propose_raft_command called";
+                "tag" => tag,
+                "peer_id" => peer_id,
+                "custom_req" => msg.custom_request
+                    .as_ref()
+                    .and_then(|r| {
+                        if r.data.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}", CustomRaftLog::new_from_data(&r.data)))
+                        }
+                    }).unwrap_or_default()
+            );
         }
 
         match self.pre_propose_raft_command(&msg) {
@@ -1232,7 +1257,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if !msg.get_requests().is_empty() && msg.get_requests()[0].has_ingest_sst() {
-            self.propose_ingest_sst(msg, cb);
+            self.propose_ingest_sst(msg, trace_ctx.clone(), cb);
             return;
         }
 
@@ -1245,13 +1270,13 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, cb, msg, resp);
+        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
     }
 
-    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, cb: Callback) {
+    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, trace_ctx: TraceContext, cb: Callback) {
         // This is a ingest sst request, we need to redirect to worker thread and
         // convert it to cloud engine format.
         let importer = self.ctx.global.importer.clone();
@@ -1271,7 +1296,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut custom_builder = CustomBuilder::new();
                     custom_builder.set_change_set(&cs);
                     cmd.set_custom_request(custom_builder.build());
-                    router.send_command(cmd, cb);
+                    router.send_command(cmd, trace_ctx, cb);
                 }
                 Err(e) => {
                     cb.invoke_with_response(new_error(e));
@@ -1474,20 +1499,20 @@ impl<'a> PeerMsgHandler<'a> {
         self.schedule_ask_split(keys);
     }
 
-    // For idle regions, we need tick to trigger switch mem-table to reduce memory
-    // consumption. Only the applier knows how large the mem-table is and when
-    // the mem-table has been switched, so we don't need to check anything, just
-    // send a message.
-    fn on_switch_mem_table_check_tick(&mut self) {
-        self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
-        if !self.peer.is_leader() {
-            return;
-        }
+    // For idle regions, we need tick to trigger switch mem-table and shrink
+    // lock_cache to reduce memory consumption. Only the applier knows how large
+    // the mem-table is and when the mem-table has been switched, so we don't
+    // need to check anything, just send a message.
+    fn on_maintenance_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_MAINTENANCE);
+        // We also send the message to follower to let follower do periodic maintenance
+        // task.
         let region_id = self.region_id();
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::CheckSwitchMemTable { region_id });
+            .push(ApplyMsg::Maintenance { region_id });
+        self.check_gc_tombstones();
     }
 
     fn on_prepare_split_region(
@@ -1502,7 +1527,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "prepare split error";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
-                "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
+                "split_keys" => %KeysInfoFormatter(split_keys.iter()),
                 "source" => source,
                 "error" => ?e,
             );
@@ -1514,7 +1539,7 @@ impl<'a> PeerMsgHandler<'a> {
             "on split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
-            "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
+            "split_keys" => %KeysInfoFormatter(split_keys.iter()),
             "source" => source,
         );
         let task = PdTask::AskBatchSplit {
@@ -1659,7 +1684,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_manual_major_compact(&mut self, major_compact: bool, callback: Callback) {
@@ -1679,7 +1704,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
@@ -1879,7 +1904,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {
@@ -1908,7 +1933,7 @@ impl<'a> PeerMsgHandler<'a> {
                 );
             }
         }));
-        self.propose_raft_command(cmd, cb, None);
+        self.propose_raft_command(cmd, TraceContext::default(), cb, None);
     }
 
     fn on_trigger_refresh_shard_states(&mut self) {
@@ -1962,7 +1987,7 @@ impl<'a> PeerMsgHandler<'a> {
                 info!("{} proposed meta change event", tag);
             }
         }));
-        self.propose_raft_command(req, cb, None);
+        self.propose_raft_command(req, TraceContext::default(), cb, None);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
@@ -2630,7 +2655,11 @@ impl<'a> PeerMsgHandler<'a> {
         // proposal forwarding.
         self.ctx.global.router.send(
             target_id,
-            PeerMsg::RaftCommand(RaftCommand::new(request, Callback::None)),
+            PeerMsg::RaftCommand(RaftCommand::new(
+                request,
+                TraceContext::default(),
+                Callback::None,
+            )),
         );
         Ok(())
     }
@@ -2649,7 +2678,7 @@ impl<'a> PeerMsgHandler<'a> {
             request.set_admin_request(admin);
             request
         };
-        self.propose_raft_command(req, Callback::None, None);
+        self.propose_raft_command(req, TraceContext::default(), Callback::None, None);
     }
 
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
@@ -2792,7 +2821,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn check_gc_tombstones(&self) {

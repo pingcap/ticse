@@ -32,7 +32,7 @@ use crate::{
     metrics::ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER,
     write_batch::{PeerBatch, WriteBatch},
     writer::WalWriter,
-    BackupTask, DfsStatistic, Error, NotifyOnDrop,
+    BackupTask, DfsMeter, Error, NotifyOnDrop,
 };
 
 // the maximum number of WriteBatch cached in memory for compact.
@@ -101,7 +101,7 @@ pub(crate) struct ServiceWorker {
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
     dfs_worker_healthy: Healthy,
     // Shared statistic across dfs worker and compact worker
-    statistics: Arc<DfsStatistic>,
+    statistics: Arc<DfsMeter>,
 }
 
 impl ServiceWorker {
@@ -120,7 +120,7 @@ impl ServiceWorker {
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
         // Create a shared statistic object for both compact worker and dfs worker.
-        let statistic = Arc::new(DfsStatistic::default());
+        let statistic = Arc::new(DfsMeter::default());
         let s3fs = lightweight_backup_config.as_ref().map(|cfg| {
             let s3fs = kvengine::dfs::S3Fs::new_from_config(cfg.dfs_config.clone());
             Arc::new(s3fs)
@@ -191,7 +191,7 @@ impl ServiceWorker {
         }
     }
 
-    pub(crate) fn dfs_statistic(&self) -> Option<Arc<DfsStatistic>> {
+    pub(crate) fn dfs_statistic(&self) -> Option<Arc<DfsMeter>> {
         if self.is_lightweight_enabled() {
             Some(self.statistics.clone())
         } else {

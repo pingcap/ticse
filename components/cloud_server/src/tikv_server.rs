@@ -35,6 +35,7 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
+use health_controller::HealthController;
 use kvengine::{
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
@@ -101,8 +102,7 @@ use tikv_util::{
     mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
-        disk::get_disk_capacity,
-        register_memory_usage_high_water,
+        disk, register_memory_usage_high_water,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
         SysQuota,
     },
@@ -307,7 +307,7 @@ impl TikvServer {
     ) -> TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
-        let config = cfg_controller.get_current();
+        let mut config = cfg_controller.get_current();
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
@@ -325,8 +325,18 @@ impl TikvServer {
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
+        config
+            .raft_store
+            .validate(
+                config.coprocessor.region_split_size,
+                config.coprocessor.region_split_keys,
+                config.coprocessor.enable_region_bucket,
+                config.coprocessor.region_bucket_size,
+            )
+            .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
         // Initialize raftstore channels.
-        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &config.raft_store);
+        let conf = Arc::new(VersionTrack::new(config.raft_store.clone()));
+        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, conf);
         let router = system.router();
 
         let thread_count = config.server.background_thread_count;
@@ -664,6 +674,7 @@ impl TikvServer {
                 ),
             ),
             self.raw_engines.kv.clone(),
+            Some(self.region_info_accessor.clone()),
         );
         let store_meta = Arc::new(Mutex::new(store_meta));
         self.engines = Some(TikvEngines { store_meta, engine });
@@ -777,18 +788,22 @@ impl TikvServer {
             Box::new(overload_cfg_manager),
         );
 
+        let health_controller = HealthController::new();
         let storage_read_pool_handle = unified_read_pool.handle();
 
         // Build scheduler pool based on configuration
+        let mut scheduler_runtime = None;
         let scheduler_pool = if self.config.storage.use_separated_scheduler_pool {
             // Separated mode: build dedicated scheduler pool
             let pool = if self.config.storage.scheduler_use_tokio {
-                tikv::storage::txn::sched_pool::SchedPool::new_tokio(
+                let (pool, runtime) = tikv::storage::txn::sched_pool::SchedPool::new_tokio(
                     engines.engine.clone(),
                     self.config.storage.scheduler_worker_pool_size,
                     self.pd_client.feature_gate().clone(),
                     "sched-tokio-pool",
-                )
+                );
+                scheduler_runtime = Some(runtime);
+                pool
             } else {
                 tikv::storage::txn::sched_pool::SchedPool::new_yatp(
                     engines.engine.clone(),
@@ -836,21 +851,9 @@ impl TikvServer {
 
         let server_config = Arc::new(VersionTrack::new(self.config.server.clone()));
 
-        self.config
-            .raft_store
-            .validate(
-                self.config.coprocessor.region_split_size,
-                self.config.coprocessor.region_split_keys,
-                self.config.coprocessor.enable_region_bucket,
-                self.config.coprocessor.region_bucket_size,
-            )
-            .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-
-        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
-            raft_store,
             self.pd_client.clone(),
             self.background_worker.clone(),
             tikv_build_version(),
@@ -907,7 +910,9 @@ impl TikvServer {
             self.env.clone(),
             unified_read_pool,
             debug_thread_pool,
+            health_controller.clone(),
             check_leader_scheduler,
+            scheduler_runtime,
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
         cfg_controller.register(
@@ -972,9 +977,17 @@ impl TikvServer {
             engines.store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
+            health_controller,
             self.concurrency_manager.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
+
+        // RfstoreConfigManager is only available after node started.
+        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
+        cfg_controller.register(
+            tikv::config::Module::Raftstore,
+            Box::new(rfstore_cfg_manager),
+        );
 
         initial_metric(&self.config.metric);
 
@@ -1247,6 +1260,10 @@ impl TikvServer {
         self.raw_engines.raft.clone()
     }
 
+    pub fn get_raft_kv(&self) -> Option<RaftKv> {
+        self.engines.as_ref().map(|es| es.engine.clone())
+    }
+
     pub fn get_store_id(&self) -> u64 {
         self.servers.as_ref().unwrap().node.id()
     }
@@ -1473,7 +1490,7 @@ impl TikvServer {
             return;
         }
         let data_path = PathBuf::from(data_dir);
-        match get_disk_capacity(&data_path) {
+        match disk::get_capacity(&data_path) {
             Ok(cap) => {
                 if cap < K8S_MIN_DISK_CAPACITY {
                     fatal!(

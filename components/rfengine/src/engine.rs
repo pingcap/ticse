@@ -125,6 +125,18 @@ impl RfEngine {
     }
 }
 
+impl RfEngine {
+    #[inline]
+    pub fn db_dir(&self) -> Option<&Path> {
+        Some(&self.core.dir)
+    }
+
+    #[inline]
+    pub fn wal_dir(&self) -> Option<&Path> {
+        Some(self.core.wal_dir())
+    }
+}
+
 pub struct RfEngineCore {
     /// The primary directory holding engine data (e.g., WAL files).
     pub dir: PathBuf,
@@ -177,7 +189,8 @@ pub struct RfEngineCore {
     pub(crate) in_mem_rlog_epoch_count: u32,
 
     /// DFS statistics collected by DFS worker.
-    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+    pub(crate) dfs_statistics: Arc<DfsMeter>,
+
     pub(crate) dfs_worker_healthy: Healthy,
 
     _lock: fslock::LockFile, // hold lock to avoid release
@@ -231,26 +244,16 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
-        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
-        let writer = WalWriter::new(
-            wal_dir,
-            wal_size as usize,
-            compression_threshold,
-            compacted_epoch.clone(),
-            writer_type,
-            cfg.write_throttle_duration.0,
-        );
+        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
             let wal_secondary_dir = PathBuf::from(&cfg.wal_secondary_dir);
             let secondary_writer = WalWriter::new(
                 &wal_secondary_dir,
-                wal_size as usize,
-                compression_threshold,
+                cfg,
                 compacted_epoch.clone(),
                 writer_type,
-                cfg.write_throttle_duration.0,
             );
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
@@ -284,14 +287,8 @@ impl RfEngineCore {
         }
         {
             let async_wal_writer = if en.is_async_wal_enabled() {
-                let mut async_wal_writer = WalWriter::new(
-                    dir,
-                    wal_size as usize,
-                    compression_threshold,
-                    compacted_epoch.clone(),
-                    WriterType::Async,
-                    cfg.write_throttle_duration.0,
-                );
+                let mut async_wal_writer =
+                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
             } else {
@@ -742,14 +739,18 @@ impl RfEngineCore {
         }
     }
 
-    pub fn take_dfs_stats(&self) -> EngineDfsStats {
-        let dfs = self.dfs_statistics.record_and_reset();
+    pub fn get_dfs_stats(&self) -> EngineDfsStats {
+        let dfs = self.dfs_statistics.measure();
         RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
         RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
         EngineDfsStats {
             requests: dfs.request_count,
             uploaded_bytes: dfs.uploaded_bytes,
         }
+    }
+
+    pub fn dfs_stats(&self) -> &Arc<DfsMeter> {
+        &self.dfs_statistics
     }
 
     /// Dumps the state of the region.

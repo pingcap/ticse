@@ -16,10 +16,20 @@ use serde_with::with_prefix;
 use tikv_util::{
     box_err,
     config::{ReadableDuration, ReadableSize},
-    sys::SysQuota,
+    sys::{path_in_diff_mount_point, SysQuota},
     warn,
 };
 use time::Duration as TimeDuration;
+
+/// Maximum number of peer messages processed per scheduler tick.
+///
+/// Background:
+/// - Derived from OSS TiKV's effective cap: `store-max-batch-size ×
+///   messages-per-tick`.
+/// - In Next-Gen, `store-max-batch-size` no longer means "number of FSMs per
+///   tick"; we keep the same effective ceiling for compatibility.
+/// - Example (OSS defaults): `256 × 4096`.
+const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
@@ -210,10 +220,6 @@ pub struct Config {
     #[online_config(skip)]
     pub clean_stale_peer_delay: ReadableDuration,
 
-    // TODO: slow store detection is not support yet.
-    // Interval to inspect the latency of raftstore for slow store detection.
-    pub inspect_interval: ReadableDuration,
-
     // TODO: resolved_ts is not support yet.
     // Interval to report min resolved ts, if it is zero, it means disabled.
     pub report_min_resolved_ts_interval: ReadableDuration,
@@ -254,9 +260,18 @@ pub struct Config {
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
 
-    #[online_config(skip)]
+    // Deprecated.
     /// Maximum size of every local read task batch.
+    #[online_config(hidden)]
     pub local_read_batch_size: u64,
+    // Deprecated.
+    #[online_config(hidden)]
+    pub cmd_batch: bool,
+    // Deprecated.
+    /// Capacity of the internal channel for raftstore batch processing.
+    /// Larger values allow more concurrent requests but increase memory usage.
+    #[online_config(hidden)]
+    pub channel_capacity: usize,
 
     // =====================================================================
     // Valid configurations
@@ -350,8 +365,6 @@ pub struct Config {
     #[serde(flatten, with = "prefix_store")]
     pub store_batch_system: BatchSystemConfig,
 
-    pub cmd_batch: bool,
-
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
     #[doc(hidden)]
@@ -373,6 +386,22 @@ pub struct Config {
     /// applying raft logs before being marked as ready.
     #[online_config(hidden)]
     pub store_busy_apply_check_window: ReadableDuration,
+
+    #[online_config(hidden)]
+    // Interval to inspect the latency of rfstore for slow store detection.
+    pub inspect_interval: ReadableDuration,
+    #[online_config(hidden)]
+    // Interval to inspect the latency of flushes on kvdb for slow store detection.
+    // If the kvdb uses the same mount path with raftdb, the default value will be
+    // optimized to `0` to avoid duplicated inspection.
+    pub inspect_kvdb_interval: ReadableDuration,
+    #[online_config(hidden)]
+    // Interval to inspect the network latency between PD and tikv for slow store detection.
+    pub inspect_network_interval: ReadableDuration,
+    #[doc(hidden)]
+    #[online_config(hidden)]
+    /// Threshold of CPU utilization to inspect for slow store detection.
+    pub inspect_cpu_util_thd: f64,
 
     // =====================================================================
     // Extra configs for Next-gen
@@ -409,12 +438,6 @@ pub struct Config {
     /// next-gen engine.
     pub io_worker_min_write_duration: ReadableDuration,
 
-    // Deprecated. This config is not used anymore.
-    /// Capacity of the internal channel for raftstore batch processing.
-    /// Larger values allow more concurrent requests but increase memory usage.
-    #[online_config(skip)]
-    pub channel_capacity: usize,
-
     /// Enable inner key offset optimization for next-gen engine.
     /// Used for advanced key encoding and fast lookups.
     #[doc(hidden)]
@@ -433,10 +456,11 @@ pub struct Config {
     // Maximum number of split_keys in a split region request.
     pub split_region_max_keys: usize,
 
-    /// Interval (ms) to check region whether to switch mem-table for write
-    /// separation. Used in next-gen engine to optimize write amplification
-    /// and memory usage.
-    pub switch_mem_table_check_tick_interval: ReadableDuration,
+    // Interval (ms) to do maintenance task like
+    //  - switch mem-table
+    //  - shrink lock_cache
+    //  - compaction to gc tombstone
+    pub maintenance_tick_interval: ReadableDuration,
 
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
@@ -506,7 +530,6 @@ impl Default for Config {
             io_reschedule_hotpot_duration: ReadableDuration::secs(5),
             raft_msg_flush_interval: ReadableDuration::micros(250),
             clean_stale_peer_delay: ReadableDuration::minutes(0),
-            inspect_interval: ReadableDuration::millis(500),
             report_min_resolved_ts_interval: ReadableDuration::secs(1),
             report_region_buckets_tick_interval: ReadableDuration::secs(10),
             max_snapshot_file_raw_size: ReadableSize::mb(100),
@@ -557,6 +580,14 @@ impl Default for Config {
             cmd_batch: true,
             region_max_size: ReadableSize(0),
             region_split_size: ReadableSize::mb(SPLIT_SIZE_MB),
+            inspect_interval: ReadableDuration::millis(100),
+            inspect_kvdb_interval: ReadableDuration::millis(100),
+            inspect_network_interval: ReadableDuration::millis(0), // disabled by default
+            // The default value of `inspect_cpu_util_thd` is 0.5, which means
+            // when the cpu utilization is greater than 40%, the store might be
+            // regarded as a slow node if there exists delayed inspected messages.
+            // It's good enough for most cases to reduce the false positive rate.
+            inspect_cpu_util_thd: 0.5,
             // Extra configs for Next-gen
             local_file_gc_tick_interval: ReadableDuration::minutes(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
@@ -572,7 +603,7 @@ impl Default for Config {
             region_bucket_size: ReadableSize::mb(96),
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
-            switch_mem_table_check_tick_interval: ReadableDuration::minutes(1),
+            maintenance_tick_interval: ReadableDuration::minutes(1),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
@@ -756,10 +787,12 @@ impl Config {
                 limit
             ));
         }
+
         if let Some(size) = self.apply_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
+            if size == 0 || size > MAX_BATCH_SIZE_PER_TICK {
                 return Err(box_err!(
-                    "apply-max-batch-size should be greater than 0 and less than or equal to 10240"
+                    "apply-max-batch-size should be greater than 0 and less than or equal to {}",
+                    MAX_BATCH_SIZE_PER_TICK
                 ));
             }
         } else {
@@ -776,9 +809,10 @@ impl Config {
             self.store_batch_system.low_priority_pool_size = 0;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
+            if size == 0 || size > MAX_BATCH_SIZE_PER_TICK {
                 return Err(box_err!(
-                    "store-max-batch-size should be greater than 0 and less than or equal to 10240"
+                    "store-max-batch-size should be greater than 0 and less than or equal to {}",
+                    MAX_BATCH_SIZE_PER_TICK
                 ));
             }
         } else if self.hibernate_regions {
@@ -883,7 +917,7 @@ impl Config {
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
             self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
-            self.switch_mem_table_check_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 self.local_file_gc_tick_interval.0 = self.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
@@ -898,6 +932,14 @@ impl Config {
             self.schema_worker_count = self.schema_worker_count.max(2);
         }
 
+        let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
+        if self.aux_worker_count > cpu_cores_quota {
+            return Err(box_err!(
+                "aux_worker_count must be smaller or equal to {}",
+                cpu_cores_quota
+            ));
+        }
+
         (|| {
             fail_point!(
                 "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
@@ -908,6 +950,24 @@ impl Config {
         })();
 
         Ok(())
+    }
+
+    pub fn optimize_for(&mut self, rf_wal_dir: &str, rfdb_dir: &str, kvdb_dir: &str) {
+        // Optimize the inspector configurations.
+        let kvengine_independent_with_rfengine = path_in_diff_mount_point(rf_wal_dir, kvdb_dir)
+            && path_in_diff_mount_point(rfdb_dir, kvdb_dir);
+        self.tune_inspector_configs(kvengine_independent_with_rfengine);
+    }
+
+    /// Optimize the interval of different inspectors according to the
+    /// configuration.
+    fn tune_inspector_configs(&mut self, separated_raft_mount_path: bool) {
+        // If the kvdb uses the same mount path with raftdb, the health status
+        // of kvdb will be inspected by raftstore automatically. So it's not necessary
+        // to inspect kvdb.
+        if !separated_raft_mount_path {
+            self.inspect_kvdb_interval = ReadableDuration::ZERO;
+        }
     }
 
     // TODO
@@ -976,6 +1036,34 @@ mod tests {
             cfg.raft_log_gc_no_kv_count,
             default_cfg.raft_log_gc_no_kv_count
         );
+    }
+
+    #[test]
+    fn test_config_optimization() {
+        let mut cfg = Config::new();
+
+        cfg.optimize_for("./", "./", "./");
+        assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
+
+        cfg.inspect_kvdb_interval = ReadableDuration::secs(10);
+        cfg.tune_inspector_configs(false);
+        assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
+
+        cfg = Config::new();
+        cfg.inspect_kvdb_interval = ReadableDuration::secs(1);
+        cfg.tune_inspector_configs(false);
+        assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
+        cfg.tune_inspector_configs(true);
+        assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
+
+        cfg.inspect_kvdb_interval = ReadableDuration::secs(1);
+        cfg.tune_inspector_configs(true);
+        assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::secs(1));
+
+        cfg = Config::new();
+        cfg.inspect_kvdb_interval = ReadableDuration::millis(1);
+        cfg.tune_inspector_configs(true);
+        assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::millis(1));
     }
 }
 
