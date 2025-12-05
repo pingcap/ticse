@@ -341,6 +341,7 @@ impl<'a> PeerMsgHandler<'a> {
             CasualMessage::ClearColumnar { restore_version } => {
                 self.on_clear_columnar(restore_version)
             }
+            CasualMessage::ClearFtsIndex => self.on_clear_fts_index(),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
             CasualMessage::ForceSwitchMemTable {
                 current_size,
@@ -1779,6 +1780,21 @@ impl<'a> PeerMsgHandler<'a> {
             clear_columnar.set_restore_version(shard_meta.schema.restore_ver());
         }
         info!("{} propose clear_columnar", self.peer.tag());
+        self.propose_change_set(change_set, Callback::None);
+    }
+
+    fn on_clear_fts_index(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        if !shard_meta.schema.has_value() {
+            return;
+        }
+        let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
+        let fts_update = change_set.mut_fts_update();
+        fts_update.set_clear_all(true);
+        info!("{} propose clear_fts_index", self.peer.tag());
         self.propose_change_set(change_set, Callback::None);
     }
 

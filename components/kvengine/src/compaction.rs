@@ -2363,12 +2363,8 @@ impl Engine {
         });
 
         info!(
-            "{} trigger FTS add index: {} new indexes, {} columnar files, current_snap_version: {}",
-            tag,
-            n_fts_indexes,
-            n_col_files,
-            current_fts_snap_version;
-            "total_size" => total_size
+            "{} trigger FTS add index: {} new indexes, {} columnar files, current_fts_snap_version: {}, total_size: {}",
+            tag, n_fts_indexes, n_col_files, current_fts_snap_version, total_size,
         );
 
         Some(self.comp_client.compact(req).await)
@@ -6468,6 +6464,9 @@ async fn fts_add_index_update(
         snap_version: req.current_snap_version,
     };
 
+    // TODO: support splitting multiple FTS files from columnar files of L0/L1/L2.
+    // The `columnar_files` could be too large, so we need to split it into multiple
+    // FTS files.
     let convert_result = columnar_l0_to_fts_l0(conversion_opts)
         .await
         .map_err(|e| -> Error {
