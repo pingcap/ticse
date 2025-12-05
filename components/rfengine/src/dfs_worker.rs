@@ -1075,7 +1075,7 @@ mod tests {
             rx,
             tx,
             service_worker_epoch,
-            Arc::new(DfsStatistic::default()),
+            Arc::new(DfsMeter::default()),
         );
 
         // Set buffer
