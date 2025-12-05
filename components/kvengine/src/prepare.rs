@@ -38,6 +38,7 @@ use crate::{
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         file::{FdCache, File, InMemFile, LocalFile},
+        fts::FtsCache,
         get_local_dir,
         schema_file::SchemaFile,
         sstable::{SsTable, SsTableCore, SsTableProperty, PROP_KEY_MAX_TS},
@@ -354,6 +355,7 @@ impl EngineCore {
                     self.cache.clone(),
                     None,
                     None,
+                    FtsCache::disabled(),
                     encryption_key.clone(),
                     self.columnar_meta_cache.clone(),
                 )?;
@@ -474,6 +476,7 @@ impl EngineCore {
             self.cache.clone(),
             None,
             None,
+            FtsCache::disabled(),
             encryption_key,
             self.columnar_meta_cache.clone(),
         )?;

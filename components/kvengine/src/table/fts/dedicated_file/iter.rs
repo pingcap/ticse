@@ -37,7 +37,7 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
         };
 
         // 3. Get Handle Block data and verify
-        let accessor = self.access_hblock(block_idx).await?;
+        let accessor = self.cached_hblock_at(block_idx).await?;
         has_newer_version(
             pk_encoded,
             version,
@@ -51,7 +51,7 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
     #[inline]
     async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
         let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
-        let accessor = self.access_hblock(block_idx).await?;
+        let accessor = self.cached_hblock_at(block_idx).await?;
         let pk = accessor.encoded_pk_at(local_doc_id);
         let version = accessor.version_at(local_doc_id);
         let is_deleted = accessor.is_deleted_at(local_doc_id);
@@ -101,7 +101,7 @@ impl<Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Pk> {
                 }
 
                 // Load next handle block
-                let block_accessor = self.file.access_hblock(self.next_hblock).await?;
+                let block_accessor = self.file.cached_hblock_at(self.next_hblock).await?;
 
                 self.current_hblock = Some(block_accessor);
                 self.next_hblock += 1;

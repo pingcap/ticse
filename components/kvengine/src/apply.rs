@@ -21,7 +21,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
-        fts::{CacheType, EDedicatedFile, FtsLevels, HBlockCache, PackedFile},
+        fts::{EDedicatedFile, FtsCache, FtsLevels, PackedFile},
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
@@ -125,6 +125,7 @@ impl ChangeSet {
         cache: BlockCache,
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         columnar_file_cache: Option<ColumnarFileCache>,
+        fts_cache: FtsCache,
         encryption_key: Option<EncryptionKey>,
         columnar_meta_cache: ColumnarMetaCache,
     ) -> Result<()> {
@@ -156,7 +157,7 @@ impl ChangeSet {
                 self.vec_index_files.insert(id, file);
             }
             FileType::FtsPackedFile => {
-                let file = PackedFile::new(file).map_err(|e| {
+                let file = PackedFile::new(file, fts_cache).map_err(|e| {
                     Error::ErrOpen(format!("Failed to open FTS file {}: {}", id, e))
                 })?;
                 match meta.level {
@@ -171,11 +172,9 @@ impl ChangeSet {
                 };
             }
             FileType::FtsDedicatedFile => {
-                let file = EDedicatedFile::new(
-                    file,
-                    HBlockCache::new(CacheType::None, 0), // FIXME: use proper cache
-                )
-                .map_err(|e| Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e)))?;
+                let file = EDedicatedFile::new(file, fts_cache).map_err(|e| {
+                    Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e))
+                })?;
                 self.fts_l2_files.insert(id, file);
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),

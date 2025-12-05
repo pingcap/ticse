@@ -64,7 +64,7 @@ use crate::{
         fts::{
             columnar_l0_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, rewrite_dedicated_file,
             rewrite_packed_file, ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions,
-            EDedicatedFile, FtsBuildOptions, FtsLevels, HBlockCache, InplaceResult, InplaceSpec,
+            EDedicatedFile, FtsBuildOptions, FtsCache, FtsLevels, InplaceResult, InplaceSpec,
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
         },
         get_local_dir,
@@ -3714,7 +3714,7 @@ async fn compact_fts_inplace(
         .await?;
         for file in files {
             let file_id = file.id();
-            let packed = PackedFile::new(file).map_err(|e| -> Error {
+            let packed = PackedFile::new(file, FtsCache::disabled()).map_err(|e| -> Error {
                 box_err!("Failed to open FTS packed file {}: {}", file_id, e)
             })?;
             packed_files.insert(file_id, packed);
@@ -3736,9 +3736,10 @@ async fn compact_fts_inplace(
         .await?;
         for file in files {
             let file_id = file.id();
-            let dedicated = EDedicatedFile::new(file, HBlockCache::None).map_err(|e| -> Error {
-                box_err!("Failed to open FTS dedicated file {}: {}", file_id, e)
-            })?;
+            let dedicated =
+                EDedicatedFile::new(file, FtsCache::disabled()).map_err(|e| -> Error {
+                    box_err!("Failed to open FTS dedicated file {}: {}", file_id, e)
+                })?;
             dedicated_files.insert(file_id, dedicated);
         }
     }
@@ -6548,7 +6549,7 @@ async fn fts_l0_compact(
 
     let mut packed_files = Vec::with_capacity(files.len());
     for file in files {
-        let packed = PackedFile::new(file)
+        let packed = PackedFile::new(file, FtsCache::disabled())
             .map_err(|e| -> Error { box_err!("Failed to open FTS packed file: {}", e) })?;
         packed_files.push(packed);
     }
@@ -6632,7 +6633,7 @@ async fn fts_l2_compact(
 
     let mut dedicated_files = Vec::with_capacity(files.len());
     for file in files {
-        let dedicated = EDedicatedFile::new(file, HBlockCache::None)
+        let dedicated = EDedicatedFile::new(file, FtsCache::disabled())
             .map_err(|e| -> Error { box_err!("Failed to open dedicated file: {}", e) })?;
         dedicated_files.push(dedicated);
     }

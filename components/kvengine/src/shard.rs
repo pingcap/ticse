@@ -434,6 +434,7 @@ impl Shard {
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
+                        ctx.fts_cache.clone(),
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
                     )?;
@@ -486,6 +487,7 @@ impl Shard {
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
+                        ctx.fts_cache.clone(),
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
                     )?;
