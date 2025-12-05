@@ -241,7 +241,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     let mut lp_iter = file.lp_iter()?;
     let lp = lp_iter.next_lp().await?.expect("lp expected");
     let lp = lp.as_int_lp()?;
-    assert_eq!(lp.read_tantivy_index()?.n_docs(), expected.len());
+    assert_eq!(lp.cached_read_index()?.n_docs(), expected.len());
     let mut iter = lp.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {
@@ -254,7 +254,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
 async fn assert_dedicated_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     let (_guard, file) = DedicatedFile::from_buffer(data.as_ref()).await?;
     let file = file.as_int()?;
-    assert_eq!(file.read_tantivy_index().await?.n_docs(), expected.len());
+    assert_eq!(file.cached_read_index().await?.n_docs(), expected.len());
     let mut iter = file.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {

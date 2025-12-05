@@ -17,7 +17,7 @@ use crate::{
     codecutil::BytesExt,
     table::{
         file::{File, TtlCache},
-        fts::{HBlockCache, HBlockCacheKey},
+        fts::{CacheKeyRef, FtsCache},
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
@@ -233,14 +233,13 @@ impl<Pk> Clone for DedicatedFile<Pk> {
 /// Core implementation of DedicatedFile
 struct DedicatedFileCore<Pk> {
     file: Arc<dyn File>,
+    cache: FtsCache,
 
     iblock: TtlCache<ftspb::DedFileIBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
     props: ftspb::DedFilePropBlock,
     footer: DedicatedFileFooter,
     hblock_checked: RwLock<Vec<bool>>, // AtomicBool would be better
-
-    hblock_accessor_cache: HBlockCache,
 
     // Tantivy index cache - Caches initialized tantivy Index.
     // tantivy_index_cache: OnceCell<tantivy::Index>,
@@ -412,8 +411,8 @@ impl DedicatedFile<()> {
     }
 
     /// Create a new DedicatedFile from a remote file.
-    pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<EDedicatedFile> {
-        EDedicatedFile::new(file, hblock_cache)
+    pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<EDedicatedFile> {
+        EDedicatedFile::new(file, cache)
     }
 
     /// Calculate IA segment offsets for an FTS dedicated file based on handle
@@ -525,7 +524,7 @@ impl BoundedDataSet for EDedicatedFile {
 }
 
 impl EDedicatedFile {
-    pub fn new(file: Arc<dyn File>, hblock_cache: HBlockCache) -> Result<Self> {
+    pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<Self> {
         let footer = DedicatedFile::load_footer(file.as_ref())?;
         let props = DedicatedFile::load_props(file.as_ref(), &footer)?;
 
@@ -535,12 +534,13 @@ impl EDedicatedFile {
             Ok(EDedicatedFile::Int(DedicatedFile(Arc::new(
                 DedicatedFileCore {
                     file,
+                    cache,
+
                     iblock: TtlCache::default(),
                     pk_filter: TtlCache::default(),
                     props,
                     footer,
                     hblock_checked: RwLock::new(vec![]),
-                    hblock_accessor_cache: hblock_cache,
 
                     _marker: std::marker::PhantomData,
                 },
@@ -549,12 +549,13 @@ impl EDedicatedFile {
             Ok(EDedicatedFile::Common(DedicatedFile(Arc::new(
                 DedicatedFileCore {
                     file,
+                    cache,
+
                     iblock: TtlCache::default(),
                     pk_filter: TtlCache::default(),
                     props,
                     footer,
                     hblock_checked: RwLock::new(vec![]),
-                    hblock_accessor_cache: hblock_cache,
 
                     _marker: std::marker::PhantomData,
                 },
@@ -564,10 +565,10 @@ impl EDedicatedFile {
 
     /// Build a Tantivy reader backed by this dedicated file.
     #[inline]
-    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+    pub async fn cached_read_index(&self) -> Result<Arc<clara_fts::IndexReader>> {
         match self {
-            EDedicatedFile::Int(f) => f.read_tantivy_index().await,
-            EDedicatedFile::Common(f) => f.read_tantivy_index().await,
+            EDedicatedFile::Int(f) => f.cached_read_index().await,
+            EDedicatedFile::Common(f) => f.cached_read_index().await,
         }
     }
 
@@ -707,9 +708,15 @@ impl<Pk: PkType> DedicatedFile<Pk> {
 
     /// Build a Tantivy reader backed by this dedicated file.
     #[inline]
-    pub async fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
-        let bytes_dir = self.load_tantivy_directory().await?;
-        clara_fts::IndexReader::new(bytes_dir)
+    pub async fn cached_read_index(&self) -> Result<Arc<clara_fts::IndexReader>> {
+        self.0
+            .cache
+            .get_async(CacheKeyRef::DedicatedIndex { file_id: self.id() }, async {
+                let bytes_dir = self.load_tantivy_directory().await?;
+                let reader = Arc::new(clara_fts::IndexReader::new(bytes_dir)?);
+                Ok(reader)
+            })
+            .await
     }
 
     async fn load_tantivy_directory(&self) -> Result<BytesDirRO> {
@@ -843,31 +850,26 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         }
     }
 
-    async fn access_hblock(&self, block_idx: usize) -> Result<Arc<HBlockAccessor<Pk>>> {
-        let cache_key = HBlockCacheKey::new(self.0.file.id(), block_idx);
-        let init = async {
-            let accessor = self.load_hblock_accessor(block_idx).await?;
-            // Wrap in Arc<dyn Any> for type-erased storage
-            let arc_accessor: Arc<HBlockAccessor<Pk>> = Arc::new(accessor);
-            Ok::<_, anyhow::Error>(arc_accessor as Arc<dyn std::any::Any + Send + Sync>)
-        };
-
-        let cached = self
-            .0
-            .hblock_accessor_cache
-            .try_get_with_async(cache_key, init)
-            .await?;
-
-        // Downcast from Arc<dyn Any> back to Arc<HBlockAccessor<Pk>>
-        cached
-            .downcast::<HBlockAccessor<Pk>>()
-            .map_err(|_| anyhow!("PK type mismatch in cache"))
+    async fn cached_hblock_at(&self, block_idx: usize) -> Result<Arc<HBlockAccessor<Pk>>> {
+        self.0
+            .cache
+            .get_async(
+                CacheKeyRef::DedicatedHBlock {
+                    file_id: self.0.file.id(),
+                    block_idx: block_idx as u64,
+                },
+                async {
+                    let accessor = self.load_hblock_accessor(block_idx).await?;
+                    Ok(Arc::new(accessor))
+                },
+            )
+            .await
     }
 }
 
 /// A zero-copy accessor for reading Handle Block.
 #[derive(Clone)]
-pub struct HBlockAccessor<Pk: PkType> {
+pub(in crate::table::fts) struct HBlockAccessor<Pk: PkType> {
     data: Bytes,
     n_pk: u32,
 

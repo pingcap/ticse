@@ -13,7 +13,7 @@ use crate::{
         file::File,
         fts::{
             iter::{CommonPk, IntPk, PkReader},
-            CacheType, HBlockCacheKey,
+            FtsCache,
         },
         ChecksumType,
     },
@@ -32,8 +32,7 @@ impl DedicatedFile<()> {
             )
             .await;
         let file: Arc<dyn File> = Arc::new(ia_file);
-        let cache = HBlockCache::new(CacheType::None, 0);
-        Ok((tester, DedicatedFile::new(file, cache)?))
+        Ok((tester, DedicatedFile::new(file, FtsCache::disabled())?))
         // tester must be placed as left so that it can be dropped after
         // packed_file
     }
@@ -48,7 +47,7 @@ impl DedicatedFile<()> {
             )
             .await;
         let file: Arc<dyn File> = Arc::new(ia_file);
-        let cache = HBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
+        let cache = FtsCache::new(10 * 1024 * 1024 /* 10MB */);
         Ok((tester, DedicatedFile::new(file, cache)?))
         // tester must be placed as left so that it can be dropped after
         // packed_file
@@ -503,12 +502,6 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         assert!(result.is_ok());
         assert!(result.unwrap());
 
-        // test cache init
-        let cache_key = HBlockCacheKey::new(dedicated_file.0.file.id(), idx);
-        if let HBlockCache::Quick(cache) = &dedicated_file.0.hblock_accessor_cache {
-            assert!(cache.get(&cache_key).is_some());
-        }
-
         let result = dedicated_file
             .has_newer_version(&IntPk::encode(pk), 300, 200)
             .await;
@@ -574,12 +567,6 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         assert!(result.is_ok());
         assert!(result.unwrap());
 
-        // test cache init
-        let cache_key = HBlockCacheKey::new(dedicated_file.0.file.id(), idx);
-        if let HBlockCache::Quick(cache) = &dedicated_file.0.hblock_accessor_cache {
-            assert!(cache.get(&cache_key).is_some());
-        }
-
         let result = dedicated_file.has_newer_version(&pk_bytes, 300, 200).await;
         assert!(result.is_ok());
         assert!(!result.unwrap());
@@ -611,7 +598,7 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         )
         .await;
     let file = Arc::new(ia_file);
-    let cache = HBlockCache::new(CacheType::Quick, 10 * 1024 * 1024 /* 10MB */);
+    let cache = FtsCache::new(10 * 1024 * 1024 /* 10MB */);
     let dedicated_file_1 = DedicatedFile::new(file, cache.clone())?;
 
     let dedicated_file_1 = dedicated_file_1.as_int().unwrap();
@@ -670,14 +657,6 @@ async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
         .await;
     assert!(result.is_ok());
     assert!(result.unwrap());
-
-    // test cache hit
-    let cache_key1 = HBlockCacheKey::new(dedicated_file_1.0.file.id(), idx1);
-    let cache_key2 = HBlockCacheKey::new(dedicated_file_2.0.file.id(), idx2);
-    if let HBlockCache::Quick(cache) = &dedicated_file_1.0.hblock_accessor_cache {
-        assert!(cache.get(&cache_key1).is_some());
-        assert!(cache.get(&cache_key2).is_some());
-    }
 
     Ok(())
 }

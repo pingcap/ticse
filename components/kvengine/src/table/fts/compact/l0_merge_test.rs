@@ -53,11 +53,11 @@ fn tracked(pairs: &[(i64, i64)]) -> HashSet<(i64, i64)> {
 }
 
 fn index_doc_count<Pk: PkType>(lp: &PackedFileLp<Pk>) -> Result<u32> {
-    Ok(lp.read_tantivy_index()?.n_docs() as u32)
+    Ok(lp.cached_read_index()?.n_docs() as u32)
 }
 
 fn search_doc_ids<Pk: PkType>(lp: &PackedFileLp<Pk>, term: &str) -> Result<Vec<u32>> {
-    let reader = lp.read_tantivy_index()?;
+    let reader = lp.cached_read_index()?;
     let mut info = PlainFtsQueryInfo::default();
     info.query = term.to_owned();
     let query = make_unscored_query(&info);
@@ -304,7 +304,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
     let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
-    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = merged.cached_get_lp(&lp).await?.unwrap();
 
     let lp = lp.as_int_lp().unwrap();
     assert_eq!(lp.props().get_n_pk(), 5);
@@ -366,7 +366,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
     let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
-    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
     assert_eq!(lp.props().get_n_pk(), 2);
@@ -417,7 +417,7 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
     let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
-    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
     assert_eq!(lp.props().get_n_pk(), 5);
@@ -489,7 +489,7 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
     let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
-    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
     assert_eq!(lp.props().get_n_pk(), 4);
@@ -544,7 +544,7 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
     let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
-    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
     assert_eq!(lp.props().get_n_pk(), 1);
@@ -680,7 +680,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
     let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
-    let lp = merged.get_logical_partition(&lp).await?.unwrap();
+    let lp = merged.cached_get_lp(&lp).await?.unwrap();
 
     let lp = lp.as_common_lp().unwrap();
     assert_eq!(lp.props().get_n_pk(), 4);
