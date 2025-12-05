@@ -118,7 +118,7 @@ fn test_persist_delay_block_log_compaction() {
     test_util::eventually(Duration::from_millis(200), Duration::from_secs(2), || {
         let mut initialized = 0;
         for id in cluster.engines.keys() {
-            let peer = find_peer(&region, id).unwrap();
+            let peer = find_peer(&region, *id).unwrap();
             if cluster
                 .truncated_state(peer.get_id(), peer.store_id)
                 .is_some()
@@ -161,12 +161,12 @@ fn test_persist_delay_block_log_compaction() {
     let mut others_truncated_index = 0_u64;
     let mut paused_truncated_index = 0_u64;
     for id in cluster.engines.keys() {
-        let peer = find_peer(&region, id).unwrap();
+        let peer = find_peer(&region, *id).unwrap();
         let after_state = cluster
             .truncated_state(peer.get_id(), peer.store_id)
             .unwrap();
         let before_state = &before_states[id];
-        if id == 1 {
+        if *id == 1 {
             assert!(after_state.get_index() >= before_state.get_index() + 10);
             paused_truncated_index = after_state.get_index();
         } else {
@@ -183,7 +183,7 @@ fn test_persist_delay_block_log_compaction() {
 
     // Log perisist is block, should not trigger log gc.
     for id in cluster.engines.keys() {
-        let peer = find_peer(&region, id).unwrap();
+        let peer = find_peer(&region, *id).unwrap();
         let after_state = cluster
             .truncated_state(peer.get_id(), peer.store_id)
             .unwrap();
