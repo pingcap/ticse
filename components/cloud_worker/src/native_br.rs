@@ -2497,10 +2497,10 @@ pub mod v1x {
         let pdc = &cx.br.context.pd_client;
         let mut stores = pdc.get_all_stores(true)?;
         stores.retain(|store| {
-            let is_tiflash = store.get_labels().iter().any(|label| {
-                label.get_key() == "engine"
-                    && label.get_value().contains("tiflash")
-            });
+            let is_tiflash = store
+                .get_labels()
+                .iter()
+                .any(|label| label.get_key() == "engine" && label.get_value().contains("tiflash"));
             !is_tiflash
         });
 
