@@ -175,7 +175,7 @@ jobs:
 
   coverage-report:
     name: Generate Coverage Report
-    runs-on: [amd64, ci, coverage]
+    runs-on: [amd64, coverage]
     needs: [check-update]
     steps:
       - name: Check out Code
@@ -188,4 +188,5 @@ jobs:
       - name: Copy Coverage Report Artifact
         run: |
           mkdir -p /var/www/html/reports
+          rm -rf /var/www/html/reports/coverage || true
           cp -r coverage/ /var/www/html/reports/
