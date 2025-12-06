@@ -426,6 +426,7 @@ mod tests {
                 d(10, 9, false, "alpha");
                 d(10, 4, false, "alpha");
                 d(12, 20, false, "alpha");
+                d(15, 8, false, "noise"); // Unrelated term should not appear in results
                 d(20, 5, true, "alpha");
                 d(30, 6, false, "alpha");
                 d(40, 2, false, "alpha");
@@ -465,12 +466,14 @@ mod tests {
             .lp(TABLE_ID, INDEX_ID, |d| {
                 d(1, 50, false, "kappa");
                 d(2, 40, false, "kappa");
+                d(4, 10, false, "lambda"); // Non-matching doc
             })
             .finish_as_file();
         let l2 = new_ded(201)
             .lp(TABLE_ID, INDEX_ID, |d| {
                 d(1, 30, false, "kappa");
                 d(3, 35, false, "kappa");
+                d(5, 15, false, "lambda"); // Non-matching doc
             })
             .finish_as_file();
         let mut levels = build_levels();
@@ -499,6 +502,7 @@ mod tests {
             .lp(TABLE_ID, INDEX_ID, |d| {
                 d(10, 8, false, "theta");
                 d(20, 6, false, "theta");
+                d(30, 4, false, "iota"); // Non-matching doc
             })
             .finish_as_file();
         let l1_active = new_packed(32, 0)
@@ -506,6 +510,7 @@ mod tests {
                 d(10, 6, false, "theta");
                 d(11, 5, false, "theta");
                 d(25, 3, false, "theta");
+                d(35, 2, false, "iota"); // Non-matching doc
             })
             .finish_as_file();
         let l1_irrelevant = new_packed(33, 0)
@@ -553,6 +558,7 @@ mod tests {
                 d(3, 10, false, "zeta");
                 d(4, 10, false, "zeta");
                 d(5, 10, false, "zeta");
+                d(100, 5, false, "upsilon"); // Non-matching doc
             })
             .finish_as_file();
         let mut levels = build_levels();
@@ -580,6 +586,7 @@ mod tests {
         let l0 = new_packed(51, 800)
             .lp(TABLE_ID, INDEX_ID, |d| {
                 d(1, 5, false, "eta");
+                d(2, 4, false, "omega"); // Non-matching doc
             })
             .finish_as_file();
         let mut levels = build_levels();
