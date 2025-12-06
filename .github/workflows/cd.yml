@@ -63,7 +63,8 @@ jobs:
     runs-on: arm64
     timeout-minutes: 120
     needs: [check-update]
-    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
+    # if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
+    if: false
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -93,7 +94,8 @@ jobs:
     runs-on: [amd64, cd]
     timeout-minutes: 120
     needs: [check-update]
-    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
+    # if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
+    if: false
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
