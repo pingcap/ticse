@@ -177,6 +177,9 @@ jobs:
     name: Generate Coverage Report
     runs-on: [amd64, coverage]
     needs: [check-update]
+    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
+    env:
+      COVERAGE_OUTPUT_DIR: /var/www/html/reports/coverage
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -184,9 +187,16 @@ jobs:
           token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Generate Coverage Report
         run: |
+          mkdir -p ${COVERAGE_OUTPUT_DIR}
+          rm -rf ${COVERAGE_OUTPUT_DIR}/*
+
           make coverage-report
-      - name: Copy Coverage Report Artifact
-        run: |
-          mkdir -p /var/www/html/reports
-          rm -rf /var/www/html/reports/coverage || true
-          cp -r coverage/ /var/www/html/reports/
+
+          chmod -R +r ${COVERAGE_OUTPUT_DIR}
+          find "${COVERAGE_OUTPUT_DIR}" -type d -exec chmod +x {} \;
+          echo "Coverage report generated at ${COVERAGE_OUTPUT_DIR}"
+      - name: Upload Coverage Report Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-${{ github.sha }}
+          path: ${{ env.COVERAGE_OUTPUT_DIR }}
