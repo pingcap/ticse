@@ -36,6 +36,8 @@ jobs:
           registry: hub.pingcap.net
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
+        env:
+          DOCKER_API_VERSION: '1.41'
       - name: Decide whether to run (skip if artifact exists)
         id: decide
         run: |
