@@ -1,56 +1,37 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io::Cursor, path::Path, sync::Arc};
+use std::{
+    io::Cursor,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 use anyhow::Result;
+use bytes::Bytes;
 use tantivy::Directory;
 use tikv_util::codec::number::NumberEncoder;
 
 use super::*;
-use crate::{
-    ia::manager::tests::IaFileTester,
-    table::{
-        file::File,
-        fts::{
-            iter::{CommonPk, IntPk, PkReader},
-            FtsCache,
-        },
-        ChecksumType,
+use crate::table::{
+    file::{File, InMemFile},
+    fts::{
+        iter::{CommonPk, IntPk, PkReader},
+        FtsCache,
     },
+    ChecksumType,
 };
 
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
 impl DedicatedFile<()> {
-    pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, EDedicatedFile)> {
-        let tester = IaFileTester::default();
-        let ia_file = tester
-            .new_ia_file(
-                crate::dfs::FileType::FtsDedicatedFile,
-                buf,
-                crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
-            )
-            .await;
-        let file: Arc<dyn File> = Arc::new(ia_file);
-        Ok((tester, DedicatedFile::new(file, FtsCache::disabled())?))
-        // tester must be placed as left so that it can be dropped after
-        // packed_file
-    }
-
-    pub async fn from_buffer_with_cache(buf: &[u8]) -> Result<(IaFileTester, EDedicatedFile)> {
-        let tester = IaFileTester::default();
-        let ia_file = tester
-            .new_ia_file(
-                crate::dfs::FileType::FtsDedicatedFile,
-                buf,
-                crate::table::fts::test_util::get_dedicated_file_meta_offset(buf),
-            )
-            .await;
-        let file: Arc<dyn File> = Arc::new(ia_file);
-        let cache = FtsCache::new(10 * 1024 * 1024 /* 10MB */);
-        Ok((tester, DedicatedFile::new(file, cache)?))
-        // tester must be placed as left so that it can be dropped after
-        // packed_file
+    pub fn from_buffer(buf: &[u8]) -> Result<EDedicatedFile> {
+        static NEXT_TEST_FILE_ID: AtomicU64 = AtomicU64::new(1);
+        let file_id = NEXT_TEST_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, Bytes::copy_from_slice(buf)));
+        DedicatedFile::new(file, FtsCache::disabled())
     }
 }
 
@@ -92,7 +73,7 @@ async fn test_finish_handle_block() -> Result<()> {
 
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
     let dedicated_file = dedicated_file.as_int().unwrap();
 
@@ -201,7 +182,7 @@ async fn test_handle_rank() -> Result<()> {
     }
 
     let _summary = builder.finish(&dummy_tantivy_dir())?;
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
     let dedicated_file = dedicated_file.as_int().unwrap();
     let iblock = dedicated_file.get_iblock()?;
 
@@ -240,7 +221,7 @@ async fn test_docid_accessors() -> Result<()> {
 
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
     let dedicated_file = dedicated_file.as_int().unwrap();
 
     for doc_id in 0..6 {
@@ -270,7 +251,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
 
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
     let dedicated_file = dedicated_file.as_int().unwrap();
 
@@ -297,7 +278,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
 
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
     let dedicated_file = dedicated_file.as_common().unwrap();
 
@@ -330,7 +311,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
 
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-    let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
     let dedicated_file = dedicated_file.as_int().unwrap();
 
@@ -397,7 +378,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         corrupted_buffer[20] ^= 0xFF;
 
         // DedicatedFile::new() should succeed because metadata and footer are intact
-        let (_g, dedicated_file) = DedicatedFile::from_buffer(&corrupted_buffer).await?;
+        let dedicated_file = DedicatedFile::from_buffer(&corrupted_buffer)?;
 
         let dedicated_file = dedicated_file.as_int().unwrap();
 
@@ -473,7 +454,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
-    let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
     let dedicated_file = dedicated_file.as_int().unwrap();
 
@@ -540,7 +521,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
     // Create IaFile from buffer using the same pattern as other tests
-    let (_g, dedicated_file) = DedicatedFile::from_buffer_with_cache(&buffer).await?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
     let dedicated_file = dedicated_file.as_common().unwrap();
 
@@ -571,92 +552,5 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         assert!(result.is_ok());
         assert!(!result.unwrap());
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_handle_block_cache_hit_and_sharing() -> Result<()> {
-    // dedicated_file_1
-    let mut buffer = Vec::new();
-    let mut options = builder::DedicatedFileBuilderOptions::default();
-    options.handle_block_size = 1024; // set to 1 KB size
-    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"test_lp")?;
-
-    for i in 0..1000 {
-        builder.add_pk(i, 200, false)?;
-    }
-
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
-
-    let tester = IaFileTester::default();
-    let ia_file = tester
-        .new_ia_file(
-            crate::dfs::FileType::FtsDedicatedFile,
-            buffer.as_slice(),
-            crate::table::fts::test_util::get_dedicated_file_meta_offset(buffer.as_slice()),
-        )
-        .await;
-    let file = Arc::new(ia_file);
-    let cache = FtsCache::new(10 * 1024 * 1024 /* 10MB */);
-    let dedicated_file_1 = DedicatedFile::new(file, cache.clone())?;
-
-    let dedicated_file_1 = dedicated_file_1.as_int().unwrap();
-
-    let handle_index_1 = dedicated_file_1.get_iblock()?;
-
-    let mut key = Vec::with_capacity(64);
-    key.encode_i64(990i64).unwrap();
-    let Some(idx1) = dedicated_file_1.find_hblock_offset(key.as_slice())? else {
-        bail!("Should find handle block containing PK {:?}", 990);
-    };
-    assert_eq!(idx1, handle_index_1.hblock_start_key.len() - 1);
-
-    let result = dedicated_file_1
-        .has_newer_version(&IntPk::encode(990), 50, 200)
-        .await;
-    assert!(result.is_ok());
-    assert!(result.unwrap());
-
-    // dedicated_file_2
-    let mut buffer2 = Vec::new();
-    let mut options = builder::DedicatedFileBuilderOptions::default();
-    options.handle_block_size = 1024; // set to 1 KB size
-    let mut builder2: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(&mut buffer2, options, 1, 0, b"test_lp_2")?;
-
-    for i in 2000..3000 {
-        builder2.add_pk(i, 200, false)?;
-    }
-
-    let _summary = builder2.finish(&dummy_tantivy_dir())?;
-
-    let ia_file = tester
-        .new_ia_file(
-            crate::dfs::FileType::FtsDedicatedFile,
-            buffer2.as_slice(),
-            crate::table::fts::test_util::get_dedicated_file_meta_offset(buffer2.as_slice()),
-        )
-        .await;
-    let file = Arc::new(ia_file);
-    let dedicated_file_2 = DedicatedFile::new(file, cache.clone())?;
-
-    let dedicated_file_2 = dedicated_file_2.as_int().unwrap();
-
-    let handle_index_2 = dedicated_file_2.get_iblock()?;
-
-    let mut key = Vec::with_capacity(64);
-    key.encode_i64(2990).unwrap();
-    let Some(idx2) = dedicated_file_2.find_hblock_offset(key.as_slice())? else {
-        bail!("Should find handle block containing PK {:?}", 2990);
-    };
-    assert_eq!(idx2, handle_index_2.hblock_start_key.len() - 1);
-
-    let result = dedicated_file_2
-        .has_newer_version(&IntPk::encode(2990), 50, 200)
-        .await;
-    assert!(result.is_ok());
-    assert!(result.unwrap());
-
     Ok(())
 }

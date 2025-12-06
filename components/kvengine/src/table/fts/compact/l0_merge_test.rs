@@ -1,43 +1,17 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, io::Cursor};
+use std::collections::HashSet;
 
 use anyhow::Result;
-use clara_fts::{
-    index_for_test,
-    test_util::{make_unscored_query, PlainFtsQueryInfo},
-};
+use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
 
 use super::{lp_key, merge_fts_l0_l1, PackedFileMergeOpt};
-use crate::{
-    ia::manager::tests::IaFileTester,
-    table::fts::{
-        dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
-        iter::{IntPk, OrderedPkIterator, PkReader, PkType},
-        packed_file::{
-            EPackedFileLp, PackedFile, PackedFileBuilder, PackedFileBuilderOptions, PackedFileLp,
-        },
-    },
+use crate::table::fts::{
+    dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
+    iter::{IntPk, OrderedPkIterator, PkReader, PkType},
+    packed_file::{EPackedFileLp, PackedFile, PackedFileBuilderOptions, PackedFileLp},
+    test_util::new_packed,
 };
-
-/// Helper to create a PackedFile from builder operations.
-/// Returns both the guard and the PackedFile - the guard MUST be kept alive.
-async fn build_packed_file<F>(build_fn: F) -> Result<(IaFileTester, PackedFile)>
-where
-    F: FnOnce(&mut PackedFileBuilder<Cursor<&mut Vec<u8>>>) -> Result<()>,
-{
-    let mut buffer = Vec::new();
-    {
-        let mut builder = PackedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            PackedFileBuilderOptions::default(),
-        );
-        build_fn(&mut builder)?;
-        builder.finish(0)?;
-    }
-    let (guard, packed_file) = PackedFile::from_buffer(&buffer).await?;
-    Ok((guard, packed_file))
-}
 
 fn merge_opt() -> PackedFileMergeOpt {
     PackedFileMergeOpt {
@@ -80,19 +54,14 @@ async fn merge_empty_sources() -> Result<()> {
 async fn merge_single_source() -> Result<()> {
     let lp1 = lp_key(10, 1);
     let lp2 = lp_key(10, 2);
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(10, 1, true, &lp1)?;
-        builder.add_pk_int(10, 100, false)?;
-        let index = index_for_test(&["doc10"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-
-        builder.start_lp(10, 2, true, &lp2)?;
-        builder.add_pk_int(20, 200, false)?;
-        let index = index_for_test(&["doc20"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(10, 0)
+        .lp(10, 1, |d| {
+            d(10, 100, false, "doc10");
+        })
+        .lp(10, 2, |d| {
+            d(20, 200, false, "doc20");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(10, 1), (10, 2)]);
@@ -103,7 +72,7 @@ async fn merge_single_source() -> Result<()> {
     let super::L1FileOutput { data, summary } = &outputs.l1_files[0];
     assert_eq!(summary.props.get_total_lps(), 2);
 
-    let (_out_guard, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let mut iter = merged.lp_iter()?;
 
     let lp = iter.next_lp().await?.unwrap();
@@ -126,21 +95,14 @@ async fn merge_single_source() -> Result<()> {
 
 #[tokio::test]
 async fn merge_skips_untracked_indexes() -> Result<()> {
-    let lp1 = lp_key(20, 1);
-    let lp2 = lp_key(20, 2);
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(20, 1, true, &lp1)?;
-        builder.add_pk_int(10, 100, false)?;
-        let index = index_for_test(&["keep"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-
-        builder.start_lp(20, 2, true, &lp2)?;
-        builder.add_pk_int(20, 200, false)?;
-        let index = index_for_test(&["drop"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(20, 0)
+        .lp(20, 1, |d| {
+            d(10, 100, false, "keep");
+        })
+        .lp(20, 2, |d| {
+            d(20, 200, false, "drop");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(20, 1)]);
@@ -148,7 +110,7 @@ async fn merge_skips_untracked_indexes() -> Result<()> {
     assert_eq!(outputs.l1_files.len(), 1);
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let mut iter = merged.lp_iter()?;
     let lp = iter.next_lp().await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
@@ -159,17 +121,13 @@ async fn merge_skips_untracked_indexes() -> Result<()> {
 
 #[tokio::test]
 async fn merge_skips_untracked_even_if_large() -> Result<()> {
-    let lp = lp_key(21, 1);
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(21, 1, true, &lp)?;
-        builder.add_pk_int(1, 100, false)?;
-        builder.add_pk_int(2, 90, false)?;
-        builder.add_pk_int(3, 80, false)?;
-        let index = index_for_test(&["x", "y", "z"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(21, 0)
+        .lp(21, 1, |d| {
+            d(1, 100, false, "x");
+            d(2, 90, false, "y");
+            d(3, 80, false, "z");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = HashSet::new();
@@ -184,15 +142,12 @@ async fn merge_skips_untracked_even_if_large() -> Result<()> {
 #[tokio::test]
 async fn merge_skips_untracked_even_if_existing_l2() -> Result<()> {
     let lp = lp_key(22, 1);
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(22, 1, true, &lp)?;
-        builder.add_pk_int(1, 100, false)?;
-        builder.add_pk_int(2, 90, false)?;
-        let index = index_for_test(&["doc"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(22, 0)
+        .lp(22, 1, |d| {
+            d(1, 100, false, "doc");
+            d(2, 90, false, "doc");
+        })
+        .finish_as_file();
 
     let mut existing = HashSet::new();
     existing.insert(lp.to_vec());
@@ -211,33 +166,23 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     let lp3 = lp_key(1, 3);
     let lp4 = lp_key(2, 1);
 
-    let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(1, 1, true, &lp1)?;
-        builder.add_pk_int(11, 100, false)?;
-        let index = index_for_test(&["lp1doc"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
+    let file1 = new_packed(1, 0)
+        .lp(1, 1, |d| {
+            d(11, 100, false, "lp1doc");
+        })
+        .lp(1, 3, |d| {
+            d(33, 300, false, "lp3doc");
+        })
+        .finish_as_file();
 
-        builder.start_lp(1, 3, true, &lp3)?;
-        builder.add_pk_int(33, 300, false)?;
-        let index = index_for_test(&["lp3doc"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
-
-    let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(1, 2, true, &lp2)?;
-        builder.add_pk_int(22, 200, false)?;
-        let index = index_for_test(&["lp2doc"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-
-        builder.start_lp(2, 1, true, &lp4)?;
-        builder.add_pk_int(44, 400, false)?;
-        let index = index_for_test(&["lp4doc"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file2 = new_packed(2, 0)
+        .lp(1, 2, |d| {
+            d(22, 200, false, "lp2doc");
+        })
+        .lp(2, 1, |d| {
+            d(44, 400, false, "lp4doc");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(1, 1), (1, 2), (1, 3), (2, 1)]);
@@ -248,7 +193,7 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
     let super::L1FileOutput { data, summary } = &outputs.l1_files[0];
     assert_eq!(summary.props.get_total_lps(), 4);
 
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let mut iter = merged.lp_iter()?;
 
     let expected = [
@@ -274,27 +219,20 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
 #[tokio::test]
 async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
     let lp = lp_key(1, 99);
+    let file1 = new_packed(3, 0)
+        .lp(1, 99, |d| {
+            d(10, 300, false, "pk10v300");
+            d(10, 100, true, "pk10v100");
+            d(30, 200, false, "pk30v200");
+        })
+        .finish_as_file();
 
-    let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(1, 99, true, &lp)?;
-        builder.add_pk_int(10, 300, false)?;
-        builder.add_pk_int(10, 100, true)?;
-        builder.add_pk_int(30, 200, false)?;
-        let index = index_for_test(&["pk10v300", "pk10v100", "pk30v200"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
-
-    let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(1, 99, true, &lp)?;
-        builder.add_pk_int(10, 250, false)?;
-        builder.add_pk_int(20, 220, false)?;
-        let index = index_for_test(&["pk10v250", "pk20v220"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file2 = new_packed(4, 0)
+        .lp(1, 99, |d| {
+            d(10, 250, false, "pk10v250");
+            d(20, 220, false, "pk20v220");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(1, 99)]);
@@ -303,7 +241,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
     assert!(outputs.l2_files.is_empty());
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let lp = merged.cached_get_lp(&lp).await?.unwrap();
 
     let lp = lp.as_int_lp().unwrap();
@@ -338,25 +276,18 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
 #[tokio::test]
 async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
     let lp = lp_key(3, 1);
+    let file1 = new_packed(5, 0)
+        .lp(3, 1, |d| {
+            d(10, 300, false, "pk10v300");
+            d(10, 150, true, "pk10deleted");
+        })
+        .finish_as_file();
 
-    let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(3, 1, true, &lp)?;
-        builder.add_pk_int(10, 300, false)?;
-        builder.add_pk_int(10, 150, true)?;
-        let index = index_for_test(&["pk10v300", "pk10deleted"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
-
-    let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(3, 1, true, &lp)?;
-        builder.add_pk_int(20, 220, false)?;
-        let index = index_for_test(&["pk20v220"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file2 = new_packed(6, 0)
+        .lp(3, 1, |d| {
+            d(20, 220, false, "pk20v220");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(3, 1)]);
@@ -365,7 +296,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
     assert!(outputs.l2_files.is_empty());
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -389,25 +320,18 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
 #[tokio::test]
 async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 2);
-
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(3, 2, true, &lp)?;
-        builder.add_pk_int(10, 100, false)?;
-        builder.add_pk_int(10, 95, false)?;
-        builder.add_pk_int(10, 80, false)?;
-        builder.add_pk_int(10, 75, false)?;
-        builder.add_pk_int(10, 70, false)?;
-        builder.add_pk_int(20, 90, false)?;
-        builder.add_pk_int(20, 83, false)?;
-        builder.add_pk_int(20, 60, false)?;
-        let index = index_for_test(&[
-            "pk10v100", "pk10v95", "pk10v80", "pk10v75", "pk10v70", "pk20v90", "pk20v83", "pk20v60",
-        ])?
-        .finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(7, 0)
+        .lp(3, 2, |d| {
+            d(10, 100, false, "pk10v100");
+            d(10, 95, false, "pk10v95");
+            d(10, 80, false, "pk10v80");
+            d(10, 75, false, "pk10v75");
+            d(10, 70, false, "pk10v70");
+            d(20, 90, false, "pk20v90");
+            d(20, 83, false, "pk20v83");
+            d(20, 60, false, "pk20v60");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(3, 2)]);
@@ -416,7 +340,7 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
     assert!(outputs.l2_files.is_empty());
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -454,32 +378,18 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
 #[tokio::test]
 async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 3);
-
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(3, 3, true, &lp)?;
-        builder.add_pk_int(10, 100, false)?;
-        builder.add_pk_int(10, 95, false)?;
-        builder.add_pk_int(10, 80, true)?;
-        builder.add_pk_int(10, 75, false)?;
-        builder.add_pk_int(10, 70, false)?;
-        builder.add_pk_int(20, 90, false)?;
-        builder.add_pk_int(20, 82, false)?;
-        builder.add_pk_int(20, 70, false)?;
-        let index = index_for_test(&[
-            "pk10v100",
-            "pk10v95",
-            "pk10deleted80",
-            "pk10v75",
-            "pk10v70",
-            "pk20v90",
-            "pk20v82",
-            "pk20v70",
-        ])?
-        .finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(8, 0)
+        .lp(3, 3, |d| {
+            d(10, 100, false, "pk10v100");
+            d(10, 95, false, "pk10v95");
+            d(10, 80, true, "pk10deleted80");
+            d(10, 75, false, "pk10v75");
+            d(10, 70, false, "pk10v70");
+            d(20, 90, false, "pk20v90");
+            d(20, 82, false, "pk20v82");
+            d(20, 70, false, "pk20v70");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(3, 3)]);
@@ -488,7 +398,7 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
     assert!(outputs.l2_files.is_empty());
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -526,15 +436,12 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
 async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
     let lp = lp_key(4, 1);
 
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(4, 1, true, &lp)?;
-        builder.add_pk_int(100, 500, false)?;
-        builder.add_pk_int(100, 100, true)?;
-        let index = index_for_test(&["alive", "tombstone"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(9, 0)
+        .lp(4, 1, |d| {
+            d(100, 500, false, "alive");
+            d(100, 100, true, "tombstone");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(4, 1)]);
@@ -543,7 +450,7 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
     assert!(outputs.l2_files.is_empty());
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let lp = merged.cached_get_lp(&lp).await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
 
@@ -565,16 +472,11 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
 
 #[tokio::test]
 async fn merge_single_lp_all_filtered_by_safe_ts() -> Result<()> {
-    let lp = lp_key(4, 2);
-
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(4, 2, true, &lp)?;
-        builder.add_pk_int(200, 150, true)?;
-        let index = index_for_test(&["only_tombstone"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(10, 0)
+        .lp(4, 2, |d| {
+            d(200, 150, true, "only_tombstone");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(4, 2)]);
@@ -587,15 +489,12 @@ async fn merge_single_lp_all_filtered_by_safe_ts() -> Result<()> {
 #[tokio::test]
 async fn merge_promotes_large_lp_to_l2() -> Result<()> {
     let lp = lp_key(6, 1);
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(6, 1, true, &lp)?;
-        builder.add_pk_int(1, 100, false)?;
-        builder.add_pk_int(2, 90, false)?;
-        let index = index_for_test(&["doc1", "doc2"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(11, 0)
+        .lp(6, 1, |d| {
+            d(1, 100, false, "doc1");
+            d(2, 90, false, "doc2");
+        })
+        .finish_as_file();
 
     let mut opt = merge_opt();
     opt.min_l2_lp_size = 0; // Force promotion for any LP.
@@ -610,7 +509,7 @@ async fn merge_promotes_large_lp_to_l2() -> Result<()> {
     assert_eq!(l2.lp_key.as_ref(), lp.as_slice());
     assert_eq!(l2.summary.props.get_lp_key(), lp.to_vec());
 
-    let (_tester, dedicated) = DedicatedFile::from_buffer(l2.data.as_ref()).await?;
+    let dedicated = DedicatedFile::from_buffer(l2.data.as_ref())?;
     match dedicated {
         EDedicatedFile::Int(file) => {
             assert_eq!(file.props().get_lp_key(), lp.to_vec());
@@ -625,15 +524,12 @@ async fn merge_promotes_large_lp_to_l2() -> Result<()> {
 #[tokio::test]
 async fn merge_routes_existing_l2_lp_to_dedicated() -> Result<()> {
     let lp = lp_key(6, 2);
-    let (_guard, file) = build_packed_file(|builder| {
-        builder.start_lp(6, 2, true, &lp)?;
-        builder.add_pk_int(10, 50, false)?;
-        builder.add_pk_int(20, 40, false)?;
-        let index = index_for_test(&["doc10", "doc20"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file = new_packed(12, 0)
+        .lp(6, 2, |d| {
+            d(10, 50, false, "doc10");
+            d(20, 40, false, "doc20");
+        })
+        .finish_as_file();
 
     let mut existing = HashSet::new();
     existing.insert(lp.to_vec());
@@ -652,25 +548,19 @@ async fn merge_routes_existing_l2_lp_to_dedicated() -> Result<()> {
 async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
     let lp = lp_key(2, 3);
 
-    let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(2, 3, false, &lp)?;
-        builder.add_pk_common(b"alpha", 300, false)?;
-        builder.add_pk_common(b"delta", 100, true)?;
-        let index = index_for_test(&["alpha", "delta"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file1 = new_packed(13, 0)
+        .lp_common(2, 3, |d| {
+            d("alpha", 300, false, "alpha");
+            d("delta", 100, true, "delta");
+        })
+        .finish_as_file();
 
-    let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(2, 3, false, &lp)?;
-        builder.add_pk_common(b"alpha", 250, false)?;
-        builder.add_pk_common(b"beta", 200, false)?;
-        let index = index_for_test(&["alpha2", "beta"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file2 = new_packed(14, 0)
+        .lp_common(2, 3, |d| {
+            d("alpha", 250, false, "alpha2");
+            d("beta", 200, false, "beta");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(2, 3)]);
@@ -679,7 +569,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
     assert!(outputs.l2_files.is_empty());
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
-    let (_guard_out, merged) = PackedFile::from_buffer(data.as_ref()).await?;
+    let merged = PackedFile::from_buffer(data.as_ref())?;
     let lp = merged.cached_get_lp(&lp).await?.unwrap();
 
     let lp = lp.as_common_lp().unwrap();
@@ -712,16 +602,13 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
 #[tokio::test]
 async fn merge_splits_when_size_limit_reached() -> Result<()> {
     let lp_keys: Vec<_> = (0..4).map(|i| lp_key(5, i)).collect();
-    let (_guard, file) = build_packed_file(|builder| {
-        for (i, lp) in lp_keys.iter().enumerate() {
-            builder.start_lp(5, i as i64, true, lp)?;
-            builder.add_pk_int(i as i64, (i as u64) + 1, false)?;
-            let index = index_for_test(&["payload"])?.finalize_as_dir()?;
-            builder.finish_lp(&index)?;
-        }
-        Ok(())
-    })
-    .await?;
+    let mut builder = new_packed(15, 0);
+    for i in 0..lp_keys.len() {
+        builder = builder.lp(5, i as i64, |d| {
+            d(i as i64, (i as u64) + 1, false, "payload");
+        });
+    }
+    let file = builder.finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(5, 0), (5, 1), (5, 2), (5, 3)]);
@@ -740,7 +627,7 @@ async fn merge_splits_when_size_limit_reached() -> Result<()> {
 
     let mut seen = 0;
     for super::L1FileOutput { data, .. } in &outputs.l1_files {
-        let (_guard_out, file) = PackedFile::from_buffer(data.as_ref()).await?;
+        let file = PackedFile::from_buffer(data.as_ref())?;
         let mut iter = file.lp_iter()?;
         if let Some(lp_entry) = iter.next_lp().await? {
             seen += 1;
@@ -759,25 +646,17 @@ async fn merge_splits_when_size_limit_reached() -> Result<()> {
 
 #[tokio::test]
 async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
-    let lp = lp_key(8, 8);
+    let file1 = new_packed(16, 0)
+        .lp(8, 8, |d| {
+            d(1, 100, false, "int");
+        })
+        .finish_as_file();
 
-    let (_guard1, file1) = build_packed_file(|builder| {
-        builder.start_lp(8, 8, true, &lp)?;
-        builder.add_pk_int(1, 100, false)?;
-        let index = index_for_test(&["int"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
-
-    let (_guard2, file2) = build_packed_file(|builder| {
-        builder.start_lp(8, 8, false, &lp)?;
-        builder.add_pk_common(b"c", 90, false)?;
-        let index = index_for_test(&["common"])?.finalize_as_dir()?;
-        builder.finish_lp(&index)?;
-        Ok(())
-    })
-    .await?;
+    let file2 = new_packed(17, 0)
+        .lp_common(8, 8, |d| {
+            d("c", 90, false, "common");
+        })
+        .finish_as_file();
 
     let existing = HashSet::new();
     let tracked = tracked(&[(8, 8)]);

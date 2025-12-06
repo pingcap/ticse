@@ -82,7 +82,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     assert!(file_data.is_some(), "Should generate FTS data");
 
     let (file_bytes, _summary) = file_data.unwrap();
-    let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
+    let packed_file = PackedFile::from_buffer(&file_bytes)?;
 
     // Test logical partition structure
     assert!(
@@ -258,7 +258,7 @@ async fn test_multiple_columnar_tables() -> Result<()> {
     );
 
     let (file_bytes, _summary) = file_data.unwrap();
-    let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
+    let packed_file = PackedFile::from_buffer(&file_bytes)?;
 
     // Test both logical partitions exist
     let lp_1 = packed_file.cached_get_lp(&lp_key(200, 1)).await?;
@@ -352,7 +352,7 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
     );
 
     let (file_bytes, _summary) = file_data.unwrap();
-    let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
+    let packed_file = PackedFile::from_buffer(&file_bytes)?;
 
     // Test both logical partitions exist for the same table but different indexes
     let lp_index_1 = packed_file.cached_get_lp(&lp_key(400, 1)).await?;
@@ -457,7 +457,7 @@ async fn test_multiple_columnar_files() -> Result<()> {
     );
 
     let (file_bytes, _summary) = file_data.unwrap();
-    let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
+    let packed_file = PackedFile::from_buffer(&file_bytes)?;
 
     let lp = packed_file.cached_get_lp(&lp_key(500, 1)).await?;
     assert!(lp.is_some(), "Should find logical partition");
@@ -618,7 +618,7 @@ async fn test_index_id_filtering() -> Result<()> {
     assert!(file_data.is_some(), "Should generate FTS data for index 2");
 
     let (file_bytes, _summary) = file_data.unwrap();
-    let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
+    let packed_file = PackedFile::from_buffer(&file_bytes)?;
 
     // Verify: ONLY index_id=2 should exist, others should NOT
     let lp_index_1 = packed_file.cached_get_lp(&lp_key(600, 1)).await?;

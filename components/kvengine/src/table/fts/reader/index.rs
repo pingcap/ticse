@@ -20,6 +20,8 @@ pub struct FtsIndexReader<Pk: PkType> {
     levels: Arc<FtsLevels>,
     table_id: i64,
     read_ts: u64,
+
+    // TODO: Should be start key / end key instead of PK?
     start_pk: Option<Vec<u8>>, // Inclusive
     end_pk: Option<Vec<u8>>,   // Exclusive
     query: Query,
@@ -386,69 +388,216 @@ impl<Pk: PkType> SourceLp<Pk> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Cursor, sync::Arc};
+    use std::sync::Arc;
 
-    use clara_fts::test_util::{make_scored_query, PlainFtsQueryInfo};
+    use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
 
     use super::*;
-    use crate::table::{
-        file::InMemFile,
-        fts::{
-            packed_file::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
-            FtsCache, IntPk,
-        },
+    use crate::table::fts::{
+        test_util::{new_ded, new_packed},
+        IntPk,
     };
 
-    #[tokio::test]
-    async fn test_basic_search_with_score() {
-        let l0 = build_l0_file(
-            1,
-            2,
-            &[(10, 5, false, "alpha beta"), (20, 10, false, "alpha gamma")],
-        );
+    const TABLE_ID: i64 = 1;
+    const INDEX_ID: i64 = 2;
+
+    fn build_levels() -> FtsLevels {
         let mut levels = FtsLevels::default();
-        levels.track_index(1, 2);
-        levels.mut_l0(|files| files.push(l0));
-        let query = make_scored_query(&PlainFtsQueryInfo {
-            query: "alpha".into(),
-            index_id: 2,
-            ..Default::default()
-        });
-        let reader = FtsIndexReader::<IntPk>::new(Arc::new(levels), 1, 100, None, None, query);
-        let rows = reader.search().await.unwrap();
-        assert_eq!(rows.len(), 2);
+        levels.track_index(TABLE_ID, INDEX_ID);
+        levels
     }
 
-    fn build_l0_file(table_id: i64, index_id: i64, docs: &[(i64, u64, bool, &str)]) -> PackedFile {
-        // Create the buffer outside so we own it after the builder is done.
-        let mut buffer = Vec::new();
-        let mut builder = PackedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            PackedFileBuilderOptions::default(),
+    fn assert_hits(hits: &[Hit], expected: &[(i64, u64)]) {
+        let mut actual: Vec<_> = hits
+            .iter()
+            .map(|hit| (IntPk::decode(hit.pk.as_ref()).unwrap(), hit.version))
+            .collect();
+        actual.sort_unstable();
+        let mut expect = expected.to_vec();
+        expect.sort_unstable();
+        assert_eq!(actual, expect);
+    }
+
+    #[tokio::test]
+    async fn l0_filters_versions_and_bounds() {
+        let l0 = new_packed(11, 100)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(5, 7, false, "alpha");
+                d(10, 9, false, "alpha");
+                d(10, 4, false, "alpha");
+                d(12, 20, false, "alpha");
+                d(20, 5, true, "alpha");
+                d(30, 6, false, "alpha");
+                d(40, 2, false, "alpha");
+            })
+            .finish_as_file();
+        let mut levels = build_levels();
+        levels.mut_l0(|files| files.push(l0));
+
+        let mut reader = FtsIndexReader::<IntPk>::new(
+            Arc::new(levels),
+            TABLE_ID,
+            10,
+            None,
+            None,
+            make_scored_query(&PlainFtsQueryInfo {
+                query: "alpha".into(),
+                top_k: 10,
+                index_id: INDEX_ID,
+                ..Default::default()
+            }),
         );
 
-        builder
-            .start_lp(table_id, index_id, true, &lp_key(table_id, index_id))
-            .unwrap();
-        let texts: Vec<_> = docs
-            .iter()
-            .map(|(h, v, d, t)| {
-                builder.add_pk_int(*h, *v, *d).unwrap();
-                *t
-            })
-            .collect();
-        let dir = clara_fts::index_for_test(&texts)
-            .unwrap()
-            .finalize_as_dir()
-            .unwrap();
-        builder.finish_lp(&dir).unwrap();
-        builder.finish(1).unwrap();
+        let sources = reader.collect_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
 
-        // buffer now contains the data
-        PackedFile::new(
-            Arc::new(InMemFile::new(10, Bytes::from(buffer))),
-            FtsCache::disabled(),
-        )
-        .unwrap()
+        reader.start_pk = Some(IntPk::encode(10).to_vec());
+        reader.end_pk = Some(IntPk::encode(35).to_vec());
+
+        let hits = reader.collect_hits(&sources).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_hits(&hits, &[(10, 9), (30, 6)]);
+    }
+
+    #[tokio::test]
+    async fn l0_and_l2_visibility_respects_read_ts() {
+        let l0 = new_packed(21, 500)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 50, false, "kappa");
+                d(2, 40, false, "kappa");
+            })
+            .finish_as_file();
+        let l2 = new_ded(201)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 30, false, "kappa");
+                d(3, 35, false, "kappa");
+            })
+            .finish_as_file();
+        let mut levels = build_levels();
+        levels.mut_l0(|files| files.push(l0));
+        levels.insert_l2_file(l2);
+        let levels = Arc::new(levels);
+
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "kappa".into(),
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        let fresh_reader =
+            FtsIndexReader::<IntPk>::new(levels.clone(), TABLE_ID, 100, None, None, query.clone());
+        let fresh_hits = fresh_reader.search().await.unwrap();
+        assert_hits(&fresh_hits, &[(1, 50), (2, 40), (3, 35)]);
+
+        let stale_reader = FtsIndexReader::<IntPk>::new(levels, TABLE_ID, 45, None, None, query);
+        let stale_hits = stale_reader.search().await.unwrap();
+        assert_hits(&stale_hits, &[(1, 30), (2, 40), (3, 35)]);
+    }
+
+    #[tokio::test]
+    async fn l0_and_l1_deduplicate_overlaps() {
+        let l0 = new_packed(31, 600)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(10, 8, false, "theta");
+                d(20, 6, false, "theta");
+            })
+            .finish_as_file();
+        let l1_active = new_packed(32, 0)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(10, 6, false, "theta");
+                d(11, 5, false, "theta");
+                d(25, 3, false, "theta");
+            })
+            .finish_as_file();
+        let l1_irrelevant = new_packed(33, 0)
+            .lp(TABLE_ID, INDEX_ID + 1, |d| {
+                d(50, 2, false, "theta");
+            })
+            .finish_as_file();
+
+        let mut levels = build_levels();
+        levels.mut_l0(|files| files.push(l0));
+        levels.mut_l1(|files| {
+            files.push(l1_irrelevant);
+            files.push(l1_active);
+        });
+        let reader = FtsIndexReader::<IntPk>::new(
+            Arc::new(levels),
+            TABLE_ID,
+            20,
+            None,
+            None,
+            make_scored_query(&PlainFtsQueryInfo {
+                query: "theta".into(),
+                top_k: 10,
+                index_id: INDEX_ID,
+                ..Default::default()
+            }),
+        );
+        let hits = reader.search().await.unwrap();
+
+        assert_hits(&hits, &[(10, 8), (11, 5), (20, 6), (25, 3)]);
+        assert!(
+            !hits
+                .iter()
+                .any(|hit| IntPk::decode(hit.pk.as_ref()).unwrap() == 10 && hit.version == 6),
+            "older L1 version should be filtered out when L0 has a newer row"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_score_top_k_limits_results() {
+        let l0 = new_packed(41, 700)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 10, false, "zeta");
+                d(2, 10, false, "zeta");
+                d(3, 10, false, "zeta");
+                d(4, 10, false, "zeta");
+                d(5, 10, false, "zeta");
+            })
+            .finish_as_file();
+        let mut levels = build_levels();
+        levels.mut_l0(|files| files.push(l0));
+        let reader = FtsIndexReader::<IntPk>::new(
+            Arc::new(levels),
+            TABLE_ID,
+            20,
+            None,
+            None,
+            make_scored_query(&PlainFtsQueryInfo {
+                query: "zeta".into(),
+                top_k: 1,
+                index_id: INDEX_ID,
+                ..Default::default()
+            }),
+        );
+        let hits = reader.search().await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].score.is_finite());
+    }
+
+    #[tokio::test]
+    async fn zero_top_k() {
+        let l0 = new_packed(51, 800)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 5, false, "eta");
+            })
+            .finish_as_file();
+        let mut levels = build_levels();
+        levels.mut_l0(|files| files.push(l0));
+        let reader = FtsIndexReader::<IntPk>::new(
+            Arc::new(levels),
+            TABLE_ID,
+            10,
+            None,
+            None,
+            make_scored_query(&PlainFtsQueryInfo {
+                query: "eta".into(),
+                top_k: 0,
+                index_id: INDEX_ID,
+                ..Default::default()
+            }),
+        );
+        let hits = reader.search().await.unwrap();
+        assert!(hits.is_empty());
     }
 }

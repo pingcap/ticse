@@ -1,40 +1,18 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::io::Cursor;
-
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use clara_fts::index_for_test;
 use tidb_query_datatype::codec::table::append_row_key;
 
-use super::{
-    inplace::{rewrite_dedicated_file, rewrite_packed_file, InplaceResult, InplaceSpec, KeyRange},
-    lp_key,
+use super::inplace::{
+    rewrite_dedicated_file, rewrite_packed_file, InplaceResult, InplaceSpec, KeyRange,
 };
 use crate::table::fts::{
-    dedicated_file::{
-        DedicatedFile, DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
-    },
+    dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
     iter::{IntPk, OrderedPkIterator, PkReader, PkType},
-    packed_file::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
+    packed_file::{PackedFile, PackedFileBuilderOptions},
+    test_util::{doc, new_ded, new_packed, Doc},
 };
-
-#[derive(Clone, Copy)]
-struct TestIntEntry {
-    handle: i64,
-    version: u64,
-    deleted: bool,
-}
-
-impl TestIntEntry {
-    const fn new(handle: i64, version: u64, deleted: bool) -> Self {
-        Self {
-            handle,
-            version,
-            deleted,
-        }
-    }
-}
 
 enum ExpectOutcome<'a> {
     NoChange,
@@ -42,11 +20,17 @@ enum ExpectOutcome<'a> {
     Removed,
 }
 
+const PACKED_INDEX_ID: i64 = 1;
+const DEDICATED_INDEX_ID: i64 = 0;
+
 #[tokio::test]
 async fn test_fts_trim_overbound() -> Result<()> {
-    let entries = trim_entries();
-    let (packed_tester, packed) = build_packed_int_file(30, lp_key(30, 1), &entries).await?;
-    let (ded_tester, dedicated) = build_dedicated_int_file(30, b"trim_l2", &entries).await?;
+    let packed = new_packed(30, 0)
+        .lp_with_docs(30, PACKED_INDEX_ID, trim_docs())
+        .finish_as_file();
+    let dedicated = new_ded(30)
+        .lp_with_docs(30, DEDICATED_INDEX_ID, trim_docs())
+        .finish_as_file();
 
     let full_range = InplaceSpec::TrimOverbound(KeyRange {
         start: Some(encode_row_key(30, 5)),
@@ -79,16 +63,17 @@ async fn test_fts_trim_overbound() -> Result<()> {
     check_packed(&packed, &drop_all, ExpectOutcome::Removed).await?;
     check_dedicated(&dedicated, &drop_all, ExpectOutcome::Removed).await?;
 
-    std::mem::forget(packed_tester);
-    std::mem::forget(ded_tester);
     Ok(())
 }
 
 #[tokio::test]
 async fn test_fts_truncate_ts() -> Result<()> {
-    let entries = truncate_entries();
-    let (packed_tester, packed) = build_packed_int_file(40, lp_key(40, 1), &entries).await?;
-    let (ded_tester, dedicated) = build_dedicated_int_file(40, b"truncate_l2", &entries).await?;
+    let packed = new_packed(40, 0)
+        .lp_with_docs(40, PACKED_INDEX_ID, truncate_docs())
+        .finish_as_file();
+    let dedicated = new_ded(40)
+        .lp_with_docs(40, DEDICATED_INDEX_ID, truncate_docs())
+        .finish_as_file();
 
     let no_change = InplaceSpec::TruncateTs { truncate_ts: 500 };
     check_packed(&packed, &no_change, ExpectOutcome::NoChange).await?;
@@ -102,16 +87,17 @@ async fn test_fts_truncate_ts() -> Result<()> {
     check_packed(&packed, &drop_all, ExpectOutcome::Removed).await?;
     check_dedicated(&dedicated, &drop_all, ExpectOutcome::Removed).await?;
 
-    std::mem::forget(packed_tester);
-    std::mem::forget(ded_tester);
     Ok(())
 }
 
 #[tokio::test]
 async fn test_fts_destroy_range() -> Result<()> {
-    let entries = destroy_entries();
-    let (packed_tester, packed) = build_packed_int_file(50, lp_key(50, 1), &entries).await?;
-    let (ded_tester, dedicated) = build_dedicated_int_file(50, b"destroy_l2", &entries).await?;
+    let packed = new_packed(50, 0)
+        .lp_with_docs(50, PACKED_INDEX_ID, destroy_docs())
+        .finish_as_file();
+    let dedicated = new_ded(50)
+        .lp_with_docs(50, DEDICATED_INDEX_ID, destroy_docs())
+        .finish_as_file();
 
     let no_change = InplaceSpec::DestroyRange {
         prefixes: vec![encode_row_key(50, 999)],
@@ -136,8 +122,6 @@ async fn test_fts_destroy_range() -> Result<()> {
     check_packed(&packed, &drop_all, ExpectOutcome::Removed).await?;
     check_dedicated(&dedicated, &drop_all, ExpectOutcome::Removed).await?;
 
-    std::mem::forget(packed_tester);
-    std::mem::forget(ded_tester);
     Ok(())
 }
 
@@ -193,51 +177,8 @@ fn expect_name(expect: &ExpectOutcome<'_>) -> &'static str {
     }
 }
 
-async fn build_packed_int_file(
-    table_id: i64,
-    lp_key_bytes: [u8; 16],
-    entries: &[TestIntEntry],
-) -> Result<(crate::ia::manager::tests::IaFileTester, PackedFile)> {
-    let mut buffer = Vec::new();
-    {
-        let mut builder = PackedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            PackedFileBuilderOptions::default(),
-        );
-        builder.start_lp(table_id, 1, true, &lp_key_bytes)?;
-        for entry in entries {
-            builder.add_pk_int(entry.handle, entry.version, entry.deleted)?;
-        }
-        let index_dir = index_for_test(&vec!["doc"; entries.len()])?.finalize_as_dir()?;
-        builder.finish_lp(&index_dir)?;
-        builder.finish(0)?;
-    }
-    PackedFile::from_buffer(&buffer).await
-}
-
-async fn build_dedicated_int_file(
-    table_id: i64,
-    lp_key: &[u8],
-    entries: &[TestIntEntry],
-) -> Result<(crate::ia::manager::tests::IaFileTester, EDedicatedFile)> {
-    let mut buffer = Vec::new();
-    let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
-        Cursor::new(&mut buffer),
-        DedicatedFileBuilderOptions::default(),
-        table_id,
-        0,
-        lp_key,
-    )?;
-    for entry in entries {
-        builder.add_pk(entry.handle, entry.version, entry.deleted)?;
-    }
-    let dir = index_for_test(&vec!["doc"; entries.len()])?.finalize_as_dir()?;
-    let _summary = builder.finish(&dir)?;
-    DedicatedFile::from_buffer(&buffer).await
-}
-
 async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
-    let (_guard, file) = PackedFile::from_buffer(data.as_ref()).await?;
+    let file = PackedFile::from_buffer(data.as_ref())?;
     let mut lp_iter = file.lp_iter()?;
     let lp = lp_iter.next_lp().await?.expect("lp expected");
     let lp = lp.as_int_lp()?;
@@ -252,7 +193,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
 }
 
 async fn assert_dedicated_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
-    let (_guard, file) = DedicatedFile::from_buffer(data.as_ref()).await?;
+    let file = DedicatedFile::from_buffer(data.as_ref())?;
     let file = file.as_int()?;
     assert_eq!(file.cached_read_index().await?.n_docs(), expected.len());
     let mut iter = file.pk_iter()?;
@@ -270,31 +211,31 @@ fn encode_row_key(table_id: i64, handle: i64) -> Vec<u8> {
     key
 }
 
-fn trim_entries() -> Vec<TestIntEntry> {
+fn trim_docs() -> Vec<Doc<IntPk>> {
     vec![
-        TestIntEntry::new(8, 220, false),
-        TestIntEntry::new(11, 210, false),
-        TestIntEntry::new(15, 205, true),
-        TestIntEntry::new(20, 150, false),
-        TestIntEntry::new(35, 120, false),
+        doc(8, 220, false, "doc"),
+        doc(11, 210, false, "doc"),
+        doc(15, 205, true, "doc"),
+        doc(20, 150, false, "doc"),
+        doc(35, 120, false, "doc"),
     ]
 }
 
-fn truncate_entries() -> Vec<TestIntEntry> {
+fn truncate_docs() -> Vec<Doc<IntPk>> {
     vec![
-        TestIntEntry::new(10, 300, false),
-        TestIntEntry::new(10, 100, false),
-        TestIntEntry::new(11, 220, true),
-        TestIntEntry::new(11, 150, false),
-        TestIntEntry::new(12, 90, false),
+        doc(10, 300, false, "doc"),
+        doc(10, 100, false, "doc"),
+        doc(11, 220, true, "doc"),
+        doc(11, 150, false, "doc"),
+        doc(12, 90, false, "doc"),
     ]
 }
 
-fn destroy_entries() -> Vec<TestIntEntry> {
+fn destroy_docs() -> Vec<Doc<IntPk>> {
     vec![
-        TestIntEntry::new(10, 200, false),
-        TestIntEntry::new(11, 180, true),
-        TestIntEntry::new(12, 170, false),
-        TestIntEntry::new(13, 160, false),
+        doc(10, 200, false, "doc"),
+        doc(11, 180, true, "doc"),
+        doc(12, 170, false, "doc"),
+        doc(13, 160, false, "doc"),
     ]
 }

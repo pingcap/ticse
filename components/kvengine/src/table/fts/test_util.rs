@@ -1,123 +1,33 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{io::Cursor, sync::Arc};
+
+use bytes::Bytes;
+use clara_fts::index_for_test;
 use kvenginepb::fts::FullTextIndexDef;
-use tidb_query_datatype::{
-    codec::{
-        data_type::ScalarValue,
-        row::v2::encoder_for_test::{Column, RowEncoder},
-        table,
-    },
-    expr::EvalContext,
-    FieldTypeTp,
-};
+use tidb_query_datatype::FieldTypeTp;
 use tipb::ColumnInfo;
 
 use crate::table::{
+    file::InMemFile,
     fts::{
-        DedicatedFileFooter, PackedFileFooter, FTS_DEDICATED_FILE_FOOTER_SIZE,
-        FTS_PACKED_FILE_FOOTER_SIZE,
+        dedicated_file::{DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile},
+        iter::{CommonPk, IntPk, PkType},
+        packed_file::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
+        FtsCache,
     },
     schema_file::{Schema, SchemaBuf},
 };
 
-pub fn get_packed_file_metadata_offset(file_content: &[u8]) -> u64 {
-    assert!(file_content.len() >= FTS_PACKED_FILE_FOOTER_SIZE);
-    let footer = PackedFileFooter::unmarshal(
-        &file_content[file_content.len() - FTS_PACKED_FILE_FOOTER_SIZE..],
-    )
-    .unwrap();
-    footer.metadata_offset()
-}
-
-pub fn get_dedicated_file_meta_offset(file_content: &[u8]) -> u64 {
-    assert!(file_content.len() >= FTS_DEDICATED_FILE_FOOTER_SIZE);
-    let footer = DedicatedFileFooter::unmarshal(
-        &file_content[file_content.len() - FTS_DEDICATED_FILE_FOOTER_SIZE..],
-    )
-    .unwrap();
-    footer.metadata_offset()
-}
-
-/// Helper utility to generate TiDB Key and Values for a Table.
-/// Note: This utility purely generates a user key and value:
-/// - Key contains the namespace prefix.
-/// - Key does NOT contain version.
-pub struct TiDbTableEncoder<PK: PkKind> {
-    keyspace_id: u32,
-    table_id: i64,
-    column_ids: Vec<u64>,
-    _marker: std::marker::PhantomData<PK>,
-}
-
-impl<PK: PkKind> TiDbTableEncoder<PK> {
-    pub fn new(keyspace_id: u32, table_id: i64, column_ids: impl IntoIterator<Item = u64>) -> Self {
-        TiDbTableEncoder {
-            keyspace_id,
-            table_id,
-            column_ids: column_ids.into_iter().collect(),
-            _marker: std::marker::PhantomData,
-        }
-    }
-
-    pub fn key(&self, handle: PK) -> Vec<u8> {
-        let mut key = api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
-        let row_key = PK::encode_row_key(handle, self.table_id);
-        key.extend_from_slice(&row_key);
-        key
-    }
-
-    pub fn value(&self, values: impl IntoIterator<Item = ScalarValue>) -> Vec<u8> {
-        let value_elements: Vec<_> = values
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let column_id = self.column_ids[i];
-                Column::new(column_id as i64, v)
-            })
-            .collect();
-        let mut value = Vec::new();
-        value
-            .write_row(&mut EvalContext::default(), value_elements)
-            .unwrap();
-        value
-    }
-}
-
-pub trait PkKind {
-    fn encode_row_key(self, table_id: i64) -> Vec<u8>;
-
-    fn column_info() -> ColumnInfo;
-}
-
-impl PkKind for i64 {
-    fn encode_row_key(self, table_id: i64) -> Vec<u8> {
-        table::encode_row_key(table_id, self)
-    }
-
-    fn column_info() -> ColumnInfo {
-        crate::table::columnar::new_int_handle_column_info()
-    }
-}
-
-impl PkKind for &[u8] {
-    fn encode_row_key(self, table_id: i64) -> Vec<u8> {
-        table::encode_common_handle_row_key(table_id, self)
-    }
-
-    fn column_info() -> ColumnInfo {
-        crate::table::columnar::new_common_handle_column_info()
-    }
-}
-
 /// Helper utility to generate a SchemaFile schema.
-pub struct SchemaBuilder<PK: PkKind> {
+pub struct SchemaBuilder<Pk: PkType> {
     table_id: i64,
     columns: Vec<(u64, FieldTypeTp)>,
     fts_idx: Vec<FullTextIndexDef>,
-    _marker: std::marker::PhantomData<PK>,
+    _marker: std::marker::PhantomData<Pk>,
 }
 
-impl<PK: PkKind> SchemaBuilder<PK> {
+impl<Pk: PkType> SchemaBuilder<Pk> {
     pub fn new(table_id: i64) -> Self {
         SchemaBuilder {
             table_id,
@@ -138,7 +48,11 @@ impl<PK: PkKind> SchemaBuilder<PK> {
     }
 
     pub fn schema(self) -> Schema {
-        let handle_column = PK::column_info();
+        let handle_column = if Pk::IS_INT {
+            crate::table::columnar::new_int_handle_column_info()
+        } else {
+            crate::table::columnar::new_common_handle_column_info()
+        };
         let version_column = crate::table::columnar::new_version_column_info();
 
         let columns: Vec<_> = self
@@ -164,5 +78,301 @@ impl<PK: PkKind> SchemaBuilder<PK> {
             Default::default(),
             None, // partitions
         ))
+    }
+}
+
+pub struct Doc<Pk: PkType> {
+    pub pk: Pk::T<'static>,
+    pub version: u64,
+    pub deleted: bool,
+    pub text: String,
+}
+
+impl<Pk: PkType> Clone for Doc<Pk> {
+    fn clone(&self) -> Self {
+        Self {
+            pk: self.pk,
+            version: self.version,
+            deleted: self.deleted,
+            text: self.text.clone(),
+        }
+    }
+}
+
+pub fn doc(pk: i64, version: u64, deleted: bool, text: impl Into<String>) -> Doc<IntPk> {
+    Doc {
+        pk,
+        version,
+        deleted,
+        text: text.into(),
+    }
+}
+
+pub fn doc_common(
+    pk: &'static [u8],
+    version: u64,
+    deleted: bool,
+    text: impl Into<String>,
+) -> Doc<CommonPk> {
+    Doc {
+        pk,
+        version,
+        deleted,
+        text: text.into(),
+    }
+}
+
+struct Lp {
+    table_id: i64,
+    index_id: i64,
+    docs: LpDocs,
+}
+
+enum LpDocs {
+    Int(Vec<Doc<IntPk>>),
+    Common(Vec<Doc<CommonPk>>),
+}
+
+impl LpDocs {
+    fn is_int(&self) -> bool {
+        matches!(self, LpDocs::Int(_))
+    }
+
+    fn texts(&self) -> Vec<&str> {
+        match self {
+            LpDocs::Int(docs) => docs.iter().map(|doc| doc.text.as_str()).collect(),
+            LpDocs::Common(docs) => docs.iter().map(|doc| doc.text.as_str()).collect(),
+        }
+    }
+}
+
+impl From<Vec<Doc<IntPk>>> for LpDocs {
+    fn from(docs: Vec<Doc<IntPk>>) -> Self {
+        LpDocs::Int(docs)
+    }
+}
+
+impl From<Vec<Doc<CommonPk>>> for LpDocs {
+    fn from(docs: Vec<Doc<CommonPk>>) -> Self {
+        LpDocs::Common(docs)
+    }
+}
+
+pub fn new_packed(file_id: u64, snap_version: u64) -> TestPackedFileBuilder {
+    TestPackedFileBuilder {
+        file_id,
+        snap_version,
+        lps: Vec::new(),
+    }
+}
+
+pub struct TestPackedFileBuilder {
+    file_id: u64,
+    snap_version: u64,
+    lps: Vec<Lp>,
+}
+
+impl TestPackedFileBuilder {
+    #[allow(private_bounds)]
+    pub fn lp_with_docs(mut self, table_id: i64, index_id: i64, docs: impl Into<LpDocs>) -> Self {
+        self.push_lp(table_id, index_id, docs.into());
+        self
+    }
+
+    pub fn lp<S>(
+        mut self,
+        table_id: i64,
+        index_id: i64,
+        fill: impl FnOnce(&mut dyn FnMut(i64, u64, bool, S)),
+    ) -> Self
+    where
+        S: Into<String>,
+    {
+        let mut docs = Vec::new();
+        {
+            let mut push = |pk, version, deleted, text| {
+                docs.push(doc(pk, version, deleted, text));
+            };
+            fill(&mut push);
+        }
+        self.push_lp(table_id, index_id, LpDocs::Int(docs));
+        self
+    }
+
+    pub fn lp_common<S>(
+        mut self,
+        table_id: i64,
+        index_id: i64,
+        fill: impl FnOnce(&mut dyn FnMut(&'static str, u64, bool, S)),
+    ) -> Self
+    where
+        S: Into<String>,
+    {
+        let mut docs = Vec::new();
+        {
+            let mut push = |pk: &'static str, version, deleted, text| {
+                docs.push(doc_common(pk.as_bytes(), version, deleted, text));
+            };
+            fill(&mut push);
+        }
+        self.push_lp(table_id, index_id, LpDocs::Common(docs));
+        self
+    }
+
+    fn push_lp(&mut self, table_id: i64, index_id: i64, docs: LpDocs) {
+        self.lps.push(Lp {
+            table_id,
+            index_id,
+            docs,
+        });
+    }
+
+    fn into_bytes(self) -> (Bytes, u64) {
+        let TestPackedFileBuilder {
+            file_id,
+            snap_version,
+            lps,
+        } = self;
+        let mut buffer = Vec::new();
+        {
+            let mut builder = PackedFileBuilder::new(
+                Cursor::new(&mut buffer),
+                PackedFileBuilderOptions::default(),
+            );
+            for lp in &lps {
+                let key = crate::table::fts::compact::lp_key(lp.table_id, lp.index_id);
+                builder
+                    .start_lp(lp.table_id, lp.index_id, lp.docs.is_int(), &key)
+                    .unwrap();
+                match &lp.docs {
+                    LpDocs::Int(docs) => {
+                        for doc in docs {
+                            builder
+                                .add_pk_int(doc.pk, doc.version, doc.deleted)
+                                .unwrap();
+                        }
+                    }
+                    LpDocs::Common(docs) => {
+                        for doc in docs {
+                            builder
+                                .add_pk_common(doc.pk, doc.version, doc.deleted)
+                                .unwrap();
+                        }
+                    }
+                }
+                let texts = lp.docs.texts();
+                let dir = index_for_test(&texts).unwrap().finalize_as_dir().unwrap();
+                builder.finish_lp(&dir).unwrap();
+            }
+            builder.finish(snap_version).unwrap();
+        }
+        (Bytes::from(buffer), file_id)
+    }
+
+    pub fn finish_as_bytes(self) -> Bytes {
+        self.into_bytes().0
+    }
+
+    pub fn finish_as_file(self) -> PackedFile {
+        let (bytes, file_id) = self.into_bytes();
+        PackedFile::new(
+            Arc::new(InMemFile::new(file_id, bytes)),
+            FtsCache::disabled(),
+        )
+        .unwrap()
+    }
+}
+
+pub fn new_ded(file_id: u64) -> TestDedicatedFileBuilder {
+    TestDedicatedFileBuilder { file_id, lp: None }
+}
+
+pub struct TestDedicatedFileBuilder {
+    file_id: u64,
+    lp: Option<Lp>,
+}
+
+impl TestDedicatedFileBuilder {
+    #[allow(private_bounds)]
+    pub fn lp_with_docs(mut self, table_id: i64, index_id: i64, docs: impl Into<LpDocs>) -> Self {
+        self.set_lp(table_id, index_id, docs.into());
+        self
+    }
+
+    pub fn lp<S>(
+        mut self,
+        table_id: i64,
+        index_id: i64,
+        fill: impl FnOnce(&mut dyn FnMut(i64, u64, bool, S)),
+    ) -> Self
+    where
+        S: Into<String>,
+    {
+        let mut docs = Vec::new();
+        {
+            let mut push = |pk, version, deleted, text| {
+                docs.push(doc(pk, version, deleted, text));
+            };
+            fill(&mut push);
+        }
+        self.set_lp(table_id, index_id, LpDocs::Int(docs));
+        self
+    }
+
+    fn set_lp(&mut self, table_id: i64, index_id: i64, docs: LpDocs) {
+        if self.lp.is_some() {
+            panic!("Dedicated files only support a single LP in tests");
+        }
+        self.lp = Some(Lp {
+            table_id,
+            index_id,
+            docs,
+        });
+    }
+
+    fn into_bytes(self) -> (Bytes, u64) {
+        let TestDedicatedFileBuilder { file_id, lp } = self;
+        let lp = lp.expect("Dedicated file must contain exactly one LP");
+        let mut buffer = Vec::new();
+
+        fn inner<Pk: PkType>(buffer: &mut Vec<u8>, lp: &Lp, docs: &Vec<Doc<Pk>>) {
+            let mut builder: DedicatedFileBuilder<_, Pk> = DedicatedFileBuilder::new(
+                Cursor::new(buffer),
+                DedicatedFileBuilderOptions::default(),
+                lp.table_id,
+                lp.index_id,
+                &crate::table::fts::compact::lp_key(lp.table_id, lp.index_id),
+            )
+            .unwrap();
+            for doc in docs {
+                builder.add_pk(doc.pk, doc.version, doc.deleted).unwrap();
+            }
+            let texts = lp.docs.texts();
+            let dir = index_for_test(&texts).unwrap().finalize_as_dir().unwrap();
+            builder.finish(&dir).unwrap();
+        }
+
+        match &lp.docs {
+            LpDocs::Int(docs) => {
+                inner::<IntPk>(&mut buffer, &lp, docs);
+            }
+            LpDocs::Common(docs) => {
+                inner::<CommonPk>(&mut buffer, &lp, docs);
+            }
+        }
+        (Bytes::from(buffer), file_id)
+    }
+
+    pub fn finish_as_bytes(self) -> Bytes {
+        self.into_bytes().0
+    }
+
+    pub fn finish_as_file(self) -> EDedicatedFile {
+        let (bytes, file_id) = self.into_bytes();
+        EDedicatedFile::new(
+            Arc::new(InMemFile::new(file_id, bytes)),
+            FtsCache::disabled(),
+        )
+        .unwrap()
     }
 }
