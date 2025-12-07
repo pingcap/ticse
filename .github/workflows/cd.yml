@@ -36,8 +36,6 @@ jobs:
           registry: hub.pingcap.net
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
-        env:
-          DOCKER_API_VERSION: '1.41'
       - name: Decide whether to run (skip if artifact exists)
         id: decide
         run: |
@@ -65,8 +63,7 @@ jobs:
     runs-on: arm64
     timeout-minutes: 120
     needs: [check-update]
-    # if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
-    if: false
+    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -96,8 +93,7 @@ jobs:
     runs-on: [amd64, cd]
     timeout-minutes: 120
     needs: [check-update]
-    # if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
-    if: false
+    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -172,54 +168,3 @@ jobs:
           --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-arm64
           
           docker manifest push hub.pingcap.net/keyspace/tikv-cse:${TARGET_TAG}
-
-  coverage-report:
-    name: Generate Coverage Report
-    runs-on: [amd64, coverage]
-    needs: [check-update]
-    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
-    env:
-      COVERAGE_OUTPUT_DIR: /var/www/html/reports/coverage
-    steps:
-      - name: Check Update
-        id: check-update
-        run: |
-          set -euo pipefail
-
-          SHA_FILE="${COVERAGE_OUTPUT_DIR}/github_sha.txt"
-
-          if [[ -f "${SHA_FILE}" ]]; then
-            EXISTING_SHA="$(tr -d '\n\r' < "${SHA_FILE}")"
-            if [[ "${EXISTING_SHA}" == "${{ github.sha }}" ]]; then
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "Coverage report for ${{ github.sha }} already exists. Skipping job."
-              exit 0
-            fi
-          fi
-
-          echo "run=true" >> "$GITHUB_OUTPUT"
-      - name: Check out Code
-        if: steps.check-update.outputs.run != 'false'
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GIT_ACTION_BOT }}
-      - name: Generate Coverage Report
-        if: steps.check-update.outputs.run != 'false'
-        run: |
-          set -euo pipefail
-
-          mkdir -p ${COVERAGE_OUTPUT_DIR}
-          rm -rf ${COVERAGE_OUTPUT_DIR}/* || true
-
-          make coverage-report
-
-          printf '%s\n' "${{ github.sha }}" > "${COVERAGE_OUTPUT_DIR}/github_sha.txt"
-          chmod -R +r ${COVERAGE_OUTPUT_DIR}
-          find "${COVERAGE_OUTPUT_DIR}" -type d -exec chmod +x {} \;
-          echo "Coverage report for ${{ github.sha }} generated at ${COVERAGE_OUTPUT_DIR}"
-      - name: Upload Coverage Report Artifact
-        if: steps.check-update.outputs.run != 'false'
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-report-${{ github.sha }}
-          path: ${{ env.COVERAGE_OUTPUT_DIR }}
