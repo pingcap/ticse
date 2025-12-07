@@ -13,11 +13,44 @@
 // limitations under the License.
 
 use anyhow::{bail, Result};
+use tantivy::query::ConstScorer;
 
 /// IndexReader reads index file for full text searching.
 pub struct IndexReader {
     index: tantivy::Index,
     index_reader: tantivy::IndexReader,
+}
+
+impl Clone for IndexReader {
+    fn clone(&self) -> Self {
+        Self {
+            index: self.index.clone(),
+            index_reader: self.index_reader.clone(),
+        }
+    }
+}
+
+pub struct ResultIter {
+    docset: Box<dyn tantivy::query::Scorer>,
+}
+
+impl Iterator for ResultIter {
+    type Item = (u32, f32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let docid = self.docset.doc();
+        if docid == tantivy::TERMINATED {
+            return None;
+        }
+        let score = self.docset.score();
+        self.docset.advance();
+        Some((docid, score))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let size = self.docset.size_hint() as usize;
+        (size, Some(size))
+    }
 }
 
 impl IndexReader {
@@ -93,9 +126,23 @@ impl IndexReader {
     /// The returned documents do not have a pre-defined order.
     #[inline]
     pub fn search(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
+        let iter = self.search_new(query)?;
+        results.clear();
+        results.reserve(iter.size_hint().0);
+        for (doc_id, score) in iter {
+            results.push(ScoredResult { doc_id, score });
+        }
+        Ok(())
+    }
+
+    /// Searches the index for documents matching the query.
+    /// If the document is not matching at all, it will not be returned.
+    /// The returned documents do not have a pre-defined order.
+    #[inline]
+    pub fn search_new(&self, query: &crate::Query) -> Result<ResultIter> {
         match query.info().get_query_type() {
-            tipb::FtsQueryType::FtsQueryTypeNoScore => self.search_no_score(query, results),
-            tipb::FtsQueryType::FtsQueryTypeWithScore => self.search_scored(query, results),
+            tipb::FtsQueryType::FtsQueryTypeNoScore => self.search_no_score(query),
+            tipb::FtsQueryType::FtsQueryTypeWithScore => self.search_scored(query),
             _ => bail!("Unsupported query type {:?}", query.info().get_query_type()),
         }
     }
@@ -105,9 +152,7 @@ impl IndexReader {
     /// The returned documents do not have a pre-defined order.
     ///
     /// The returned score field is always 1.0.
-    fn search_no_score(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
-        results.clear();
-
+    fn search_no_score(&self, query: &crate::Query) -> Result<ResultIter> {
         let searcher = self.index_reader.searcher();
         let segment_readers = searcher.segment_readers();
         if segment_readers.len() != 1 {
@@ -123,24 +168,13 @@ impl IndexReader {
 
         // Note: We use a different impl compare as the simple one to allow early stop:
         //     weight.for_each_no_score(&segment_readers[0], &mut |docs| {
-        // results.extend(docs); })?; TODO: Support max docs (=10000 by default)
-        // like ElasticSearch
-        let mut docset = weight.scorer(&segment_readers[0], 1.0)?;
-        results.reserve(docset.size_hint() as usize);
-
-        loop {
-            let docid = docset.doc();
-            if docid == tantivy::TERMINATED {
-                break;
-            }
-            results.push(ScoredResult {
-                doc_id: docid,
-                score: 1.0,
-            });
-            docset.advance();
-        }
-
-        Ok(())
+        // results.extend(docs); })?;
+        //
+        // TODO: Support max docs (=10000 by default) like ElasticSearch
+        let docset = weight.scorer(&segment_readers[0], 1.0)?;
+        Ok(ResultIter {
+            docset: Box::new(ConstScorer::new(docset, 1.0)),
+        })
     }
 
     /// Searches the index for documents matching the query and returns a score.
@@ -149,9 +183,7 @@ impl IndexReader {
     ///
     /// TODO: This function should be improved to not return scores, but return
     /// score primitives so that the caller could join multiple scores.
-    fn search_scored(&self, query: &crate::Query, results: &mut Vec<ScoredResult>) -> Result<()> {
-        results.clear();
-
+    fn search_scored(&self, query: &crate::Query) -> Result<ResultIter> {
         let searcher = self.index_reader.searcher();
         let segment_readers = searcher.segment_readers();
         if segment_readers.len() != 1 {
@@ -165,22 +197,8 @@ impl IndexReader {
                     &searcher,
                 ))?;
 
-        let mut docset = weight.scorer(&segment_readers[0], 1.0)?;
-        results.reserve(docset.size_hint() as usize);
-
-        loop {
-            let docid = docset.doc();
-            if docid == tantivy::TERMINATED {
-                break;
-            }
-            results.push(ScoredResult {
-                doc_id: docid,
-                score: docset.score(),
-            });
-            docset.advance();
-        }
-
-        Ok(())
+        let docset = weight.scorer(&segment_readers[0], 1.0)?;
+        Ok(ResultIter { docset })
     }
 }
 

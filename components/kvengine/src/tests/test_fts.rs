@@ -1,23 +1,18 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io::Cursor, sync::Arc};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
 use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
 use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
-use tikv_util::config::{AbsoluteOrPercentSize, ReadableSize};
+use tikv_util::config::ReadableSize;
 
 use crate::{
     compaction::CompactionPriority,
     dfs,
     dfs::FileType,
-    ia::{
-        ia_file::IaFile,
-        manager::IaManager,
-        util::{IaCapacity, IaManagerOptionsBuilder},
-    },
     shard::ShardDataBuilder,
     table::{
         columnar::{
@@ -26,9 +21,12 @@ use crate::{
         },
         file::{File, InMemFile},
         fts::{
-            lp_key, test_util::SchemaBuilder, DedicatedFile, DedicatedFileBuilder,
-            DedicatedFileBuilderOptions, EDedicatedFile, FtsCache, FtsLevels, IntPk,
-            OrderedPkIterator, PackedFile, PackedFileBuilder, PackedFileBuilderOptions, PkReader,
+            lp_key,
+            test_util::{
+                doc, new_ded, new_packed, Doc, SchemaBuilder, TestDedicatedFileBuilder,
+                TestPackedFileBuilder,
+            },
+            EDedicatedFile, FtsCache, FtsLevels, IntPk, OrderedPkIterator, PackedFile, PkReader,
             PkType,
         },
         schema_file::{build_schema_file, SchemaFile},
@@ -37,39 +35,8 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
         prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    DeletePrefixes, FileMeta, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
+    DeletePrefixes, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
 };
-
-#[derive(Clone)]
-struct Doc {
-    handle: i64,
-    version: u64,
-    deleted: bool,
-    text: String,
-}
-
-impl Doc {
-    fn new(handle: i64, version: u64, deleted: bool, text: impl Into<String>) -> Self {
-        Self {
-            handle,
-            version,
-            deleted,
-            text: text.into(),
-        }
-    }
-}
-
-fn doc(handle: i64, version: u64, deleted: bool) -> Doc {
-    Doc::new(
-        handle,
-        version,
-        deleted,
-        format!(
-            "doc_{handle}_{version}_{}",
-            if deleted { "del" } else { "put" }
-        ),
-    )
-}
 
 #[test]
 fn test_fts_trim_overbound() {
@@ -77,10 +44,9 @@ fn test_fts_trim_overbound() {
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
-    let ia_mgr = new_test_ia_manager(&engine);
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
@@ -88,7 +54,7 @@ fn test_fts_trim_overbound() {
     let schema_version = 10;
     let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_data)));
+    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_file.id(),
@@ -98,38 +64,43 @@ fn test_fts_trim_overbound() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_file).unwrap();
 
-    let packed_docs = vec![
-        doc(8, 220, false),
-        doc(11, 210, false),
-        doc(15, 205, true),
-        doc(20, 150, false),
-        doc(35, 120, false),
-    ];
-    let (l0_id, l0_file) = build_packed(
+    let l0_id = id();
+    let l0_file = put_packed(
         &engine,
-        &mut allocate_id,
-        &[
-            (table_id, 1, packed_docs.clone()),
-            (table_id + 1, 1, packed_docs),
-        ],
-        500,
+        l0_id,
+        new_packed(l0_id, 500)
+            .lp(table_id, 1, |d| {
+                d(8, 220, false, "trim doc");
+                d(11, 210, false, "trim doc");
+                d(15, 205, true, "trim doc");
+                d(20, 150, false, "trim doc");
+                d(35, 120, false, "trim doc");
+            })
+            .lp(table_id + 1, 1, |d| {
+                d(8, 220, false, "trim doc");
+                d(11, 210, false, "trim doc");
+                d(15, 205, true, "trim doc");
+                d(20, 150, false, "trim doc");
+                d(35, 120, false, "trim doc");
+            }),
     );
-    let dedicated_docs = vec![doc(5, 300, false), doc(6, 290, false)];
-    let (_l2_id, l2_file) = build_dedicated(
+    let ded_id = id();
+    let l2_file = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        1,
-        &dedicated_docs,
+        ded_id,
+        new_ded(ded_id).lp(table_id, 1, |d| {
+            d(5, 300, false, "trim doc");
+            d(6, 290, false, "trim doc");
+        }),
     );
-    let (_l2_id_1, l2_file_1) = build_dedicated(
+    let ded_id_1 = id();
+    let l2_file_1 = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id + 1,
-        1,
-        &dedicated_docs,
+        ded_id_1,
+        new_ded(ded_id_1).lp(table_id + 1, 1, |d| {
+            d(5, 300, false, "trim doc");
+            d(6, 290, false, "trim doc");
+        }),
     );
     let mut levels = FtsLevels::default();
     levels.track_index(table_id, 1);
@@ -178,7 +149,7 @@ fn test_fts_truncate_ts() {
     let keyspace_id = KEYSPACE_ID;
     let table_id = 40;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
@@ -188,7 +159,7 @@ fn test_fts_truncate_ts() {
     let schema_version = 10;
     let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_data)));
+    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_file.id(),
@@ -202,18 +173,17 @@ fn test_fts_truncate_ts() {
         .initial_flushed
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let packed_docs = vec![
-        doc(10, 300, false),
-        doc(10, 100, false),
-        doc(11, 220, true),
-        doc(11, 150, false),
-        doc(12, 90, false),
-    ];
-    let (l0_id, l0_file) = build_packed(
+    let l0_id = id();
+    let l0_file = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, 1, packed_docs)],
-        1000,
+        l0_id,
+        new_packed(l0_id, 1000).lp(table_id, 1, |d| {
+            d(10, 300, false, "truncate doc");
+            d(10, 100, false, "truncate doc");
+            d(11, 220, true, "truncate doc");
+            d(11, 150, false, "truncate doc");
+            d(12, 90, false, "truncate doc");
+        }),
     );
 
     let mut levels = FtsLevels::default();
@@ -251,7 +221,7 @@ fn test_fts_destroy_range() {
     let keyspace_id = KEYSPACE_ID;
     let table_id = 50;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
@@ -261,7 +231,7 @@ fn test_fts_destroy_range() {
     let schema_version = 10;
     let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_data)));
+    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_file.id(),
@@ -275,27 +245,28 @@ fn test_fts_destroy_range() {
         .initial_flushed
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let docs = vec![
-        doc(10, 200, false),
-        doc(11, 180, true),
-        doc(12, 170, false),
-        doc(13, 160, false),
-    ];
-    let (l0_id, l0_file) = build_packed(
+    let l0_id = id();
+    let l0_file = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, 1, docs.clone())],
-        600,
+        l0_id,
+        new_packed(l0_id, 600).lp(table_id, 1, |d| {
+            d(10, 200, false, "destroy doc");
+            d(11, 180, true, "destroy doc");
+            d(12, 170, false, "destroy doc");
+            d(13, 160, false, "destroy doc");
+        }),
     );
-    let ia_mgr = new_test_ia_manager(&engine);
-    let l2_docs = vec![
-        doc(20, 200, false),
-        doc(21, 180, true),
-        doc(22, 170, false),
-        doc(23, 160, false),
-    ];
-    let (l2_id, l2_file) =
-        build_dedicated(&engine, &mut allocate_id, &ia_mgr, table_id, 1, &l2_docs);
+    let l2_id = id();
+    let l2_file = put_ded(
+        &engine,
+        l2_id,
+        new_ded(l2_id).lp(table_id, 1, |d| {
+            d(20, 200, false, "destroy doc");
+            d(21, 180, true, "destroy doc");
+            d(22, 170, false, "destroy doc");
+            d(23, 160, false, "destroy doc");
+        }),
+    );
     let mut levels = FtsLevels::default();
     levels.track_index(table_id, 1);
     levels.mut_l0(|files| files.push(l0_file));
@@ -356,10 +327,9 @@ fn test_fts_intra_l2() {
     let table_id = 60;
     let index_id = 5;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
-    let ia_mgr = new_test_ia_manager(&engine);
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
@@ -367,7 +337,7 @@ fn test_fts_intra_l2() {
     let schema_version = 10;
     let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_data)));
+    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_file.id(),
@@ -383,34 +353,35 @@ fn test_fts_intra_l2() {
     let lp_key_bytes = lp_key(table_id, index_id).to_vec();
 
     // Prepare multiple dedicated files for the same logical partition.
-    let l2_entries_a = vec![doc(3, 120, false), doc(5, 80, false)];
-    let (file_id_a, file_a) = build_dedicated(
+    let expected_docs = 5;
+
+    let file_id_a = id();
+    let file_a = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        index_id,
-        &l2_entries_a,
+        file_id_a,
+        new_ded(file_id_a).lp(table_id, index_id, |d| {
+            d(3, 120, false, "doc_3_put");
+            d(5, 80, false, "doc_5_put");
+        }),
     );
 
-    let l2_entries_b = vec![doc(3, 110, true), doc(6, 90, false)];
-    let (file_id_b, file_b) = build_dedicated(
+    let file_id_b = id();
+    let file_b = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        index_id,
-        &l2_entries_b,
+        file_id_b,
+        new_ded(file_id_b).lp(table_id, index_id, |d| {
+            d(3, 110, true, "doc_3_del");
+            d(6, 90, false, "doc_6_put");
+        }),
     );
 
-    let l2_entries_c = vec![doc(7, 70, false)];
-    let (file_id_c, file_c) = build_dedicated(
+    let file_id_c = id();
+    let file_c = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        index_id,
-        &l2_entries_c,
+        file_id_c,
+        new_ded(file_id_c).lp(table_id, index_id, |d| {
+            d(7, 70, false, "doc_7_put");
+        }),
     );
 
     let mut levels = FtsLevels::default();
@@ -444,8 +415,6 @@ fn test_fts_intra_l2() {
 
     let id_ver = shard.id_ver();
     engine.trigger_compact(id_ver);
-
-    let expected_docs = (l2_entries_a.len() + l2_entries_b.len() + l2_entries_c.len()) as u64;
 
     let merged_ready = try_wait(
         || {
@@ -506,11 +475,11 @@ fn test_fts_create_l0() {
     let table_id = 80;
     let index_id = 6;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let mut id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
-    let schema = SchemaBuilder::<i64>::new(table_id)
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
         .fts_index(FullTextIndexDef {
@@ -524,7 +493,7 @@ fn test_fts_create_l0() {
     let schema_version = 12;
     let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_raw.id(),
@@ -536,11 +505,11 @@ fn test_fts_create_l0() {
 
     let snap_version = 500;
     let columnar_rows = vec![
-        Doc::new(1, 100, false, "Who knew the people would adore me so much?"),
-        Doc::new(2, 200, false, "Being too popular can be such a hassle"),
-        Doc::new(3, 300, false, "The world is but a stage."),
+        doc(1, 100, false, "Who knew the people would adore me so much?"),
+        doc(2, 200, false, "Being too popular can be such a hassle"),
+        doc(3, 300, false, "The world is but a stage."),
     ];
-    let columnar_file = build_columnar_l0(&mut allocate_id, &schema, &columnar_rows, snap_version);
+    let columnar_file = build_columnar_l0(&mut id, &schema, &columnar_rows, snap_version);
     let columnar_file_id = columnar_file.id();
     fs.get_runtime()
         .block_on(
@@ -621,11 +590,11 @@ fn test_fts_l0_compaction() {
     let table_id = 90;
     let index_id = 7;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
-    let schema = SchemaBuilder::<i64>::new(table_id)
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
         .fts_index(FullTextIndexDef {
@@ -637,7 +606,7 @@ fn test_fts_l0_compaction() {
         .schema();
     let schema_file_data = build_schema_file(keyspace_id, 13, vec![schema.clone()], 0);
     let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_raw.id(),
@@ -647,7 +616,7 @@ fn test_fts_l0_compaction() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw).unwrap();
 
-    let batches: [Vec<&str>; 4] = [
+    let batches: Vec<Vec<&str>> = vec![
         vec!["alpha apple", "alpha banana"],
         vec!["beta cherry", "beta date"],
         vec!["gamma elderberry", "gamma fig"],
@@ -655,17 +624,16 @@ fn test_fts_l0_compaction() {
     ];
     let mut l0_files = Vec::new();
     let mut expected_ids = Vec::new();
-    for (idx, docs) in batches.iter().enumerate() {
-        let file_docs: Vec<Doc> = docs
-            .iter()
-            .enumerate()
-            .map(|(doc_idx, body)| Doc::new((idx * 100 + doc_idx) as i64, 1000, false, *body))
-            .collect();
-        let (file_id, file) = build_packed(
+    for (idx, docs) in batches.into_iter().enumerate() {
+        let file_id = id();
+        let file = put_packed(
             &engine,
-            &mut allocate_id,
-            &[(table_id, index_id, file_docs)],
-            1000 + idx as u64,
+            file_id,
+            new_packed(file_id, 1000 + idx as u64).lp(table_id, index_id, |d| {
+                for (doc_idx, body) in docs.into_iter().enumerate() {
+                    d((idx * 100 + doc_idx) as i64, 1000, false, body);
+                }
+            }),
         );
         expected_ids.push(file_id);
         l0_files.push(file);
@@ -736,11 +704,11 @@ fn test_fts_l0_compaction_skips_untracked_indexes() {
     let tracked_index = 11;
     let untracked_index = 12;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
-    let schema = SchemaBuilder::<i64>::new(table_id)
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
         .fts_index(FullTextIndexDef {
@@ -758,7 +726,7 @@ fn test_fts_l0_compaction_skips_untracked_indexes() {
         .schema();
     let schema_file_data = build_schema_file(keyspace_id, 40, vec![schema.clone()], 0);
     let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_raw.id(),
@@ -768,23 +736,19 @@ fn test_fts_l0_compaction_skips_untracked_indexes() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw).unwrap();
 
-    let tracked_docs = vec![
-        Doc::new(1, 500, false, "tracked alpha"),
-        Doc::new(2, 500, false, "tracked beta"),
-    ];
-    let untracked_docs = vec![
-        Doc::new(100, 500, false, "untracked apple"),
-        Doc::new(200, 500, false, "untracked grape"),
-    ];
-
-    let (_file_id, file) = build_packed(
+    let file_id = id();
+    let file = put_packed(
         &engine,
-        &mut allocate_id,
-        &[
-            (table_id, tracked_index, tracked_docs),
-            (table_id, untracked_index, untracked_docs),
-        ],
-        600,
+        file_id,
+        new_packed(file_id, 600)
+            .lp(table_id, tracked_index, |d| {
+                d(1, 500, false, "tracked alpha");
+                d(2, 500, false, "tracked beta");
+            })
+            .lp(table_id, untracked_index, |d| {
+                d(100, 500, false, "untracked apple");
+                d(200, 500, false, "untracked grape");
+            }),
     );
     let mut fts_levels = FtsLevels::default();
     fts_levels.track_index(table_id, tracked_index);
@@ -835,12 +799,11 @@ fn test_fts_cleanup_compaction_removes_orphans() {
     let tracked_index = 13;
     let orphan_index = 14;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
-    let ia_mgr = new_test_ia_manager(&engine);
 
-    let schema = SchemaBuilder::<i64>::new(table_id)
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
         .fts_index(FullTextIndexDef {
@@ -852,7 +815,7 @@ fn test_fts_cleanup_compaction_removes_orphans() {
         .schema();
     let schema_file_data = build_schema_file(keyspace_id, 50, vec![schema.clone()], 0);
     let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_raw.id(),
@@ -862,42 +825,41 @@ fn test_fts_cleanup_compaction_removes_orphans() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw).unwrap();
 
-    let tracked_docs = vec![
-        Doc::new(1, 800, false, "tracked apple"),
-        Doc::new(2, 800, false, "tracked berry"),
-    ];
-    let orphan_docs = vec![
-        Doc::new(100, 800, false, "orphan citrus"),
-        Doc::new(200, 800, false, "orphan date"),
-    ];
-
-    let (tracked_l1_id, tracked_l1) = build_packed(
+    let tracked_l1_id = id();
+    let tracked_l1 = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, tracked_index, tracked_docs.clone())],
-        0,
+        tracked_l1_id,
+        new_packed(tracked_l1_id, 0).lp(table_id, tracked_index, |d| {
+            d(1, 800, false, "tracked apple");
+            d(2, 800, false, "tracked berry");
+        }),
     );
-    let (orphan_l1_id, orphan_l1) = build_packed(
+    let orphan_l1_id = id();
+    let orphan_l1 = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, orphan_index, orphan_docs.clone())],
-        0,
+        orphan_l1_id,
+        new_packed(orphan_l1_id, 0).lp(table_id, orphan_index, |d| {
+            d(100, 800, false, "orphan citrus");
+            d(200, 800, false, "orphan date");
+        }),
     );
-    let (tracked_l2_id, tracked_l2) = build_dedicated(
+    let tracked_l2_id = id();
+    let tracked_l2 = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        tracked_index,
-        &tracked_docs,
+        tracked_l2_id,
+        new_ded(tracked_l2_id).lp(table_id, tracked_index, |d| {
+            d(1, 800, false, "tracked apple");
+            d(2, 800, false, "tracked berry");
+        }),
     );
-    let (orphan_l2_id, orphan_l2) = build_dedicated(
+    let orphan_l2_id = id();
+    let orphan_l2 = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        orphan_index,
-        &orphan_docs,
+        orphan_l2_id,
+        new_ded(orphan_l2_id).lp(table_id, orphan_index, |d| {
+            d(100, 800, false, "orphan citrus");
+            d(200, 800, false, "orphan date");
+        }),
     );
 
     let mut fts_levels = FtsLevels::default();
@@ -969,11 +931,7 @@ fn test_fts_cleanup_compaction_removes_orphans() {
     let remaining_l1 = data.fts_levels.l1()[0].clone();
     let mut hits = search_packed(&remaining_l1, table_id, tracked_index, "tracked");
     hits.sort_unstable();
-    assert_eq!(
-        hits.len(),
-        tracked_docs.len(),
-        "tracked index data should remain searchable"
-    );
+    assert_eq!(hits.len(), 2, "tracked index data should remain searchable");
     let l2_ids: Vec<u64> = data
         .fts_levels
         .l2()
@@ -997,7 +955,7 @@ fn test_fts_add_index() {
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
-    let schema = SchemaBuilder::<i64>::new(table_id)
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
         .fts_index(FullTextIndexDef {
@@ -1073,11 +1031,11 @@ fn test_fts_l0_compaction_promote_l2() {
             opts.fts_build_options.max_l0_files = 1;
             opts.fts_build_options.min_l2_lp_size = ReadableSize::kb(0);
         });
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
-    let schema = SchemaBuilder::<i64>::new(table_id)
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
         .fts_index(FullTextIndexDef {
@@ -1089,7 +1047,7 @@ fn test_fts_l0_compaction_promote_l2() {
         .schema();
     let schema_file_data = build_schema_file(keyspace_id, 14, vec![schema.clone()], 0);
     let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_raw.id(),
@@ -1099,14 +1057,15 @@ fn test_fts_l0_compaction_promote_l2() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw).unwrap();
 
-    let promote_docs: Vec<Doc> = (0..16)
-        .map(|i| Doc::new(i, 2000, false, format!("promote payload {i}")))
-        .collect();
-    let (_l0_id, l0_file) = build_packed(
+    let l0_id = id();
+    let l0_file = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, index_id, promote_docs)],
-        2000,
+        l0_id,
+        new_packed(l0_id, 2000).lp(table_id, index_id, |d| {
+            for i in 0..16 {
+                d(i, 2000, false, format!("promote payload {i}"));
+            }
+        }),
     );
 
     let mut fts_levels = FtsLevels::default();
@@ -1150,21 +1109,20 @@ fn test_fts_l0_compaction_promote_l2() {
         .sum();
     assert_eq!(promote_hits, 16, "promote docs should move to L2");
 
-    let follow_docs: Vec<Doc> = (0..8)
-        .map(|i| {
-            Doc::new(
-                1_000 + i as i64,
-                3000,
-                false,
-                format!("followup payload {i}"),
-            )
-        })
-        .collect();
-    let (_follow_id, follow_file) = build_packed(
+    let follow_id = id();
+    let follow_file = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, index_id, follow_docs)],
-        3000,
+        follow_id,
+        new_packed(follow_id, 3000).lp(table_id, index_id, |d| {
+            for i in 0..8 {
+                d(
+                    1_000 + i as i64,
+                    3000,
+                    false,
+                    format!("followup payload {i}"),
+                );
+            }
+        }),
     );
 
     let mut levels = current_data.fts_levels.clone();
@@ -1228,10 +1186,9 @@ fn test_fts_split_merge() {
     let keyspace_id = KEYSPACE_ID;
     let table_id = 60;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
-    let ia_mgr = new_test_ia_manager(&engine);
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
@@ -1239,7 +1196,7 @@ fn test_fts_split_merge() {
     let schema_version = 10;
     let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_data)));
+    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
     fs.get_runtime()
         .block_on(fs.create(
             schema_file.id(),
@@ -1251,66 +1208,66 @@ fn test_fts_split_merge() {
 
     // Create packed file with entries spanning a range (handles 10-90)
     // L0 file covering low range (handles 10-40)
-    let packed_entries_low = vec![
-        doc(10, 200, false),
-        doc(20, 190, false),
-        doc(30, 180, false),
-        doc(40, 170, false),
-    ];
-    let (l0_id_low, l0_file_low) = build_packed(
+    let l0_id_low = id();
+    let l0_file_low = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, 1, packed_entries_low)],
-        500,
+        l0_id_low,
+        new_packed(l0_id_low, 500).lp(table_id, 1, |d| {
+            d(10, 200, false, "split doc");
+            d(20, 190, false, "split doc");
+            d(30, 180, false, "split doc");
+            d(40, 170, false, "split doc");
+        }),
     );
-    let packed_entries_overlap = vec![doc(35, 280, false), doc(60, 270, false)];
-    let (l0_id_overlap, l0_file_overlap) = build_packed(
+    let l0_id_overlap = id();
+    let l0_file_overlap = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, 1, packed_entries_overlap)],
-        500,
+        l0_id_overlap,
+        new_packed(l0_id_overlap, 500).lp(table_id, 1, |d| {
+            d(35, 280, false, "split doc");
+            d(60, 270, false, "split doc");
+        }),
     );
     // L0 file covering high range (handles 60-90)
-    let packed_entries_high = vec![
-        doc(60, 160, false),
-        doc(70, 150, false),
-        doc(80, 140, false),
-        doc(90, 130, false),
-    ];
-    let (l0_id_high, l0_file_high) = build_packed(
+    let l0_id_high = id();
+    let l0_file_high = put_packed(
         &engine,
-        &mut allocate_id,
-        &[(table_id, 1, packed_entries_high)],
-        500,
+        l0_id_high,
+        new_packed(l0_id_high, 500).lp(table_id, 1, |d| {
+            d(60, 160, false, "split doc");
+            d(70, 150, false, "split doc");
+            d(80, 140, false, "split doc");
+            d(90, 130, false, "split doc");
+        }),
     );
 
     // Create L2 dedicated files with different key ranges
-    let l2_entries_low = vec![doc(15, 300, false), doc(25, 290, false)];
-    let l2_entries_overlap = vec![doc(35, 280, false), doc(60, 270, false)];
-    let l2_entries_high = vec![doc(65, 280, false), doc(75, 270, false)];
-    let (l2_id_low, l2_file_low) = build_dedicated(
+    let l2_id_low = id();
+    let l2_file_low = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        1,
-        &l2_entries_low,
+        l2_id_low,
+        new_ded(l2_id_low).lp(table_id, 1, |d| {
+            d(15, 300, false, "split doc");
+            d(25, 290, false, "split doc");
+        }),
     );
-    let (l2_id_overlap, l2_file_overlap) = build_dedicated(
+    let l2_id_overlap = id();
+    let l2_file_overlap = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        1,
-        &l2_entries_overlap,
+        l2_id_overlap,
+        new_ded(l2_id_overlap).lp(table_id, 1, |d| {
+            d(35, 280, false, "split doc");
+            d(60, 270, false, "split doc");
+        }),
     );
-    let (l2_id_high, l2_file_high) = build_dedicated(
+    let l2_id_high = id();
+    let l2_file_high = put_ded(
         &engine,
-        &mut allocate_id,
-        &ia_mgr,
-        table_id,
-        1,
-        &l2_entries_high,
+        l2_id_high,
+        new_ded(l2_id_high).lp(table_id, 1, |d| {
+            d(65, 280, false, "split doc");
+            d(75, 270, false, "split doc");
+        }),
     );
 
     let mut levels = FtsLevels::default();
@@ -1618,77 +1575,26 @@ fn collect_dedicated_rows(file: &EDedicatedFile) -> Vec<(i64, u64, bool)> {
     })
 }
 
-fn build_packed(
-    engine: &TestEngine,
-    allocate_id: &mut dyn FnMut() -> u64,
-    lps: &[(i64, i64, Vec<Doc>)],
-    snap_version: u64,
-) -> (u64, PackedFile) {
-    let file_id = allocate_id();
-    let mut buffer = Vec::new();
-    {
-        let mut builder = PackedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            PackedFileBuilderOptions::default(),
-        );
-        for (table_id, index_id, docs) in lps.iter() {
-            builder
-                .start_lp(*table_id, *index_id, true, &lp_key(*table_id, *index_id))
-                .unwrap();
-            for doc in docs {
-                builder
-                    .add_pk_int(doc.handle, doc.version, doc.deleted)
-                    .unwrap();
-            }
-            let index_dir = build_index(docs);
-            builder.finish_lp(&index_dir).unwrap();
-        }
-        builder.finish(snap_version).unwrap();
-    }
-    let raw_file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, Bytes::from(buffer)));
-    let data = raw_file.read(0, raw_file.size() as usize).unwrap();
+fn put_packed(engine: &TestEngine, file_id: u64, builder: TestPackedFileBuilder) -> PackedFile {
+    let file_bytes = builder.finish_as_bytes();
     engine
         .fs
         .get_runtime()
         .block_on(engine.fs.clone().create(
             file_id,
-            data,
+            file_bytes.clone(),
             dfs::Options::default().with_type(FileType::FtsPackedFile),
         ))
         .unwrap();
-
-    let packed = PackedFile::new(raw_file, FtsCache::disabled()).unwrap();
-
-    (file_id, packed)
+    PackedFile::new(
+        Arc::new(InMemFile::new(file_id, file_bytes)),
+        FtsCache::disabled(),
+    )
+    .unwrap()
 }
 
-fn build_dedicated(
-    engine: &TestEngine,
-    allocate_id: &mut dyn FnMut() -> u64,
-    ia_mgr: &IaManager,
-    table_id: i64,
-    index_id: i64,
-    docs: &[Doc],
-) -> (u64, EDedicatedFile) {
-    let file_id = allocate_id();
-    let mut buffer = Vec::new();
-    let lp_key_bytes = lp_key(table_id, index_id);
-    let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
-        Cursor::new(&mut buffer),
-        DedicatedFileBuilderOptions::default(),
-        table_id,
-        index_id,
-        &lp_key_bytes,
-    )
-    .unwrap();
-    for doc in docs {
-        builder
-            .add_pk(doc.handle, doc.version, doc.deleted)
-            .unwrap();
-    }
-    let dir = build_index(docs);
-    let summary = builder.finish(&dir).unwrap();
-    let file_bytes = Bytes::from(buffer);
+fn put_ded(engine: &TestEngine, file_id: u64, builder: TestDedicatedFileBuilder) -> EDedicatedFile {
+    let file_bytes = builder.finish_as_bytes();
     engine
         .fs
         .get_runtime()
@@ -1698,24 +1604,11 @@ fn build_dedicated(
             dfs::Options::default().with_type(FileType::FtsDedicatedFile),
         ))
         .unwrap();
-    let meta_offset = summary.meta_offset;
-    let props = summary.props;
-    let info = DedicatedFile::info(file_id, meta_offset, props);
-    let file_meta = FileMeta {
-        cf: 0,
-        level: 0,
-        file_type: FileType::FtsDedicatedFile,
-        smallest: Bytes::copy_from_slice(info.get_smallest()),
-        biggest: Bytes::copy_from_slice(info.get_biggest()),
-        l0_size: 0,
-        table_meta_off: info.get_meta_offset() as u32,
-    };
-    let meta_offset = meta_offset as usize;
-    let meta_bytes = file_bytes.slice(meta_offset..);
-    let meta_file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, meta_bytes));
-    let ia_file = IaFile::open(file_id, &file_meta, meta_file, ia_mgr.clone()).unwrap();
-    let dedicated = EDedicatedFile::new(Arc::new(ia_file), FtsCache::disabled()).unwrap();
-    (file_id, dedicated)
+    EDedicatedFile::new(
+        Arc::new(InMemFile::new(file_id, file_bytes)),
+        FtsCache::disabled(),
+    )
+    .unwrap()
 }
 
 fn search_packed(file: &PackedFile, table_id: i64, index_id: i64, term: &str) -> Vec<u32> {
@@ -1759,12 +1652,12 @@ fn search_l2(file: &EDedicatedFile, term: &str) -> Vec<u32> {
 }
 
 fn build_columnar_l0(
-    allocate_id: &mut dyn FnMut() -> u64,
+    id: &mut dyn FnMut() -> u64,
     schema: &crate::table::schema_file::Schema,
-    docs: &[Doc],
+    docs: &[Doc<IntPk>],
     snap_version: u64,
 ) -> Arc<dyn File> {
-    let file_id = allocate_id();
+    let file_id = id();
     let mut block = Block::new(schema);
     let col_c0_idx = block
         .columns
@@ -1777,9 +1670,9 @@ fn build_columnar_l0(
         .position(|col| col.col_id() == 2)
         .expect("column 2 exists");
     for doc in docs {
-        block.handles.push_value(&doc.handle.to_le_bytes());
+        block.handles.push_value(&doc.pk.to_le_bytes());
         block.versions.push_version(doc.version, doc.deleted);
-        block.columns[col_c0_idx].push_value(&doc.handle.to_le_bytes());
+        block.columns[col_c0_idx].push_value(&doc.pk.to_le_bytes());
         if doc.deleted {
             block.columns[col_c1_idx].push_null();
         } else {
@@ -1801,25 +1694,6 @@ fn build_columnar_l0(
     file_builder.add_table(table_builder);
     let (file_data, _) = file_builder.build();
     Arc::new(InMemFile::new(file_id, Bytes::from(file_data)))
-}
-
-fn build_index(docs: &[Doc]) -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
-    let docs = docs.iter().map(|doc| doc.text.as_str()).collect::<Vec<_>>();
-    clara_fts::index_for_test(&docs)
-        .unwrap()
-        .finalize_as_dir()
-        .unwrap()
-}
-
-fn new_test_ia_manager(engine: &TestEngine) -> IaManager {
-    let options = IaManagerOptionsBuilder::default()
-        .capacity(IaCapacity::MemoryCap(AbsoluteOrPercentSize::Abs(
-            ReadableSize::mb(4),
-        )))
-        .segment_size(4 * 1024)
-        .build()
-        .unwrap();
-    engine.new_ia_manager(options)
 }
 
 fn outer_row_key(keyspace_id: u32, table_id: i64, handle: i64) -> Vec<u8> {

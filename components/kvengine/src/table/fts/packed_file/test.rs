@@ -1,35 +1,30 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::io::Cursor;
+use std::{
+    io::Cursor,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use bytes::Bytes;
 
 use super::*;
-use crate::{
-    ia::manager::tests::IaFileTester,
-    table::{
-        file::LocalFile,
-        fts::{
-            dedicated_file::test::dummy_tantivy_dir,
-            iter::{IntPk, PkReader},
-        },
+use crate::table::{
+    file::{InMemFile, LocalFile},
+    fts::{
+        dedicated_file::test::dummy_tantivy_dir,
+        iter::{IntPk, PkReader},
     },
 };
 
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
 impl PackedFile {
-    pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, PackedFile)> {
-        let tester = IaFileTester::default();
-        let ia_file = tester
-            .new_ia_file(
-                crate::dfs::FileType::FtsPackedFile,
-                buf,
-                crate::table::fts::test_util::get_packed_file_metadata_offset(buf),
-            )
-            .await;
-        let file = Arc::new(ia_file);
-        Ok((tester, PackedFile::new(file, FtsCache::disabled())?))
-        // tester must be placed as left so that it can be dropped after
-        // packed_file
+    pub fn from_buffer(buf: &[u8]) -> Result<PackedFile> {
+        static NEXT_TEST_FILE_ID: AtomicU64 = AtomicU64::new(1);
+        let file_id = NEXT_TEST_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let bytes = Bytes::copy_from_slice(buf);
+        let file = Arc::new(InMemFile::new(file_id, bytes));
+        PackedFile::new(file, FtsCache::disabled())
     }
 }
 
@@ -153,7 +148,7 @@ async fn test_int_pk() -> Result<()> {
 
     builder.finish(0)?;
 
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
 
     let lp1 = packed_file.cached_get_lp(b"lp1").await?.unwrap();
     let lp1 = lp1.as_int_lp().unwrap();
@@ -212,7 +207,7 @@ async fn test_common_pk() -> Result<()> {
 
     builder.finish(0)?;
 
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
 
     let lp = packed_file.cached_get_lp(b"lp_common1").await?.unwrap();
     let lp = lp.as_common_lp().unwrap();
@@ -271,7 +266,7 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
 
     builder.finish(0)?;
 
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
 
     let lp_int = packed_file.cached_get_lp(b"lp_int").await?.unwrap();
     let lp_int = lp_int.as_int_lp().unwrap();
@@ -375,7 +370,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
 
     builder.finish(0)?;
 
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
 
     // lp_a validations
     let lp_a = packed_file.cached_get_lp(b"lp_a").await?.unwrap();
@@ -437,7 +432,7 @@ async fn test_empty_file() -> Result<()> {
     let builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
     builder.finish(0)?;
 
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
     assert!(packed_file.cached_get_lp(b"anything").await?.is_none());
     assert_eq!(packed_file.n_data_blocks()?, 0);
     Ok(())
@@ -487,7 +482,7 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
 
     builder.finish(0)?;
 
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
 
     let lp1 = packed_file.cached_get_lp(b"lp1").await?.unwrap();
     let lp1 = lp1.as_int_lp().unwrap();
@@ -533,7 +528,7 @@ async fn test_checksum_data_block_corruption() -> Result<()> {
     buffer[5] ^= 0xFF;
 
     // Open and read should fail with data block checksum mismatch.
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
 
     let err = packed_file
         .cached_get_lp(b"lp1")
@@ -564,7 +559,7 @@ async fn test_get_lp_edge_cases() -> Result<()> {
 
     builder.finish(0)?;
 
-    let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
 
     // Key before the first LP
     let lp_a = packed_file.cached_get_lp(b"lp_a").await?;
@@ -629,7 +624,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     let _file_size = builder.finish(0)?;
 
     // Read back the file and check properties
-    let (_tester, packed_file) = PackedFile::from_buffer(&buffer).await?;
+    let packed_file = PackedFile::from_buffer(&buffer)?;
     let props = packed_file.props();
 
     // Check that smallest and largest row keys are correctly set

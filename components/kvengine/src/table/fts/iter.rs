@@ -14,7 +14,7 @@ impl private::Sealed for CommonPk {}
 
 pub trait PkType: private::Sealed + Send + Sync + 'static {
     const IS_INT: bool;
-    type T<'a>;
+    type T<'a>: Copy + Clone;
 
     /// Decodes the pk from memory comparable form into its original data.
     fn decode(encoded: &[u8]) -> Result<Self::T<'_>>;
