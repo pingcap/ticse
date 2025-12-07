@@ -160,7 +160,7 @@ mod tests {
 
         builder.finish(0)?;
 
-        let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+        let packed_file = PackedFile::from_buffer(&buffer)?;
         let lp = packed_file.cached_get_lp(b"lp_test").await?.unwrap();
 
         // Test the iterator - extract IntPk variant
@@ -226,7 +226,7 @@ mod tests {
 
         builder.finish(0)?;
 
-        let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+        let packed_file = PackedFile::from_buffer(&buffer)?;
         let lp = packed_file.cached_get_lp(b"lp_common").await?.unwrap();
 
         // Test the iterator - extract CommonPk variant
@@ -279,7 +279,7 @@ mod tests {
 
         builder.finish(0)?;
 
-        let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+        let packed_file = PackedFile::from_buffer(&buffer)?;
         let lp = packed_file.cached_get_lp(b"lp_single").await?.unwrap();
 
         // Test the iterator - should have one entry
@@ -331,7 +331,7 @@ mod tests {
 
         builder.finish(0)?;
 
-        let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+        let packed_file = PackedFile::from_buffer(&buffer)?;
         let mut iter = packed_file.lp_iter()?;
 
         // First LP
@@ -367,7 +367,7 @@ mod tests {
         );
         builder.finish(0)?;
 
-        let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+        let packed_file = PackedFile::from_buffer(&buffer)?;
         let mut iter = packed_file.lp_iter()?;
 
         // Should return None immediately for empty file
@@ -395,7 +395,7 @@ mod tests {
 
         builder.finish(0)?;
 
-        let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
+        let packed_file = PackedFile::from_buffer(&buffer)?;
         let mut iter = packed_file.lp_iter()?;
 
         // First LP (CommonPk variant)

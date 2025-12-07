@@ -151,7 +151,7 @@ mod tests {
 
         let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-        let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+        let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
         // Test the iterator - extract IntPk variant
         let dedicated_file = match dedicated_file {
@@ -220,7 +220,7 @@ mod tests {
 
         let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-        let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+        let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
         // Test the iterator - extract CommonPk variant
         let dedicated_file = match dedicated_file {
@@ -277,7 +277,7 @@ mod tests {
 
         let _summary = builder.finish(&dummy_tantivy_dir())?;
 
-        let (_g, dedicated_file) = DedicatedFile::from_buffer(&buffer).await?;
+        let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
         // Test the iterator - extract IntPk variant
         let dedicated_file = match dedicated_file {
