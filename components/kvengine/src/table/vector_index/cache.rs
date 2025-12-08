@@ -215,7 +215,8 @@ impl VectorIndexCache {
     }
 }
 
-impl Drop for VectorIndexCache {
+/// Drop the cleanup task when the cache core is dropped.
+impl Drop for VectorIndexCacheCore {
     fn drop(&mut self) {
         if let Ok(guard) = self.cleanup_handle.try_read() {
             if let Some(handle) = guard.as_ref() {
