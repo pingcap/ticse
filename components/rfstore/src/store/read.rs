@@ -276,13 +276,21 @@ pub struct LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        let start_get_snapshot_time = Instant::now();
-        let snap = self.kv_engine.get_snap_access(region_id);
-        let elapsed = start_get_snapshot_time.saturating_elapsed();
+        let start_get_shard_time = Instant::now();
+        let shard = self.kv_engine.get_shard_with_ver(region_id, region_ver);
+        let elapsed = start_get_shard_time.saturating_elapsed();
         if elapsed > Duration::from_millis(100) {
-            info!("ReadExecutor: get_snap_access costs over 100ms"; "region_id" => region_id,  "elapsed" => ?elapsed);
+            info!("ReadExecutor: get_shard_with_ver costs over 100ms"; "region_id" => region_id, "region_ver" => region_ver, "elapsed" => ?elapsed);
         }
-        if let Some(snap) = snap {
+
+        if let Ok(shard) = shard {
+            // If the shard is not leader shard (already evicted by scheduling), skips this
+            // get snapshot action.
+            if !shard.is_active() {
+                return Err(Error::NotLeader(region_id, None));
+            }
+
+            let snap = shard.new_snap_access();
             if snap.get_version() == region_ver {
                 let extra_op = self
                     .delegates
@@ -291,6 +299,7 @@ impl ReadExecutor for LocalReader {
                     .unwrap_or(TxnExtraOp::Noop);
                 let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
                 snapshot.txn_extra_op = extra_op;
+                return Ok(snapshot);
             }
         }
         Err(Error::StaleCommand)
