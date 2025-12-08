@@ -15,6 +15,7 @@ use std::{
 use crossbeam::channel::{bounded, Receiver, Sender};
 use health_controller::types::LatencyInspector;
 use tikv_util::{
+    debug,
     time::Instant,
     warn,
     worker::{Runnable, Worker},
@@ -230,7 +231,7 @@ impl Runnable for Runner {
     fn run(&mut self, task: Task) {
         // Send the task to the limited capacity channel.
         if let Err(e) = self.notifier.try_send(task) {
-            warn!("failed to send task to disk check bg_worker: {:?}", e);
+            debug!("failed to send task to disk check bg_worker: {:?}", e);
         } else {
             let runner = self.clone();
             if let Some(bg_worker) = self.bg_worker.as_ref() {

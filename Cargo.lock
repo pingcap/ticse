@@ -8779,6 +8779,7 @@ dependencies = [
  "engine_traits",
  "error_code",
  "external_storage_export",
+ "fail 0.5.0",
  "file_system",
  "futures 0.3.28",
  "futures-util",

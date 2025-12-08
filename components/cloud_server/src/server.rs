@@ -131,6 +131,7 @@ impl From<RaftServerError> for Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+#[allow(dead_code)]
 /// The TiKV server
 ///
 /// It hosts various internal components, including gRPC, the raftstore router
@@ -153,9 +154,7 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<Runtime>,
-    #[allow(unused)]
-    health_controller: HealthController, /* TODO: make the cmd response compatible with health
-                                          * status. */
+    health_controller: HealthController,
     health_service: HealthService,
     timer: Handle,
 }
@@ -195,6 +194,12 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             cfg.value().heavy_load_threshold,
         ));
 
+        let health_feedback_interval = if cfg.value().health_feedback_interval.0.is_zero() {
+            None
+        } else {
+            Some(cfg.value().health_feedback_interval.0)
+        };
+
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
         let kv_service = KvService::new(
             store_id,
@@ -206,6 +211,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             cfg.value().enable_request_batch,
             proxy,
             check_leader_scheduler,
+            health_controller.clone(),
+            health_feedback_interval,
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
