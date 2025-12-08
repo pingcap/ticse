@@ -993,7 +993,7 @@ impl SnapAccessCore {
             vector_indexes.push(index.to_vector_index_pb());
         }
 
-        let mut fts_tracked_indexes = Vec::new();
+        let fts_tracked_indexes = snap.mut_fts_indexes();
         for (table_id, index_ids) in self.data.fts_levels.iter_tracked_indexes() {
             for index_id in index_ids {
                 let mut tbl_idx_id = pb::fts::TableIndexId::new();
@@ -1002,9 +1002,8 @@ impl SnapAccessCore {
                 fts_tracked_indexes.push(tbl_idx_id);
             }
         }
-        snap.set_fts_indexes(fts_tracked_indexes.into());
 
-        let mut fts_l0_files = Vec::new();
+        let fts_l0_files = snap.mut_fts_l0_files();
         for file in self.data.fts_levels.l0() {
             count += 1;
             let file_bound = file.data_bound();
@@ -1018,7 +1017,7 @@ impl SnapAccessCore {
             fts_l0_files.push(file.build_info());
         }
 
-        let mut fts_l1_files = Vec::new();
+        let fts_l1_files = snap.mut_fts_l1_files();
         for file in self.data.fts_levels.l1() {
             count += 1;
             let file_bound = file.data_bound();
@@ -1032,7 +1031,7 @@ impl SnapAccessCore {
             fts_l1_files.push(file.build_info());
         }
 
-        let mut fts_l2_files = Vec::new();
+        let fts_l2_files = snap.mut_fts_l2_files();
         for files in self.data.fts_levels.l2().values() {
             for file in files {
                 count += 1;
@@ -1048,9 +1047,6 @@ impl SnapAccessCore {
             }
         }
         snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version);
-        snap.set_fts_l0_files(fts_l0_files.into());
-        snap.set_fts_l1_files(fts_l1_files.into());
-        snap.set_fts_l2_files(fts_l2_files.into());
 
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
