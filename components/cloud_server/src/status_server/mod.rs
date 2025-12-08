@@ -66,9 +66,7 @@ use rfstore::{
 };
 use security::{self, SecurityConfig};
 use serde_json::Value;
-use tidb_query_datatype::codec::table::{
-    encode_row_key_prefix, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP,
-};
+use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
     server::status_server::profile::start_one_cpu_profile,
