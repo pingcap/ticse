@@ -842,7 +842,6 @@ impl TikvServer {
             reporter,
             resource_tag_factory.clone(),
             Arc::clone(&self.quota_limiter),
-            self.pd_client.feature_gate().clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
         cfg_controller.register(

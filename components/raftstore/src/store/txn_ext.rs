@@ -1,16 +1,16 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::{BTreeMap, Bound},
     fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use collections::HashMap;
 use kvproto::metapb;
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
 use prometheus::{register_int_gauge, IntGauge};
-use txn_types::{Key, PessimisticLock};
+use txn_types::{Key, Lock, PessimisticLock};
 
 /// Transaction extensions related to a peer.
 #[derive(Default)]
@@ -49,18 +49,15 @@ impl fmt::Debug for TxnExt {
 }
 
 lazy_static! {
-    pub static ref GLOBAL_MEM_SIZE: IntGauge = register_int_gauge!(
+    pub static ref INSTANCE_MEM_SIZE: IntGauge = register_int_gauge!(
         "tikv_pessimistic_lock_memory_size",
         "Total memory size of pessimistic locks in bytes."
     )
     .unwrap();
 }
 
-const GLOBAL_MEM_SIZE_LIMIT: usize = 1 << 30; // 1 GiB
-
-// 512 KiB, so pessimistic locks in one region can be proposed in a single
-// command (matching the 1 MiB Raft message limit).
-const PEER_MEM_SIZE_LIMIT: usize = 512 << 10;
+const DEFAULT_PEER_MEM_SIZE_LIMIT: usize = 512 << 10;
+const DEFAULT_INSTANCE_MEM_SIZE_LIMIT: usize = 100 << 20;
 
 /// Pessimistic locks of a region peer.
 #[derive(PartialEq)]
@@ -106,7 +103,7 @@ pub struct PeerPessimisticLocks {
     ///   skipped because of version mismatch. So, no lock should be deleted.
     ///   It's correct that we include the locks that are marked deleted in the
     ///   commit merge request.
-    map: HashMap<Key, (PessimisticLock, bool)>,
+    map: BTreeMap<Key, (PessimisticLock, bool)>,
     /// Status of the pessimistic lock map.
     /// The map is writable only in the Normal state.
     pub status: LocksStatus,
@@ -142,7 +139,7 @@ impl fmt::Debug for PeerPessimisticLocks {
 impl Default for PeerPessimisticLocks {
     fn default() -> Self {
         PeerPessimisticLocks {
-            map: HashMap::default(),
+            map: BTreeMap::default(),
             status: LocksStatus::Normal,
             term: 0,
             version: 0,
@@ -152,10 +149,26 @@ impl Default for PeerPessimisticLocks {
 }
 
 impl PeerPessimisticLocks {
-    /// Inserts pessimistic locks into the map.
+    /// Inserts pessimistic locks using default memory limits.
     ///
     /// Returns whether the operation succeeds.
     pub fn insert<P: PessimisticLockPair>(&mut self, pairs: Vec<P>) -> Result<(), Vec<P>> {
+        self.insert_with_limits(
+            pairs,
+            DEFAULT_PEER_MEM_SIZE_LIMIT,
+            DEFAULT_INSTANCE_MEM_SIZE_LIMIT,
+        )
+    }
+
+    /// Inserts pessimistic locks into the map.
+    ///
+    /// Returns whether the operation succeeds.
+    pub fn insert_with_limits<P: PessimisticLockPair>(
+        &mut self,
+        pairs: Vec<P>,
+        peer_mem_size_limit: usize,
+        instance_mem_size_limit: usize,
+    ) -> Result<(), Vec<P>> {
         let mut incr = 0;
         // Pre-check the memory limit of pessimistic locks.
         for pair in &pairs {
@@ -167,8 +180,8 @@ impl PeerPessimisticLocks {
                 incr += key.len() + lock.memory_size();
             }
         }
-        if self.memory_size + incr > PEER_MEM_SIZE_LIMIT
-            || GLOBAL_MEM_SIZE.get() as usize + incr > GLOBAL_MEM_SIZE_LIMIT
+        if self.memory_size + incr > peer_mem_size_limit
+            || INSTANCE_MEM_SIZE.get() as usize + incr > instance_mem_size_limit
         {
             return Err(pairs);
         }
@@ -178,7 +191,7 @@ impl PeerPessimisticLocks {
             self.map.insert(key, (lock, false));
         }
         self.memory_size += incr;
-        GLOBAL_MEM_SIZE.add(incr as i64);
+        INSTANCE_MEM_SIZE.add(incr as i64);
         Ok(())
     }
 
@@ -186,13 +199,13 @@ impl PeerPessimisticLocks {
         if let Some((lock, _)) = self.map.remove(key) {
             let desc = key.len() + lock.memory_size();
             self.memory_size -= desc;
-            GLOBAL_MEM_SIZE.sub(desc as i64);
+            INSTANCE_MEM_SIZE.sub(desc as i64);
         }
     }
 
     pub fn clear(&mut self) {
-        self.map = HashMap::default();
-        GLOBAL_MEM_SIZE.sub(self.memory_size as i64);
+        self.map = BTreeMap::default();
+        INSTANCE_MEM_SIZE.sub(self.memory_size as i64);
         self.memory_size = 0;
     }
 
@@ -214,6 +227,42 @@ impl PeerPessimisticLocks {
 
     pub fn get_mut(&mut self, key: &Key) -> Option<&mut (PessimisticLock, bool)> {
         self.map.get_mut(key)
+    }
+
+    /// Scans pessimistic locks in the given key range.
+    ///
+    /// Returns locks that satisfy the filter function. The `limit` parameter
+    /// specifies the maximum number of locks to return (0 means unlimited).
+    ///
+    /// Returns `(locks, has_remain)` where `has_remain` indicates whether there
+    /// MAY be remaining locks that can be scanned.
+    pub fn scan_locks<F>(
+        &self,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> (Vec<(Key, Lock)>, bool)
+    where
+        F: Fn(&Key, &PessimisticLock) -> bool,
+    {
+        let start_bound = start.map_or(Bound::Unbounded, Bound::Included);
+        let end_bound = end.map_or(Bound::Unbounded, Bound::Excluded);
+
+        let mut locks = Vec::with_capacity(limit.min(self.map.len()));
+        let mut has_remain = false;
+
+        for (key, (lock, _deleted)) in self.map.range((start_bound, end_bound)) {
+            if filter(key, lock) {
+                locks.push((key.clone(), lock.to_lock()));
+                if limit > 0 && locks.len() >= limit {
+                    has_remain = true;
+                    break;
+                }
+            }
+        }
+
+        (locks, has_remain)
     }
 
     /// Group pessimistic locks in the original region to the split regions.
@@ -240,25 +289,36 @@ impl PeerPessimisticLocks {
             .iter()
             .map(|_| PeerPessimisticLocks::default())
             .collect();
+
         // Locks that are marked deleted still need to be moved to the new regions,
         // and the deleted mark should also be cleared.
         // Refer to the comment in `PeerPessimisticLocks` for details.
-        let removed_locks = self.map.extract_if(|key, _| {
-            let key = &**key.as_encoded();
-            let (start_key, end_key) = (derived.get_start_key(), derived.get_end_key());
-            key < start_key || (!end_key.is_empty() && key >= end_key)
-        });
-        for (key, (lock, _)) in removed_locks {
-            let idx = match regions
-                .binary_search_by_key(&&**key.as_encoded(), |region| region.get_start_key())
-            {
-                Ok(idx) => idx,
-                Err(idx) => idx - 1,
-            };
-            let size = key.len() + lock.memory_size();
-            self.memory_size -= size;
-            res[idx].map.insert(key, (lock, false));
-            res[idx].memory_size += size;
+        let (start_key, end_key) = (derived.get_start_key(), derived.get_end_key());
+
+        // Collect keys to remove (keys not in the derived region)
+        let keys_to_remove: Vec<Key> = self
+            .map
+            .keys()
+            .filter(|key| {
+                let key = &**key.as_encoded();
+                key < start_key || (!end_key.is_empty() && key >= end_key)
+            })
+            .cloned()
+            .collect();
+
+        for key in keys_to_remove {
+            if let Some((lock, _)) = self.map.remove(&key) {
+                let idx = match regions
+                    .binary_search_by_key(&&**key.as_encoded(), |region| region.get_start_key())
+                {
+                    Ok(idx) => idx,
+                    Err(idx) => idx - 1,
+                };
+                let size = key.len() + lock.memory_size();
+                self.memory_size -= size;
+                res[idx].map.insert(key, (lock, false));
+                res[idx].memory_size += size;
+            }
         }
         res
     }
@@ -276,7 +336,7 @@ impl PeerPessimisticLocks {
 
 impl<'a> IntoIterator for &'a PeerPessimisticLocks {
     type Item = (&'a Key, &'a (PessimisticLock, bool));
-    type IntoIter = std::collections::hash_map::Iter<'a, Key, (PessimisticLock, bool)>;
+    type IntoIter = std::collections::btree_map::Iter<'a, Key, (PessimisticLock, bool)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.map.iter()
@@ -285,7 +345,7 @@ impl<'a> IntoIterator for &'a PeerPessimisticLocks {
 
 impl Drop for PeerPessimisticLocks {
     fn drop(&mut self) {
-        GLOBAL_MEM_SIZE.sub(self.memory_size as i64);
+        INSTANCE_MEM_SIZE.sub(self.memory_size as i64);
     }
 }
 
@@ -338,12 +398,26 @@ mod tests {
         let k1 = Key::from_raw(b"k1");
         let k2 = Key::from_raw(b"k22");
         let k3 = Key::from_raw(b"k333");
+        let peer_mem_size_limit = 512 << 10;
+        let instance_mem_size_limit = 100 << 20;
 
         // Test the memory size of peer pessimistic locks after inserting.
-        locks1.insert(vec![(k1.clone(), lock(b"k1"))]).unwrap();
+        locks1
+            .insert_with_limits(
+                vec![(k1.clone(), lock(b"k1"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks1.get(&k1), Some(&(lock(b"k1"), false)));
         assert_eq!(locks1.memory_size, k1.len() + lock(b"k1").memory_size());
-        locks1.insert(vec![(k2.clone(), lock(b"k1"))]).unwrap();
+        locks1
+            .insert_with_limits(
+                vec![(k2.clone(), lock(b"k1"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks1.get(&k2), Some(&(lock(b"k1"), false)));
         assert_eq!(
             locks1.memory_size,
@@ -351,22 +425,34 @@ mod tests {
         );
 
         // Test the global memory size after inserting.
-        locks2.insert(vec![(k3.clone(), lock(b"k1"))]).unwrap();
+        locks2
+            .insert_with_limits(
+                vec![(k3.clone(), lock(b"k1"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks2.get(&k3), Some(&(lock(b"k1"), false)));
         assert_eq!(
-            GLOBAL_MEM_SIZE.get() as usize,
+            INSTANCE_MEM_SIZE.get() as usize,
             locks1.memory_size + locks2.memory_size
         );
 
         // Test the memory size after replacing, it should not change.
-        locks1.insert(vec![(k2.clone(), lock(b"k2"))]).unwrap();
+        locks1
+            .insert_with_limits(
+                vec![(k2.clone(), lock(b"k2"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks1.get(&k2), Some(&(lock(b"k2"), false)));
         assert_eq!(
             locks1.memory_size,
             k1.len() + k2.len() + 2 * lock(b"k1").memory_size()
         );
         assert_eq!(
-            GLOBAL_MEM_SIZE.get() as usize,
+            INSTANCE_MEM_SIZE.get() as usize,
             locks1.memory_size + locks2.memory_size
         );
 
@@ -375,7 +461,7 @@ mod tests {
         assert!(locks1.get(&k1).is_none());
         assert_eq!(locks1.memory_size, k2.len() + lock(b"k2").memory_size());
         assert_eq!(
-            GLOBAL_MEM_SIZE.get() as usize,
+            INSTANCE_MEM_SIZE.get() as usize,
             locks1.memory_size + locks2.memory_size
         );
 
@@ -383,33 +469,47 @@ mod tests {
         locks2.clear();
         assert!(locks2.is_empty());
         assert_eq!(locks2.memory_size, 0);
-        assert_eq!(GLOBAL_MEM_SIZE.get() as usize, locks1.memory_size);
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, locks1.memory_size);
 
         // Test the global memory size after dropping.
         drop(locks1);
         drop(locks2);
-        assert_eq!(GLOBAL_MEM_SIZE.get(), 0);
+        assert_eq!(INSTANCE_MEM_SIZE.get(), 0);
     }
 
     #[test]
     fn test_insert_checking_memory_limit() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        defer!(GLOBAL_MEM_SIZE.set(0));
+        defer!(INSTANCE_MEM_SIZE.set(0));
+        let peer_mem_size_limit = 512 << 10;
+        let instance_mem_size_limit = 100 << 20;
 
         let mut locks = PeerPessimisticLocks::default();
         locks
-            .insert(vec![(Key::from_raw(b"k1"), lock(&[0; 512000]))])
+            .insert_with_limits(
+                vec![(Key::from_raw(b"k1"), lock(&[0; 512000]))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
             .unwrap();
 
         // Exceeding the region limit
         locks
-            .insert(vec![(Key::from_raw(b"k2"), lock(&[0; 32000]))])
+            .insert_with_limits(
+                vec![(Key::from_raw(b"k2"), lock(&[0; 32000]))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
             .unwrap_err();
         assert!(locks.get(&Key::from_raw(b"k2")).is_none());
 
         // Not exceeding the region limit, but exceeding the global limit
-        GLOBAL_MEM_SIZE.set(101 << 20);
-        let res = locks.insert(vec![(Key::from_raw(b"k2"), lock(b"abc"))]);
+        INSTANCE_MEM_SIZE.set((instance_mem_size_limit - 10) as i64);
+        let res = locks.insert_with_limits(
+            vec![(Key::from_raw(b"k2"), lock(b"abc"))],
+            peer_mem_size_limit,
+            instance_mem_size_limit,
+        );
         res.unwrap_err();
         assert!(locks.get(&Key::from_raw(b"k2")).is_none());
     }
@@ -440,7 +540,7 @@ mod tests {
             region
         }
         let _guard = TEST_MUTEX.lock().unwrap();
-        defer!(GLOBAL_MEM_SIZE.set(0));
+        defer!(INSTANCE_MEM_SIZE.set(0));
 
         let mut original = PeerPessimisticLocks::from_locks(vec![
             lock(b"a", true),

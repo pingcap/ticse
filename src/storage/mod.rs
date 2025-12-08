@@ -103,6 +103,7 @@ use tracker::{
 };
 use txn_types::{Key, KvPair, Lock, LockType, TimeStamp, TsSet, Value};
 
+use self::kv::SnapContext;
 pub use self::{
     errors::{get_error_kind_from_header, get_tag_from_header, Error, ErrorHeaderKind, ErrorInner},
     kv::{
@@ -117,7 +118,6 @@ pub use self::{
         StorageCallback, TxnStatus,
     },
 };
-use self::{kv::SnapContext, test_util::latest_feature_gate};
 use crate::{
     read_pool::{ReadPool, ReadPoolHandle},
     server::lock_manager::waiter_manager,
@@ -270,7 +270,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         reporter: R,
         resource_tag_factory: ResourceTagFactory,
         quota_limiter: Arc<QuotaLimiter>,
-        feature_gate: FeatureGate,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> Result<Self> {
         assert_eq!(config.api_version(), F::TAG, "Api version not match");
@@ -286,7 +285,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             reporter,
             resource_tag_factory.clone(),
             Arc::clone(&quota_limiter),
-            feature_gate,
             scheduler_pool,
         );
 
@@ -1518,7 +1516,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         snapshot.get_kvengine_snap().unwrap().clone(),
                         !ctx.get_not_fill_cache(),
                     );
-                    let result = reader
+
+                    // Scan storage locks
+                    let storage_result = reader
                         .scan_locks(
                             start_key.as_ref(),
                             end_key.as_ref(),
@@ -1527,9 +1527,52 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         )
                         .map_err(txn::Error::from);
                     statistics.add(&reader.statistics);
-                    let (kv_pairs, _) = result?;
-                    let mut locks = Vec::with_capacity(kv_pairs.len());
-                    for (key, lock) in kv_pairs {
+                    let (storage_locks, _) = storage_result?;
+
+                    // Scan in-memory pessimistic locks with staleness check
+                    let mem_locks_result: txn::Result<Vec<(Key, Lock)>> = match snapshot
+                        .ext()
+                        .get_txn_ext()
+                    {
+                        Some(txn_ext) => {
+                            let snap_term = snapshot
+                                .ext()
+                                .get_term()
+                                .map_or(0, std::num::NonZeroU64::get);
+                            let snap_version = snapshot.ext().get_data_version().unwrap_or(0);
+
+                            let locks = txn_ext.pessimistic_locks.read();
+
+                            // Check for staleness: if term or version changed, the lock
+                            // table may have been cleared (leader transfer) or locks
+                            // redistributed (region split/merge).
+                            if (snap_term != 0 && locks.term != snap_term)
+                                || (snap_version != 0 && locks.version != snap_version)
+                            {
+                                let mut err = kvproto::errorpb::Error::default();
+                                err.set_stale_command(kvproto::errorpb::StaleCommand::default());
+                                Err(txn::Error::from(kv::Error::from(err)))
+                            } else {
+                                let (result, _has_remain) = locks.scan_locks(
+                                    start_key.as_ref(),
+                                    end_key.as_ref(),
+                                    |_key, lock| lock.start_ts <= max_ts,
+                                    limit,
+                                );
+                                Ok(result)
+                            }
+                        }
+                        None => Ok(Vec::new()),
+                    };
+                    let mem_locks = mem_locks_result?;
+
+                    // Merge storage locks and in-memory locks, sorted by key
+                    // Both lists are already sorted since we use BTreeMap for in-memory locks
+                    // and storage iterator also returns sorted results.
+                    let merged = merge_lock_lists(storage_locks, mem_locks, limit);
+
+                    let mut locks = Vec::with_capacity(merged.len());
+                    for (key, lock) in merged {
                         let lock_info =
                             lock.into_lock_info(key.into_raw().map_err(txn::Error::from)?);
                         locks.push(lock_info);
@@ -3043,6 +3086,63 @@ pub struct DynamicConfigs {
     pub pipelined_pessimistic_lock: Arc<AtomicBool>,
     pub in_memory_pessimistic_lock: Arc<AtomicBool>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
+    pub in_memory_peer_size_limit: Arc<AtomicU64>,
+    pub in_memory_instance_size_limit: Arc<AtomicU64>,
+}
+
+/// Merges two sorted lists of locks by key.
+///
+/// Both `storage_locks` and `mem_locks` must be sorted by key in ascending
+/// order. In-memory locks take precedence over storage locks for the same key.
+/// The result is truncated to `limit` entries (0 means no limit).
+fn merge_lock_lists(
+    storage_locks: Vec<(Key, Lock)>,
+    mem_locks: Vec<(Key, Lock)>,
+    limit: usize,
+) -> Vec<(Key, Lock)> {
+    if mem_locks.is_empty() {
+        return if limit > 0 && storage_locks.len() > limit {
+            storage_locks.into_iter().take(limit).collect()
+        } else {
+            storage_locks
+        };
+    }
+
+    let effective_limit = if limit > 0 { limit } else { usize::MAX };
+    let mut result = Vec::with_capacity(effective_limit.min(storage_locks.len() + mem_locks.len()));
+
+    let mut storage_iter = storage_locks.into_iter().peekable();
+    let mut mem_iter = mem_locks.into_iter().peekable();
+
+    while result.len() < effective_limit {
+        match (storage_iter.peek(), mem_iter.peek()) {
+            (Some((sk, _)), Some((mk, _))) => {
+                use std::cmp::Ordering;
+                match sk.cmp(mk) {
+                    Ordering::Less => {
+                        result.push(storage_iter.next().unwrap());
+                    }
+                    Ordering::Greater => {
+                        result.push(mem_iter.next().unwrap());
+                    }
+                    Ordering::Equal => {
+                        // In-memory lock takes precedence
+                        result.push(mem_iter.next().unwrap());
+                        storage_iter.next(); // Skip the storage lock
+                    }
+                }
+            }
+            (Some(_), None) => {
+                result.push(storage_iter.next().unwrap());
+            }
+            (None, Some(_)) => {
+                result.push(mem_iter.next().unwrap());
+            }
+            (None, None) => break,
+        }
+    }
+
+    result
 }
 
 fn get_priority_tag(priority: CommandPri) -> CommandPriority {
@@ -3143,6 +3243,8 @@ pub struct TestStorageBuilder<E: Engine, L: LockManager, F: KvFormat> {
     pipelined_pessimistic_lock: Arc<AtomicBool>,
     in_memory_pessimistic_lock: Arc<AtomicBool>,
     wake_up_delay_duration_ms: Arc<AtomicU64>,
+    in_memory_peer_size_limit: Arc<AtomicU64>,
+    in_memory_instance_size_limit: Arc<AtomicU64>,
     lock_mgr: L,
     resource_tag_factory: ResourceTagFactory,
     _phantom: PhantomData<F>,
@@ -3277,6 +3379,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
             // Make it very large to avoid tests being affected by the delayed-waking-up behavior.
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100000)),
+            in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+            in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             lock_mgr,
             resource_tag_factory: ResourceTagFactory::new_for_test(),
             _phantom: PhantomData,
@@ -3350,12 +3454,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 pipelined_pessimistic_lock: self.pipelined_pessimistic_lock,
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
+                in_memory_peer_size_limit: self.in_memory_peer_size_limit,
+                in_memory_instance_size_limit: self.in_memory_instance_size_limit,
             },
             Arc::new(FlowController::Singleton(EngineFlowController::empty())),
             DummyReporter,
             self.resource_tag_factory,
             Arc::new(QuotaLimiter::default()),
-            latest_feature_gate(),
             ts_provider,
         )
     }
@@ -3382,12 +3487,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 pipelined_pessimistic_lock: self.pipelined_pessimistic_lock,
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
+                in_memory_peer_size_limit: self.in_memory_peer_size_limit,
+                in_memory_instance_size_limit: self.in_memory_instance_size_limit,
             },
             Arc::new(FlowController::Singleton(EngineFlowController::empty())),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
-            latest_feature_gate(),
             None,
         )
     }

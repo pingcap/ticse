@@ -109,28 +109,18 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
 
     /// Loads an in-memory pessimistic lock for the given key.
     /// Returns None if no in-memory lock exists, or returns an error if the
-    /// term or region version has changed (indicating the lock table may have
-    /// been modified due to leadership change or region split/merge).
+    /// term has changed (indicating the lock table may have
+    /// been modified due to leadership change).
     ///
-    /// We check both term and version:
+    /// We check term:
     /// - Term change: Leadership changed, lock table may have been cleared.
-    /// - Version change: Region split/merge happened, locks may have been
-    ///   redistributed. The reader should retry with updated epoch.
     fn load_in_memory_pessimistic_lock(&self, key: &Key) -> Result<Option<Lock>> {
         self.txn_ext
             .as_ref()
             .and_then(|txn_ext| {
-                // If the term or version has changed, do not read the lock table.
-                // Instead, return a StaleCommand error, so the client will retry
-                // and not receive a false error because the lock table has been
-                // modified.
                 let locks = txn_ext.pessimistic_locks.read();
-                if (self.term != 0 && locks.term != self.term)
-                    || (self.version != 0 && locks.version != self.version)
-                {
-                    let mut err = errorpb::Error::default();
-                    err.set_stale_command(StaleCommand::default());
-                    return Some(Err(KvError::from(err).into()));
+                if let Err(e) = self.check_term_version_status(&locks) {
+                    return Some(Err(e));
                 }
 
                 locks.get(key).map(|(lock, _deleted)| {
@@ -142,6 +132,60 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
                 })
             })
             .transpose()
+    }
+
+    /// Loads in-memory pessimistic locks in the given key range.
+    ///
+    /// Returns `None` if no in-memory lock table is available, or returns an
+    /// error if the term has changed (indicating the lock table may have been
+    /// cleared due to leadership change).
+    ///
+    /// The returned value is `(locks, has_remain)` where `has_remain` indicates
+    /// whether there MAY be remaining locks that can be scanned.
+    pub fn load_in_memory_pessimistic_lock_range<F>(
+        &self,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<Option<(Vec<(Key, Lock)>, bool)>>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        match self.txn_ext.as_ref() {
+            None => Ok(None),
+            Some(txn_ext) => {
+                let locks = txn_ext.pessimistic_locks.read();
+                self.check_term_version_status(&locks)?;
+
+                let (result, has_remain) = locks.scan_locks(start, end, |_key, _lock| true, limit);
+
+                // Apply the filter
+                let filtered: Vec<_> = result
+                    .into_iter()
+                    .filter(|(_, lock)| filter(lock))
+                    .collect();
+
+                Ok(Some((filtered, has_remain)))
+            }
+        }
+    }
+
+    fn check_term_version_status(
+        &self,
+        locks: &raftstore::store::PeerPessimisticLocks,
+    ) -> Result<()> {
+        if self.term != 0 && locks.term != self.term {
+            let mut err = errorpb::Error::default();
+            err.set_stale_command(StaleCommand::default());
+            return Err(KvError::from(err).into());
+        }
+        if self.version != 0 && locks.version != self.version {
+            let mut err = errorpb::Error::default();
+            err.set_epoch_not_match(EpochNotMatch::default());
+            return Err(KvError::from(err).into());
+        }
+        Ok(())
     }
 
     #[maybe_async::both]
@@ -375,20 +419,13 @@ impl<S: EngineSnapshot> MvccReader<S> {
             .ext()
             .get_txn_ext()
             .and_then(|txn_ext| {
-                // If the term or region version has changed, do not read the lock table.
-                // Instead, just return a StaleCommand or EpochNotMatch error, so the
-                // client will not receive a false error because the lock table has been
-                // cleared.
+                // If the term has changed, do not read the lock table.
+                // Instead, just return a StaleCommand error, so the client will not receive
+                // a false error because the lock table has been cleared.
                 let locks = txn_ext.pessimistic_locks.read();
                 if self.term != 0 && locks.term != self.term {
                     let mut err = errorpb::Error::default();
                     err.set_stale_command(StaleCommand::default());
-                    return Some(Err(KvError::from(err).into()));
-                }
-                if self.version != 0 && locks.version != self.version {
-                    let mut err = errorpb::Error::default();
-                    // We don't know the current regions. Just return an empty EpochNotMatch error.
-                    err.set_epoch_not_match(EpochNotMatch::default());
                     return Some(Err(KvError::from(err).into()));
                 }
 

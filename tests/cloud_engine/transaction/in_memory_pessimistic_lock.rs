@@ -9,7 +9,7 @@ use std::{thread, time::Duration};
 
 #[cfg(feature = "testexport")]
 use raftstore::store::LocksStatus;
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{client::TxnMutations, ServerCluster};
 use test_pd_client::PdClientExt;
 use txn_types::{LockType, WriteType};
 
@@ -500,6 +500,306 @@ fn test_multiple_locks_multiple_regions() {
     // Verify all unlocked
     for key in &keys {
         must_unlocked(&mut client, key);
+    }
+
+    cluster.stop();
+}
+
+/// Test that scan_lock returns in-memory pessimistic locks.
+///
+/// When in-memory mode is enabled, pessimistic locks are stored in memory only
+/// (not in storage). The scan_lock API should still be able to find these locks
+/// by merging in-memory locks with storage locks.
+#[test]
+fn test_scan_lock_returns_in_memory_pessimistic_locks() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    // Acquire multiple pessimistic locks
+    let keys = [i_to_key(10), i_to_key(20), i_to_key(30)];
+    let lock_ttl = 5000;
+    let mut start_tss = vec![];
+
+    for key in &keys {
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        start_tss.push(start_ts);
+
+        let (_, key_errors) = client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts,
+                lock_ttl,
+                for_update_ts,
+                None,
+            )
+            .expect("pessimistic lock should succeed");
+        assert!(key_errors.is_empty());
+    }
+
+    // Wait for pipelined locks to be processed
+    thread::sleep(Duration::from_millis(200));
+
+    // Scan locks - should find all in-memory pessimistic locks
+    let max_ts = client.get_ts();
+    let scan_start = i_to_key(0);
+    let scan_end = i_to_key(100);
+    let locks = client
+        .kv_scan_lock(&scan_start, &scan_end, max_ts, 100)
+        .expect("scan_lock should succeed");
+
+    // Verify all locks are found
+    assert_eq!(
+        locks.len(),
+        keys.len(),
+        "should find all {} in-memory locks, found {}",
+        keys.len(),
+        locks.len()
+    );
+
+    // Verify lock properties
+    for (i, lock_info) in locks.iter().enumerate() {
+        assert_eq!(
+            lock_info.get_lock_version(),
+            start_tss[i].into_inner(),
+            "lock {} should have correct start_ts",
+            i
+        );
+    }
+
+    // Cleanup: rollback all transactions
+    for (key, start_ts) in keys.iter().zip(start_tss.iter()) {
+        let muts = TxnMutations::from_normal(vec![new_pessimistic_lock_mutation(key.clone())]);
+        client
+            .kv_rollback(muts, *start_ts)
+            .expect("rollback should succeed");
+    }
+
+    cluster.stop();
+}
+
+/// Test that scan_lock correctly merges storage locks and in-memory locks.
+///
+/// This test creates both regular (prewritten) locks in storage and in-memory
+/// pessimistic locks, then verifies scan_lock returns both types merged in
+/// correct key order.
+#[test]
+fn test_scan_lock_merges_storage_and_in_memory_locks() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    // Create a storage lock via prewrite (key_20)
+    let storage_key = i_to_key(20);
+    let storage_start_ts = client.get_ts();
+    let mutations = vec![new_put_mutation(storage_key.clone(), i_to_val(20))];
+    let txn_muts = TxnMutations::from_normal(mutations);
+    client
+        .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), storage_start_ts)
+        .expect("prewrite should succeed");
+
+    // Create in-memory pessimistic locks (key_10 and key_30)
+    let mem_key_before = i_to_key(10); // Before storage key
+    let mem_key_after = i_to_key(30); // After storage key
+    let lock_ttl = 5000;
+
+    let mem_start_ts_before = client.get_ts();
+    let for_update_ts_before = client.get_ts();
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            mem_key_before.clone().into(),
+            vec![mem_key_before.clone().into()],
+            mem_start_ts_before,
+            lock_ttl,
+            for_update_ts_before,
+            None,
+        )
+        .expect("pessimistic lock should succeed");
+    assert!(key_errors.is_empty());
+
+    let mem_start_ts_after = client.get_ts();
+    let for_update_ts_after = client.get_ts();
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            mem_key_after.clone().into(),
+            vec![mem_key_after.clone().into()],
+            mem_start_ts_after,
+            lock_ttl,
+            for_update_ts_after,
+            None,
+        )
+        .expect("pessimistic lock should succeed");
+    assert!(key_errors.is_empty());
+
+    // Wait for pipelined locks
+    thread::sleep(Duration::from_millis(200));
+
+    // Scan all locks
+    let max_ts = client.get_ts();
+    let scan_start = i_to_key(0);
+    let scan_end = i_to_key(100);
+    let locks = client
+        .kv_scan_lock(&scan_start, &scan_end, max_ts, 100)
+        .expect("scan_lock should succeed");
+
+    // Should find all 3 locks (1 storage + 2 in-memory)
+    assert_eq!(locks.len(), 3, "should find all 3 locks");
+
+    // Verify correct order: key_10 < key_20 < key_30
+    assert_eq!(
+        locks[0].get_lock_version(),
+        mem_start_ts_before.into_inner(),
+        "first lock should be key_10"
+    );
+    assert_eq!(
+        locks[1].get_lock_version(),
+        storage_start_ts.into_inner(),
+        "second lock should be key_20 (storage lock)"
+    );
+    assert_eq!(
+        locks[2].get_lock_version(),
+        mem_start_ts_after.into_inner(),
+        "third lock should be key_30"
+    );
+
+    // Cleanup: rollback in-memory pessimistic locks
+    let muts_before =
+        TxnMutations::from_normal(vec![new_pessimistic_lock_mutation(mem_key_before.clone())]);
+    client
+        .kv_rollback(muts_before, mem_start_ts_before)
+        .expect("rollback should succeed");
+
+    let muts_after =
+        TxnMutations::from_normal(vec![new_pessimistic_lock_mutation(mem_key_after.clone())]);
+    client
+        .kv_rollback(muts_after, mem_start_ts_after)
+        .expect("rollback should succeed");
+
+    // Rollback storage lock (prewrite lock uses Op::Put)
+    let muts_storage =
+        TxnMutations::from_normal(vec![new_put_mutation(storage_key.clone(), i_to_val(20))]);
+    client
+        .kv_rollback(muts_storage, storage_start_ts)
+        .expect("rollback should succeed");
+
+    cluster.stop();
+}
+
+/// Test scan_lock with limit correctly handles merged results.
+///
+/// When the limit is smaller than total locks, the merged result should
+/// still respect the limit and return locks in correct key order.
+#[test]
+fn test_scan_lock_merge_with_limit() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    // Create storage locks via prewrite
+    let storage_keys = [i_to_key(20), i_to_key(40)];
+    let mut storage_start_tss = vec![];
+    for key in &storage_keys {
+        let start_ts = client.get_ts();
+        storage_start_tss.push(start_ts);
+        let mutations = vec![new_put_mutation(key.clone(), i_to_val(1))];
+        let txn_muts = TxnMutations::from_normal(mutations);
+        client
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .expect("prewrite should succeed");
+    }
+
+    // Create in-memory pessimistic locks
+    let mem_keys = [i_to_key(10), i_to_key(30), i_to_key(50)];
+    let mut mem_start_tss = vec![];
+    let lock_ttl = 5000;
+
+    for key in &mem_keys {
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        mem_start_tss.push(start_ts);
+
+        let (_, key_errors) = client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts,
+                lock_ttl,
+                for_update_ts,
+                None,
+            )
+            .expect("pessimistic lock should succeed");
+        assert!(key_errors.is_empty());
+    }
+
+    // Wait for pipelined locks
+    thread::sleep(Duration::from_millis(200));
+
+    // Scan with limit = 3 (should get first 3 keys: 10, 20, 30)
+    let max_ts = client.get_ts();
+    let scan_start = i_to_key(0);
+    let scan_end = i_to_key(100);
+    let locks = client
+        .kv_scan_lock(&scan_start, &scan_end, max_ts, 3)
+        .expect("scan_lock should succeed");
+
+    assert_eq!(locks.len(), 3, "should return exactly 3 locks due to limit");
+
+    // Verify correct order: key_10, key_20, key_30
+    assert_eq!(
+        locks[0].get_lock_version(),
+        mem_start_tss[0].into_inner(),
+        "first lock should be key_10 (in-memory)"
+    );
+    assert_eq!(
+        locks[1].get_lock_version(),
+        storage_start_tss[0].into_inner(),
+        "second lock should be key_20 (storage)"
+    );
+    assert_eq!(
+        locks[2].get_lock_version(),
+        mem_start_tss[1].into_inner(),
+        "third lock should be key_30 (in-memory)"
+    );
+
+    // Cleanup: rollback in-memory pessimistic locks
+    for (key, start_ts) in mem_keys.iter().zip(mem_start_tss.iter()) {
+        let muts = TxnMutations::from_normal(vec![new_pessimistic_lock_mutation(key.clone())]);
+        client
+            .kv_rollback(muts, *start_ts)
+            .expect("rollback should succeed");
+    }
+    // Rollback storage locks
+    for (key, start_ts) in storage_keys.iter().zip(storage_start_tss.iter()) {
+        let muts = TxnMutations::from_normal(vec![new_put_mutation(key.clone(), i_to_val(1))]);
+        client
+            .kv_rollback(muts, *start_ts)
+            .expect("rollback should succeed");
     }
 
     cluster.stop();

@@ -67,7 +67,7 @@ use tikv_util::{
 };
 use time::Timespec;
 use trace_event::types::TraceContext;
-use txn_types::Key;
+use txn_types::{Key, WriteBatchFlags};
 use uuid::Uuid;
 
 use super::*;
@@ -4243,6 +4243,11 @@ pub trait RequestInspector {
                 return RequestPolicy::ProposeConfChange;
             }
             if get_transfer_leader_cmd(req).is_some() {
+                let flags = WriteBatchFlags::from_bits_truncate(req.get_header().get_flags());
+                if flags.contains(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL) {
+                    // TransferLeader as a raft proposal (used as fence for in-memory locks).
+                    return RequestPolicy::ProposeNormal;
+                }
                 return RequestPolicy::ProposeTransferLeader;
             }
             return RequestPolicy::ProposeNormal;

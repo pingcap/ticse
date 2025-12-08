@@ -680,6 +680,8 @@ impl<'a> PeerMsgHandler<'a> {
                         cmd.mut_header()
                             .set_region_epoch(self.region().get_region_epoch().clone());
                         cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
+                        cmd.mut_header()
+                            .set_flags(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL.bits());
                         cmd.mut_admin_request()
                             .set_cmd_type(AdminCmdType::TransferLeader);
                         cmd.mut_admin_request()
@@ -815,6 +817,8 @@ impl<'a> PeerMsgHandler<'a> {
         cmd.mut_header()
             .set_region_epoch(self.region().get_region_epoch().clone());
         cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
+        cmd.mut_header()
+            .set_flags(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL.bits());
 
         info!(
             "propose locks before transferring leader";
