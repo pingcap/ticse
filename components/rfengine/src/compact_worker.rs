@@ -69,6 +69,7 @@ pub(crate) struct CompactWorker {
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     epoch_rotate_len: usize,
+    delay_compaction_epoches: u32,
     truncated_indexes: HashMap<u64, u64>, // peer_id -> truncated_index
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
@@ -104,6 +105,7 @@ impl CompactWorker {
             (RlogCache::none(), CompressionType::NoCompression)
         };
         let epoch_rotate_len = cfg.epoch_rotate_len;
+        let delay_compaction_epoches = cfg.delay_compaction_epoches as u32;
         let sync_concurrency = cfg.compact_wal_sync_concurrency;
         let rlog_file_size = cfg.rlog_file_size.0 as u32;
         Self {
@@ -114,6 +116,7 @@ impl CompactWorker {
             buf: vec![],
             compacted_epoch,
             epoch_rotate_len,
+            delay_compaction_epoches,
             truncated_indexes: HashMap::new(),
             rlog_cache,
             rlog_compression_type: compress_type,
@@ -189,7 +192,7 @@ impl CompactWorker {
 
     fn handle_rotate(&mut self, epoch_id: u32) {
         let engine_id = self.manifest.get_engine_id();
-        let delay_epoches = self.epoch_rotate_len as u32 - 4;
+        let delay_epoches = self.delay_compaction_epoches;
         let compact_epoch = epoch_id.saturating_sub(delay_epoches);
         if compact_epoch <= self.manifest.epoch_id {
             // Do not compact an smaller epoch.

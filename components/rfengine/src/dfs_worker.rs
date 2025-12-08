@@ -82,7 +82,7 @@ struct BackgroundWal {
 }
 
 struct BackgroundSnapshot {
-    epoch_id: u32,
+    delayed_to_epoch_id: u32,
     join_handle: JoinHandle<Result<()>>,
 }
 
@@ -461,14 +461,14 @@ impl ObjectStorageWorker {
                     "{} dfs worker joined snapshot recovery",
                     self.get_engine_id()
                 );
-                self.persisted_snap_delayed_to_epoch = snap.epoch_id;
+                self.persisted_snap_delayed_to_epoch = snap.delayed_to_epoch_id;
                 if !self.healthy.is_healthy() {
                     for (chunk, success) in self.upload_results.iter() {
                         if !success {
                             warn!(
                                 "{} dfs worker unable to recover healthy by snapshot {} as chunk {:?} failed",
                                 self.get_engine_id(),
-                                snap.epoch_id,
+                                snap.delayed_to_epoch_id,
                                 chunk,
                             );
                             return;
@@ -477,18 +477,18 @@ impl ObjectStorageWorker {
                     info!(
                         "{} dfs worker recovered healthy by snapshot {}",
                         self.get_engine_id(),
-                        snap.epoch_id
+                        snap.delayed_to_epoch_id
                     );
                     self.healthy.set_healthy();
                 }
             }
             res => {
                 error!(
-                    "dfs worker put snap epoch {} failed, error {:?}",
-                    snap.epoch_id, res
+                    "dfs worker put snapshot {} failed, error {:?}",
+                    snap.delayed_to_epoch_id, res
                 );
                 if self.is_snap_lag_too_much() {
-                    self.set_unhealthy(snap.epoch_id);
+                    self.set_unhealthy(snap.delayed_to_epoch_id);
                 }
             }
         }
@@ -747,7 +747,7 @@ impl ObjectStorageWorker {
                 Ok(())
             });
         self.snapshot_state = SnapshotState::Persisting(BackgroundSnapshot {
-            epoch_id,
+            delayed_to_epoch_id,
             join_handle,
         });
     }
