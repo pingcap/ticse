@@ -176,7 +176,7 @@ impl Config {
         if self.delay_compaction_epoches + MIN_EPOCH_ROTATE_LEN > self.epoch_rotate_len {
             return Err(format!(
                 "invalid delay_compaction_epoches {} with epoch_rotate_len {}",
-                self.epoch_rotate_len, self.epoch_rotate_len
+                self.delay_compaction_epoches, self.epoch_rotate_len
             ));
         }
         Ok(())
