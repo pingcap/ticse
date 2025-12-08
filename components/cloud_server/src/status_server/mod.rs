@@ -34,7 +34,7 @@ use hyper_rustls::acceptor::TlsStream;
 use keys::next_key;
 use kvengine::{
     dfs::FileType,
-    table::{BoundedDataSet, InnerKey, SnapVersion},
+    table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb::ChangeSet;
@@ -1527,23 +1527,20 @@ impl StatusServer {
                 table_key.clear();
                 table_key.put_u8(b't');
                 table_key.encode_i64(*table_id).unwrap();
-                let mut matched = false;
-                // Check the generic table prefix plus the common row/index sub prefixes.
-                let mut row_prefix = table_key.clone();
-                row_prefix.put_slice(RECORD_PREFIX_SEP);
-                let mut index_prefix = table_key.clone();
-                index_prefix.put_slice(INDEX_PREFIX_SEP);
-                for prefix in [&table_key, &row_prefix, &index_prefix] {
-                    if shard
-                        .data_bound()
-                        .overlap_key(InnerKey::from_inner_buf(prefix))
-                    {
-                        target_regions.push(shard_id);
-                        matched = true;
-                        break;
-                    }
-                }
-                if matched {
+
+                let table_end_key = next_key(&table_key);
+
+                // Construct a DataBound for the table range.
+                let table_data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&table_key),
+                    InnerKey::from_inner_buf(&table_end_key),
+                    false,
+                );
+
+                // The data in a table may be distributed across multiple shards, so the
+                // actual range of table_data_bound is larger than shard.data_bound().
+                if table_data_bound.overlap_bound(shard.data_bound()) {
+                    target_regions.push(shard_id);
                     break;
                 }
             }
