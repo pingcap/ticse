@@ -290,7 +290,12 @@ impl ReadExecutor for LocalReader {
                 return Err(Error::NotLeader(region_id, None));
             }
 
+            let start_get_snapshot_time = Instant::now();
             let snap = shard.new_snap_access();
+            let elapsed = start_get_snapshot_time.saturating_elapsed();
+            if elapsed > Duration::from_millis(100) {
+                info!("ReadExecutor: get_snap_access costs over 100ms"; "region_id" => region_id,  "elapsed" => ?elapsed);
+            }
             if snap.get_version() == region_ver {
                 let extra_op = self
                     .delegates
