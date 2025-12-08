@@ -1883,13 +1883,13 @@ def IOBreakdown() -> RowPanel:
         [
             graph_panel(
                 title="IO threshold",
-                description="The threshold of disk IOs per priority",
+                description="The threshold of disk IOs per type and priority",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(
                         expr=expr_avg(
                             "tikv_rate_limiter_max_bytes_per_sec",
-                            by_labels=["type"],
+                            by_labels=["type", "priority"],
                         ),
                         additional_groupby=True,
                     ),

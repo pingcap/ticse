@@ -29,9 +29,7 @@ use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, PdClientToTsoProvider, LIMIT_VALID_TIME_MULTIPLIER};
 use engine_rocks::from_rocks_compression_type;
 use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
-use file_system::{
-    BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
-};
+use file_system::{BytesFetcher, IoRateLimiter, MetricsManager as IoMetricsManager};
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
@@ -309,10 +307,11 @@ impl TikvServer {
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
-        let io_rate_limiter = Arc::new(IoRateLimiter::new(
+        let io_rate_limiter = Arc::new(IoRateLimiter::new_with_limiter_type(
             IoRateLimitMode::WriteOnly,
             config.storage.io_rate_limit.strict,
             true,
+            "storage",
         ));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);

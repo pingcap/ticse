@@ -451,7 +451,12 @@ impl Default for IoRateLimitConfig {
 
 impl IoRateLimitConfig {
     pub fn build(&self, enable_statistics: bool) -> IoRateLimiter {
-        let limiter = IoRateLimiter::new(self.mode, self.strict, enable_statistics);
+        let limiter = IoRateLimiter::new_with_limiter_type(
+            self.mode,
+            self.strict,
+            enable_statistics,
+            "storage",
+        );
         limiter.set_io_rate_limit(self.max_bytes_per_sec.0 as usize);
         limiter.set_io_priority(IoType::ForegroundRead, self.foreground_read_priority);
         limiter.set_io_priority(IoType::ForegroundWrite, self.foreground_write_priority);

@@ -70,11 +70,10 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref RATE_LIMITER_MAX_BYTES_PER_SEC: IoPriorityIntGaugeVec = register_static_int_gauge_vec!(
-        IoPriorityIntGaugeVec,
+    pub static ref RATE_LIMITER_MAX_BYTES_PER_SEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_rate_limiter_max_bytes_per_sec",
         "Maximum IO bytes per second",
-        &["type"]
+        &["type", "priority"]
     ).unwrap();
 }
 

@@ -317,8 +317,12 @@ impl RfEngineCore {
             } else {
                 None
             };
-            let compact_rate_limiter =
-                Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, false));
+            let compact_rate_limiter = Arc::new(IoRateLimiter::new_with_limiter_type(
+                IoRateLimitMode::WriteOnly,
+                true,
+                false,
+                "rfengine",
+            ));
             compact_rate_limiter.set_io_rate_limit(cfg.compact_bytes_per_sec.0 as usize);
             let epoch_id = en.current_epoch_id.load(Ordering::SeqCst);
             let mut service_worker = ServiceWorker::new(

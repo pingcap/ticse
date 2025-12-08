@@ -179,6 +179,8 @@ struct PriorityBasedIoRateLimiter {
     // Maximum bytes permitted during current epoch
     bytes_per_epoch: [CachePadded<AtomicUsize>; IoPriority::COUNT],
     protected: Mutex<PriorityBasedIoRateLimiterProtected>,
+    // Type of this rate limiter (e.g., "storage", "rfengine") for metrics labeling
+    limiter_type: &'static str,
 }
 
 struct PriorityBasedIoRateLimiterProtected {
@@ -300,12 +302,13 @@ macro_rules! request_imp {
 }
 
 impl PriorityBasedIoRateLimiter {
-    fn new(strict: bool) -> Self {
+    fn new(strict: bool, limiter_type: &'static str) -> Self {
         PriorityBasedIoRateLimiter {
             strict,
             bytes_through: Default::default(),
             bytes_per_epoch: Default::default(),
             protected: Mutex::new(PriorityBasedIoRateLimiterProtected::new()),
+            limiter_type,
         }
     }
 
@@ -314,17 +317,19 @@ impl PriorityBasedIoRateLimiter {
         let now = (bytes_per_sec as f64 * DEFAULT_REFILL_PERIOD.as_secs_f64()) as usize;
         let before = self.bytes_per_epoch[IoPriority::High as usize].swap(now, Ordering::Relaxed);
         RATE_LIMITER_MAX_BYTES_PER_SEC
-            .high
+            .with_label_values(&[self.limiter_type, "high"])
             .set(bytes_per_sec as i64);
         if now == 0 || before == 0 {
             // Toggle on or off rate limit.
             let _locked = self.protected.lock();
             self.bytes_per_epoch[IoPriority::Medium as usize].store(now, Ordering::Relaxed);
             RATE_LIMITER_MAX_BYTES_PER_SEC
-                .medium
+                .with_label_values(&[self.limiter_type, "medium"])
                 .set(bytes_per_sec as i64);
             self.bytes_per_epoch[IoPriority::Low as usize].store(now, Ordering::Relaxed);
-            RATE_LIMITER_MAX_BYTES_PER_SEC.low.set(bytes_per_sec as i64);
+            RATE_LIMITER_MAX_BYTES_PER_SEC
+                .with_label_values(&[self.limiter_type, "low"])
+                .set(bytes_per_sec as i64);
         }
     }
 
@@ -404,13 +409,15 @@ impl PriorityBasedIoRateLimiter {
                 1 // A small positive value so not to disable flow control.
             };
             if *pri == IoPriority::High {
+                let medium_bytes_per_sec = (remaining_budgets * DEFAULT_REFILLS_PER_SEC) as i64;
                 RATE_LIMITER_MAX_BYTES_PER_SEC
-                    .medium
-                    .set((remaining_budgets * DEFAULT_REFILLS_PER_SEC) as i64);
+                    .with_label_values(&[self.limiter_type, "medium"])
+                    .set(medium_bytes_per_sec);
             } else {
+                let low_bytes_per_sec = (remaining_budgets * DEFAULT_REFILLS_PER_SEC) as i64;
                 RATE_LIMITER_MAX_BYTES_PER_SEC
-                    .low
-                    .set((remaining_budgets * DEFAULT_REFILLS_PER_SEC) as i64);
+                    .with_label_values(&[self.limiter_type, "low"])
+                    .set(low_bytes_per_sec);
             }
             self.bytes_per_epoch[p - 1].store(remaining_budgets, Ordering::Relaxed);
         }
@@ -444,10 +451,21 @@ pub struct IoRateLimiter {
     priority_map: [CachePadded<AtomicU32>; IoType::COUNT],
     throughput_limiter: Arc<PriorityBasedIoRateLimiter>,
     stats: Option<Arc<IoRateLimiterStatistics>>,
+    #[allow(dead_code)]
+    limiter_type: &'static str,
 }
 
 impl IoRateLimiter {
     pub fn new(mode: IoRateLimitMode, strict: bool, enable_statistics: bool) -> Self {
+        Self::new_with_limiter_type(mode, strict, enable_statistics, "default")
+    }
+
+    pub fn new_with_limiter_type(
+        mode: IoRateLimitMode,
+        strict: bool,
+        enable_statistics: bool,
+        limiter_type: &'static str,
+    ) -> Self {
         let priority_map: [CachePadded<AtomicU32>; IoType::COUNT] = Default::default();
         for p in priority_map.iter() {
             p.store(IoPriority::High as u32, Ordering::Relaxed);
@@ -455,12 +473,13 @@ impl IoRateLimiter {
         IoRateLimiter {
             mode,
             priority_map,
-            throughput_limiter: Arc::new(PriorityBasedIoRateLimiter::new(strict)),
+            throughput_limiter: Arc::new(PriorityBasedIoRateLimiter::new(strict, limiter_type)),
             stats: if enable_statistics {
                 Some(Arc::new(IoRateLimiterStatistics::new()))
             } else {
                 None
             },
+            limiter_type,
         }
     }
 
@@ -860,7 +879,7 @@ mod tests {
 
     #[bench]
     fn bench_critical_section(b: &mut test::Bencher) {
-        let inner_limiter = PriorityBasedIoRateLimiter::new(true /* strict */);
+        let inner_limiter = PriorityBasedIoRateLimiter::new(true /* strict */, "bench");
         inner_limiter.set_bytes_per_sec(1024);
         let now = Instant::now_coarse();
         b.iter(|| {
