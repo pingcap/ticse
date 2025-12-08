@@ -247,9 +247,15 @@ impl TaskContext {
     }
 
     fn on_schedule(&mut self) {
+        let latch_duration = self.latch_timer.saturating_elapsed_secs();
         SCHED_LATCH_HISTOGRAM_VEC
             .get(self.tag)
-            .observe(self.latch_timer.saturating_elapsed_secs());
+            .observe(latch_duration);
+        if let Some(task) = self.task.as_ref() {
+            if latch_duration > 0.1 {
+                info!("scheduler: latch wait over 100ms"; "cid" => task.cid, "tag" => ?self.tag, "ts" => task.cmd.ts(), "latch_duration_secs" => latch_duration);
+            }
+        }
     }
 
     // Try to own this TaskContext by setting `owned` from false to true.
@@ -460,6 +466,9 @@ impl<L: LockManager> SchedulerInner<L> {
                 return Err((tctx.lock.region_id, e.into()));
             }
             tctx.on_schedule();
+            if tctx.task.is_none() {
+                info!("scheduler: on_schedule called with task=None?"; "cid" => cid, "latch_duration_secs" => tctx.latch_timer.saturating_elapsed_secs());
+            }
             return Ok(tctx.task.take());
         }
         Ok(None)
@@ -608,9 +617,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
 
+        let cmd_id = self.inner.gen_id();
+
         // Workaround for the issue that the pending command is keep increasing, when
         // there is no leader in raft group.
         if let Some(kvengine) = self.inner.engine.as_ref() {
+            let check_shard_active_start_time = Instant::now();
             let shard_is_active = kvengine
                 .get_shard(region_id)
                 .map(|shard| shard.is_active())
@@ -620,6 +632,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             })
             .flatten()
             .unwrap_or(shard_is_active);
+            info!("scheduler: check shard active on run_cmd";
+                "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
+                "shard_is_active" => shard_is_active, "check_duration" => ?check_shard_active_start_time.saturating_elapsed());
             if !is_active {
                 SCHED_STAGE_COUNTER_VEC.get(cmd.tag()).error.inc();
                 let scheduler = self.clone();
@@ -630,10 +645,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     if let Some(leader) = leader {
                         not_leader_err.mut_not_leader().set_leader(leader);
                     }
+                    let err = StorageError::from(StorageErrorInner::Kv(kv::Error::from(
+                        kv::ErrorInner::Request(not_leader_err),
+                    )));
+                    info!("scheduler: returning not-leader error on pre-check of run_cmd";
+                        "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
+                        "time_cost" => ?check_shard_active_start_time.saturating_elapsed(), "error" => ?err);
                     callback.execute(ProcessResult::Failed {
-                        err: StorageError::from(StorageErrorInner::Kv(kv::Error::from(
-                            kv::ErrorInner::Request(not_leader_err),
-                        ))),
+                        err,
                     });
                 });
                 return;
@@ -641,7 +660,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         self.schedule_command(
-            None,
+            Some(cmd_id),
             cmd,
             SchedulerTaskCallback::NormalRequestCallback(callback),
             None,
@@ -890,11 +909,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let cid = task.cid;
         let tag = task.cmd.tag();
         self.try_spawn(
-    	      async move {
-	              fail_point!("scheduler_start_execute");
+            async move {
+                fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
-		                return;
-		            }
+                    return;
+                }
 
                 SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
 
@@ -920,9 +939,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
                 // The program is currently in scheduler worker threads.
                 // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
-                match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
-                .await
-                {
+                let get_snap_start_time = Instant::now();
+                let get_snap_res = unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx) ) }
+                .await;
+
+                match &get_snap_res {
+                    Ok(_) => info!("scheduler: kv::snapshot succeeded"; "cid" => cid, "tag" => ?tag, "ts" => %task.cmd.ts(), "region_id" => task.cmd.ctx().get_region_id(),
+                            "duration" => ?get_snap_start_time.saturating_elapsed()),
+                    Err(e) => info!("scheduler: kv::snapshot failed"; "cid" => cid, "tag" => ?tag, "ts" => %task.cmd.ts(),  "region_id" => task.cmd.ctx().get_region_id(),
+                            "duration" => ?get_snap_start_time.saturating_elapsed(), "err" => ?e),
+                }
+
+                match get_snap_res {
                     Ok(snapshot) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
                         let term = snapshot.ext().get_term();

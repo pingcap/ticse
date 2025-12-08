@@ -1,8 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use crossbeam::atomic::AtomicCell;
@@ -19,9 +22,9 @@ use raftstore::store::{
     TxnExt,
 };
 use tikv_util::{
-    debug, error,
+    debug, error, info,
     lru::LruCache,
-    time::{monotonic_raw_now, ThreadReadId},
+    time::{monotonic_raw_now, Instant, ThreadReadId},
 };
 use time::Timespec;
 use trace_event::types::TraceContext;
@@ -273,7 +276,13 @@ pub struct LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
+        let start_get_snapshot_time = Instant::now();
+        let snap = self.kv_engine.get_snap_access(region_id);
+        let elapsed = start_get_snapshot_time.saturating_elapsed();
+        if elapsed > Duration::from_millis(100) {
+            info!("ReadExecutor: get_snap_access costs over 100ms"; "region_id" => region_id,  "elapsed" => ?elapsed);
+        }
+        if let Some(snap) = snap {
             if snap.get_version() == region_ver {
                 let extra_op = self
                     .delegates
