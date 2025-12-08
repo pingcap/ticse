@@ -248,7 +248,7 @@ impl RfEngineCore {
             compacted_epoch: compacted_epoch.clone(),
             _lock: lock,
         };
-        let async_offset = en.load(&manifest)?;
+        let (async_epoch_id, async_offset) = en.load(&manifest)?;
         if cfg.disable_compaction {
             return Ok(en);
         }
@@ -256,7 +256,7 @@ impl RfEngineCore {
             let async_wal_writer = if en.is_async_wal_enabled() {
                 let mut async_wal_writer =
                     WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
-                async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
+                async_wal_writer.open_file(async_epoch_id, async_offset)?;
                 Some(async_wal_writer)
             } else {
                 None
@@ -301,11 +301,10 @@ impl RfEngineCore {
             } else {
                 None
             };
-            let epoch_id = en.current_epoch_id.load(Ordering::SeqCst);
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
                 cfg,
-                epoch_id,
+                async_epoch_id,
                 async_wal_writer,
                 service_rx,
                 manifest,
