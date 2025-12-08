@@ -614,6 +614,7 @@ impl<E: Engine> Endpoint<E> {
             bool, // dry_run
             bool, // debug
         )>,
+        resource_debug: bool,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
@@ -662,9 +663,11 @@ impl<E: Engine> Endpoint<E> {
         tracker.on_slow_down();
 
         let (mut request_type, mut is_remote) = (RequestType::Unknown, false);
+        let mut found = false;
         GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
             request_type = tracker.req_info.request_type;
             is_remote = tracker.req_info.is_remote;
+            found = true;
         });
         if let Some((keyspace_read_limiter, dry_run, debug)) = &keyspace_read_limiter
             && !is_remote
@@ -736,6 +739,19 @@ impl<E: Engine> Endpoint<E> {
             resp.set_exec_details_v2(exec_details_v2);
         }
         resp.set_latest_buckets_version(buckets_version);
+
+        if resource_debug {
+            let mut rng = rand::thread_rng();
+            if rng.gen_bool(0.001) {
+                let keyspace_id = tracker.req_ctx.context.keyspace_id;
+                let region_id = tracker.req_ctx.context.region_id;
+                let task_id = tracker.req_ctx.context.task_id;
+                info!(
+                    "resource control keyspace {}, region {}, task {}, found {}, is_remote {}, request_type {:?}, processed_size {} for DAG request",
+                    keyspace_id, region_id, task_id, found, is_remote, request_type, processed_size
+                );
+            }
+        }
         if let Some(resource_publisher) = &resource_publisher
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
@@ -815,6 +831,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker_token,
                     resource_publisher,
                     keyspace_read_limiter,
+                    resource_debug,
                 )
                 .in_resource_metering_tag(resource_tag),
                 priority,
