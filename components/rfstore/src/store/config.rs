@@ -148,8 +148,6 @@ pub struct Config {
     /// If it is 0, it means io tasks are handled in store threads.
     #[online_config(skip)]
     pub store_io_pool_size: usize,
-    #[online_config(skip)]
-    pub store_io_notify_capacity: usize,
 
     #[online_config(skip)]
     pub future_poll_size: usize,
@@ -365,6 +363,9 @@ pub struct Config {
     #[serde(flatten, with = "prefix_store")]
     pub store_batch_system: BatchSystemConfig,
 
+    #[online_config(skip)]
+    pub store_io_notify_capacity: usize,
+
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
     #[doc(hidden)]
@@ -515,7 +516,6 @@ impl Default for Config {
             use_delete_range: false,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             store_io_pool_size: 0,
-            store_io_notify_capacity: 40960,
             future_poll_size: 1,
             apply_yield_duration: ReadableDuration::millis(500),
             apply_yield_write_size: ReadableSize::kb(32),
@@ -577,6 +577,7 @@ impl Default for Config {
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
+            store_io_notify_capacity: 40960,
             cmd_batch: true,
             region_max_size: ReadableSize(0),
             region_split_size: ReadableSize::mb(SPLIT_SIZE_MB),

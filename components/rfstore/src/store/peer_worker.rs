@@ -740,8 +740,14 @@ impl IoWorker {
         trans: Box<dyn Transport>,
         max_batch_size: usize,
         min_write_duration: Duration,
+        io_notify_capacity: usize,
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
-        let (sender, receiver) = tikv_util::mpsc::bounded(1024);
+        let (sender, receiver) = if io_notify_capacity == 0 {
+            // Represents that there is no limit for io notification channel.
+            tikv_util::mpsc::unbounded()
+        } else {
+            tikv_util::mpsc::bounded(io_notify_capacity)
+        };
         (
             Self {
                 store_id,
