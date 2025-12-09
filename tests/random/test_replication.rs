@@ -9,7 +9,7 @@ use futures::executor::block_on;
 use log_wrappers::Value as LogValue;
 use native_br::{backup, backup_worker};
 use pd_client::{PdClient, RpcClient};
-use replication_worker::{KeyspacesResp, LocalProvider};
+use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig};
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
@@ -38,10 +38,7 @@ const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
 #[test]
 fn test_random_replication() {
     init_logger();
-    // Log level is controlled by "RUST_LOG". The log level here should not be
-    // higher than "RUST_LOG".
-    // TODO: auto adjust log level according to "RUST_LOG".
-    logger::set_log_level(slog::Level::Debug);
+    logger::set_log_level(get_log_level());
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -66,8 +63,9 @@ fn test_random_replication() {
     let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
     let rep_dir = rep_dir.path();
     let rep_dir_copy = rep_dir.to_path_buf();
+    let rep_log_level = switches.rep_log_level.clone();
     let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000);
+        let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000, rep_log_level);
         local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
         local_provider
     });
@@ -173,6 +171,12 @@ fn test_random_replication() {
     rep_config.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
     rep_config.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
     rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.
+    rep_config.safepoint = SafepointConfig {
+        gc_ttl: ReadableDuration(WAIT_SYNC_TIMEOUT),
+        create_changefeed_gc_ttl: ReadableDuration::secs(60),
+        sync_safepoint_interval: ReadableDuration::secs(10),
+        sync_ticdc_timeout: ReadableDuration::secs(3), // Small value for easy to timeout.
+    };
     rep_config.merged_engine.block_cache_size = ReadableSize::mb(64).into();
     rep_config.merged_engine.mem_table_size = cluster.get_mem_table_size();
     rep_config.merged_engine.raft_write_batch_size = ReadableSize::kb(256);

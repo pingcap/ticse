@@ -6,6 +6,13 @@ DOCKER_ID=$1
 TESTNAME=$2
 shift 2
 
+export RUST_BACKTRACE=1
+export LOG_LEVEL=info
+
+# Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
+# Also see "--env-logger" of make-bin.sh
+export RUST_LOG="info"
+
 # Optional keep temporary data on error for debugging.
 # Note: When the container stops, the files from the last loop will not be automatically removed. However, they will be cleared during the next iterations.
 KEEP_TMP_ON_ERROR=0
@@ -43,6 +50,7 @@ ENABLE_COLUMNAR_DYNAMIC_WORKLOAD=1
 ENABLE_COLUMNAR_PARTITION_WORKLOAD=1
 
 TIDB_NEXT_GEN=0
+REP_LOG_LEVEL="info"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -132,6 +140,9 @@ while [ $# -gt 0 ]; do
     --tidb-next-gen)
         TIDB_NEXT_GEN=1
         ;;
+    --rep-debug-log)
+        REP_LOG_LEVEL="debug"
+        ;;
     *)
         echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
         exit 1
@@ -139,11 +150,6 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-
-export RUST_BACKTRACE=1
-export LOG_LEVEL=info
-# Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
-export RUST_LOG="info"
 
 export MEMORY_PROFILE
 
@@ -181,6 +187,7 @@ export ENABLE_COLUMNAR_DYNAMIC_WORKLOAD
 export ENABLE_COLUMNAR_PARTITION_WORKLOAD
 
 export TIDB_NEXT_GEN
+export REP_LOG_LEVEL
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
