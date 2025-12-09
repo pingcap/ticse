@@ -45,13 +45,29 @@ pub struct Runner {
     /// One or more target file paths used to probe individual disk paths.
     /// Each entry is the full path to a temporary file (inspect filename
     /// joined into the directory to inspect).
-    targets: Vec<PathBuf>,
+    _targets: Arc<Cleanup>,
     notifier: Sender<Task>,
     receiver: Receiver<Task>,
     bg_worker: Option<Worker>,
     /// Internal thread pool used to execute per-target inspections. Shared
     /// through an Arc so `Runner` remains cheap to clone.
     pool: Arc<InnerPool>,
+}
+
+/// Shared cleanup guard to ensure temp files are removed exactly once when the
+/// last `Runner` reference is dropped.
+struct Cleanup {
+    targets: Vec<PathBuf>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for target in &self.targets {
+            if let Err(e) = std::fs::remove_file(target) {
+                warn!("remove disk latency inspector file failed"; "err" => ?e, "file" => ?target);
+            }
+        }
+    }
 }
 
 struct InnerPool {
@@ -79,7 +95,7 @@ impl Runner {
     const DISK_IO_LATENCY_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[inline]
-    fn build(targets: Vec<PathBuf>) -> Self {
+    fn build(target_paths: Vec<PathBuf>) -> Self {
         // The disk check mechanism only cares about the latency of the most
         // recent request; older requests become stale and irrelevant. To avoid
         // unnecessary accumulation of multiple requests, we set a small
@@ -88,9 +104,9 @@ impl Runner {
         // Create an inner pool with one worker thread per target. Each
         // worker listens for a oneshot Sender<Option<Duration>> which it
         // uses to return the measurement result.
-        let mut cmd_senders = Vec::with_capacity(targets.len());
-        let mut handles = Vec::with_capacity(targets.len());
-        for target in targets.clone() {
+        let mut cmd_senders = Vec::with_capacity(target_paths.len());
+        let mut handles = Vec::with_capacity(target_paths.len());
+        for target in target_paths.clone() {
             let (cmd_tx, cmd_rx): (
                 StdSender<StdSender<Option<Duration>>>,
                 StdReceiver<StdSender<Option<Duration>>>,
@@ -127,7 +143,9 @@ impl Runner {
         };
 
         Self {
-            targets,
+            _targets: Arc::new(Cleanup {
+                targets: target_paths,
+            }),
             notifier,
             receiver,
             bg_worker: None,
@@ -243,16 +261,6 @@ impl Runnable for Runner {
     }
 }
 
-impl Drop for Runner {
-    fn drop(&mut self) {
-        for target in &self.targets {
-            if let Err(e) = std::fs::remove_file(target) {
-                warn!("remove disk latency inspector file failed"; "err" => ?e, "file" => ?target);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tikv_util::worker::Builder;
@@ -297,5 +305,6 @@ mod tests {
                 rx.recv_timeout(Duration::from_secs(1)).unwrap_err();
             }
         }
+        drop(runner);
     }
 }
