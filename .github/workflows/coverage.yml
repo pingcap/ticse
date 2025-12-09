@@ -15,7 +15,7 @@ jobs:
     name: Generate Coverage Report
     runs-on: [amd64, coverage]
     env:
-      COVERAGE_OUTPUT_DIR: /var/www/html/reports/coverage
+      COVERAGE_OUTPUT_DIR: /var/www/html/reports/coverage_dedicated
     steps:
       - name: Check Update
         id: check-update
