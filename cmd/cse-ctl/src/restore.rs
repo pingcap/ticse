@@ -236,6 +236,7 @@ fn execute_restore_keyspace_impl(
         args.truncate_ts,
         reporter,
         None,
+        None,
     )
 }
 

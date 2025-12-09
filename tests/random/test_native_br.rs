@@ -61,6 +61,7 @@ pub(crate) fn do_restore_keyspace(
         truncate_ts,
         reporter,
         object_cache,
+        None,
     )
 }
 

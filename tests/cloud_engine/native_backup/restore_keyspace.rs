@@ -395,6 +395,7 @@ fn test_restore_keyspace_impl(
         truncate_ts,
         reporter.clone(),
         object_cache.clone(),
+        None,
     )
     .unwrap();
     step!("restore done");
@@ -438,6 +439,7 @@ fn test_restore_keyspace_impl(
             Some(truncate_ts_pitr),
             reporter,
             object_cache,
+            None,
         )
         .unwrap();
         step!("restore (pitr on restored data) done");
@@ -814,6 +816,7 @@ fn test_restore_archived_keyspace_impl(
                 None,
                 reporter.clone(),
                 object_cache.clone(),
+                None,
             )
             .unwrap();
             step!("restore done. case: {}:{}:{}", case_idx, loop_idx, idx);
@@ -1018,6 +1021,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             None,
             reporter.clone(),
             object_cache.clone(),
+            None,
         )
         .unwrap();
 
@@ -1062,6 +1066,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             Some(truncate_ts_a),
             reporter,
             object_cache,
+            None,
         )
         .unwrap();
         // Verify restored data.
@@ -1143,6 +1148,7 @@ fn test_restore_keyspace_with_no_chunk() {
         None,
         reporter,
         object_cache,
+        None,
     )
     .unwrap();
 
@@ -1246,6 +1252,7 @@ fn test_restore_keyspace_with_slow_dfs() {
             None,
             reporter.clone(),
             object_cache.clone(),
+            None,
         )
         .unwrap();
 
@@ -1387,6 +1394,7 @@ fn test_restore_keyspace_with_schema() {
         None,
         reporter,
         object_cache,
+        None,
     )
     .unwrap();
 
@@ -1572,6 +1580,7 @@ fn test_restore_keyspace_with_failed_store(
         None,
         reporter.clone(),
         object_cache.clone(),
+        None,
     );
     assert_eq!(
         res.is_ok(),
@@ -1597,6 +1606,7 @@ fn test_restore_keyspace_with_failed_store(
         None,
         reporter,
         object_cache,
+        None,
     );
     assert_eq!(
         res_tolerated.is_err(),

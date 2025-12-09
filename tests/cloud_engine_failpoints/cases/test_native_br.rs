@@ -209,6 +209,7 @@ fn test_backup_on_scaling_up() {
             None,
             reporter.clone(),
             object_cache.clone(),
+            None,
         )
         .expect("restore");
         info!("restore keyspace result for backup {}: {:?}", bk_name, res);
@@ -304,6 +305,7 @@ fn test_restore_on_disk_full() {
                 None,
                 reporter,
                 object_cache,
+                None,
             )
         });
 
@@ -608,6 +610,7 @@ fn test_backup_pessimistic_lock() {
         None,
         reporter.clone(),
         object_cache,
+        None,
     )
     .expect("restore");
     info!(
@@ -786,6 +789,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         None,
         reporter.clone(),
         object_cache,
+        None,
     )
     .expect("restore");
     info!("restore: {:?}", res);
@@ -966,6 +970,7 @@ fn test_check_backup_ts_with_async_commit() {
         None,
         reporter.clone(),
         object_cache,
+        None,
     )
     .expect("restore");
     info!("restore: {:?}", res);

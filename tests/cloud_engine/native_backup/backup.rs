@@ -267,6 +267,7 @@ fn test_periodic_backup() {
         None,
         reporter,
         object_cache,
+        None,
     )
     .unwrap();
 
@@ -371,6 +372,7 @@ fn test_batch_backup() {
         None,
         reporter,
         object_cache,
+        None,
     )
     .unwrap();
 
