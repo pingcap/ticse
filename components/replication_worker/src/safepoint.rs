@@ -255,7 +255,7 @@ impl KeyspaceChangefeeds {
         if previous.is_none() {
             warn!("ServiceSafepointManager: set_feed_state: changefeed not found";
                 "feed" => feed_id, "new_state" => ?new_state, "keyspace" => self.ctx.keyspace_id);
-            // debug_assert!(false);
+            debug_assert!(false);
         };
     }
 
