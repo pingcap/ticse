@@ -2709,6 +2709,8 @@ pub struct ApplyContext {
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
+    pub(crate) fut_handle_batch_count: LocalHistogram,
+    pub(crate) future_exec_dur: LocalHistogram,
     // a counter used for flushing local metrics.
     pub(crate) handle_counter: u64,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
@@ -2730,6 +2732,8 @@ impl ApplyContext {
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
+            fut_handle_batch_count: APPLY_HANDLE_BATCH_COUNT_HISTOGRAM.local(),
+            future_exec_dur: APPLY_FUTURE_RUNNING_DURATION_HISTOGRAM.local(),
             handle_counter: 0,
             observer: None,
             coprocessor_host,
@@ -2780,6 +2784,8 @@ impl ApplyContext {
             self.handle_counter = 0;
             self.apply_wait.flush();
             self.apply_time.flush();
+            self.fut_handle_batch_count.flush();
+            self.future_exec_dur.flush();
         }
     }
 }

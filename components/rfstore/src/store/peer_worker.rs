@@ -572,7 +572,7 @@ fn maybe_send_apply(
             apply_task_state: pending_state.clone(),
         };
 
-        // this call can never fail as the thread poll use
+        // this call can never fail as the thread pool use
         // unlimited queue.
         apply_pool.spawn_untracked(apply_fut).unwrap();
     }
@@ -860,6 +860,7 @@ impl std::future::Future for ApplyFuture {
         _cx: &mut std::task::Context<'_>,
     ) -> Poll<Self::Output> {
         let this = self.project();
+        let start = Instant::now();
 
         let apply_ctx = APPLY_CTX_STATE.with_borrow_mut(|c| {
             // SAFETY: this call is safe because we have already init the ApplyContext when
@@ -870,7 +871,9 @@ impl std::future::Future for ApplyFuture {
                 &mut *c.as_mut_ptr()
             }
         });
+        let mut count = 0;
         loop {
+            count += 1;
             let mut batch = {
                 let mut pending_state = this.apply_task_state.lock().unwrap();
                 assert_eq!(pending_state.is_running, true);
@@ -898,6 +901,10 @@ impl std::future::Future for ApplyFuture {
             applier.update_memory_trace(&mut Default::default());
             apply_ctx.maybe_flush_metrics();
         }
+        let total_duration = start.saturating_elapsed_secs();
+        apply_ctx.fut_handle_batch_count.observe(count as f64);
+        apply_ctx.future_exec_dur.observe(total_duration);
+
         Poll::Ready(())
     }
 }
