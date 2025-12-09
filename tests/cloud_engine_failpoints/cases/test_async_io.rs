@@ -9,6 +9,7 @@ use tikv_util::store::find_peer;
 #[test]
 fn test_rfstore_async_io_commit_without_leader_persist() {
     let mut cluster = new_node_cluster(2, 3);
+    cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
