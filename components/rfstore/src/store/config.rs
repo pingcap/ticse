@@ -290,7 +290,7 @@ impl Config {
             cfg.update_safe_ts_interval.0 = cfg.raft_base_tick_interval.0 * 60;
             cfg.maintenance_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60;
             if cfg.local_file_gc_timeout.0 > cfg.raft_base_tick_interval.0 * 20 * 120 {
-                cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 20 * 300; // 30s, see `new_test_config`.
+                cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 cfg.local_file_gc_tick_interval.0 = cfg.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
             }
             // cover aux worker in test
