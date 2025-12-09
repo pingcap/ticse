@@ -429,6 +429,13 @@ fn prepare_cluster(
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
 
+        let mut lightweight_backup = true;
+        if use_builtin_dfs {
+            conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(120);
+            conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
+            lightweight_backup = false;
+        }
+
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
@@ -437,7 +444,7 @@ fn prepare_cluster(
         conf.rfengine.rlog_file_size =
             rfengine_target_file_size / *[2, 8, 32].choose(&mut rng).unwrap();
         conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
-        conf.rfengine.lightweight_backup = true;
+        conf.rfengine.lightweight_backup = lightweight_backup;
         conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 8;
         conf.rfengine.dfs_worker_memory_limit = dfs_worker_memory_limit.into();
         conf.rfengine.wal_secondary_dir = Path::new(&conf.rfengine.wal_sync_dir)
