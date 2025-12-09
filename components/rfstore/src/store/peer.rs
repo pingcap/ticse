@@ -3565,17 +3565,13 @@ impl Peer {
         }
 
         let last_index = self.raft_group.raft.raft_log.last_index();
-        let (min_matched, min_committed) = self.get_min_progress()?;
-        if min_matched == 0
-            || min_committed == 0
-            || last_index - min_matched > raft_ctx.cfg.merge_max_log_gap
-            || last_index - min_committed > raft_ctx.cfg.merge_max_log_gap * 2
-            || min_matched < self.last_sent_snapshot_idx
-        {
+        let (min_matched, _min_committed) = self.get_min_progress()?;
+        // CSE uses a strict check: all peers must be caught up to last_index.
+        // This is stricter than classic TiKV's merge_max_log_gap check.
+        if last_index != min_matched {
             return Err(box_err!(
-                "log gap too large, skip merge: matched: {}, committed: {}, last index: {}, last_snapshot: {}",
+                "log gap too large, skip merge: matched: {}, last index: {}, last_snapshot: {}",
                 min_matched,
-                min_committed,
                 last_index,
                 self.last_sent_snapshot_idx
             ));
