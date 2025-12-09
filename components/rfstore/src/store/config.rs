@@ -561,7 +561,9 @@ impl Default for Config {
             raft_entry_max_size: ReadableSize::mb(8),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
-            max_apply_unpersisted_log_limit: 1024,
+            // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
+            // usage can be higher than OP; pick a more conservative default.
+            max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
