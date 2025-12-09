@@ -610,7 +610,7 @@ impl EngineCore {
             "{}: write local file {}", self.get_engine_id(), id;
             "size" => data.len(),
             "takes" => takes_msg,
-            "path" => ?file_path.as_os_str().to_str().unwrap_or_default()
+            "path" => ?file_path.file_name().unwrap_or_default(),
         );
         Ok(())
     }
