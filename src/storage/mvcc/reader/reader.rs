@@ -272,6 +272,14 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         self.cloud_reader.seek_ts(ts)
     }
 
+    /// Scans locks from both storage and in-memory pessimistic locks.
+    ///
+    /// This method scans locks from two sources:
+    /// 1. Storage locks (persisted in LOCK_CF)
+    /// 2. In-memory pessimistic locks (for pipelined pessimistic locking)
+    ///
+    /// The results are merged and sorted by key, with in-memory locks taking
+    /// precedence over storage locks for the same key.
     pub fn scan_locks<F>(
         &mut self,
         start: Option<&Key>,
@@ -282,7 +290,28 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     where
         F: Fn(&Lock) -> bool,
     {
-        self.cloud_reader.scan_locks(start, end, filter, limit)
+        // Scan storage locks
+        let (storage_locks, storage_has_remain) =
+            self.cloud_reader.scan_locks(start, end, &filter, limit)?;
+
+        // Scan in-memory pessimistic locks
+        let mem_locks = match self.load_in_memory_pessimistic_lock_range(start, end, &filter, limit)
+        {
+            Ok(Some((locks, _))) => locks,
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+
+        // If no in-memory locks, return storage results directly
+        if mem_locks.is_empty() {
+            return Ok((storage_locks, storage_has_remain));
+        }
+
+        // Merge the two sorted lists
+        let (merged, has_remain) = super::merge_lock_lists(storage_locks, mem_locks, limit);
+
+        // has_remain is true if either source has more or if merged list exceeded limit
+        Ok((merged, has_remain || storage_has_remain))
     }
 }
 

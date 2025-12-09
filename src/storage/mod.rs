@@ -1569,7 +1569,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     // Merge storage locks and in-memory locks, sorted by key
                     // Both lists are already sorted since we use BTreeMap for in-memory locks
                     // and storage iterator also returns sorted results.
-                    let merged = merge_lock_lists(storage_locks, mem_locks, limit);
+                    let (merged, _has_remain) =
+                        mvcc::merge_lock_lists(storage_locks, mem_locks, limit);
 
                     let mut locks = Vec::with_capacity(merged.len());
                     for (key, lock) in merged {
@@ -3088,61 +3089,6 @@ pub struct DynamicConfigs {
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
     pub in_memory_peer_size_limit: Arc<AtomicU64>,
     pub in_memory_instance_size_limit: Arc<AtomicU64>,
-}
-
-/// Merges two sorted lists of locks by key.
-///
-/// Both `storage_locks` and `mem_locks` must be sorted by key in ascending
-/// order. In-memory locks take precedence over storage locks for the same key.
-/// The result is truncated to `limit` entries (0 means no limit).
-fn merge_lock_lists(
-    storage_locks: Vec<(Key, Lock)>,
-    mem_locks: Vec<(Key, Lock)>,
-    limit: usize,
-) -> Vec<(Key, Lock)> {
-    if mem_locks.is_empty() {
-        return if limit > 0 && storage_locks.len() > limit {
-            storage_locks.into_iter().take(limit).collect()
-        } else {
-            storage_locks
-        };
-    }
-
-    let effective_limit = if limit > 0 { limit } else { usize::MAX };
-    let mut result = Vec::with_capacity(effective_limit.min(storage_locks.len() + mem_locks.len()));
-
-    let mut storage_iter = storage_locks.into_iter().peekable();
-    let mut mem_iter = mem_locks.into_iter().peekable();
-
-    while result.len() < effective_limit {
-        match (storage_iter.peek(), mem_iter.peek()) {
-            (Some((sk, _)), Some((mk, _))) => {
-                use std::cmp::Ordering;
-                match sk.cmp(mk) {
-                    Ordering::Less => {
-                        result.push(storage_iter.next().unwrap());
-                    }
-                    Ordering::Greater => {
-                        result.push(mem_iter.next().unwrap());
-                    }
-                    Ordering::Equal => {
-                        // In-memory lock takes precedence
-                        result.push(mem_iter.next().unwrap());
-                        storage_iter.next(); // Skip the storage lock
-                    }
-                }
-            }
-            (Some(_), None) => {
-                result.push(storage_iter.next().unwrap());
-            }
-            (None, Some(_)) => {
-                result.push(mem_iter.next().unwrap());
-            }
-            (None, None) => break,
-        }
-    }
-
-    result
 }
 
 fn get_priority_tag(priority: CommandPri) -> CommandPriority {

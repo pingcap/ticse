@@ -65,7 +65,7 @@ use crate::{
         metrics::STORE_INGEST_CONVERT_TASK_STATUS,
         msg::Callback,
         notify_req_region_removed,
-        peer::{Peer, StaleState},
+        peer::{Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util,
@@ -86,12 +86,6 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
-
-/// Context used to identify a TransferLeader command reply message.
-/// When pessimistic locks are proposed before leader transfer, the follow-up
-/// TransferLeader message uses this context to indicate it's a reply to the
-/// initial request.
-const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 
 pub struct PeerFsm {
     pub(crate) peer: Peer,

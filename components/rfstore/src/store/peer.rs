@@ -79,6 +79,12 @@ pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
 
+/// Context used to identify a TransferLeader command reply message.
+/// When pessimistic locks are proposed before leader transfer, the follow-up
+/// TransferLeader message uses this context to indicate it's a reply to the
+/// initial request.
+pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
+
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StaleState {
@@ -3206,9 +3212,6 @@ impl Peer {
     /// entries including pessimistic locks) and it's safe to proceed with
     /// the actual leadership transfer.
     pub(crate) fn ack_transfer_leader_msg(&mut self, reply_cmd: bool) {
-        // Context used to identify a TransferLeader command reply message.
-        const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
-
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
