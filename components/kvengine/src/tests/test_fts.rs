@@ -1125,7 +1125,7 @@ fn test_fts_l0_compaction_promote_l2() {
         }),
     );
 
-    let mut levels = current_data.fts_levels.clone();
+    let mut levels = (*current_data.fts_levels).clone();
     levels.mut_l0(|files| files.push(follow_file));
     let mut builder = ShardDataBuilder::new(current_data);
     builder.set_fts_levels(levels);

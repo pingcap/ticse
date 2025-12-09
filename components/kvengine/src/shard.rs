@@ -2272,7 +2272,7 @@ impl ShardDataBuilder {
                 .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
             self.fts_levels
                 .take()
-                .unwrap_or_else(|| self.old.fts_levels.clone()),
+                .unwrap_or_else(|| (*self.old.fts_levels).clone()),
             self.persisted_version
                 .take()
                 .unwrap_or(self.old.persisted_version),
@@ -2389,7 +2389,7 @@ impl ShardData {
                 col_levels,
                 vector_indexes,
                 columnar_table_ids,
-                fts_levels,
+                fts_levels: Arc::new(fts_levels),
                 persisted_version,
             }),
         }
@@ -2425,7 +2425,7 @@ pub(crate) struct ShardDataCore {
     // columnar_table_ids is the list of columnar table ids that have been columnar major
     // compacted.
     pub(crate) columnar_table_ids: Vec<i64>,
-    pub(crate) fts_levels: FtsLevels,
+    pub(crate) fts_levels: Arc<FtsLevels>,
     pub(crate) persisted_version: SnapVersion,
 }
 

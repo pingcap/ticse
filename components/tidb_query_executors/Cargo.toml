@@ -31,6 +31,7 @@ tikv_util = { workspace = true }
 tipb = { workspace = true }
 txn_types = { workspace = true }
 yatp = { workspace = true }
+clara_fts = { path = "../clara_fts" }
 
 [dev-dependencies]
 tidb_query_codegen = { workspace = true }

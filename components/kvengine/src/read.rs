@@ -31,7 +31,7 @@ use tikv_util::{
     memory::{MemoryLimiter, MemoryLimiterGuard},
     time::Instant,
 };
-use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
+use tipb::{AnnQueryInfo, ColumnInfo};
 use txn_types::Lock;
 
 use crate::{
@@ -47,6 +47,7 @@ use crate::{
             ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
+        fts::{validate_schema, FtsIndexColumnarReader},
         fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
@@ -1589,70 +1590,6 @@ impl SnapAccessCore {
         Ok(Some(mvcc_reader))
     }
 
-    /// `new_fts_columnar_mvcc_reader` will try to construct a reader in
-    /// columnar mode. If `None` is returned, normal tikv row reading will
-    /// be used.
-    /// In `FtsBruteForceReader`, the matching fts_col may be filtered to return
-    /// only the matching rows.
-    pub fn new_fts_columnar_mvcc_reader(
-        &self,
-        table_id: i64,
-        columns: &[ColumnInfo],
-        scan_ctx: Option<&TableScanCtx>,
-        read_ts: u64,
-        fts_query: Arc<FtsQueryInfo>,
-    ) -> Result<Option<FtsBruteForceReader>> {
-        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            return Ok(None);
-        };
-
-        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
-
-        // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
-        // FtsQueryTypeWithScore, we need to read the fts_col column to
-        // perform fts matching or calculate scores. Therefore, we need to
-        // insert fts_col at the end of the schema if fts_col does not exist.
-        let schema_to_read = FtsBruteForceReader::generate_inner_schema(&schema, &fts_query)?;
-
-        let mut readers = self.collect_column_row_readers(&schema_to_read);
-
-        for columnar_level in &self.data.col_levels.levels {
-            if columnar_level.level == 2 {
-                let concat_reader = ColumnarConcatReader::new(
-                    &columnar_level.files,
-                    schema_to_read.clone(),
-                    filter_op.clone(),
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(concat_reader));
-            } else {
-                for col_file in &columnar_level.files {
-                    if !col_file.has_table(schema_to_read.table_id) {
-                        continue;
-                    }
-                    let col_reader = ColumnarTableReader::new(
-                        col_file,
-                        schema_to_read.clone(),
-                        filter_op.clone(),
-                        self.encryption_key.clone(),
-                    );
-                    readers.push(Box::new(col_reader));
-                }
-            }
-        }
-
-        let merged_reader: Box<dyn ColumnarReader> =
-            Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
-
-        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema_to_read, read_ts);
-        let fts_mvcc_reader = FtsBruteForceReader::new(
-            Box::new(inner_mvcc_reader),
-            schema.clone(),
-            fts_query.clone(),
-        )?;
-        Ok(Some(fts_mvcc_reader))
-    }
-
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
 
@@ -1689,6 +1626,114 @@ impl SnapAccessCore {
             }
         }
         readers
+    }
+
+    /// Construct a FTS reader for fallback purpose: It will always fulfill the
+    /// FTS query request but the performance is not optimal. This function
+    /// is used when:
+    /// - Columnar storage is disabled.
+    /// - No FTS index is found for the given query.
+    ///
+    /// IMPORTANT: schema and query must be first validated before calling this
+    /// function.
+    fn new_fts_reader_fallback(
+        &self,
+        query: &clara_fts::Query,
+        schema: Schema,
+        read_ts: u64,
+    ) -> Result<FtsBruteForceReader> {
+        let schema_row = FtsBruteForceReader::generate_inner_schema(&schema, query)?;
+        let mut r_row = self.collect_column_row_readers(&schema_row);
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                let concat_reader = ColumnarConcatReader::new(
+                    &columnar_level.files,
+                    schema_row.clone(),
+                    None,
+                    self.encryption_key.clone(),
+                );
+                r_row.push(Box::new(concat_reader));
+            } else {
+                for col_file in &columnar_level.files {
+                    if !col_file.has_table(schema_row.table_id) {
+                        continue;
+                    }
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema_row.clone(),
+                        None,
+                        self.encryption_key.clone(),
+                    );
+                    r_row.push(Box::new(col_reader));
+                }
+            }
+        }
+        let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
+        let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
+        Ok(FtsBruteForceReader::new(Box::new(r_mvcc), &schema, query)?)
+    }
+
+    fn new_fts_reader_inner(
+        &self,
+        table_id: i64,
+        query: clara_fts::Query,
+        schema: Schema,
+        read_ts: u64,
+        start_handle: Option<Bytes>,
+        end_handle: Option<Bytes>,
+    ) -> Result<Option<ColumnarMvccReader>> {
+        if !self.read_columnar {
+            return Ok(None);
+        }
+        if !self
+            .data
+            .fts_levels
+            .has_tracked_index(table_id, query.info().get_index_id())
+        {
+            return Ok(None);
+        }
+        validate_schema(&schema, &query).map_err(|e| Error::Other(e.into()))?;
+
+        let fts_reader = FtsIndexColumnarReader::new(
+            schema.clone(),
+            query,
+            table_id,
+            read_ts,
+            Arc::clone(&self.data.fts_levels),
+            start_handle,
+            end_handle,
+        )?;
+        let mvcc_reader = ColumnarMvccReader::new(Box::new(fts_reader), &schema, read_ts);
+        Ok(Some(mvcc_reader))
+    }
+
+    pub fn new_fts_reader(
+        &self,
+        table_id: i64,
+        query: clara_fts::Query,
+        schema: Schema,
+        read_ts: u64,
+        start_handle: Option<Bytes>,
+        end_handle: Option<Bytes>,
+    ) -> Result<Box<dyn ColumnarFilterReader>> {
+        if let Some(fts_reader) = self.new_fts_reader_inner(
+            table_id,
+            query.clone(),
+            schema.clone(),
+            read_ts,
+            start_handle,
+            end_handle,
+        )? {
+            Ok(Box::new(fts_reader))
+        } else {
+            warn!(
+                "{} fallback to brute-force FTS reader for table_id {}",
+                self.tag, table_id
+            );
+            Ok(Box::new(
+                self.new_fts_reader_fallback(&query, schema, read_ts)?,
+            ))
+        }
     }
 
     pub fn new_vector_index_reader(

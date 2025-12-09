@@ -1343,7 +1343,7 @@ impl EngineCore {
         let mut vector_indexes = old_data.vector_indexes.clone();
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
 
-        let mut fts_levels = old_data.fts_levels.clone();
+        let mut fts_levels = (*old_data.fts_levels).clone();
         fts_levels.retain_for_tables(&columnar_table_ids);
 
         let old_restore_version = old_data.restore_version;
@@ -1399,7 +1399,7 @@ impl EngineCore {
             return;
         }
 
-        let mut new_levels = data.fts_levels.clone();
+        let mut new_levels = (*data.fts_levels).clone();
 
         for table_index_id in update.get_add_tracked_indexes() {
             new_levels.track_index(table_index_id.table_id, table_index_id.index_id);

@@ -1,3 +1,9 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-pub mod index;
+mod i;
+mod index;
+mod index_columnar;
+
+pub use i::*;
+pub use index::*;
+pub use index_columnar::*;

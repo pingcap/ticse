@@ -660,7 +660,7 @@ impl Engine {
     }
 
     fn merge_fts(old_data: &ShardData, source: &ChangeSet) -> FtsLevels {
-        let mut fts_levels = old_data.fts_levels.clone();
+        let mut fts_levels = (*old_data.fts_levels).clone();
         let source_snap = source.get_snapshot();
         for tbl_idx in source_snap.get_fts_indexes() {
             fts_levels.track_index(tbl_idx.table_id, tbl_idx.index_id);

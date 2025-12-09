@@ -22,8 +22,8 @@ pub struct FtsIndexReader<Pk: PkType> {
     read_ts: u64,
 
     // TODO: Should be start key / end key instead of PK?
-    start_pk: Option<Vec<u8>>, // Inclusive
-    end_pk: Option<Vec<u8>>,   // Exclusive
+    start_pk: Option<Bytes>, // Inclusive
+    end_pk: Option<Bytes>,   // Exclusive
     query: Query,
 
     lp_key: [u8; 16],
@@ -37,8 +37,8 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         levels: Arc<FtsLevels>,
         table_id: i64,
         read_ts: u64,
-        start_pk: Option<Vec<u8>>,
-        end_pk: Option<Vec<u8>>,
+        start_pk: Option<Bytes>,
+        end_pk: Option<Bytes>,
         query: Query,
     ) -> Self {
         Self {
@@ -101,12 +101,12 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                             return false;
                         }
                         if let Some(start) = &self.start_pk {
-                            if file.props().get_biggest_key() < start.as_slice() {
+                            if file.props().get_biggest_key() < start.as_ref() {
                                 return false;
                             }
                         }
                         if let Some(end) = &self.end_pk {
-                            if file.props().get_smallest_key() >= end.as_slice() {
+                            if file.props().get_smallest_key() >= end.as_ref() {
                                 return false;
                             }
                         }
@@ -182,12 +182,12 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             return false;
         }
         if let Some(start) = &self.start_pk {
-            if file.props().get_biggest_key() < start.as_slice() {
+            if file.props().get_biggest_key() < start.as_ref() {
                 return false;
             }
         }
         if let Some(end) = &self.end_pk {
-            if file.props().get_smallest_key() >= end.as_slice() {
+            if file.props().get_smallest_key() >= end.as_ref() {
                 return false;
             }
         }
@@ -245,12 +245,12 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                     continue;
                 }
                 if let Some(start) = &self.start_pk {
-                    if pk.as_ref() < start.as_slice() {
+                    if pk.as_ref() < start.as_ref() {
                         continue;
                     }
                 }
                 if let Some(end) = &self.end_pk {
-                    if pk.as_ref() >= end.as_slice() {
+                    if pk.as_ref() >= end.as_ref() {
                         continue;
                     }
                 }
@@ -452,8 +452,8 @@ mod tests {
         let sources = reader.collect_sources().await.unwrap();
         assert_eq!(sources.len(), 1);
 
-        reader.start_pk = Some(IntPk::encode(10).to_vec());
-        reader.end_pk = Some(IntPk::encode(35).to_vec());
+        reader.start_pk = Some(Bytes::copy_from_slice(&IntPk::encode(10)));
+        reader.end_pk = Some(Bytes::copy_from_slice(&IntPk::encode(35)));
 
         let hits = reader.collect_hits(&sources).await.unwrap();
         assert_eq!(hits.len(), 2);
