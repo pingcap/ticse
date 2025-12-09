@@ -253,7 +253,7 @@ impl KeyspaceChangefeeds {
     fn set_feed_state(&mut self, feed_id: &str, new_state: ChangefeedSyncState) {
         let previous = self.feeds.insert(feed_id.to_string(), new_state.clone());
         if previous.is_none() {
-            warn!("KeyspaceChangefeeds: set_feed_state: changefeed not found";
+            warn!("ServiceSafepointManager: set_feed_state: changefeed not found";
                 "feed" => feed_id, "new_state" => ?new_state, "keyspace" => self.ctx.keyspace_id);
             // debug_assert!(false);
         };
