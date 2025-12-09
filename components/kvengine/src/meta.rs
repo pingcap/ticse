@@ -638,9 +638,39 @@ impl ShardMeta {
                 return true;
             }
         }
+        if cs.has_fts_update() {
+            let update = cs.get_fts_update();
+            if self.is_duplicated_fts_update(update) {
+                info!("{} skip duplicated fts update {:?}", self.tag(), update);
+                return true;
+            }
+        }
         if cs.get_property_key() == STORAGE_CLASS_KEY {
             let sc_spec = StorageClassSpec::unmarshal(Some(&cs.property_value));
             return self.get_storage_class_spec() == sc_spec;
+        }
+
+        false
+    }
+
+    fn is_duplicated_fts_update(&self, update: &pb::FtsUpdate) -> bool {
+        if update.get_set_snap_version() <= self.fts_l0_snap_version.into_inner() {
+            return true;
+        }
+        if update
+            .get_l0_remove_files()
+            .iter()
+            .any(|id| !self.fts_l0_files.iter().any(|file| file.get_id() == *id))
+            || update
+                .get_l1_remove_files()
+                .iter()
+                .any(|id| !self.fts_l1_files.iter().any(|file| file.get_id() == *id))
+            || update
+                .get_l2_remove_files()
+                .iter()
+                .any(|id| !self.fts_l2_files.iter().any(|file| file.get_id() == *id))
+        {
+            return true;
         }
         false
     }
