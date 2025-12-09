@@ -393,7 +393,8 @@ pub(crate) fn create_snapshot_tables(
                 None
             }
         }));
-        fts_levels.l0_snap_version = snap.get_fts_l0_snap_version();
+        fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
+        fts_levels.set_pending_l0_ids(snap.get_fts_pending_l0_ids().to_vec());
 
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
     }
@@ -1409,6 +1410,7 @@ impl EngineCore {
         if !update.get_l0_remove_files().is_empty() {
             let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
             new_levels.mut_l0(|l0| l0.retain(|file| !remove.contains(&file.id())));
+            new_levels.pending_l0_ids.retain(|id| !remove.contains(id));
         }
         if !update.get_l1_remove_files().is_empty() {
             let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();
@@ -1446,7 +1448,13 @@ impl EngineCore {
         }));
 
         if update.get_set_snap_version() > 0 {
-            new_levels.l0_snap_version = update.get_set_snap_version();
+            new_levels.l0_snap_version = SnapVersion::from(update.get_set_snap_version());
+        }
+
+        if !update.get_columnar_file_ids().is_empty() && !new_levels.pending_l0_ids.is_empty() {
+            new_levels
+                .pending_l0_ids
+                .retain(|id| !update.get_columnar_file_ids().contains(id));
         }
 
         let new_l0_snap_version = new_levels.l0_snap_version;

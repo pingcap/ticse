@@ -729,7 +729,7 @@ pub struct FtsCreateL0Update {
     /// The target snap_version of the FTS L0 file, it should be the max
     /// snap_version of the source columnar files, means all data <= this
     /// snap_version is included in the FTS L0 file.
-    snap_version: u64,
+    snap_version: SnapVersion,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -741,7 +741,7 @@ pub struct FtsAddIndexUpdate {
     /// Columnar files to process: { L0 <= current_snap_version, L1, L2 }
     col_file_ids: Vec<(u64, u32)>, // (file_id, level)
     /// Current FTS snap_version (not updated by this operation)
-    current_snap_version: u64,
+    current_snap_version: SnapVersion,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -2199,7 +2199,7 @@ impl Engine {
         shard: &Shard,
         col_file_ids: Vec<u64>,
         active_tracked_indexes: Vec<(i64, i64)>,
-        snap_version: u64,
+        snap_version: SnapVersion,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -2287,10 +2287,7 @@ impl Engine {
                 let should_process = match col_level.level {
                     0 => {
                         // L0: Only files <= current FTS snap_version
-                        let l0_version = col_file
-                            .get_snap_version()
-                            .map(|ver| ver.into_inner())
-                            .unwrap_or(0);
+                        let l0_version = col_file.get_snap_version().unwrap_or_default();
                         l0_version <= current_fts_snap_version
                     }
                     1 | 2 => {
@@ -3114,7 +3111,7 @@ pub(crate) enum CompactionPriority {
         col_file_ids: Vec<u64>,
         active_tracked_indexes: Vec<(i64, i64)>, /* Only these indexes within tracked index will
                                                   * be built */
-        snap_version: u64,
+        snap_version: SnapVersion,
     },
     FtsAddIndex {
         new_indexes: Vec<(i64, i64)>,
@@ -4748,6 +4745,7 @@ fn persist_columnar_file(
         builder.smallest.clone(),
         builder.biggest.clone(),
         meta_offset as u32,
+        builder.get_snap_version(),
     );
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
@@ -6383,6 +6381,8 @@ async fn fts_create_l0_update(
 
     // Create result protobuf message
     let mut ret = pb::FtsUpdate::default();
+    ret.mut_columnar_file_ids()
+        .extend_from_slice(&req.col_l0_file_ids);
 
     if convert_result.is_none() {
         info!("FTS L0 update result: no data generated");
@@ -6405,7 +6405,7 @@ async fn fts_create_l0_update(
     let info = PackedFile::info(file_id, summary.meta_offset, summary.props);
     ret.mut_l0_add_files().push(info);
 
-    ret.set_set_snap_version(req.snap_version);
+    ret.set_set_snap_version(req.snap_version.into_inner());
 
     info!("FTS L0 update result: created file {}", file_id);
     Ok(ret)
@@ -6476,6 +6476,13 @@ async fn fts_add_index_update(
     // Create result protobuf message
     // FtsAddIndex sets add_tracked_indexes with the new indexes being added
     let mut ret = pb::FtsUpdate::default();
+    let columnar_file_ids: Vec<u64> = req
+        .col_file_ids
+        .iter()
+        .filter(|(_, level)| *level == 0)
+        .map(|(id, _)| *id)
+        .collect();
+    ret.mut_columnar_file_ids().extend(columnar_file_ids);
     for info in &req.fts_indexes_to_add {
         let mut index_id = TableIndexId::new();
         index_id.set_table_id(info.0);

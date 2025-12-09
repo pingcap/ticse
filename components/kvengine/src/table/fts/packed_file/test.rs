@@ -14,6 +14,7 @@ use crate::table::{
         dedicated_file::test::dummy_tantivy_dir,
         iter::{IntPk, PkReader},
     },
+    SnapVersion,
 };
 
 #[cfg(any(test, feature = "testexport"))]
@@ -46,7 +47,7 @@ async fn from_local_file() -> Result<()> {
     builder.add_pk_int(2, 9, true)?;
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let file = LocalFile::open(2024, file_path.clone(), None, false)?;
     let packed = PackedFile::new(Arc::new(file), FtsCache::disabled())?;
@@ -146,7 +147,7 @@ async fn test_int_pk() -> Result<()> {
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
 
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let packed_file = PackedFile::from_buffer(&buffer)?;
 
@@ -205,7 +206,7 @@ async fn test_common_pk() -> Result<()> {
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
 
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let packed_file = PackedFile::from_buffer(&buffer)?;
 
@@ -264,7 +265,7 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let packed_file = PackedFile::from_buffer(&buffer)?;
 
@@ -368,7 +369,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let packed_file = PackedFile::from_buffer(&buffer)?;
 
@@ -430,7 +431,7 @@ async fn test_empty_file() -> Result<()> {
 
     let mut buffer = Vec::new();
     let builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let packed_file = PackedFile::from_buffer(&buffer)?;
     assert!(packed_file.cached_get_lp(b"anything").await?.is_none());
@@ -480,7 +481,7 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let packed_file = PackedFile::from_buffer(&buffer)?;
 
@@ -522,7 +523,7 @@ async fn test_checksum_data_block_corruption() -> Result<()> {
     builder.start_lp(1, 0, true, b"lp1")?;
     builder.add_pk_int(1, 100, false)?;
     builder.finish_lp(&dummy_tantivy_dir())?;
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     // Corrupt a byte in the data block
     buffer[5] ^= 0xFF;
@@ -557,7 +558,7 @@ async fn test_get_lp_edge_cases() -> Result<()> {
     builder.add_pk_int(2, 200, false)?;
     builder.finish_lp(&dummy_tantivy_dir())?;
 
-    builder.finish(0)?;
+    builder.finish(SnapVersion::zero())?;
 
     let packed_file = PackedFile::from_buffer(&buffer)?;
 
@@ -621,7 +622,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    let _file_size = builder.finish(0)?;
+    let _file_size = builder.finish(SnapVersion::zero())?;
 
     // Read back the file and check properties
     let packed_file = PackedFile::from_buffer(&buffer)?;

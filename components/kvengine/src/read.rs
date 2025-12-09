@@ -1046,7 +1046,8 @@ impl SnapAccessCore {
                 fts_l2_files.push(file.build_info());
             }
         }
-        snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version);
+        snap.set_fts_pending_l0_ids(self.data.fts_levels.pending_l0_ids.clone());
+        snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version.into_inner());
 
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",

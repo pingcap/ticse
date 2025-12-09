@@ -30,6 +30,7 @@ use crate::{
             PkType,
         },
         schema_file::{build_schema_file, SchemaFile},
+        SnapVersion,
     },
     tests::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
@@ -509,7 +510,7 @@ fn test_fts_create_l0() {
         doc(2, 200, false, "Being too popular can be such a hassle"),
         doc(3, 300, false, "The world is but a stage."),
     ];
-    let columnar_file = build_columnar_l0(&mut id, &schema, &columnar_rows, snap_version);
+    let columnar_file = build_columnar_l0(&mut id, &schema, &columnar_rows, snap_version.into());
     let columnar_file_id = columnar_file.id();
     fs.get_runtime()
         .block_on(
@@ -553,7 +554,7 @@ fn test_fts_create_l0() {
         } => {
             assert_eq!(col_file_ids, vec![columnar_file_id]);
             assert_eq!(active_tracked_indexes, vec![(table_id, index_id)]);
-            assert_eq!(ver, snap_version);
+            assert_eq!(ver, snap_version.into());
             CompactionPriority::FtsCreateL0 {
                 col_file_ids,
                 active_tracked_indexes,
@@ -572,7 +573,10 @@ fn test_fts_create_l0() {
     let data = shard.get_data();
     assert_eq!(data.fts_levels.l1().len(), 0);
     assert_eq!(data.fts_levels.l0().len(), 1);
-    assert_eq!(data.fts_levels.l0_snap_version, snap_version);
+    assert_eq!(
+        data.fts_levels.l0_snap_version,
+        SnapVersion::from(snap_version)
+    );
 
     let l0_file = data.fts_levels.l0()[0].clone();
     let mut hits = search_packed(&l0_file, table_id, index_id, "the");
@@ -1272,7 +1276,7 @@ fn test_fts_split_merge() {
 
     let mut levels = FtsLevels::default();
     levels.track_index(table_id, 1);
-    levels.l0_snap_version = 123;
+    levels.l0_snap_version = SnapVersion::from(123);
     levels.mut_l0(|files| {
         files.push(l0_file_low);
         files.push(l0_file_overlap);
@@ -1456,7 +1460,7 @@ fn test_fts_split_merge() {
     snap.set_base_version(shard_low.get_base_version());
     snap.set_data_sequence(shard_low.get_write_sequence());
     snap.set_columnar_table_ids(shard_low.get_data().columnar_table_ids.clone());
-    snap.set_fts_l0_snap_version(levels_low.l0_snap_version);
+    snap.set_fts_l0_snap_version(levels_low.l0_snap_version.into_inner());
     snap.set_fts_indexes(
         levels_low
             .iter_tracked_indexes()
@@ -1655,7 +1659,7 @@ fn build_columnar_l0(
     id: &mut dyn FnMut() -> u64,
     schema: &crate::table::schema_file::Schema,
     docs: &[Doc<IntPk>],
-    snap_version: u64,
+    snap_version: SnapVersion,
 ) -> Arc<dyn File> {
     let file_id = id();
     let mut block = Block::new(schema);
@@ -1690,7 +1694,7 @@ fn build_columnar_l0(
     while offset < block.length() {
         offset = table_builder.append_block(&block, offset);
     }
-    let mut file_builder = ColumnarFileBuilder::new(file_id, Some(snap_version.into()), None);
+    let mut file_builder = ColumnarFileBuilder::new(file_id, Some(snap_version), None);
     file_builder.add_table(table_builder);
     let (file_data, _) = file_builder.build();
     Arc::new(InMemFile::new(file_id, Bytes::from(file_data)))

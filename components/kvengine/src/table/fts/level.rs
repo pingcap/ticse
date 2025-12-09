@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
+use crate::table::SnapVersion;
 
 /// Management structure for FTS files across all levels
 #[derive(Clone, Default)]
@@ -12,7 +13,11 @@ pub struct FtsLevels {
     /// Incremental processing boundary: all L0 data <= this version has been
     /// processed. This enables clean separation between historical and
     /// incremental processing. This is a watermark and never moves backwards.
-    pub l0_snap_version: u64,
+    pub l0_snap_version: SnapVersion,
+    /// Columnar L0 ids that still need incremental processing. This is mainly
+    /// used after region merge when `l0_snap_version` has been advanced to the
+    /// max of source/target, but some L0s are still unprocessed.
+    pub pending_l0_ids: Vec<u64>,
 
     l0: Vec<PackedFile>,                        // Order by snap_version ascending
     l1: Vec<PackedFile>,                        // Order by smallest_lp_key ascending
@@ -24,6 +29,7 @@ impl std::fmt::Debug for FtsLevels {
         f.debug_struct("FtsLevels")
             .field("tracked_indexes", &self.tracked_indexes)
             .field("l0_snap_version", &self.l0_snap_version)
+            .field("pending_l0_ids", &self.pending_l0_ids)
             .field_with("l0", |f| {
                 let mut list = f.debug_list();
                 for file in &self.l0 {
@@ -79,11 +85,25 @@ impl FtsLevels {
         // already been indexed should not be indexed again.
         // When new L0 files are added, l0_snap_version will be advanced.
         // When L0 files are removed, l0_snap_version remains unchanged.
-        if let Some(new_version) = self.l0.last().map(|file| file.props().get_snap_version()) {
+        if let Some(new_version) = self
+            .l0
+            .last()
+            .map(|file| file.props().get_snap_version().into())
+        {
             if new_version > self.l0_snap_version {
                 self.l0_snap_version = new_version;
             }
         }
+    }
+
+    pub fn set_pending_l0_ids(&mut self, mut pending: Vec<u64>) {
+        pending.sort_unstable();
+        pending.dedup();
+        self.pending_l0_ids = pending;
+    }
+
+    pub fn clear_pending_l0_ids(&mut self) {
+        self.pending_l0_ids.clear();
     }
 
     /// Use this function to modify the L1 files.
@@ -198,8 +218,9 @@ impl FtsLevels {
     }
 
     /// Check if incremental indexing is needed.
-    pub fn needs_delta_indexing(&self, max_columnar_l0_version: u64) -> bool {
-        !self.tracked_indexes.is_empty() && max_columnar_l0_version > self.l0_snap_version
+    pub fn needs_delta_indexing(&self, max_columnar_l0_version: SnapVersion) -> bool {
+        !self.tracked_indexes.is_empty()
+            && (max_columnar_l0_version > self.l0_snap_version || !self.pending_l0_ids.is_empty())
     }
 
     /// Returns all tracked FTS file IDs grouped by level.
@@ -239,6 +260,10 @@ impl FtsLevels {
                 .iter()
                 .any(|&table_id| file.has_table(table_id))
         });
+
+        if active_set.is_empty() || self.tracked_indexes.is_empty() {
+            self.pending_l0_ids.clear();
+        }
 
         self.l2.retain(|_, files| {
             files.retain(|file| active_table_ids.contains(&file.props().get_table_id()));

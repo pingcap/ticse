@@ -334,7 +334,10 @@ impl Engine {
                             .into(),
                     );
                     initial_flush
-                        .set_fts_l0_snap_version(flush.shard_data.fts_levels.l0_snap_version);
+                        .set_fts_pending_l0_ids(flush.shard_data.fts_levels.pending_l0_ids.clone());
+                    initial_flush.set_fts_l0_snap_version(
+                        flush.shard_data.fts_levels.l0_snap_version.into_inner(),
+                    );
                     initial_flush.set_fts_l0_files(
                         flush
                             .shard_data

@@ -139,7 +139,10 @@ mod tests {
     use codec::number::NumberCodec;
 
     use super::*;
-    use crate::table::fts::{dedicated_file::test::dummy_tantivy_dir, packed_file::*};
+    use crate::table::{
+        fts::{dedicated_file::test::dummy_tantivy_dir, packed_file::*},
+        SnapVersion,
+    };
 
     #[tokio::test]
     async fn test_int_pk_iterator() -> Result<()> {
@@ -158,7 +161,7 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish(0)?;
+        builder.finish(SnapVersion::zero())?;
 
         let packed_file = PackedFile::from_buffer(&buffer)?;
         let lp = packed_file.cached_get_lp(b"lp_test").await?.unwrap();
@@ -224,7 +227,7 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish(0)?;
+        builder.finish(SnapVersion::zero())?;
 
         let packed_file = PackedFile::from_buffer(&buffer)?;
         let lp = packed_file.cached_get_lp(b"lp_common").await?.unwrap();
@@ -277,7 +280,7 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish(0)?;
+        builder.finish(SnapVersion::zero())?;
 
         let packed_file = PackedFile::from_buffer(&buffer)?;
         let lp = packed_file.cached_get_lp(b"lp_single").await?.unwrap();
@@ -329,7 +332,7 @@ mod tests {
         let dir = dummy_tantivy_dir();
         builder.finish_lp(&dir)?;
 
-        builder.finish(0)?;
+        builder.finish(SnapVersion::zero())?;
 
         let packed_file = PackedFile::from_buffer(&buffer)?;
         let mut iter = packed_file.lp_iter()?;
@@ -365,7 +368,7 @@ mod tests {
             Cursor::new(&mut buffer),
             PackedFileBuilderOptions::default(),
         );
-        builder.finish(0)?;
+        builder.finish(SnapVersion::zero())?;
 
         let packed_file = PackedFile::from_buffer(&buffer)?;
         let mut iter = packed_file.lp_iter()?;
@@ -393,7 +396,7 @@ mod tests {
         let dir = dummy_tantivy_dir();
         builder.finish_lp(&dir)?;
 
-        builder.finish(0)?;
+        builder.finish(SnapVersion::zero())?;
 
         let packed_file = PackedFile::from_buffer(&buffer)?;
         let mut iter = packed_file.lp_iter()?;
