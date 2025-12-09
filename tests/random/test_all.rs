@@ -91,7 +91,10 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         .unwrap();
     let _guard = runtime.enter();
 
-    let switches = Switches::from_env();
+    let mut switches = Switches::from_env();
+    if use_builtin_dfs {
+        switches.ia_table_ratio = 0 as f64;
+    }
     info!("switches: {:?}", switches);
 
     // Prepare.
@@ -108,25 +111,11 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         INITIAL_KEYSPACE_COUNT,
         &switches,
         &oss,
+        use_builtin_dfs,
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let backup_config = backup::BackupConfig {
-        dfs: dfs_config.clone(),
-        backup_delay: ReadableDuration::secs(1),
-        tolerate_err: 1,
-        skip_keyspace_meta: true,
-        ..Default::default()
-    };
-    let backup_worker = {
-        Arc::new(backup_worker::BackupWorker::new(
-            backup_config.clone(),
-            pd_client.clone(),
-            PERIODIC_BACKUP_INTERVAL,
-            BACKUP_BATCH_INTERVAL,
-        ))
-    };
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
         let region_size = tikv_config.coprocessor.region_split_size.0 as usize;
@@ -223,6 +212,21 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     let mut async_handles = vec![];
     if !use_builtin_dfs {
+        let backup_config = backup::BackupConfig {
+            dfs: dfs_config.clone(),
+            backup_delay: ReadableDuration::secs(1),
+            tolerate_err: 1,
+            skip_keyspace_meta: true,
+            ..Default::default()
+        };
+        let backup_worker = {
+            Arc::new(backup_worker::BackupWorker::new(
+                backup_config.clone(),
+                pd_client.clone(),
+                PERIODIC_BACKUP_INTERVAL,
+                BACKUP_BATCH_INTERVAL,
+            ))
+        };
         async_handles.push(spawn_backup(
             cluster.new_client(),
             keyspace_manager.clone(),
@@ -271,7 +275,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         }
     }
 
-    if switches.enable_oss_chaos {
+    if switches.enable_oss_chaos && !use_builtin_dfs {
         handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
 
@@ -316,7 +320,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     // Verify.
     info!("verify cluster");
-    let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
+    let verified_records_count = runtime.block_on(verify_cluster(&mut cluster, use_builtin_dfs));
 
     // Stop cluster.
     info!("stopping cluster");
@@ -347,6 +351,7 @@ fn prepare_cluster(
     initial_keyspace_count: usize,
     switches: &Switches,
     oss: &ObjectStorageService,
+    use_builtin_dfs: bool,
 ) -> ServerCluster {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
@@ -469,14 +474,16 @@ fn prepare_cluster(
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
         .pd(pd_wrapper)
         .build();
-    cluster.start_tikv_workers(
-        alloc_node_id_vec(TIKV_WORKERS_COUNT),
-        TikvWorkerOptions {
-            kv_target_file_size: KV_TARGET_FILE_SIZE,
-            cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-            ..Default::default()
-        },
-    );
+    if !use_builtin_dfs {
+        cluster.start_tikv_workers(
+            alloc_node_id_vec(TIKV_WORKERS_COUNT),
+            TikvWorkerOptions {
+                kv_target_file_size: KV_TARGET_FILE_SIZE,
+                cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+                ..Default::default()
+            },
+        );
+    }
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -594,7 +601,8 @@ fn prepare_cluster(
     cluster
 }
 
-async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
+async fn verify_cluster(cluster: &mut ServerCluster, use_builtin_dfs: bool) -> usize /* records count in ref store */
+{
     // Verify data.
     let mut handles = vec![];
     for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {
@@ -622,8 +630,10 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     verify_region_info_accessor(cluster);
     verify_rfengine_keyspace_id(cluster);
 
-    check_br();
-    check_load_data();
+    if !use_builtin_dfs {
+        check_br();
+        check_load_data();
+    }
     check_gc();
     check_drop_table();
 

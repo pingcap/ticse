@@ -128,7 +128,10 @@ impl BuiltinDfs {
                 }
             }
         }
-        self.update_region(opts.shard_id).await
+        if let Ok(result) = self.update_region(opts.shard_id).await {
+            return Ok(result);
+        };
+        self.get_all_stores(false).await
     }
 
     async fn update_region(&self, region_id: u64) -> dfs::Result<Vec<u64>> {
@@ -177,9 +180,12 @@ impl BuiltinDfs {
         .unwrap();
         let resp = self.http_client.get(uri).await?;
         if !resp.status().is_success() {
+            let status = resp.status();
+            let data = hyper::body::to_bytes(resp.into_body()).await?;
+            let msg = String::from_utf8(data.to_vec()).unwrap_or_default();
             return Err(dfs::Error::Other(format!(
-                "read file failed: {}",
-                resp.status()
+                "read file from store {} failed: {}, msg: {}",
+                store_id, status, msg,
             )));
         }
         let data = hyper::body::to_bytes(resp.into_body()).await?;

@@ -876,10 +876,18 @@ impl S3FsCore {
                 KVENGINE_DFS_RETRY_COUNTER_VEC
                     .with_label_values(&["read"])
                     .inc();
-                warn!("retry read file {}, error {:?}", &file_name, &err);
+                let backtrace = std::backtrace::Backtrace::capture();
+                warn!(
+                    "retry read file {}, error {:?}, stack: {:?}",
+                    &file_name, &err, backtrace
+                );
                 continue;
             }
-            error!("read file {}, error {:?}", &file_name, err);
+            let backtrace = std::backtrace::Backtrace::capture();
+            error!(
+                "read file {}, error {:?}, stack: {:?}",
+                &file_name, err, backtrace
+            );
             return Err(err.into());
         }
     }
