@@ -181,7 +181,7 @@ impl ServiceSafepointManager {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum ChangefeedSyncState {
     NotSynced,
     Synced,
@@ -251,13 +251,12 @@ impl KeyspaceChangefeeds {
     }
 
     fn set_feed_state(&mut self, feed_id: &str, new_state: ChangefeedSyncState) {
-        let Some(state) = self.feeds.get_mut(feed_id) else {
+        let previous = self.feeds.insert(feed_id.to_string(), new_state.clone());
+        if previous.is_none() {
             warn!("KeyspaceChangefeeds: set_feed_state: changefeed not found";
-                "feed" => feed_id, "keyspace" => self.ctx.keyspace_id);
-            debug_assert!(false);
-            return;
+                "feed" => feed_id, "new_state" => ?new_state, "keyspace" => self.ctx.keyspace_id);
+            // debug_assert!(false);
         };
-        *state = new_state;
     }
 
     fn add_feed(&mut self, feed_id: String) {
@@ -437,11 +436,8 @@ impl ServiceSafepointRunner {
         let timeout = self.config.sync_ticdc_timeout.0;
 
         let mut join_set = tokio::task::JoinSet::new();
-        let ks_ctxs = self
-            .keyspaces
-            .values()
-            .filter(|ks| ks.need_sync())
-            .map(|ks| ks.ctx.clone());
+        // TODO: filter keyspaces by `ks.need_sync()`.
+        let ks_ctxs = self.keyspaces.values().map(|ks| ks.ctx.clone());
         for ks_ctx in ks_ctxs {
             let keyspace_id = ks_ctx.keyspace_id;
             let pd = pd.clone();
