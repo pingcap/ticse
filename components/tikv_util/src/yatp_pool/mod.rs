@@ -2,12 +2,14 @@
 
 mod future_pool;
 mod metrics;
+mod tokio_pool;
 
 use std::sync::Arc;
 
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use prometheus::{local::LocalHistogram, Histogram};
+pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
 use yatp::{
     pool::{CloneRunnerBuilder, Local, Runner},
     queue::{multilevel, QueueType, TaskCell as _},
