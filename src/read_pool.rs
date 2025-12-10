@@ -103,7 +103,9 @@ impl ReadPool {
                 task_monitor,
                 pool_name,
             } => ReadPoolHandle::Tokio {
-                handle: runtime.handle(),
+                // here, the runtime must not be stop or dropped, so it safe
+                // to unwrap.
+                handle: runtime.handle().unwrap(),
                 running_tasks: running_tasks.clone(),
                 max_tasks: max_tasks.clone(),
                 pool_size: pool_size.clone(),
@@ -114,7 +116,7 @@ impl ReadPool {
     }
 
     pub fn shutdown(self) {
-        if let ReadPool::Tokio { runtime, .. } = self {
+        if let ReadPool::Tokio { mut runtime, .. } = self {
             runtime.shutdown();
         }
     }

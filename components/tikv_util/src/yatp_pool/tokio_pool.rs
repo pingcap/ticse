@@ -71,17 +71,19 @@ impl ScalableTokioRuntime {
         }
     }
 
-    pub fn handle(&self) -> ScalableTokioHandle {
-        ScalableTokioHandle {
-            handle: self.runtime.as_ref().unwrap().handle().clone(),
+    pub fn handle(&self) -> Option<ScalableTokioHandle> {
+        self.runtime.as_ref().map(|r| ScalableTokioHandle {
+            handle: r.handle().clone(),
             active_thread_count: self.active_thread_count.clone(),
             thread_pausers: self.thread_pausers.clone(),
-        }
+        })
     }
 
-    pub fn shutdown(mut self) {
-        // try to release all blocking tasks.
-        self.handle().scale_pool_size(self.thread_pausers.len());
+    pub fn shutdown(&mut self) {
+        if let Some(handle) = self.handle() {
+            // try to release all blocking tasks.
+            handle.scale_pool_size(self.thread_pausers.len());
+        }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
@@ -90,11 +92,7 @@ impl ScalableTokioRuntime {
 
 impl Drop for ScalableTokioRuntime {
     fn drop(&mut self) {
-        // try to release all blocking tasks.
-        self.handle().scale_pool_size(self.thread_pausers.len());
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
+        self.shutdown();
     }
 }
 
@@ -158,8 +156,7 @@ mod tests {
             .build()
             .unwrap();
         let runtime = ScalableTokioRuntime::new(raw_runtime, TEST_THREAD_COUNT, 2);
-
-        let handle = runtime.handle();
+        let handle = runtime.handle().unwrap();
 
         fn check_pool_size(handle: &ScalableTokioHandle, pool_size: usize) {
             // first spawn a sinple task.
