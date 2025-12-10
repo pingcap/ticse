@@ -188,11 +188,14 @@ impl ServerCluster {
         if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
             || dfs_conf.s3_endpoint == "local"
         {
+            info!("prepare_dfs: use builtin dfs");
             let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
             Arc::new(builtin_dfs)
         } else if dfs_conf.s3_endpoint == "memory" {
+            info!("prepare_dfs: use memory");
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
+            info!("prepare_dfs: use S3Fs");
             Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
         }
     }
@@ -1407,7 +1410,6 @@ pub fn new_test_config(
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
     config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
     config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
-    config.kvengine.gc_lock_extra_cf = true;
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
