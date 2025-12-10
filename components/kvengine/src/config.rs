@@ -198,7 +198,7 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             read_columnar: false,
-            gc_lock_extra_cf: false,
+            gc_lock_extra_cf: true,
             meta_pack: false,
             meta_pack_channel_cap: 100_000, // 10MB when each meta is about 100 bytes.
         }
