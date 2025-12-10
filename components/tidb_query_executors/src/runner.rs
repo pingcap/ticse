@@ -301,7 +301,8 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             // If the table has a common handle and the index scan is under the
             // IndexLookUp, we need to fill extra_common_handle_keys in the
             // BatchExecuteResult which can be used by IndexLookUp.
-            let fill_extra_common_handles = primary_column_ids_len > 0
+            let fill_extra_common_handles = extra_storage_accessor.is_some()
+                && primary_column_ids_len > 0
                 && is_executor_under_parent_tp(
                     ExecType::TypeIndexLookUp,
                     &first_ed,
