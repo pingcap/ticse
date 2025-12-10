@@ -671,6 +671,7 @@ impl IaFile {
             id,
             table_meta_file_local_path(id, fm.file_type, data_dir),
             None,
+            None,
             false,
         )
         .map_err(|err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)))?;

@@ -23,6 +23,7 @@ use crate::{
         file::File,
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
+        tiny_meta::TypedTinyMeta,
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
         BoundedDataSet, SnapVersion, TxnFile,
     },
@@ -111,6 +112,7 @@ impl ChangeSet {
         columnar_file_cache: Option<ColumnarFileCache>,
         encryption_key: Option<EncryptionKey>,
         columnar_meta_cache: ColumnarMetaCache,
+        tiny_meta: TypedTinyMeta,
     ) -> Result<()> {
         match meta.file_type {
             FileType::Sst => {
@@ -118,7 +120,8 @@ impl ChangeSet {
                     let l0_table = L0Table::new(file, cache, false, encryption_key)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
-                    let ln_table = SsTable::new(file, cache, encryption_key)?;
+                    let sst_tiny_meta = tiny_meta.try_into_sst();
+                    let ln_table = SsTable::new(file, cache, encryption_key, sst_tiny_meta)?;
                     self.ln_tables.insert(id, ln_table);
                 }
             }

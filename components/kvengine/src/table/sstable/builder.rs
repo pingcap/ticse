@@ -457,6 +457,11 @@ impl Footer {
         self.index_offset
     }
 
+    // Tiny meta is the data necessary for opening a SsTable.
+    pub fn tiny_meta_offset(&self) -> u32 {
+        self.properties_offset
+    }
+
     pub fn unmarshal(&mut self, mut data: &[u8]) {
         self.old_data_offset = data.get_u32_le();
         self.index_offset = data.get_u32_le();

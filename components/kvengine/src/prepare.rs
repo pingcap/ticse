@@ -40,6 +40,7 @@ use crate::{
         get_local_dir,
         schema_file::SchemaFile,
         sstable::{SsTable, SsTableCore, SsTableProperty, PROP_KEY_MAX_TS},
+        tiny_meta::{MetaPackReader, TypedTinyMeta},
         vector_index::VectorIndexFile,
         BoundedDataSet,
     },
@@ -57,6 +58,7 @@ impl EngineCore {
         table_filter: Option<LoadTableFilterFn>,
         encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
                                                 * snapshot or restore_shard */
+        meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<ChangeSet> {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
@@ -230,6 +232,7 @@ impl EngineCore {
             use_direct_io,
             prepare_type,
             encryption_key.clone(),
+            meta_pack_reader,
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -282,6 +285,7 @@ impl EngineCore {
         use_direct_io: bool,
         shard_prepare_type: FilePrepareType,
         encryption_key: Option<EncryptionKey>,
+        meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -299,16 +303,21 @@ impl EngineCore {
             } else {
                 FilePrepareType::Local
             };
+            let tiny_meta = meta_pack_reader
+                .as_ref()
+                .and_then(|x| x.get(id))
+                .map(|x| x.try_convert_to(fm.file_type))
+                .unwrap_or_default();
 
             // Try open local file first.
             let mut table_meta_file = None;
             let file: Option<Arc<dyn File>> = match &prepare_type {
                 FilePrepareType::Local => self
-                    .open_local_file(id, fm.file_type)
+                    .open_local_file(id, fm.file_type, None)
                     .ok()
                     .map(|f| Arc::new(f) as _),
                 FilePrepareType::Ia => self
-                    .try_open_local_ia_file(tag, id, fm, use_direct_io)?
+                    .try_open_local_ia_file(tag, id, fm, use_direct_io, &tiny_meta)?
                     .map(|f| Arc::new(f) as _),
                 FilePrepareType::AutoIa(spec) => {
                     let (ia_auto_f, table_meta_f) = self.try_open_local_auto_ia_file(
@@ -333,6 +342,7 @@ impl EngineCore {
                     None,
                     encryption_key.clone(),
                     self.columnar_meta_cache.clone(),
+                    tiny_meta,
                 )?;
                 continue;
             }
@@ -453,6 +463,7 @@ impl EngineCore {
             None,
             encryption_key,
             self.columnar_meta_cache.clone(),
+            TypedTinyMeta::None,
         )?;
         Ok(())
     }
@@ -486,6 +497,7 @@ impl EngineCore {
             use_direct_io,
             FilePrepareType::Local,
             shard.encryption_key.clone(),
+            None,
         )?;
 
         // level 0
@@ -659,9 +671,14 @@ impl EngineCore {
         }
     }
 
-    pub(crate) fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {
+    pub(crate) fn open_local_file(
+        &self,
+        id: u64,
+        file_type: FileType,
+        file_size: Option<u64>,
+    ) -> Result<LocalFile> {
         let path = self.local_file_path(id, file_type);
-        self.open_local_file_with_file_path(id, Some(self.fd_cache.clone()), path)
+        self.open_local_file_with_file_path(id, Some(self.fd_cache.clone()), path, file_size)
     }
 
     fn open_local_file_with_file_path(
@@ -669,11 +686,13 @@ impl EngineCore {
         id: u64,
         fd_cache: Option<FdCache>,
         file_path: PathBuf,
+        file_size_opt: Option<u64>,
     ) -> Result<LocalFile> {
         let _guard = self.lock_file(id);
         Ok(LocalFile::open(
             id,
             file_path,
+            file_size_opt,
             fd_cache,
             self.loaded.load(Relaxed),
         )?)
@@ -685,6 +704,7 @@ impl EngineCore {
         id: u64,
         fm: &FileMeta,
         use_direct_io: bool,
+        tiny_meta: &TypedTinyMeta,
     ) -> Result<Option<IaFile>> {
         let IaCtx::Enabled(ia_mgr, data_dirs) = self.ia_ctx.clone() else {
             return Ok(None);
@@ -695,9 +715,10 @@ impl EngineCore {
             id,
             ia_mgr.get_meta_fd_cache(),
             meta_file_path.clone(),
+            tiny_meta.meta_size(),
         );
         if table_meta_file.is_err()
-            && let Ok(local_file) = self.open_local_file(id, fm.file_type)
+            && let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size())
         {
             let table_meta_off = fm.table_meta_off as u64;
             // Read table meta from local sst file.
@@ -714,6 +735,7 @@ impl EngineCore {
                     id,
                     ia_mgr.get_meta_fd_cache(),
                     meta_file_path,
+                    None,
                 );
             };
         }
@@ -744,15 +766,15 @@ impl EngineCore {
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
     ) -> Result<LocalFile> {
-        let data_len = data.len();
+        let data_len = data.len() as u64;
         self.write_local_file(id, data, use_direct_io, fm.file_type)?;
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&fm.get_level().to_string()])
-            .inc_by(data_len as u64);
+            .inc_by(data_len);
 
-        let file = self.open_local_file(id, fm.file_type)?;
+        let file = self.open_local_file(id, fm.file_type, Some(data_len))?;
         Ok(file)
     }
 
@@ -794,8 +816,12 @@ impl EngineCore {
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len as u64);
 
-        let meta_file =
-            self.open_local_file_with_file_path(id, ia_mgr.get_meta_fd_cache(), meta_file_path)?;
+        let meta_file = self.open_local_file_with_file_path(
+            id,
+            ia_mgr.get_meta_fd_cache(),
+            meta_file_path,
+            None,
+        )?;
         let table_meta_file = Arc::new(meta_file);
         Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?)
     }
@@ -813,7 +839,8 @@ impl EngineCore {
         Option<Arc<dyn File>>, // table_meta_file
     )> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
-        let ia_file = self.try_open_local_ia_file(tag, id, fm, use_direct_io)?;
+        let ia_file =
+            self.try_open_local_ia_file(tag, id, fm, use_direct_io, &TypedTinyMeta::None)?;
         let Some(ia_file) = ia_file else {
             return Ok((None, None));
         };
@@ -827,7 +854,7 @@ impl EngineCore {
         Ok(if target_sc.is_ia() {
             let auto_ia_file = IaAutoFile::new(ia_file, None, max_ts, spec.clone());
             (Some(auto_ia_file), None)
-        } else if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
+        } else if let Ok(local_file) = self.open_local_file(id, fm.file_type, None) {
             let auto_ia_file =
                 IaAutoFile::new(ia_file, Some(Arc::new(local_file)), max_ts, spec.clone());
             (Some(auto_ia_file), None)

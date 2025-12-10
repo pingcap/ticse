@@ -2589,6 +2589,7 @@ impl MetaApplier {
                             None,
                             None,
                             self.encryption_key.clone(),
+                            None,
                         )
                         .and_then(|cs| self.engine.apply_change_set(&cs))
                     {
