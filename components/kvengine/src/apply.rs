@@ -1410,7 +1410,6 @@ impl EngineCore {
         if !update.get_l0_remove_files().is_empty() {
             let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
             new_levels.mut_l0(|l0| l0.retain(|file| !remove.contains(&file.id())));
-            new_levels.pending_l0_ids.retain(|id| !remove.contains(id));
         }
         if !update.get_l1_remove_files().is_empty() {
             let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();

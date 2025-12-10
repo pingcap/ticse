@@ -1293,7 +1293,6 @@ impl ShardMeta {
             let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
             self.fts_l0_files
                 .retain(|file| !remove.contains(&file.get_id()));
-            self.fts_pending_l0_ids.retain(|id| !remove.contains(id));
         }
         if !update.get_l1_remove_files().is_empty() {
             let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();
