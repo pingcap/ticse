@@ -9,7 +9,7 @@ use raft::eraftpb::MessageType;
 use tikv_util::time::{Duration, Instant};
 use tracker::{Tracker, TrackerToken, GLOBAL_TRACKERS};
 
-use super::metrics::*;
+use super::{metrics::*, worker_metrics::RAFT_LOG_GC_WRITE_DURATION_HISTOGRAM};
 
 const METRICS_FLUSH_INTERVAL: u64 = 10_000; // 10s
 
@@ -79,6 +79,7 @@ pub struct RaftMetrics {
     pub raft_log_gc_skipped: RaftLogGcSkippedCounterVec,
 
     // local histogram
+    pub raft_log_gc_time: LocalHistogram,
     pub store_time: LocalHistogram,
     pub propose_wait_time: LocalHistogram,
     pub process_ready: LocalHistogram,
@@ -115,6 +116,7 @@ impl RaftMetrics {
                 &RAFT_INVALID_PROPOSAL_COUNTER_VEC,
             ),
             raft_log_gc_skipped: RaftLogGcSkippedCounterVec::from(&RAFT_LOG_GC_SKIPPED_VEC),
+            raft_log_gc_time: RAFT_LOG_GC_WRITE_DURATION_HISTOGRAM.local(),
             store_time: STORE_TIME_HISTOGRAM.local(),
             propose_wait_time: REQUEST_WAIT_TIME_HISTOGRAM.local(),
             process_ready: PEER_RAFT_PROCESS_DURATION
@@ -151,6 +153,7 @@ impl RaftMetrics {
         self.propose.flush();
         self.invalid_proposal.flush();
         self.raft_log_gc_skipped.flush();
+        self.raft_log_gc_time.flush();
 
         self.store_time.flush();
         self.propose_wait_time.flush();

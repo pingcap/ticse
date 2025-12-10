@@ -49,7 +49,7 @@ use tikv_util::{
     debug, error, info, slow_log, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
-    time::{duration_to_sec, SlowTimer},
+    time::{duration_to_sec, Instant, SlowTimer},
     trace, txn_debug, warn,
     worker::Scheduler,
 };
@@ -2310,6 +2310,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         let truncated_idx = self.peer.get_store().truncated_index();
         if to_truncate_idx > truncated_idx {
+            let start = Instant::now();
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
             let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
@@ -2318,6 +2319,10 @@ impl<'a> PeerMsgHandler<'a> {
                 to_truncate_idx,
                 to_truncate_term,
             );
+            self.ctx
+                .raft_metrics
+                .raft_log_gc_time
+                .observe(start.saturating_elapsed_secs());
             let _ = std::mem::replace(&mut self.ctx.raft_wb, raft_wb);
             info!(
                 "{} truncate raft logs to {}, term {}",

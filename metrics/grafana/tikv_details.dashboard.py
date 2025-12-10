@@ -2857,31 +2857,6 @@ def RaftLog() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="Raft log GC kv sync duration",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=10),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_raftstore_raft_log_kv_sync_duration_secs",
-                            by_labels=["instance"],
-                        ),
-                        legend_format="99.99%-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_histogram_avg(
-                            "tikv_raftstore_raft_log_kv_sync_duration_secs",
-                            by_labels=["instance"],
-                        ),
-                        legend_format="avg-{{instance}}",
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="Raft log GC write operations",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
@@ -2892,57 +2867,10 @@ def RaftLog() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Raft log GC seek operations ",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_raft_log_gc_seek_operations_count",
-                        ),
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(
         [
-            graph_panel(
-                title="Raft log lag",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_log_lag_sum",
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Raft log gc skipped",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_raft_log_gc_skipped",
-                            by_labels=["instance", "reason"],
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Raft log GC failed",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_raft_log_gc_failed",
-                        ),
-                    ),
-                ],
-            ),
             graph_panel(
                 title="Raft log fetch",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
@@ -2956,10 +2884,6 @@ def RaftLog() -> RowPanel:
                     ),
                 ],
             ),
-        ]
-    )
-    layout.row(
-        [
             graph_panel(
                 title="Raft log async fetch task duration",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=10),
@@ -2993,6 +2917,20 @@ def RaftLog() -> RowPanel:
                         alias="/pending-task/",
                         yaxis=2,
                         transform_negative_y=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Raft log lag",
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_log_lag_sum",
+                        ),
                     ),
                 ],
             ),
