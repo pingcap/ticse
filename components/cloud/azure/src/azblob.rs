@@ -5,7 +5,7 @@ use std::{env, io, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use azure_core::new_http_client;
-use azure_identity::{ClientSecretCredential, TokenCredentialOptions};
+use azure_identity::{ClientSecretCredential, DefaultAzureCredential, TokenCredentialOptions};
 use azure_storage::{
     CloudLocation, ConnectionString, ConnectionStringBuilder, EndpointProtocol, StorageCredentials,
 };
@@ -372,7 +372,7 @@ impl AzureStorage {
     }
 
     pub fn new(config: Config) -> io::Result<AzureStorage> {
-        // priority: explicit shared key > env Azure AD > env shared key
+        // priority: explicit shared key > env Azure AD > env shared key > SDK default
         if let Some(connection_string) = config.parse_plaintext_account_url() {
             let bucket = (*config.bucket.bucket).to_owned();
             let container_client =
@@ -412,10 +412,18 @@ impl AzureStorage {
                 client_builder,
             })
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "credential info not found".to_owned(),
-            ))
+            // When we cannot detect any user-specified configuration, fall back to the SDK
+            // default.
+            let bucket = (*config.bucket.bucket).to_owned();
+            let account_name = config.get_account_name()?;
+            let credentials =
+                StorageCredentials::token_credential(Arc::new(DefaultAzureCredential::default()));
+            let container_client =
+                Arc::new(ClientBuilder::new(account_name, credentials).container_client(bucket));
+            Ok(AzureStorage {
+                config,
+                client_builder: Arc::new(TokenCredContainerBuilder::new(container_client)),
+            })
         }
     }
 
@@ -627,6 +635,20 @@ mod tests {
         env::remove_var(ENV_CLIENT_ID);
         env::remove_var(ENV_TENANT_ID);
         env::remove_var(ENV_CLIENT_SECRET);
+    }
+
+    #[test]
+    fn test_new_uses_default_credential_without_explicit_credential() {
+        let config = Config {
+            bucket: BucketConf::default(StringNonEmpty::static_str("container")),
+            account_name: Some(StringNonEmpty::static_str("account")),
+            shared_key: None,
+            credential_info: None,
+            env_account_name: None,
+            env_shared_key: None,
+        };
+
+        AzureStorage::new(config).unwrap();
     }
 
     #[tokio::test]
