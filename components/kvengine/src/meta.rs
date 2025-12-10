@@ -641,7 +641,12 @@ impl ShardMeta {
         if cs.has_fts_update() {
             let update = cs.get_fts_update();
             if self.is_duplicated_fts_update(update) {
-                info!("{} skip duplicated fts update {:?}", self.tag(), update);
+                info!(
+                    "{} skip duplicated fts update {:?}, fts_l0_snap_version: {:?}",
+                    self.tag(),
+                    update,
+                    self.fts_l0_snap_version
+                );
                 return true;
             }
         }
@@ -654,7 +659,9 @@ impl ShardMeta {
     }
 
     fn is_duplicated_fts_update(&self, update: &pb::FtsUpdate) -> bool {
-        if update.get_set_snap_version() <= self.fts_l0_snap_version.into_inner() {
+        if update.get_set_snap_version() > 0
+            && update.get_set_snap_version() <= self.fts_l0_snap_version.into_inner()
+        {
             return true;
         }
         if update
