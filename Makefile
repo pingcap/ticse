@@ -505,13 +505,11 @@ test-with-coverage: pre-test
 		--no-report
 	cargo llvm-cov nextest -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
-		--test-threads=4 \
-		--features jemalloc \
+		--test-threads=2 \
 		--no-report
 	LOG_FILE=$(CURDIR)/random_test.log \
 		cargo llvm-cov test -p tests \
 		--test random test_random_all \
-		--features jemalloc \
 		--no-report
 
 COVERAGE_OUTPUT_DIR ?= coverage
