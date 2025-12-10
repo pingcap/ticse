@@ -504,7 +504,9 @@ test-with-coverage: pre-test
 		--tests \
 		--no-report
 	cargo llvm-cov nextest -P ci -p tests \
-		--test cloud_engine --test cloud_engine_failpoints \
+		--test cloud_engine \
+		--test cloud_engine_failpoints \
+		--test cloud_integrations \
 		--test-threads=2 \
 		--no-report
 	LOG_FILE=$(CURDIR)/random_test.log \
