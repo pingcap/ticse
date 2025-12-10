@@ -147,7 +147,7 @@ impl SchedulerPool {
             }
             SchedulerPool::Separated(SchedPool::Yatp { pool }) => pool.scale_pool_size(new_size),
             SchedulerPool::Merged(_) => {
-                warn!("cannot scal merged scheduler worker pool, ignored.");
+                warn!("cannot scale merged scheduler pool size, ignored.");
             }
         }
     }
@@ -599,7 +599,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub fn scale_pool_size(&self, pool_size: usize) {
-        self.inner.scale_pool_size(pool_size)
+        self.inner.scale_pool_size(pool_size);
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
