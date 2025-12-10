@@ -15,21 +15,18 @@ use crate::{
     dfs::FileType,
     shard::ShardDataBuilder,
     table::{
-        columnar::{
-            Block, ColumnarFile, ColumnarFileBuilder, ColumnarLevels, ColumnarMetaCache,
-            ColumnarTableBuildOptions, ColumnarTableBuilder,
-        },
+        columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache},
         file::{File, InMemFile},
         fts::{
             lp_key,
             test_util::{
-                doc, new_ded, new_packed, Doc, SchemaBuilder, TestDedicatedFileBuilder,
-                TestPackedFileBuilder,
+                new_columnar, new_ded, new_packed, SchemaBuilder, TestColumnarFileBuilder,
+                TestDedicatedFileBuilder, TestPackedFileBuilder,
             },
             EDedicatedFile, FtsCache, FtsLevels, IntPk, OrderedPkIterator, PackedFile, PkReader,
             PkType,
         },
-        schema_file::{build_schema_file, SchemaFile},
+        schema_file::{build_schema_file, Schema, SchemaFile},
     },
     tests::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
@@ -50,19 +47,7 @@ fn test_fts_trim_overbound() {
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
-    let schemas = vec![schema.clone()];
-    let schema_version = 10;
-    let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_file.id(),
-            schema_file.read(0, schema_file.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_file).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     let l0_id = id();
     let l0_file = put_packed(
@@ -155,19 +140,7 @@ fn test_fts_truncate_ts() {
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
-    let schemas = vec![schema.clone()];
-    let schema_version = 10;
-    let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_file.id(),
-            schema_file.read(0, schema_file.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_file).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     shard
         .initial_flushed
@@ -227,19 +200,7 @@ fn test_fts_destroy_range() {
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
-    let schemas = vec![schema.clone()];
-    let schema_version = 10;
-    let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_file.id(),
-            schema_file.read(0, schema_file.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_file).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     shard
         .initial_flushed
@@ -333,19 +294,7 @@ fn test_fts_intra_l2() {
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
-    let schemas = vec![schema.clone()];
-    let schema_version = 10;
-    let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_file.id(),
-            schema_file.read(0, schema_file.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_file).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
     shard
         .initial_flushed
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -475,7 +424,7 @@ fn test_fts_create_l0() {
     let table_id = 80;
     let index_id = 6;
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
@@ -489,45 +438,29 @@ fn test_fts_create_l0() {
             ..Default::default()
         })
         .schema();
-    let schemas = vec![schema.clone()];
-    let schema_version = 12;
-    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_raw.id(),
-            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_raw).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     let snap_version = 500;
-    let columnar_rows = vec![
-        doc(1, 100, false, "Who knew the people would adore me so much?"),
-        doc(2, 200, false, "Being too popular can be such a hassle"),
-        doc(3, 300, false, "The world is but a stage."),
-    ];
-    let columnar_file = build_columnar_l0(&mut id, &schema, &columnar_rows, snap_version);
-    let columnar_file_id = columnar_file.id();
-    fs.get_runtime()
-        .block_on(
-            fs.create(
-                columnar_file_id,
-                columnar_file
-                    .read(0, columnar_file.size() as usize)
-                    .unwrap(),
-                dfs::Options::default().with_type(FileType::Columnar),
-            ),
-        )
-        .unwrap();
-    let meta_cache = ColumnarMetaCache::default();
-    let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(
-        0,
-        ColumnarFile::open(columnar_file, None, meta_cache.clone()).unwrap(),
+    let columnar_file_id = id();
+    let columnar_file = put_columnar(
+        &engine,
+        new_columnar(columnar_file_id, snap_version).table::<IntPk>(&schema, |row| {
+            row(1, 100, false, |append| {
+                append.datum(1i64);
+                append.datum("Who knew the people would adore me so much?");
+            });
+            row(2, 200, false, |append| {
+                append.datum(2i64);
+                append.datum("Being too popular can be such a hassle");
+            });
+            row(3, 300, false, |append| {
+                append.datum(3i64);
+                append.datum("The world is but a stage.");
+            });
+        }),
     );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, columnar_file);
 
     let mut fts_levels = FtsLevels::default();
     fts_levels.track_index(table_id, index_id);
@@ -604,17 +537,7 @@ fn test_fts_l0_compaction() {
             ..Default::default()
         })
         .schema();
-    let schema_file_data = build_schema_file(keyspace_id, 13, vec![schema.clone()], 0);
-    let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_raw.id(),
-            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_raw).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     let batches: Vec<Vec<&str>> = vec![
         vec!["alpha apple", "alpha banana"],
@@ -724,17 +647,7 @@ fn test_fts_l0_compaction_skips_untracked_indexes() {
             ..Default::default()
         })
         .schema();
-    let schema_file_data = build_schema_file(keyspace_id, 40, vec![schema.clone()], 0);
-    let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_raw.id(),
-            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_raw).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     let file_id = id();
     let file = put_packed(
@@ -813,17 +726,7 @@ fn test_fts_cleanup_compaction_removes_orphans() {
             ..Default::default()
         })
         .schema();
-    let schema_file_data = build_schema_file(keyspace_id, 50, vec![schema.clone()], 0);
-    let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_raw.id(),
-            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_raw).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     let tracked_l1_id = id();
     let tracked_l1 = put_packed(
@@ -965,21 +868,8 @@ fn test_fts_add_index() {
             ..Default::default()
         })
         .schema();
-    let schema_file_data = build_schema_file(keyspace_id, 15, vec![schema.clone()], 0);
-    let fs = engine.fs.clone();
     let schema_file_id = engine.id_allocator.alloc_id(1).unwrap()[0];
-    let schema_raw = Arc::new(InMemFile::new(
-        schema_file_id,
-        Bytes::from(schema_file_data),
-    ));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_raw.id(),
-            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_raw).unwrap();
+    let schema_file = put_schema_file(&engine, schema_file_id, &[&schema]);
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
@@ -1045,17 +935,7 @@ fn test_fts_l0_compaction_promote_l2() {
             ..Default::default()
         })
         .schema();
-    let schema_file_data = build_schema_file(keyspace_id, 14, vec![schema.clone()], 0);
-    let fs = engine.fs.clone();
-    let schema_raw = Arc::new(InMemFile::new(id(), Bytes::from(schema_file_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_raw.id(),
-            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_raw).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     let l0_id = id();
     let l0_file = put_packed(
@@ -1192,19 +1072,7 @@ fn test_fts_split_merge() {
 
     // Build a schema file so shard metadata looks consistent.
     let schema = crate::table::columnar::tests::new_schema(table_id, false);
-    let schemas = vec![schema.clone()];
-    let schema_version = 10;
-    let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let fs = engine.fs.clone();
-    let schema_file = Arc::new(InMemFile::new(id(), Bytes::from(schema_data)));
-    fs.get_runtime()
-        .block_on(fs.create(
-            schema_file.id(),
-            schema_file.read(0, schema_file.size() as usize).unwrap(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let schema_file = SchemaFile::open(schema_file).unwrap();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
     // Create packed file with entries spanning a range (handles 10-90)
     // L0 file covering low range (handles 10-40)
@@ -1575,6 +1443,43 @@ fn collect_dedicated_rows(file: &EDedicatedFile) -> Vec<(i64, u64, bool)> {
     })
 }
 
+fn put_schema_file(engine: &TestEngine, file_id: u64, schemas: &[&Schema]) -> SchemaFile {
+    let schema_version = engine.id_allocator.alloc_id(1).unwrap()[0] as i64;
+    let schema_vec: Vec<Schema> = schemas.iter().map(|schema| (*schema).clone()).collect();
+    let schema_file_data = build_schema_file(KEYSPACE_ID, schema_version, schema_vec, 0);
+    let schema_raw = Arc::new(InMemFile::new(file_id, Bytes::from(schema_file_data)));
+    let fs = engine.fs.clone();
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_raw.id(),
+            schema_raw.read(0, schema_raw.size() as usize).unwrap(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    SchemaFile::open(schema_raw).unwrap()
+}
+
+fn put_columnar(engine: &TestEngine, builder: TestColumnarFileBuilder) -> ColumnarFile {
+    let file = builder.finish_as_file();
+    let backing = file.get_file();
+    let bytes = backing.read(0, backing.size() as usize).unwrap();
+    engine
+        .fs
+        .get_runtime()
+        .block_on(engine.fs.clone().create(
+            backing.id(),
+            bytes.clone(),
+            dfs::Options::default().with_type(FileType::Columnar),
+        ))
+        .unwrap();
+    ColumnarFile::open(
+        Arc::new(InMemFile::new(backing.id(), bytes)),
+        None,
+        ColumnarMetaCache::default(),
+    )
+    .unwrap()
+}
+
 fn put_packed(engine: &TestEngine, file_id: u64, builder: TestPackedFileBuilder) -> PackedFile {
     let file_bytes = builder.finish_as_bytes();
     engine
@@ -1649,51 +1554,6 @@ fn search_l2(file: &EDedicatedFile, term: &str) -> Vec<u32> {
         reader.search(&query, &mut results).unwrap();
         results.into_iter().map(|r| r.doc_id).collect()
     })
-}
-
-fn build_columnar_l0(
-    id: &mut dyn FnMut() -> u64,
-    schema: &crate::table::schema_file::Schema,
-    docs: &[Doc<IntPk>],
-    snap_version: u64,
-) -> Arc<dyn File> {
-    let file_id = id();
-    let mut block = Block::new(schema);
-    let col_c0_idx = block
-        .columns
-        .iter()
-        .position(|col| col.col_id() == 1)
-        .expect("column 1 exists");
-    let col_c1_idx = block
-        .columns
-        .iter()
-        .position(|col| col.col_id() == 2)
-        .expect("column 2 exists");
-    for doc in docs {
-        block.handles.push_value(&doc.pk.to_le_bytes());
-        block.versions.push_version(doc.version, doc.deleted);
-        block.columns[col_c0_idx].push_value(&doc.pk.to_le_bytes());
-        if doc.deleted {
-            block.columns[col_c1_idx].push_null();
-        } else {
-            block.columns[col_c1_idx].push_value(doc.text.as_bytes());
-        }
-    }
-    let mut table_builder = ColumnarTableBuilder::new(
-        schema.clone(),
-        ColumnarTableBuildOptions::default(),
-        None,
-        file_id,
-        0,
-    );
-    let mut offset = 0;
-    while offset < block.length() {
-        offset = table_builder.append_block(&block, offset);
-    }
-    let mut file_builder = ColumnarFileBuilder::new(file_id, Some(snap_version.into()), None);
-    file_builder.add_table(table_builder);
-    let (file_data, _) = file_builder.build();
-    Arc::new(InMemFile::new(file_id, Bytes::from(file_data)))
 }
 
 fn outer_row_key(keyspace_id: u32, table_id: i64, handle: i64) -> Vec<u8> {

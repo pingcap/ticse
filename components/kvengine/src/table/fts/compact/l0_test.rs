@@ -1,73 +1,48 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
-
 use anyhow::Result;
-use bytes::Bytes;
 use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
 use kvenginepb::fts::FullTextIndexDef;
+use tidb_query_datatype::FieldTypeTp;
 
 use super::{columnar_l0_to_fts_l0, ColumnarToFtsL0Opts};
-use crate::table::{
-    columnar::{
-        tests::{build_table, new_schema},
-        ColumnarFile, ColumnarMetaCache,
-    },
-    file::InMemFile,
-    fts::{lp_key, IntPk, PackedFile, PkReader},
-    schema_file::{build_schema_file, Schema, SchemaBufBuilder, SchemaFile},
+use crate::table::fts::{
+    lp_key,
+    test_util::{new_columnar, new_schema_file, SchemaBuilder},
+    IntPk, PackedFile, PkReader,
 };
-
-/// Helper to create a test schema with FTS indexes
-fn create_fts_schema(
-    table_id: i64,
-    fts_indexes: Vec<FullTextIndexDef>,
-    common_handle: bool,
-) -> Schema {
-    let base_schema = new_schema(table_id, common_handle);
-    let mut builder = SchemaBufBuilder::new(table_id);
-    builder.columns(
-        base_schema.handle_column.clone(),
-        base_schema.version_column.clone(),
-        base_schema.columns.clone(),
-        base_schema.pk_col_ids.clone(),
-        base_schema.max_col_id,
-        vec![], // No vector indexes
-        fts_indexes,
-    );
-    builder.build().into()
-}
-
-/// Create a schema file helper
-fn create_schema_file(schemas: Vec<Schema>) -> Result<SchemaFile> {
-    let keyspace_id = 1u32;
-    let schema_version = 10i64;
-    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let schema_raw_file = Arc::new(InMemFile::new(9999, Bytes::from(schema_file_data)));
-    SchemaFile::open(schema_raw_file).map_err(Into::into)
-}
 
 #[tokio::test]
 async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     let table_id = 30;
 
-    // Create FTS index definition
-    let fts_index = FullTextIndexDef {
-        index_id: 1,
-        col_id: 2, // Column 2 is the text column
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7, // Column 7 is the text column
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
 
-    let schema = create_fts_schema(table_id, vec![fts_index], false);
-    let schema_file = create_schema_file(vec![schema.clone()])?;
-
-    // Create test columnar files using build_table. Use a larger range to avoid
-    // the rare case where randomly generated rows are all NULL/deleted and the
-    // FTS index ends up empty (see rng usage in
-    // columnar::reader::tests::new_ref_row).
-    let (col_file1, _) = build_table(1, &schema, 0, 10, 1000);
-    let columnar_file = ColumnarFile::open(col_file1, None, ColumnarMetaCache::default())?;
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |append| {
+                append.datum("abc first entry");
+            });
+            row(1, 950, false, |append| {
+                append.datum("plain content");
+            });
+            row(2, 1020, false, |append| {
+                append.datum("another abc value");
+            });
+            row(3, 980, false, |append| {
+                append.datum("quiet note");
+            });
+        })
+        .finish_as_file();
 
     // Convert to FTS L0
     let opts = ColumnarToFtsL0Opts {
@@ -108,9 +83,8 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     let reader = lp.cached_read_index()?;
     let mut results = Vec::new();
 
-    // Test searching for "abc" - should find documents containing the pattern from
-    // build_table. The larger row range above makes it extremely unlikely to have
-    // an all-NULL/deleted dataset.
+    // Test searching for "abc" - rows above embed "abc" so the query should
+    // succeed.
     let query = make_unscored_query(&PlainFtsQueryInfo {
         query: "abc".to_string(),
         ..Default::default()
@@ -120,14 +94,6 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
         !results.is_empty(),
         "Should find documents containing 'abc' from generated test data"
     );
-
-    // Note: In kvengine/src/table/columnar/reader.rs:
-    //   fn i_to_string_col(i: i32, version: u64) -> Vec<u8> {
-    //       let repeat = 1 + i % 16;
-    //       format!("abc_{}_{}", i, version)        // ← "abc" comes from here!
-    //           .repeat(repeat as usize)
-    //           .into_bytes()
-    //   }
 
     // Test searching for a term that doesn't exist
     let query = make_unscored_query(&PlainFtsQueryInfo {
@@ -149,7 +115,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
         "Non-existent handle should return false"
     );
 
-    // Test with version 1000 (the version passed to build_table)
+    // Test with version 1000 (row 0 uses version 1000)
     assert!(
         lp.has_newer_version(&IntPk::encode(0), 900, 1100).await?,
         "Handle 0 should have version around 1000"
@@ -166,19 +132,27 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 async fn test_edge_cases() -> Result<()> {
     let table_id = 100;
 
-    let fts_index = FullTextIndexDef {
-        index_id: 1,
-        col_id: 2,
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
 
-    let schema = create_fts_schema(table_id, vec![fts_index], false);
-    let schema_file = create_schema_file(vec![schema.clone()])?;
-
-    // Create test columnar file
-    let (col_file, _) = build_table(1, &schema, 0, 2, 1000);
-    let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
+    let columnar_file = new_columnar(11, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(10, 500, false, |append| {
+                append.datum("edge alpha");
+            });
+            row(11, 600, false, |append| {
+                append.datum("edge beta");
+            });
+        })
+        .finish_as_file();
 
     // Edge Case 1: Empty index pairs list (no indexes to process)
     let opts_empty = ColumnarToFtsL0Opts {
@@ -217,30 +191,47 @@ async fn test_multiple_columnar_tables() -> Result<()> {
     let table_id_1 = 200;
     let table_id_2 = 300;
 
-    let fts_index_1 = FullTextIndexDef {
-        index_id: 1,
-        col_id: 2,
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
-
-    let fts_index_2 = FullTextIndexDef {
-        index_id: 2,
-        col_id: 2,
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
-
-    let schema_1 = create_fts_schema(table_id_1, vec![fts_index_1], false);
-    let schema_2 = create_fts_schema(table_id_2, vec![fts_index_2], false);
-    let schema_file = create_schema_file(vec![schema_1.clone(), schema_2.clone()])?;
+    let schema_1 = SchemaBuilder::<IntPk>::new(table_id_1)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_2 = SchemaBuilder::<IntPk>::new(table_id_2)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 2,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema_1, &schema_2]);
 
     // Create columnar files for both tables
-    let (col_file_1, _) = build_table(1, &schema_1, 0, 2, 1000);
-    let (col_file_2, _) = build_table(2, &schema_2, 10, 12, 2000);
-
-    let columnar_file_1 = ColumnarFile::open(col_file_1, None, ColumnarMetaCache::default())?;
-    let columnar_file_2 = ColumnarFile::open(col_file_2, None, ColumnarMetaCache::default())?;
+    let columnar_file_1 = new_columnar(21, 0)
+        .table::<IntPk>(&schema_1, |row| {
+            row(1, 700, false, |append| {
+                append.datum("table200 alpha");
+            });
+            row(2, 720, false, |append| {
+                append.datum("table200 abc beta");
+            });
+        })
+        .finish_as_file();
+    let columnar_file_2 = new_columnar(22, 0)
+        .table::<IntPk>(&schema_2, |row| {
+            row(1, 800, false, |append| {
+                append.datum("table300 abc delta");
+            });
+            row(2, 830, false, |append| {
+                append.datum("table300 omega");
+            });
+        })
+        .finish_as_file();
 
     // Convert both tables to FTS L0
     let opts = ColumnarToFtsL0Opts {
@@ -306,35 +297,36 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
     let table_id = 400;
 
     // Create multiple FTS indexes on different columns
-    let fts_index_col2 = FullTextIndexDef {
-        index_id: 1,
-        col_id: 2, // Column 2
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .fts_index(FullTextIndexDef {
+            index_id: 3,
+            col_id: 7, // Same column, different index
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
 
-    // Note: We can't test column 3 easily because build_table only generates data
-    // for columns 1 and 2 So we'll create a second index on the same column but
-    // with different index_id to test isolation
-    let fts_index_col2_different = FullTextIndexDef {
-        index_id: 3,
-        col_id: 2, // Same column, different index
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
-
-    let schema = create_fts_schema(
-        table_id,
-        vec![fts_index_col2, fts_index_col2_different],
-        false,
-    );
-    let schema_file = create_schema_file(vec![schema.clone()])?;
-
-    // Create columnar file
-    // Use a larger data range to ensure some non-null, non-deleted rows exist
-    // deterministically for the FTS index.
-    let (col_file, _) = build_table(1, &schema, 0, 10, 1000);
-    let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
+    let columnar_file = new_columnar(31, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(1, 600, false, |append| {
+                append.datum("abc multi index one");
+            });
+            row(2, 620, false, |append| {
+                append.datum("plain multi index");
+            });
+            row(3, 640, false, |append| {
+                append.datum("abc multi index two");
+            });
+        })
+        .finish_as_file();
 
     // Convert to FTS L0
     let opts = ColumnarToFtsL0Opts {
@@ -420,25 +412,49 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
 async fn test_multiple_columnar_files() -> Result<()> {
     let table_id = 500;
 
-    let fts_index = FullTextIndexDef {
-        index_id: 1,
-        col_id: 2,
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
 
-    let schema = create_fts_schema(table_id, vec![fts_index], false);
-    let schema_file = create_schema_file(vec![schema.clone()])?;
-
-    // Create multiple columnar files with different version ranges
-    let (col_file_1, _) = build_table(1, &schema, 0, 2, 1000); // version 1000
-    let (col_file_2, _) = build_table(2, &schema, 2, 4, 2000); // version 2000
-    let (col_file_3, _) = build_table(3, &schema, 1, 3, 1500); // version 1500, overlaps handles
-
+    // Create multiple columnar files with explicit overlapping versions
     let columnar_files = vec![
-        ColumnarFile::open(col_file_1, None, ColumnarMetaCache::default())?,
-        ColumnarFile::open(col_file_2, None, ColumnarMetaCache::default())?,
-        ColumnarFile::open(col_file_3, None, ColumnarMetaCache::default())?,
+        new_columnar(41, 0)
+            .table::<IntPk>(&schema, |row| {
+                row(0, 1000, false, |append| {
+                    append.datum("abc file1 handle0 v1000");
+                });
+                row(1, 1000, false, |append| {
+                    append.datum("abc file1 handle1 v1000");
+                });
+            })
+            .finish_as_file(),
+        new_columnar(42, 0)
+            .table::<IntPk>(&schema, |row| {
+                row(2, 2000, false, |append| {
+                    append.datum("abc file2 handle2 v2000");
+                });
+                row(3, 2000, false, |append| {
+                    append.datum("abc file2 handle3 v2000");
+                });
+            })
+            .finish_as_file(),
+        new_columnar(43, 0)
+            .table::<IntPk>(&schema, |row| {
+                row(1, 1500, false, |append| {
+                    append.datum("abc file3 handle1 v1500");
+                });
+                row(2, 1500, false, |append| {
+                    append.datum("abc file3 handle2 v1500");
+                });
+            })
+            .finish_as_file(),
     ];
 
     // Convert to FTS L0
@@ -576,34 +592,43 @@ async fn test_index_id_filtering() -> Result<()> {
     let table_id = 600;
 
     // Create multiple FTS indexes on the same column but with different index_ids
-    let fts_index_1 = FullTextIndexDef {
-        index_id: 1,
-        col_id: 2,
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
-
-    let fts_index_2 = FullTextIndexDef {
-        index_id: 2,
-        col_id: 2, // Same column, different index_id
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
-
-    let fts_index_3 = FullTextIndexDef {
-        index_id: 3,
-        col_id: 2, // Same column, different index_id
-        parser_type: "STANDARD_V1".to_string(),
-        ..Default::default()
-    };
-
     // Create schema with ALL three indexes
-    let schema = create_fts_schema(table_id, vec![fts_index_1, fts_index_2, fts_index_3], false);
-    let schema_file = create_schema_file(vec![schema.clone()])?;
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .fts_index(FullTextIndexDef {
+            index_id: 2,
+            col_id: 7, // Same column, different index_id
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .fts_index(FullTextIndexDef {
+            index_id: 3,
+            col_id: 7, // Same column, different index_id
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
 
-    // Create columnar file
-    let (col_file, _) = build_table(1, &schema, 0, 3, 1000);
-    let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
+    let columnar_file = new_columnar(51, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(1, 1000, false, |append| {
+                append.datum("abc index filter one");
+            });
+            row(2, 1010, false, |append| {
+                append.datum("index filter middle");
+            });
+            row(3, 1020, false, |append| {
+                append.datum("abc index filter two");
+            });
+        })
+        .finish_as_file();
 
     // KEY TEST: Only specify index_id=2, even though schema has indexes 1, 2, 3
     let opts = ColumnarToFtsL0Opts {
