@@ -129,4 +129,21 @@ lazy_static! {
             "Is raft process busy or not",
             &["type"]
         ).unwrap();
+
+    pub static ref STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_raft_apply_ahead_of_persist",
+        "Histogram of the raft log lag between persisted index and applied index",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    ).unwrap();
+
+    pub static ref STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_raft_enable_unpersisted_apply_regions",
+        "The number of regions that enable apply unpersisted raft log."
+    ).unwrap();
+
+    pub static ref LOCK_CACHE_LEN: IntGauge =
+        register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
+    pub static ref LOCK_CACHE_CAPCITY: IntGauge =
+        register_int_gauge!("rfstore_lock_cache_capacity", "The capacity of lock cache").unwrap();
+
 }

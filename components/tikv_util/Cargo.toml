@@ -8,6 +8,7 @@ publish = false
 failpoints = ["fail/failpoints"]
 test-cgroup = []
 env-logger = ["dep:slog-envlogger"]
+testexport = []
 
 [dependencies]
 async-speed-limit = "0.4.0"
@@ -23,6 +24,7 @@ crossbeam = "0.8"
 derive_more = "0.99.3"
 error_code = { workspace = true }
 fail = "0.5"
+fs2 = "0.4"
 futures = { version = "0.3", features = ["compat", "thread-pool"] }
 futures-util = { version = "0.3", default-features = false, features = ["io"] }
 grpcio = { workspace = true }
@@ -63,9 +65,10 @@ sysinfo = "0.26"
 thiserror = "1.0"
 tikv_alloc = { workspace = true }
 time = "0.1"
-tokio = { version = "1.5", features = ["rt-multi-thread"] }
+tokio = { version = "1.5", features = ["rt-multi-thread", "macros"] }
 tokio-executor = "0.1"
 tokio-timer = { workspace = true }
+trace_event = { workspace = true }
 tracker = { workspace = true }
 url = "2"
 yatp = { workspace = true }

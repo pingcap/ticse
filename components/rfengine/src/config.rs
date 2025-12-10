@@ -96,6 +96,10 @@ pub struct Config {
 
     /// The number of bytes per second to compact WAL files.
     pub compact_bytes_per_sec: ReadableSize,
+
+    /// modified by test only, skip serde to avoid misconfiguration.
+    #[serde(skip)]
+    pub(crate) max_batch_size: ReadableSize,
 }
 
 #[allow(deprecated)]
@@ -118,6 +122,7 @@ impl Default for Config {
             rlog_soft_memory_limit: ReadableSize::gb(4),
             rlog_file_size: ReadableSize::mb(256),
             compact_bytes_per_sec: ReadableSize::mb(200),
+            max_batch_size: ReadableSize::mb(256),
         }
     }
 }
