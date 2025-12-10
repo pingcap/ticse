@@ -147,7 +147,7 @@ impl BatcherBuilder {
         {
             return Some(ReqBatcher::new(req_batch_size));
         }
-        None
+        Some(ReqBatcher::new(std::cmp::min(2, req_batch_size)))
     }
 }
 
