@@ -784,13 +784,14 @@ impl ReplicationWorker {
             complete_wal_chunks: true,
             fetch_wal_timeout: FETCH_WAL_TIMEOUT,
             cache_dir: None,
+            wal_chunks_cache: None,
         };
         let tag = format!("{}:{}", store_id, epoch_id);
         // there is no online chunk for this epoch.
         let (chunks, ..) =
             collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id + 1, 0)
                 .map_err(|e| Error::from(e))?;
-        let mut wal_data = assemble_wal_chunks(chunks)?;
+        let mut wal_data = assemble_wal_chunks(chunks, false)?;
         wal_data.freeze();
         let end_off = wal_data.len() as u64;
         let remained_wal_data = wal_data.range_reader(start_off, end_off)?;
