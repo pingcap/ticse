@@ -717,7 +717,7 @@ impl Engine {
             fts_levels.insert_l2_file(file);
         }
         if !fts_levels.is_empty() {
-            let mut pending_l0_ids = collect_pending_fts_l0_ids(&old_data);
+            let mut pending_l0_ids = collect_pending_fts_l0_ids(old_data);
             pending_l0_ids.extend_from_slice(source_snap.get_fts_pending_l0_ids());
             pending_l0_ids.sort_unstable();
             pending_l0_ids.dedup();
