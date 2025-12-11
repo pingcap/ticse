@@ -4,7 +4,6 @@ use std::{thread, time::Duration};
 
 use bytes::{BufMut, BytesMut};
 use cloud_server::status_server::SstMeta;
-use fail;
 use http::{Method, Request, StatusCode};
 use hyper::{Body, Client};
 use kvengine::{dfs::DFSConfig, Engine, WRITE_CF, WRITE_CF_BOTTOM_LEVEL};
