@@ -77,7 +77,7 @@ pub type DedicatedInplaceResult = InplaceResult<DedicatedFileBuildSummary>;
 
 /// Rewrite a packed file by trim_overbound/truncate_ts/destroy_range.
 pub async fn rewrite_packed_file(
-    source: &PackedFile<()>,
+    source: &PackedFile,
     spec: &InplaceSpec,
     options: &PackedFileBuilderOptions,
 ) -> Result<PackedInplaceResult> {
@@ -122,7 +122,7 @@ pub async fn rewrite_packed_file(
         return Ok(InplaceResult::NoChange);
     }
 
-    let summary = builder.finish()?;
+    let summary = builder.finish(source.props().snap_version)?;
     Ok(InplaceResult::Rewritten {
         data: Bytes::from(buffer),
         summary,
@@ -173,7 +173,7 @@ async fn rewrite_packed_lp<W: Write>(
             return Ok(PackedLpRewrite::Removed { total_docs: idx });
         }
 
-        let index = lp.read_tantivy_index()?.tantivy_index().clone();
+        let index = lp.cached_read_index()?.tantivy_index().clone();
         if !removed_any {
             let dir = rewrite_single_index(index, None)?;
             builder.finish_lp(&dir)?;
@@ -194,15 +194,15 @@ async fn rewrite_packed_lp<W: Write>(
 }
 
 /// Rewrite a dedicated file via trim_overbound/truncate_ts/destroy_range.
-pub async fn rewrite_dedicated_file<Info>(
-    file: &EDedicatedFile<Info>,
+pub async fn rewrite_dedicated_file(
+    file: &EDedicatedFile,
     spec: &InplaceSpec,
     options: &DedicatedFileBuilderOptions,
 ) -> Result<DedicatedInplaceResult> {
     validate_range_if_needed(spec)?;
 
-    async fn inner<Info, Pk: PkType>(
-        file: &DedicatedFile<Info, Pk>,
+    async fn inner<Pk: PkType>(
+        file: &DedicatedFile<Pk>,
         spec: &InplaceSpec,
         options: &DedicatedFileBuilderOptions,
     ) -> Result<DedicatedInplaceResult> {
@@ -254,7 +254,7 @@ pub async fn rewrite_dedicated_file<Info>(
         let builder = builder.expect("builder must exist when entries are kept");
         let mut buffer_alive = Vec::new();
         alive.serialize(&mut buffer_alive)?;
-        let index = file.read_tantivy_index().await?.tantivy_index().clone();
+        let index = file.cached_read_index().await?.tantivy_index().clone();
         let dir = rewrite_single_index(index, Some(buffer_alive))?;
         let summary = builder.finish(&dir)?;
         Ok(InplaceResult::Rewritten {

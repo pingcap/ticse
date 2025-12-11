@@ -1,8 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use bytes::Bytes;
-use kvenginepb::fts as ftspb;
 use xorf::Filter;
 
 use super::{EPackedFileLp, PackedFile, PackedFileDataBlockAccessor, PackedFileLp};
@@ -75,27 +76,27 @@ impl<Pk: PkType> OrderedPkIterator for PackedFileLpPkIterator<Pk> {
 
 /// Iterator for iterating over all logical partitions in a PackedFile.
 /// Logical partitions are yielded in sorted order by LP key.
-pub struct PackedFileLpIterator<Info> {
-    packed_file: PackedFile<Info>,
-    index_block: std::sync::Arc<ftspb::PackedFileIndexBlock>,
+pub struct PackedFileLpIterator {
+    packed_file: PackedFile,
+    n_data_blocks: usize,
     current_data_block_idx: usize,
     current_entry_idx: usize,
-    current_data_block: Option<PackedFileDataBlockAccessor>,
+    current_data_block: Option<Arc<PackedFileDataBlockAccessor>>,
 }
 
-impl<Info> PackedFileLpIterator<Info> {
+impl PackedFileLpIterator {
     /// Returns the next logical partition, or None if iteration is complete.
     pub async fn next_lp(&mut self) -> Result<Option<EPackedFileLp>> {
         loop {
             // If no current data block loaded, try to load the next one
             if self.current_data_block.is_none() {
                 // Check if we've exhausted all data blocks
-                if self.current_data_block_idx >= self.index_block.data_block_start_keys.len() {
+                if self.current_data_block_idx >= self.n_data_blocks {
                     return Ok(None);
                 }
                 let data_block = self
                     .packed_file
-                    .load_data_block_at(self.current_data_block_idx, &self.index_block)
+                    .cached_data_block_at(self.current_data_block_idx)
                     .await?;
                 self.current_data_block = Some(data_block);
                 self.current_entry_idx = 0;
@@ -116,17 +117,13 @@ impl<Info> PackedFileLpIterator<Info> {
     }
 }
 
-impl<Info> PackedFile<Info> {
+impl PackedFile {
     /// Creates an iterator over all logical partitions in this PackedFile.
     /// Logical partitions are returned in sorted order by LP key.
-    pub fn lp_iter(&self) -> Result<PackedFileLpIterator<Info>>
-    where
-        Info: Clone,
-    {
-        let index_block = self.get_index_block()?;
+    pub fn lp_iter(&self) -> Result<PackedFileLpIterator> {
         Ok(PackedFileLpIterator {
             packed_file: self.clone(),
-            index_block,
+            n_data_blocks: self.n_data_blocks()?,
             current_data_block_idx: 0,
             current_entry_idx: 0,
             current_data_block: None,
@@ -161,13 +158,10 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
-        let lp = packed_file
-            .get_logical_partition(b"lp_test")
-            .await?
-            .unwrap();
+        let lp = packed_file.cached_get_lp(b"lp_test").await?.unwrap();
 
         // Test the iterator - extract IntPk variant
         let lp = lp.as_int_lp().unwrap();
@@ -230,13 +224,10 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
-        let lp = packed_file
-            .get_logical_partition(b"lp_common")
-            .await?
-            .unwrap();
+        let lp = packed_file.cached_get_lp(b"lp_common").await?.unwrap();
 
         // Test the iterator - extract CommonPk variant
         let lp = lp.as_common_lp().unwrap();
@@ -286,13 +277,10 @@ mod tests {
         let tantivy_layout = dummy_tantivy_dir();
         builder.finish_lp(&tantivy_layout)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
-        let lp = packed_file
-            .get_logical_partition(b"lp_single")
-            .await?
-            .unwrap();
+        let lp = packed_file.cached_get_lp(b"lp_single").await?.unwrap();
 
         // Test the iterator - should have one entry
         let lp = lp.as_int_lp().unwrap();
@@ -341,7 +329,7 @@ mod tests {
         let dir = dummy_tantivy_dir();
         builder.finish_lp(&dir)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let mut iter = packed_file.lp_iter()?;
@@ -377,7 +365,7 @@ mod tests {
             Cursor::new(&mut buffer),
             PackedFileBuilderOptions::default(),
         );
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let mut iter = packed_file.lp_iter()?;
@@ -405,7 +393,7 @@ mod tests {
         let dir = dummy_tantivy_dir();
         builder.finish_lp(&dir)?;
 
-        builder.finish()?;
+        builder.finish(0)?;
 
         let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
         let mut iter = packed_file.lp_iter()?;

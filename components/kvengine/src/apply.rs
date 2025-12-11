@@ -21,9 +21,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
-        fts::{
-            CacheType, EDedicatedFile, FtsLevels, HBlockCache, L0File, L1File, L2File, PackedFile,
-        },
+        fts::{EDedicatedFile, FtsCache, FtsLevels, PackedFile},
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
@@ -44,26 +42,9 @@ pub struct ChangeSet {
     pub schema_file: Option<SchemaFile>,
     pub col_files: HashMap<u64, ColumnarFile>,
     pub vec_index_files: HashMap<u64, VectorIndexFile>,
-
-    /// This field is set before loading files, so that when we meet a
-    /// PackedFile after loading the file we can know which level to put into.
-    unsafe_fts_l0_info: HashMap<u64, &'static kvenginepb::FtsL0Info>, /* file id
-                                                                       * ->
-                                                                       * info in self.
-                                                                       * change_set */
-    unsafe_fts_l1_info: HashMap<u64, &'static kvenginepb::FtsL1Info>, /* file id
-                                                                       * ->
-                                                                       * info in self.
-                                                                       * change_set */
-    unsafe_fts_l2_info: HashMap<u64, &'static kvenginepb::FtsL2Info>, /* file id
-                                                                       * ->
-                                                                       * info in self.
-                                                                       * change_set */
-
-    /// This field is set after loading files.
-    pub fts_l0_files: HashMap<u64, L0File>,
-    pub fts_l1_files: HashMap<u64, L1File>,
-    pub fts_l2_files: HashMap<u64, L2File>,
+    pub fts_l0_files: HashMap<u64, PackedFile>,
+    pub fts_l1_files: HashMap<u64, PackedFile>,
+    pub fts_l2_files: HashMap<u64, EDedicatedFile>,
 }
 
 impl Deref for ChangeSet {
@@ -120,45 +101,6 @@ impl Debug for ChangeSet {
 
 impl ChangeSet {
     pub fn new(change_set: kvenginepb::ChangeSet) -> Self {
-        // FTSPackedFile will be load into FTS L0 or FTS L1. Here we precompute a state
-        // for the file preparation.
-        let mut packed_file_info_l0 = HashMap::new();
-        let mut packed_file_info_l1 = HashMap::new();
-        let mut fill_fts_l0 = |files: &[kvenginepb::FtsL0Info]| {
-            for info in files.iter() {
-                packed_file_info_l0.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
-            }
-        };
-        let mut fill_fts_l1 = |files: &[kvenginepb::FtsL1Info]| {
-            for info in files.iter() {
-                packed_file_info_l1.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
-            }
-        };
-        let mut packed_file_info_l2 = HashMap::new();
-        let mut fill_fts_l2 = |files: &[kvenginepb::FtsL2Info]| {
-            for info in files.iter() {
-                packed_file_info_l2.insert(info.id, unsafe { crate::util::extend_lifetime(info) });
-            }
-        };
-        if change_set.has_fts_update() {
-            let update = change_set.get_fts_update();
-            fill_fts_l0(update.get_l0_add_files());
-            fill_fts_l1(update.get_l1_add_files());
-            fill_fts_l2(update.get_l2_add_files());
-        }
-        if change_set.has_initial_flush() {
-            let snap = change_set.get_initial_flush();
-            fill_fts_l0(snap.get_fts_l0_files());
-            fill_fts_l1(snap.get_fts_l1_files());
-            fill_fts_l2(snap.get_fts_l2_files());
-        }
-        if change_set.has_snapshot() {
-            let snap = change_set.get_snapshot();
-            fill_fts_l0(snap.get_fts_l0_files());
-            fill_fts_l1(snap.get_fts_l1_files());
-            fill_fts_l2(snap.get_fts_l2_files());
-        }
-
         Self {
             change_set,
             l0_tables: HashMap::new(),
@@ -169,10 +111,6 @@ impl ChangeSet {
             schema_file: None,
             col_files: HashMap::new(),
             vec_index_files: HashMap::new(),
-
-            unsafe_fts_l0_info: packed_file_info_l0,
-            unsafe_fts_l1_info: packed_file_info_l1,
-            unsafe_fts_l2_info: packed_file_info_l2,
             fts_l0_files: HashMap::new(),
             fts_l1_files: HashMap::new(),
             fts_l2_files: HashMap::new(),
@@ -187,6 +125,7 @@ impl ChangeSet {
         cache: BlockCache,
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         columnar_file_cache: Option<ColumnarFileCache>,
+        fts_cache: FtsCache,
         encryption_key: Option<EncryptionKey>,
         columnar_meta_cache: ColumnarMetaCache,
     ) -> Result<()> {
@@ -218,42 +157,25 @@ impl ChangeSet {
                 self.vec_index_files.insert(id, file);
             }
             FileType::FtsPackedFile => {
-                if self.unsafe_fts_l0_info.contains_key(&id) {
-                    self.fts_l0_files.insert(
-                        id,
-                        L0File::new(
-                            PackedFile::new_with_info(file, self.unsafe_fts_l0_info[&id].clone())
-                                .map_err(|e| {
-                                Error::ErrOpen(format!("Failed to open FTS L0 file {}: {}", id, e))
-                            })?,
-                        ),
-                    );
-                } else if self.unsafe_fts_l1_info.contains_key(&id) {
-                    self.fts_l1_files.insert(
-                        id,
-                        L1File::new(
-                            PackedFile::new_with_info(file, self.unsafe_fts_l1_info[&id].clone())
-                                .map_err(|e| {
-                                Error::ErrOpen(format!("Failed to open FTS L1 file {}: {}", id, e))
-                            })?,
-                        ),
-                    );
-                } else {
-                    return Err(Error::ErrOpen(format!("Unknown FTSPackedFile id {}", id)));
-                }
+                let file = PackedFile::new(file, fts_cache).map_err(|e| {
+                    Error::ErrOpen(format!("Failed to open FTS file {}: {}", id, e))
+                })?;
+                match meta.level {
+                    0 => self.fts_l0_files.insert(id, file),
+                    1 => self.fts_l1_files.insert(id, file),
+                    level => {
+                        return Err(Error::ErrOpen(format!(
+                            "Invalid FTS packed file level {} for file {}",
+                            level, id
+                        )));
+                    }
+                };
             }
             FileType::FtsDedicatedFile => {
-                let info = (*self.unsafe_fts_l2_info.get(&id).ok_or_else(|| {
-                    Error::ErrOpen(format!("Unknown FTSDedicatedFile id {}", id))
-                })?)
-                .clone();
-                let dedicated = EDedicatedFile::new_with_info(
-                    file,
-                    HBlockCache::new(CacheType::None, 0), // FIXME: use proper cache
-                    info,
-                )
-                .map_err(|e| Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e)))?;
-                self.fts_l2_files.insert(id, L2File::new(dedicated));
+                let file = EDedicatedFile::new(file, fts_cache).map_err(|e| {
+                    Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e))
+                })?;
+                self.fts_l2_files.insert(id, file);
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }
@@ -459,6 +381,18 @@ pub(crate) fn create_snapshot_tables(
                 }
             }
         });
+        fts_levels.insert_l2_files(snap.get_fts_l2_files().iter().filter_map(|l2_meta| {
+            if let Some(file) = tables.fts_l2_files.get(&l2_meta.get_id()).cloned() {
+                Some(file)
+            } else {
+                assert!(
+                    not_all_tables_loaded,
+                    "fts_l2_files: {:?}, tables: {:?}",
+                    l2_meta, tables,
+                );
+                None
+            }
+        }));
         fts_levels.l0_snap_version = snap.get_fts_l0_snap_version();
 
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
@@ -1457,6 +1391,13 @@ impl EngineCore {
     fn apply_fts_update(&self, shard: &Shard, cs: &ChangeSet) {
         let data = shard.get_data();
         let update = cs.get_fts_update();
+        if update.get_clear_all() {
+            info!("{} shard apply clear_fts_index", shard.tag());
+            let mut builder = ShardDataBuilder::new(data);
+            builder.set_fts_levels(FtsLevels::default());
+            shard.set_data(builder.build());
+            return;
+        }
 
         let mut new_levels = data.fts_levels.clone();
 
@@ -1474,9 +1415,7 @@ impl EngineCore {
             new_levels.mut_l1(|l1| l1.retain(|file| !remove.contains(&file.id())));
         }
         if !update.get_l2_remove_files().is_empty() {
-            for file_id in update.get_l2_remove_files() {
-                new_levels.remove_l2_file(*file_id);
-            }
+            new_levels.remove_l2_files(update.get_l2_remove_files().iter().copied());
         }
 
         new_levels.mut_l0(|l0_files| {
@@ -1499,14 +1438,12 @@ impl EngineCore {
                 l1.push(file);
             }
         });
-        for file_ref in update.get_l2_add_files() {
-            let file = cs
-                .fts_l2_files
+        new_levels.insert_l2_files(update.get_l2_add_files().iter().map(|file_ref| {
+            cs.fts_l2_files
                 .get(&file_ref.get_id())
                 .cloned()
-                .expect("missing FTS L2 file in changeset");
-            new_levels.insert_l2_file(file);
-        }
+                .expect("missing FTS L2 file in changeset")
+        }));
 
         if update.get_set_snap_version() > 0 {
             new_levels.l0_snap_version = update.get_set_snap_version();

@@ -10,10 +10,7 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    table::{
-        fts::{DedicatedFileBuildSummary, PackedFileBuildSummary},
-        SnapVersion, TxnFile,
-    },
+    table::{SnapVersion, TxnFile},
     DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY,
 };
 
@@ -184,59 +181,6 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
     update
         .mut_l2_remove_files()
         .extend(pending.remove_l2.iter().copied());
-}
-
-pub fn packed_summary_to_l0_info(
-    file_id: u64,
-    summary: PackedFileBuildSummary,
-    snap_version: u64,
-) -> kvenginepb::FtsL0Info {
-    let mut props = summary.props;
-    kvenginepb::FtsL0Info {
-        id: file_id,
-        meta_offset: summary.meta_offset,
-        smallest: props.take_smallest_key(),
-        biggest: props.take_biggest_key(),
-        snap_version,
-
-        // We use explicit fields to avoid missing new fields in the future.
-        unknown_fields: Default::default(),
-        cached_size: Default::default(),
-    }
-}
-
-pub fn packed_summary_to_l1_info(
-    file_id: u64,
-    summary: PackedFileBuildSummary,
-) -> kvenginepb::FtsL1Info {
-    let mut props = summary.props;
-    kvenginepb::FtsL1Info {
-        id: file_id,
-        meta_offset: summary.meta_offset,
-        smallest: props.take_smallest_key(),
-        biggest: props.take_biggest_key(),
-
-        // We use explicit fields to avoid missing new fields in the future.
-        unknown_fields: Default::default(),
-        cached_size: Default::default(),
-    }
-}
-
-pub fn dedicated_summary_to_l2_info(
-    file_id: u64,
-    summary: DedicatedFileBuildSummary,
-) -> kvenginepb::FtsL2Info {
-    let mut props = summary.props;
-    kvenginepb::FtsL2Info {
-        id: file_id,
-        meta_offset: summary.meta_offset,
-        smallest: props.take_smallest_key(),
-        biggest: props.take_biggest_key(),
-
-        // We use explicit fields to avoid missing new fields in the future.
-        unknown_fields: Default::default(),
-        cached_size: Default::default(),
-    }
 }
 
 /// Helper for merging or splitting properties.

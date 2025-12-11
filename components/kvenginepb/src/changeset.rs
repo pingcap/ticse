@@ -4048,9 +4048,9 @@ pub struct Snapshot {
     pub columnar_l2_snap_version: u64,
     pub fts_indexes: ::protobuf::RepeatedField<super::fts::TableIndexId>,
     pub fts_l0_snap_version: u64,
-    pub fts_l0_files: ::protobuf::RepeatedField<FtsL0Info>,
-    pub fts_l1_files: ::protobuf::RepeatedField<FtsL1Info>,
-    pub fts_l2_files: ::protobuf::RepeatedField<FtsL2Info>,
+    pub fts_l0_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
+    pub fts_l1_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
+    pub fts_l2_files: ::protobuf::RepeatedField<FtsDedFileInfo>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -4475,10 +4475,10 @@ impl Snapshot {
         self.fts_l0_snap_version = v;
     }
 
-    // repeated .enginepb.FtsL0Info fts_l0_files = 45;
+    // repeated .enginepb.FtsPackedFileInfo fts_l0_files = 45;
 
 
-    pub fn get_fts_l0_files(&self) -> &[FtsL0Info] {
+    pub fn get_fts_l0_files(&self) -> &[FtsPackedFileInfo] {
         &self.fts_l0_files
     }
     pub fn clear_fts_l0_files(&mut self) {
@@ -4486,24 +4486,24 @@ impl Snapshot {
     }
 
     // Param is passed by value, moved
-    pub fn set_fts_l0_files(&mut self, v: ::protobuf::RepeatedField<FtsL0Info>) {
+    pub fn set_fts_l0_files(&mut self, v: ::protobuf::RepeatedField<FtsPackedFileInfo>) {
         self.fts_l0_files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_fts_l0_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsL0Info> {
+    pub fn mut_fts_l0_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsPackedFileInfo> {
         &mut self.fts_l0_files
     }
 
     // Take field
-    pub fn take_fts_l0_files(&mut self) -> ::protobuf::RepeatedField<FtsL0Info> {
+    pub fn take_fts_l0_files(&mut self) -> ::protobuf::RepeatedField<FtsPackedFileInfo> {
         ::std::mem::replace(&mut self.fts_l0_files, ::protobuf::RepeatedField::new())
     }
 
-    // repeated .enginepb.FtsL1Info fts_l1_files = 46;
+    // repeated .enginepb.FtsPackedFileInfo fts_l1_files = 46;
 
 
-    pub fn get_fts_l1_files(&self) -> &[FtsL1Info] {
+    pub fn get_fts_l1_files(&self) -> &[FtsPackedFileInfo] {
         &self.fts_l1_files
     }
     pub fn clear_fts_l1_files(&mut self) {
@@ -4511,24 +4511,24 @@ impl Snapshot {
     }
 
     // Param is passed by value, moved
-    pub fn set_fts_l1_files(&mut self, v: ::protobuf::RepeatedField<FtsL1Info>) {
+    pub fn set_fts_l1_files(&mut self, v: ::protobuf::RepeatedField<FtsPackedFileInfo>) {
         self.fts_l1_files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_fts_l1_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsL1Info> {
+    pub fn mut_fts_l1_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsPackedFileInfo> {
         &mut self.fts_l1_files
     }
 
     // Take field
-    pub fn take_fts_l1_files(&mut self) -> ::protobuf::RepeatedField<FtsL1Info> {
+    pub fn take_fts_l1_files(&mut self) -> ::protobuf::RepeatedField<FtsPackedFileInfo> {
         ::std::mem::replace(&mut self.fts_l1_files, ::protobuf::RepeatedField::new())
     }
 
-    // repeated .enginepb.FtsL2Info fts_l2_files = 47;
+    // repeated .enginepb.FtsDedFileInfo fts_l2_files = 47;
 
 
-    pub fn get_fts_l2_files(&self) -> &[FtsL2Info] {
+    pub fn get_fts_l2_files(&self) -> &[FtsDedFileInfo] {
         &self.fts_l2_files
     }
     pub fn clear_fts_l2_files(&mut self) {
@@ -4536,17 +4536,17 @@ impl Snapshot {
     }
 
     // Param is passed by value, moved
-    pub fn set_fts_l2_files(&mut self, v: ::protobuf::RepeatedField<FtsL2Info>) {
+    pub fn set_fts_l2_files(&mut self, v: ::protobuf::RepeatedField<FtsDedFileInfo>) {
         self.fts_l2_files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_fts_l2_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsL2Info> {
+    pub fn mut_fts_l2_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsDedFileInfo> {
         &mut self.fts_l2_files
     }
 
     // Take field
-    pub fn take_fts_l2_files(&mut self) -> ::protobuf::RepeatedField<FtsL2Info> {
+    pub fn take_fts_l2_files(&mut self) -> ::protobuf::RepeatedField<FtsDedFileInfo> {
         ::std::mem::replace(&mut self.fts_l2_files, ::protobuf::RepeatedField::new())
     }
 }
@@ -5011,17 +5011,17 @@ impl ::protobuf::Message for Snapshot {
                     |m: &Snapshot| { &m.fts_l0_snap_version },
                     |m: &mut Snapshot| { &mut m.fts_l0_snap_version },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsL0Info>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsPackedFileInfo>>(
                     "fts_l0_files",
                     |m: &Snapshot| { &m.fts_l0_files },
                     |m: &mut Snapshot| { &mut m.fts_l0_files },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsL1Info>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsPackedFileInfo>>(
                     "fts_l1_files",
                     |m: &Snapshot| { &m.fts_l1_files },
                     |m: &mut Snapshot| { &mut m.fts_l1_files },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsL2Info>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsDedFileInfo>>(
                     "fts_l2_files",
                     |m: &Snapshot| { &m.fts_l2_files },
                     |m: &mut Snapshot| { &mut m.fts_l2_files },
@@ -10683,7 +10683,7 @@ impl ::protobuf::reflect::ProtobufValue for VectorIndexDef {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct FtsL0Info {
+pub struct FtsPackedFileInfo {
     // message fields
     pub id: u64,
     pub meta_offset: u32,
@@ -10695,14 +10695,14 @@ pub struct FtsL0Info {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a FtsL0Info {
-    fn default() -> &'a FtsL0Info {
-        <FtsL0Info as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a FtsPackedFileInfo {
+    fn default() -> &'a FtsPackedFileInfo {
+        <FtsPackedFileInfo as ::protobuf::Message>::default_instance()
     }
 }
 
-impl FtsL0Info {
-    pub fn new() -> FtsL0Info {
+impl FtsPackedFileInfo {
+    pub fn new() -> FtsPackedFileInfo {
         ::std::default::Default::default()
     }
 
@@ -10804,7 +10804,7 @@ impl FtsL0Info {
     }
 }
 
-impl ::protobuf::Message for FtsL0Info {
+impl ::protobuf::Message for FtsPackedFileInfo {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -10918,8 +10918,8 @@ impl ::protobuf::Message for FtsL0Info {
         Self::descriptor_static()
     }
 
-    fn new() -> FtsL0Info {
-        FtsL0Info::new()
+    fn new() -> FtsPackedFileInfo {
+        FtsPackedFileInfo::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -10932,31 +10932,31 @@ impl ::protobuf::Message for FtsL0Info {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "id",
-                    |m: &FtsL0Info| { &m.id },
-                    |m: &mut FtsL0Info| { &mut m.id },
+                    |m: &FtsPackedFileInfo| { &m.id },
+                    |m: &mut FtsPackedFileInfo| { &mut m.id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "meta_offset",
-                    |m: &FtsL0Info| { &m.meta_offset },
-                    |m: &mut FtsL0Info| { &mut m.meta_offset },
+                    |m: &FtsPackedFileInfo| { &m.meta_offset },
+                    |m: &mut FtsPackedFileInfo| { &mut m.meta_offset },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "smallest",
-                    |m: &FtsL0Info| { &m.smallest },
-                    |m: &mut FtsL0Info| { &mut m.smallest },
+                    |m: &FtsPackedFileInfo| { &m.smallest },
+                    |m: &mut FtsPackedFileInfo| { &mut m.smallest },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "biggest",
-                    |m: &FtsL0Info| { &m.biggest },
-                    |m: &mut FtsL0Info| { &mut m.biggest },
+                    |m: &FtsPackedFileInfo| { &m.biggest },
+                    |m: &mut FtsPackedFileInfo| { &mut m.biggest },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "snap_version",
-                    |m: &FtsL0Info| { &m.snap_version },
-                    |m: &mut FtsL0Info| { &mut m.snap_version },
+                    |m: &FtsPackedFileInfo| { &m.snap_version },
+                    |m: &mut FtsPackedFileInfo| { &mut m.snap_version },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<FtsL0Info>(
-                    "FtsL0Info",
+                ::protobuf::reflect::MessageDescriptor::new::<FtsPackedFileInfo>(
+                    "FtsPackedFileInfo",
                     fields,
                     file_descriptor_proto()
                 )
@@ -10964,18 +10964,18 @@ impl ::protobuf::Message for FtsL0Info {
         }
     }
 
-    fn default_instance() -> &'static FtsL0Info {
-        static mut instance: ::protobuf::lazy::Lazy<FtsL0Info> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static FtsPackedFileInfo {
+        static mut instance: ::protobuf::lazy::Lazy<FtsPackedFileInfo> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const FtsL0Info,
+            ptr: 0 as *const FtsPackedFileInfo,
         };
         unsafe {
-            instance.get(FtsL0Info::new)
+            instance.get(FtsPackedFileInfo::new)
         }
     }
 }
 
-impl ::protobuf::Clear for FtsL0Info {
+impl ::protobuf::Clear for FtsPackedFileInfo {
     fn clear(&mut self) {
         self.id = 0;
         self.meta_offset = 0;
@@ -10986,7 +10986,7 @@ impl ::protobuf::Clear for FtsL0Info {
     }
 }
 
-impl ::protobuf::PbPrint for FtsL0Info {
+impl ::protobuf::PbPrint for FtsPackedFileInfo {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -11002,7 +11002,7 @@ impl ::protobuf::PbPrint for FtsL0Info {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for FtsL0Info {
+impl ::std::fmt::Debug for FtsPackedFileInfo {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -11015,14 +11015,14 @@ impl ::std::fmt::Debug for FtsL0Info {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for FtsL0Info {
+impl ::protobuf::reflect::ProtobufValue for FtsPackedFileInfo {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct FtsL1Info {
+pub struct FtsDedFileInfo {
     // message fields
     pub id: u64,
     pub meta_offset: u32,
@@ -11033,14 +11033,14 @@ pub struct FtsL1Info {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a FtsL1Info {
-    fn default() -> &'a FtsL1Info {
-        <FtsL1Info as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a FtsDedFileInfo {
+    fn default() -> &'a FtsDedFileInfo {
+        <FtsDedFileInfo as ::protobuf::Message>::default_instance()
     }
 }
 
-impl FtsL1Info {
-    pub fn new() -> FtsL1Info {
+impl FtsDedFileInfo {
+    pub fn new() -> FtsDedFileInfo {
         ::std::default::Default::default()
     }
 
@@ -11127,7 +11127,7 @@ impl FtsL1Info {
     }
 }
 
-impl ::protobuf::Message for FtsL1Info {
+impl ::protobuf::Message for FtsDedFileInfo {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -11228,8 +11228,8 @@ impl ::protobuf::Message for FtsL1Info {
         Self::descriptor_static()
     }
 
-    fn new() -> FtsL1Info {
-        FtsL1Info::new()
+    fn new() -> FtsDedFileInfo {
+        FtsDedFileInfo::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -11242,26 +11242,26 @@ impl ::protobuf::Message for FtsL1Info {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "id",
-                    |m: &FtsL1Info| { &m.id },
-                    |m: &mut FtsL1Info| { &mut m.id },
+                    |m: &FtsDedFileInfo| { &m.id },
+                    |m: &mut FtsDedFileInfo| { &mut m.id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "meta_offset",
-                    |m: &FtsL1Info| { &m.meta_offset },
-                    |m: &mut FtsL1Info| { &mut m.meta_offset },
+                    |m: &FtsDedFileInfo| { &m.meta_offset },
+                    |m: &mut FtsDedFileInfo| { &mut m.meta_offset },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "smallest",
-                    |m: &FtsL1Info| { &m.smallest },
-                    |m: &mut FtsL1Info| { &mut m.smallest },
+                    |m: &FtsDedFileInfo| { &m.smallest },
+                    |m: &mut FtsDedFileInfo| { &mut m.smallest },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "biggest",
-                    |m: &FtsL1Info| { &m.biggest },
-                    |m: &mut FtsL1Info| { &mut m.biggest },
+                    |m: &FtsDedFileInfo| { &m.biggest },
+                    |m: &mut FtsDedFileInfo| { &mut m.biggest },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<FtsL1Info>(
-                    "FtsL1Info",
+                ::protobuf::reflect::MessageDescriptor::new::<FtsDedFileInfo>(
+                    "FtsDedFileInfo",
                     fields,
                     file_descriptor_proto()
                 )
@@ -11269,18 +11269,18 @@ impl ::protobuf::Message for FtsL1Info {
         }
     }
 
-    fn default_instance() -> &'static FtsL1Info {
-        static mut instance: ::protobuf::lazy::Lazy<FtsL1Info> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static FtsDedFileInfo {
+        static mut instance: ::protobuf::lazy::Lazy<FtsDedFileInfo> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const FtsL1Info,
+            ptr: 0 as *const FtsDedFileInfo,
         };
         unsafe {
-            instance.get(FtsL1Info::new)
+            instance.get(FtsDedFileInfo::new)
         }
     }
 }
 
-impl ::protobuf::Clear for FtsL1Info {
+impl ::protobuf::Clear for FtsDedFileInfo {
     fn clear(&mut self) {
         self.id = 0;
         self.meta_offset = 0;
@@ -11290,7 +11290,7 @@ impl ::protobuf::Clear for FtsL1Info {
     }
 }
 
-impl ::protobuf::PbPrint for FtsL1Info {
+impl ::protobuf::PbPrint for FtsDedFileInfo {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -11305,7 +11305,7 @@ impl ::protobuf::PbPrint for FtsL1Info {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for FtsL1Info {
+impl ::std::fmt::Debug for FtsDedFileInfo {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -11317,309 +11317,7 @@ impl ::std::fmt::Debug for FtsL1Info {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for FtsL1Info {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
-        ::protobuf::reflect::ProtobufValueRef::Message(self)
-    }
-}
-
-#[derive(PartialEq,Clone,Default)]
-pub struct FtsL2Info {
-    // message fields
-    pub id: u64,
-    pub meta_offset: u32,
-    pub smallest: ::std::vec::Vec<u8>,
-    pub biggest: ::std::vec::Vec<u8>,
-    // special fields
-    pub unknown_fields: ::protobuf::UnknownFields,
-    pub cached_size: ::protobuf::CachedSize,
-}
-
-impl<'a> ::std::default::Default for &'a FtsL2Info {
-    fn default() -> &'a FtsL2Info {
-        <FtsL2Info as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl FtsL2Info {
-    pub fn new() -> FtsL2Info {
-        ::std::default::Default::default()
-    }
-
-    // uint64 id = 1;
-
-
-    pub fn get_id(&self) -> u64 {
-        self.id
-    }
-    pub fn clear_id(&mut self) {
-        self.id = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_id(&mut self, v: u64) {
-        self.id = v;
-    }
-
-    // uint32 meta_offset = 2;
-
-
-    pub fn get_meta_offset(&self) -> u32 {
-        self.meta_offset
-    }
-    pub fn clear_meta_offset(&mut self) {
-        self.meta_offset = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_meta_offset(&mut self, v: u32) {
-        self.meta_offset = v;
-    }
-
-    // bytes smallest = 3;
-
-
-    pub fn get_smallest(&self) -> &[u8] {
-        &self.smallest
-    }
-    pub fn clear_smallest(&mut self) {
-        self.smallest.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_smallest(&mut self, v: ::std::vec::Vec<u8>) {
-        self.smallest = v;
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_smallest(&mut self) -> &mut ::std::vec::Vec<u8> {
-        &mut self.smallest
-    }
-
-    // Take field
-    pub fn take_smallest(&mut self) -> ::std::vec::Vec<u8> {
-        ::std::mem::replace(&mut self.smallest, ::std::vec::Vec::new())
-    }
-
-    // bytes biggest = 4;
-
-
-    pub fn get_biggest(&self) -> &[u8] {
-        &self.biggest
-    }
-    pub fn clear_biggest(&mut self) {
-        self.biggest.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_biggest(&mut self, v: ::std::vec::Vec<u8>) {
-        self.biggest = v;
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_biggest(&mut self) -> &mut ::std::vec::Vec<u8> {
-        &mut self.biggest
-    }
-
-    // Take field
-    pub fn take_biggest(&mut self) -> ::std::vec::Vec<u8> {
-        ::std::mem::replace(&mut self.biggest, ::std::vec::Vec::new())
-    }
-}
-
-impl ::protobuf::Message for FtsL2Info {
-    fn is_initialized(&self) -> bool {
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
-        while !is.eof()? {
-            let (field_number, wire_type) = is.read_tag_unpack()?;
-            match field_number {
-                1 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint64()?;
-                    self.id = tmp;
-                },
-                2 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint32()?;
-                    self.meta_offset = tmp;
-                },
-                3 => {
-                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.smallest)?;
-                },
-                4 => {
-                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.biggest)?;
-                },
-                _ => {
-                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u32 {
-        let mut my_size = 0;
-        if self.id != 0 {
-            my_size += ::protobuf::rt::value_size(1, self.id, ::protobuf::wire_format::WireTypeVarint);
-        }
-        if self.meta_offset != 0 {
-            my_size += ::protobuf::rt::value_size(2, self.meta_offset, ::protobuf::wire_format::WireTypeVarint);
-        }
-        if !self.smallest.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(3, &self.smallest);
-        }
-        if !self.biggest.is_empty() {
-            my_size += ::protobuf::rt::bytes_size(4, &self.biggest);
-        }
-        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
-        self.cached_size.set(my_size);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        if self.id != 0 {
-            os.write_uint64(1, self.id)?;
-        }
-        if self.meta_offset != 0 {
-            os.write_uint32(2, self.meta_offset)?;
-        }
-        if !self.smallest.is_empty() {
-            os.write_bytes(3, &self.smallest)?;
-        }
-        if !self.biggest.is_empty() {
-            os.write_bytes(4, &self.biggest)?;
-        }
-        os.write_unknown_fields(self.get_unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn get_cached_size(&self) -> u32 {
-        self.cached_size.get()
-    }
-
-    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
-        &self.unknown_fields
-    }
-
-    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
-        &mut self.unknown_fields
-    }
-
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
-    }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
-    }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
-        self
-    }
-
-    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
-        Self::descriptor_static()
-    }
-
-    fn new() -> FtsL2Info {
-        FtsL2Info::new()
-    }
-
-    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
-        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
-            lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
-        };
-        unsafe {
-            descriptor.get(|| {
-                let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "id",
-                    |m: &FtsL2Info| { &m.id },
-                    |m: &mut FtsL2Info| { &mut m.id },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
-                    "meta_offset",
-                    |m: &FtsL2Info| { &m.meta_offset },
-                    |m: &mut FtsL2Info| { &mut m.meta_offset },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
-                    "smallest",
-                    |m: &FtsL2Info| { &m.smallest },
-                    |m: &mut FtsL2Info| { &mut m.smallest },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
-                    "biggest",
-                    |m: &FtsL2Info| { &m.biggest },
-                    |m: &mut FtsL2Info| { &mut m.biggest },
-                ));
-                ::protobuf::reflect::MessageDescriptor::new::<FtsL2Info>(
-                    "FtsL2Info",
-                    fields,
-                    file_descriptor_proto()
-                )
-            })
-        }
-    }
-
-    fn default_instance() -> &'static FtsL2Info {
-        static mut instance: ::protobuf::lazy::Lazy<FtsL2Info> = ::protobuf::lazy::Lazy {
-            lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const FtsL2Info,
-        };
-        unsafe {
-            instance.get(FtsL2Info::new)
-        }
-    }
-}
-
-impl ::protobuf::Clear for FtsL2Info {
-    fn clear(&mut self) {
-        self.id = 0;
-        self.meta_offset = 0;
-        self.smallest.clear();
-        self.biggest.clear();
-        self.unknown_fields.clear();
-    }
-}
-
-impl ::protobuf::PbPrint for FtsL2Info {
-    #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
-        ::protobuf::push_message_start(name, buf);
-        let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.id, "id", buf);
-        ::protobuf::PbPrint::fmt(&self.meta_offset, "meta_offset", buf);
-        ::protobuf::PbPrint::fmt(&self.smallest, "smallest", buf);
-        ::protobuf::PbPrint::fmt(&self.biggest, "biggest", buf);
-        if old_len < buf.len() {
-          buf.push(' ');
-        }
-        buf.push('}');
-    }
-}
-impl ::std::fmt::Debug for FtsL2Info {
-    #[allow(unused_variables)]
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
-        ::protobuf::PbPrint::fmt(&self.id, "id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.meta_offset, "meta_offset", &mut s);
-        ::protobuf::PbPrint::fmt(&self.smallest, "smallest", &mut s);
-        ::protobuf::PbPrint::fmt(&self.biggest, "biggest", &mut s);
-        write!(f, "{}", s)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for FtsL2Info {
+impl ::protobuf::reflect::ProtobufValue for FtsDedFileInfo {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -11630,12 +11328,13 @@ pub struct FtsUpdate {
     // message fields
     pub set_snap_version: u64,
     pub add_tracked_indexes: ::protobuf::RepeatedField<super::fts::TableIndexId>,
-    pub l0_add_files: ::protobuf::RepeatedField<FtsL0Info>,
+    pub l0_add_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
     pub l0_remove_files: ::std::vec::Vec<u64>,
-    pub l1_add_files: ::protobuf::RepeatedField<FtsL1Info>,
+    pub l1_add_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
     pub l1_remove_files: ::std::vec::Vec<u64>,
-    pub l2_add_files: ::protobuf::RepeatedField<FtsL2Info>,
+    pub l2_add_files: ::protobuf::RepeatedField<FtsDedFileInfo>,
     pub l2_remove_files: ::std::vec::Vec<u64>,
+    pub clear_all: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -11692,10 +11391,10 @@ impl FtsUpdate {
         ::std::mem::replace(&mut self.add_tracked_indexes, ::protobuf::RepeatedField::new())
     }
 
-    // repeated .enginepb.FtsL0Info l0_add_files = 3;
+    // repeated .enginepb.FtsPackedFileInfo l0_add_files = 3;
 
 
-    pub fn get_l0_add_files(&self) -> &[FtsL0Info] {
+    pub fn get_l0_add_files(&self) -> &[FtsPackedFileInfo] {
         &self.l0_add_files
     }
     pub fn clear_l0_add_files(&mut self) {
@@ -11703,17 +11402,17 @@ impl FtsUpdate {
     }
 
     // Param is passed by value, moved
-    pub fn set_l0_add_files(&mut self, v: ::protobuf::RepeatedField<FtsL0Info>) {
+    pub fn set_l0_add_files(&mut self, v: ::protobuf::RepeatedField<FtsPackedFileInfo>) {
         self.l0_add_files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_l0_add_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsL0Info> {
+    pub fn mut_l0_add_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsPackedFileInfo> {
         &mut self.l0_add_files
     }
 
     // Take field
-    pub fn take_l0_add_files(&mut self) -> ::protobuf::RepeatedField<FtsL0Info> {
+    pub fn take_l0_add_files(&mut self) -> ::protobuf::RepeatedField<FtsPackedFileInfo> {
         ::std::mem::replace(&mut self.l0_add_files, ::protobuf::RepeatedField::new())
     }
 
@@ -11742,10 +11441,10 @@ impl FtsUpdate {
         ::std::mem::replace(&mut self.l0_remove_files, ::std::vec::Vec::new())
     }
 
-    // repeated .enginepb.FtsL1Info l1_add_files = 5;
+    // repeated .enginepb.FtsPackedFileInfo l1_add_files = 5;
 
 
-    pub fn get_l1_add_files(&self) -> &[FtsL1Info] {
+    pub fn get_l1_add_files(&self) -> &[FtsPackedFileInfo] {
         &self.l1_add_files
     }
     pub fn clear_l1_add_files(&mut self) {
@@ -11753,17 +11452,17 @@ impl FtsUpdate {
     }
 
     // Param is passed by value, moved
-    pub fn set_l1_add_files(&mut self, v: ::protobuf::RepeatedField<FtsL1Info>) {
+    pub fn set_l1_add_files(&mut self, v: ::protobuf::RepeatedField<FtsPackedFileInfo>) {
         self.l1_add_files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_l1_add_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsL1Info> {
+    pub fn mut_l1_add_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsPackedFileInfo> {
         &mut self.l1_add_files
     }
 
     // Take field
-    pub fn take_l1_add_files(&mut self) -> ::protobuf::RepeatedField<FtsL1Info> {
+    pub fn take_l1_add_files(&mut self) -> ::protobuf::RepeatedField<FtsPackedFileInfo> {
         ::std::mem::replace(&mut self.l1_add_files, ::protobuf::RepeatedField::new())
     }
 
@@ -11792,10 +11491,10 @@ impl FtsUpdate {
         ::std::mem::replace(&mut self.l1_remove_files, ::std::vec::Vec::new())
     }
 
-    // repeated .enginepb.FtsL2Info l2_add_files = 7;
+    // repeated .enginepb.FtsDedFileInfo l2_add_files = 7;
 
 
-    pub fn get_l2_add_files(&self) -> &[FtsL2Info] {
+    pub fn get_l2_add_files(&self) -> &[FtsDedFileInfo] {
         &self.l2_add_files
     }
     pub fn clear_l2_add_files(&mut self) {
@@ -11803,17 +11502,17 @@ impl FtsUpdate {
     }
 
     // Param is passed by value, moved
-    pub fn set_l2_add_files(&mut self, v: ::protobuf::RepeatedField<FtsL2Info>) {
+    pub fn set_l2_add_files(&mut self, v: ::protobuf::RepeatedField<FtsDedFileInfo>) {
         self.l2_add_files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_l2_add_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsL2Info> {
+    pub fn mut_l2_add_files(&mut self) -> &mut ::protobuf::RepeatedField<FtsDedFileInfo> {
         &mut self.l2_add_files
     }
 
     // Take field
-    pub fn take_l2_add_files(&mut self) -> ::protobuf::RepeatedField<FtsL2Info> {
+    pub fn take_l2_add_files(&mut self) -> ::protobuf::RepeatedField<FtsDedFileInfo> {
         ::std::mem::replace(&mut self.l2_add_files, ::protobuf::RepeatedField::new())
     }
 
@@ -11840,6 +11539,21 @@ impl FtsUpdate {
     // Take field
     pub fn take_l2_remove_files(&mut self) -> ::std::vec::Vec<u64> {
         ::std::mem::replace(&mut self.l2_remove_files, ::std::vec::Vec::new())
+    }
+
+    // bool clear_all = 9;
+
+
+    pub fn get_clear_all(&self) -> bool {
+        self.clear_all
+    }
+    pub fn clear_clear_all(&mut self) {
+        self.clear_all = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_clear_all(&mut self, v: bool) {
+        self.clear_all = v;
     }
 }
 
@@ -11900,6 +11614,13 @@ impl ::protobuf::Message for FtsUpdate {
                 8 => {
                     ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.l2_remove_files)?;
                 },
+                9 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.clear_all = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -11940,6 +11661,9 @@ impl ::protobuf::Message for FtsUpdate {
         for value in &self.l2_remove_files {
             my_size += ::protobuf::rt::value_size(8, *value, ::protobuf::wire_format::WireTypeVarint);
         };
+        if self.clear_all != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -11978,6 +11702,9 @@ impl ::protobuf::Message for FtsUpdate {
         for v in &self.l2_remove_files {
             os.write_uint64(8, *v)?;
         };
+        if self.clear_all != false {
+            os.write_bool(9, self.clear_all)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -12030,7 +11757,7 @@ impl ::protobuf::Message for FtsUpdate {
                     |m: &FtsUpdate| { &m.add_tracked_indexes },
                     |m: &mut FtsUpdate| { &mut m.add_tracked_indexes },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsL0Info>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsPackedFileInfo>>(
                     "l0_add_files",
                     |m: &FtsUpdate| { &m.l0_add_files },
                     |m: &mut FtsUpdate| { &mut m.l0_add_files },
@@ -12040,7 +11767,7 @@ impl ::protobuf::Message for FtsUpdate {
                     |m: &FtsUpdate| { &m.l0_remove_files },
                     |m: &mut FtsUpdate| { &mut m.l0_remove_files },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsL1Info>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsPackedFileInfo>>(
                     "l1_add_files",
                     |m: &FtsUpdate| { &m.l1_add_files },
                     |m: &mut FtsUpdate| { &mut m.l1_add_files },
@@ -12050,7 +11777,7 @@ impl ::protobuf::Message for FtsUpdate {
                     |m: &FtsUpdate| { &m.l1_remove_files },
                     |m: &mut FtsUpdate| { &mut m.l1_remove_files },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsL2Info>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsDedFileInfo>>(
                     "l2_add_files",
                     |m: &FtsUpdate| { &m.l2_add_files },
                     |m: &mut FtsUpdate| { &mut m.l2_add_files },
@@ -12059,6 +11786,11 @@ impl ::protobuf::Message for FtsUpdate {
                     "l2_remove_files",
                     |m: &FtsUpdate| { &m.l2_remove_files },
                     |m: &mut FtsUpdate| { &mut m.l2_remove_files },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "clear_all",
+                    |m: &FtsUpdate| { &m.clear_all },
+                    |m: &mut FtsUpdate| { &mut m.clear_all },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<FtsUpdate>(
                     "FtsUpdate",
@@ -12090,6 +11822,7 @@ impl ::protobuf::Clear for FtsUpdate {
         self.l1_remove_files.clear();
         self.l2_add_files.clear();
         self.l2_remove_files.clear();
+        self.clear_all = false;
         self.unknown_fields.clear();
     }
 }
@@ -12107,6 +11840,7 @@ impl ::protobuf::PbPrint for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l1_remove_files, "l1_remove_files", buf);
         ::protobuf::PbPrint::fmt(&self.l2_add_files, "l2_add_files", buf);
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", buf);
+        ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -12125,6 +11859,7 @@ impl ::std::fmt::Debug for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l1_remove_files, "l1_remove_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.l2_add_files, "l2_add_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", &mut s);
+        ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -12367,7 +12102,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     enginepb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.engine\
     pb.PropertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\
     \x06max_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\
-    \x0b2\x12.enginepb.L0CreateB\0:\0\"\x89\x06\n\x08Snapshot\x12\x15\n\x0bo\
+    \x0b2\x12.enginepb.L0CreateB\0:\0\"\x9e\x06\n\x08Snapshot\x12\x15\n\x0bo\
     uter_start\x18\x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\
     \x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.Properties\
     B\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12\
@@ -12382,86 +12117,85 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     (\x0b2\x15.enginepb.VectorIndexB\0\x12\x1c\n\x12columnar_table_ids\x18\
     \x11\x20\x03(\x03B\0\x12\"\n\x18columnar_l2_snap_version\x18\x12\x20\x01\
     (\x04B\0\x12-\n\x0bfts_indexes\x18(\x20\x03(\x0b2\x16.enginepb.TableInde\
-    xIdB\0\x12\x1d\n\x13fts_l0_snap_version\x18)\x20\x01(\x04B\0\x12+\n\x0cf\
-    ts_l0_files\x18-\x20\x03(\x0b2\x13.enginepb.FtsL0InfoB\0\x12+\n\x0cfts_l\
-    1_files\x18.\x20\x03(\x0b2\x13.enginepb.FtsL1InfoB\0\x12+\n\x0cfts_l2_fi\
-    les\x18/\x20\x03(\x0b2\x13.enginepb.FtsL2InfoB\0:\0\"Q\n\x08L0Create\x12\
-    \x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\
-    \x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x0e\n\x04s\
-    ize\x18\x04\x20\x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\
-    \x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\
-    \x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x04\x20\
-    \x01(\rB\0:\0\"z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\
-    \0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\
-    \x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\x07\
-    biggest\x18\x05\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x07\x20\x01\
-    (\rB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\
-    \x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\
-    \x01(\x05B\0:\0\"o\n\x0eColumnarCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\
-    \x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\
-    \x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\
-    \x12\x15\n\x0bmeta_offset\x18\x05\x20\x01(\rB\0:\0\"1\n\x0eColumnarDelet\
-    e\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\
-    \x01(\rB\0:\0\"D\n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.\
-    enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\
-    \xd2\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.en\
-    ginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.engi\
-    nepb.TableCreateB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginep\
-    b.PropertiesB\0\x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb\
-    .BlobCreateB\0\x12\x10\n\x06max_ts\x18\x05\x20\x01(\x04B\0:\0\"C\n\nProp\
-    erties\x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\
-    \x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\
-    \xef\x01\n\x0bTableChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\
-    \x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b\
-    2\x15.enginepb.TableCreateB\0\x12\x16\n\x0cfile_ids_map\x18\x03\x20\x03(\
-    \x04B\0\x123\n\x0fcolumnarDeletes\x18\x04\x20\x03(\x0b2\x18.enginepb.Col\
-    umnarDeleteB\0\x123\n\x0fcolumnarCreates\x18\x05\x20\x03(\x0b2\x18.engin\
-    epb.ColumnarCreateB\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\
-    \x01\x20\x03(\x0b2\x14.enginepb.TxnFileRefB\0:\0\"\xc9\x01\n\nTxnFileRef\
-    \x12\x12\n\x08start_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\
-    \x02\x20\x03(\x04B\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\
-    \x13\n\tuser_meta\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\
-    \x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0\
-    \x12\x1b\n\x11inner_lower_bound\x18\x07\x20\x01(\x0cB\0\x12\x1b\n\x11inn\
-    er_upper_bound\x18\x08\x20\x01(\x0cB\0:\0\"\x96\x02\n\x06Schema\x12\x12\
-    \n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x11\n\x07columns\x18\x02\x20\
-    \x03(\x0cB\0\x12\x14\n\npk_col_ids\x18\x03\x20\x03(\x03B\0\x122\n\x0evec\
-    tor_indexes\x18\x04\x20\x03(\x0b2\x18.enginepb.VectorIndexDefB\0\x126\n\
-    \x10fulltext_indexes\x18\n\x20\x03(\x0b2\x1a.enginepb.FullTextIndexDefB\
-    \0\x12\x0e\n\x04keys\x18\x05\x20\x03(\tB\0\x12\x10\n\x06values\x18\x06\
-    \x20\x03(\x0cB\0\x12)\n\npartitions\x18\x07\x20\x03(\x0b2\x13.enginepb.P\
-    artitionB\0\x12\x14\n\nmax_col_id\x18\x08\x20\x01(\x03B\0:\0\"=\n\tParti\
-    tion\x12\x0c\n\x02id\x18\x01\x20\x01(\x03B\0\x12\x0e\n\x04keys\x18\x02\
-    \x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\x8d\x01\
-    \n\x0bVectorIndex\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\
-    \n\x08index_id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x03\x20\
-    \x01(\x03B\0\x12*\n\x05files\x18\x04\x20\x03(\x0b2\x19.enginepb.VectorIn\
-    dexFileB\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\0:\0\"w\n\x0f\
-    VectorIndexFile\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x16\n\x0csna\
-    p_version\x18\x02\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\
-    \x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_o\
-    ffset\x18\x06\x20\x01(\rB\0:\0\"z\n\x0eVectorIndexDef\x12\x12\n\x08index\
-    _id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\
-    \x12\x14\n\nindex_kind\x18\x03\x20\x01(\tB\0\x12\x13\n\tspec_keys\x18\
-    \x04\x20\x03(\tB\0\x12\x15\n\x0bspec_values\x18\x05\x20\x03(\x0cB\0:\0\"\
-    q\n\tFtsL0Info\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bmeta\
-    _offset\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0c\
-    B\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x16\n\x0csnap_versi\
-    on\x18\x05\x20\x01(\x04B\0:\0\"Y\n\tFtsL1Info\x12\x0c\n\x02id\x18\x01\
-    \x20\x01(\x04B\0\x12\x15\n\x0bmeta_offset\x18\x02\x20\x01(\rB\0\x12\x12\
-    \n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\
-    \x01(\x0cB\0:\0\"Y\n\tFtsL2Info\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\
-    \x12\x15\n\x0bmeta_offset\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\
-    \x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0:\0\
-    \"\xb8\x02\n\tFtsUpdate\x12\x1a\n\x10set_snap_version\x18\x01\x20\x01(\
-    \x04B\0\x125\n\x13add_tracked_indexes\x18\x02\x20\x03(\x0b2\x16.enginepb\
-    .TableIndexIdB\0\x12+\n\x0cl0_add_files\x18\x03\x20\x03(\x0b2\x13.engine\
-    pb.FtsL0InfoB\0\x12\x19\n\x0fl0_remove_files\x18\x04\x20\x03(\x04B\0\x12\
-    +\n\x0cl1_add_files\x18\x05\x20\x03(\x0b2\x13.enginepb.FtsL1InfoB\0\x12\
-    \x19\n\x0fl1_remove_files\x18\x06\x20\x03(\x04B\0\x12+\n\x0cl2_add_files\
-    \x18\x07\x20\x03(\x0b2\x13.enginepb.FtsL2InfoB\0\x12\x19\n\x0fl2_remove_\
-    files\x18\x08\x20\x03(\x04B\0:\0\",\n\rClearColumnar\x12\x19\n\x0frestor\
-    e_version\x18\x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    xIdB\0\x12\x1d\n\x13fts_l0_snap_version\x18)\x20\x01(\x04B\0\x123\n\x0cf\
+    ts_l0_files\x18-\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x123\n\
+    \x0cfts_l1_files\x18.\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\
+    \x120\n\x0cfts_l2_files\x18/\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\
+    \0:\0\"Q\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\
+    \x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\
+    \x01(\x0cB\0\x12\x0e\n\x04size\x18\x04\x20\x01(\rB\0:\0\"Z\n\nBlobCreate\
+    \x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\
+    \x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x15\n\
+    \x0bmeta_offset\x18\x04\x20\x01(\rB\0:\0\"z\n\x0bTableCreate\x12\x0c\n\
+    \x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\
+    \x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\
+    \x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0\x12\x15\n\
+    \x0bmeta_offset\x18\x07\x20\x01(\rB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\
+    \x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\
+    \x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"o\n\x0eColumnarCreate\x12\
+    \x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\
+    \rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\
+    \x18\x04\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x05\x20\x01(\rB\0:\
+    \0\"1\n\x0eColumnarDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\
+    \x0f\n\x05level\x18\x02\x20\x01(\rB\0:\0\"D\n\x05Split\x12)\n\tnewShards\
+    \x18\x01\x20\x03(\x0b2\x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\
+    \x03\x20\x03(\x0cB\0:\0\"\xd2\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\
+    \x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\
+    \x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\n\nproperties\x18\
+    \x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\
+    \x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\
+    \x05\x20\x01(\x04B\0:\0\"C\n\nProperties\x12\x11\n\x07shardID\x18\x01\
+    \x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06va\
+    lues\x18\x03\x20\x03(\x0cB\0:\0\"\xef\x01\n\x0bTableChange\x12-\n\x0ctab\
+    leDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0cta\
+    bleCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x16\n\
+    \x0cfile_ids_map\x18\x03\x20\x03(\x04B\0\x123\n\x0fcolumnarDeletes\x18\
+    \x04\x20\x03(\x0b2\x18.enginepb.ColumnarDeleteB\0\x123\n\x0fcolumnarCrea\
+    tes\x18\x05\x20\x03(\x0b2\x18.enginepb.ColumnarCreateB\0:\0\">\n\x0bTxnF\
+    ileRefs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\x14.enginepb.TxnFile\
+    RefB\0:\0\"\xc9\x01\n\nTxnFileRef\x12\x12\n\x08start_ts\x18\x01\x20\x01(\
+    \x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\0\x12\x11\n\x07versio\
+    n\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\x04\x20\x01(\x0cB\0\
+    \x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshard_v\
+    er\x18\x06\x20\x01(\x04B\0\x12\x1b\n\x11inner_lower_bound\x18\x07\x20\
+    \x01(\x0cB\0\x12\x1b\n\x11inner_upper_bound\x18\x08\x20\x01(\x0cB\0:\0\"\
+    \x96\x02\n\x06Schema\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\
+    \x11\n\x07columns\x18\x02\x20\x03(\x0cB\0\x12\x14\n\npk_col_ids\x18\x03\
+    \x20\x03(\x03B\0\x122\n\x0evector_indexes\x18\x04\x20\x03(\x0b2\x18.engi\
+    nepb.VectorIndexDefB\0\x126\n\x10fulltext_indexes\x18\n\x20\x03(\x0b2\
+    \x1a.enginepb.FullTextIndexDefB\0\x12\x0e\n\x04keys\x18\x05\x20\x03(\tB\
+    \0\x12\x10\n\x06values\x18\x06\x20\x03(\x0cB\0\x12)\n\npartitions\x18\
+    \x07\x20\x03(\x0b2\x13.enginepb.PartitionB\0\x12\x14\n\nmax_col_id\x18\
+    \x08\x20\x01(\x03B\0:\0\"=\n\tPartition\x12\x0c\n\x02id\x18\x01\x20\x01(\
+    \x03B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\
+    \x03\x20\x03(\x0cB\0:\0\"\x8d\x01\n\x0bVectorIndex\x12\x12\n\x08table_id\
+    \x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\
+    \x12\x10\n\x06col_id\x18\x03\x20\x01(\x03B\0\x12*\n\x05files\x18\x04\x20\
+    \x03(\x0b2\x19.enginepb.VectorIndexFileB\0\x12\x16\n\x0csnap_version\x18\
+    \x05\x20\x01(\x04B\0:\0\"w\n\x0fVectorIndexFile\x12\x0c\n\x02id\x18\x01\
+    \x20\x01(\x04B\0\x12\x16\n\x0csnap_version\x18\x02\x20\x01(\x04B\0\x12\
+    \x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\
+    \x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x06\x20\x01(\rB\0:\0\"z\n\
+    \x0eVectorIndexDef\x12\x12\n\x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\
+    \n\x06col_id\x18\x02\x20\x01(\x03B\0\x12\x14\n\nindex_kind\x18\x03\x20\
+    \x01(\tB\0\x12\x13\n\tspec_keys\x18\x04\x20\x03(\tB\0\x12\x15\n\x0bspec_\
+    values\x18\x05\x20\x03(\x0cB\0:\0\"y\n\x11FtsPackedFileInfo\x12\x0c\n\
+    \x02id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bmeta_offset\x18\x02\x20\x01(\
+    \rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\
+    \x18\x04\x20\x01(\x0cB\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\
+    \0:\0\"^\n\x0eFtsDedFileInfo\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\
+    \x15\n\x0bmeta_offset\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\
+    \x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0:\0\"\
+    \xe2\x02\n\tFtsUpdate\x12\x1a\n\x10set_snap_version\x18\x01\x20\x01(\x04\
+    B\0\x125\n\x13add_tracked_indexes\x18\x02\x20\x03(\x0b2\x16.enginepb.Tab\
+    leIndexIdB\0\x123\n\x0cl0_add_files\x18\x03\x20\x03(\x0b2\x1b.enginepb.F\
+    tsPackedFileInfoB\0\x12\x19\n\x0fl0_remove_files\x18\x04\x20\x03(\x04B\0\
+    \x123\n\x0cl1_add_files\x18\x05\x20\x03(\x0b2\x1b.enginepb.FtsPackedFile\
+    InfoB\0\x12\x19\n\x0fl1_remove_files\x18\x06\x20\x03(\x04B\0\x120\n\x0cl\
+    2_add_files\x18\x07\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\0\x12\x19\
+    \n\x0fl2_remove_files\x18\x08\x20\x03(\x04B\0\x12\x13\n\tclear_all\x18\t\
+    \x20\x01(\x08B\0:\0\",\n\rClearColumnar\x12\x19\n\x0frestore_version\x18\
+    \x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

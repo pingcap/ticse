@@ -8,7 +8,7 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
 use hexhex::hex;
-use kvenginepb::fts as ftspb;
+use kvenginepb::{fts as ftspb, FtsPackedFileInfo};
 use protobuf::Message;
 use xorf::{BinaryFuse8, Filter};
 
@@ -17,8 +17,8 @@ use crate::{
     codecutil::{next_aligned_offset, BytesExt},
     table::{
         file::{File, FileMmapGuard, TtlCache},
-        fts::dedicated_file::BytesDirRO,
-        ChecksumType,
+        fts::{dedicated_file::BytesDirRO, CacheKeyRef, FtsCache},
+        BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
 
@@ -196,25 +196,34 @@ impl PackedFileFooter {
 /// - Property block:  Some additional properties (in Protobuf)
 /// - Footer:          Metadata
 #[derive(Clone)]
-pub struct PackedFile<Info>(Arc<PackedFileCore<Info>>);
+pub struct PackedFile(Arc<PackedFileCore>);
 
 /// Core implementation of PackedFile
-struct PackedFileCore<Info> {
+struct PackedFileCore {
     file: Arc<dyn File>,
+    cache: FtsCache,
 
     index_block: TtlCache<ftspb::PackedFileIndexBlock>,
     lp_filter: TtlCache<BinaryFuse8>,
     props: ftspb::PackedFilePropBlock,
     footer: PackedFileFooter,
     data_block_checked: RwLock<Vec<bool>>,
-
-    additional_info: Info,
 }
 
-impl PackedFile<()> {
+impl PackedFile {
     /// Create a new PackedFile from a file handle.
-    pub fn new(file: Arc<dyn File>) -> Result<PackedFile<()>> {
-        PackedFile::<()>::new_with_info(file, ())
+    pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<PackedFile> {
+        let footer = PackedFile::load_footer(file.as_ref())?;
+        let props = PackedFile::load_props(file.as_ref(), &footer)?;
+        Ok(Self(Arc::new(PackedFileCore {
+            file,
+            cache,
+            index_block: TtlCache::default(),
+            lp_filter: TtlCache::default(),
+            props,
+            footer,
+            data_block_checked: RwLock::new(vec![]),
+        })))
     }
 
     /// Calculate segment offsets for an FTS packed file based on data blocks.
@@ -350,38 +359,26 @@ impl PackedFile<()> {
     }
 }
 
-impl<Info: Debug> Debug for PackedFile<Info> {
+impl BoundedDataSet for PackedFile {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.props().get_smallest_key()),
+            InnerKey::from_inner_buf(self.props().get_biggest_key()),
+            true,
+        )
+    }
+}
+
+impl Debug for PackedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackedFile")
             .field("file_id", &self.0.file.id())
             .field("props", &self.0.props)
-            .field("info", &self.0.additional_info)
             .finish()
     }
 }
 
-impl<Info> PackedFile<Info> {
-    pub fn new_with_info(file: Arc<dyn File>, additional_info: Info) -> Result<PackedFile<Info>> {
-        let footer = PackedFile::load_footer(file.as_ref())?;
-        let props = PackedFile::load_props(file.as_ref(), &footer)?;
-        Ok(Self(Arc::new(PackedFileCore::<_> {
-            file,
-            index_block: TtlCache::default(),
-            lp_filter: TtlCache::default(),
-            props,
-            footer,
-            data_block_checked: RwLock::new(vec![]),
-
-            additional_info,
-        })))
-    }
-
-    /// Get the additional info stored with this PackedFile
-    #[inline]
-    pub fn info(&self) -> &Info {
-        &self.0.additional_info
-    }
-
+impl PackedFile {
     /// Get the file ID of the underlying file
     #[inline]
     pub fn id(&self) -> u64 {
@@ -420,6 +417,35 @@ impl<Info> PackedFile<Info> {
         &self.0.props
     }
 
+    /// Builds a protobuf info message for a packed file based on the provided
+    /// metadata.
+    pub fn info(
+        file_id: u64,
+        meta_offset: u32,
+        mut props: ftspb::PackedFilePropBlock,
+    ) -> FtsPackedFileInfo {
+        kvenginepb::FtsPackedFileInfo {
+            id: file_id,
+            meta_offset,
+            smallest: props.take_smallest_key(),
+            biggest: props.take_biggest_key(),
+            snap_version: props.get_snap_version(),
+
+            // We use explicit fields to avoid missing new fields in the future.
+            unknown_fields: Default::default(),
+            cached_size: Default::default(),
+        }
+    }
+
+    /// Builds a protobuf info message describing this packed file.
+    pub fn build_info(&self) -> FtsPackedFileInfo {
+        Self::info(
+            self.id(),
+            self.0.footer.metadata_offset() as u32,
+            self.0.props.clone(),
+        )
+    }
+
     /// Return the number of data blocks.
     #[inline]
     pub fn n_data_blocks(&self) -> Result<usize> {
@@ -434,24 +460,41 @@ impl<Info> PackedFile<Info> {
         self.props().table_ids.binary_search(&table_id).is_ok()
     }
 
-    /// Loads a data block at the given index, with checksum verification.
+    /// Gets a data block at the given index (with caching).
+    async fn cached_data_block_at(
+        &self,
+        data_block_idx: usize,
+    ) -> Result<Arc<PackedFileDataBlockAccessor>> {
+        self.0
+            .cache
+            .get_async(
+                CacheKeyRef::PackedDBlock {
+                    file_id: self.id(),
+                    block_idx: data_block_idx as u64,
+                },
+                async { self.load_data_block_at(data_block_idx).await },
+            )
+            .await
+    }
+
+    /// Loads a data block with checksum verification.
     /// The loaded block is mmap'd and checksummed on first access.
     async fn load_data_block_at(
         &self,
         data_block_idx: usize,
-        index_block: &ftspb::PackedFileIndexBlock,
-    ) -> Result<PackedFileDataBlockAccessor> {
-        let data_block_offset = index_block.data_block_offsets[data_block_idx];
-        let data_block_len = index_block.data_block_offsets[data_block_idx + 1] - data_block_offset;
+    ) -> Result<Arc<PackedFileDataBlockAccessor>> {
+        let index_block = self.get_index_block()?;
 
-        // TODO: Avoid repeat mmap when segment is already mapped.
-        let (data, guard) = self
-            .0
-            .file
-            .mmap_range(data_block_offset as u64, data_block_len as usize)
-            .await?;
+        let offset = index_block.data_block_offsets[data_block_idx];
+        let len = index_block.data_block_offsets[data_block_idx + 1] - offset;
+        let (data, guard) = self.0.file.mmap_range(offset as u64, len as usize).await?;
 
-        let data_block = PackedFileDataBlockAccessor::new(data, guard)?;
+        let data_block = Arc::new(PackedFileDataBlockAccessor::new(
+            self.id(),
+            self.0.cache.clone(),
+            data,
+            guard,
+        )?);
 
         // Verify checksum if not already checked
         let need_checksum = {
@@ -475,7 +518,20 @@ impl<Info> PackedFile<Info> {
 
     /// Get a logical partition for future access.
     /// Note: This function will download the data block if it is not in IA.
-    pub async fn get_logical_partition(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
+    pub async fn cached_get_lp(&self, lp_key: &[u8]) -> Result<Option<Arc<EPackedFileLp>>> {
+        self.0
+            .cache
+            .get_async_opt(
+                CacheKeyRef::PackedLp {
+                    file_id: self.id(),
+                    lp_key,
+                },
+                async { Ok(self.get_lp(lp_key).await?.map(Arc::new)) },
+            )
+            .await
+    }
+
+    async fn get_lp(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
         let lp_filter = self.get_lp_filter()?;
         let key_hash = farmhash::fingerprint64(lp_key);
         if !lp_filter.contains(&key_hash) {
@@ -490,9 +546,7 @@ impl<Info> PackedFile<Info> {
             None => return Ok(None),
         };
 
-        let data_block = self
-            .load_data_block_at(data_block_idx, &index_block)
-            .await?;
+        let data_block = self.cached_data_block_at(data_block_idx).await?;
         data_block.find_lp(lp_key)
     }
 
@@ -529,7 +583,10 @@ impl<Info> PackedFile<Info> {
 /// u32    (Additional) Last Entry End Offset
 /// u32    Entries Count
 /// u32    Checksum (start from 0 byte including paddings)
-struct PackedFileDataBlockAccessor {
+pub(in crate::table::fts) struct PackedFileDataBlockAccessor {
+    file_id: u64,
+    cache: FtsCache,
+
     data_block: Bytes,
     source_guard: FileMmapGuard,
 
@@ -544,13 +601,20 @@ struct PackedFileDataBlockAccessor {
 }
 
 impl PackedFileDataBlockAccessor {
-    fn new(mut data_block: Bytes, source_guard: FileMmapGuard) -> Result<Self> {
+    fn new(
+        file_id: u64,
+        cache: FtsCache,
+        mut data_block: Bytes,
+        source_guard: FileMmapGuard,
+    ) -> Result<Self> {
         let data_block_clone = data_block.clone();
         let checksum = data_block.try_get_last_u32_le()?;
         let n_entries = data_block.try_get_last_u32_le()?;
         let offsets_data = data_block.try_get_last((n_entries + 1) as usize * 4)?;
         let offsets = offsets_data.try_as_slice::<u32>()?;
         Ok(PackedFileDataBlockAccessor {
+            file_id,
+            cache,
             data_block: data_block_clone,
             source_guard,
 
@@ -597,7 +661,12 @@ impl PackedFileDataBlockAccessor {
     #[inline]
     fn lp_at(&self, i: usize) -> Result<EPackedFileLp> {
         let entry_data = self.entry_data_at(i)?;
-        EPackedFileLp::new(entry_data, self.source_guard.clone())
+        EPackedFileLp::new(
+            self.file_id,
+            self.cache.clone(),
+            entry_data,
+            self.source_guard.clone(),
+        )
     }
 
     fn find_lp(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
@@ -666,6 +735,9 @@ impl<Pk: PkType> Clone for PackedFileLp<Pk> {
 }
 
 struct PackedFileLpCore<Pk: PkType> {
+    file_id: u64,
+    cache: FtsCache,
+
     entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
                         * fields' lifetime is valid */
 
@@ -761,10 +833,10 @@ impl EPackedFileLp {
 
     /// Build a Tantivy reader backed by this LP.
     #[inline]
-    pub fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
+    pub fn read_tantivy_index(&self) -> Result<Arc<clara_fts::IndexReader>> {
         match self {
-            EPackedFileLp::Int(f) => f.read_tantivy_index(),
-            EPackedFileLp::Common(f) => f.read_tantivy_index(),
+            EPackedFileLp::Int(f) => f.cached_read_index(),
+            EPackedFileLp::Common(f) => f.cached_read_index(),
         }
     }
 
@@ -779,7 +851,13 @@ impl EPackedFileLp {
 
     /// Creates a new PackedFileEntryDataAccessor from the given entry data.
     /// PackedFileEntryDataAccessor is too large so it is wrapped in a Box.
-    fn new(mut entry_data: Bytes, source_guard: FileMmapGuard) -> Result<EPackedFileLp> {
+    fn new(
+        file_id: u64,
+        cache: FtsCache,
+
+        mut entry_data: Bytes,
+        source_guard: FileMmapGuard,
+    ) -> Result<EPackedFileLp> {
         entry_data.check_aligned::<u64>()?;
 
         let mut current_offset = 0usize;
@@ -886,6 +964,8 @@ impl EPackedFileLp {
                 PackedFileLpCore {
                     entry_data,
                     source_guard,
+                    file_id,
+                    cache,
                     lp_key,
                     props,
                     unsafe_versions: unsafe { crate::util::extend_lifetime(versions) },
@@ -905,6 +985,8 @@ impl EPackedFileLp {
                 PackedFileLpCore {
                     entry_data,
                     source_guard,
+                    file_id,
+                    cache,
                     lp_key,
                     props,
                     unsafe_versions: unsafe { crate::util::extend_lifetime(versions) },
@@ -977,9 +1059,18 @@ impl<Pk: PkType> PackedFileLp<Pk> {
 
     /// Build a Tantivy reader backed by this LP.
     #[inline]
-    pub fn read_tantivy_index(&self) -> Result<clara_fts::IndexReader> {
-        let bytes_dir = self.tantivy_directory();
-        clara_fts::IndexReader::new(bytes_dir)
+    pub fn cached_read_index(&self) -> Result<Arc<clara_fts::IndexReader>> {
+        self.0.cache.get_with(
+            CacheKeyRef::PackedIndex {
+                file_id: self.0.file_id,
+                lp_key: self.lp_key().as_ref(),
+            },
+            || {
+                let bytes_dir = self.tantivy_directory();
+                let reader = Arc::new(clara_fts::IndexReader::new(bytes_dir)?);
+                Ok(reader)
+            },
+        )
     }
 
     fn tantivy_directory(&self) -> BytesDirRO {

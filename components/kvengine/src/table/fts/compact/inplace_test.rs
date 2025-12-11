@@ -144,7 +144,7 @@ async fn test_fts_destroy_range() -> Result<()> {
 // ---------- Helpers ----------
 
 async fn check_packed(
-    file: &PackedFile<()>,
+    file: &PackedFile,
     spec: &InplaceSpec,
     expect: ExpectOutcome<'_>,
 ) -> Result<()> {
@@ -165,7 +165,7 @@ async fn check_packed(
 }
 
 async fn check_dedicated(
-    file: &EDedicatedFile<()>,
+    file: &EDedicatedFile,
     spec: &InplaceSpec,
     expect: ExpectOutcome<'_>,
 ) -> Result<()> {
@@ -197,7 +197,7 @@ async fn build_packed_int_file(
     table_id: i64,
     lp_key_bytes: [u8; 16],
     entries: &[TestIntEntry],
-) -> Result<(crate::ia::manager::tests::IaFileTester, PackedFile<()>)> {
+) -> Result<(crate::ia::manager::tests::IaFileTester, PackedFile)> {
     let mut buffer = Vec::new();
     {
         let mut builder = PackedFileBuilder::new(
@@ -210,7 +210,7 @@ async fn build_packed_int_file(
         }
         let index_dir = index_for_test(&vec!["doc"; entries.len()])?.finalize_as_dir()?;
         builder.finish_lp(&index_dir)?;
-        builder.finish()?;
+        builder.finish(0)?;
     }
     PackedFile::from_buffer(&buffer).await
 }
@@ -219,7 +219,7 @@ async fn build_dedicated_int_file(
     table_id: i64,
     lp_key: &[u8],
     entries: &[TestIntEntry],
-) -> Result<(crate::ia::manager::tests::IaFileTester, EDedicatedFile<()>)> {
+) -> Result<(crate::ia::manager::tests::IaFileTester, EDedicatedFile)> {
     let mut buffer = Vec::new();
     let mut builder: DedicatedFileBuilder<_, IntPk> = DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
@@ -241,7 +241,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     let mut lp_iter = file.lp_iter()?;
     let lp = lp_iter.next_lp().await?.expect("lp expected");
     let lp = lp.as_int_lp()?;
-    assert_eq!(lp.read_tantivy_index()?.n_docs(), expected.len());
+    assert_eq!(lp.cached_read_index()?.n_docs(), expected.len());
     let mut iter = lp.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {
@@ -254,7 +254,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
 async fn assert_dedicated_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     let (_guard, file) = DedicatedFile::from_buffer(data.as_ref()).await?;
     let file = file.as_int()?;
-    assert_eq!(file.read_tantivy_index().await?.n_docs(), expected.len());
+    assert_eq!(file.cached_read_index().await?.n_docs(), expected.len());
     let mut iter = file.pk_iter()?;
     let mut handles = Vec::new();
     while let Some((pk, ..)) = iter.next().await? {

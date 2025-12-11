@@ -75,6 +75,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 1)], // Specify the explicit index_id from fts_index definition
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -85,21 +86,15 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 
     // Test logical partition structure
     assert!(
-        packed_file
-            .get_logical_partition(&lp_key(1, 1))
-            .await?
-            .is_none(),
+        packed_file.cached_get_lp(&lp_key(1, 1)).await?.is_none(),
         "Should not find non-existent table"
     );
 
-    let lp = packed_file.get_logical_partition(&lp_key(30, 1)).await?;
+    let lp = packed_file.cached_get_lp(&lp_key(30, 1)).await?;
     assert!(lp.is_some(), "Should find the correct logical partition");
 
     assert!(
-        packed_file
-            .get_logical_partition(&lp_key(30, 5))
-            .await?
-            .is_none(),
+        packed_file.cached_get_lp(&lp_key(30, 5)).await?.is_none(),
         "Should not find non-existent index"
     );
 
@@ -110,7 +105,7 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
     assert!(lp.props().get_n_pk() > 0, "Should have documents");
 
     // Test Tantivy index reading and searching
-    let reader = lp.read_tantivy_index()?;
+    let reader = lp.cached_read_index()?;
     let mut results = Vec::new();
 
     // Test searching for "abc" - should find documents containing the pattern from
@@ -191,6 +186,7 @@ async fn test_edge_cases() -> Result<()> {
         schema_file: schema_file.clone(),
         index_pairs: &[], // Empty index pairs list
         encryption_key: None,
+        snap_version: 0,
     };
     let file_data_empty = columnar_l0_to_fts_l0(opts_empty).await?;
     assert!(
@@ -204,6 +200,7 @@ async fn test_edge_cases() -> Result<()> {
         schema_file,
         index_pairs: &[(999, 1)], // Non-existent table ID
         encryption_key: None,
+        snap_version: 0,
     };
     let file_data_nonexistent = columnar_l0_to_fts_l0(opts_nonexistent).await?;
     assert!(
@@ -251,6 +248,7 @@ async fn test_multiple_columnar_tables() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id_1, 1), (table_id_2, 2)], // Specify both (table, index) pairs
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -263,8 +261,8 @@ async fn test_multiple_columnar_tables() -> Result<()> {
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     // Test both logical partitions exist
-    let lp_1 = packed_file.get_logical_partition(&lp_key(200, 1)).await?;
-    let lp_2 = packed_file.get_logical_partition(&lp_key(300, 2)).await?;
+    let lp_1 = packed_file.cached_get_lp(&lp_key(200, 1)).await?;
+    let lp_2 = packed_file.cached_get_lp(&lp_key(300, 2)).await?;
 
     assert!(
         lp_1.is_some(),
@@ -277,17 +275,11 @@ async fn test_multiple_columnar_tables() -> Result<()> {
 
     // Test cross-table isolation
     assert!(
-        packed_file
-            .get_logical_partition(&lp_key(200, 2))
-            .await?
-            .is_none(),
+        packed_file.cached_get_lp(&lp_key(200, 2)).await?.is_none(),
         "Should not find table 200 with index 2"
     );
     assert!(
-        packed_file
-            .get_logical_partition(&lp_key(300, 1))
-            .await?
-            .is_none(),
+        packed_file.cached_get_lp(&lp_key(300, 1)).await?.is_none(),
         "Should not find table 300 with index 1"
     );
 
@@ -350,6 +342,7 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 1), (table_id, 3)], // Specify both index IDs for the same table
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -362,8 +355,8 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     // Test both logical partitions exist for the same table but different indexes
-    let lp_index_1 = packed_file.get_logical_partition(&lp_key(400, 1)).await?;
-    let lp_index_3 = packed_file.get_logical_partition(&lp_key(400, 3)).await?;
+    let lp_index_1 = packed_file.cached_get_lp(&lp_key(400, 1)).await?;
+    let lp_index_3 = packed_file.cached_get_lp(&lp_key(400, 3)).await?;
 
     assert!(
         lp_index_1.is_some(),
@@ -376,10 +369,7 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
 
     // Test non-existent index
     assert!(
-        packed_file
-            .get_logical_partition(&lp_key(400, 2))
-            .await?
-            .is_none(),
+        packed_file.cached_get_lp(&lp_key(400, 2)).await?.is_none(),
         "Should not find non-existent index 2"
     );
 
@@ -405,8 +395,8 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
     );
 
     // Test search isolation between indexes
-    let reader_1 = lp_index_1.read_tantivy_index()?;
-    let reader_3 = lp_index_3.read_tantivy_index()?;
+    let reader_1 = lp_index_1.cached_read_index()?;
+    let reader_3 = lp_index_3.cached_read_index()?;
 
     let mut results_1 = Vec::new();
     let mut results_3 = Vec::new();
@@ -457,6 +447,7 @@ async fn test_multiple_columnar_files() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 1)], // Specify the explicit index_id
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -468,7 +459,7 @@ async fn test_multiple_columnar_files() -> Result<()> {
     let (file_bytes, _summary) = file_data.unwrap();
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
-    let lp = packed_file.get_logical_partition(&lp_key(500, 1)).await?;
+    let lp = packed_file.cached_get_lp(&lp_key(500, 1)).await?;
     assert!(lp.is_some(), "Should find logical partition");
 
     // Extract Int variant
@@ -484,7 +475,7 @@ async fn test_multiple_columnar_files() -> Result<()> {
     );
 
     // Test MVCC with different versions
-    let reader = lp.read_tantivy_index()?;
+    let reader = lp.cached_read_index()?;
     let mut results = Vec::new();
 
     let query = make_unscored_query(&PlainFtsQueryInfo {
@@ -620,6 +611,7 @@ async fn test_index_id_filtering() -> Result<()> {
         schema_file,
         index_pairs: &[(table_id, 2)], // Only index_id=2, NOT 1 or 3
         encryption_key: None,
+        snap_version: 0,
     };
 
     let file_data = columnar_l0_to_fts_l0(opts).await?;
@@ -629,9 +621,9 @@ async fn test_index_id_filtering() -> Result<()> {
     let (_t, packed_file) = PackedFile::from_buffer(&file_bytes).await?;
 
     // Verify: ONLY index_id=2 should exist, others should NOT
-    let lp_index_1 = packed_file.get_logical_partition(&lp_key(600, 1)).await?;
-    let lp_index_2 = packed_file.get_logical_partition(&lp_key(600, 2)).await?;
-    let lp_index_3 = packed_file.get_logical_partition(&lp_key(600, 3)).await?;
+    let lp_index_1 = packed_file.cached_get_lp(&lp_key(600, 1)).await?;
+    let lp_index_2 = packed_file.cached_get_lp(&lp_key(600, 2)).await?;
+    let lp_index_3 = packed_file.cached_get_lp(&lp_key(600, 3)).await?;
 
     assert!(
         lp_index_1.is_none(),
@@ -653,7 +645,7 @@ async fn test_index_id_filtering() -> Result<()> {
     assert!(lp_2.props().get_n_pk() > 0, "Index 2 should have documents");
 
     // Verify search works on index 2
-    let reader = lp_2.read_tantivy_index()?;
+    let reader = lp_2.cached_read_index()?;
     let mut results = Vec::new();
 
     let query = make_unscored_query(&PlainFtsQueryInfo {
