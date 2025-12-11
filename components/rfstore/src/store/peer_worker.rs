@@ -85,6 +85,12 @@ impl PeerInbox {
         PeerMsgHandler::new(&mut peer_fsm, ctx).handle_msgs(&mut self.msgs);
         peer_fsm.peer.handle_raft_ready(ctx, None);
         if !ctx.apply_msgs.msgs.is_empty() {
+            // Update the statistics of applied unpersisted logs.
+            let apply_ahead_delta = peer_fsm
+                .peer
+                .last_applying_idx
+                .saturating_sub(peer_fsm.peer.raft_group.raft.r.raft_log.persisted);
+            STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM.observe(apply_ahead_delta as f64);
             let msgs = mem::take(&mut ctx.apply_msgs.msgs);
             maybe_send_apply(
                 &self.peer.apply_task_state,

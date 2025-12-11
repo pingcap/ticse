@@ -2154,6 +2154,9 @@ impl<'a> StoreMsgHandler<'a> {
         // Mark itself as pending_remove
         peer_fsm.peer.pending_remove = true;
 
+        // try to decrease the RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE count.
+        peer_fsm.peer.disable_apply_unpersisted_log(0);
+
         let peer_store = peer_fsm.peer.get_store();
         if let Some(parent_id) = peer_store.parent_id() {
             self.ctx.remove_dependent(parent_id, region_id);
