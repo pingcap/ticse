@@ -89,21 +89,21 @@ struct BackgroundSnapshot {
 enum SnapshotState {
     Idle,
     Preparing,
-    WaitingDependsOnWal(PreparedSnapshot),
+    WaitingWal(PreparedSnapshot),
     Persisting(BackgroundSnapshot),
 }
 
 impl SnapshotState {
     fn get_delayed_to_epoch(&self) -> Option<u32> {
         match self {
-            SnapshotState::WaitingDependsOnWal(prepared) => Some(prepared.get_delayed_to_epoch()),
+            SnapshotState::WaitingWal(prepared) => Some(prepared.get_delayed_to_epoch()),
             _ => None,
         }
     }
 
     fn take_prepared_snapshot(&mut self) -> PreparedSnapshot {
         match mem::replace(self, SnapshotState::Idle) {
-            SnapshotState::WaitingDependsOnWal(prepared) => prepared,
+            SnapshotState::WaitingWal(prepared) => prepared,
             _ => unreachable!(),
         }
     }
@@ -318,6 +318,7 @@ impl ObjectStorageWorker {
                 self.compact_worker_tx
                     .send(CompactTask::PrepareSnapshot)
                     .unwrap();
+                self.snapshot_state = SnapshotState::Preparing;
             }
         }
         loop {
@@ -701,7 +702,7 @@ impl ObjectStorageWorker {
         if prepared_snap.get_delayed_to_epoch() >= uploading_wal_epoch {
             // wait for the delayed wal epoches to finish upload to eliminate the
             // possibility that the delayed wal may fail.
-            self.snapshot_state = SnapshotState::WaitingDependsOnWal(prepared_snap);
+            self.snapshot_state = SnapshotState::WaitingWal(prepared_snap);
             return;
         }
         self.persist_snapshot(prepared_snap);
