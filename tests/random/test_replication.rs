@@ -184,8 +184,8 @@ fn test_random_replication() {
     rep_config.merged_engine.meta_pack = MetaPackConfig {
         enable: true,
         max_pending: 1000,
-        check_compact_threshold: ReadableSize::kb(1),
-        compact_ratio: 1.1,
+        check_compact_threshold: ReadableSize::kb(10),
+        compact_ratio: 2.0,
     };
 
     let mut worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());

@@ -304,38 +304,16 @@ impl SsTableCore {
     ) -> Result<Self> {
         let size = end_off - start_off;
 
-        let (footer, props_data) = if let Some((footer, props_data)) =
-            tiny_meta_opt.and_then(|x| x.get_footer_and_properties().ok())
-        {
-            (footer, props_data)
-        } else {
-            let mut footer = Footer::default();
-            let footer_data = if end_off == file.size() {
-                file.read_footer(FOOTER_SIZE)?
-            } else {
-                if size < FOOTER_SIZE as u64 {
-                    return Err(table::Error::InvalidFileSize);
-                }
-                // It's a L0 sst, and must be sync.
-                file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?
+        let (footer, props_data) =
+            match tiny_meta_opt.and_then(|x| x.get_footer_and_properties().ok()) {
+                Some(x) => x,
+                None => Self::get_footer_and_properties_from_file(
+                    file.as_ref(),
+                    start_off,
+                    end_off,
+                    encryption_key.as_ref(),
+                )?,
             };
-            footer.unmarshal(footer_data.chunk());
-            if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
-                return Err(table::Error::InvalidMagicNumber);
-            }
-            let props_data = file.read_table_meta(
-                start_off + footer.properties_offset as u64,
-                footer.properties_len(size as usize),
-            )?;
-
-            validate_checksum_with_fix(
-                &props_data,
-                &footer,
-                file.as_ref(),
-                encryption_key.as_ref(),
-            )?;
-            (footer, props_data)
-        };
 
         let mut prop_slice = &props_data.chunk()[4..]; // Trim checksum.
         let mut smallest_buf = Bytes::new();
@@ -399,6 +377,38 @@ impl SsTableCore {
             snap_version,
         };
         Ok(core)
+    }
+
+    fn get_footer_and_properties_from_file(
+        file: &dyn File,
+        start_off: u64,
+        end_off: u64,
+        encryption_key: Option<&EncryptionKey>,
+    ) -> Result<(Footer, Bytes)> {
+        let size = end_off - start_off;
+
+        let mut footer = Footer::default();
+        let footer_data = if end_off == file.size() {
+            file.read_footer(FOOTER_SIZE)?
+        } else {
+            if size < FOOTER_SIZE as u64 {
+                return Err(table::Error::InvalidFileSize);
+            }
+            // It's a L0 sst, and must be sync.
+            file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?
+        };
+        footer.unmarshal(footer_data.chunk());
+        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
+            return Err(table::Error::InvalidMagicNumber);
+        }
+        let props_data = file.read_table_meta(
+            start_off + footer.properties_offset as u64,
+            footer.properties_len(size as usize),
+        )?;
+        let prop_slice = props_data.chunk();
+        validate_checksum_with_fix(prop_slice, &footer, file, encryption_key)?;
+
+        Ok((footer, props_data))
     }
 
     // Support max_ts only.

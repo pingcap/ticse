@@ -731,12 +731,13 @@ impl EngineCore {
                 .map_err(Into::into)
                 .and_then(|data| validate_table_meta_off(tag, id, fm, data))
             {
+                let data_len = data.len() as u64;
                 self.write_local_file_with_file_path(id, data, use_direct_io, &meta_file_path)?;
                 table_meta_file = self.open_local_file_with_file_path(
                     id,
                     ia_mgr.get_meta_fd_cache(),
                     meta_file_path,
-                    None,
+                    Some(data_len),
                 );
             };
         }
@@ -819,23 +820,11 @@ impl EngineCore {
         )?;
         drop(permit);
 
+        self.try_pack_table_meta(tag, id, fm.file_type, &table_meta_data);
+
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len);
-
-        if let Some(meta_pack_scheduler) = self.meta_pack_scheduler.as_ref() {
-            match TinyMeta::extract_tiny_meta(id, fm.file_type, &table_meta_data, true) {
-                Ok(typed_tiny_meta) => {
-                    if let Some(tiny_meta) = typed_tiny_meta.tiny_meta() {
-                        meta_pack_scheduler.pack(tiny_meta.clone());
-                    }
-                }
-                Err(err) => {
-                    warn!("{}: save_and_open_ia_file: extract tiny meta failed", tag;
-                        "file" => id, "err" => ?err);
-                }
-            }
-        }
 
         let meta_file = self.open_local_file_with_file_path(
             id,
@@ -1033,6 +1022,30 @@ impl EngineCore {
         }
         let tmp_id = TMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         file_path.with_extension(format!("{tmp_id}.tmp"))
+    }
+
+    fn try_pack_table_meta(
+        &self,
+        tag: ShardTag,
+        file_id: u64,
+        ftype: FileType,
+        table_meta_data: &[u8],
+    ) {
+        let Some(meta_pack_scheduler) = self.meta_pack_scheduler.as_ref() else {
+            return;
+        };
+        match TinyMeta::extract_tiny_meta(file_id, ftype, table_meta_data, true) {
+            Ok(typed_tiny_meta) => {
+                if let Some(tiny_meta) = typed_tiny_meta.into_inner() {
+                    meta_pack_scheduler.try_pack(tiny_meta);
+                }
+            }
+            Err(err) => {
+                warn!("{}: try_pack_table_meta: extract tiny meta failed", tag;
+                    "file" => file_id, "err" => ?err);
+                debug_assert!(false);
+            }
+        }
     }
 }
 

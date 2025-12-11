@@ -518,7 +518,7 @@ pub enum Error {
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
-    #[error("Corrupted meta pack")]
+    #[error("Corrupted meta pack: {0}")]
     CorruptedMetaPack(String),
     #[error("{0}")]
     Other(String),

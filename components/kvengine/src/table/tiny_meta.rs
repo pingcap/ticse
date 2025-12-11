@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    convert::TryFrom,
+    convert::{TryFrom, TryInto},
     fmt, fs,
     fs::{File, OpenOptions},
     io::{BufWriter, Read, Write},
@@ -12,9 +12,12 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes};
 use collections::{HashMap, HashSet};
+use kvenginepb as pb;
 use log_wrappers::Value as LogValue;
+use protobuf::Message;
 use tikv_util::{
     box_try,
+    codec::number::{U32_SIZE, U64_SIZE},
     config::ReadableSize,
     mpsc::{paired_callback, Receiver, Sender},
     time::Instant,
@@ -82,17 +85,17 @@ impl TinyMeta {
         }
     }
 
-    pub fn marshal(&self) -> Vec<u8> {
-        let cap = 8 + 8 + self.data.len(); // file_id + data.len + data
+    pub fn marshal(&self) -> Result<Vec<u8>> {
+        let cap = U64_SIZE + U32_SIZE + self.data.len(); // file_id + data.len + data
         let mut buf = Vec::with_capacity(cap);
         buf.put_u64_le(self.file_id);
-        buf.put_u64_le(self.data.len() as u64);
+        buf.put_u32_le(box_try!(self.data.len().try_into()));
         buf.put_slice(&self.data);
-        buf
+        Ok(buf)
     }
 
     pub fn unmarshal(buf: &mut &[u8]) -> Result<Self> {
-        let expected_len = 8 + 8; // file_id + data.len
+        let expected_len = U64_SIZE + U32_SIZE; // file_id + data.len
         if buf.remaining() < expected_len {
             return Err(Error::CorruptedMetaPack(format!(
                 "length mismatch: {} < {}",
@@ -101,7 +104,7 @@ impl TinyMeta {
             )));
         }
         let file_id = buf.get_u64_le();
-        let data_len = buf.get_u64_le() as usize;
+        let data_len = buf.get_u32_le() as usize;
         if buf.remaining() < data_len {
             return Err(Error::CorruptedMetaPack(format!(
                 "data length mismatch: {} < {}",
@@ -144,10 +147,10 @@ impl TypedTinyMeta {
         }
     }
 
-    pub fn tiny_meta(&self) -> Option<&TinyMeta> {
+    pub fn into_inner(self) -> Option<TinyMeta> {
         match self {
             TypedTinyMeta::None => None,
-            TypedTinyMeta::Sst(sst_meta) => Some(&sst_meta.inner),
+            TypedTinyMeta::Sst(sst_meta) => Some(sst_meta.inner),
         }
     }
 }
@@ -297,51 +300,66 @@ impl SstTinyMeta {
     }
 }
 
-const META_PACK_V1: u8 = 1;
-const META_PACK_HEADER_LEN: usize = 64;
+const META_PACK_V1: u32 = 1;
 
-pub struct MetaPackHeader {
-    pub version: u8,
-    pub reserved: [u8; 63],
+struct MetaPackHeader {
+    // Use protobuf for easy future extension.
+    inner: pb::MetaPackHeader,
 }
 
 impl Default for MetaPackHeader {
     fn default() -> Self {
         MetaPackHeader {
-            version: META_PACK_V1,
-            reserved: [0; 63],
+            inner: pb::MetaPackHeader {
+                version: META_PACK_V1,
+                ..Default::default()
+            },
         }
     }
 }
 
 impl MetaPackHeader {
     fn marshal(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(META_PACK_HEADER_LEN);
-        buf.put_u8(self.version);
-        buf.put_slice(&self.reserved);
+        let header_len = self.inner.compute_size();
+        let cap = U32_SIZE + header_len as usize;
+        let mut buf = Vec::with_capacity(cap);
+        buf.put_u32_le(header_len);
+        self.inner.write_to_vec(&mut buf).unwrap();
+        assert_eq!(buf.len(), cap);
         buf
     }
 
     fn unmarshal(buf: &mut &[u8]) -> Result<Self> {
-        if buf.remaining() < META_PACK_HEADER_LEN {
+        if buf.remaining() < U32_SIZE {
             return Err(Error::CorruptedMetaPack(format!(
                 "header length mismatch: {} < {}",
                 buf.remaining(),
-                META_PACK_HEADER_LEN
+                U32_SIZE
             )));
         }
 
-        let version = buf.get_u8();
-        if version != META_PACK_V1 {
+        let header_len = buf.get_u32_le() as usize;
+        if buf.remaining() < header_len {
+            return Err(Error::CorruptedMetaPack(format!(
+                "header data length mismatch: {} < {}",
+                buf.remaining(),
+                header_len
+            )));
+        }
+
+        let mut pb_header = pb::MetaPackHeader::new();
+        pb_header
+            .merge_from_bytes(&buf[..header_len])
+            .map_err(|e| Error::CorruptedMetaPack(format!("failed to parse header: {}", e)))?;
+        if pb_header.version != META_PACK_V1 {
             return Err(Error::CorruptedMetaPack(format!(
                 "unsupported meta pack version: {}",
-                version
+                pb_header.version
             )));
         }
+        buf.advance(header_len);
 
-        let mut reserved = [0; 63];
-        buf.copy_to_slice(&mut reserved);
-        Ok(MetaPackHeader { version, reserved })
+        Ok(MetaPackHeader { inner: pb_header })
     }
 }
 
@@ -391,7 +409,8 @@ impl ReaderCore {
 
         if let Err(err) = MetaPackHeader::unmarshal(&mut slice) {
             if pack_size != 0 {
-                warn!("TinyMetaReader: unmarshal header error: {:?}", err);
+                warn!("TinyMetaReader: unmarshal header error: {:?}", err;
+                    "pack_size" => pack_size);
                 if writable {
                     f.set_len(0).ctx("meta_reader.truncate")?;
                 }
@@ -513,16 +532,11 @@ pub struct MetaPackScheduler {
 }
 
 impl MetaPackScheduler {
-    pub fn pack(&self, meta: TinyMeta) {
-        if let Err(err) = self.tx.send(MetaPackTask::Pack(meta)) {
+    pub fn try_pack(&self, meta: TinyMeta) {
+        if let Err(err) = self.tx.try_send(MetaPackTask::Pack(meta))
+            && !err.is_disconnected()
+        {
             warn!("MetaPacker pack request dropped: {:?}", err);
-        }
-    }
-
-    pub fn stop(&self) {
-        let (cb, rx) = paired_callback();
-        if self.tx.send(MetaPackTask::Stop(cb)).is_ok() {
-            let _ = rx.recv();
         }
     }
 }
@@ -620,7 +634,7 @@ impl MetasPackWorker {
 
     fn handle_pack(&mut self, meta: TinyMeta) -> KvResult<()> {
         if let Some(writer) = self.writer.as_mut() {
-            let buf = meta.marshal();
+            let buf = box_try!(meta.marshal());
             writer.write_all(&buf).ctx("handle_pack.write")?;
 
             self.written_bytes += buf.len() as u64;
@@ -641,7 +655,7 @@ impl MetasPackWorker {
 
     fn try_compact(&mut self) {
         let exist_files = self.collect_exist_files();
-        if (self.metas_count as f64) / (exist_files.len() as f64) >= self.config.compact_ratio {
+        if (self.metas_count as f64) >= (exist_files.len() as f64) * self.config.compact_ratio {
             if let Err(err) = self.compact(exist_files) {
                 warn!("MetaPacker compact error: {:?}", err);
             }
@@ -685,14 +699,19 @@ impl MetasPackWorker {
 
         for tiny_meta in reader.metas.values() {
             if exist_files.contains(&tiny_meta.file_id) {
-                let buf = tiny_meta.marshal();
-                compact_writer
-                    .get_ref()
-                    .write_all(&buf)
-                    .ctx("compact.write")?;
+                match tiny_meta.marshal() {
+                    Ok(data) => {
+                        compact_writer.write_all(&data).ctx("compact.write")?;
 
-                new_metas_count += 1;
-                new_pack_size += buf.len() as u64;
+                        new_metas_count += 1;
+                        new_pack_size += data.len() as u64;
+                    }
+                    Err(err) => {
+                        warn!("MetaPacker: compact: marshal failed: {:?}", err;
+                            "file" => tiny_meta.file_id);
+                        debug_assert!(false);
+                    }
+                };
             } else {
                 drop_metas_count += 1;
             }
