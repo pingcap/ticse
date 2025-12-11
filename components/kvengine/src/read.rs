@@ -1015,7 +1015,7 @@ impl SnapAccessCore {
                 continue;
             }
             overlapped_count += 1;
-            fts_l0_files.push(file.info().clone());
+            fts_l0_files.push(file.build_info());
         }
 
         let mut fts_l1_files = Vec::new();
@@ -1029,7 +1029,7 @@ impl SnapAccessCore {
                 continue;
             }
             overlapped_count += 1;
-            fts_l1_files.push(file.info().clone());
+            fts_l1_files.push(file.build_info());
         }
 
         let mut fts_l2_files = Vec::new();
@@ -1044,7 +1044,7 @@ impl SnapAccessCore {
                     continue;
                 }
                 overlapped_count += 1;
-                fts_l2_files.push(file.info().clone());
+                fts_l2_files.push(file.build_info());
             }
         }
         snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version);
