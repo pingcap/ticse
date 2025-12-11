@@ -889,7 +889,22 @@ impl std::future::Future for ApplyFuture {
                 let mut pending_state = this.apply_task_state.lock().unwrap();
                 assert_eq!(pending_state.is_running, true);
                 match pending_state.pending_msgs.pop_front() {
-                    Some(t) => t,
+                    Some(t) => {
+                        // explicitly reschedule if this task runs for too long and there are still
+                        // pending tasks.
+                        if count > 0
+                            && start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION
+                        {
+                            let mut reschedule_fut = yatp::task::future::reschedule();
+                            if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
+                                pending_state.pending_msgs.push_front(t);
+                                drop(pending_state);
+                                res = Poll::Pending;
+                                break;
+                            }
+                        }
+                        t
+                    }
                     None => {
                         pending_state.is_running = false;
                         break;
@@ -912,14 +927,6 @@ impl std::future::Future for ApplyFuture {
 
             applier.update_memory_trace(&mut Default::default());
             apply_ctx.maybe_flush_metrics();
-
-            if start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION {
-                let mut reschedule_fut = yatp::task::future::reschedule();
-                if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
-                    res = Poll::Pending;
-                    break;
-                }
-            }
         }
         let total_duration = start.saturating_elapsed_secs();
         apply_ctx.fut_handle_batch_count.observe(count as f64);

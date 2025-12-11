@@ -75,7 +75,10 @@ use crate::{
     store::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
-        metrics::{LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER},
+        metrics::{
+            APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
+            LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+        },
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -2733,7 +2736,7 @@ impl ApplyContext {
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
             fut_handle_batch_count: APPLY_HANDLE_BATCH_COUNT_HISTOGRAM.local(),
-            future_exec_dur: APPLY_FUTURE_RUNNING_DURATION_HISTOGRAM.local(),
+            future_exec_dur: APPLY_POLL_DURATION_HISTOGRAM.local(),
             handle_counter: 0,
             observer: None,
             coprocessor_host,
