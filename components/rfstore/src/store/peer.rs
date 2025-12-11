@@ -1135,6 +1135,7 @@ impl Peer {
         };
         self.pending_snapshot_acks.remove(&from);
         self.raft_group.report_snapshot(from, status);
+        info!("{} snapshot {:?} from peer {}", self.tag(), status, from);
     }
 
     /// Report snapshot failure if follower never acknowledges within timeout.
@@ -1155,6 +1156,7 @@ impl Peer {
             self.pending_snapshot_acks.remove(&peer_id);
             self.raft_group
                 .report_snapshot(peer_id, SnapshotStatus::Failure);
+            info!("{} snapshot timeout for peer {}", self.tag(), peer_id);
         }
     }
 
