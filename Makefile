@@ -135,14 +135,22 @@ BIN_PATH = $(CURDIR)/bin
 CARGO_TARGET_DIR ?= $(CURDIR)/target
 
 # Build-time environment, captured for reporting by the application binary
-BUILD_INFO_GIT_FALLBACK := "Unknown (no git or not git repo)"
+BUILD_INFO_GIT_FALLBACK := "Unknown"
 BUILD_INFO_RUSTC_FALLBACK := "Unknown"
 export TIKV_ENABLE_FEATURES := ${ENABLE_FEATURES}
 export TIKV_BUILD_RUSTC_VERSION := $(shell rustc --version 2> /dev/null || echo ${BUILD_INFO_RUSTC_FALLBACK})
 export TIKV_BUILD_RUSTC_TARGET := $(shell rustc -vV | awk '/host/ { print $$2 }')
 export TIKV_BUILD_GIT_HASH ?= $(shell git rev-parse HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
-export TIKV_BUILD_GIT_TAG ?= $(shell git describe --tag || echo ${BUILD_INFO_GIT_FALLBACK})
 export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
+
+# Set TIKV_BUILD_GIT_TAG to git tag.
+ifeq ($(strip $(shell git rev-parse --is-inside-work-tree 2>/dev/null)),true)
+# Remove the leading 'v' from the tag if it exists
+export TIKV_BUILD_GIT_TAG ?= $(shell git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
+else
+# If not in a git repository, fall back to the version in Cargo.toml.
+export TIKV_BUILD_GIT_TAG ?= $(shell cargo pkgid | sed 's/.*@//')
+endif
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
 export DOCKER_IMAGE_TAG ?= "latest"
@@ -344,7 +352,7 @@ pre-format: unset-override
 
 format: pre-format
 	@cargo fmt
-	@cargo sort -w >/dev/null 
+	@cargo sort -w >/dev/null
 
 doc:
 	@cargo doc --workspace --document-private-items \

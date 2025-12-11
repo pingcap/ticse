@@ -3717,7 +3717,9 @@ pub mod test_util {
 
     pub fn latest_feature_gate() -> FeatureGate {
         let feature_gate = FeatureGate::default();
-        feature_gate.set_version(env!("CARGO_PKG_VERSION")).unwrap();
+        feature_gate
+            .set_version(crate::tikv_build_version())
+            .unwrap();
         feature_gate
     }
 
