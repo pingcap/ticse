@@ -50,6 +50,7 @@ memory_trace_macros = { workspace = true }
 online_config = { path = "../online_config" }
 papaya = "0.2"
 pd_client = { path = "../pd_client", default-features = false }
+pin-project = "1"
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 protobuf = "2.8"

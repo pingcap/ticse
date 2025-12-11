@@ -2105,13 +2105,13 @@ mod tests {
             .into_iter()
             .map(|config| {
                 let engine = Arc::new(Mutex::new(engine.clone()));
-                YatpPoolBuilder::new(DefaultTicker::default())
-                        .config(config)
-                        .name_prefix("coprocessor_endpoint_test_full")
-                        .after_start(move || set_tls_engine(engine.lock().unwrap().clone()))
-                        // Safety: we call `set_` and `destroy_` with the same engine type.
-                        .before_stop(|| unsafe { destroy_tls_engine::<RocksEngine>() })
-                        .build_future_pool()
+                YatpPoolBuilder::new(DefaultTicker)
+                    .config(config)
+                    .name_prefix("coprocessor_endpoint_test_full")
+                    .after_start(move || set_tls_engine(engine.lock().unwrap().clone()))
+                    // Safety: we call `set_` and `destroy_` with the same engine type.
+                    .before_stop(|| unsafe { destroy_tls_engine::<RocksEngine>() })
+                    .build_future_pool()
             })
             .collect::<Vec<_>>(),
         );

@@ -5,10 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
     ops::{Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use bytes::Buf;
@@ -36,7 +33,6 @@ use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{fsm::ChangeObserver, util};
-use rand::{Rng, thread_rng};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -101,17 +97,6 @@ fn new_read_index_request(
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
-    // leader_apply_worker_idx and follower_apply_worker_idx are initialized randomly,
-    // and apply_worker_idx can use the corresponding worker index based on the role.
-    pub(crate) apply_worker_idx: usize,
-    leader_apply_worker_idx: usize,
-    // If follower_apply_worker_idx is non-zero,
-    // the follower's apply batch is sent to follower apply worker,
-    // otherwise follower and leader share the apply worker.
-    follower_apply_worker_idx: usize,
-    // applying_cnt is increased by raft worker and decreased by apply worker.
-    // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
-    pub(crate) applying_cnt: Arc<AtomicU64>,
     pub(crate) ticker: Ticker,
 }
 
@@ -142,21 +127,9 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
             ticker: Ticker::new(cfg),
         })
     }
@@ -186,38 +159,11 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
         })
-    }
-
-    #[inline]
-    pub fn may_change_apply_worker(&mut self) {
-        if self.follower_apply_worker_idx == 0 {
-            return;
-        }
-        if self.applying_cnt.load(Ordering::SeqCst) > 0 {
-            return;
-        }
-        self.apply_worker_idx = if self.peer.is_leader() {
-            self.leader_apply_worker_idx
-        } else {
-            self.follower_apply_worker_idx
-        };
     }
 
     #[inline]
