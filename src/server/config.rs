@@ -19,6 +19,7 @@ use tikv_util::{
 };
 
 use super::Result;
+use crate::server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT};
 pub use crate::storage::config::Config as StorageConfig;
 
 pub const DEFAULT_CLUSTER_ID: u64 = 0;
@@ -455,6 +456,9 @@ impl Config {
             // instead of all threads. So migrate from the old style.
             self.heavy_load_threshold = 75;
         }
+
+        GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type.clone() as i64);
+        GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.grpc_compression_type_for_raft.clone() as i64);
 
         Ok(())
     }
