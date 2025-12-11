@@ -36,4 +36,10 @@ lazy_static! {
         exponential_buckets(0.01, 2.0, 16).unwrap()
     )
     .unwrap();
+    pub static ref NATIVE_BR_BACKUP_BATCH_SIZE: Histogram = register_histogram!(
+        "native_br_backup_batch_size",
+        "Histogram of backup batch size",
+        exponential_buckets(1.0, 2.0, 16).unwrap()
+    )
+    .unwrap();
 }
