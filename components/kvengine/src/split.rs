@@ -799,8 +799,8 @@ fn split_fts_levels(
     for file in old_levels.l0() {
         if fts_file_overlaps(
             shard_bound,
-            file.info().get_smallest(),
-            file.info().get_biggest(),
+            file.props().get_smallest_key(),
+            file.props().get_biggest_key(),
         ) {
             l0_files.push(file.clone());
         }
@@ -812,8 +812,8 @@ fn split_fts_levels(
     for file in old_levels.l1() {
         if fts_file_overlaps(
             shard_bound,
-            file.info().get_smallest(),
-            file.info().get_biggest(),
+            file.props().get_smallest_key(),
+            file.props().get_biggest_key(),
         ) {
             l1_files.push(file.clone());
         }
@@ -821,17 +821,18 @@ fn split_fts_levels(
     if !l1_files.is_empty() {
         new_levels.mut_l1(move |l1| l1.extend(l1_files));
     }
-    for files in old_levels.l2().values() {
-        for file in files {
-            if fts_file_overlaps(
-                shard_bound,
-                file.info().get_smallest(),
-                file.info().get_biggest(),
-            ) {
-                new_levels.insert_l2_file(file.clone());
-            }
-        }
-    }
+    new_levels.insert_l2_files(old_levels.l2().values().flat_map(|files_in_lp| {
+        files_in_lp
+            .iter()
+            .filter(|file| {
+                fts_file_overlaps(
+                    shard_bound,
+                    file.props().get_smallest_key(),
+                    file.props().get_biggest_key(),
+                )
+            })
+            .cloned()
+    }));
     new_levels
 }
 

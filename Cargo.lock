@@ -3674,6 +3674,7 @@ dependencies = [
  "memmap2 0.9.5",
  "nix 0.24.1",
  "num_cpus",
+ "once_cell",
  "ordered-float 5.0.0",
  "papaya",
  "parking_lot 0.12.1",

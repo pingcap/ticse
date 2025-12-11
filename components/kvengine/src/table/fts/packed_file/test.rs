@@ -16,8 +16,8 @@ use crate::{
 
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
-impl PackedFile<()> {
-    pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, PackedFile<()>)> {
+impl PackedFile {
+    pub async fn from_buffer(buf: &[u8]) -> Result<(IaFileTester, PackedFile)> {
         let tester = IaFileTester::default();
         let ia_file = tester
             .new_ia_file(
@@ -27,7 +27,7 @@ impl PackedFile<()> {
             )
             .await;
         let file = Arc::new(ia_file);
-        Ok((tester, PackedFile::new(file)?))
+        Ok((tester, PackedFile::new(file, FtsCache::disabled())?))
         // tester must be placed as left so that it can be dropped after
         // packed_file
     }
@@ -51,12 +51,12 @@ async fn from_local_file() -> Result<()> {
     builder.add_pk_int(2, 9, true)?;
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
-    builder.finish()?;
+    builder.finish(0)?;
 
     let file = LocalFile::open(2024, file_path.clone(), None, false)?;
-    let packed = PackedFile::new(Arc::new(file))?;
+    let packed = PackedFile::new(Arc::new(file), FtsCache::disabled())?;
 
-    let lp = packed.get_logical_partition(b"lp_local").await?.unwrap();
+    let lp = packed.cached_get_lp(b"lp_local").await?.unwrap();
     let lp = lp.as_int_lp().unwrap();
     assert_eq!(lp.props().get_table_id(), 15);
     assert_eq!(lp.props().get_n_pk(), 2);
@@ -64,7 +64,7 @@ async fn from_local_file() -> Result<()> {
     assert!(lp.has_newer_version(&IntPk::encode(2), 1, 20).await?);
     assert!(!lp.has_newer_version(&IntPk::encode(2), 9, 20).await?);
 
-    assert!(packed.get_logical_partition(b"missing").await?.is_none());
+    assert!(packed.cached_get_lp(b"missing").await?.is_none());
     Ok(())
 }
 
@@ -151,11 +151,11 @@ async fn test_int_pk() -> Result<()> {
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
-    let lp1 = packed_file.get_logical_partition(b"lp1").await?.unwrap();
+    let lp1 = packed_file.cached_get_lp(b"lp1").await?.unwrap();
     let lp1 = lp1.as_int_lp().unwrap();
     assert_eq!(lp1.lp_key().as_ref(), b"lp1");
     assert_eq!(lp1.props().get_table_id(), 1);
@@ -178,7 +178,7 @@ async fn test_int_pk() -> Result<()> {
         assert_eq!(del, deleted);
     }
 
-    let lp2 = packed_file.get_logical_partition(b"lp2").await?.unwrap();
+    let lp2 = packed_file.cached_get_lp(b"lp2").await?.unwrap();
     let lp2 = lp2.as_int_lp().unwrap();
     assert_eq!(lp2.lp_key().as_ref(), b"lp2");
     assert_eq!(lp2.props().get_table_id(), 1);
@@ -188,7 +188,7 @@ async fn test_int_pk() -> Result<()> {
     assert!(lp2.has_newer_version(&IntPk::encode(10), 10, 150).await?);
     assert!(!lp2.has_newer_version(&IntPk::encode(10), 50, 150).await?);
 
-    let missing = packed_file.get_logical_partition(b"lp_missing").await?;
+    let missing = packed_file.cached_get_lp(b"lp_missing").await?;
     assert!(missing.is_none());
     assert_eq!(packed_file.n_data_blocks()?, 1);
     Ok(())
@@ -210,14 +210,11 @@ async fn test_common_pk() -> Result<()> {
     let tantivy_layout = dummy_tantivy_dir();
     builder.finish_lp(&tantivy_layout)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
-    let lp = packed_file
-        .get_logical_partition(b"lp_common1")
-        .await?
-        .unwrap();
+    let lp = packed_file.cached_get_lp(b"lp_common1").await?.unwrap();
     let lp = lp.as_common_lp().unwrap();
     assert_eq!(lp.props().get_table_id(), 1);
     assert_eq!(lp.props().get_n_pk(), 3);
@@ -272,16 +269,13 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
-    let lp_int = packed_file.get_logical_partition(b"lp_int").await?.unwrap();
+    let lp_int = packed_file.cached_get_lp(b"lp_int").await?.unwrap();
     let lp_int = lp_int.as_int_lp().unwrap();
-    let lp_comm = packed_file
-        .get_logical_partition(b"lp_comm")
-        .await?
-        .unwrap();
+    let lp_comm = packed_file.cached_get_lp(b"lp_comm").await?.unwrap();
     let lp_comm = lp_comm.as_common_lp().unwrap();
     assert_eq!(lp_int.lp_key().as_ref(), b"lp_int");
     assert_eq!(lp_comm.lp_key().as_ref(), b"lp_comm");
@@ -337,7 +331,7 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     assert!(!lp_comm.has_newer_version(b"c_key", 350, 600).await?);
 
     // Cross-LP negative: keys should not appear in other LP
-    let none = packed_file.get_logical_partition(b"nonexistent_lp").await?;
+    let none = packed_file.cached_get_lp(b"nonexistent_lp").await?;
     assert!(none.is_none());
     assert_eq!(packed_file.n_data_blocks()?, 1);
     Ok(())
@@ -379,12 +373,12 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
     // lp_a validations
-    let lp_a = packed_file.get_logical_partition(b"lp_a").await?.unwrap();
+    let lp_a = packed_file.cached_get_lp(b"lp_a").await?.unwrap();
     let lp_a = lp_a.as_int_lp().unwrap();
     assert_eq!(lp_a.props().get_n_pk(), 2);
     assert!(lp_a.has_newer_version(&IntPk::encode(1), 100, 400).await?);
@@ -393,7 +387,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     assert!(!lp_a.has_newer_version(&IntPk::encode(2), 250, 400).await?);
 
     // lp_b validations
-    let lp_b = packed_file.get_logical_partition(b"lp_b").await?.unwrap();
+    let lp_b = packed_file.cached_get_lp(b"lp_b").await?.unwrap();
     let lp_b = lp_b.as_int_lp().unwrap();
     assert_eq!(lp_b.props().get_n_pk(), 3);
     assert!(lp_b.has_newer_version(&IntPk::encode(10), 150, 400).await?);
@@ -402,7 +396,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     assert!(!lp_b.has_newer_version(&IntPk::encode(30), 180, 400).await?);
 
     // lp_c validations
-    let lp_c = packed_file.get_logical_partition(b"lp_c").await?.unwrap();
+    let lp_c = packed_file.cached_get_lp(b"lp_c").await?.unwrap();
     let lp_c = lp_c.as_int_lp().unwrap();
     assert_eq!(lp_c.props().get_n_pk(), 3);
     assert!(
@@ -429,7 +423,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     );
 
     // Negative cases
-    let none = packed_file.get_logical_partition(b"lp_d").await?;
+    let none = packed_file.cached_get_lp(b"lp_d").await?;
     assert!(none.is_none());
     assert_eq!(packed_file.n_data_blocks()?, 3);
     Ok(())
@@ -441,15 +435,10 @@ async fn test_empty_file() -> Result<()> {
 
     let mut buffer = Vec::new();
     let builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
-    assert!(
-        packed_file
-            .get_logical_partition(b"anything")
-            .await?
-            .is_none()
-    );
+    assert!(packed_file.cached_get_lp(b"anything").await?.is_none());
     assert_eq!(packed_file.n_data_blocks()?, 0);
     Ok(())
 }
@@ -496,19 +485,19 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
-    let lp1 = packed_file.get_logical_partition(b"lp1").await?.unwrap();
+    let lp1 = packed_file.cached_get_lp(b"lp1").await?.unwrap();
     let lp1 = lp1.as_int_lp().unwrap();
     assert_eq!(lp1.lp_key().as_ref(), b"lp1");
     assert_eq!(lp1.props().get_n_pk(), 2);
-    let lp2 = packed_file.get_logical_partition(b"lp2").await?.unwrap();
+    let lp2 = packed_file.cached_get_lp(b"lp2").await?.unwrap();
     let lp2 = lp2.as_common_lp().unwrap();
     assert_eq!(lp2.lp_key().as_ref(), b"lp2");
     assert_eq!(lp2.props().get_n_pk(), 2);
-    let lp3 = packed_file.get_logical_partition(b"lp3").await?.unwrap();
+    let lp3 = packed_file.cached_get_lp(b"lp3").await?.unwrap();
     let lp3 = lp3.as_int_lp().unwrap();
     assert_eq!(lp3.lp_key().as_ref(), b"lp3");
     assert_eq!(lp3.props().get_n_pk(), 3);
@@ -518,7 +507,7 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     assert!(!lp2.has_newer_version(b"key_a", 200, 250).await?);
     assert!(lp3.has_newer_version(&IntPk::encode(30), 250, 350).await?);
     assert!(!lp3.has_newer_version(&IntPk::encode(30), 298, 350).await?);
-    let lp_none = packed_file.get_logical_partition(b"lp_nonexistent").await?;
+    let lp_none = packed_file.cached_get_lp(b"lp_nonexistent").await?;
     let n_blocks = packed_file.n_data_blocks()?;
     assert!(n_blocks >= 1);
     assert!(lp_none.is_none());
@@ -538,7 +527,7 @@ async fn test_checksum_data_block_corruption() -> Result<()> {
     builder.start_lp(1, 0, true, b"lp1")?;
     builder.add_pk_int(1, 100, false)?;
     builder.finish_lp(&dummy_tantivy_dir())?;
-    builder.finish()?;
+    builder.finish(0)?;
 
     // Corrupt a byte in the data block
     buffer[5] ^= 0xFF;
@@ -547,7 +536,7 @@ async fn test_checksum_data_block_corruption() -> Result<()> {
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
     let err = packed_file
-        .get_logical_partition(b"lp1")
+        .cached_get_lp(b"lp1")
         .await
         .err()
         .unwrap()
@@ -573,28 +562,28 @@ async fn test_get_lp_edge_cases() -> Result<()> {
     builder.add_pk_int(2, 200, false)?;
     builder.finish_lp(&dummy_tantivy_dir())?;
 
-    builder.finish()?;
+    builder.finish(0)?;
 
     let (_g, packed_file) = PackedFile::from_buffer(&buffer).await?;
 
     // Key before the first LP
-    let lp_a = packed_file.get_logical_partition(b"lp_a").await?;
+    let lp_a = packed_file.cached_get_lp(b"lp_a").await?;
     assert!(lp_a.is_none());
 
     // Key that should exist
-    let lp_b = packed_file.get_logical_partition(b"lp_b").await?;
+    let lp_b = packed_file.cached_get_lp(b"lp_b").await?;
     assert!(lp_b.is_some());
 
     // Key between two existing LPs
-    let lp_c = packed_file.get_logical_partition(b"lp_c").await?;
+    let lp_c = packed_file.cached_get_lp(b"lp_c").await?;
     assert!(lp_c.is_none());
 
     // Key that should exist
-    let lp_d = packed_file.get_logical_partition(b"lp_d").await?;
+    let lp_d = packed_file.cached_get_lp(b"lp_d").await?;
     assert!(lp_d.is_some());
 
     // Key after the last LP
-    let lp_e = packed_file.get_logical_partition(b"lp_e").await?;
+    let lp_e = packed_file.cached_get_lp(b"lp_e").await?;
     assert!(lp_e.is_none());
 
     Ok(())
@@ -637,7 +626,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     let dir = dummy_tantivy_dir();
     builder.finish_lp(&dir)?;
 
-    let _file_size = builder.finish()?;
+    let _file_size = builder.finish(0)?;
 
     // Read back the file and check properties
     let (_tester, packed_file) = PackedFile::from_buffer(&buffer).await?;
@@ -657,13 +646,13 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     assert_eq!(props.get_biggest_key(), &key_300_20);
 
     // Verify table_id can be read from each LP
-    let lp1 = packed_file.get_logical_partition(&lp1).await?.unwrap();
+    let lp1 = packed_file.cached_get_lp(&lp1).await?.unwrap();
     assert_eq!(lp1.as_int_lp().unwrap().props().get_table_id(), 100);
 
-    let lp2 = packed_file.get_logical_partition(&lp2).await?.unwrap();
+    let lp2 = packed_file.cached_get_lp(&lp2).await?.unwrap();
     assert_eq!(lp2.as_int_lp().unwrap().props().get_table_id(), 200);
 
-    let lp3 = packed_file.get_logical_partition(&lp3).await?.unwrap();
+    let lp3 = packed_file.cached_get_lp(&lp3).await?.unwrap();
     assert_eq!(lp3.as_int_lp().unwrap().props().get_table_id(), 300);
 
     Ok(())

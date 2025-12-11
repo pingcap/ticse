@@ -63,6 +63,7 @@ use crate::{
     metrics::{COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM, COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER},
     RaftStoreProxyEngineTrait,
 };
+use kvengine::table::fts::FtsCache;
 
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
@@ -285,6 +286,7 @@ impl CloudHelper {
                 master_key: master_key.clone().unwrap(),
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
+                fts_cache: FtsCache::disabled(),
                 columnar_file_cache: None,
                 meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
@@ -636,6 +638,7 @@ async fn request_snapshot_from_leader(
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
                     vector_index_cache: Some(vector_index_cache),
+                    fts_cache: FtsCache::disabled(),
                     columnar_file_cache: Some(columnar_file_cache),
                     meta_file_cache,
                     schema_files: Some(schema_files),

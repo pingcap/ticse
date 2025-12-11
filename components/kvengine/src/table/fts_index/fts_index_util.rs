@@ -1,14 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use core::cmp::Ordering;
-use std::{convert::TryFrom, sync::Arc, thread};
+use std::{convert::TryFrom, sync::Arc};
 
 use bytes::{Buf, Bytes};
 use clara_fts::{IndexReader, Query, ScoredResult};
-use futures::{channel::oneshot, stream::FuturesUnordered, StreamExt};
-use kvenginepb::FtsL2Info;
+use futures::{stream::FuturesUnordered, StreamExt};
 use ordered_float::OrderedFloat;
 use tipb::FtsQueryInfo;
+use tokio::task;
 
 use super::fts_index::FtsItem;
 use crate::table::{
@@ -81,8 +81,8 @@ pub fn handle_in_range(bounds: &HandleBounds, handle: &[u8]) -> bool {
 pub(crate) enum FtsPartition {
     LpInt(PackedFileLp<IntPk>),
     LpCommon(PackedFileLp<CommonPk>),
-    DedInt(DedicatedFile<FtsL2Info, IntPk>),
-    DedCommon(DedicatedFile<FtsL2Info, CommonPk>),
+    DedInt(DedicatedFile<IntPk>),
+    DedCommon(DedicatedFile<CommonPk>),
 }
 
 impl FtsPartition {
@@ -90,20 +90,14 @@ impl FtsPartition {
         match self {
             FtsPartition::LpInt(lp) => build_reader_from_lp(lp),
             FtsPartition::LpCommon(lp) => build_reader_from_lp(lp),
-            FtsPartition::DedInt(file) => {
-                let reader = file
-                    .read_tantivy_index()
-                    .await
-                    .map_err(|e| Error::Other(e.to_string()))?;
-                Ok(Arc::new(reader))
-            }
-            FtsPartition::DedCommon(file) => {
-                let reader = file
-                    .read_tantivy_index()
-                    .await
-                    .map_err(|e| Error::Other(e.to_string()))?;
-                Ok(Arc::new(reader))
-            }
+            FtsPartition::DedInt(file) => file
+                .cached_read_index()
+                .await
+                .map_err(|e| Error::Other(e.to_string())),
+            FtsPartition::DedCommon(file) => file
+                .cached_read_index()
+                .await
+                .map_err(|e| Error::Other(e.to_string())),
         }
     }
 
@@ -182,8 +176,8 @@ impl From<EPackedFileLp> for FtsPartition {
     }
 }
 
-impl From<EDedicatedFile<FtsL2Info>> for FtsPartition {
-    fn from(file: EDedicatedFile<FtsL2Info>) -> Self {
+impl From<EDedicatedFile> for FtsPartition {
+    fn from(file: EDedicatedFile) -> Self {
         match file {
             EDedicatedFile::Int(inner) => FtsPartition::DedInt(inner),
             EDedicatedFile::Common(inner) => FtsPartition::DedCommon(inner),
@@ -285,22 +279,18 @@ async fn search_partition(
     reader: Arc<IndexReader>,
     query_info: Arc<FtsQueryInfo>,
 ) -> Result<Vec<ScoredResult>> {
-    let (tx, rx) = oneshot::channel();
-    thread::spawn(move || {
-        let result = (|| -> Result<Vec<ScoredResult>> {
-            let query =
-                Query::new((*query_info).clone()).map_err(|e| Error::Other(e.to_string()))?;
-            let mut scored = Vec::new();
-            reader
-                .search(&query, &mut scored)
-                .map_err(|e| Error::Other(e.to_string()))?;
-            Ok(scored)
-        })();
-        let _ = tx.send(result);
-    });
+    let scored = task::spawn_blocking(move || {
+        let query = Query::new((*query_info).clone()).map_err(|e| Error::Other(e.to_string()))?;
+        let mut scored = Vec::new();
+        reader
+            .search(&query, &mut scored)
+            .map_err(|e| Error::Other(e.to_string()))?;
+        Ok::<_, Error>(scored)
+    })
+    .await
+    .map_err(|e| Error::Other(format!("spawn_blocking panicked: {e}")))??;
 
-    rx.await
-        .map_err(|_| Error::Other("search thread exited unexpectedly".to_string()))?
+    Ok(scored)
 }
 
 async fn extract_items_from_partition(
@@ -349,12 +339,12 @@ async fn collect_l0_partitions(
 ) -> Result<Vec<(FtsPartition, usize)>> {
     let mut partitions = Vec::new();
     for (idx, file) in levels.l0().iter().enumerate() {
-        let lp = file
-            .get_logical_partition(lp_key)
+        if let Some(lp) = file
+            .cached_get_lp(lp_key)
             .await
-            .map_err(|e| Error::Other(e.to_string()))?;
-        if let Some(lp) = lp {
-            partitions.push((FtsPartition::from(lp), idx));
+            .map_err(|e| Error::Other(e.to_string()))?
+        {
+            partitions.push((FtsPartition::from(lp.as_ref().clone()), idx));
         }
     }
     Ok(partitions)
@@ -367,11 +357,11 @@ async fn collect_l1_partitions(
     let mut partitions = Vec::new();
     for (idx, file) in levels.l1().iter().enumerate() {
         if let Some(lp) = file
-            .get_logical_partition(lp_key)
+            .cached_get_lp(lp_key)
             .await
             .map_err(|e| Error::Other(e.to_string()))?
         {
-            partitions.push((FtsPartition::from(lp), idx));
+            partitions.push((FtsPartition::from(lp.as_ref().clone()), idx));
         }
     }
     Ok(partitions)
@@ -383,7 +373,7 @@ fn find_l2_partition(levels: &FtsLevels, lp_key: &[u8]) -> Option<(FtsPartition,
             .iter()
             .enumerate()
             .next()
-            .map(|(idx, file)| (FtsPartition::from((**file).clone()), idx))
+            .map(|(idx, file)| (FtsPartition::from(file.clone()), idx))
     })
 }
 
@@ -399,8 +389,6 @@ fn build_l0_tasks(l0_partitions: &[(FtsPartition, usize)]) -> Vec<FtsSearchTask>
 }
 
 fn build_reader_from_lp<Pk: PkType>(lp: &PackedFileLp<Pk>) -> Result<Arc<IndexReader>> {
-    let reader = lp
-        .read_tantivy_index()
-        .map_err(|e| Error::Other(e.to_string()))?;
-    Ok(Arc::new(reader))
+    lp.cached_read_index()
+        .map_err(|e| Error::Other(e.to_string()))
 }

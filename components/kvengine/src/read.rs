@@ -1015,7 +1015,7 @@ impl SnapAccessCore {
                 continue;
             }
             overlapped_count += 1;
-            fts_l0_files.push(file.info().clone());
+            fts_l0_files.push(file.build_info());
         }
 
         let mut fts_l1_files = Vec::new();
@@ -1029,7 +1029,7 @@ impl SnapAccessCore {
                 continue;
             }
             overlapped_count += 1;
-            fts_l1_files.push(file.info().clone());
+            fts_l1_files.push(file.build_info());
         }
 
         let mut fts_l2_files = Vec::new();
@@ -1044,7 +1044,7 @@ impl SnapAccessCore {
                     continue;
                 }
                 overlapped_count += 1;
-                fts_l2_files.push(file.info().clone());
+                fts_l2_files.push(file.build_info());
             }
         }
         snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version);
@@ -2496,19 +2496,22 @@ impl CloudColumnarReader {
     fn init(&mut self) -> Result<()> {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let start = Instant::now_coarse();
-            let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
-                &self.tag,
-                ia_mgr,
-                self.keyspace_id,
-                Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
-            ))
-            .map_err(|e| {
-                crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e).into())
-            })?;
+            let prefetch = GLOBAL_TOKIO_RUNTIME
+                .block_on(self.reader.prefetch_ia_remote_segments(
+                    &self.tag,
+                    ia_mgr,
+                    self.keyspace_id,
+                    Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
+                ))
+                .map_err(|e| {
+                    crate::Error::Other(
+                        format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
+                    )
+                })?;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
-        futures::executor::block_on(self.update_range_handle());
+        GLOBAL_TOKIO_RUNTIME.block_on(self.update_range_handle());
         self.inited = true;
         Ok(())
     }
@@ -2741,6 +2744,7 @@ mod tests {
             self,
             columnar::ColumnarMetaCache,
             file::InMemFile,
+            fts::FtsCache,
             memtable::CfTable,
             sstable::{test_util::build_test_table_with_kvs, BlockCache},
             InnerKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT,
@@ -2971,6 +2975,7 @@ mod tests {
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
                 columnar_file_cache: None,
+                fts_cache: FtsCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,

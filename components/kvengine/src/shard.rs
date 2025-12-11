@@ -434,6 +434,7 @@ impl Shard {
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
+                        ctx.fts_cache.clone(),
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
                     )?;
@@ -486,6 +487,7 @@ impl Shard {
                         ctx.block_cache.clone(),
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
+                        ctx.fts_cache.clone(),
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
                     )?;
@@ -1321,9 +1323,13 @@ impl Shard {
             && (data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
                 || (col_l0_score >= col_l1_score && col_l0_score > 1.0))
         {
-            Some(CompactionPriority::ColumnarL0 {
-                score: col_l0_score,
-            })
+            if let Some(priority) = self.maybe_override_by_fts_index(data) {
+                Some(priority)
+            } else {
+                Some(CompactionPriority::ColumnarL0 {
+                    score: col_l0_score,
+                })
+            }
         } else if data.schema_file.is_some()
             && (data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
                 || (col_l0_score < col_l1_score && col_l1_score > 1.0))
@@ -1370,7 +1376,9 @@ impl Shard {
         None
     }
 
-    // TODO: Implement maybe_override_by_fts_index
+    fn maybe_override_by_fts_index(&self, data: &ShardData) -> Option<CompactionPriority> {
+        self.get_fts_incremental_update_priority(data)
+    }
 
     fn get_vector_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         if data.columnar_table_ids.is_empty() {
@@ -1470,6 +1478,9 @@ impl Shard {
     }
 
     fn get_fts_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        if !self.opt.build_fts_index() {
+            return None;
+        }
         self.get_fts_add_index_priority(data)
             .or_else(|| self.get_fts_incremental_update_priority(data))
             .or_else(|| self.get_fts_l0_compact_priority(data))
