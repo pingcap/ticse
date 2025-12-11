@@ -82,7 +82,8 @@ const DEFAULT_SNAP_MAX_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 const DEFAULT_MAX_GRPC_SEND_MSG_LEN: i32 = 10 * 1024 * 1024;
 
 /// A clone of `grpc::CompressionAlgorithms` with serde supports.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GrpcCompressionType {
     None,
@@ -145,7 +146,7 @@ pub struct Config {
     pub grpc_compression_type: GrpcCompressionType,
     /// CompressionAlgorithms for Raft messages (send/receive).
     #[online_config(skip)]
-    pub grpc_compression_type_for_raft: GrpcCompressionType,
+    pub raft_client_grpc_compression_type: GrpcCompressionType,
     #[online_config(skip)]
     pub grpc_gzip_compression_level: usize,
     #[online_config(skip)]
@@ -283,7 +284,7 @@ impl Default for Config {
             raft_client_initial_reconnect_backoff: ReadableDuration::secs(1),
             raft_msg_max_batch_size: 128,
             grpc_compression_type: GrpcCompressionType::None,
-            grpc_compression_type_for_raft: GrpcCompressionType::None,
+            raft_client_grpc_compression_type: GrpcCompressionType::None,
             grpc_gzip_compression_level: DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL,
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
             grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
@@ -457,8 +458,8 @@ impl Config {
             self.heavy_load_threshold = 75;
         }
 
-        GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type.clone() as i64);
-        GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.grpc_compression_type_for_raft.clone() as i64);
+        GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type as i64);
+        GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.raft_client_grpc_compression_type as i64);
 
         Ok(())
     }
@@ -466,9 +467,9 @@ impl Config {
     /// Gets configured grpc compression algorithm.
     pub fn grpc_compression_algorithm(&self, for_raft_msg: bool) -> CompressionAlgorithms {
         let compression_type = if for_raft_msg {
-            &self.grpc_compression_type_for_raft
+            self.raft_client_grpc_compression_type
         } else {
-            &self.grpc_compression_type
+            self.grpc_compression_type
         };
         match compression_type {
             GrpcCompressionType::None => CompressionAlgorithms::GRPC_COMPRESS_NONE,
@@ -631,7 +632,7 @@ mod tests {
             cfg.grpc_compression_algorithm(true),
             CompressionAlgorithms::GRPC_COMPRESS_NONE
         );
-        cfg.grpc_compression_type_for_raft = GrpcCompressionType::Gzip;
+        cfg.raft_client_grpc_compression_type = GrpcCompressionType::Gzip;
         assert_eq!(
             cfg.grpc_compression_algorithm(true),
             CompressionAlgorithms::GRPC_COMPRESS_GZIP
