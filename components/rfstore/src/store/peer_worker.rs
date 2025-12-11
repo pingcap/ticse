@@ -2,7 +2,7 @@
 
 use std::{
     cmp::min,
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, VecDeque},
     mem,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -29,6 +29,8 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::{duration_to_sec, InstantExt},
+    sys::{thread::StdThreadBuildWrapper, SysQuota},
+    time::{duration_to_sec, Instant, InstantExt},
     warn,
 };
 
@@ -233,6 +235,7 @@ impl RaftWorker {
         }
         loop {
             let loop_start = tikv_util::time::Instant::now_coarse();
+
             self.handle_store_msg();
             // Using global histograms is OK since this loop is single-threaded.
             // Consider switching to local histograms if parallelized.

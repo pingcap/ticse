@@ -15,7 +15,7 @@ use std::{
         Arc, Mutex,
     },
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -53,7 +53,7 @@ use tikv_util::{
     mpsc::Receiver,
     slow_log,
     store::{find_peer, is_learner},
-    sys::thread::StdThreadBuildWrapper,
+    sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::{duration_to_sec, Instant as TiInstant, SlowTimer},
     warn,
     worker::{Builder, LazyWorker, Scheduler},
@@ -960,6 +960,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_tick(&mut self) {
+        self.store.ticker.update_store_ticker(&self.ctx.cfg);
         let timer = TiInstant::now_coarse();
         self.store.ticker.tick_clock();
         let mut tag = None;
