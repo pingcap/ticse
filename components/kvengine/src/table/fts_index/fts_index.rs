@@ -132,7 +132,7 @@ impl FtsIndexReader {
         let l1_items = l1_res?;
         let l2_items = l2_res?;
 
-        let merged: Vec<FtsItem> = if top_k == 0 {
+        let merged: Vec<FtsItem> = if top_k == 4294967295 {
             // Without a top_k limit, simply concatenate all candidates before
             // running has_newer_version filtering.
             let mut merged = Vec::new();
