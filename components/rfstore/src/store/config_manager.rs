@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use online_config::{ConfigChange, ConfigManager, OnlineConfig};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
+    yatp_pool::FuturePool,
 };
 
 use crate::store::{Config, IoWorkerTask};
@@ -13,17 +14,30 @@ use crate::store::{Config, IoWorkerTask};
 pub struct RfstoreConfigManager {
     config: Arc<VersionTrack<Config>>,
     io_worker_sender: Sender<Option<IoWorkerTask>>,
+    apply_pool: FuturePool,
 }
 
 impl RfstoreConfigManager {
     pub(crate) fn new(
         config: Arc<VersionTrack<Config>>,
         io_worker_sender: Sender<Option<IoWorkerTask>>,
+        apply_pool: FuturePool,
     ) -> Self {
         Self {
             config,
             io_worker_sender,
+            apply_pool,
         }
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn get_config(&self) -> Config {
+        self.config.value().clone()
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn apply_pool(&self) -> FuturePool {
+        self.apply_pool.clone()
     }
 }
 
@@ -44,6 +58,15 @@ impl ConfigManager for RfstoreConfigManager {
                     min_write_duration,
                 }))
                 .unwrap();
+        }
+        if let Some(ConfigValue::Module(apply_change)) = change.get("apply_batch_system") {
+            // currently, only support change pool size.
+            if let Some(v) = apply_change.get("pool_size") {
+                let new_size: usize = v.into();
+                let current_size = self.apply_pool.get_pool_size();
+                self.apply_pool.scale_pool_size(new_size);
+                tikv_util::info!("apply pool thread change"; "current" => current_size, "new" => new_size);
+            }
         }
 
         self.config.update(|c| c.update(change))

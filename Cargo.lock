@@ -7393,6 +7393,7 @@ dependencies = [
  "memory_trace_macros",
  "online_config",
  "pd_client",
+ "pin-project",
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
