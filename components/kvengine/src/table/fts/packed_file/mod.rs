@@ -932,7 +932,16 @@ impl EPackedFileLp {
             (n_pk as usize) * 8
         } else {
             // For Common handle
-            pk_common_offsets.last().copied().unwrap() as usize
+            pk_common_offsets
+                .last()
+                .copied()
+                .map(|v| v as usize)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Missing common handle offsets for packed lp {}",
+                        hex(&lp_key)
+                    )
+                })?
         };
 
         let pk_data = entry_data.try_get_first(pk_data_size)?;

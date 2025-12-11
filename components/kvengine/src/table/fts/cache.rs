@@ -9,10 +9,10 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clara_fts::IndexReader as ClaraIndexReader;
 use quick_cache::{sync::Cache, Equivalent, Weighter};
-use tikv_util::sys::SysQuota;
+use tikv_util::{sys::SysQuota, warn};
 
 use crate::table::fts::{
     packed_file::{EPackedFileLp, PackedFileDataBlockAccessor},
@@ -164,7 +164,7 @@ impl FtsCache {
         match self.0.as_ref() {
             Some(cache) => cache
                 .get::<dyn LendTypedKey>(&cache_key)
-                .map(Self::arc_downcast),
+                .and_then(|value| Self::arc_downcast(value).ok()),
             None => None,
         }
     }
@@ -180,11 +180,12 @@ impl FtsCache {
     {
         let cache_key = TypedKeyRef(TypeId::of::<T>(), key);
         match self.0.as_ref() {
-            Some(cache) => cache
-                .get_or_insert_with::<dyn LendTypedKey, _>(&cache_key, || {
+            Some(cache) => {
+                let value = cache.get_or_insert_with::<dyn LendTypedKey, _>(&cache_key, || {
                     init().map(Self::arc_erase)
-                })
-                .map(Self::arc_downcast),
+                })?;
+                Self::arc_downcast(value)
+            }
             None => init(),
         }
     }
@@ -200,12 +201,14 @@ impl FtsCache {
     {
         let cache_key = TypedKeyRef(TypeId::of::<T>(), key);
         match self.0.as_ref() {
-            Some(cache) => cache
-                .get_or_insert_async::<dyn LendTypedKey, _>(&cache_key, async move {
-                    init.await.map(Self::arc_erase)
-                })
-                .await
-                .map(Self::arc_downcast),
+            Some(cache) => {
+                let value = cache
+                    .get_or_insert_async::<dyn LendTypedKey, _>(&cache_key, async move {
+                        init.await.map(Self::arc_erase)
+                    })
+                    .await?;
+                Self::arc_downcast(value)
+            }
             None => init.await,
         }
     }
@@ -227,7 +230,7 @@ impl FtsCache {
                     .get_value_or_guard_async::<dyn LendTypedKey>(&cache_key)
                     .await
                 {
-                    Ok(value) => Ok(Some(Self::arc_downcast(value))),
+                    Ok(value) => Self::arc_downcast(value).map(Some),
                     Err(g) => {
                         let v = init.await?;
                         match v {
@@ -245,11 +248,20 @@ impl FtsCache {
     }
 
     #[inline]
-    fn arc_downcast<T>(value: Arc<dyn Any + Send + Sync>) -> Arc<T>
+    fn arc_downcast<T>(value: Arc<dyn Any + Send + Sync>) -> Result<Arc<T>>
     where
         T: 'static + Send + Sync,
     {
-        value.downcast::<T>().unwrap()
+        value.downcast::<T>().map_err(|_| {
+            warn!(
+                "fts cache entry type mismatch, dropping cached value";
+                "expected" => std::any::type_name::<T>()
+            );
+            anyhow!(
+                "cached value type mismatch for {}",
+                std::any::type_name::<T>()
+            )
+        })
     }
 
     #[inline]

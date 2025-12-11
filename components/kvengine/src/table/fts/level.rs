@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use tikv_util::warn;
+
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
 
 /// Management structure for FTS files across all levels
@@ -154,7 +156,14 @@ impl FtsLevels {
             files_in_lp.push(file);
         }
         for lp_key in touched_lps {
-            self.l2.get_mut(&lp_key).unwrap().sort_by_key(|f| f.id());
+            if let Some(files) = self.l2.get_mut(&lp_key) {
+                files.sort_by_key(|f| f.id());
+            } else {
+                warn!(
+                    "fts l2 insertion skipped missing lp bucket, lp_key: {}",
+                    hexhex::hex(&lp_key)
+                );
+            }
         }
     }
 

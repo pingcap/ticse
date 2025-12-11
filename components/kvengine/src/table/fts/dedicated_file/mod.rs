@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes};
 use hexhex::hex;
 use kvenginepb::{fts as ftspb, FtsDedFileInfo};
 use protobuf::Message;
+use tikv_util::warn;
 use xorf::BinaryFuse8;
 
 use super::iter::{CommonPk, IntPk, PkType};
@@ -1003,11 +1004,36 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
         if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
             let start_offset = local_i * 8; // Each encoded i64 is exactly 8 bytes
             let end_offset = start_offset + 8;
-            self.pk_data.slice(start_offset..end_offset)
+            if end_offset <= self.pk_data.len() {
+                self.pk_data.slice(start_offset..end_offset)
+            } else {
+                warn!(
+                    "fts dedicated file pk access out of bounds";
+                    "doc_id" => local_i,
+                    "pk_len" => self.pk_data.len(),
+                    "n_pk" => self.n_pk
+                );
+                Bytes::new()
+            }
         } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
-            let start_offset = self.unsafe_pk_common_offsets[local_i] as usize;
-            let end_offset = self.unsafe_pk_common_offsets[local_i + 1] as usize;
-            self.pk_data.slice(start_offset..end_offset)
+            match (
+                self.unsafe_pk_common_offsets.get(local_i),
+                self.unsafe_pk_common_offsets.get(local_i + 1),
+            ) {
+                (Some(start), Some(end)) if (*end as usize) <= self.pk_data.len() => {
+                    self.pk_data.slice(*start as usize..*end as usize)
+                }
+                _ => {
+                    warn!(
+                        "fts dedicated file pk access out of bounds";
+                        "doc_id" => local_i,
+                        "pk_len" => self.pk_data.len(),
+                        "offsets_len" => self.unsafe_pk_common_offsets.len(),
+                        "n_pk" => self.n_pk
+                    );
+                    Bytes::new()
+                }
+            }
         } else {
             panic!("Unsupported Pk type");
         }

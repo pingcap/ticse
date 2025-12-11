@@ -102,7 +102,9 @@ impl PackedFileLpIterator {
                 self.current_entry_idx = 0;
             }
 
-            let data_block = self.current_data_block.as_ref().unwrap();
+            let Some(data_block) = self.current_data_block.as_ref() else {
+                return Ok(None);
+            };
             // Check if we have exhausted all entries (lps) in the current data block
             if self.current_entry_idx < data_block.n_entries as usize {
                 let lp = data_block.lp_at(self.current_entry_idx)?;

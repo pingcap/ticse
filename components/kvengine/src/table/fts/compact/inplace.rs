@@ -232,10 +232,11 @@ pub async fn rewrite_dedicated_file(
                     )?);
                 }
                 let pk = Pk::decode(pk_encoded.as_ref())?;
-                builder
-                    .as_mut()
-                    .unwrap()
-                    .add_pk(pk, version, is_deleted != 0)?;
+                if let Some(builder) = builder.as_mut() {
+                    builder.add_pk(pk, version, is_deleted != 0)?;
+                } else {
+                    bail!("failed to initialize dedicated file builder before adding pk");
+                }
             } else {
                 alive.remove(idx);
                 removed_any = true;
@@ -251,7 +252,9 @@ pub async fn rewrite_dedicated_file(
             return Ok(InplaceResult::NoChange);
         }
 
-        let builder = builder.expect("builder must exist when entries are kept");
+        let Some(builder) = builder else {
+            bail!("dedicated builder missing after retaining entries for lp");
+        };
         let mut buffer_alive = Vec::new();
         alive.serialize(&mut buffer_alive)?;
         let index = file.cached_read_index().await?.tantivy_index().clone();

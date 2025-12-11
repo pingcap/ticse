@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use clara_fts::TantivyIndexWriter;
 use cloud_encryption::EncryptionKey;
+use tikv_util::warn;
 
 use crate::table::{
     columnar::{
@@ -117,9 +118,21 @@ pub async fn columnar_l0_to_fts_l0(
         // This creates an optimized schema that only includes the handle, versions, and
         // text columns that are referenced by fulltext indexes.
 
-        let index_def = fts_indexes_by_table.get(&table_id).unwrap().as_slice();
+        let Some(index_def) = fts_indexes_by_table.get(&table_id) else {
+            warn!(
+                "fts l0 build skipped missing index defs";
+                "table_id" => table_id
+            );
+            continue;
+        };
         let schema: Schema = {
-            let full_schema = opts.schema_file.get_table(table_id).unwrap();
+            let Some(full_schema) = opts.schema_file.get_table(table_id) else {
+                warn!(
+                    "fts l0 build skipped missing schema";
+                    "table_id" => table_id
+                );
+                continue;
+            };
             needed_col_ids.clear();
             for idx in index_def {
                 needed_col_ids.insert(idx.col_id);

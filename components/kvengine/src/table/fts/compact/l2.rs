@@ -243,7 +243,9 @@ pub fn pick_l2_merge_files(
             current_max_log = log;
             levels.push(Vec::new());
         }
-        levels.last_mut().unwrap().push(f);
+        if let Some(level) = levels.last_mut() {
+            level.push(f);
+        }
     }
 
     let mut best: Option<Plan> = None;

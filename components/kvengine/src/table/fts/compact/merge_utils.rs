@@ -5,7 +5,7 @@ use std::{
     collections::BinaryHeap,
 };
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use clara_fts::TrackedDirectory;
 use tantivy::{
@@ -218,7 +218,11 @@ pub fn merge_tantivy_indexes(
         .iter()
         .map(|index| {
             let segments = index.searchable_segments()?;
-            Ok(segments.into_iter().next().unwrap())
+            let first = segments
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("no searchable segments available for merge"))?;
+            Ok(first)
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -310,7 +314,10 @@ pub fn rewrite_single_index(
     if segments.len() != 1 {
         bail!("Expected exactly one segment, got {}", segments.len());
     }
-    let segment = segments.into_iter().next().unwrap();
+    let segment = segments
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("expected single segment for rewrite"))?;
     let alive_opt = if let Some(bytes) = alive_bitset_bytes {
         let abs = AliveBitSet::open(OwnedBytes::new(bytes));
         let expected = segment.meta().max_doc();

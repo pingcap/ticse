@@ -109,7 +109,10 @@ impl<Pk: PkType> OrderedPkIterator for DedicatedFilePkIterator<Pk> {
                 // Continue to try getting item from new block
             } else {
                 // Get next item from current block
-                let handle_block = self.current_hblock.as_ref().unwrap();
+                let Some(handle_block) = self.current_hblock.as_ref() else {
+                    // Iterator state is inconsistent, end iteration to avoid panic.
+                    return Ok(None);
+                };
                 let version = handle_block.version_at(self.next_pk);
                 let is_deleted = handle_block.is_deleted_at(self.next_pk);
                 let pk_bytes = handle_block.encoded_pk_at(self.next_pk);
