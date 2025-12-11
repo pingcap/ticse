@@ -1,8 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
-use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use dashmap::DashMap;
@@ -10,19 +9,16 @@ use http::{header, Request, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs},
-    encryption_key_from_shard_properties,
     table::{txn_file::TxnChunkBuilder, ChecksumType, InnerKey},
 };
-use load_data::dispatcher::get_shard_meta;
-use tikv_util::{box_err, warn};
 
 use crate::{
     common::{get_body, get_param, make_response},
-    error::{Error, Result},
+    encryption,
+    error::Result,
     server::Context,
 };
 
-const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const TARGET_BLOCK_ENTRIES_DEF: usize = 4096;
 
 /// Txn Chunk API
@@ -189,29 +185,14 @@ impl TxnChunkHandler {
             return Ok(keyspace_info.value().clone());
         }
 
-        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
-        let shard_meta = get_shard_meta(ctx.pd.clone(), &keyspace_start, GET_SHARD_META_TIMEOUT)
-            .await
-            .map_err(|err| {
-                Error::Other(box_err!(
-                    "get shard meta failed: {:?}, keyspace_id: {}",
-                    err,
-                    keyspace_id
-                ))
-            })?;
-        let snapshot = shard_meta.get_snapshot();
-
-        if snapshot.outer_start < keyspace_start || keyspace_end < snapshot.outer_end {
-            // Would happen if the keyspace has not been created or has been merged.
-            warn!("acquire_keyspace_info: keyspace range mismatch"; "keyspace_id" => keyspace_id, "snapshot" => ?snapshot);
-            return Err(box_err!("keyspace range mismatch"));
-        }
-
-        let encryption_key = encryption_key_from_shard_properties(
-            snapshot.get_properties(),
+        let encryption_key = encryption::fetch_encryption_key_from_tikv(
+            keyspace_id,
+            ctx.pd.clone(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
-        );
+        )
+        .await?;
+
         let keyspace_info = KeyspaceInfo { encryption_key };
         self.keyspaces.insert(keyspace_id, keyspace_info.clone());
         Ok(keyspace_info)
