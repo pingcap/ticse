@@ -18,8 +18,9 @@ use crate::{
     table::{
         self,
         columnar::{
-            get_fixed_size, Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels,
-            ColumnarMergeReader, ColumnarReader, ColumnarTableReader,
+            get_fixed_size, Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader,
+            ColumnarLevels, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
+            ColumnarTableReader,
         },
         file::{File, MmapData},
         schema_file::Schema,
@@ -902,7 +903,7 @@ pub(crate) struct VectorItemsReader {
     // The vector item already has handle, version and vector column.
     // If we need to read other columns, we can use the inner reader to read them.
     // The inner reader's schema doesn't contains the vector column.
-    inner_reader: Option<Box<dyn ColumnarReader>>,
+    inner_reader: Option<ColumnarMvccReader>,
     vector_index: VectorIndex,
     target: Vec<f32>,
     top_k: usize,
@@ -959,6 +960,7 @@ impl VectorItemsReader {
             col_levels,
             encryption_key,
             enable_distance_proj,
+            read_ts,
         )?;
 
         Ok(Self {
@@ -988,7 +990,8 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         enable_distance_proj: bool,
-    ) -> Result<Option<Box<dyn ColumnarReader>>> {
+        read_ts: u64,
+    ) -> Result<Option<ColumnarMvccReader>> {
         if schema.columns.len() == 1 {
             if enable_distance_proj {
                 if schema.columns[0].get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
@@ -1053,14 +1056,14 @@ impl VectorItemsReader {
                 }
             }
         }
-        if readers.len() == 1 {
-            Ok(Some(readers.pop().unwrap()))
+
+        let merge_reader = if readers.len() == 1 {
+            readers.pop().unwrap()
         } else {
-            Ok(Some(Box::new(ColumnarMergeReader::new(
-                inner_schema.clone(),
-                readers,
-            ))))
-        }
+            Box::new(ColumnarMergeReader::new(inner_schema.clone(), readers))
+        };
+        let mvcc_reader = ColumnarMvccReader::new(merge_reader, &inner_schema, read_ts);
+        Ok(Some(mvcc_reader))
     }
 
     /// In distance projection, last column is the distance col. We fill it
@@ -1088,7 +1091,7 @@ impl VectorItemsReader {
 
             if let Some(inner) = &mut self.inner_reader {
                 inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
+                inner.read_block(block, 1).await?;
             } else {
                 block.handles.push_value(&item.handle);
                 block.versions.push_version(item.version, false);
@@ -1121,7 +1124,7 @@ impl VectorItemsReader {
             vector_col.push_value(&vec_val_buf);
             if let Some(inner) = &mut self.inner_reader {
                 inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
+                inner.read_block(block, 1).await?;
             } else {
                 block.handles.push_value(&item.handle);
                 block.versions.push_version(item.version, false);

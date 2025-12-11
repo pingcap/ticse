@@ -652,6 +652,9 @@ pub trait ColumnarFilterReader: Send {
         start_handle: i64,
         end_handle: Option<i64>,
     ) -> crate::table::Result<()>;
+    async fn seek(&mut self, _handle: &[u8]) -> crate::table::Result<()> {
+        unimplemented!()
+    }
     fn get_schema(&self) -> &Schema;
 
     // Try read block, return the number of rows read and whether the reader is
@@ -850,6 +853,11 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         self.end_int_handle = end_handle;
         self.src.seek(&start_handle.to_le_bytes()).await?;
         self.filter.clear();
+        Ok(())
+    }
+
+    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        self.src.seek(handle).await?;
         Ok(())
     }
 
