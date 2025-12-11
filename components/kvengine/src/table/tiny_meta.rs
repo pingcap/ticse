@@ -2,37 +2,33 @@
 
 use std::{
     convert::TryFrom,
-    fmt,
+    fmt, fs,
     fs::{File, OpenOptions},
     io::{BufWriter, Read, Write},
     ops,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::channel,
-        Arc,
-    },
+    sync::Arc,
 };
 
 use bytes::{Buf, BufMut, Bytes};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use log_wrappers::Value as LogValue;
 use tikv_util::{
     box_try,
+    config::ReadableSize,
     mpsc::{paired_callback, Receiver, Sender},
-    thd_name,
     time::Instant,
 };
 
 use crate::{
     dfs::FileType,
-    error::{Error as KvError, Result as KvResult},
+    error::Result as KvResult,
     table::{
         sstable,
         sstable::{validate_checksum, SsTable},
         Error, Result,
     },
-    IoContext, Shard,
+    IoContext,
 };
 
 #[derive(Clone)]
@@ -68,6 +64,22 @@ impl TinyMeta {
             return Err(Error::InvalidFileSize);
         };
         Ok(self.data.slice(off..))
+    }
+
+    pub fn extract_tiny_meta(
+        file_id: u64,
+        ftype: FileType,
+        data: &[u8],
+        is_table_meta_data: bool,
+    ) -> Result<TypedTinyMeta> {
+        match ftype {
+            FileType::Sst => {
+                let sst_meta =
+                    SstTinyMeta::extract_from_table_data(file_id, data, is_table_meta_data)?;
+                Ok(TypedTinyMeta::Sst(sst_meta))
+            }
+            _ => Ok(TypedTinyMeta::None),
+        }
     }
 
     pub fn marshal(&self) -> Vec<u8> {
@@ -131,6 +143,13 @@ impl TypedTinyMeta {
             TypedTinyMeta::Sst(sst_meta) => Some(sst_meta),
         }
     }
+
+    pub fn tiny_meta(&self) -> Option<&TinyMeta> {
+        match self {
+            TypedTinyMeta::None => None,
+            TypedTinyMeta::Sst(sst_meta) => Some(&sst_meta.inner),
+        }
+    }
 }
 
 pub struct SstTinyMeta {
@@ -167,7 +186,7 @@ impl TryFrom<TinyMeta> for SstTinyMeta {
                 "file" => tiny_meta.file_id, "footer" => LogValue::value(&footer_data));
             debug_assert!(false);
             return Err(Error::CorruptedMetaPack(format!(
-                "{} SstTinyMeta: footer not match",
+                "SstTinyMeta: footer not match: {}",
                 tiny_meta.file_id
             )));
         }
@@ -180,6 +199,65 @@ impl TryFrom<TinyMeta> for SstTinyMeta {
 }
 
 impl SstTinyMeta {
+    fn extract_from_table_data(
+        file_id: u64,
+        data: &[u8],
+        is_table_meta_data: bool,
+    ) -> Result<Self> {
+        let data_len = data.len();
+        let Some(footer_off) = data_len.checked_sub(SsTable::footer_size()) else {
+            error!("SstTinyMeta: extract_footer: invalid file size";
+                "file" => file_id, "data_len" => data_len, "footer_length" => SsTable::footer_size());
+            return Err(Error::InvalidFileSize);
+        };
+        let footer_data = &data[footer_off..];
+        let mut footer = sstable::Footer::default();
+        footer.unmarshal(&footer_data);
+        if !footer.is_match() {
+            error!("SstTinyMeta: footer not match";
+                "file" => file_id, "footer" => LogValue::value(&footer_data));
+            debug_assert!(false);
+            return Err(Error::CorruptedMetaPack(format!(
+                "SstTinyMeta: footer not match: {}",
+                file_id
+            )));
+        }
+
+        let off = if is_table_meta_data {
+            let Some(off) = footer.tiny_meta_offset().checked_sub(footer.meta_offset()) else {
+                error!("SstTinyMeta: extract_tiny_meta: invalid footer";
+                    "file" => file_id, "footer" => LogValue::value(&footer_data));
+                debug_assert!(false);
+                return Err(Error::CorruptedMetaPack(format!(
+                    "SstTinyMeta: invalid footer: {}",
+                    file_id
+                )));
+            };
+            off as usize
+        } else {
+            0
+        };
+
+        if data_len < off {
+            error!("SstTinyMeta: extract_tiny_meta: invalid data length";
+                "file" => file_id, "data_len" => data_len, "off" => off);
+            debug_assert!(false);
+            return Err(Error::CorruptedMetaPack(format!(
+                "SstTinyMeta: invalid data length: {}",
+                file_id
+            )));
+        }
+
+        let tiny_meta_data = &data[off..];
+        Ok(Self {
+            inner: TinyMeta {
+                file_id,
+                data: Bytes::copy_from_slice(tiny_meta_data),
+            },
+            footer,
+        })
+    }
+
     fn try_read(&self, off: u64, length: usize) -> Option<Bytes> {
         let tiny_meta_off = self.footer.tiny_meta_offset() as u64;
         if off >= tiny_meta_off && off + length as u64 <= self.file_size() {
@@ -281,58 +359,8 @@ impl ops::Deref for MetaPackReader {
 }
 
 impl MetaPackReader {
-    pub fn open(path: &Path) -> KvResult<Self> {
-        let start_time = Instant::now_coarse();
-
-        let mut metas = HashMap::default();
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(path)
-            .ctx(format!("meta_reader.open.{}", path.display()))?;
-
-        let mut buf = vec![];
-        f.read_to_end(&mut buf).ctx("meta_reader.read")?;
-        let mut slice: &[u8] = &buf;
-        let total_len = slice.remaining();
-
-        if let Err(err) = MetaPackHeader::unmarshal(&mut slice) {
-            if total_len != 0 {
-                warn!("TinyMetaReader: unmarshal header error: {:?}", err);
-                f.set_len(0).ctx("meta_reader.truncate")?;
-            }
-
-            let header = MetaPackHeader::default();
-            let header_bytes = header.marshal();
-            f.write_all(&header_bytes).ctx("meta_reader.write_header")?;
-            return Ok(MetaPackReader::default());
-        }
-
-        while slice.has_remaining() {
-            let last_remaining = slice.remaining();
-            let meta = match TinyMeta::unmarshal(&mut slice) {
-                Ok(meta) => meta,
-                Err(err) => {
-                    // The last entry may be incomplete due to crash during writing.
-                    let read_len = total_len - last_remaining;
-                    warn!(
-                        "meta_reader.unmarshal error: {:?}, truncate len: {}",
-                        err, read_len
-                    );
-                    f.set_len(read_len as u64)
-                        .ctx("meta_reader.truncate_incomplete")?;
-                    break;
-                }
-            };
-            metas.insert(meta.file_id, meta);
-        }
-
-        info!("TinyMetaReader: load pack";
-            "metas" => metas.len(), "pack_size" => buf.len(),
-            "takes" => ?start_time.saturating_elapsed());
-
-        let core = ReaderCore { metas };
+    pub fn open(path: &Path, writable: bool) -> KvResult<Self> {
+        let (core, _) = ReaderCore::open_core(path, writable)?;
         Ok(MetaPackReader {
             core: Arc::new(core),
         })
@@ -345,8 +373,72 @@ pub struct ReaderCore {
 }
 
 impl ReaderCore {
+    fn open_core(path: &Path, writable: bool) -> KvResult<(Self, u64 /* pack_size */)> {
+        let start_time = Instant::now_coarse();
+
+        let mut metas = HashMap::default();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .create(writable)
+            .open(path)
+            .ctx(format!("meta_reader.open.{}", path.display()))?;
+
+        let mut buf = vec![];
+        f.read_to_end(&mut buf).ctx("meta_reader.read")?;
+        let mut slice: &[u8] = &buf;
+        let pack_size = slice.remaining();
+
+        if let Err(err) = MetaPackHeader::unmarshal(&mut slice) {
+            if pack_size != 0 {
+                warn!("TinyMetaReader: unmarshal header error: {:?}", err);
+                if writable {
+                    f.set_len(0).ctx("meta_reader.truncate")?;
+                }
+            }
+
+            if writable {
+                let header = MetaPackHeader::default();
+                let header_bytes = header.marshal();
+                f.write_all(&header_bytes).ctx("meta_reader.write_header")?;
+            }
+            return Ok((ReaderCore::default(), pack_size as u64));
+        }
+
+        while slice.has_remaining() {
+            let last_remaining = slice.remaining();
+            let meta = match TinyMeta::unmarshal(&mut slice) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    // The last entry may be incomplete due to crash during writing.
+                    let read_len = pack_size - last_remaining;
+                    warn!(
+                        "meta_reader.unmarshal error: {:?}, truncate len: {}",
+                        err, read_len
+                    );
+                    if writable {
+                        f.set_len(read_len as u64)
+                            .ctx("meta_reader.truncate_incomplete")?;
+                    }
+                    break;
+                }
+            };
+            metas.insert(meta.file_id, meta);
+        }
+
+        info!("TinyMetaReader: load pack";
+            "metas" => metas.len(), "pack_size" => pack_size,
+            "takes" => ?start_time.saturating_elapsed());
+
+        Ok((ReaderCore { metas }, pack_size as u64))
+    }
+
     pub fn get(&self, file_id: u64) -> Option<TinyMeta> {
         self.metas.get(&file_id).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.metas.len()
     }
 }
 
@@ -355,11 +447,64 @@ pub enum MetaPackTask {
     Stop(Box<dyn FnOnce(Result<()>) + Send>),
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct MetaPackConfig {
+    /// Whether to enable tables meta pack.
+    ///
+    /// When enabled, tables' tiny meta (footer + properties) will be packed
+    /// into a single file to reduce the IOPS and increase the speed for
+    /// kvengine startup.
+    pub enable: bool,
+
+    /// Maximum number of pending tasks in the channel.
+    pub max_pending: usize,
+
+    /// Check whether to compact after append `trigger_compact_threshold` bytes
+    /// of meta data.
+    pub check_compact_threshold: ReadableSize,
+    /// The ratio of `all_files_in_pack / all_files_in_kvengine` when trigger a
+    /// compaction.
+    pub compact_ratio: f64,
+}
+
+impl Default for MetaPackConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            max_pending: 1_000_000, // 100MB as each meta is about 100 bytes.
+            check_compact_threshold: ReadableSize::mb(1),
+            compact_ratio: 2.0,
+        }
+    }
+}
+
 pub struct MetaPacker {
+    config: MetaPackConfig,
     path: PathBuf,
-    tx: Sender<MetaPackTask>,
-    rx: Option<Receiver<MetaPackTask>>,
-    reader: MetaPackReader,
+    worker_tx: Sender<MetaPackTask>,
+    worker_rx: Option<Receiver<MetaPackTask>>,
+    reader: Option<MetaPackReader>,
+    init_metas_count: usize,
+}
+
+impl MetaPacker {
+    pub fn stop(&self) {
+        let (cb, rx) = paired_callback();
+        if self.worker_tx.send(MetaPackTask::Stop(cb)).is_ok() {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    error!("MetaPacker stop error: {:?}", err);
+                    debug_assert!(false);
+                }
+                Err(err) => {
+                    warn!("MetaPacker stop callback recv error: {:?}", err);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -383,29 +528,32 @@ impl MetaPackScheduler {
 }
 
 impl MetaPacker {
-    pub fn new(path: PathBuf, channel_cap: usize) -> KvResult<Self> {
-        let reader = MetaPackReader::open(&path)?;
-        let (tx, rx) = tikv_util::mpsc::bounded(channel_cap);
+    pub fn new(path: PathBuf, config: MetaPackConfig) -> KvResult<Self> {
+        let reader = MetaPackReader::open(&path, true)?;
+        let init_metas_count = reader.len();
+        let (tx, rx) = tikv_util::mpsc::bounded(config.max_pending);
         Ok(MetaPacker {
+            config,
             path,
-            tx,
-            rx: Some(rx),
-            reader,
+            worker_tx: tx,
+            worker_rx: Some(rx),
+            reader: Some(reader),
+            init_metas_count,
         })
     }
 
-    pub fn get_reader(&self) -> MetaPackReader {
-        self.reader.clone()
+    pub fn take_reader(&mut self) -> Option<MetaPackReader> {
+        self.reader.take()
     }
 
     pub fn get_scheduler(&self) -> MetaPackScheduler {
         MetaPackScheduler {
-            tx: self.tx.clone(),
+            tx: self.worker_tx.clone(),
         }
     }
 
     pub fn start_worker(&mut self, kv: crate::Engine) -> KvResult<()> {
-        if self.rx.is_none() {
+        if self.worker_rx.is_none() {
             // The worker has already started.
             return Ok(());
         }
@@ -417,9 +565,13 @@ impl MetaPacker {
         let writer = BufWriter::new(f);
 
         let mut worker = MetasPackWorker {
+            config: self.config.clone(),
             path: self.path.clone(),
+            rx: self.worker_rx.take().unwrap(),
+            kv,
             writer: Some(writer),
-            rx: self.rx.take().unwrap(),
+            metas_count: self.init_metas_count,
+            written_bytes: 0,
         };
         std::thread::Builder::new()
             .name("metas-packer".to_string())
@@ -432,9 +584,15 @@ impl MetaPacker {
 }
 
 struct MetasPackWorker {
+    config: MetaPackConfig,
     path: PathBuf,
-    writer: Option<BufWriter<File>>,
     rx: Receiver<MetaPackTask>,
+    kv: crate::Engine,
+
+    writer: Option<BufWriter<File>>,
+
+    metas_count: usize,
+    written_bytes: u64,
 }
 
 impl MetasPackWorker {
@@ -445,14 +603,15 @@ impl MetasPackWorker {
                     if let Err(err) = self.handle_pack(meta) {
                         error!("MetaPacker pack error: {:?}", err);
                     }
+
+                    if self.written_bytes >= self.config.check_compact_threshold.0 {
+                        self.written_bytes = 0;
+                        self.try_compact();
+                    }
                 }
                 MetaPackTask::Stop(cb) => {
                     let res = self.handle_stop();
-                    if let Err(e) = &res {
-                        error!("MetaPacker stop error: {:?}", e);
-                    }
                     cb(res);
-                    info!("MetaPacker stopped");
                     return;
                 }
             };
@@ -463,6 +622,9 @@ impl MetasPackWorker {
         if let Some(writer) = self.writer.as_mut() {
             let buf = meta.marshal();
             writer.write_all(&buf).ctx("handle_pack.write")?;
+
+            self.written_bytes += buf.len() as u64;
+            self.metas_count += 1;
         }
         Ok(())
     }
@@ -470,8 +632,117 @@ impl MetasPackWorker {
     fn handle_stop(&mut self) -> Result<()> {
         if let Some(mut writer) = self.writer.take() {
             box_try!(writer.flush());
-            box_try!(writer.get_mut().sync_data())
+            box_try!(writer.get_ref().sync_data());
+
+            info!("MetaPacker stopped");
         }
         Ok(())
+    }
+
+    fn try_compact(&mut self) {
+        let exist_files = self.collect_exist_files();
+        if (self.metas_count as f64) / (exist_files.len() as f64) >= self.config.compact_ratio {
+            if let Err(err) = self.compact(exist_files) {
+                warn!("MetaPacker compact error: {:?}", err);
+            }
+        }
+    }
+
+    fn compact(&mut self, exist_files: HashSet<u64>) -> KvResult<()> {
+        let start_time = Instant::now_coarse();
+
+        if let Some(writer) = self.writer.as_mut() {
+            writer.flush().ctx("compact.writer_flush")?;
+        } else {
+            // Stopped.
+            return Ok(());
+        }
+
+        let (reader, origin_pack_size) = box_try!(ReaderCore::open_core(&self.path, false));
+        let origin_metas_count = reader.metas.len();
+
+        let compact_path = self.path.with_extension("compact");
+        let mut compact_writer = {
+            let f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&compact_path)
+                .ctx(format!("compact.open_compact.{}", self.path.display()))?;
+            BufWriter::new(f)
+        };
+
+        let mut new_metas_count = 0usize;
+        let mut new_pack_size = 0u64;
+        let mut drop_metas_count = 0usize;
+
+        let header = MetaPackHeader::default();
+        let header_bytes = header.marshal();
+        new_pack_size += header_bytes.len() as u64;
+        compact_writer
+            .write_all(&header_bytes)
+            .ctx("compact.write_header")?;
+
+        for tiny_meta in reader.metas.values() {
+            if exist_files.contains(&tiny_meta.file_id) {
+                let buf = tiny_meta.marshal();
+                compact_writer
+                    .get_ref()
+                    .write_all(&buf)
+                    .ctx("compact.write")?;
+
+                new_metas_count += 1;
+                new_pack_size += buf.len() as u64;
+            } else {
+                drop_metas_count += 1;
+            }
+        }
+
+        compact_writer.flush().ctx("compact.flush")?;
+        compact_writer
+            .get_ref()
+            .sync_data()
+            .ctx("compact.sync_data")?;
+
+        fs::rename(compact_path, &self.path).ctx("compact.rename")?;
+        if let Some(parent) = self.path.parent() {
+            file_system::sync_dir(parent).ctx("compact.sync_dir")?;
+        }
+
+        let f = OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .ctx(format!("meta_worker.open.{}", self.path.display()))?;
+        let writer = BufWriter::new(f);
+        self.writer = Some(writer);
+        self.metas_count = new_metas_count;
+
+        info!("MetaPacker compacted";
+            "exist_files" => exist_files.len(),
+            "origin_metas" => origin_metas_count,
+            "new_metas" => new_metas_count,
+            "origin_pack_size" => origin_pack_size,
+            "new_pack_size" => new_pack_size,
+            "drop_metas" => drop_metas_count,
+            "takes" => ?start_time.saturating_elapsed());
+
+        Ok(())
+    }
+
+    fn collect_exist_files(&self) -> HashSet<u64> {
+        let mut exist_files = HashSet::default();
+
+        exist_files.extend(self.kv.get_files_in_blacklist().as_ref());
+
+        let shard_id_vers = self.kv.get_all_shard_id_vers();
+        for id_ver in shard_id_vers {
+            let Some(shard) = self.kv.get_shard(id_ver.id) else {
+                continue;
+            };
+            exist_files.extend(shard.get_all_sst_files());
+            // TODO: Handle other file types.
+        }
+
+        exist_files
     }
 }

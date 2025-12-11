@@ -142,9 +142,13 @@ impl RecoverHandler {
         self.merged_engine = merged_engine;
     }
 
-    pub fn set_meta_pack(&mut self, scheduler: MetaPackScheduler, reader: MetaPackReader) {
-        self.meta_pack_scheduler = Some(scheduler);
-        self.meta_pack_reader = Some(reader);
+    pub fn set_meta_pack(
+        &mut self,
+        scheduler: Option<MetaPackScheduler>,
+        reader: Option<MetaPackReader>,
+    ) {
+        self.meta_pack_scheduler = scheduler;
+        self.meta_pack_reader = reader;
     }
 
     pub fn set_black_list(&mut self, black_list: BlackList) {

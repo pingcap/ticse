@@ -42,7 +42,7 @@ use crate::{
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
         sstable::{BlockCache, MAGIC_NUMBER},
-        tiny_meta::{MetaPackReader, MetaPackScheduler, MetaPacker},
+        tiny_meta::{MetaPackReader, MetaPackScheduler},
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
@@ -193,7 +193,6 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
-        en.loaded.store(true, Ordering::Relaxed);
         let flush_en = en.clone();
         en.add_worker_handle(
             thread::Builder::new()
@@ -302,6 +301,10 @@ impl Engine {
         Ok(())
     }
 
+    pub fn set_loaded(&self) {
+        self.loaded.store(true, Ordering::Relaxed);
+    }
+
     // This method is used for merged_engine to prepare remote files for recovery.
     pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
@@ -364,10 +367,6 @@ impl Engine {
         }
         self.flush_tx.send(FlushMsg::Stop).unwrap();
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
-
-        if let Some(meta_pack_scheduler) = self.meta_pack_scheduler.as_ref() {
-            meta_pack_scheduler.stop();
-        }
 
         self.join_workers();
     }

@@ -139,14 +139,6 @@ pub struct Config {
 
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
-    /// Support tables meta pack.
-    ///
-    /// When enabled, tables' tiny meta (footer + properties) will be packed
-    /// into a single file to reduce the IOPS and increase the speed for
-    /// kvengine startup.
-    pub meta_pack: bool,
-    pub meta_pack_channel_cap: usize,
-
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     pub ia: IaConfig,
 
@@ -199,8 +191,6 @@ impl Default for Config {
             build_columnar: false,
             read_columnar: false,
             gc_lock_extra_cf: true,
-            meta_pack: false,
-            meta_pack_channel_cap: 100_000, // 10MB when each meta is about 100 bytes.
         }
     }
 }

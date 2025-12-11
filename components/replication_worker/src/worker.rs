@@ -355,6 +355,7 @@ impl ReplicationWorker {
             sp_mgr.shutdown();
         }
         self.shutdown_report_region_loops();
+        self.merged_engine.close();
     }
 
     fn shutdown_report_region_loops(&mut self) {

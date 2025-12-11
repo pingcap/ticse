@@ -155,7 +155,11 @@ pub struct LocalFile {
 }
 
 impl LocalFile {
-    pub fn open(
+    pub fn open(id: u64, path: PathBuf) -> table::Result<LocalFile> {
+        Self::open_ext(id, path, None, None, false)
+    }
+
+    pub fn open_ext(
         id: u64,
         path: PathBuf,
         size_opt: Option<u64>,
