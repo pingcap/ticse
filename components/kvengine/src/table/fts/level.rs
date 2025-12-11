@@ -223,6 +223,11 @@ impl FtsLevels {
             && (max_columnar_l0_version > self.l0_snap_version || !self.pending_l0_ids.is_empty())
     }
 
+    /// Check if the FTS levels are empty.
+    pub fn is_empty(&self) -> bool {
+        self.tracked_indexes.is_empty()
+    }
+
     /// Returns all tracked FTS file IDs grouped by level.
     /// The first entry contains L0 IDs, the second contains L1 IDs.
     pub fn get_all_file_ids(&self) -> [Vec<u64>; 3] {

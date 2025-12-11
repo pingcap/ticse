@@ -1408,25 +1408,27 @@ impl ShardMeta {
         snap.set_fts_l0_files(self.fts_l0_files.clone().into());
         snap.set_fts_l1_files(self.fts_l1_files.clone().into());
         snap.set_fts_l2_files(self.fts_l2_files.clone().into());
-        let mut fts_pending_l0_ids: Vec<u64> = self
-            .fts_pending_l0_ids
-            .iter()
-            .filter(|id| self.files.contains_key(id))
-            .copied()
-            .collect();
-        fts_pending_l0_ids.extend(
-            self.files
+        if !self.fts_indexes.is_empty() {
+            let mut fts_pending_l0_ids: Vec<u64> = self
+                .fts_pending_l0_ids
                 .iter()
-                .filter(|(_, fm)| {
-                    fm.file_type == FileType::Columnar
-                        && fm.get_level() == 0
-                        && fm.get_snap_version() > self.fts_l0_snap_version
-                })
-                .map(|(id, _)| *id),
-        );
-        fts_pending_l0_ids.sort_unstable();
-        fts_pending_l0_ids.dedup();
-        snap.set_fts_pending_l0_ids(fts_pending_l0_ids);
+                .filter(|id| self.files.contains_key(id))
+                .copied()
+                .collect();
+            fts_pending_l0_ids.extend(
+                self.files
+                    .iter()
+                    .filter(|(_, fm)| {
+                        fm.file_type == FileType::Columnar
+                            && fm.get_level() == 0
+                            && fm.get_snap_version() > self.fts_l0_snap_version
+                    })
+                    .map(|(id, _)| *id),
+            );
+            fts_pending_l0_ids.sort_unstable();
+            fts_pending_l0_ids.dedup();
+            snap.set_fts_pending_l0_ids(fts_pending_l0_ids);
+        }
         snap
     }
 

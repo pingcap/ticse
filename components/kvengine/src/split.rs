@@ -272,19 +272,6 @@ impl Engine {
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
     }
 
-    fn refresh_fts_pending_l0_ids(&self, shard: &Shard) {
-        let data = shard.get_data();
-        let pending_ids = collect_pending_fts_l0_ids(&data);
-        if pending_ids == data.fts_levels.pending_l0_ids {
-            return;
-        }
-        let mut fts_levels = data.fts_levels.clone();
-        fts_levels.set_pending_l0_ids(pending_ids);
-        let mut builder = ShardDataBuilder::new(data);
-        builder.set_fts_levels(fts_levels);
-        shard.set_data(builder.build());
-    }
-
     pub fn check_merge(
         &self,
         source_id: u64,
@@ -392,7 +379,6 @@ impl Engine {
         }
 
         self.prepare_update_shard_version(&old_shard, sequence, true);
-        self.refresh_fts_pending_l0_ids(&old_shard);
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
         // source shard may have non-empty mem-table, we need to flush them before
         // commit merge. The initial_flushed of the new shard is false, set the
@@ -730,11 +716,13 @@ impl Engine {
             }
             fts_levels.insert_l2_file(file);
         }
-        let mut pending_l0_ids = fts_levels.pending_l0_ids.clone();
-        pending_l0_ids.extend_from_slice(source_snap.get_fts_pending_l0_ids());
-        pending_l0_ids.sort_unstable();
-        pending_l0_ids.dedup();
-        fts_levels.set_pending_l0_ids(pending_l0_ids);
+        if !fts_levels.is_empty() {
+            let mut pending_l0_ids = collect_pending_fts_l0_ids(&old_data);
+            pending_l0_ids.extend_from_slice(source_snap.get_fts_pending_l0_ids());
+            pending_l0_ids.sort_unstable();
+            pending_l0_ids.dedup();
+            fts_levels.set_pending_l0_ids(pending_l0_ids);
+        }
         fts_levels.l0_snap_version = max(
             fts_levels.l0_snap_version,
             source_snap.get_fts_l0_snap_version().into(),
@@ -852,6 +840,23 @@ fn split_fts_levels(
             })
             .cloned()
     }));
+    let pending_l0_ids: Vec<u64> = old_levels
+        .pending_l0_ids
+        .iter()
+        .filter(|&id| {
+            let file = old_levels.l0().iter().find(|file| file.id() == *id);
+            if let Some(file) = file {
+                return fts_file_overlaps(
+                    shard_bound,
+                    file.props().get_smallest_key(),
+                    file.props().get_biggest_key(),
+                );
+            }
+            false
+        })
+        .copied()
+        .collect();
+    new_levels.set_pending_l0_ids(pending_l0_ids);
     new_levels
 }
 
