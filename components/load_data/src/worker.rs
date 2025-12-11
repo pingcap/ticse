@@ -49,9 +49,8 @@ use crate::{
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
-        LOAD_DATA_CREATING_FILE_COUNTER, LOAD_DATA_INGEST_RANEG_GROUP_FAILURES_COUNTER,
-        LOAD_DATA_INGEST_SST_FILE_COUNTER, LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER,
-        LOAD_DATA_WRU_COST_COUNTER,
+        LOAD_DATA_INGEST_RANEG_GROUP_FAILURES_COUNTER, LOAD_DATA_INGEST_SST_FILE_COUNTER,
+        LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER, LOAD_DATA_WRU_COST_COUNTER,
     },
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskScheduler,
@@ -493,7 +492,12 @@ impl KvPairsWorker {
             file_metas.push(unhandled_flush_file.file_meta);
         }
         let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
-        self.scheduler.add_flushed_files(need_handled, 0, &self.task_ctx.task_id, keyspace_id);
+        self.scheduler.add_flushed_files(
+            need_handled,
+            "l0_kv_pairs",
+            &self.task_ctx.task_id,
+            keyspace_id,
+        );
 
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l0_flushed_info(
@@ -746,7 +750,7 @@ impl KvPairsWorker {
                             if flushed_files_count == FILE_COUNTING_STEP {
                                 self.scheduler.add_flushed_files(
                                     FILE_COUNTING_STEP,
-                                    1,
+                                    "l1_kv_pairs",
                                     &self.task_ctx.task_id,
                                     keyspace_id,
                                 );
@@ -779,7 +783,7 @@ impl KvPairsWorker {
                     if flushed_files_count == FILE_COUNTING_STEP {
                         self.scheduler.add_flushed_files(
                             FILE_COUNTING_STEP,
-                            1,
+                            "l1_kv_pairs",
                             &self.task_ctx.task_id,
                             keyspace_id,
                         );
@@ -796,7 +800,7 @@ impl KvPairsWorker {
         }
         self.scheduler.add_flushed_files(
             flushed_files_count,
-            1,
+            "l1_kv_pairs",
             &self.task_ctx.task_id,
             keyspace_id,
         );
@@ -1339,8 +1343,11 @@ impl BuildingWorker {
                         self.sst_metas.push(sst_meta);
                         created_file_count += 1;
                         if created_file_count == FILE_COUNTING_STEP {
-                            self.scheduler
-                                .add_created_files(FILE_COUNTING_STEP, &self.task_ctx.task_id, keyspace_id);
+                            self.scheduler.add_created_files(
+                                FILE_COUNTING_STEP,
+                                &self.task_ctx.task_id,
+                                keyspace_id,
+                            );
                             created_file_count = 0;
                         }
                     }
@@ -1360,8 +1367,11 @@ impl BuildingWorker {
                     self.sst_metas.push(sst_meta);
                     created_file_count += 1;
                     if created_file_count == FILE_COUNTING_STEP {
-                            self.scheduler
-                                .add_created_files(FILE_COUNTING_STEP, &self.task_ctx.task_id, keyspace_id);
+                        self.scheduler.add_created_files(
+                            FILE_COUNTING_STEP,
+                            &self.task_ctx.task_id,
+                            keyspace_id,
+                        );
                         created_file_count = 0;
                     }
                 }
