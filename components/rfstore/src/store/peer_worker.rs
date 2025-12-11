@@ -37,6 +37,10 @@ use tikv_util::{
 use super::{metrics::*, *};
 use crate::RaftRouter;
 
+// If an `ApplyFuture`'s running time exceeds this threshold, it should
+// call `reschedule` to release the thread for other tasks.
+const APPLY_FUTURE_RESCHEDURE_DURATION: Duration = Duration::from_millis(5);
+
 #[derive(Clone)]
 pub(crate) struct PeerStates {
     pub(crate) applier: Arc<Mutex<Applier>>,
@@ -836,10 +840,14 @@ pub(crate) struct ApplyTask {
 #[derive(Default)]
 pub(crate) struct ApplyTaskState {
     pub(crate) pending_msgs: VecDeque<ApplyTask>,
-    // true means an `ApplyFuture` is spawned but not finished yet.
-    // PeerWorker should only set it to true and spawn a new `ApplyFuture`
-    // iff it's false. ApplyFuture should reset it to false after finishing
-    // running.
+    /// Indicates whether the corresponding `ApplyFuture` to this region is
+    /// currently running.
+    ///
+    /// **Lifecycle & Responsibility:**
+    /// - The `PeerWorker` must **only** set this to `true` and spawn a new
+    ///   `ApplyFuture` when its current value is `false`.
+    /// - The `ApplyFuture` itself **must** reset this flag to `false` upon
+    ///   completion.
     pub(crate) is_running: bool,
 }
 
@@ -855,12 +863,9 @@ pub(crate) struct ApplyFuture {
 
 impl std::future::Future for ApplyFuture {
     type Output = ();
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> Poll<Self::Output> {
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let start = Instant::now();
+        let start = Instant::now_coarse();
 
         let apply_ctx = APPLY_CTX_STATE.with_borrow_mut(|c| {
             // SAFETY: this call is safe because we have already init the ApplyContext when
@@ -872,8 +877,8 @@ impl std::future::Future for ApplyFuture {
             }
         });
         let mut count = 0;
+        let mut res = Poll::Ready(());
         loop {
-            count += 1;
             let mut batch = {
                 let mut pending_state = this.apply_task_state.lock().unwrap();
                 assert_eq!(pending_state.is_running, true);
@@ -885,6 +890,7 @@ impl std::future::Future for ApplyFuture {
                     }
                 }
             };
+            count += 1;
 
             let mut applier = this.applier.lock().unwrap();
 
@@ -900,11 +906,18 @@ impl std::future::Future for ApplyFuture {
 
             applier.update_memory_trace(&mut Default::default());
             apply_ctx.maybe_flush_metrics();
+
+            if start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION {
+                let mut reschedule_fut = yatp::task::future::reschedule();
+                if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
+                    res = Poll::Pending;
+                    break;
+                }
+            }
         }
         let total_duration = start.saturating_elapsed_secs();
         apply_ctx.fut_handle_batch_count.observe(count as f64);
         apply_ctx.future_exec_dur.observe(total_duration);
-
-        Poll::Ready(())
+        res
     }
 }
