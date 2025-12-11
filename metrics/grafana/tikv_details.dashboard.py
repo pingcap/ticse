@@ -2836,42 +2836,6 @@ def RaftLog() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Raft log GC write duration",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=10),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_raftstore_raft_log_gc_write_duration_secs",
-                            by_labels=["instance"],
-                        ),
-                        legend_format="99.99%-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_histogram_avg(
-                            "tikv_raftstore_raft_log_gc_write_duration_secs",
-                            by_labels=["instance"],
-                        ),
-                        legend_format="avg-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Raft log GC write operations",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_raft_log_gc_write_duration_secs_count",
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="Raft log fetch",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
