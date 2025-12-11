@@ -9,6 +9,7 @@ mod error;
 mod kube;
 mod metrics;
 mod provisioned;
+mod safepoint;
 mod scheduler;
 mod ticdc_util;
 mod util;
@@ -96,6 +97,15 @@ pub struct ReplicationWorkerConfig {
     /// The address keywords of stores to be skipped during replication.
     pub skip_store_addr_keywords: Vec<String>,
 
+    /// The min/max time span of a WAL target since the last one. Ref:
+    /// WalProgressFetcher.
+    pub min_wal_target_time_span: ReadableDuration,
+    pub max_wal_target_time_span: ReadableDuration,
+    /// Whether to fetch WAL target from backup. Used to work around broken
+    /// backups or bugs.
+    pub fetch_wal_target_from_backup: bool,
+
+    pub safepoint: SafepointConfig,
     pub merged_engine: MergedEngineConfig,
 }
 
@@ -113,8 +123,12 @@ impl Default for ReplicationWorkerConfig {
             incr_scan_concurrency_limit: 1024,
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
-            local_file_gc_timeout: ReadableDuration::secs(600), // 10m
+            local_file_gc_timeout: ReadableDuration::minutes(10),
             skip_store_addr_keywords: vec![],
+            min_wal_target_time_span: ReadableDuration::minutes(5),
+            max_wal_target_time_span: ReadableDuration::minutes(20),
+            fetch_wal_target_from_backup: true,
+            safepoint: Default::default(),
             merged_engine: Default::default(),
         }
     }
@@ -137,6 +151,39 @@ impl ReplicationWorkerConfig {
             && !self.cdc_sts_name.is_empty()
             && !self.namespace.is_empty()
             && std::env::var(K8S_SERVICE_HOST).is_ok()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct SafepointConfig {
+    /// `gc_ttl` is the time-to-live when replication worker set service
+    /// safepoint. It is defined the same as `gc-ttl` of TiCDC.
+    pub gc_ttl: ReadableDuration,
+    /// The time-to-live when replication worker set service safepoint during
+    /// creating changefeed to ensure that the `start_ts` of the changefeed is
+    /// available during changefeed initialization.
+    ///
+    /// The value should not be too small, or the safepoint will expire before
+    /// changefeed initialized.
+    ///
+    /// And the value should not be too large, as we do not remove the safepoint
+    /// for easier.
+    pub create_changefeed_gc_ttl: ReadableDuration,
+    /// The interval to sync GC safepoint of changefeeds from TiCDC.
+    pub sync_safepoint_interval: ReadableDuration,
+    pub sync_ticdc_timeout: ReadableDuration,
+}
+
+impl Default for SafepointConfig {
+    fn default() -> Self {
+        Self {
+            gc_ttl: ReadableDuration::hours(24),
+            create_changefeed_gc_ttl: ReadableDuration::minutes(10),
+            sync_safepoint_interval: ReadableDuration::minutes(1),
+            sync_ticdc_timeout: ReadableDuration::secs(30),
+        }
     }
 }
 
@@ -273,14 +320,20 @@ struct ReplicationService {
     kv: kvengine::Engine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
     memory_quota: MemoryQuota,
+    runtime: tokio::runtime::Handle,
 }
 
 impl ReplicationService {
-    pub fn new(kv: kvengine::Engine, scheduler: tikv_util::mpsc::Sender<CdcMsg>) -> Self {
+    pub fn new(
+        kv: kvengine::Engine,
+        scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         Self {
             kv,
             scheduler,
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
+            runtime,
         }
     }
 
@@ -467,6 +520,7 @@ impl Tikv for ReplicationService {
         let read_ts = Some(req.get_version());
         let snap_access = shard.new_snap_access();
         let task = async move {
+            tikv_util::set_current_region(region_id);
             // TODO: handle locks.
             let mut iter = snap_access
                 .new_iterator_async(WRITE_CF, false, false, read_ts, false)
@@ -492,13 +546,28 @@ impl Tikv for ReplicationService {
                 iter.next_async().await;
             }
             resp.set_pairs(kv_pairs.into());
-            sink.success(resp)
-                .unwrap_or_else(|e| {
-                    error!("kv_scan failed"; "error" => ?e);
-                })
-                .await
+            resp
         };
-        ctx.spawn(task);
+        let resp = self.runtime.spawn(tikv_util::init_task_local(task));
+        let fut = async move {
+            match resp.await {
+                Ok(resp) => sink.success(resp).await,
+                Err(err) if err.is_panic() => {
+                    panic!("kv_scan panic");
+                }
+                Err(err) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::CANCELLED,
+                        format!("{}", err),
+                    ))
+                    .await
+                }
+            }
+            .unwrap_or_else(|e| {
+                error!("kv_scan rpc failed"; "error" => ?e);
+            });
+        };
+        ctx.spawn(fut);
     }
 
     fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
@@ -521,6 +590,7 @@ impl Tikv for ReplicationService {
         let snap_access = shard.new_snap_access();
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
         let task = async move {
+            tikv_util::set_current_region(region_id);
             // TODO: handle locks.
             let item = snap_access
                 .get_async(WRITE_CF, &key, req.get_version())
@@ -530,13 +600,28 @@ impl Tikv for ReplicationService {
             } else {
                 resp.set_not_found(true);
             }
-            sink.success(resp)
-                .unwrap_or_else(|e| {
-                    error!("kv_get failed"; "error" => ?e);
-                })
-                .await
+            resp
         };
-        ctx.spawn(task);
+        let resp = self.runtime.spawn(tikv_util::init_task_local(task));
+        let fut = async move {
+            match resp.await {
+                Ok(resp) => sink.success(resp).await,
+                Err(err) if err.is_panic() => {
+                    panic!("kv_get panic");
+                }
+                Err(err) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::CANCELLED,
+                        format!("{}", err),
+                    ))
+                    .await
+                }
+            }
+            .unwrap_or_else(|e| {
+                error!("kv_get rpc failed"; "error" => ?e);
+            });
+        };
+        ctx.spawn(fut);
     }
 
     fn kv_scan_lock(

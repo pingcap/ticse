@@ -15,7 +15,7 @@ use std::{
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use cdc::{metrics::*, CdcEvent, Conn, ConnId};
-use collections::{HashMap, HashMapEntry, HashSet};
+use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
@@ -31,7 +31,7 @@ use kvproto::{
         create_change_data, ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType,
         ResolvedTs,
     },
-    metapb,
+    metapb, pdpb,
     pdpb::StoreStats,
     raft_cmdpb::AdminRequest,
     tikvpb::create_tikv,
@@ -44,7 +44,10 @@ use native_br::{
     common::{assemble_wal_chunks, collect_wal_chunks_with_retry, CollectWalChunksContext},
     wal::AssembledWalData,
 };
-use pd_client::{util::get_all_stores_except_tiflash, PdClient, RegionStat};
+use pd_client::{
+    util::{check_resp_header, get_all_stores_except_tiflash},
+    PdClient, RegionStat,
+};
 use rfengine::{RfEngine, MIN_EPOCH_ROTATE_LEN, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
@@ -69,11 +72,12 @@ use crate::{
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
+    safepoint::{KeyspaceChangefeeds, ServiceSafepointManager},
     scheduler::get_cdc_status,
     ticdc_util::TiCdcError,
     util::{
         build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc,
-        send_request_to_store, ResolvedTsStats, DISPATCH_CDC_TIMEOUT,
+        send_request_to_store, ArcTimeStamp, ResolvedTsStats, DISPATCH_CDC_TIMEOUT,
     },
     wal::{
         StoreTargetAndLag, StoreWalProgresses, UpdateWalResult, WalCache, WalProgressFetcher,
@@ -117,6 +121,7 @@ pub struct ReplicationWorker {
     kube_api: Option<Arc<KubeApi>>,
     runtime: Arc<tokio::runtime::Runtime>,
     gc_worker: Option<worker::Worker>,
+    safepoint_mgr: Option<ServiceSafepointManager>,
 
     keyspaces: HashMap<u32, Keyspace>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
@@ -135,6 +140,14 @@ pub struct ReplicationWorker {
     resolved_regions: HashMap<(TimeStamp, RequestKey), Vec<u64 /* region_id */>>,
 
     last_update_ts: TimeStamp,
+
+    /// `synced_target_ts` used for notify `WalProgressFetcher` to get next
+    /// target from rfengine or backup (for the constraint of
+    /// `max_wal_target_time_span`).
+    ///
+    /// `last_update_ts` is not used for the notification because the advance of
+    /// `last_update_ts` depends on WAL targets.
+    synced_target_ts: ArcTimeStamp,
     wal_progress_targets: WalProgressTargets,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
@@ -185,8 +198,9 @@ impl ReplicationWorker {
             .http_client(hyper::Client::builder())
             .unwrap();
         let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
+        let synced_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
-        let mut keyspaces = HashMap::default();
+        let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
         let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
@@ -216,6 +230,7 @@ impl ReplicationWorker {
                     kube_api.clone().unwrap(),
                     &config,
                     &ctx.security_config,
+                    states,
                 ))
             };
             if let Err(err) = runtime.block_on(task_service.start()) {
@@ -228,19 +243,29 @@ impl ReplicationWorker {
         let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
         gc_worker.start_with_timer("rep-gc-worker", gc_runner);
-
         let interval = config.report_region_interval.0;
         let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
+        let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
             let raft = merged_engine.get_raft();
             let kv = merged_engine.get_kv();
             let rep_pd_cli = ks.get_pd_client();
+            let ks_feeds =
+                KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
+            keyspaces_feeds.insert(keyspace_id, ks_feeds);
             ks.report_loop = Some(runtime.spawn(async move {
                 Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
             }));
         }
+        let safepoint_mgr = box_try!(ServiceSafepointManager::new(
+            ctx.config.merged_store_id,
+            ctx.pd.clone(),
+            &config,
+            runtime.handle().clone(),
+            keyspaces_feeds,
+        ));
         let mut apply_ctx =
             ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -252,11 +277,12 @@ impl ReplicationWorker {
             ctx,
             http_client: Arc::new(http_client),
             merged_engine,
-            runtime,
+            runtime: runtime.clone(),
             grpc_server: None,
             health_service: None,
             kube_api,
             gc_worker: Some(gc_worker),
+            safepoint_mgr: Some(safepoint_mgr),
             keyspaces,
             cdc_addrs,
             conns: Default::default(),
@@ -268,6 +294,7 @@ impl ReplicationWorker {
             region_to_keyspace: Default::default(),
             resolved_regions: Default::default(),
             last_update_ts: TimeStamp::zero(),
+            synced_target_ts: ArcTimeStamp::from(synced_target_ts),
             wal_progress_targets: WalProgressTargets::default(),
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
@@ -294,7 +321,11 @@ impl ReplicationWorker {
             .build_args();
         let addr = SocketAddr::from_str(&worker.config.grpc_addr).unwrap();
         let security_mgr = worker.ctx.pd.get_security_mgr();
-        let service = ReplicationService::new(worker.merged_engine.get_kv(), tx.clone());
+        let service = ReplicationService::new(
+            worker.merged_engine.get_kv(),
+            tx.clone(),
+            runtime.handle().clone(),
+        );
         let health_service = HealthService::default();
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
@@ -319,6 +350,36 @@ impl ReplicationWorker {
         }
         if let Some(gc_worker) = self.gc_worker.take() {
             gc_worker.stop()
+        }
+        if let Some(sp_mgr) = self.safepoint_mgr.take() {
+            sp_mgr.shutdown();
+        }
+        self.shutdown_report_region_loops();
+    }
+
+    fn shutdown_report_region_loops(&mut self) {
+        let report_loop_handles = self
+            .keyspaces
+            .values_mut()
+            .filter_map(|ks| ks.report_loop.take())
+            .collect::<Vec<_>>();
+        if !report_loop_handles.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for h in report_loop_handles {
+                join_set.spawn_on(
+                    async move {
+                        h.abort();
+                        if let Err(err) = h.await
+                            && err.is_panic()
+                        {
+                            panic!("report region loop panic");
+                        }
+                    },
+                    self.runtime.handle(),
+                );
+            }
+            self.runtime
+                .block_on(async { while (join_set.join_next().await).is_some() {} });
         }
     }
 
@@ -354,9 +415,11 @@ impl ReplicationWorker {
 
         WalProgressFetcher::run(
             self.ctx.pd.clone(),
+            self.synced_target_ts.clone(),
             TRACK_WAL_PROGRESS_TIMEOUT,
             &self.config,
             self.runtime.handle().clone(),
+            self.ctx.fs.clone(),
             self.wal_progress_targets.clone(),
         );
 
@@ -365,8 +428,10 @@ impl ReplicationWorker {
             let has_msg = res.is_ok();
             match res {
                 Ok(msg) => {
+                    try_force_stop!(self);
                     self.handle_msg(msg);
                     while let Ok(msg) = self.rx.try_recv() {
+                        try_force_stop!(self);
                         self.handle_msg(msg);
                     }
                 }
@@ -400,7 +465,6 @@ impl ReplicationWorker {
     }
 
     fn handle_msg(&mut self, msg: CdcMsg) {
-        try_force_stop!(self);
         match msg {
             CdcMsg::AddKeyspace {
                 keyspace_id,
@@ -535,15 +599,15 @@ impl ReplicationWorker {
         &mut self,
         keyspace_id: u32,
         changefeed_id: String,
-        start_ts: u64,
+        origin_start_ts: u64,
         origin_body: Bytes,
         cb: Box<dyn FnOnce(Result<(StatusCode, Bytes)>) + Send>,
     ) {
         let tag = format!("{keyspace_id}:new_task");
 
-        let body = match Self::handle_start_ts(
+        let (start_ts, body) = match Self::handle_start_ts(
             &tag,
-            start_ts,
+            origin_start_ts,
             origin_body,
             self.last_update_ts.into_inner(),
         ) {
@@ -560,6 +624,18 @@ impl ReplicationWorker {
             cb(Err(Error::OtherError("keyspace not found".into())));
             return;
         }
+
+        let Some(sp_mgr) = self.safepoint_mgr.as_mut() else {
+            cb(Err(Error::OtherError("replication worker stopped".into())));
+            return;
+        };
+        if let Err(err) =
+            sp_mgr.ensure_changefeed_start_ts_safety(keyspace_id, &changefeed_id, start_ts)
+        {
+            cb(Err(err));
+            return;
+        }
+
         let merged_store_id = self.merged_store_id();
         let ks = self.keyspaces.get_mut(&keyspace_id).unwrap();
         let pd_client = ks.get_pd_client();
@@ -570,19 +646,24 @@ impl ReplicationWorker {
             Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
         }
         let states = ks.get_states_mut();
-        let req_body = match states.feeds.entry(changefeed_id) {
+        let req_body = match states.feeds.entry(changefeed_id.clone()) {
             Entry::Vacant(e) => {
-                // Consider as a retry request.
                 // TODO: verify the request parameter.
                 e.insert(body_string);
+                self.safepoint_mgr
+                    .as_ref()
+                    .unwrap()
+                    .add_changefeed(keyspace_id, changefeed_id);
                 self.merged_engine
                     .set_keyspace_states(keyspace_id, states.marshal())
                     .unwrap();
                 body
             }
             Entry::Occupied(e) => {
+                // Consider as a retry request.
                 // Use the saved body, to ensure that the request between replication worker &
                 // TiCDC are the same.
+                // TODO: verify the request parameter not changed.
                 Bytes::copy_from_slice(e.get().as_bytes())
             }
         };
@@ -608,30 +689,33 @@ impl ReplicationWorker {
 
     fn handle_start_ts(
         tag: &str,
-        start_ts: u64,
-        body: Bytes,
+        origin_start_ts: u64,
+        origin_body: Bytes,
         last_update_ts: u64,
-    ) -> Result<Bytes> {
+    ) -> Result<(u64 /* new_start_ts */, Bytes /* new_body */)> {
         if last_update_ts == 0 {
             return Err(Error::OtherError("replication worker not ready".into()));
         }
-        if start_ts > 0 {
-            if start_ts <= last_update_ts {
-                Ok(body)
+        if origin_start_ts > 0 {
+            if origin_start_ts <= last_update_ts {
+                Ok((origin_start_ts, origin_body))
             } else {
-                error!("{}: start_ts too large", tag; "start_ts" => start_ts, "last_update_ts" => last_update_ts);
+                error!("{}: start_ts too large", tag; "start_ts" => origin_start_ts, "last_update_ts" => last_update_ts);
                 Err(Error::OtherError(
                     format!("start_ts too large (> {})", last_update_ts).into(),
                 ))
             }
         } else {
-            let Ok(Value::Object(mut js_value)) = serde_json::from_slice(&body) else {
+            let Ok(Value::Object(mut js_value)) = serde_json::from_slice(&origin_body) else {
                 // The format has been verified in scheduler.
                 unreachable!();
             };
             debug!("{}: set start_ts as {}", tag, last_update_ts);
             js_value.insert("start_ts".into(), json!(last_update_ts));
-            Ok(serde_json::to_vec(&json!(js_value)).unwrap().into())
+            Ok((
+                last_update_ts,
+                serde_json::to_vec(&json!(js_value)).unwrap().into(),
+            ))
         }
     }
 
@@ -1115,7 +1199,7 @@ impl ReplicationWorker {
         }
 
         let merged_store_id = self.merged_store_id();
-        info!("send_resolved_ts"; "last_update_time" => self.last_update_ts, "store" => merged_store_id);
+        info!("send_resolved_ts"; "last_update_ts" => self.last_update_ts, "store" => merged_store_id);
         self.resolved_regions.clear();
         let mut stats = ResolvedTsStats::default();
         for (&region_id, delegate) in &mut self.region_delegates {
@@ -1240,21 +1324,25 @@ impl ReplicationWorker {
         let update_stores_res =
             self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
         debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
-        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-        self.apply_ctx.flush_observer();
-
-        match update_stores_res {
-            UpdateWalResult::Finished { .. } => {
-                let target = self.wal_progress_targets.pop_front();
-                debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
-                self.last_update_ts = target_ts;
-            }
+        let synced_target_ts = match update_stores_res {
+            UpdateWalResult::Finished { .. } => Some(target_ts),
             UpdateWalResult::NotFinished { wal_size } => {
-                // Skip update `self.last_update_ts`.
                 info!("maybe_update_merged_engine: update_stores not finished";
                     "store" => self.merged_store_id(), "wal_size" => wal_size,
                     "last_update_ts" => self.last_update_ts, "target_ts" => target_ts);
+                None
             }
+        };
+
+        self.merged_engine
+            .sync_merged(&mut self.apply_ctx, synced_target_ts)?;
+        self.apply_ctx.flush_observer();
+
+        if let Some(synced_target_ts) = synced_target_ts {
+            let target = self.wal_progress_targets.pop_front();
+            debug_assert!(target.is_some_and(|(ts, _)| ts == synced_target_ts));
+            self.last_update_ts = synced_target_ts;
+            self.synced_target_ts.set(synced_target_ts);
         }
         Ok(())
     }
@@ -1271,6 +1359,13 @@ impl ReplicationWorker {
         rep_pd_cli: Arc<dyn PdClient>,
         interval: Duration,
     ) {
+        let merged_store_id = raft.get_engine_id();
+        let handle_heartbeat_resp =
+            Self::handle_heartbeat_response(merged_store_id, keyspace_id, rep_pd_cli.clone());
+        tikv_util::defer!({
+            handle_heartbeat_resp.abort();
+        });
+
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
@@ -1318,6 +1413,35 @@ impl ReplicationWorker {
             let elapsed = start.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(elapsed)).await;
         }
+    }
+
+    fn handle_heartbeat_response(
+        merged_store_id: u64,
+        keyspace_id: u32,
+        rep_pd_cli: Arc<dyn PdClient>,
+    ) -> tokio::task::JoinHandle<()> {
+        let fut = rep_pd_cli.handle_region_heartbeat_response(
+            merged_store_id,
+            Box::new(move |resp: pdpb::RegionHeartbeatResponse| {
+                if let Err(err) = check_resp_header(resp.get_header()) {
+                    warn!("region heartbeat response error: {:?}", err;
+                        "store" => merged_store_id, "keyspace" => keyspace_id);
+                } else {
+                    debug!("region heartbeat response: {:?}", resp;
+                        "store" => merged_store_id, "keyspace" => keyspace_id);
+                }
+            }),
+        );
+        let f = async move {
+            match fut.await {
+                Ok(_) => {
+                    info!("region heartbeat response handler exit";
+                        "store" => merged_store_id, "keyspace" => keyspace_id);
+                }
+                Err(e) => panic!("unexpected error: {:?}", e),
+            }
+        };
+        tokio::spawn(f)
     }
 
     fn update_stores_with_retry(
@@ -1704,7 +1828,9 @@ impl ReplicationWorker {
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         if self.keyspaces.contains_key(&keyspace_id) {
-            cb(Err(Error::OtherError("keyspace already exists".into())));
+            // Accept duplicated add_keyspace request.
+            info!("handle_add_keyspace: keyspace already exists"; "keyspace" => keyspace_id);
+            cb(Ok(()));
             return;
         }
         let mut task_service: Box<dyn KeyspaceService> = if self.config.is_kube_mode() {
@@ -1714,6 +1840,7 @@ impl ReplicationWorker {
                 kube_api,
                 &self.config,
                 &self.ctx.security_config,
+                KeyspaceStates::default(),
             ))
         } else if pd_url.is_empty() || cdc_addr.is_empty() {
             cb(Err(Error::OtherError("pd_url or cdc_addr is empty".into())));
@@ -1877,19 +2004,20 @@ impl ReplicationWorker {
         let kv = self.merged_engine.get_kv();
         let interval = self.config.report_region_interval.0;
         let report_loop = self.runtime.spawn(async move {
-            Self::report_regions_loop(
-                keyspace_id,
-                raft.clone(),
-                kv.clone(),
-                rep_pd_cli.clone(),
-                interval,
-            )
-            .await
+            Self::report_regions_loop(keyspace_id, raft.clone(), kv.clone(), rep_pd_cli, interval)
+                .await
         });
         let ks = Keyspace {
             service: task_service,
             report_loop: Some(report_loop),
         };
+        if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
+            sp_mgr.add_keyspace(
+                keyspace_id,
+                ks.get_states().cdc_addr.clone(),
+                ks.get_pd_client(),
+            );
+        }
         self.keyspaces.insert(keyspace_id, ks);
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
@@ -1913,7 +2041,9 @@ impl ReplicationWorker {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
         let ks = match self.keyspaces.entry(keyspace_id) {
             HashMapEntry::Vacant(_) => {
-                cb(Err(Error::OtherError("keyspace not found".into())));
+                // Accept duplicated remove_keyspace request.
+                info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
+                cb(Ok(()));
                 return;
             }
             HashMapEntry::Occupied(e) => {
@@ -1925,6 +2055,9 @@ impl ReplicationWorker {
                 e.remove()
             }
         };
+        if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
+            sp_mgr.remove_keyspace(keyspace_id);
+        }
         self.cdc_addrs.remove(&keyspace_id);
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {
@@ -1944,6 +2077,9 @@ impl ReplicationWorker {
             return Err(Error::OtherError("keyspace service not found".into()));
         };
         if ks.get_states_mut().feeds.remove(&changefeed_id).is_some() {
+            if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
+                sp_mgr.remove_changefeed(keyspace_id, changefeed_id);
+            }
             self.merged_engine
                 .set_keyspace_states(keyspace_id, ks.get_states().marshal())?
         };
@@ -2137,6 +2273,7 @@ impl ReplicationWorker {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
 
+        let last_update_physical = self.last_update_ts.physical();
         if let Some(stats) = &self.resolved_ts_stats {
             CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
                 .with_label_values(&["resolved"])
@@ -2147,18 +2284,15 @@ impl ReplicationWorker {
             if !stats.min_ts.is_zero() {
                 CDC_MIN_RESOLVED_TS_REGION.set(stats.min_ts_region_id as i64);
                 CDC_MIN_RESOLVED_TS.set(stats.min_ts.physical() as i64);
-                let lag = self
-                    .last_update_ts
-                    .physical()
-                    .saturating_sub(stats.min_ts.physical());
+                let lag = last_update_physical.saturating_sub(stats.min_ts.physical());
                 CDC_MIN_RESOLVED_TS_LAG.set(lag as i64);
                 let lag_in_secs = lag as f64 / 1000.0;
                 CDC_RESOLVED_TS_GAP_HISTOGRAM.observe(lag_in_secs);
             }
         }
 
-        REP_SYNC_WAL_TS.set(self.last_update_ts.physical() as i64);
-        let lag = TimeStamp::physical_now().saturating_sub(self.last_update_ts.physical());
+        REP_SYNC_WAL_TS.set(last_update_physical as i64);
+        let lag = TimeStamp::physical_now().saturating_sub(last_update_physical);
         REP_SYNC_WAL_TS_LAG.set(lag as i64);
         let lag_in_secs = lag as f64 / 1000.0;
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
@@ -2572,8 +2706,9 @@ mod tests {
                 "b": "b",
             });
             let req_body = serde_json::to_vec(&req).unwrap();
-            let updated_body =
+            let (updated_start_ts, updated_body) =
                 ReplicationWorker::handle_start_ts("tag", 0, req_body.into(), 1000).unwrap();
+            assert_eq!(updated_start_ts, 1000);
             assert_eq!(
                 String::from_utf8_lossy(&updated_body),
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":1000}"#
@@ -2593,8 +2728,9 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("start_ts too large"));
 
-            let updated_body =
+            let (updated_start_ts, updated_body) =
                 ReplicationWorker::handle_start_ts("tag", 500, req_body.into(), 1000).unwrap();
+            assert_eq!(updated_start_ts, 500);
             assert_eq!(
                 String::from_utf8_lossy(&updated_body),
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":500}"#

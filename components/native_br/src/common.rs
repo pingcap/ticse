@@ -29,7 +29,7 @@ use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
-    find_latest_snapshot, get_integral_wal_chunks, parse_epoch_from_snapshot_key,
+    find_latest_snapshot, get_integral_wal_chunks, parse_delayed_to_epoch_from_snapshot_key,
     snapshot_store_meta_key, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine, WalChunkMeta,
     MAX_EPOCH_BACKWARD,
 };
@@ -47,7 +47,10 @@ use crate::{
     backup::IncrementalBackupFile,
     error::{Error, HttpRequestError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
-    wal::{AssembledWalData, LocalWalChunks, WalChunkData, WalOnlineChunk},
+    wal::{
+        assemble_wal_chunks_to_wal_file, AssembledWalData, LocalWal, LocalWalChunks, WalChunkData,
+        WalOnlineChunk,
+    },
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
@@ -435,7 +438,8 @@ fn replay_wal_logs_from_archive(
 
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
-        let chunks = get_archived_wals_from_addresses(&ctx.dfs, date, addrs)?;
+        let chunks =
+            get_archived_wals_from_addresses(&ctx.dfs, date, addrs, ctx.cache_dir.clone())?;
         replay_wal_chunks(tag, ctx, chunks, None, epoch, backup_epoch, backup_offset)?;
     }
 
@@ -579,28 +583,21 @@ fn collect_wal_chunk_metas(
 
     // Get integral WAL chunk files.
     let check_last = end_off == u64::MAX;
-    match get_integral_wal_chunks(&chunk_metas) {
-        Ok((integral_chunks, last_end_off, has_last_chunk)) => {
-            let ok = if check_last {
-                has_last_chunk
-            } else {
-                last_end_off >= end_off
-            };
-            if ok {
-                Ok((integral_chunks, last_end_off))
-            } else {
-                error!("{} collect wal chunk keys: chunks not ready", tag;
-                    "epoch" => epoch_id, "end_off" => end_off, "last_end_off" => last_end_off, "integral_chunks" => ?integral_chunks);
-                Err(Error::WalChunkIntegrityError(format!(
-                    "chunks not ready for offset {end_off}"
-                )))
-            }
-        }
-        Err(msg) => {
-            error!("{} collect wal chunk keys: integrity check failed", tag;
-                "epoch" => epoch_id, "end_off" => end_off, "chunks" => ?chunk_metas, "msg" => &msg);
-            Err(Error::WalChunkIntegrityError(msg))
-        }
+    let (integral_chunks, last_end_off, has_last_chunk) =
+        get_integral_wal_chunks(&chunk_metas, epoch_id);
+    let ok = if check_last {
+        has_last_chunk
+    } else {
+        last_end_off >= end_off
+    };
+    if ok {
+        Ok((integral_chunks, last_end_off))
+    } else {
+        error!("{} collect wal chunk keys: chunks not ready", tag;
+            "epoch" => epoch_id, "end_off" => end_off, "last_end_off" => last_end_off, "integral_chunks" => ?integral_chunks);
+        Err(Error::WalChunkIntegrityError(format!(
+            "chunks not ready for offset {end_off}"
+        )))
     }
 }
 
@@ -846,11 +843,21 @@ pub fn assemble_wal_chunks(
             AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
         }
         (false, _) => {
-            let wal_chunks = chunks
-                .into_iter()
-                .map(|x| x.must_into_local_file())
-                .collect::<Vec<_>>();
-            AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
+            let without_meta = chunks.first().unwrap().without_meta();
+            if without_meta {
+                let wal_chunks = chunks
+                    .into_iter()
+                    .map(|x| x.must_into_local_file_without_meta())
+                    .collect::<Vec<_>>();
+                let local_wal = assemble_wal_chunks_to_wal_file(wal_chunks)?;
+                AssembledWalData::Local(LocalWal::new(local_wal))
+            } else {
+                let wal_chunks = chunks
+                    .into_iter()
+                    .map(|x| x.must_into_local_file())
+                    .collect::<Vec<_>>();
+                AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
+            }
         }
     })
 }
@@ -937,9 +944,9 @@ pub fn collect_snapshot_meta_rlog_files(
         "try to find snapshot before backup epoch {} for store {} ",
         epoch_id, store_id,
     );
-    let snap_key = find_latest_snapshot(dfs.clone(), prefix, store_meta)?;
-    let snap_epoch = parse_epoch_from_snapshot_key(snap_key.as_deref());
-    if snap_epoch.is_none() {
+    let snap_key = find_latest_snapshot(dfs.clone(), prefix, store_id, epoch_id)?;
+    let snap_delayed_to_epoch = parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref());
+    if snap_delayed_to_epoch.is_none() {
         // If no snapshot available and the epoch_id > MAX_EPOCH_BACKWARD, it means
         // data incomplete.
         if epoch_id > MAX_EPOCH_BACKWARD {
@@ -960,15 +967,15 @@ pub fn collect_snapshot_meta_rlog_files(
             ..Default::default()
         });
     }
-    let snap_epoch = snap_epoch.unwrap();
+    let snap_delayed_to_epoch = snap_delayed_to_epoch.unwrap();
     info!(
-        "fetch last snapshot {} snap epoch {} before backup epoch {} for store {}",
+        "fetch last snapshot {} snap_delayed_to_epoch {} before backup epoch {} for store {}",
         snap_key.as_deref().unwrap(),
-        snap_epoch,
+        snap_delayed_to_epoch,
         epoch_id,
         store_id
     );
-    let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
+    let store_meta_key = snapshot_store_meta_key(store_id, snap_delayed_to_epoch);
     let full_key = format!("{}/{}", dfs.get_prefix(), store_meta_key);
     let meta_data = dfs
         .get_runtime()
@@ -991,7 +998,9 @@ pub fn collect_snapshot_meta_rlog_files(
     store_backup_meta
         .merge_from_bytes(meta_data.chunk())
         .unwrap();
-    assert_eq!(snap_epoch, store_backup_meta.get_manifest().epoch_id);
+    let snap_epoch = store_backup_meta.get_manifest().get_epoch_id();
+    let delayed_epoches = store_backup_meta.get_manifest().get_delayed_epoches();
+    assert_eq!(snap_delayed_to_epoch, snap_epoch + delayed_epoches);
 
     info!(
         "collect snapshot rlog {:?} for store {}",
@@ -1146,6 +1155,8 @@ pub fn collect_store_wal_rlog_files(
 }
 
 /// Return full path of incremental backups in S3.
+///
+/// Note: The `start_date + start_time` are inclusive.
 pub async fn get_all_incremental_backups(
     s3fs: &S3Fs,
     start_date: &chrono::NaiveDate,
@@ -1153,6 +1164,7 @@ pub async fn get_all_incremental_backups(
     max_count: usize,
 ) -> dfs::Result<(Vec<IncrementalBackupFile>, bool)> {
     let mut files = Vec::with_capacity(std::cmp::min(max_count, 1000));
+    // No ".meta" postfix to make `start_date + start_time` inclusive.
     let mut start_key = format!(
         "{}/{}",
         start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),

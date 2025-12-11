@@ -18,6 +18,7 @@ package rfpb;
 
 message ChangeSet {
     uint32 epoch_id = 1;
+    uint32 delayed_epoches = 3;
     repeated PeerMeta peers = 2;
 }
 
@@ -74,6 +75,7 @@ message ClusterBackupMeta {
     int64 meta_revision = 7;
     bool is_lightweight = 8;
     uint32 tolerated_err = 9;
+    repeated uint64 tolerated_err_stores = 10;
 }
 
 message RaftLogBackupFile {
