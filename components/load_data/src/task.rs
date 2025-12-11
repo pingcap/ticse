@@ -15,7 +15,13 @@ use serde_derive::{Deserialize, Serialize};
 use tikv_util::{mpsc::Sender, warn};
 
 use crate::{
-    checkpoint::LocalFileCheckpointStorage, kv::DuplicateEntry, metrics::LOAD_DATA_TASK_STATE,
+    checkpoint::LocalFileCheckpointStorage,
+    kv::DuplicateEntry,
+    metrics::{
+        LOAD_DATA_CREATING_FILE_COUNTER, LOAD_DATA_INGEST_RANEG_GROUP_FAILURES_COUNTER,
+        LOAD_DATA_INGEST_SST_FILE_COUNTER, LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER,
+        LOAD_DATA_TASK_STATE, LOAD_DATA_WRU_COST_COUNTER,
+    },
 };
 
 const DEFAULT_MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024; // 256MB
@@ -82,6 +88,8 @@ pub struct LoadTaskStates {
     pub finished: bool,
     pub error: String,
     pub flushed_files: usize,
+    pub flushed_l0_files: usize,
+    pub flushed_l1_files: usize,
     pub created_files: usize,
     pub ingested_regions: usize,
     pub total_kvs: usize,
@@ -233,14 +241,29 @@ impl LoadTaskScheduler {
         states.finished
     }
 
-    pub(crate) fn add_created_files(&self, n: usize) {
+    pub(crate) fn add_created_files(&self, n: usize, task_id: &str, keyspace_id: u32) {
         let mut states = self.states.write().unwrap();
         states.created_files += n;
+
+        LOAD_DATA_CREATING_FILE_COUNTER
+            .with_label_values(&[task_id, &keyspace_id.to_string(), "sst"])
+            .inc_by(n as u64);
     }
 
-    pub(crate) fn add_flushed_files(&self, n: usize) {
+    pub(crate) fn add_flushed_files(&self, n: usize, l: usize, task_id: &str, keyspace_id: u32) {
         let mut states = self.states.write().unwrap();
         states.flushed_files += n;
+        if l == 0 {
+            states.flushed_l0_files += n;
+            LOAD_DATA_CREATING_FILE_COUNTER
+                .with_label_values(&[task_id, &keyspace_id.to_string(), "l0_kv_pairs"])
+                .inc_by(n as u64);
+        } else if l == 1 {
+            states.flushed_l1_files += n;
+            LOAD_DATA_CREATING_FILE_COUNTER
+                .with_label_values(&[task_id, &keyspace_id.to_string(), "l1_kv_pairs"])
+                .inc_by(n as u64);
+        }
     }
 
     pub(crate) fn add_total_kvs(&self, total_kvs: usize) {
