@@ -1090,6 +1090,7 @@ impl MergedEngine {
             None,
             ctx.master_key.clone(),
             ctx.pd.get_security_mgr(),
+            false,
         )?;
         kv_engine.set_engine_id(ctx.config.merged_store_id);
         Ok(kv_engine)
