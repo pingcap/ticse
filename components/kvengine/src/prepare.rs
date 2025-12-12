@@ -47,19 +47,33 @@ use crate::{
     EngineCore, *,
 };
 
+#[derive(Default)]
+pub struct PrepareOpts<'a> {
+    pub use_direct_io: bool,
+    pub prepare_type: FilePrepareType,
+    // The snap contains the current files that need to be reloaded.
+    pub reload_snap: Option<kvenginepb::Snapshot>,
+    pub table_filter: Option<LoadTableFilterFn>,
+    // encryption_key will be ignored if cs is snapshot or restore_shard.
+    pub encryption_key: Option<EncryptionKey>,
+    pub meta_pack_reader: Option<&'a MetaPackReader>,
+}
+
 impl EngineCore {
     pub fn prepare_change_set(
         &self,
         cs: kvenginepb::ChangeSet,
-        use_direct_io: bool,
-        prepare_type: FilePrepareType,
-        reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
-                                                    * need to be reloaded. */
-        table_filter: Option<LoadTableFilterFn>,
-        encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
-                                                * snapshot or restore_shard */
-        meta_pack_reader: Option<&MetaPackReader>,
+        opts: PrepareOpts<'_>,
     ) -> Result<ChangeSet> {
+        let PrepareOpts {
+            use_direct_io,
+            prepare_type,
+            reload_snap,
+            table_filter,
+            encryption_key,
+            meta_pack_reader,
+        } = opts;
+
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
         let mut cs = ChangeSet::new(cs);

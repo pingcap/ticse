@@ -607,7 +607,6 @@ impl MergedEngine {
         if let Some(meta_packer) = self.meta_packer.take() {
             meta_packer.stop();
         }
-
         self.raft.stop_worker(false);
         self.raft.close_writer();
         self.kv.close();
@@ -1091,6 +1090,7 @@ impl MergedEngine {
             None,
             ctx.master_key.clone(),
             ctx.pd.get_security_mgr(),
+            false,
         )?;
         kv_engine.set_engine_id(ctx.config.merged_store_id);
         Ok(kv_engine)

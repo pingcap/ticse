@@ -95,6 +95,7 @@ impl Engine {
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
+        set_loaded: bool,
     ) -> Result<Engine> {
         info!("open KVEngine");
         let lock_path = opts.local_dirs[0].join("LOCK");
@@ -193,6 +194,9 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        if set_loaded {
+            en.set_loaded();
+        }
         let flush_en = en.clone();
         en.add_worker_handle(
             thread::Builder::new()
@@ -321,7 +325,14 @@ impl Engine {
             let prepare_type = FilePrepareType::from_shard_meta(meta);
             let task = move || -> Result<()> {
                 tikv_util::set_current_region(cs.shard_id);
-                engine.prepare_change_set(cs, false, prepare_type, None, None, None, None)?;
+                engine.prepare_change_set(
+                    cs,
+                    PrepareOpts {
+                        prepare_type,
+                        encryption_key: None, // Get from snapshot.
+                        ..Default::default()
+                    },
+                )?;
                 Ok(())
             };
             runtime.spawn_blocking(move || {
@@ -464,12 +475,13 @@ impl EngineCore {
         // Encryption key is not necessary for change set of snapshot.
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
-            false,
-            FilePrepareType::from_shard_meta(meta),
-            None,
-            table_filter,
-            None,
-            meta_pack_reader,
+            PrepareOpts {
+                prepare_type: FilePrepareType::from_shard_meta(meta),
+                table_filter,
+                encryption_key: None, // Get from snapshot.
+                meta_pack_reader,
+                ..Default::default()
+            },
         )?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
@@ -488,12 +500,13 @@ impl EngineCore {
         // Encryption key is not necessary for change set of snapshot.
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
-            false,
-            FilePrepareType::from_shard_meta(meta),
-            None,
-            table_filter,
-            None,
-            meta_pack_reader,
+            PrepareOpts {
+                prepare_type: FilePrepareType::from_shard_meta(meta),
+                table_filter,
+                encryption_key: None, // Get from snapshot.
+                meta_pack_reader,
+                ..Default::default()
+            },
         )?;
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();

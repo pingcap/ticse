@@ -1193,8 +1193,8 @@ impl TikvServer {
             opt_ks_gc_sp_cache,
             master_key,
             security_mgr,
+            true,
         )?;
-        kv_engine.set_loaded();
         Ok((kv_engine, sender, receiver))
     }
 

@@ -131,9 +131,9 @@ fn new_test_engine_opt(
         None,
         MasterKey::new(&[1u8; 32]),
         Arc::new(SecurityManager::default()),
+        true,
     )
     .unwrap();
-    engine.set_loaded();
     {
         let shard = engine.get_shard(1).unwrap();
         store_bool(&shard.active, true);
@@ -1296,14 +1296,7 @@ impl Applier {
                         self.engine.apply_change_set(
                             &self
                                 .engine
-                                .prepare_change_set(
-                                    cs,
-                                    false,
-                                    FilePrepareType::Local,
-                                    None,
-                                    None,
-                                    None
-                                )
+                                .prepare_change_set(cs, PrepareOpts::default())
                                 .unwrap()
                         ),
                         "applier apply changeset"

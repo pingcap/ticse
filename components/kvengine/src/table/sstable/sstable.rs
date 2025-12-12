@@ -327,7 +327,10 @@ impl SsTableCore {
                     end_off,
                     encryption_key.as_ref(),
                 )?;
-                ctx.props_data_from_file = Some(props_data.clone());
+                if end_off == file.size() {
+                    // Handle normal SST (not L0) only by now.
+                    ctx.props_data_from_file = Some(props_data.clone());
+                }
                 (footer, props_data)
             }
         };

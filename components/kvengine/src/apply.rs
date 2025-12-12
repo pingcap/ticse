@@ -127,6 +127,7 @@ impl ChangeSet {
                         ..Default::default()
                     };
                     let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
+
                     try_pack_sstable_meta(
                         meta_pack_scheduler,
                         id,
