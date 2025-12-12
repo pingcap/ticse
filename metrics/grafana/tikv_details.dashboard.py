@@ -1283,6 +1283,38 @@ def gRPC() -> RowPanel:
                     ),
                 ],
             ),
+            stat_panel(
+                title="gRPC Compression Status for Msg",
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_grpc_compression_type_for_msg"),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+                mappings=[
+                    StatValueMappings(
+                        StatValueMappingItem("none", "0", "green"),
+                        StatValueMappingItem("deflate", "1", "yellow"),
+                        StatValueMappingItem("gzip", "2", "red"),
+                    ),
+                ],
+            ),
+            stat_panel(
+                title="gRPC Compression Status for Raft Replication",
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_grpc_compression_type_for_raft"),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+                mappings=[
+                    StatValueMappings(
+                        StatValueMappingItem("none", "0", "green"),
+                        StatValueMappingItem("deflate", "1", "yellow"),
+                        StatValueMappingItem("gzip", "2", "red"),
+                    ),
+                ],
+            ),
         ]
     )
     return layout.row_panel
@@ -2560,6 +2592,47 @@ def RaftProcess() -> RowPanel:
                             by_labels=["instance"],
                         ),
                         legend_format="{{instance}}-max",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Apply Poll Handle Duration",
+                description="The duration of each apply future task running in one round",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_rfstore_apply_running_duration_secs",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}-P99",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Apply Poll Handle Batch Count",
+                description="The number of apply batch a apply future task handles",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_rfstore_apply_handle_msgs_batch_number",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}-P99",
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_rfstore_apply_handle_msgs_batch_number",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}-avg",
                     ),
                 ],
             ),
