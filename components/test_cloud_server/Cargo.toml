@@ -70,8 +70,8 @@ tikv_util = { path = "../tikv_util" }
 tipb = { workspace = true }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-txn_types = { workspace = true }
 toml = "0.5"
+txn_types = { workspace = true }
 url = "2"
 zipf = "7.0"
 
