@@ -1073,7 +1073,7 @@ impl VectorItemsReader {
         let mut col = block.columns.remove(dis_idx);
         let old_idx = self.idx;
         let items = self.items.as_ref().unwrap();
-
+        let mut read_to_block = Block::new(&self.schema);
         for _ in 0..limit {
             if self.idx >= items.len() {
                 break;
@@ -1091,7 +1091,10 @@ impl VectorItemsReader {
 
             if let Some(inner) = &mut self.inner_reader {
                 inner.seek(&item.handle).await?;
-                inner.read_block(block, 1).await?;
+                inner.read_block(&mut read_to_block, 1).await?;
+                if read_to_block.length() > 0 {
+                    block.append(&read_to_block, 0, 1);
+                }
             } else {
                 block.handles.push_value(&item.handle);
                 block.versions.push_version(item.version, false);
@@ -1113,6 +1116,7 @@ impl VectorItemsReader {
         let mut vec_val_buf = vec![];
         let old_idx = self.idx;
         let items = self.items.as_ref().unwrap();
+        let mut read_to_block = Block::new(&self.schema);
         for _ in 0..limit {
             if self.idx >= items.len() {
                 break;
@@ -1124,7 +1128,10 @@ impl VectorItemsReader {
             vector_col.push_value(&vec_val_buf);
             if let Some(inner) = &mut self.inner_reader {
                 inner.seek(&item.handle).await?;
-                inner.read_block(block, 1).await?;
+                inner.read_block(&mut read_to_block, 1).await?;
+                if read_to_block.length() > 0 {
+                    block.append(&read_to_block, 0, 1);
+                }
             } else {
                 block.handles.push_value(&item.handle);
                 block.versions.push_version(item.version, false);
