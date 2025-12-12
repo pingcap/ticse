@@ -124,7 +124,9 @@ impl S3Fs {
     /// Set whether to move removed files to STANDARD_IA storage class.
     /// If false, removed files will keep their current storage class.
     pub fn set_removed_files_to_ia(&self, removed_files_to_ia: bool) {
-        self.core.removed_files_to_ia.store(removed_files_to_ia, Ordering::Relaxed);
+        self.core
+            .removed_files_to_ia
+            .store(removed_files_to_ia, Ordering::Relaxed);
     }
 }
 
@@ -1193,7 +1195,8 @@ impl S3FsCore {
 
     /// Choose proper storage class for removed files.
     pub fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
-        // If removed_files_to_ia is disabled, keep the current storage class (use default).
+        // If removed_files_to_ia is disabled, keep the current storage class (use
+        // default).
         if !self.removed_files_to_ia.load(Ordering::Relaxed) {
             return STORAGE_CLASS_DEFAULT;
         }
