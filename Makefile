@@ -144,7 +144,8 @@ export TIKV_BUILD_GIT_HASH ?= $(shell git rev-parse HEAD 2> /dev/null || echo ${
 export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
 
 # Set TIKV_BUILD_GIT_TAG to git tag.
-ifeq ($(strip $(shell git rev-parse --is-inside-work-tree 2>/dev/null)),true)
+HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
+ifeq ($(HAS_GIT_TAG),0)
 # Remove the leading 'v' from the tag if it exists
 export TIKV_BUILD_GIT_TAG ?= $(shell git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
 else
