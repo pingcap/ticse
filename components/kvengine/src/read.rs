@@ -1694,7 +1694,38 @@ impl SnapAccessCore {
         // insert fts_col at the end of the schema if fts_col does not exist.
         let schema_to_read = FtsBruteForceReader::generate_inner_schema(&schema, &fts_query)?;
 
-        let readers = self.collect_column_row_readers(&schema_to_read);
+        let mut readers = self.collect_column_row_readers(&schema_to_read);
+
+        // Also read columnar files that are newer than the FTS watermark.
+        //
+        // FTS indexes are built asynchronously from columnar L0 files. Before the
+        // corresponding FTS files are generated/applied, those columnar rows are
+        // invisible to `FtsIndexReader`. We must cover them with brute-force scan.
+        //
+        // In practice, new columnar data can temporarily live in both L0 and L1
+        // (e.g. due to columnar compaction happening while FTS indexing lags),
+        // so we include both levels here.
+        let fts_watermark = SnapVersion::from(fts_levels.l0_snap_version);
+
+        for level in [0usize, 1usize] {
+            for col_file in &self.data.col_levels.levels[level].files {
+                if !col_file.has_table(schema_to_read.table_id) {
+                    continue;
+                }
+                let col_ver = col_file.get_snap_version().unwrap_or_default();
+                if col_ver <= fts_watermark {
+                    // Files are sorted by snap_version descending for L0/L1.
+                    break;
+                }
+                let col_reader = ColumnarTableReader::new(
+                    col_file,
+                    schema_to_read.clone(),
+                    None,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(col_reader));
+            }
+        }
 
         let merged_reader: Box<dyn ColumnarReader> =
             Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
