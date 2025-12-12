@@ -3719,7 +3719,13 @@ pub mod test_util {
         let feature_gate = FeatureGate::default();
         feature_gate
             .set_version(crate::tikv_build_version())
-            .unwrap();
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to set feature gate version to {}: {}",
+                    crate::tikv_build_version(),
+                    e
+                )
+            });
         feature_gate
     }
 
