@@ -2643,7 +2643,7 @@ fn files_to_tables(
 ) -> Vec<sstable::SsTable> {
     files
         .into_iter()
-        .map(|f| sstable::SsTable::new(f, BlockCache::None, encryption_key.clone(), None).unwrap())
+        .map(|f| sstable::SsTable::new(f, BlockCache::None, encryption_key.clone()).unwrap())
         .collect()
 }
 
@@ -2943,8 +2943,8 @@ async fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t = sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone(), None)
-                .unwrap();
+            let t =
+                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -3216,8 +3216,8 @@ async fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t = sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone(), None)
-                .unwrap();
+            let t =
+                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -3471,8 +3471,8 @@ async fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t = sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone(), None)
-                .unwrap();
+            let t =
+                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,

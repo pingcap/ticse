@@ -428,6 +428,7 @@ impl Shard {
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
+                        None,
                     )?;
                     added_files.insert(*id);
                 }
@@ -481,6 +482,7 @@ impl Shard {
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
+                        None,
                     )?;
                     if fm.is_schema_file() {
                         if let Some(schema_files) = ctx.schema_files.as_ref() {

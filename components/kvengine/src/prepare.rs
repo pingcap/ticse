@@ -40,7 +40,7 @@ use crate::{
         get_local_dir,
         schema_file::SchemaFile,
         sstable::{SsTable, SsTableCore, SsTableProperty, PROP_KEY_MAX_TS},
-        tiny_meta::{MetaPackReader, TinyMeta, TypedTinyMeta},
+        tiny_meta::{MetaPackReader, TypedTinyMeta},
         vector_index::VectorIndexFile,
         BoundedDataSet,
     },
@@ -343,6 +343,7 @@ impl EngineCore {
                     encryption_key.clone(),
                     self.columnar_meta_cache.clone(),
                     tiny_meta,
+                    self.meta_pack_scheduler.as_ref(),
                 )?;
                 continue;
             }
@@ -368,11 +369,11 @@ impl EngineCore {
             if msg_count < self.opts.dfs_load_concurrency_per_request {
                 msg_count += 1;
             } else {
-                self.recv_file_data(tag, cs, use_direct_io, &result_rx, encryption_key.clone())?;
+                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_file_data(tag, cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
         }
         info!("{} load tables by ids", tag; "ids" => ids.len(),
             "takes" => ?start_time.saturating_elapsed(), "available_permits" => available_permits);
@@ -432,7 +433,6 @@ impl EngineCore {
 
     fn recv_file_data(
         &self,
-        tag: ShardTag,
         cs: &mut ChangeSet,
         use_direct_io: bool,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
@@ -449,10 +449,10 @@ impl EngineCore {
                 .save_and_open_table(id, &fm, local_data, permit, use_direct_io)
                 .map(|f| Arc::new(f) as _)?,
             PreparedFileResult::Ia { table_meta_data } => self
-                .save_and_open_ia_file(tag, id, &fm, table_meta_data, Some(permit), use_direct_io)
+                .save_and_open_ia_file(id, &fm, table_meta_data, Some(permit), use_direct_io)
                 .map(|f| Arc::new(f) as _)?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
-                .save_and_open_auto_ia_file(tag, id, &fm, prepared, permit, use_direct_io)
+                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io)
                 .map(|f| Arc::new(f) as _)?,
         };
         cs.add_file(
@@ -465,6 +465,7 @@ impl EngineCore {
             encryption_key,
             self.columnar_meta_cache.clone(),
             TypedTinyMeta::None,
+            self.meta_pack_scheduler.as_ref(),
         )?;
         Ok(())
     }
@@ -798,7 +799,6 @@ impl EngineCore {
 
     fn save_and_open_ia_file(
         &self,
-        tag: ShardTag,
         id: u64,
         fm: &FileMeta,
         table_meta_data: Bytes,
@@ -812,15 +812,8 @@ impl EngineCore {
         let data_len = table_meta_data.len() as u64;
         let data_dir = get_local_dir(data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
-        self.write_local_file_with_file_path(
-            id,
-            table_meta_data.clone(),
-            use_direct_io,
-            &meta_file_path,
-        )?;
+        self.write_local_file_with_file_path(id, table_meta_data, use_direct_io, &meta_file_path)?;
         drop(permit);
-
-        self.try_pack_table_meta(tag, id, fm.file_type, &table_meta_data);
 
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&fm.get_level().to_string()])
@@ -913,7 +906,6 @@ impl EngineCore {
 
     fn save_and_open_auto_ia_file(
         &self,
-        tag: ShardTag,
         id: u64,
         fm: &FileMeta,
         prepared: PreparedFileResult,
@@ -931,7 +923,7 @@ impl EngineCore {
         };
         let ia_file = if table_meta_file.path().is_none() {
             let table_meta_data = table_meta_file.read_all()?;
-            self.save_and_open_ia_file(tag, id, fm, table_meta_data, None, use_direct_io)?
+            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io)?
         } else {
             let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
                 unreachable!("ia_ctx should be enabled");
@@ -1022,30 +1014,6 @@ impl EngineCore {
         }
         let tmp_id = TMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         file_path.with_extension(format!("{tmp_id}.tmp"))
-    }
-
-    fn try_pack_table_meta(
-        &self,
-        tag: ShardTag,
-        file_id: u64,
-        ftype: FileType,
-        table_meta_data: &[u8],
-    ) {
-        let Some(meta_pack_scheduler) = self.meta_pack_scheduler.as_ref() else {
-            return;
-        };
-        match TinyMeta::extract_tiny_meta(file_id, ftype, table_meta_data, true) {
-            Ok(typed_tiny_meta) => {
-                if let Some(tiny_meta) = typed_tiny_meta.into_inner() {
-                    meta_pack_scheduler.try_pack(tiny_meta);
-                }
-            }
-            Err(err) => {
-                warn!("{}: try_pack_table_meta: extract tiny meta failed", tag;
-                    "file" => file_id, "err" => ?err);
-                debug_assert!(false);
-            }
-        }
     }
 }
 

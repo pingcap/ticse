@@ -17,7 +17,7 @@ use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use tikv_util::{
     box_try,
-    codec::number::{U32_SIZE, U64_SIZE},
+    codec::number::{U32_SIZE, U64_SIZE, U8_SIZE},
     config::ReadableSize,
     mpsc::{paired_callback, Receiver, Sender},
     time::Instant,
@@ -37,7 +37,8 @@ use crate::{
 #[derive(Clone)]
 pub struct TinyMeta {
     pub file_id: u64,
-    pub data: Bytes, // Footer + properties.
+    pub _reserved: u8, // Reserved for future use, e.g. support L0 tables.
+    pub data: Bytes,   // Footer + properties.
 }
 
 impl fmt::Debug for TinyMeta {
@@ -69,7 +70,7 @@ impl TinyMeta {
         Ok(self.data.slice(off..))
     }
 
-    pub fn extract_tiny_meta(
+    pub fn from_table_data(
         file_id: u64,
         ftype: FileType,
         data: &[u8],
@@ -77,8 +78,7 @@ impl TinyMeta {
     ) -> Result<TypedTinyMeta> {
         match ftype {
             FileType::Sst => {
-                let sst_meta =
-                    SstTinyMeta::extract_from_table_data(file_id, data, is_table_meta_data)?;
+                let sst_meta = SstTinyMeta::from_table_data(file_id, data, is_table_meta_data)?;
                 Ok(TypedTinyMeta::Sst(sst_meta))
             }
             _ => Ok(TypedTinyMeta::None),
@@ -86,16 +86,17 @@ impl TinyMeta {
     }
 
     pub fn marshal(&self) -> Result<Vec<u8>> {
-        let cap = U64_SIZE + U32_SIZE + self.data.len(); // file_id + data.len + data
+        let cap = U64_SIZE + U8_SIZE + U32_SIZE + self.data.len(); // file_id + reserved + data.len + data
         let mut buf = Vec::with_capacity(cap);
         buf.put_u64_le(self.file_id);
+        buf.put_u8(self._reserved);
         buf.put_u32_le(box_try!(self.data.len().try_into()));
         buf.put_slice(&self.data);
         Ok(buf)
     }
 
     pub fn unmarshal(buf: &mut &[u8]) -> Result<Self> {
-        let expected_len = U64_SIZE + U32_SIZE; // file_id + data.len
+        let expected_len = U64_SIZE + U8_SIZE + U32_SIZE; // file_id + reserved + data.len
         if buf.remaining() < expected_len {
             return Err(Error::CorruptedMetaPack(format!(
                 "length mismatch: {} < {}",
@@ -104,6 +105,7 @@ impl TinyMeta {
             )));
         }
         let file_id = buf.get_u64_le();
+        let reserved = buf.get_u8();
         let data_len = buf.get_u32_le() as usize;
         if buf.remaining() < data_len {
             return Err(Error::CorruptedMetaPack(format!(
@@ -114,7 +116,11 @@ impl TinyMeta {
         }
         let data = Bytes::copy_from_slice(&buf[..data_len]);
         buf.advance(data_len);
-        Ok(TinyMeta { file_id, data })
+        Ok(TinyMeta {
+            file_id,
+            _reserved: reserved,
+            data,
+        })
     }
 }
 
@@ -202,11 +208,7 @@ impl TryFrom<TinyMeta> for SstTinyMeta {
 }
 
 impl SstTinyMeta {
-    fn extract_from_table_data(
-        file_id: u64,
-        data: &[u8],
-        is_table_meta_data: bool,
-    ) -> Result<Self> {
+    fn from_table_data(file_id: u64, data: &[u8], is_table_meta_data: bool) -> Result<Self> {
         let data_len = data.len();
         let Some(footer_off) = data_len.checked_sub(SsTable::footer_size()) else {
             error!("SstTinyMeta: extract_footer: invalid file size";
@@ -255,6 +257,7 @@ impl SstTinyMeta {
         Ok(Self {
             inner: TinyMeta {
                 file_id,
+                _reserved: 0,
                 data: Bytes::copy_from_slice(tiny_meta_data),
             },
             footer,
@@ -480,9 +483,9 @@ pub struct MetaPackConfig {
     /// Maximum number of pending tasks in the channel.
     pub max_pending: usize,
 
-    /// Check whether to compact after append `trigger_compact_threshold` bytes
+    /// Try to compact after append `trigger_compact_threshold` bytes
     /// of meta data.
-    pub check_compact_threshold: ReadableSize,
+    pub try_compact_threshold: ReadableSize,
     /// The ratio of `all_files_in_pack / all_files_in_kvengine` when trigger a
     /// compaction.
     pub compact_ratio: f64,
@@ -493,8 +496,8 @@ impl Default for MetaPackConfig {
         Self {
             enable: false,
             max_pending: 1_000_000, // 100MB as each meta is about 100 bytes.
-            check_compact_threshold: ReadableSize::mb(1),
-            compact_ratio: 2.0,
+            try_compact_threshold: ReadableSize::mb(1),
+            compact_ratio: 4.0,
         }
     }
 }
@@ -616,9 +619,10 @@ impl MetasPackWorker {
                 MetaPackTask::Pack(meta) => {
                     if let Err(err) = self.handle_pack(meta) {
                         error!("MetaPacker pack error: {:?}", err);
+                        continue;
                     }
 
-                    if self.written_bytes >= self.config.check_compact_threshold.0 {
+                    if self.written_bytes >= self.config.try_compact_threshold.0 {
                         self.written_bytes = 0;
                         self.try_compact();
                     }
@@ -634,10 +638,10 @@ impl MetasPackWorker {
 
     fn handle_pack(&mut self, meta: TinyMeta) -> KvResult<()> {
         if let Some(writer) = self.writer.as_mut() {
-            let buf = box_try!(meta.marshal());
-            writer.write_all(&buf).ctx("handle_pack.write")?;
+            let data = box_try!(meta.marshal());
+            writer.write_all(&data).ctx("handle_pack.write")?;
 
-            self.written_bytes += buf.len() as u64;
+            self.written_bytes += data.len() as u64;
             self.metas_count += 1;
         }
         Ok(())

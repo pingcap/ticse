@@ -184,7 +184,7 @@ fn test_random_replication() {
     rep_config.merged_engine.meta_pack = MetaPackConfig {
         enable: true,
         max_pending: 1000,
-        check_compact_threshold: ReadableSize::kb(10),
+        try_compact_threshold: ReadableSize::kb(10),
         compact_ratio: 2.0,
     };
 

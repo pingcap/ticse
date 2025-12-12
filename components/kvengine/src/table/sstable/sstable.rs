@@ -68,10 +68,19 @@ impl SsTable {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
-        tiny_meta_opt: Option<SstTinyMeta>,
+    ) -> Result<Self> {
+        let mut ctx = OpenSsTableCtx::default();
+        Self::new_with_ctx(file, cache, encryption_key, &mut ctx)
+    }
+
+    pub fn new_with_ctx(
+        file: Arc<dyn File>,
+        cache: BlockCache,
+        encryption_key: Option<EncryptionKey>,
+        ctx: &mut OpenSsTableCtx,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_key, tiny_meta_opt)?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_key, ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -85,7 +94,8 @@ impl SsTable {
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let core = SsTableCore::new(file, start, end, cache, encryption_key, None)?;
+        let mut ctx = OpenSsTableCtx::default();
+        let core = SsTableCore::new(file, start, end, cache, encryption_key, &mut ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -300,20 +310,27 @@ impl SsTableCore {
         end_off: u64,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
-        tiny_meta_opt: Option<SstTinyMeta>,
+        ctx: &mut OpenSsTableCtx,
     ) -> Result<Self> {
         let size = end_off - start_off;
 
-        let (footer, props_data) =
-            match tiny_meta_opt.and_then(|x| x.get_footer_and_properties().ok()) {
-                Some(x) => x,
-                None => Self::get_footer_and_properties_from_file(
+        let (footer, props_data) = match ctx
+            .tiny_meta
+            .take() // NOTE: taken out.
+            .and_then(|x| x.get_footer_and_properties().ok())
+        {
+            Some(x) => x,
+            None => {
+                let (footer, props_data) = Self::get_footer_and_properties_from_file(
                     file.as_ref(),
                     start_off,
                     end_off,
                     encryption_key.as_ref(),
-                )?,
-            };
+                )?;
+                ctx.props_data_from_file = Some(props_data.clone());
+                (footer, props_data)
+            }
+        };
 
         let mut prop_slice = &props_data.chunk()[4..]; // Trim checksum.
         let mut smallest_buf = Bytes::new();
@@ -455,6 +472,10 @@ impl SsTableCore {
             "property not found: {:?}",
             prop_key
         )))
+    }
+
+    pub fn footer(&self) -> Footer {
+        self.footer
     }
 
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
@@ -1161,6 +1182,14 @@ pub fn id_to_filename(id: u64) -> String {
 
 pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
     dir.join(id_to_filename(id))
+}
+
+#[derive(Default)]
+pub struct OpenSsTableCtx {
+    pub tiny_meta: Option<SstTinyMeta>,
+
+    // Used for get properties data from `SsTable::new`.
+    pub props_data_from_file: Option<Bytes>,
 }
 
 #[cfg(test)]
