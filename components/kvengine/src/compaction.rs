@@ -6381,7 +6381,7 @@ async fn fts_create_l0_update(
 
     // Create result protobuf message
     let mut ret = pb::FtsUpdate::default();
-    ret.mut_columnar_file_ids()
+    ret.mut_pending_columnar_l0_remove_files()
         .extend_from_slice(&req.col_l0_file_ids);
 
     if convert_result.is_none() {
@@ -6482,7 +6482,8 @@ async fn fts_add_index_update(
         .filter(|(_, level)| *level == 0)
         .map(|(id, _)| *id)
         .collect();
-    ret.mut_columnar_file_ids().extend(columnar_file_ids);
+    ret.mut_pending_columnar_l0_remove_files()
+        .extend(columnar_file_ids);
     for info in &req.fts_indexes_to_add {
         let mut index_id = TableIndexId::new();
         index_id.set_table_id(info.0);

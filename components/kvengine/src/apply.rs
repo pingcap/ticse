@@ -1450,10 +1450,12 @@ impl EngineCore {
             new_levels.l0_snap_version = SnapVersion::from(update.get_set_snap_version());
         }
 
-        if !update.get_columnar_file_ids().is_empty() && !new_levels.pending_l0_ids.is_empty() {
+        if !update.get_pending_columnar_l0_remove_files().is_empty()
+            && !new_levels.pending_l0_ids.is_empty()
+        {
             new_levels
                 .pending_l0_ids
-                .retain(|id| !update.get_columnar_file_ids().contains(id));
+                .retain(|id| !update.get_pending_columnar_l0_remove_files().contains(id));
         }
 
         let new_l0_snap_version = new_levels.l0_snap_version;

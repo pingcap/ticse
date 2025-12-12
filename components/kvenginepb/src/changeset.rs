@@ -11415,7 +11415,7 @@ pub struct FtsUpdate {
     pub l2_add_files: ::protobuf::RepeatedField<FtsDedFileInfo>,
     pub l2_remove_files: ::std::vec::Vec<u64>,
     pub clear_all: bool,
-    pub columnar_file_ids: ::std::vec::Vec<u64>,
+    pub pending_columnar_l0_remove_files: ::std::vec::Vec<u64>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -11637,29 +11637,29 @@ impl FtsUpdate {
         self.clear_all = v;
     }
 
-    // repeated uint64 columnar_file_ids = 10;
+    // repeated uint64 pending_columnar_l0_remove_files = 10;
 
 
-    pub fn get_columnar_file_ids(&self) -> &[u64] {
-        &self.columnar_file_ids
+    pub fn get_pending_columnar_l0_remove_files(&self) -> &[u64] {
+        &self.pending_columnar_l0_remove_files
     }
-    pub fn clear_columnar_file_ids(&mut self) {
-        self.columnar_file_ids.clear();
+    pub fn clear_pending_columnar_l0_remove_files(&mut self) {
+        self.pending_columnar_l0_remove_files.clear();
     }
 
     // Param is passed by value, moved
-    pub fn set_columnar_file_ids(&mut self, v: ::std::vec::Vec<u64>) {
-        self.columnar_file_ids = v;
+    pub fn set_pending_columnar_l0_remove_files(&mut self, v: ::std::vec::Vec<u64>) {
+        self.pending_columnar_l0_remove_files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_columnar_file_ids(&mut self) -> &mut ::std::vec::Vec<u64> {
-        &mut self.columnar_file_ids
+    pub fn mut_pending_columnar_l0_remove_files(&mut self) -> &mut ::std::vec::Vec<u64> {
+        &mut self.pending_columnar_l0_remove_files
     }
 
     // Take field
-    pub fn take_columnar_file_ids(&mut self) -> ::std::vec::Vec<u64> {
-        ::std::mem::replace(&mut self.columnar_file_ids, ::std::vec::Vec::new())
+    pub fn take_pending_columnar_l0_remove_files(&mut self) -> ::std::vec::Vec<u64> {
+        ::std::mem::replace(&mut self.pending_columnar_l0_remove_files, ::std::vec::Vec::new())
     }
 }
 
@@ -11728,7 +11728,7 @@ impl ::protobuf::Message for FtsUpdate {
                     self.clear_all = tmp;
                 },
                 10 => {
-                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.columnar_file_ids)?;
+                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.pending_columnar_l0_remove_files)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -11773,7 +11773,7 @@ impl ::protobuf::Message for FtsUpdate {
         if self.clear_all != false {
             my_size += 2;
         }
-        for value in &self.columnar_file_ids {
+        for value in &self.pending_columnar_l0_remove_files {
             my_size += ::protobuf::rt::value_size(10, *value, ::protobuf::wire_format::WireTypeVarint);
         };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
@@ -11817,7 +11817,7 @@ impl ::protobuf::Message for FtsUpdate {
         if self.clear_all != false {
             os.write_bool(9, self.clear_all)?;
         }
-        for v in &self.columnar_file_ids {
+        for v in &self.pending_columnar_l0_remove_files {
             os.write_uint64(10, *v)?;
         };
         os.write_unknown_fields(self.get_unknown_fields())?;
@@ -11908,9 +11908,9 @@ impl ::protobuf::Message for FtsUpdate {
                     |m: &mut FtsUpdate| { &mut m.clear_all },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "columnar_file_ids",
-                    |m: &FtsUpdate| { &m.columnar_file_ids },
-                    |m: &mut FtsUpdate| { &mut m.columnar_file_ids },
+                    "pending_columnar_l0_remove_files",
+                    |m: &FtsUpdate| { &m.pending_columnar_l0_remove_files },
+                    |m: &mut FtsUpdate| { &mut m.pending_columnar_l0_remove_files },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<FtsUpdate>(
                     "FtsUpdate",
@@ -11943,7 +11943,7 @@ impl ::protobuf::Clear for FtsUpdate {
         self.l2_add_files.clear();
         self.l2_remove_files.clear();
         self.clear_all = false;
-        self.columnar_file_ids.clear();
+        self.pending_columnar_l0_remove_files.clear();
         self.unknown_fields.clear();
     }
 }
@@ -11962,7 +11962,7 @@ impl ::protobuf::PbPrint for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l2_add_files, "l2_add_files", buf);
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", buf);
         ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", buf);
-        ::protobuf::PbPrint::fmt(&self.columnar_file_ids, "columnar_file_ids", buf);
+        ::protobuf::PbPrint::fmt(&self.pending_columnar_l0_remove_files, "pending_columnar_l0_remove_files", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -11982,7 +11982,7 @@ impl ::std::fmt::Debug for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l2_add_files, "l2_add_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", &mut s);
-        ::protobuf::PbPrint::fmt(&self.columnar_file_ids, "columnar_file_ids", &mut s);
+        ::protobuf::PbPrint::fmt(&self.pending_columnar_l0_remove_files, "pending_columnar_l0_remove_files", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -12310,7 +12310,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     nap_version\x18\x05\x20\x01(\x04B\0:\0\"^\n\x0eFtsDedFileInfo\x12\x0c\n\
     \x02id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bmeta_offset\x18\x02\x20\x01(\
     \rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\
-    \x18\x04\x20\x01(\x0cB\0:\0\"\xff\x02\n\tFtsUpdate\x12\x1a\n\x10set_snap\
+    \x18\x04\x20\x01(\x0cB\0:\0\"\x8e\x03\n\tFtsUpdate\x12\x1a\n\x10set_snap\
     _version\x18\x01\x20\x01(\x04B\0\x125\n\x13add_tracked_indexes\x18\x02\
     \x20\x03(\x0b2\x16.enginepb.TableIndexIdB\0\x123\n\x0cl0_add_files\x18\
     \x03\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x12\x19\n\x0fl0_rem\
@@ -12318,9 +12318,9 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     (\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x12\x19\n\x0fl1_remove_files\
     \x18\x06\x20\x03(\x04B\0\x120\n\x0cl2_add_files\x18\x07\x20\x03(\x0b2\
     \x18.enginepb.FtsDedFileInfoB\0\x12\x19\n\x0fl2_remove_files\x18\x08\x20\
-    \x03(\x04B\0\x12\x13\n\tclear_all\x18\t\x20\x01(\x08B\0\x12\x1b\n\x11col\
-    umnar_file_ids\x18\n\x20\x03(\x04B\0:\0\",\n\rClearColumnar\x12\x19\n\
-    \x0frestore_version\x18\x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    \x03(\x04B\0\x12\x13\n\tclear_all\x18\t\x20\x01(\x08B\0\x12*\n\x20pendin\
+    g_columnar_l0_remove_files\x18\n\x20\x03(\x04B\0:\0\",\n\rClearColumnar\
+    \x12\x19\n\x0frestore_version\x18\x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

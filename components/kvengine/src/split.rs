@@ -716,17 +716,19 @@ impl Engine {
             }
             fts_levels.insert_l2_file(file);
         }
+        fts_levels.l0_snap_version = max(
+            fts_levels.l0_snap_version,
+            source_snap.get_fts_l0_snap_version().into(),
+        );
         if !fts_levels.is_empty() {
-            let mut pending_l0_ids = collect_pending_fts_l0_ids(old_data);
+            let mut pending_l0_ids =
+                collect_pending_fts_l0_ids(old_data, fts_levels.l0_snap_version);
             pending_l0_ids.extend_from_slice(source_snap.get_fts_pending_l0_ids());
             pending_l0_ids.sort_unstable();
             pending_l0_ids.dedup();
             fts_levels.set_pending_l0_ids(pending_l0_ids);
         }
-        fts_levels.l0_snap_version = max(
-            fts_levels.l0_snap_version,
-            source_snap.get_fts_l0_snap_version().into(),
-        );
+
         fts_levels
     }
 
@@ -904,7 +906,7 @@ pub fn need_clear_region_data_on_merge(
     )
 }
 
-fn collect_pending_fts_l0_ids(data: &ShardData) -> Vec<u64> {
+fn collect_pending_fts_l0_ids(data: &ShardData, new_watermark: SnapVersion) -> Vec<u64> {
     let valid_ids: HashSet<u64> = data.col_levels.levels[0]
         .files
         .iter()
@@ -917,10 +919,10 @@ fn collect_pending_fts_l0_ids(data: &ShardData) -> Vec<u64> {
         .filter(|id| valid_ids.contains(id))
         .copied()
         .collect();
-    let watermark = data.fts_levels.l0_snap_version;
+    let old_watermark = data.fts_levels.l0_snap_version;
     for col_file in &data.col_levels.levels[0].files {
         let l0_version = col_file.get_snap_version().unwrap_or_default();
-        if l0_version > watermark {
+        if l0_version > old_watermark && l0_version <= new_watermark {
             pending.insert(col_file.id());
         } else {
             break;

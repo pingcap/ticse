@@ -325,8 +325,9 @@ message FtsUpdate {
   repeated uint64 l2_remove_files = 8;
   // Clear all tracked FTS indexes and files
   bool clear_all = 9;
-  // FtsUpdate generated from columnar file ids
-  repeated uint64 columnar_file_ids = 10;
+  // Removal - remove pending columnar l0 files which are now indexed
+  // (this field allows ids even not in pending list, they will be skipped)
+  repeated uint64 pending_columnar_l0_remove_files = 10;
 }
 
 message ClearColumnar { uint64 restore_version = 1; }
