@@ -2,16 +2,13 @@
 
 use std::{
     fmt::{self, Debug, Display, Formatter},
-    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    task::Poll,
     time::Duration,
 };
 
-use collections::HashMap;
 pub use engine_rocks::RocksSnapshot;
 use engine_rocks::{
     get_env, RocksCfOptions, RocksDbOptions, RocksEngine as BaseRocksEngine, RocksEngineIterator,
@@ -20,27 +17,23 @@ use engine_traits::{
     CfName, Engines, IterOptions, Iterable, Iterator, KvEngine, Peekable, ReadOptions,
 };
 use file_system::IoRateLimiter;
-use futures::{
-    channel::{mpsc, oneshot},
-    stream, Future, Stream,
-};
-use kvproto::{kvrpcpb::Context, metapb, raft_cmdpb};
+use futures::{channel::oneshot, stream, Future, Stream};
+use kvproto::kvrpcpb::Context;
 use raftstore::coprocessor::CoprocessorHost;
 use tempfile::{Builder, TempDir};
 use tikv_util::worker::{Runnable, Scheduler, Worker};
 use txn_types::{Key, Value};
 
 use super::{
-    write_modifies, Callback, DummySnapshotExt, Engine, Error, ErrorInner,
-    Iterator as EngineIterator, Modify, Result, SnapContext, Snapshot, WriteData,
+    DummySnapshotExt, Engine, Error, ErrorInner, Iterator as EngineIterator, Result, SnapContext,
+    Snapshot, WriteData,
 };
-use crate::{FakeExtension, OnAppliedCb, RaftExtension, WriteEvent};
+use crate::{FakeExtension, OnAppliedCb, RaftExtension};
 
 // Duplicated in test_engine_builder
 const TEMP_DIR: &str = "";
 
 enum Task {
-    Write(Vec<Modify>, Callback<()>),
     Snapshot(oneshot::Sender<Arc<RocksSnapshot>>),
     Pause(Duration),
 }
@@ -48,7 +41,6 @@ enum Task {
 impl Display for Task {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match *self {
-            Task::Write(..) => write!(f, "write task"),
             Task::Snapshot(_) => write!(f, "snapshot task"),
             Task::Pause(_) => write!(f, "pause"),
         }
@@ -62,7 +54,6 @@ impl Runnable for Runner {
 
     fn run(&mut self, t: Task) {
         match t {
-            Task::Write(modifies, cb) => cb(write_modifies(&self.0.kv, modifies)),
             Task::Snapshot(sender) => {
                 let _ = sender.send(Arc::new(self.0.kv.snapshot()));
             }
@@ -185,32 +176,6 @@ impl<RE> RocksEngine<RE> {
     pub fn register_observer(&mut self, f: impl FnOnce(&mut CoprocessorHost<BaseRocksEngine>)) {
         f(&mut self.coprocessor);
     }
-
-    /// `pre_propose` is called before propose.
-    /// It's used to trigger "pre_propose_query" observers for RawKV API V2 by
-    /// now.
-    fn pre_propose(&self, mut batch: WriteData) -> Result<WriteData> {
-        let requests = batch
-            .modifies
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        let mut cmd_req = raft_cmdpb::RaftCmdRequest::default();
-        cmd_req.set_requests(requests.into());
-
-        let mut region = metapb::Region::default();
-        region.set_id(1);
-        self.coprocessor
-            .pre_propose(&region, &mut cmd_req)
-            .map_err(|err| Error::from(ErrorInner::Other(box_err!(err))))?;
-
-        batch.modifies = cmd_req
-            .take_requests()
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        Ok(batch)
-    }
 }
 
 impl<RE> Display for RocksEngine<RE> {
@@ -242,11 +207,6 @@ impl<RE: RaftExtension + 'static> Engine for RocksEngine<RE> {
         &self.ext
     }
 
-    fn modify_on_kv_engine(&self, region_modifies: HashMap<u64, Vec<Modify>>) -> Result<()> {
-        let modifies = region_modifies.into_values().flatten().collect();
-        write_modifies(&self.engines.kv, modifies)
-    }
-
     fn precheck_write_with_ctx(&self, _ctx: &Context) -> Result<()> {
         if self.not_leader.load(Ordering::SeqCst) {
             return Err(self.not_leader_error());
@@ -258,44 +218,11 @@ impl<RE: RaftExtension + 'static> Engine for RocksEngine<RE> {
     fn async_write(
         &self,
         _ctx: &Context,
-        batch: WriteData,
-        subscribed: u8,
-        on_applied: Option<OnAppliedCb>,
+        _batch: WriteData,
+        _subscribed: u8,
+        _on_applied: Option<OnAppliedCb>,
     ) -> Self::WriteRes {
-        let (mut tx, mut rx) = mpsc::channel::<WriteEvent>(WriteEvent::event_capacity(subscribed));
-        let res = (move || {
-            fail_point!("rockskv_async_write", |_| Err(box_err!("write failed")));
-
-            if batch.modifies.is_empty() {
-                return Err(Error::from(ErrorInner::EmptyRequest));
-            }
-
-            let batch = self.pre_propose(batch)?;
-
-            if WriteEvent::subscribed_proposed(subscribed) {
-                let _ = tx.try_send(WriteEvent::Proposed);
-            }
-            if WriteEvent::subscribed_committed(subscribed) {
-                let _ = tx.try_send(WriteEvent::Committed);
-            }
-            let cb = Box::new(move |mut res| {
-                if let Some(cb) = on_applied {
-                    cb(&mut res);
-                }
-                let _ = tx.try_send(WriteEvent::Finished(res));
-            });
-            box_try!(self.sched.schedule(Task::Write(batch.modifies, cb)));
-            Ok(())
-        })();
-        let mut res = Some(res);
-        stream::poll_fn(move |cx| {
-            if res.as_ref().map_or(false, |r| r.is_err()) {
-                return Poll::Ready(res.take().map(WriteEvent::Finished));
-            }
-            // If it's none, it means an error is returned, it should not be polled again.
-            assert!(res.is_some());
-            Pin::new(&mut rx).poll_next(cx)
-        })
+        stream::poll_fn(move |_| unimplemented!())
     }
 
     type SnapshotRes = impl Future<Output = Result<Self::Snap>> + Send;

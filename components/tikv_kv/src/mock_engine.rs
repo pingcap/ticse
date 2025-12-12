@@ -5,10 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use collections::HashMap;
 use kvproto::kvrpcpb::Context;
 
-use super::Result;
 use crate::{Engine, Modify, OnAppliedCb, RocksEngine, SnapContext, WriteData, WriteEvent};
 
 /// A mock engine is a simple wrapper around RocksEngine
@@ -161,10 +159,6 @@ impl Engine for MockEngine {
     type RaftExtension = <RocksEngine as Engine>::RaftExtension;
     fn raft_extension(&self) -> &Self::RaftExtension {
         self.base.raft_extension()
-    }
-
-    fn modify_on_kv_engine(&self, region_modifies: HashMap<u64, Vec<Modify>>) -> Result<()> {
-        self.base.modify_on_kv_engine(region_modifies)
     }
 
     type SnapshotRes = <RocksEngine as Engine>::SnapshotRes;
