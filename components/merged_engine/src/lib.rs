@@ -28,7 +28,7 @@ use kvengine::{
     dfs::{Dfs, S3Fs},
     ia::util::IaConfig,
     limiter::StoreLimiter,
-    table::tiny_meta::{MetaPackConfig, MetaPacker},
+    table::tiny_meta::{CompactKeeper, MetaPackConfig, MetaPacker},
     IdVer, MetaIterator, Shard, ShardMeta, ShardTag, TERM_KEY,
 };
 use kvenginepb::ChangeSet;
@@ -86,6 +86,7 @@ macro_rules! try_force_stop {
         #[cfg(feature = "testexport")]
         if $self.ctx.force_stop.get() {
             info!("merged engine force stopped");
+            #[allow(clippy::unused_unit)]
             return $expr;
         }
     }};
@@ -538,6 +539,10 @@ impl MergedEngine {
 
     pub fn get_router(&self) -> RaftRouter {
         self.router.clone()
+    }
+
+    pub fn get_meta_pack_compact_keeper(&self) -> Option<CompactKeeper> {
+        self.meta_packer.as_ref().map(|x| x.compact_keeper())
     }
 
     fn load_shards_impl(

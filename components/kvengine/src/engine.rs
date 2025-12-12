@@ -25,7 +25,7 @@ use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
 use slog_global::info;
-use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, HandyRwLock};
+use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, time::Instant, HandyRwLock};
 use txn_chunk_manager::with_pool_size;
 
 use crate::{
@@ -35,7 +35,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
-    metrics::ENGINE_FREE_MEM_BYTES_HISTOGRAM,
+    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, LOAD_SHARDS_SECONDS, PREPARE_COUNTER_VEC_STATIC},
     table::{
         columnar::ColumnarMetaCache,
         file::FdCache,
@@ -238,6 +238,12 @@ impl Engine {
         recoverer: impl RecoverHandler + 'static,
         load_table_filter: Option<LoadTableFilterFn>,
     ) -> Result<()> {
+        if metas.is_empty() {
+            return Ok(());
+        };
+
+        let start_time = Instant::now_coarse();
+        info!("load_shards: start load parents");
         let mut parents = HashMap::new();
         for meta in metas.values() {
             if let Some(parent) = &meta.parent {
@@ -266,9 +272,11 @@ impl Engine {
                 }
             }
         }
+
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
-        info!("recovery concurrency {}", concurrency);
+        let load_shards_time = Instant::now_coarse();
+        info!("load_shards: start"; "shards" => metas.len(), "concurrency" => concurrency);
         let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
         for _ in 0..concurrency {
             token_tx.send(true).unwrap();
@@ -302,6 +310,23 @@ impl Engine {
         for _ in 0..concurrency {
             token_rx.recv().unwrap();
         }
+
+        let end_time = Instant::now_coarse();
+        let load_parents_time = load_shards_time.saturating_duration_since(start_time);
+        let total_time = end_time.saturating_duration_since(start_time);
+        PREPARE_COUNTER_VEC_STATIC
+            .load_parent_shards
+            .inc_by(parents.len() as u64);
+        PREPARE_COUNTER_VEC_STATIC
+            .load_shards
+            .inc_by(metas.len() as u64);
+        LOAD_SHARDS_SECONDS.set(total_time.as_secs() as f64);
+        info!("load_shards: finished";
+            "shards" => metas.len(),
+            "parents" => parents.len(),
+            "takes" => ?total_time,
+            "load_parents" => ?load_parents_time,
+        );
         Ok(())
     }
 
@@ -1313,8 +1338,6 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
 
 #[cfg(test)]
 mod tests {
-    use tikv_util::time::Instant;
-
     use super::*;
 
     #[test]

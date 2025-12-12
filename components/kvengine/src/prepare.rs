@@ -34,7 +34,7 @@ use crate::{
         ia_file::{table_meta_file_local_path, IaFile},
     },
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
-    metrics::ENGINE_LEVEL_WRITE_VEC,
+    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC_STATIC},
     table::{
         file::{FdCache, File, InMemFile, LocalFile},
         get_local_dir,
@@ -319,20 +319,29 @@ impl EngineCore {
             };
             let tiny_meta = meta_pack_reader
                 .as_ref()
-                .and_then(|x| x.get(id))
-                .map(|x| x.try_convert_to(fm.file_type))
+                .and_then(|reader| reader.get(id))
+                .map(|tm| tm.try_convert_to(fm.file_type))
+                .map(|typed_tm| {
+                    PREPARE_COUNTER_VEC_STATIC.tiny_meta_hit.inc();
+                    typed_tm
+                })
                 .unwrap_or_default();
 
             // Try open local file first.
             let mut table_meta_file = None;
             let file: Option<Arc<dyn File>> = match &prepare_type {
-                FilePrepareType::Local => self
-                    .open_local_file(id, fm.file_type, None)
-                    .ok()
-                    .map(|f| Arc::new(f) as _),
+                FilePrepareType::Local => {
+                    self.open_local_file(id, fm.file_type, None).ok().map(|f| {
+                        PREPARE_COUNTER_VEC_STATIC.local_files.inc();
+                        Arc::new(f) as _
+                    })
+                }
                 FilePrepareType::Ia => self
                     .try_open_local_ia_file(tag, id, fm, use_direct_io, &tiny_meta)?
-                    .map(|f| Arc::new(f) as _),
+                    .map(|f| {
+                        PREPARE_COUNTER_VEC_STATIC.local_ia_files.inc();
+                        Arc::new(f) as _
+                    }),
                 FilePrepareType::AutoIa(spec) => {
                     let (ia_auto_f, table_meta_f) = self.try_open_local_auto_ia_file(
                         tag,
@@ -343,7 +352,10 @@ impl EngineCore {
                         spec,
                     )?;
                     table_meta_file = table_meta_f;
-                    ia_auto_f.map(|f| Arc::new(f) as _)
+                    ia_auto_f.map(|f| {
+                        PREPARE_COUNTER_VEC_STATIC.local_auto_ia_files.inc();
+                        Arc::new(f) as _
+                    })
                 }
             };
             if let Some(file) = file {
@@ -389,6 +401,9 @@ impl EngineCore {
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
         }
+        PREPARE_COUNTER_VEC_STATIC
+            .total_files
+            .inc_by(ids.len() as u64);
         info!("{} load tables by ids", tag; "ids" => ids.len(),
             "takes" => ?start_time.saturating_elapsed(), "available_permits" => available_permits);
         Ok(())
@@ -461,13 +476,22 @@ impl EngineCore {
         let file: Arc<dyn File> = match prepared {
             PreparedFileResult::Local { local_data } => self
                 .save_and_open_table(id, &fm, local_data, permit, use_direct_io)
-                .map(|f| Arc::new(f) as _)?,
+                .map(|f| {
+                    PREPARE_COUNTER_VEC_STATIC.remote_files.inc();
+                    Arc::new(f) as _
+                })?,
             PreparedFileResult::Ia { table_meta_data } => self
                 .save_and_open_ia_file(id, &fm, table_meta_data, Some(permit), use_direct_io)
-                .map(|f| Arc::new(f) as _)?,
+                .map(|f| {
+                    PREPARE_COUNTER_VEC_STATIC.remote_ia_files.inc();
+                    Arc::new(f) as _
+                })?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
                 .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io)
-                .map(|f| Arc::new(f) as _)?,
+                .map(|f| {
+                    PREPARE_COUNTER_VEC_STATIC.remote_auto_ia_files.inc();
+                    Arc::new(f) as _
+                })?,
         };
         cs.add_file(
             file.id(),

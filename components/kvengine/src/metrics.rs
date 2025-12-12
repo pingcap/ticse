@@ -182,10 +182,45 @@ lazy_static! {
         "Count of columnar fetch snapshot retry",
     )
     .unwrap();
+    pub static ref LOAD_SHARDS_SECONDS: Gauge = register_gauge!(
+        "kv_engine_load_shards_duration_seconds",
+        "Duration of load shards in seconds",
+    )
+    .unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {
     let d = Instant::now().saturating_duration_since(t);
     let nanos = f64::from(d.subsec_nanos());
     d.as_secs() as f64 + (nanos / 1_000_000_000.0)
+}
+
+make_auto_flush_static_metric! {
+    pub label_enum PrepareMetric {
+        total_files,
+        local_files,
+        local_ia_files,
+        local_auto_ia_files,
+        remote_files,
+        remote_ia_files,
+        remote_auto_ia_files,
+        tiny_meta_hit,
+        load_parent_shards,
+        load_shards,
+    }
+
+    pub struct PrepareCounter: LocalIntCounter {
+        "metric" => PrepareMetric,
+    }
+}
+
+lazy_static! {
+    pub static ref PREPARE_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_prepare_counter",
+        "Total number of prepare table file operations",
+        &["metric"]
+    )
+    .unwrap();
+    pub static ref PREPARE_COUNTER_VEC_STATIC: PrepareCounter =
+        auto_flush_from!(PREPARE_COUNTER_VEC, PrepareCounter);
 }

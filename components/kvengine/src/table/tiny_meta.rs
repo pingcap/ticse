@@ -436,13 +436,45 @@ impl Default for MetaPackConfig {
     }
 }
 
+#[derive(Default, Clone)]
+pub struct CompactKeeper(Arc<CompactKeeperCore>);
+
+#[derive(Default)]
+pub struct CompactKeeperCore {
+    counter: Arc<()>,
+}
+
+pub struct CompactPauseGuard(Arc<()>);
+
+impl CompactKeeperCore {
+    pub fn pause(&self) -> CompactPauseGuard {
+        CompactPauseGuard(self.counter.clone())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        Arc::strong_count(&self.counter) > 1
+    }
+}
+
+impl ops::Deref for CompactKeeper {
+    type Target = CompactKeeperCore;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
 pub struct MetaPacker {
     config: MetaPackConfig,
     path: PathBuf,
+
     worker_tx: Sender<MetaPackTask>,
     worker_rx: Option<Receiver<MetaPackTask>>,
+
     reader: Option<MetaPackReader>,
     init_metas_count: usize,
+
+    compact_keeper: CompactKeeper,
 }
 
 impl MetaPacker {
@@ -460,6 +492,10 @@ impl MetaPacker {
                 }
             }
         }
+    }
+
+    pub fn compact_keeper(&self) -> CompactKeeper {
+        self.compact_keeper.clone()
     }
 }
 
@@ -490,6 +526,7 @@ impl MetaPacker {
             worker_rx: Some(rx),
             reader: Some(reader),
             init_metas_count,
+            compact_keeper: CompactKeeper::default(),
         })
     }
 
@@ -520,6 +557,7 @@ impl MetaPacker {
             path: self.path.clone(),
             rx: self.worker_rx.take().unwrap(),
             kv,
+            compact_keeper: self.compact_keeper.clone(),
             writer: Some(writer),
             metas_count: self.init_metas_count,
             written_bytes: 0,
@@ -539,6 +577,7 @@ struct MetasPackWorker {
     path: PathBuf,
     rx: Receiver<MetaPackTask>,
     kv: crate::Engine,
+    compact_keeper: CompactKeeper,
 
     writer: Option<BufWriter<File>>,
 
@@ -556,7 +595,10 @@ impl MetasPackWorker {
                         continue;
                     }
 
-                    if self.written_bytes >= self.config.try_compact_threshold.0 {
+                    if self.written_bytes >= 10 * self.config.try_compact_threshold.0
+                        || (self.written_bytes >= self.config.try_compact_threshold.0
+                            && !self.compact_keeper.is_paused())
+                    {
                         self.written_bytes = 0;
                         self.try_compact();
                     }
