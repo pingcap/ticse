@@ -1601,6 +1601,7 @@ impl Applier {
                 reload_snap,
                 None,
                 encryption_key,
+                None,
             );
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
@@ -1680,6 +1681,7 @@ impl Applier {
                 None,
                 None,
                 encryption_key,
+                None,
             );
             router.send(
                 region_id,

@@ -1194,6 +1194,7 @@ impl TikvServer {
             master_key,
             security_mgr,
         )?;
+        kv_engine.set_loaded();
         Ok((kv_engine, sender, receiver))
     }
 

@@ -42,6 +42,7 @@ use crate::{
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
         sstable::{BlockCache, MAGIC_NUMBER},
+        tiny_meta::{MetaPackReader, MetaPackScheduler},
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
@@ -183,6 +184,7 @@ impl Engine {
             dfs_load_limiter,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
+            meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -191,7 +193,6 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
-        en.loaded.store(true, Ordering::Relaxed);
         let flush_en = en.clone();
         en.add_worker_handle(
             thread::Builder::new()
@@ -240,8 +241,11 @@ impl Engine {
                 if !parents.contains_key(&id_ver) {
                     info!("load parent of {}", meta.tag());
                     tikv_util::set_current_region(id_ver.id);
-                    let parent_shard =
-                        Arc::new(self.load_parent_shard(parent, load_table_filter.clone())?);
+                    let parent_shard = Arc::new(self.load_parent_shard(
+                        parent,
+                        load_table_filter.clone(),
+                        recoverer.meta_pack_reader(),
+                    )?);
 
                     // Ingest the parent shard before recovery, as recoverer depends on the shard
                     // existing in kvengine.
@@ -282,7 +286,7 @@ impl Engine {
             std::thread::spawn(move || {
                 tikv_util::set_current_region(meta.id);
                 let shard = engine
-                    .load_and_ingest_shard(&meta, load_table_filter)
+                    .load_and_ingest_shard(&meta, load_table_filter, recoverer.meta_pack_reader())
                     .unwrap();
                 if let Some(parent) = parent_shard {
                     shard.add_parent_data(parent)
@@ -295,6 +299,10 @@ impl Engine {
             token_rx.recv().unwrap();
         }
         Ok(())
+    }
+
+    pub fn set_loaded(&self) {
+        self.loaded.store(true, Ordering::Relaxed);
     }
 
     // This method is used for merged_engine to prepare remote files for recovery.
@@ -313,7 +321,7 @@ impl Engine {
             let prepare_type = FilePrepareType::from_shard_meta(meta);
             let task = move || -> Result<()> {
                 tikv_util::set_current_region(cs.shard_id);
-                engine.prepare_change_set(cs, false, prepare_type, None, None, None)?;
+                engine.prepare_change_set(cs, false, prepare_type, None, None, None, None)?;
                 Ok(())
             };
             runtime.spawn_blocking(move || {
@@ -399,6 +407,7 @@ pub struct EngineCore {
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
+    pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
     available_space_bytes: AtomicU64, // Set during store heartbeat.
     worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
@@ -444,6 +453,7 @@ impl EngineCore {
         &self,
         meta: &ShardMeta,
         table_filter: Option<LoadTableFilterFn>,
+        meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<Arc<Shard>> {
         if let Some(shard) = self.get_shard(meta.id) {
             if shard.ver == meta.ver {
@@ -459,6 +469,7 @@ impl EngineCore {
             None,
             table_filter,
             None,
+            meta_pack_reader,
         )?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
@@ -471,6 +482,7 @@ impl EngineCore {
         &self,
         meta: &ShardMeta,
         table_filter: Option<LoadTableFilterFn>,
+        meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<Shard> {
         info!("load parent shard {}", meta.tag());
         // Encryption key is not necessary for change set of snapshot.
@@ -481,6 +493,7 @@ impl EngineCore {
             None,
             table_filter,
             None,
+            meta_pack_reader,
         )?;
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();

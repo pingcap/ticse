@@ -133,6 +133,7 @@ fn new_test_engine_opt(
         Arc::new(SecurityManager::default()),
     )
     .unwrap();
+    engine.set_loaded();
     {
         let shard = engine.get_shard(1).unwrap();
         store_bool(&shard.active, true);
