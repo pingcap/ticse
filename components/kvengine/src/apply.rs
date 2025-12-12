@@ -1455,6 +1455,52 @@ impl EngineCore {
         builder.set_fts_levels(new_levels);
         shard.set_data(builder.build());
 
+        let mut handles_added_l0 = 0u64;
+        let mut handles_added_l1 = 0u64;
+        let mut handles_added_l2 = 0u64;
+
+        for f in update.get_l0_add_files() {
+            let file = cs.fts_l0_files.get(&f.id).unwrap();
+            info!(
+                "{} applied FTS L0 file update: id={}, handles={}",
+                shard.tag(),
+                file.id(),
+                file.props().get_pk_total(),
+            );
+            handles_added_l0 += file.props().get_pk_total();
+        }
+        for f in update.get_l1_add_files() {
+            let file = cs.fts_l1_files.get(&f.id).unwrap();
+            info!(
+                "{} applied FTS L1 file update: id={}, handles={}",
+                shard.tag(),
+                file.id(),
+                file.props().get_pk_total(),
+            );
+            handles_added_l1 += file.props().get_pk_total();
+        }
+        for f in update.get_l2_add_files() {
+            let file = cs.fts_l2_files.get(&f.id).unwrap();
+            info!(
+                "{} applied FTS L2 file update: id={}, handles={}",
+                shard.tag(),
+                file.id(),
+                file.props().get_pk_total(),
+            );
+            handles_added_l2 += file.props().get_pk_total();
+        }
+
+        if handles_added_l0 > 0 || handles_added_l1 > 0 || handles_added_l2 > 0 {
+            info!(
+                "{} applied FTS handle summary: L0 +{} rows, L1 +{} rows, L2 +{} rows",
+                shard.tag(),
+                handles_added_l0,
+                handles_added_l1,
+                handles_added_l2;
+                "new_l0_snap_version" => new_l0_snap_version
+            );
+        }
+
         info!(
             "{} applied FTS update: tracked {} indexes, L0 +{} / -{} files, L1 +{} / -{} files, L2 +{} / -{} files, new_l0_snap_version: {}",
             shard.tag(),

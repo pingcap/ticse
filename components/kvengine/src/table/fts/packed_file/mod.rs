@@ -858,6 +858,9 @@ impl EPackedFileLp {
         mut entry_data: Bytes,
         source_guard: FileMmapGuard,
     ) -> Result<EPackedFileLp> {
+        // Keep the full slice untouched so we can report its serialized size later.
+        let full_entry_data = entry_data.clone();
+
         entry_data.check_aligned::<u64>()?;
 
         let mut current_offset = 0usize;
@@ -962,7 +965,7 @@ impl EPackedFileLp {
         if is_pk_int {
             Ok(EPackedFileLp::Int(PackedFileLp::<IntPk>(Arc::new(
                 PackedFileLpCore {
-                    entry_data,
+                    entry_data: full_entry_data,
                     source_guard,
                     file_id,
                     cache,
@@ -983,7 +986,7 @@ impl EPackedFileLp {
         } else {
             Ok(EPackedFileLp::Common(PackedFileLp::<CommonPk>(Arc::new(
                 PackedFileLpCore {
-                    entry_data,
+                    entry_data: full_entry_data,
                     source_guard,
                     file_id,
                     cache,

@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
+use slog_global::info;
 
 use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes, MergeMapping};
 use crate::table::fts::{
@@ -181,6 +182,19 @@ pub async fn merge_fts_l0_l1(
             continue;
         }
 
+        info!(
+            "fts merge decision: table={}, index={}, lp_key={}, docs={}, bytes={}, min_l2_lp_size={}, already_in_l2={}, promote_by_size={}, target={:?}",
+            first_lp.props().get_table_id(),
+            first_lp.props().get_index_id(),
+            hexhex::hex(this_lp_key.as_ref()),
+            merge_mapping.doc_mapping.len(),
+            lp_total_size,
+            min_l2_lp_size,
+            already_in_l2,
+            promote_by_size,
+            target_level,
+        );
+
         match target_level {
             LpTargetLevel::L1 => {
                 write_lp_to_packed(&mut l1_builder, &lps_to_merge, &merge_mapping)?;
@@ -195,10 +209,24 @@ pub async fn merge_fts_l0_l1(
                     outputs.l1_files.push(L1FileOutput { data, summary });
                     l1_builder = PackedFileBuilder::new(Cursor::new(&mut l1_buffer), pack_opt);
                 }
+                info!(
+                    "fts merge output to L1: lp_key={}, pk_total={}, bytes={}",
+                    hexhex::hex(this_lp_key.as_ref()),
+                    merge_mapping.doc_mapping.len(),
+                    lp_total_size,
+                );
             }
             LpTargetLevel::L2 => {
                 let (data, summary) =
                     write_lp_to_dedicated(&lps_to_merge, &merge_mapping, ded_opt)?;
+
+                info!(
+                    "fts merge output to L2: lp_key={}, pk_total={}, file_id_hint={}",
+                    hexhex::hex(this_lp_key.as_ref()),
+                    summary.props.pk_total,
+                    summary.meta_offset,
+                );
+
                 outputs.l2_files.push(L2FileOutput {
                     lp_key: this_lp_key.clone(),
                     data,
