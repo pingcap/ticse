@@ -857,6 +857,8 @@ impl ColumnarFilterReader for ColumnarMvccReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        self.end_handle = GLOBAL_COMMON_HANDLE_END.to_vec();
+        self.end_int_handle = None;
         self.src.seek(handle).await?;
         self.filter.clear();
         Ok(())
