@@ -82,6 +82,7 @@ pub fn new_columnar_create_pb(
     smallest: Vec<u8>,
     biggest: Vec<u8>,
     meta_offset: u32,
+    snap_version: Option<SnapVersion>,
 ) -> kvenginepb::ColumnarCreate {
     let mut col_create = kvenginepb::ColumnarCreate::new();
     col_create.set_id(id);
@@ -89,6 +90,7 @@ pub fn new_columnar_create_pb(
     col_create.set_smallest(smallest);
     col_create.set_biggest(biggest);
     col_create.set_meta_offset(meta_offset);
+    col_create.set_snap_version(snap_version.map(|v| v.into_inner()).unwrap_or(0));
     col_create
 }
 

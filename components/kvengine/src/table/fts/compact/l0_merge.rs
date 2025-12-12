@@ -10,16 +10,19 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 
 use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes, MergeMapping};
-use crate::table::fts::{
-    dedicated_file::{
-        DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
+use crate::table::{
+    fts::{
+        dedicated_file::{
+            DedicatedFileBuildSummary, DedicatedFileBuilder, DedicatedFileBuilderOptions,
+        },
+        iter::{CommonPk, PkReader, PkType},
+        packed_file::{
+            EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
+            PackedFileBuilderOptions,
+        },
+        IntPk,
     },
-    iter::{CommonPk, PkReader, PkType},
-    packed_file::{
-        EPackedFileLp, PackedFile, PackedFileBuildSummary, PackedFileBuilder,
-        PackedFileBuilderOptions,
-    },
-    IntPk,
+    SnapVersion,
 };
 
 /// Options for merging FTS PackedFiles.
@@ -189,7 +192,7 @@ pub async fn merge_fts_l0_l1(
                 // We check after finishing the LP to ensure we split at LP boundaries
                 if l1_builder.written_size() > max_pack_file_size {
                     // L1 does not have snap_version.
-                    let summary = l1_builder.finish(0)?;
+                    let summary = l1_builder.finish(SnapVersion::zero())?;
                     check_new_packed(&summary)?;
                     let data = Bytes::from(std::mem::take(&mut l1_buffer));
                     outputs.l1_files.push(L1FileOutput { data, summary });
@@ -210,7 +213,7 @@ pub async fn merge_fts_l0_l1(
 
     {
         // L1 does not have snap_version.
-        let summary = l1_builder.finish(0)?;
+        let summary = l1_builder.finish(SnapVersion::zero())?;
         if summary.props.pk_total > 0 {
             check_new_packed(&summary)?;
             let data = Bytes::from(l1_buffer);

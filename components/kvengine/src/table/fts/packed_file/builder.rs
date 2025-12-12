@@ -17,7 +17,7 @@ use crate::{
     codecutil::next_aligned_offset,
     table::{
         fts::{dedicated_file::BytesDirRO, CommonPk, IntPk, PkType},
-        ChecksumType,
+        ChecksumType, SnapVersion,
     },
 };
 
@@ -690,7 +690,7 @@ impl<W: Write> PackedFileBuilder<W> {
     /// Finalizes the build process, writing all remaining buffered data,
     /// metadata blocks, and the footer to the writer. Returns the total
     /// size of the file and the final property.
-    pub fn finish(mut self, snap_version: u64) -> Result<PackedFileBuildSummary> {
+    pub fn finish(mut self, snap_version: SnapVersion) -> Result<PackedFileBuildSummary> {
         if self.this_lp.is_touched {
             bail!("Must call finish_lp() before finishing the file.");
         }
@@ -760,7 +760,7 @@ impl<W: Write> PackedFileBuilder<W> {
             bound.set_index_id(index_id);
             self.props.set_largest_table_index(bound);
         }
-        self.props.set_snap_version(snap_version);
+        self.props.set_snap_version(snap_version.into_inner());
         self.footer.prop_offset = u32::try_from(self.offset)?;
         let props_data = self.props.write_to_bytes()?;
         if !props_data.is_empty() {
@@ -983,7 +983,7 @@ mod tests {
         builder.add_pk_int(1, 100, false).unwrap();
         // Don't finish LP
 
-        let result = builder.finish(0);
+        let result = builder.finish(SnapVersion::zero());
         assert!(result.is_err());
         assert!(
             result
@@ -1050,7 +1050,7 @@ mod tests {
         builder.add_pk_int(3, 7, false).unwrap();
         builder.finish_lp(&dummy_tantivy_dir()).unwrap();
 
-        let summary = builder.finish(0).unwrap();
+        let summary = builder.finish(SnapVersion::zero()).unwrap();
         assert_eq!(summary.props.pk_total, 4);
         assert_eq!(summary.props.pk_live_unique, 2);
     }
