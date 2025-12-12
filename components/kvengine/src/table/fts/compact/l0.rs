@@ -16,6 +16,7 @@ use crate::table::{
     },
     fts::packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
     schema_file::{Schema, SchemaFile},
+    SnapVersion,
 };
 
 /// Parameters for the Columnar L0 to FTS L0 conversion function
@@ -36,7 +37,7 @@ pub struct ColumnarToFtsL0Opts<'a> {
     pub encryption_key: Option<EncryptionKey>,
 
     /// The snap version associated with the resulting packed file.
-    pub snap_version: u64,
+    pub snap_version: SnapVersion,
 }
 
 /// Converts Columnar L0 files to FTS L0 file based on the FullTextIndex

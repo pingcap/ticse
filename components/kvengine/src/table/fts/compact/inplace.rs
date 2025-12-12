@@ -122,7 +122,7 @@ pub async fn rewrite_packed_file(
         return Ok(InplaceResult::NoChange);
     }
 
-    let summary = builder.finish(source.props().snap_version)?;
+    let summary = builder.finish(source.props().snap_version.into())?;
     Ok(InplaceResult::Rewritten {
         data: Bytes::from(buffer),
         summary,
