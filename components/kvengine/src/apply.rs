@@ -394,8 +394,10 @@ pub(crate) fn create_snapshot_tables(
             }
         }));
         fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
-        fts_levels.set_pending_l0_ids(snap.get_fts_pending_l0_ids().to_vec());
-
+        fts_levels.mut_pending_columnar_l0_ids(|ids| {
+            ids.clear();
+            ids.extend_from_slice(snap.get_fts_pending_l0_ids());
+        });
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
     }
     builder.set_l0_tbls(l0_tbls);
@@ -1345,7 +1347,12 @@ impl EngineCore {
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
 
         let mut fts_levels = (*old_data.fts_levels).clone();
-        fts_levels.retain_for_tables(&columnar_table_ids);
+        let columnar_l0_ids: Vec<u64> = new_col_levels.levels[0]
+            .files
+            .iter()
+            .map(|file| file.id())
+            .collect();
+        fts_levels.retain_for_tables(&columnar_table_ids, &columnar_l0_ids);
 
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
@@ -1451,11 +1458,16 @@ impl EngineCore {
         }
 
         if !update.get_pending_columnar_l0_remove_files().is_empty()
-            && !new_levels.pending_l0_ids.is_empty()
+            && !new_levels.pending_columnar_l0_ids().is_empty()
         {
-            new_levels
-                .pending_l0_ids
-                .retain(|id| !update.get_pending_columnar_l0_remove_files().contains(id));
+            new_levels.mut_pending_columnar_l0_ids(|ids| {
+                let remove: HashSet<u64> = update
+                    .get_pending_columnar_l0_remove_files()
+                    .iter()
+                    .copied()
+                    .collect();
+                ids.retain(|id| !remove.contains(id));
+            });
         }
 
         let new_l0_snap_version = new_levels.l0_snap_version;

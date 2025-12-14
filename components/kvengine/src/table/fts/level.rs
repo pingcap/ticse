@@ -17,7 +17,7 @@ pub struct FtsLevels {
     /// Columnar L0 ids that still need incremental processing. This is mainly
     /// used after region merge when `l0_snap_version` has been advanced to the
     /// max of source/target, but some L0s are still unprocessed.
-    pub pending_l0_ids: Vec<u64>,
+    pending_columnar_l0_ids: Vec<u64>,
 
     l0: Vec<PackedFile>,                        // Order by snap_version ascending
     l1: Vec<PackedFile>,                        // Order by smallest_lp_key ascending
@@ -29,7 +29,7 @@ impl std::fmt::Debug for FtsLevels {
         f.debug_struct("FtsLevels")
             .field("tracked_indexes", &self.tracked_indexes)
             .field("l0_snap_version", &self.l0_snap_version)
-            .field("pending_l0_ids", &self.pending_l0_ids)
+            .field("pending_columnar_l0_ids", &self.pending_columnar_l0_ids)
             .field_with("l0", |f| {
                 let mut list = f.debug_list();
                 for file in &self.l0 {
@@ -96,14 +96,18 @@ impl FtsLevels {
         }
     }
 
-    pub fn set_pending_l0_ids(&mut self, mut pending: Vec<u64>) {
-        pending.sort_unstable();
-        pending.dedup();
-        self.pending_l0_ids = pending;
+    /// Use this function to set the pending L0 ids that need additional
+    /// incremental processing. Normally these are L0 files with
+    /// snap_version <= l0_snap_version.
+    pub fn mut_pending_columnar_l0_ids(&mut self, f: impl FnOnce(&mut Vec<u64>)) {
+        f(&mut self.pending_columnar_l0_ids);
+        self.pending_columnar_l0_ids.sort_unstable();
+        self.pending_columnar_l0_ids.dedup();
     }
 
-    pub fn clear_pending_l0_ids(&mut self) {
-        self.pending_l0_ids.clear();
+    /// Get the pending L0 ids that need additional incremental processing.
+    pub fn pending_columnar_l0_ids(&self) -> &[u64] {
+        &self.pending_columnar_l0_ids
     }
 
     /// Use this function to modify the L1 files.
@@ -220,12 +224,34 @@ impl FtsLevels {
     /// Check if incremental indexing is needed.
     pub fn needs_delta_indexing(&self, max_columnar_l0_version: SnapVersion) -> bool {
         !self.tracked_indexes.is_empty()
-            && (max_columnar_l0_version > self.l0_snap_version || !self.pending_l0_ids.is_empty())
+            && (max_columnar_l0_version > self.l0_snap_version
+                || !self.pending_columnar_l0_ids.is_empty())
     }
 
     /// Check if the FTS levels are empty.
     pub fn is_empty(&self) -> bool {
         self.tracked_indexes.is_empty()
+    }
+
+    /// Returns whether a columnar L0 file is already covered by the current FTS
+    /// index.
+    ///
+    /// A columnar L0 is considered tracked when:
+    /// - Its `snap_version` is **not newer** than the incremental watermark
+    ///   `l0_snap_version`; and
+    /// - Its `file_id` is **not** listed in `pending_l0_ids` (used after region
+    ///   merge when the watermark may have advanced beyond some unprocessed
+    ///   files).
+    pub fn is_columnar_l0_tracked(&self, file_id: u64, snap_version: SnapVersion) -> bool {
+        if snap_version > self.l0_snap_version {
+            return false;
+        }
+        if self.pending_columnar_l0_ids.is_empty() {
+            return true;
+        }
+        self.pending_columnar_l0_ids
+            .binary_search(&file_id)
+            .is_err()
     }
 
     /// Returns all tracked FTS file IDs grouped by level.
@@ -245,35 +271,36 @@ impl FtsLevels {
     /// Retain only FTS indexes for tables that are still active.
     /// This cleans up index tracking for dropped tables and removes FTS files
     /// that no longer have active data.
-    pub fn retain_for_tables(&mut self, active_table_ids: &[i64]) {
+    pub fn retain_for_tables(&mut self, active_table_ids: &[i64], columnar_l0_file_ids: &[u64]) {
         let active_set: HashSet<i64> = active_table_ids.iter().copied().collect();
 
         // Clean up tracked indexes
         self.tracked_indexes
             .retain(|table_id, _| active_set.contains(table_id));
 
-        // Clean up L0 files that belong to dropped tables
+        // Clean up L0/L1/L2 files that belong to dropped tables
         self.l0.retain(|l0_file| {
             active_table_ids
                 .iter()
                 .any(|&table_id| l0_file.has_table(table_id))
         });
-
-        // Clean up L1 files that belong to dropped tables
         self.l1.retain(|file| {
             active_table_ids
                 .iter()
                 .any(|&table_id| file.has_table(table_id))
         });
-
-        if active_set.is_empty() || self.tracked_indexes.is_empty() {
-            self.pending_l0_ids.clear();
-        }
-
         self.l2.retain(|_, files| {
             files.retain(|file| active_table_ids.contains(&file.props().get_table_id()));
             !files.is_empty()
         });
+
+        // Cleanup pending columnar L0 IDs according to latest columnar L0 files
+        if active_set.is_empty() || self.tracked_indexes.is_empty() {
+            self.pending_columnar_l0_ids.clear();
+        } else {
+            let l0_id_set: HashSet<u64> = columnar_l0_file_ids.iter().copied().collect();
+            self.mut_pending_columnar_l0_ids(|ids| ids.retain(|id| l0_id_set.contains(id)));
+        }
     }
 
     /// Returns file IDs for L1/L2 files that are no longer covered by any

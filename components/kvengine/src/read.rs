@@ -1049,7 +1049,7 @@ impl SnapAccessCore {
                 fts_l2_files.push(file.build_info());
             }
         }
-        snap.set_fts_pending_l0_ids(self.data.fts_levels.pending_l0_ids.clone());
+        snap.set_fts_pending_l0_ids(self.data.fts_levels.pending_columnar_l0_ids().to_vec());
         snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version.into_inner());
 
         info!(
@@ -1750,10 +1750,52 @@ impl SnapAccessCore {
         }
         validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.into()))?;
 
+        // FTS reader chain overview (handles are int/common depending on schema):
+        //
+        //   A) Indexed hits (Text=NULL, Score=from index)
+        //      FtsIndexReader -> FtsIndexColumnarReader
+        //
+        //   B) Unindexed data (Text=from data, Score=NULL)
+        //      memtables + unconverted row L0s + untracked columnar L0s
+        //
+        //   (A + B) -> ColumnarMergeReader
+        //          -> ColumnarMvccReader
+        //          -> FtsBruteForceCondReader        (fill Score for rows with
+        // Score=NULL)          -> FtsDropScoreNullableReader     (Score becomes
+        // NOT NULL)          -> FtsJoinReader                  (fill
+        // missing/NULL columns from row iter)
+        //
+        // Reader schema flow:
+        //   inner: (NullableText, NullableScore)
+        //   join output: `output_schema`
+        //
+        // Note: FTS index only covers columnar L0s up to `fts_levels.l0_snap_version`,
+        // except `fts_levels.pending_l0_ids` which are explicitly not covered.
+        //
         // (NullableText, NullableScore)
         let read_row_schema = FtsBruteForceCondReader::build_inner_schema(&output_schema, &query);
-        // Readers for unindexed data (memtable and unconverted L0s).
+        // Readers for unindexed data (memtable, unconverted L0s, and untracked columnar
+        // L0s).
         let mut readers = self.collect_column_row_readers(&read_row_schema);
+        for col_file in &self.data.col_levels.levels[0].files {
+            if !col_file.has_table(read_row_schema.table_id) {
+                continue;
+            }
+            let snap_version = col_file.get_snap_version().unwrap_or_default();
+            if self
+                .data
+                .fts_levels
+                .is_columnar_l0_tracked(col_file.id(), snap_version)
+            {
+                continue;
+            }
+            readers.push(Box::new(ColumnarTableReader::new(
+                col_file,
+                read_row_schema.clone(),
+                None,
+                self.encryption_key.clone(),
+            )));
+        }
         // Reader for indexed hits.
         let index_reader = FtsIndexColumnarReader::new(
             read_row_schema.clone(),
@@ -3193,5 +3235,160 @@ mod tests {
         }
         prop_assert_eq!(count, ref_store.len());
         Ok(())
+    }
+
+    #[test]
+    fn test_fts_reader_includes_untracked_columnar_l0_by_watermark() {
+        use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
+        use tidb_query_datatype::FieldTypeTp;
+
+        use crate::table::{
+            columnar::ColumnarLevels,
+            fts::{
+                test_util::{new_columnar, SchemaBuilder},
+                FtsLevels, IntPk,
+            },
+            SnapVersion,
+        };
+
+        const TABLE_ID: i64 = 11;
+        const INDEX_ID: i64 = 7;
+        const TEXT_COL_ID: i64 = 13;
+        const COL_FILE_ID: u64 = 101;
+
+        // Columnar L0 snap_version is newer than FTS watermark (0), so it's not covered
+        // by index.
+        let col_file = new_columnar(COL_FILE_ID, 10)
+            .table::<IntPk>(
+                &SchemaBuilder::<IntPk>::new(TABLE_ID)
+                    .column(TEXT_COL_ID, FieldTypeTp::String)
+                    .schema(),
+                |row| {
+                    row(1, 5, false, |datum| {
+                        datum("alpha");
+                    });
+                },
+            )
+            .finish_as_file();
+
+        let mut col_levels = ColumnarLevels::new();
+        col_levels.add_file(0, col_file);
+        col_levels.sort();
+
+        let mut fts_levels = FtsLevels::default();
+        fts_levels.track_index(TABLE_ID, INDEX_ID);
+        debug_assert_eq!(fts_levels.l0_snap_version, SnapVersion::zero());
+
+        let mut props = kvenginepb::Properties::new();
+        props.shard_id = 1;
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let mut opt = crate::options::Options::default();
+        opt.read_columnar = true;
+        let opt = Arc::new(opt);
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(1, &props, 1, range, 0, opt, &master_key);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_columnar_levels(col_levels);
+        builder.set_fts_levels(fts_levels);
+        shard.set_data(builder.build());
+
+        let snap = SnapAccess::new(&shard);
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "alpha".to_string(),
+            column_id: TEXT_COL_ID,
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        let output_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
+
+        let mut reader = snap
+            .new_fts_reader(TABLE_ID, query, output_schema, 100, None, None)
+            .unwrap();
+        let out = block_on(async {
+            reader.set_unbounded_handle_range().await.unwrap();
+            reader.read_all().await
+        });
+
+        assert_eq!(out.length(), 1);
+        assert_eq!(out.handles.get_int_handle_value(0), 1);
+        assert_eq!(out.versions.get_version(0), 5);
+    }
+
+    #[test]
+    fn test_fts_reader_includes_untracked_columnar_l0_by_pending_ids() {
+        use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
+        use tidb_query_datatype::FieldTypeTp;
+
+        use crate::table::{
+            columnar::ColumnarLevels,
+            fts::{
+                test_util::{new_columnar, SchemaBuilder},
+                FtsLevels, IntPk,
+            },
+            SnapVersion,
+        };
+
+        const TABLE_ID: i64 = 12;
+        const INDEX_ID: i64 = 8;
+        const TEXT_COL_ID: i64 = 14;
+        const COL_FILE_ID: u64 = 202;
+
+        // Columnar L0 snap_version is not newer than watermark, but is explicitly
+        // pending.
+        let col_file = new_columnar(COL_FILE_ID, 50)
+            .table::<IntPk>(
+                &SchemaBuilder::<IntPk>::new(TABLE_ID)
+                    .column(TEXT_COL_ID, FieldTypeTp::String)
+                    .schema(),
+                |row| {
+                    row(2, 6, false, |datum| {
+                        datum("alpha");
+                    });
+                },
+            )
+            .finish_as_file();
+
+        let mut col_levels = ColumnarLevels::new();
+        col_levels.add_file(0, col_file);
+        col_levels.sort();
+
+        let mut fts_levels = FtsLevels::default();
+        fts_levels.track_index(TABLE_ID, INDEX_ID);
+        fts_levels.l0_snap_version = SnapVersion::from(100);
+        fts_levels.mut_pending_columnar_l0_ids(|ids| ids.push(COL_FILE_ID));
+
+        let mut props = kvenginepb::Properties::new();
+        props.shard_id = 2;
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let mut opt = crate::options::Options::default();
+        opt.read_columnar = true;
+        let opt = Arc::new(opt);
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(1, &props, 1, range, 0, opt, &master_key);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_columnar_levels(col_levels);
+        builder.set_fts_levels(fts_levels);
+        shard.set_data(builder.build());
+
+        let snap = SnapAccess::new(&shard);
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "alpha".to_string(),
+            column_id: TEXT_COL_ID,
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        let output_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
+
+        let mut reader = snap
+            .new_fts_reader(TABLE_ID, query, output_schema, 100, None, None)
+            .unwrap();
+        let out = block_on(async {
+            reader.set_unbounded_handle_range().await.unwrap();
+            reader.read_all().await
+        });
+
+        assert_eq!(out.length(), 1);
+        assert_eq!(out.handles.get_int_handle_value(0), 2);
+        assert_eq!(out.versions.get_version(0), 6);
     }
 }

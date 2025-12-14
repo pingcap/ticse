@@ -206,8 +206,17 @@ impl Engine {
                 );
             }
             let shard_bound = new_shard.data_bound();
-            let new_fts_levels =
-                split_fts_levels(shard_bound, &columnar_table_ids, &old_data.fts_levels);
+            let columnar_l0_file_ids: Vec<u64> = new_col_levels.levels[0]
+                .files
+                .iter()
+                .map(|file| file.id())
+                .collect();
+            let new_fts_levels = split_fts_levels(
+                shard_bound,
+                &columnar_table_ids,
+                &columnar_l0_file_ids,
+                &old_data.fts_levels,
+            );
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
@@ -721,12 +730,14 @@ impl Engine {
             source_snap.get_fts_l0_snap_version().into(),
         );
         if !fts_levels.is_empty() {
-            let mut pending_l0_ids =
-                collect_pending_fts_l0_ids(old_data, fts_levels.l0_snap_version);
-            pending_l0_ids.extend_from_slice(source_snap.get_fts_pending_l0_ids());
-            pending_l0_ids.sort_unstable();
-            pending_l0_ids.dedup();
-            fts_levels.set_pending_l0_ids(pending_l0_ids);
+            let l0_snap_version = fts_levels.l0_snap_version;
+            fts_levels.mut_pending_columnar_l0_ids(|ids| {
+                ids.clear();
+                ids.extend(collect_pending_fts_l0_columnar_ids(
+                    old_data,
+                    l0_snap_version,
+                ));
+            });
         }
 
         fts_levels
@@ -784,12 +795,18 @@ fn retain_columnar_and_vector(
         col_levels.unconverted_l0s.clear();
     }
     vector_indexes.retain(|idx| columnar_table_ids.contains(&idx.table_id));
-    fts_levels.retain_for_tables(columnar_table_ids);
+    let columnar_l0_ids: Vec<u64> = col_levels.levels[0]
+        .files
+        .iter()
+        .map(|file| file.id())
+        .collect();
+    fts_levels.retain_for_tables(columnar_table_ids, &columnar_l0_ids);
 }
 
 fn split_fts_levels(
     shard_bound: DataBound<'_>,
     columnar_table_ids: &[i64],
+    columnar_l0_file_ids: &[u64],
     old_levels: &FtsLevels,
 ) -> FtsLevels {
     if columnar_table_ids.is_empty() {
@@ -804,32 +821,39 @@ fn split_fts_levels(
             }
         }
     }
-    let mut l0_files = vec![];
-    for file in old_levels.l0() {
-        if fts_file_overlaps(
-            shard_bound,
-            file.props().get_smallest_key(),
-            file.props().get_biggest_key(),
-        ) {
-            l0_files.push(file.clone());
-        }
+    if new_levels.is_empty() {
+        return new_levels;
     }
-    if !l0_files.is_empty() {
-        new_levels.mut_l0(move |l0| l0.extend(l0_files));
-    }
-    let mut l1_files = vec![];
-    for file in old_levels.l1() {
-        if fts_file_overlaps(
-            shard_bound,
-            file.props().get_smallest_key(),
-            file.props().get_biggest_key(),
-        ) {
-            l1_files.push(file.clone());
-        }
-    }
-    if !l1_files.is_empty() {
-        new_levels.mut_l1(move |l1| l1.extend(l1_files));
-    }
+    new_levels.mut_l0(|l0| {
+        l0.extend(
+            old_levels
+                .l0()
+                .iter()
+                .filter(|file| {
+                    fts_file_overlaps(
+                        shard_bound,
+                        file.props().get_smallest_key(),
+                        file.props().get_biggest_key(),
+                    )
+                })
+                .cloned(),
+        )
+    });
+    new_levels.mut_l1(|l1| {
+        l1.extend(
+            old_levels
+                .l1()
+                .iter()
+                .filter(|file| {
+                    fts_file_overlaps(
+                        shard_bound,
+                        file.props().get_smallest_key(),
+                        file.props().get_biggest_key(),
+                    )
+                })
+                .cloned(),
+        )
+    });
     new_levels.insert_l2_files(old_levels.l2().values().flat_map(|files_in_lp| {
         files_in_lp
             .iter()
@@ -842,23 +866,18 @@ fn split_fts_levels(
             })
             .cloned()
     }));
-    let pending_l0_ids: Vec<u64> = old_levels
-        .pending_l0_ids
-        .iter()
-        .filter(|&id| {
-            let file = old_levels.l0().iter().find(|file| file.id() == *id);
-            if let Some(file) = file {
-                return fts_file_overlaps(
-                    shard_bound,
-                    file.props().get_smallest_key(),
-                    file.props().get_biggest_key(),
-                );
-            }
-            false
-        })
-        .copied()
-        .collect();
-    new_levels.set_pending_l0_ids(pending_l0_ids);
+    if !old_levels.pending_columnar_l0_ids().is_empty() {
+        let l0_id_set: HashSet<u64> = columnar_l0_file_ids.iter().copied().collect();
+        new_levels.mut_pending_columnar_l0_ids(|ids| {
+            ids.extend(
+                old_levels
+                    .pending_columnar_l0_ids()
+                    .iter()
+                    .copied()
+                    .filter(|id| l0_id_set.contains(id)),
+            );
+        });
+    }
     new_levels
 }
 
@@ -906,20 +925,22 @@ pub fn need_clear_region_data_on_merge(
     )
 }
 
-fn collect_pending_fts_l0_ids(data: &ShardData, new_watermark: SnapVersion) -> Vec<u64> {
+fn collect_pending_fts_l0_columnar_ids(data: &ShardData, new_watermark: SnapVersion) -> Vec<u64> {
     let valid_ids: HashSet<u64> = data.col_levels.levels[0]
         .files
         .iter()
         .map(|f| f.id())
         .collect();
+    // Existing pending file is still pending
     let mut pending: HashSet<u64> = data
         .fts_levels
-        .pending_l0_ids
+        .pending_columnar_l0_ids()
         .iter()
         .filter(|id| valid_ids.contains(id))
         .copied()
         .collect();
     let old_watermark = data.fts_levels.l0_snap_version;
+    // For files between old and new watermark, they are newly added pending files
     for col_file in &data.col_levels.levels[0].files {
         let l0_version = col_file.get_snap_version().unwrap_or_default();
         if l0_version > old_watermark && l0_version <= new_watermark {
@@ -928,9 +949,7 @@ fn collect_pending_fts_l0_ids(data: &ShardData, new_watermark: SnapVersion) -> V
             break;
         }
     }
-    let mut pending: Vec<u64> = pending.into_iter().collect();
-    pending.sort_unstable();
-    pending
+    pending.into_iter().collect()
 }
 
 #[cfg(test)]
