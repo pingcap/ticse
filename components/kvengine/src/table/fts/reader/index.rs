@@ -6,6 +6,9 @@ use anyhow::Result;
 use bytes::Bytes;
 use clara_fts::{IndexReader as ClaraIndexReader, Query};
 use futures::stream::{FuturesUnordered, TryStreamExt};
+use tidb_query_datatype::codec::table::{
+    ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_LEN,
+};
 use tipb::FtsQueryType;
 
 use crate::table::fts::{
@@ -94,19 +97,29 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 files
                     .iter()
                     .filter(move |file| {
-                        if !file.props().get_table_id() == table_id
-                            || !file.props().get_index_id() == index_id
+                        if file.props().get_table_id() != table_id
+                            || file.props().get_index_id() != index_id
                         {
                             return false;
                         }
-                        if let Some(start) = &self.start_pk {
-                            if file.props().get_biggest_key() < start.as_ref() {
-                                return false;
+                        // If the filter range does not overlap with the file's key range, it means
+                        // we can skip this file totally.
+                        if let Some(start) = self.start_pk.as_deref() {
+                            if let Some((f_table_id, f_pk)) =
+                                decode_row_key(file.props().get_biggest_key())
+                            {
+                                if (table_id, start) > (f_table_id, f_pk) {
+                                    return false;
+                                }
                             }
                         }
-                        if let Some(end) = &self.end_pk {
-                            if file.props().get_smallest_key() >= end.as_ref() {
-                                return false;
+                        if let Some(end) = self.end_pk.as_deref() {
+                            if let Some((f_table_id, f_pk)) =
+                                decode_row_key(file.props().get_smallest_key())
+                            {
+                                if (table_id, end) <= (f_table_id, f_pk) {
+                                    return false;
+                                }
                             }
                         }
                         true
@@ -180,14 +193,20 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         {
             return false;
         }
-        if let Some(start) = &self.start_pk {
-            if file.props().get_biggest_key() < start.as_ref() {
-                return false;
+        // If the filter range does not overlap with the file's key range, it means
+        // we can skip this file totally.
+        if let Some(start) = self.start_pk.as_deref() {
+            if let Some((f_table_id, f_pk)) = decode_row_key(file.props().get_biggest_key()) {
+                if (self.table_id, start) > (f_table_id, f_pk) {
+                    return false;
+                }
             }
         }
-        if let Some(end) = &self.end_pk {
-            if file.props().get_smallest_key() >= end.as_ref() {
-                return false;
+        if let Some(end) = self.end_pk.as_deref() {
+            if let Some((f_table_id, f_pk)) = decode_row_key(file.props().get_smallest_key()) {
+                if (self.table_id, end) <= (f_table_id, f_pk) {
+                    return false;
+                }
             }
         }
         true
@@ -307,6 +326,26 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
 
 fn lp_covers_key(smallest: &[u8], largest: &[u8], key: &[u8]) -> bool {
     (smallest.is_empty() || smallest <= key) && (largest.is_empty() || key <= largest)
+}
+
+/// Decodes table ID and handle part from a full row key
+/// (props.smallest_key/biggest_key).
+#[inline]
+fn decode_row_key(key: &[u8]) -> Option<(i64, &[u8])> {
+    use codec::number::NumberDecoder;
+    if key.len() < PREFIX_LEN {
+        return None;
+    }
+    if &key[..TABLE_PREFIX_LEN] != TABLE_PREFIX {
+        return None;
+    }
+    if &key[TABLE_PREFIX_LEN + ID_LEN..PREFIX_LEN] != RECORD_PREFIX_SEP {
+        return None;
+    }
+    let table_id = (&key[TABLE_PREFIX_LEN..TABLE_PREFIX_LEN + ID_LEN])
+        .read_i64()
+        .unwrap(); // We have checked length above
+    Some((table_id, &key[PREFIX_LEN..]))
 }
 
 /// Represents one searchable file plus metadata needed to resolve conflicts.

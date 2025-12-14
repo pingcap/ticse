@@ -374,15 +374,20 @@ fn build_columnar_scanner_internal(
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         fts::validate_schema(&schema, &query)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
+        // For `SnapAccessCore::new_fts_reader` bounds:
+        // - int handles are taken from the *row key* bytes (memcomparable i64)
+        // - common handles are taken from the *row key* bytes (raw handle)
+        let fts_start_handle = start_table_key
+            .get(PREFIX_LEN..)
+            .map(Bytes::copy_from_slice);
+        let fts_end_handle = end_table_key.get(PREFIX_LEN..).map(Bytes::copy_from_slice);
         let reader = snap.new_fts_reader(
             table_id,
             query,
             schema.clone(),
             start_ts,
-            Some(Bytes::copy_from_slice(&start_handle)),
-            end_handle
-                .as_ref()
-                .map(|h| Bytes::copy_from_slice(h.as_slice())),
+            fts_start_handle,
+            fts_end_handle,
         )?;
         return Ok(Some(ColumnarScanner::new(
             reader,

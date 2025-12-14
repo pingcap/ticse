@@ -47,6 +47,11 @@ impl FtsIndexColumnarReader {
         table_id: i64,
         read_ts: u64,
         fts_levels: Arc<FtsLevels>,
+        // Handle bounds for FTS index search.
+        //
+        // NOTE: int handles are encoded in *TiDB row-key* format (i64 memcomparable,
+        // i.e. `IntPk::encode`), NOT the columnar in-block format (i64 little-endian).
+        // Common handles are raw bytes.
         start_handle: Option<Bytes>, // Inclusive
         end_handle: Option<Bytes>,   // Exclusive
     ) -> Result<Self> {
