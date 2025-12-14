@@ -8,22 +8,25 @@ use bytes::{Buf, Bytes};
 use crate::table::{
     self,
     columnar::{Block, ColumnarReader},
-    fts::{
-        level::FtsLevels, reader::VIRTUAL_SCORE_COLUMN_ID, CommonPk, FtsIndexReader, IntPk, PkType,
-    },
+    fts::{level::FtsLevels, CommonPk, FtsIndexReader, IntPk, PkType},
     schema_file::Schema,
     Error, Result,
 };
+
+const TEXT_COLUMN_IDX: usize = 0;
+const SCORE_COLUMN_IDX: usize = 1;
 
 /// Columnar reader that serves FTS index results. It runs the FTS index search
 /// once, materializes handle/version (and optional score) into an in-memory
 /// block, and then responds to `seek`/`read` from that cached block without
 /// performing further I/O.
 ///
-/// Only handle, version, and optional score columns are supported as the
-/// output. Other columns cannot be retrieved from FTS index.
+/// It requires output_schema = (NullableText, NullableScore). Other schema is
+/// not valid. NullableText will be always filled with NULL. NullableScore will
+/// be always filled with the score from FTS index results (which will never be
+/// NULL).
 pub struct FtsIndexColumnarReader {
-    schema: Schema,
+    output_schema: Schema,
     query: clara_fts::Query,
     table_id: i64,
     read_ts: u64,
@@ -39,7 +42,7 @@ pub struct FtsIndexColumnarReader {
 
 impl FtsIndexColumnarReader {
     pub fn new(
-        schema: Schema,
+        output_schema: Schema,
         query: clara_fts::Query,
         table_id: i64,
         read_ts: u64,
@@ -47,22 +50,21 @@ impl FtsIndexColumnarReader {
         start_handle: Option<Bytes>, // Inclusive
         end_handle: Option<Bytes>,   // Exclusive
     ) -> Result<Self> {
-        let handle_col_id = schema.handle_column.get_column_id();
-        let unsupported_cols: Vec<i64> = schema
-            .columns
-            .iter()
-            .map(|c| c.get_column_id())
-            .filter(|&id| id != handle_col_id && id != VIRTUAL_SCORE_COLUMN_ID)
-            .collect();
-        if !unsupported_cols.is_empty() {
-            return Err(Error::Other(format!(
-                "unsupported column id={:?} in FTS index reader",
-                unsupported_cols
-            )));
+        {
+            if output_schema.columns.len() != 2 {
+                return Err(Error::Other(format!(
+                    "FtsIndexColumnarReader only supports 2 columns, got {}",
+                    output_schema.columns.len()
+                )));
+            }
+            super::check_fts_text_col(&output_schema.columns[TEXT_COLUMN_IDX], &query, true)
+                .map_err(|e| Error::Other(e.to_string()))?;
+            super::check_score_col(&output_schema.columns[SCORE_COLUMN_IDX], true)
+                .map_err(|e| Error::Other(e.to_string()))?;
         }
         Ok(Self {
-            block: Block::new(&schema),
-            schema,
+            block: Block::new(&output_schema),
+            output_schema,
             query,
             table_id,
             read_ts,
@@ -79,7 +81,7 @@ impl FtsIndexColumnarReader {
             return Ok(());
         }
 
-        let mut hits = if self.schema.is_common_handle() {
+        let mut hits = if self.output_schema.is_common_handle() {
             FtsIndexReader::<CommonPk>::new(
                 self.fts_levels.clone(),
                 self.table_id,
@@ -107,45 +109,27 @@ impl FtsIndexColumnarReader {
 
         self.block.reset();
 
-        if hits.is_empty() {
-            self.loaded = true;
-            return Ok(());
-        }
+        if !hits.is_empty() {
+            // Both common and int handles are encoded in memory-comparable order
+            hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
 
-        let handle_col_id = self.schema.handle_column.get_column_id();
-        let score_col_idx: Option<usize> = self
-            .schema
-            .columns
-            .iter()
-            .filter(|c| c.get_column_id() != handle_col_id)
-            .enumerate()
-            .find_map(|(idx, col)| {
-                if col.get_column_id() == VIRTUAL_SCORE_COLUMN_ID {
-                    Some(idx)
-                } else {
-                    None
+            if self.output_schema.is_common_handle() {
+                for hit in hits.iter() {
+                    self.block.handles.push_value(&hit.pk);
+                    self.block.versions.push_version(hit.version, false);
+                    self.block.columns[TEXT_COLUMN_IDX].push_null();
+                    let score_bytes = (hit.score as f64).to_le_bytes();
+                    self.block.columns[SCORE_COLUMN_IDX].push_value(&score_bytes);
                 }
-            });
-
-        // Both common and int handles are encoded in memory-comparable order
-        hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
-
-        if self.schema.is_common_handle() {
-            for hit in hits.into_iter() {
-                self.block.handles.push_value(&hit.pk);
-                self.block.versions.push_version(hit.version, false);
-                if let Some(idx) = score_col_idx {
-                    self.block.columns[idx].push_value(&hit.score.to_le_bytes());
-                }
-            }
-        } else {
-            for hit in hits.into_iter() {
-                let pk_int: i64 =
-                    IntPk::decode(&hit.pk).map_err(|e| Error::Other(e.to_string()))?;
-                self.block.handles.push_value(&pk_int.to_le_bytes());
-                self.block.versions.push_version(hit.version, false);
-                if let Some(idx) = score_col_idx {
-                    self.block.columns[idx].push_value(&hit.score.to_le_bytes());
+            } else {
+                for hit in hits.iter() {
+                    let pk_int: i64 =
+                        IntPk::decode(&hit.pk).map_err(|e| Error::Other(e.to_string()))?;
+                    self.block.handles.push_value(&pk_int.to_le_bytes());
+                    self.block.versions.push_version(hit.version, false);
+                    self.block.columns[TEXT_COLUMN_IDX].push_null();
+                    let score_bytes = (hit.score as f64).to_le_bytes();
+                    self.block.columns[SCORE_COLUMN_IDX].push_value(&score_bytes);
                 }
             }
         }
@@ -159,7 +143,7 @@ impl FtsIndexColumnarReader {
 #[async_trait]
 impl ColumnarReader for FtsIndexColumnarReader {
     fn schema(&self) -> &Schema {
-        &self.schema
+        &self.output_schema
     }
 
     async fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
@@ -168,7 +152,7 @@ impl ColumnarReader for FtsIndexColumnarReader {
             self.idx = 0;
             return Ok(());
         }
-        self.idx = if self.schema.is_common_handle() {
+        self.idx = if self.output_schema.is_common_handle() {
             crate::table::search(self.block.length(), |mid| {
                 self.block.handles.get_not_null_value(mid) >= handle
             })
@@ -196,5 +180,74 @@ impl ColumnarReader for FtsIndexColumnarReader {
     fn reset(&mut self) -> table::Result<()> {
         self.idx = 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use clara_fts::test_util::{make_scored_query, PlainFtsQueryInfo};
+    use tidb_query_datatype::FieldTypeTp;
+
+    use super::FtsIndexColumnarReader;
+    use crate::table::{
+        columnar::{Block, ColumnarReader},
+        fts::{
+            level::FtsLevels,
+            reader::FtsIndexReader,
+            test_util::{new_block, new_packed, SchemaBuilder},
+            IntPk,
+        },
+    };
+
+    const TABLE_ID: i64 = 808;
+    const INDEX_ID: i64 = 9;
+    const TEXT_COL_ID: i64 = 133;
+
+    #[tokio::test]
+    async fn index_columnar_fills_columns() {
+        let mut levels = FtsLevels::default();
+        levels.track_index(TABLE_ID, INDEX_ID);
+        let file = new_packed(1, 5)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(5, 15, false, "alpha");
+            })
+            .finish_as_file();
+        levels.mut_l0(|files| files.push(file));
+        let levels = Arc::new(levels);
+
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "alpha".into(),
+            column_id: TEXT_COL_ID,
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::String)
+            .fts_score_column(true)
+            .schema();
+
+        let hits =
+            FtsIndexReader::<IntPk>::new(levels.clone(), TABLE_ID, 20, None, None, query.clone())
+                .search()
+                .await
+                .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let mut reader =
+            FtsIndexColumnarReader::new(schema.clone(), query, TABLE_ID, 20, levels, None, None)
+                .unwrap();
+        let mut block = Block::new(&schema);
+        let rows = reader.read(&mut block, 8).await.unwrap();
+        assert_eq!(rows, 1);
+
+        let expected = new_block::<IntPk>(&schema, |row| {
+            row(5, 15, false, |datum| {
+                datum.null();
+                datum(hits[0].score as f64);
+            });
+        });
+        assert!(block.eq(&expected));
     }
 }

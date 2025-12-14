@@ -21,7 +21,6 @@ pub struct FtsIndexReader<Pk: PkType> {
     table_id: i64,
     read_ts: u64,
 
-    // TODO: Should be start key / end key instead of PK?
     start_pk: Option<Bytes>, // Inclusive
     end_pk: Option<Bytes>,   // Exclusive
     query: Query,

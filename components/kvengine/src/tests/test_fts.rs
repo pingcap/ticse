@@ -445,17 +445,17 @@ fn test_fts_create_l0() {
     let columnar_file = put_columnar(
         &engine,
         new_columnar(columnar_file_id, snap_version).table::<IntPk>(&schema, |row| {
-            row(1, 100, false, |append| {
-                append.datum(1i64);
-                append.datum("Who knew the people would adore me so much?");
+            row(1, 100, false, |datum| {
+                datum(1);
+                datum("Who knew the people would adore me so much?");
             });
-            row(2, 200, false, |append| {
-                append.datum(2i64);
-                append.datum("Being too popular can be such a hassle");
+            row(2, 200, false, |datum| {
+                datum(2);
+                datum("Being too popular can be such a hassle");
             });
-            row(3, 300, false, |append| {
-                append.datum(3i64);
-                append.datum("The world is but a stage.");
+            row(3, 300, false, |datum| {
+                datum(3);
+                datum("The world is but a stage.");
             });
         }),
     );

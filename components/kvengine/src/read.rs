@@ -47,7 +47,10 @@ use crate::{
             ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
-        fts::{validate_schema, FtsBruteForceReader, FtsIndexColumnarReader},
+        fts::{
+            validate_schema, FtsBruteForceCondReader, FtsBruteForceReader,
+            FtsDropScoreNullableReader, FtsIndexColumnarReader, FtsJoinReader,
+        },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
@@ -1693,8 +1696,8 @@ impl SnapAccessCore {
         query: &clara_fts::Query,
         schema: Schema,
         read_ts: u64,
-    ) -> Result<FtsBruteForceReader> {
-        let schema_row = FtsBruteForceReader::generate_inner_schema(&schema, query)?;
+    ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
+        let schema_row = FtsBruteForceReader::build_inner_schema(&schema, query)?;
         let mut r_row = self.collect_column_row_readers(&schema_row);
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
@@ -1722,18 +1725,18 @@ impl SnapAccessCore {
         }
         let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
         let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
-        Ok(FtsBruteForceReader::new(Box::new(r_mvcc), &schema, query)?)
+        Ok(FtsBruteForceReader::new(r_mvcc, &schema, query)?)
     }
 
     fn new_fts_reader_inner(
         &self,
         table_id: i64,
         query: clara_fts::Query,
-        schema: Schema,
+        output_schema: Schema,
         read_ts: u64,
         start_handle: Option<Bytes>,
         end_handle: Option<Bytes>,
-    ) -> Result<Option<ColumnarMvccReader>> {
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
         if !self.read_columnar {
             return Ok(None);
         }
@@ -1744,19 +1747,43 @@ impl SnapAccessCore {
         {
             return Ok(None);
         }
-        validate_schema(&schema, &query).map_err(|e| Error::Other(e.into()))?;
+        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.into()))?;
 
-        let fts_reader = FtsIndexColumnarReader::new(
-            schema.clone(),
-            query,
+        // (NullableText, NullableScore)
+        let read_row_schema = FtsBruteForceCondReader::build_inner_schema(&output_schema, &query);
+        // Readers for unindexed data (memtable and unconverted L0s).
+        let mut readers = self.collect_column_row_readers(&read_row_schema);
+        // Reader for indexed hits.
+        let index_reader = FtsIndexColumnarReader::new(
+            read_row_schema.clone(),
+            query.clone(),
             table_id,
             read_ts,
             Arc::clone(&self.data.fts_levels),
             start_handle,
             end_handle,
         )?;
-        let mvcc_reader = ColumnarMvccReader::new(Box::new(fts_reader), &schema, read_ts);
-        Ok(Some(mvcc_reader))
+        readers.push(Box::new(index_reader));
+
+        // Merge + MVCC filtering.
+        let merged = ColumnarMergeReader::new(read_row_schema.clone(), readers);
+        let mvcc = ColumnarMvccReader::new(Box::new(merged), &read_row_schema, read_ts);
+
+        // Do a conditional brute force after MVCC, drop nullable score, then join to
+        // output schema.
+        let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
+        let drop_score_null = FtsDropScoreNullableReader::new(cond)?;
+
+        let row_iter = self.new_table_iterator(WRITE_CF, false, false, None);
+        let join = FtsJoinReader::new(
+            drop_score_null,
+            vec![row_iter],
+            output_schema,
+            self.data.blob_tbl_map.clone(),
+            self.encryption_key.clone(),
+        )?;
+
+        Ok(Some(Box::new(join)))
     }
 
     pub fn new_fts_reader(
@@ -1776,7 +1803,7 @@ impl SnapAccessCore {
             start_handle,
             end_handle,
         )? {
-            Ok(Box::new(fts_reader))
+            Ok(fts_reader)
         } else {
             warn!(
                 "{} fallback to brute-force FTS reader for table_id {}",

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
 use tidb_query_datatype::{
     codec::collation::{encoding::*, Encoding},
-    Collation, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    Collation, FieldTypeAccessor,
 };
 use tipb::ColumnInfo;
 
@@ -17,19 +17,65 @@ use crate::table::{
     Error, Result,
 };
 
-type StringifyFn = Box<dyn Fn(&[u8]) -> Result<Cow<'_, str>> + Send>;
+pub(super) type StringifyFn = Box<dyn Fn(&[u8]) -> Result<Cow<'_, str>> + Send>;
 
-fn decode<E: Encoding>(input: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn decode<E: Encoding>(input: &[u8]) -> Result<Vec<u8>> {
     E::decode(input).map_err(|e| Error::Other(e.to_string()))
 }
 
-pub struct FtsBruteForceReader {
+pub(super) fn build_stringify_fn(col_info: &ColumnInfo) -> Result<StringifyFn> {
+    let collation = col_info
+        .as_accessor()
+        .collation()
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let func: StringifyFn = match collation {
+        Collation::Utf8Mb4Bin
+        | Collation::Utf8Mb4BinNoPadding
+        | Collation::Utf8Mb4GeneralCi
+        | Collation::Utf8Mb4UnicodeCi
+        | Collation::Utf8Mb40900AiCi
+        | Collation::Utf8Mb40900Bin
+        | Collation::Latin1Bin => Box::new(|a| {
+            std::str::from_utf8(a)
+                .map(Cow::Borrowed)
+                .map_err(|e| Error::Other(e.to_string()))
+        }),
+
+        Collation::Binary => Box::new(|a| {
+            decode::<EncodingBinary>(a).and_then(|decoded_bytes| {
+                String::from_utf8(decoded_bytes)
+                    .map(Cow::Owned)
+                    .map_err(|e| Error::Other(e.to_string()))
+            })
+        }),
+
+        Collation::GbkBin | Collation::GbkChineseCi => Box::new(|a| {
+            decode::<EncodingGbk>(a).and_then(|decoded_bytes| {
+                String::from_utf8(decoded_bytes)
+                    .map(Cow::Owned)
+                    .map_err(|e| Error::Other(e.to_string()))
+            })
+        }),
+
+        Collation::Gb18030Bin | Collation::Gb18030ChineseCi => Box::new(|a| {
+            decode::<EncodingGb18030>(a).and_then(|decoded_bytes| {
+                String::from_utf8(decoded_bytes)
+                    .map(Cow::Owned)
+                    .map_err(|e| Error::Other(e.to_string()))
+            })
+        }),
+    };
+    Ok(func)
+}
+
+pub struct FtsBruteForceReader<R> {
+    output_schema: Schema,
     // `fts_col_idx` is used to find the fts_col in the schema.
     // it may be `None` if schema does not contain fts_col.
     fts_col_idx: Option<usize>,
     // `inner_reader` is the reader that actually reads fts_col,
     // it always reads the fts_col column and then score_col is calculated based on the result.
-    inner_reader: Box<dyn ColumnarFilterReader>,
+    inner_reader: R,
     // `string_fn` is used to convert the fts_col data to string.
     string_fn: StringifyFn,
     // `brute_searcher` is used to calculate the score for each row.
@@ -42,7 +88,7 @@ pub struct FtsBruteForceReader {
     matched_buffer: Vec<bool>,
 }
 
-impl FtsBruteForceReader {
+impl FtsBruteForceReader<()> {
     /// Generates a "inner" schema for reading physical data for FTS.
     ///
     /// - In FtsQueryTypeWithScore, last column is score_col, no need to read
@@ -55,24 +101,24 @@ impl FtsBruteForceReader {
     ///
     /// IMPORTANT: schema and query must be first validated before calling this
     /// function.
-    pub fn generate_inner_schema(schema: &Schema, query: &clara_fts::Query) -> Result<Schema> {
-        let fts_col = &query.info().get_columns()[0];
-
-        let mut append_fts_col = true;
-        for col_info in &schema.columns {
-            if col_info.get_column_id() == fts_col.get_column_id() {
-                append_fts_col = false;
-                break;
-            }
-        }
+    pub fn build_inner_schema(schema: &Schema, query: &clara_fts::Query) -> Result<Schema> {
+        let text_col = &query.info().get_columns()[0];
+        let has_text_col = schema
+            .columns
+            .iter()
+            .any(|c| c.get_column_id() == text_col.get_column_id());
 
         let mut new_inner = (*schema.inner).clone();
         if query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             // In FtsQueryTypeWithScore, the last column is score_col, need to remove
+            debug_assert_eq!(
+                new_inner.columns.last().unwrap().get_column_id(),
+                VIRTUAL_SCORE_COLUMN_ID
+            );
             new_inner.columns.pop();
         }
-        if append_fts_col {
-            new_inner.columns.push(fts_col.clone());
+        if !has_text_col {
+            new_inner.columns.push(text_col.clone());
         }
 
         let buf = SchemaBuf {
@@ -84,78 +130,40 @@ impl FtsBruteForceReader {
         };
         Ok(Schema::new(buf))
     }
+}
 
+impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
     /// IMPORTANT: schema and query must be first validated before calling this
     /// function.
-    pub fn new(
-        inner_reader: Box<dyn ColumnarFilterReader>,
-        schema: &Schema,
-        query: &clara_fts::Query,
-    ) -> Result<Self> {
-        let col_id = query.info().get_columns()[0].get_column_id();
+    pub fn new(inner_reader: R, schema: &Schema, query: &clara_fts::Query) -> Result<Self> {
+        let inner_schema = inner_reader.get_schema();
+        if inner_schema.columns.is_empty() {
+            return Err(Error::Other(
+                "FtsBruteForceReader inner schema must have at least 1 column".to_string(),
+            ));
+        }
+        let fts_col_id = query.info().get_columns()[0].get_column_id();
         let fts_col_idx = schema
             .columns
             .iter()
-            .position(|c| c.get_column_id() == col_id);
-
-        // Set the stringify function for the text encoding.
-        let collation = if fts_col_idx.is_none() {
-            inner_reader
-                .get_schema()
-                .columns
-                .last()
-                .unwrap()
-                .as_accessor()
-                .collation()
-                .map_err(|e| Error::Other(e.to_string()))?
+            .position(|c| c.get_column_id() == fts_col_id);
+        let fts_col_info = if let Some(idx) = fts_col_idx {
+            &schema.columns[idx]
         } else {
-            schema.columns[fts_col_idx.unwrap()]
-                .as_accessor()
-                .collation()
-                .map_err(|e| Error::Other(e.to_string()))?
-        };
-        let string_fn: StringifyFn = match collation {
-            Collation::Utf8Mb4Bin
-            | Collation::Utf8Mb4BinNoPadding
-            | Collation::Utf8Mb4GeneralCi
-            | Collation::Utf8Mb4UnicodeCi
-            | Collation::Utf8Mb40900AiCi
-            | Collation::Utf8Mb40900Bin
-            | Collation::Latin1Bin => Box::new(|a| {
-                std::str::from_utf8(a)
-                    .map(|s| Cow::Borrowed(s))
-                    .map_err(|e| Error::Other(e.to_string()))
-            }),
-
-            Collation::Binary => Box::new(|a| {
-                decode::<EncodingBinary>(a).and_then(|decoded_bytes| {
-                    String::from_utf8(decoded_bytes)
-                        .map(Cow::Owned)
-                        .map_err(|e| Error::Other(e.to_string()))
-                })
-            }),
-
-            Collation::GbkBin | Collation::GbkChineseCi => Box::new(|a| {
-                decode::<EncodingGbk>(a).and_then(|decoded_bytes| {
-                    String::from_utf8(decoded_bytes)
-                        .map(Cow::Owned)
-                        .map_err(|e| Error::Other(e.to_string()))
-                })
-            }),
-
-            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => Box::new(|a| {
-                decode::<EncodingGb18030>(a).and_then(|decoded_bytes| {
-                    String::from_utf8(decoded_bytes)
-                        .map(Cow::Owned)
-                        .map_err(|e| Error::Other(e.to_string()))
-                })
-            }),
+            let col_info = inner_schema.columns.last().unwrap();
+            if col_info.get_column_id() != fts_col_id {
+                return Err(Error::Other(
+                    "FtsBruteForceReader cannot find fts column in inner schema".to_string(),
+                ));
+            }
+            col_info
         };
 
+        let string_fn = build_stringify_fn(fts_col_info)?;
         let brute_searcher =
             BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
-
         Ok(Self {
+            output_schema: schema.clone(),
             fts_col_idx,
             inner_reader,
             string_fn,
@@ -174,39 +182,27 @@ impl FtsBruteForceReader {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
-        // don't need to read score column. we will fill back the score column later.
-        let mut score_col =
-            if block.columns.last().unwrap().col_id() as i64 == VIRTUAL_SCORE_COLUMN_ID {
-                block.columns.pop().unwrap()
-            } else {
-                let mut col = ColumnInfo::new();
-                col.set_column_id(VIRTUAL_SCORE_COLUMN_ID);
-                col.set_tp(FieldTypeTp::Float as i32);
-                col.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-                ColumnBuffer::new_from_col_info(&col)
-            };
+        let mut score_col = block.columns.pop().unwrap();
 
         // If fts_col_idx is None, it means that there is no fts column in the schema,
         // so need to add a column in block to read the original data. When adding the
         // fts column, it will be added to the last column.
         if self.fts_col_idx.is_none() {
-            let fts_col_src = ColumnBuffer::new_from_col_info(
+            let fts_col = ColumnBuffer::new_from_col_info(
                 self.inner_reader.get_schema().columns.last().unwrap(),
             );
-            block.columns.push(fts_col_src);
+            block.columns.push(fts_col);
         }
-        let (total_read_row, drained) = self.inner_reader.try_read_block(block, limit).await?;
+        let (rows, drained) = self.inner_reader.try_read_block(block, limit).await?;
 
-        // get fts column
-        let fts_col = if self.fts_col_idx.is_none() {
-            &block.columns[block.columns.len() - 1]
+        let fts_col = if let Some(idx) = self.fts_col_idx {
+            &block.columns[idx]
         } else {
-            &block.columns[self.fts_col_idx.unwrap()]
+            &block.columns[block.columns.len() - 1]
         };
 
         self.brute_searcher.clear();
-        // add the fts data to brute_searcher.
-        for row in 0..total_read_row {
+        for row in 0..rows {
             if let Some(fts_data) = fts_col.get_value(row) {
                 let fts_text = (self.string_fn)(fts_data)?;
                 self.brute_searcher.add_document(&fts_text);
@@ -215,20 +211,17 @@ impl FtsBruteForceReader {
             }
         }
 
-        // get score results.
         self.score_results.clear();
         self.brute_searcher
             .search(&mut self.score_results)
             .map_err(|e| Error::Other(e.to_string()))?;
 
         self.score_buffer.clear();
-        self.score_buffer.resize(total_read_row, 0.0);
+        self.score_buffer.resize(rows, 0.0);
         for result in &self.score_results {
-            if (result.doc_id as usize) < self.score_buffer.len() {
-                self.score_buffer[result.doc_id as usize] = result.score;
-            }
+            self.score_buffer[result.doc_id as usize] = result.score;
         }
-        for row in 0..total_read_row {
+        for row in 0..rows {
             let score_f64 = self.score_buffer[row] as f64;
             score_col.push_value(&score_f64.to_le_bytes());
         }
@@ -241,8 +234,7 @@ impl FtsBruteForceReader {
         block.columns.push(score_col);
 
         // Keep only rows that have matching scores
-        let score_vec = &self.score_buffer;
-        block.retain_rows(|row_idx| score_vec[row_idx] > 0.0);
+        block.retain_rows(|row_idx| self.score_buffer[row_idx] > 0.0);
 
         Ok((block.length(), drained))
     }
@@ -262,17 +254,16 @@ impl FtsBruteForceReader {
             );
             block.columns.push(fts_col_src);
         }
-        let (total_read_row, drained) = self.inner_reader.try_read_block(block, limit).await?;
+        let (rows, drained) = self.inner_reader.try_read_block(block, limit).await?;
 
-        let fts_col_pos = if let Some(idx) = self.fts_col_idx {
-            idx
+        let fts_col = if let Some(idx) = self.fts_col_idx {
+            &block.columns[idx]
         } else {
-            block.columns.len() - 1
+            &block.columns[block.columns.len() - 1]
         };
-        let fts_col = &block.columns[fts_col_pos];
 
         self.brute_searcher.clear();
-        for row in 0..total_read_row {
+        for row in 0..rows {
             if let Some(fts_data) = fts_col.get_value(row) {
                 let fts_text = (self.string_fn)(fts_data)?;
                 self.brute_searcher.add_document(&fts_text);
@@ -287,11 +278,9 @@ impl FtsBruteForceReader {
             .map_err(|e| Error::Other(e.to_string()))?;
 
         self.matched_buffer.clear();
-        self.matched_buffer.resize(total_read_row, false);
+        self.matched_buffer.resize(rows, false);
         for result in &self.score_results {
-            if (result.doc_id as usize) < self.matched_buffer.len() {
-                self.matched_buffer[result.doc_id as usize] = true;
-            }
+            self.matched_buffer[result.doc_id as usize] = true;
         }
 
         if self.fts_col_idx.is_none() {
@@ -307,7 +296,7 @@ impl FtsBruteForceReader {
 }
 
 #[async_trait]
-impl ColumnarFilterReader for FtsBruteForceReader {
+impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
     #[inline]
     async fn set_handle_range(
         &mut self,
@@ -333,7 +322,7 @@ impl ColumnarFilterReader for FtsBruteForceReader {
     // get schema of inner_reader
     #[inline]
     fn get_schema(&self) -> &Schema {
-        self.inner_reader.get_schema()
+        &self.output_schema
     }
 
     #[inline]
@@ -354,6 +343,7 @@ impl ColumnarFilterReader for FtsBruteForceReader {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use bytes::Buf;
     use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
     use tidb_query_datatype::FieldTypeTp;
 
@@ -365,7 +355,7 @@ mod tests {
         },
         fts::{
             iter::{CommonPk, IntPk},
-            test_util::{new_columnar, SchemaBuilder},
+            test_util::{new_block, new_columnar, SchemaBuilder},
         },
         schema_file::Schema,
     };
@@ -393,7 +383,7 @@ mod tests {
         let query_schema = SchemaBuilder::<IntPk>::new(table_id)
             .column(1, FieldTypeTp::LongLong)
             .column(7, FieldTypeTp::String)
-            .fts_score_column()
+            .fts_score_column(false)
             .schema();
         let query = make_scored_query(&PlainFtsQueryInfo {
             query: "rust".to_string(),
@@ -401,55 +391,61 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema =
-            FtsBruteForceReader::generate_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
-                row(1, 10, false, |append| {
-                    append.datum(10i64);
-                    append.datum("rust search");
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
                 });
-                row(2, 10, false, |append| {
-                    append.datum(20i64);
-                    append.datum("plain text");
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
                 });
-                row(3, 10, false, |append| {
-                    append.datum(30i64);
-                    append.datum("rust core");
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("rust core");
                 });
-                row(4, 10, false, |append| {
-                    append.datum(40i64);
-                    append.null();
+                row(4, 10, false, |datum| {
+                    datum(40);
+                    datum.null();
                 });
-                row(5, 10, false, |append| {
-                    append.datum(50i64);
-                    append.datum("rust compute");
+                row(5, 10, false, |datum| {
+                    datum(50);
+                    datum("rust compute");
                 });
             })
             .finish_as_file();
         let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
-        let mut reader =
-            FtsBruteForceReader::new(Box::new(mvcc_reader), &query_schema, &query).unwrap();
-        reader
-            .set_unbounded_handle_range()
-            .await
-            .expect("set_unbounded_handle_range");
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
 
-        let mut block = Block::new(&query_schema);
-        let (read, _drained) = reader.try_read_block(&mut block, 64).await.unwrap();
-        assert_eq!(read, 3);
+        let block = reader.read_all().await;
         assert_eq!(block.length(), 3);
-        let handles: Vec<i64> = (0..block.length())
-            .map(|i| block.handles.get_int_handle_value(i))
-            .collect();
-        assert_eq!(handles, vec![1, 3, 5]);
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+                datum("rust search");
+                datum(0.0);
+            });
+            row(3, 10, false, |datum| {
+                datum(30);
+                datum("rust core");
+                datum(0.0);
+            });
+            row(5, 10, false, |datum| {
+                datum(50);
+                datum("rust compute");
+                datum(0.0);
+            });
+        });
+        assert!(block.cols_eq(&expected, true, &[1, 7]));
+
         let score_col = block.columns.last().unwrap();
         assert_eq!(score_col.col_id() as i64, VIRTUAL_SCORE_COLUMN_ID);
         for idx in 0..score_col.length() {
-            let mut buf = [0u8; 8];
-            buf.copy_from_slice(score_col.get_value(idx).unwrap());
-            assert!(f64::from_le_bytes(buf) > 0.0);
+            assert!(score_col.get_value(idx).unwrap().get_f64_le() > 0.0);
         }
     }
 
@@ -470,59 +466,98 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema =
-            FtsBruteForceReader::generate_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
-                row(1, 10, false, |append| {
-                    append.datum(10i64);
-                    append.datum("rust search");
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
                 });
-                row(2, 10, false, |append| {
-                    append.datum(20i64);
-                    append.datum("plain text");
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
                 });
-                row(3, 10, false, |append| {
-                    append.datum(30i64);
-                    append.datum("rust core");
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("rust core");
                 });
-                row(4, 10, false, |append| {
-                    append.datum(40i64);
-                    append.null();
+                row(4, 10, false, |datum| {
+                    datum(40);
+                    datum.null();
                 });
-                row(5, 10, false, |append| {
-                    append.datum(50i64);
-                    append.datum("rust compute");
+                row(5, 10, false, |datum| {
+                    datum(50);
+                    datum("rust compute");
                 });
             })
             .finish_as_file();
         let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
-        let mut reader =
-            FtsBruteForceReader::new(Box::new(mvcc_reader), &query_schema, &query).unwrap();
-        reader
-            .set_unbounded_handle_range()
-            .await
-            .expect("set_unbounded_handle_range");
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
 
-        let mut block = Block::new(&query_schema);
-        let (read, _drained) = reader.try_read_block(&mut block, 64).await.unwrap();
-        assert_eq!(read, 3);
+        let block = reader.read_all().await;
         assert_eq!(block.length(), 3);
-        assert!(
-            block
-                .columns
-                .iter()
-                .all(|col| col.col_id() as i64 != VIRTUAL_SCORE_COLUMN_ID)
-        );
-        let handles: Vec<i64> = (0..block.length())
-            .map(|i| block.handles.get_int_handle_value(i))
-            .collect();
-        assert_eq!(handles, vec![1, 3, 5]);
-        let texts: Vec<String> = (0..block.length())
-            .map(|i| String::from_utf8(block.columns[1].get_value(i).unwrap().to_vec()).unwrap())
-            .collect();
-        assert_eq!(texts, vec!["rust search", "rust core", "rust compute"]);
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+                datum("rust search");
+            });
+            row(3, 10, false, |datum| {
+                datum(30);
+                datum("rust core");
+            });
+            row(5, 10, false, |datum| {
+                datum(50);
+                datum("rust compute");
+            });
+        });
+        assert!(block.eq(&expected));
+    }
+
+    #[tokio::test]
+    async fn read_no_score_filters_when_query_schema_lacks_all_columns() {
+        let table_id = 250;
+        let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(7, FieldTypeTp::String)
+            .schema();
+        let query_schema = SchemaBuilder::<IntPk>::new(table_id).schema();
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: 7,
+            index_id: 1,
+            ..Default::default()
+        });
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let columnar_file = new_columnar(file_id, 50)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
+                });
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
+                });
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("rust core");
+                });
+            })
+            .finish_as_file();
+        let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
+
+        let block = reader.read_all().await;
+        assert_eq!(block.length(), 2);
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |_| {});
+            row(3, 10, false, |_| {});
+        });
+        assert!(block.eq(&expected));
     }
 
     #[tokio::test]
@@ -541,42 +576,39 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema =
-            FtsBruteForceReader::generate_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
-                row(1, 10, false, |append| {
-                    append.datum(10i64);
-                    append.datum("rust search");
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
                 });
-                row(2, 10, false, |append| {
-                    append.datum(20i64);
-                    append.datum("plain text");
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
                 });
-                row(3, 10, false, |append| {
-                    append.datum(30i64);
-                    append.datum("rust core");
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("rust core");
                 });
             })
             .finish_as_file();
         let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
-        let mut reader =
-            FtsBruteForceReader::new(Box::new(mvcc_reader), &query_schema, &query).unwrap();
-        reader
-            .set_unbounded_handle_range()
-            .await
-            .expect("set_unbounded_handle_range");
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
 
-        let mut block = Block::new(&query_schema);
-        let (read, _drained) = reader.try_read_block(&mut block, 64).await.unwrap();
-        assert_eq!(read, 2);
-        let handles: Vec<i64> = (0..block.length())
-            .map(|i| block.handles.get_int_handle_value(i))
-            .collect();
-        assert_eq!(handles, vec![1, 3]);
-        assert_eq!(block.columns.len(), 1);
-        assert_eq!(block.columns[0].col_id(), 1);
+        let block = reader.read_all().await;
+        assert_eq!(block.length(), 2);
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+            });
+            row(3, 10, false, |datum| {
+                datum(30);
+            });
+        });
+        assert!(block.eq(&expected));
     }
 
     #[tokio::test]
@@ -588,7 +620,7 @@ mod tests {
             .schema();
         let query_schema = SchemaBuilder::<IntPk>::new(table_id)
             .column(1, FieldTypeTp::LongLong)
-            .fts_score_column()
+            .fts_score_column(false)
             .schema();
         let query = make_scored_query(&PlainFtsQueryInfo {
             query: "rust".to_string(),
@@ -596,42 +628,43 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema =
-            FtsBruteForceReader::generate_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
-                row(1, 10, false, |append| {
-                    append.datum(10i64);
-                    append.datum("rust search");
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
                 });
-                row(2, 10, false, |append| {
-                    append.datum(20i64);
-                    append.datum("plain text");
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
                 });
-                row(3, 10, false, |append| {
-                    append.datum(30i64);
-                    append.datum("rust core");
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("rust core");
                 });
             })
             .finish_as_file();
         let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
-        let mut reader =
-            FtsBruteForceReader::new(Box::new(mvcc_reader), &query_schema, &query).unwrap();
-        reader
-            .set_unbounded_handle_range()
-            .await
-            .expect("set_unbounded_handle_range");
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
 
-        let mut block = Block::new(&query_schema);
-        let (read, _drained) = reader.try_read_block(&mut block, 64).await.unwrap();
-        assert_eq!(read, 2);
-        let handles: Vec<i64> = (0..block.length())
-            .map(|i| block.handles.get_int_handle_value(i))
-            .collect();
-        assert_eq!(handles, vec![1, 3]);
+        let block = reader.read_all().await;
+        assert_eq!(block.length(), 2);
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+                datum(0.0);
+            });
+            row(3, 10, false, |datum| {
+                datum(30);
+                datum(0.0);
+            });
+        });
+        assert!(block.cols_eq(&expected, true, &[1]));
+
         assert_eq!(block.columns.len(), 2);
-        assert_eq!(block.columns[0].col_id(), 1);
         assert_eq!(block.columns[1].col_id() as i64, VIRTUAL_SCORE_COLUMN_ID);
     }
 
@@ -645,7 +678,7 @@ mod tests {
         let query_schema = SchemaBuilder::<IntPk>::new(table_id)
             .column(1, FieldTypeTp::LongLong)
             .column(7, FieldTypeTp::String)
-            .fts_score_column()
+            .fts_score_column(false)
             .schema();
         let query = make_scored_query(&PlainFtsQueryInfo {
             query: "nomatch".to_string(),
@@ -653,48 +686,38 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema =
-            FtsBruteForceReader::generate_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
-                row(1, 10, false, |append| {
-                    append.datum(10i64);
-                    append.datum("rust search");
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
                 });
-                row(2, 10, false, |append| {
-                    append.datum(20i64);
-                    append.datum("plain text");
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
                 });
-                row(3, 10, false, |append| {
-                    append.datum(30i64);
-                    append.datum("rust core");
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("rust core");
                 });
-                row(4, 10, false, |append| {
-                    append.datum(40i64);
-                    append.null();
+                row(4, 10, false, |datum| {
+                    datum(40);
+                    datum.null();
                 });
-                row(5, 10, false, |append| {
-                    append.datum(50i64);
-                    append.datum("rust compute");
+                row(5, 10, false, |datum| {
+                    datum(50);
+                    datum("rust compute");
                 });
             })
             .finish_as_file();
         let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
-        let mut reader =
-            FtsBruteForceReader::new(Box::new(mvcc_reader), &query_schema, &query).unwrap();
-        reader
-            .set_unbounded_handle_range()
-            .await
-            .expect("set_unbounded_handle_range");
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
 
-        let mut block = Block::new(&query_schema);
-        let (read, _drained) = reader.try_read_block(&mut block, 64).await.unwrap();
-        assert_eq!(read, 0);
-        assert_eq!(block.length(), 0);
-        let score_col = block.columns.last().unwrap();
-        assert_eq!(score_col.col_id() as i64, VIRTUAL_SCORE_COLUMN_ID);
-        assert_eq!(score_col.length(), 0);
+        let block = reader.read_all().await;
+        assert!(block.eq(&Block::new(&query_schema)));
     }
 
     #[tokio::test]
@@ -714,48 +737,45 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema =
-            FtsBruteForceReader::generate_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
-                row(1, 10, false, |append| {
-                    append.datum(10i64);
-                    append.datum("rust search");
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
                 });
-                row(2, 10, false, |append| {
-                    append.datum(20i64);
-                    append.datum("plain text");
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
                 });
-                row(3, 10, false, |append| {
-                    append.datum(30i64);
-                    append.datum("rust core");
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("rust core");
                 });
-                row(4, 10, false, |append| {
-                    append.datum(40i64);
-                    append.null();
+                row(4, 10, false, |datum| {
+                    datum(40);
+                    datum.null();
                 });
-                row(5, 10, false, |append| {
-                    append.datum(50i64);
-                    append.datum("rust compute");
+                row(5, 10, false, |datum| {
+                    datum(50);
+                    datum("rust compute");
                 });
             })
             .finish_as_file();
         let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
-        let mut reader =
-            FtsBruteForceReader::new(Box::new(mvcc_reader), &query_schema, &query).unwrap();
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_int_handle_range(2, Some(5)).await.unwrap();
 
-        reader
-            .set_int_handle_range(2, Some(5))
-            .await
-            .expect("set_int_handle_range");
-
-        let mut block = Block::new(&query_schema);
-        let (read, _drained) = reader.try_read_block(&mut block, 64).await.unwrap();
-        assert_eq!(read, 1);
+        let block = reader.read_all().await;
         assert_eq!(block.length(), 1);
-        let handle = block.handles.get_int_handle_value(0);
-        assert_eq!(handle, 3);
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(3, 10, false, |datum| {
+                datum(30);
+                datum("rust core");
+            });
+        });
+        assert!(block.eq(&expected));
     }
 
     #[tokio::test]
@@ -775,47 +795,47 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema =
-            FtsBruteForceReader::generate_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<CommonPk>(&table_schema, |row| {
-                row(b"00000001", 10, false, |append| {
-                    append.datum(11i64);
-                    append.datum("rust alpha");
+                row(b"00000001", 10, false, |datum| {
+                    datum(11);
+                    datum("rust alpha");
                 });
-                row(b"00000002", 10, false, |append| {
-                    append.datum(12i64);
-                    append.datum("delta");
+                row(b"00000002", 10, false, |datum| {
+                    datum(12);
+                    datum("delta");
                 });
-                row(b"00000003", 10, false, |append| {
-                    append.datum(13i64);
-                    append.datum("rust mid");
+                row(b"00000003", 10, false, |datum| {
+                    datum(13);
+                    datum("rust mid");
                 });
-                row(b"00000004", 10, false, |append| {
-                    append.datum(14i64);
-                    append.null();
+                row(b"00000004", 10, false, |datum| {
+                    datum(14);
+                    datum.null();
                 });
-                row(b"00000005", 10, false, |append| {
-                    append.datum(15i64);
-                    append.datum("rust omega");
+                row(b"00000005", 10, false, |datum| {
+                    datum(15);
+                    datum("rust omega");
                 });
             })
             .finish_as_file();
         let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
-        let mut reader =
-            FtsBruteForceReader::new(Box::new(mvcc_reader), &query_schema, &query).unwrap();
-
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
         reader
             .set_handle_range(b"00000002", b"00000005")
             .await
-            .expect("set_handle_range");
+            .unwrap();
 
-        let mut block = Block::new(&query_schema);
-        let (read, _drained) = reader.try_read_block(&mut block, 64).await.unwrap();
-        assert_eq!(read, 1);
+        let block = reader.read_all().await;
         assert_eq!(block.length(), 1);
-        let handle_bytes = block.handles.get_not_null_value(0);
-        assert_eq!(handle_bytes, b"00000003");
+        let expected = new_block::<CommonPk>(&query_schema, |row| {
+            row(b"00000003", 10, false, |datum| {
+                datum(13);
+                datum("rust mid");
+            });
+        });
+        assert!(block.eq(&expected));
     }
 }

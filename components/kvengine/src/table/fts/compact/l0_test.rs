@@ -29,17 +29,17 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 
     let columnar_file = new_columnar(1, 0)
         .table::<IntPk>(&schema, |row| {
-            row(0, 1000, false, |append| {
-                append.datum("abc first entry");
+            row(0, 1000, false, |datum| {
+                datum("abc first entry");
             });
-            row(1, 950, false, |append| {
-                append.datum("plain content");
+            row(1, 950, false, |datum| {
+                datum("plain content");
             });
-            row(2, 1020, false, |append| {
-                append.datum("another abc value");
+            row(2, 1020, false, |datum| {
+                datum("another abc value");
             });
-            row(3, 980, false, |append| {
-                append.datum("quiet note");
+            row(3, 980, false, |datum| {
+                datum("quiet note");
             });
         })
         .finish_as_file();
@@ -145,11 +145,11 @@ async fn test_edge_cases() -> Result<()> {
 
     let columnar_file = new_columnar(11, 0)
         .table::<IntPk>(&schema, |row| {
-            row(10, 500, false, |append| {
-                append.datum("edge alpha");
+            row(10, 500, false, |datum| {
+                datum("edge alpha");
             });
-            row(11, 600, false, |append| {
-                append.datum("edge beta");
+            row(11, 600, false, |datum| {
+                datum("edge beta");
             });
         })
         .finish_as_file();
@@ -214,21 +214,21 @@ async fn test_multiple_columnar_tables() -> Result<()> {
     // Create columnar files for both tables
     let columnar_file_1 = new_columnar(21, 0)
         .table::<IntPk>(&schema_1, |row| {
-            row(1, 700, false, |append| {
-                append.datum("table200 alpha");
+            row(1, 700, false, |datum| {
+                datum("table200 alpha");
             });
-            row(2, 720, false, |append| {
-                append.datum("table200 abc beta");
+            row(2, 720, false, |datum| {
+                datum("table200 abc beta");
             });
         })
         .finish_as_file();
     let columnar_file_2 = new_columnar(22, 0)
         .table::<IntPk>(&schema_2, |row| {
-            row(1, 800, false, |append| {
-                append.datum("table300 abc delta");
+            row(1, 800, false, |datum| {
+                datum("table300 abc delta");
             });
-            row(2, 830, false, |append| {
-                append.datum("table300 omega");
+            row(2, 830, false, |datum| {
+                datum("table300 omega");
             });
         })
         .finish_as_file();
@@ -316,14 +316,14 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
 
     let columnar_file = new_columnar(31, 0)
         .table::<IntPk>(&schema, |row| {
-            row(1, 600, false, |append| {
-                append.datum("abc multi index one");
+            row(1, 600, false, |datum| {
+                datum("abc multi index one");
             });
-            row(2, 620, false, |append| {
-                append.datum("plain multi index");
+            row(2, 620, false, |datum| {
+                datum("plain multi index");
             });
-            row(3, 640, false, |append| {
-                append.datum("abc multi index two");
+            row(3, 640, false, |datum| {
+                datum("abc multi index two");
             });
         })
         .finish_as_file();
@@ -427,31 +427,31 @@ async fn test_multiple_columnar_files() -> Result<()> {
     let columnar_files = vec![
         new_columnar(41, 0)
             .table::<IntPk>(&schema, |row| {
-                row(0, 1000, false, |append| {
-                    append.datum("abc file1 handle0 v1000");
+                row(0, 1000, false, |datum| {
+                    datum("abc file1 handle0 v1000");
                 });
-                row(1, 1000, false, |append| {
-                    append.datum("abc file1 handle1 v1000");
+                row(1, 1000, false, |datum| {
+                    datum("abc file1 handle1 v1000");
                 });
             })
             .finish_as_file(),
         new_columnar(42, 0)
             .table::<IntPk>(&schema, |row| {
-                row(2, 2000, false, |append| {
-                    append.datum("abc file2 handle2 v2000");
+                row(2, 2000, false, |datum| {
+                    datum("abc file2 handle2 v2000");
                 });
-                row(3, 2000, false, |append| {
-                    append.datum("abc file2 handle3 v2000");
+                row(3, 2000, false, |datum| {
+                    datum("abc file2 handle3 v2000");
                 });
             })
             .finish_as_file(),
         new_columnar(43, 0)
             .table::<IntPk>(&schema, |row| {
-                row(1, 1500, false, |append| {
-                    append.datum("abc file3 handle1 v1500");
+                row(1, 1500, false, |datum| {
+                    datum("abc file3 handle1 v1500");
                 });
-                row(2, 1500, false, |append| {
-                    append.datum("abc file3 handle2 v1500");
+                row(2, 1500, false, |datum| {
+                    datum("abc file3 handle2 v1500");
                 });
             })
             .finish_as_file(),
@@ -618,14 +618,14 @@ async fn test_index_id_filtering() -> Result<()> {
 
     let columnar_file = new_columnar(51, 0)
         .table::<IntPk>(&schema, |row| {
-            row(1, 1000, false, |append| {
-                append.datum("abc index filter one");
+            row(1, 1000, false, |datum| {
+                datum("abc index filter one");
             });
-            row(2, 1010, false, |append| {
-                append.datum("index filter middle");
+            row(2, 1010, false, |datum| {
+                datum("index filter middle");
             });
-            row(3, 1020, false, |append| {
-                append.datum("abc index filter two");
+            row(3, 1020, false, |datum| {
+                datum("abc index filter two");
             });
         })
         .finish_as_file();
