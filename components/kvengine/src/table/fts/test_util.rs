@@ -237,9 +237,9 @@ pub struct TestWriteTableDataAppender<Pk: PkType> {
 }
 
 impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
-    pub fn v1<'a>(
+    pub fn v1(
         &mut self,
-        pk: Pk::T<'a>,
+        pk: Pk::T<'_>,
         version: u64,
         deleted: bool,
         fill: impl FnOnce(&mut TestWriteRowAppender),
@@ -257,9 +257,9 @@ impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
         });
     }
 
-    pub fn v2<'a>(
+    pub fn v2(
         &mut self,
-        pk: Pk::T<'a>,
+        pk: Pk::T<'_>,
         version: u64,
         deleted: bool,
         fill: impl FnOnce(&mut TestWriteRowAppender),
@@ -277,7 +277,7 @@ impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
         });
     }
 
-    pub fn raw<'a>(&mut self, pk: Pk::T<'a>, version: u64, meta: u8, value: impl Into<Vec<u8>>) {
+    pub fn raw(&mut self, pk: Pk::T<'_>, version: u64, meta: u8, value: impl Into<Vec<u8>>) {
         let key = encode_pk_row_key::<Pk>(&self.schema, pk);
         self.entries.push(TestWriteEntry {
             key,
@@ -288,7 +288,7 @@ impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
     }
 }
 
-fn encode_pk_row_key<'a, Pk: PkType>(schema: &Schema, pk: Pk::T<'a>) -> Vec<u8> {
+fn encode_pk_row_key<Pk: PkType>(schema: &Schema, pk: Pk::T<'_>) -> Vec<u8> {
     if Pk::IS_INT {
         debug_assert_eq!(
             std::any::TypeId::of::<Pk::T<'_>>(),
