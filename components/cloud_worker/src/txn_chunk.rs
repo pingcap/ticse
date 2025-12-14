@@ -185,7 +185,7 @@ impl TxnChunkHandler {
             return Ok(keyspace_info.value().clone());
         }
 
-        let encryption_key = encryption::fetch_encryption_key_from_tikv(
+        let encryption_key = encryption::load_encryption_key_for_keyspace(
             keyspace_id,
             ctx.pd.clone(),
             ctx.encryption_key_manager.clone(),

@@ -979,11 +979,18 @@ mod tests {
             .expect("get key should succeed")
             .expect("keyspace should have encryption key");
         assert_eq!(kk.core.plain_text, data_key2.core.plain_text);
+
         let err = mgr.current_key_by_keyspace(keyspace_id + 1).unwrap_err();
         assert!(matches!(
             err,
             EncryptionKeyError::EncryptionInfoUnknownForKeyspace(_)
         ));
+        mgr.mark_keyspace_as_unencrypted(keyspace_id + 1);
+        assert!(
+            mgr.current_key_by_keyspace(keyspace_id + 1)
+                .unwrap()
+                .is_none()
+        );
 
         // Test switching keys by encryption header.
         for dk in [&data_key1, &data_key2] {
