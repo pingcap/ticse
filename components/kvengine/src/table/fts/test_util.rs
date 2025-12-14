@@ -780,7 +780,7 @@ impl TestPackedFileBuilder {
                 let dir = index_for_test(&texts).unwrap().finalize_as_dir().unwrap();
                 builder.finish_lp(&dir).unwrap();
             }
-            builder.finish(snap_version).unwrap();
+            builder.finish(snap_version.into()).unwrap();
         }
         (Bytes::from(buffer), file_id)
     }

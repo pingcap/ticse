@@ -718,8 +718,17 @@ impl Engine {
         }
         fts_levels.l0_snap_version = max(
             fts_levels.l0_snap_version,
-            source_snap.get_fts_l0_snap_version(),
+            source_snap.get_fts_l0_snap_version().into(),
         );
+        if !fts_levels.is_empty() {
+            let mut pending_l0_ids =
+                collect_pending_fts_l0_ids(old_data, fts_levels.l0_snap_version);
+            pending_l0_ids.extend_from_slice(source_snap.get_fts_pending_l0_ids());
+            pending_l0_ids.sort_unstable();
+            pending_l0_ids.dedup();
+            fts_levels.set_pending_l0_ids(pending_l0_ids);
+        }
+
         fts_levels
     }
 
@@ -833,6 +842,23 @@ fn split_fts_levels(
             })
             .cloned()
     }));
+    let pending_l0_ids: Vec<u64> = old_levels
+        .pending_l0_ids
+        .iter()
+        .filter(|&id| {
+            let file = old_levels.l0().iter().find(|file| file.id() == *id);
+            if let Some(file) = file {
+                return fts_file_overlaps(
+                    shard_bound,
+                    file.props().get_smallest_key(),
+                    file.props().get_biggest_key(),
+                );
+            }
+            false
+        })
+        .copied()
+        .collect();
+    new_levels.set_pending_l0_ids(pending_l0_ids);
     new_levels
 }
 
@@ -878,6 +904,33 @@ pub fn need_clear_region_data_on_merge(
         clear_region(source_outer_start),
         clear_region(target_outer_start),
     )
+}
+
+fn collect_pending_fts_l0_ids(data: &ShardData, new_watermark: SnapVersion) -> Vec<u64> {
+    let valid_ids: HashSet<u64> = data.col_levels.levels[0]
+        .files
+        .iter()
+        .map(|f| f.id())
+        .collect();
+    let mut pending: HashSet<u64> = data
+        .fts_levels
+        .pending_l0_ids
+        .iter()
+        .filter(|id| valid_ids.contains(id))
+        .copied()
+        .collect();
+    let old_watermark = data.fts_levels.l0_snap_version;
+    for col_file in &data.col_levels.levels[0].files {
+        let l0_version = col_file.get_snap_version().unwrap_or_default();
+        if l0_version > old_watermark && l0_version <= new_watermark {
+            pending.insert(col_file.id());
+        } else {
+            break;
+        }
+    }
+    let mut pending: Vec<u64> = pending.into_iter().collect();
+    pending.sort_unstable();
+    pending
 }
 
 #[cfg(test)]

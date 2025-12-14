@@ -1523,14 +1523,12 @@ impl Shard {
         // Handle incremental updates for existing tracked indexes
         // Check if there are actual new columnar L0 files to process
 
-        let max_columnar_l0_version = data.col_levels.levels[0].files.iter().fold(0, |v, f| {
-            std::cmp::max(
-                v,
-                f.get_snap_version()
-                    .map(|ver| ver.into_inner())
-                    .unwrap_or(0),
-            )
-        });
+        let max_columnar_l0_version = data.col_levels.levels[0]
+            .files
+            .iter()
+            .fold(SnapVersion::zero(), |v, f| {
+                std::cmp::max(v, f.get_snap_version().unwrap_or_default())
+            });
 
         if !data
             .fts_levels
@@ -1563,16 +1561,31 @@ impl Shard {
         let l0_watermark = data.fts_levels.l0_snap_version;
         let mut col_file_ids = vec![];
 
-        // Filter columnar L0 files >= current snap_version
+        // Filter columnar L0 files >= current snap_version or explicitly pending.
         // Columnar l0 files are sorted by version descendingly, so we can stop once
-        // we see a file <= l0_watermark.
+        // we see a file <= l0_watermark and there is no remaining pending item.
+        // The `pending_l0_ids` has higher priority than the columnar L0 files.
+        if !data.fts_levels.pending_l0_ids.is_empty() {
+            let pending_ids = data.fts_levels.pending_l0_ids.clone();
+            let max_pending_version = data.col_levels.levels[0]
+                .files
+                .iter()
+                .filter(|file| pending_ids.contains(&file.id()))
+                .map(|file| file.get_snap_version().unwrap_or_default())
+                .max()
+                .unwrap_or_default();
+            return Some(CompactionPriority::FtsCreateL0 {
+                col_file_ids: data.fts_levels.pending_l0_ids.clone(),
+                active_tracked_indexes: new_active_indexes,
+                snap_version: std::cmp::max(max_pending_version, l0_watermark),
+            });
+        }
         for col_file in &data.col_levels.levels[0].files {
-            if let Some(l0_version) = col_file.get_snap_version().map(|ver| ver.into_inner()) {
-                if l0_version > l0_watermark {
-                    col_file_ids.push(col_file.id());
-                } else {
-                    break;
-                }
+            let l0_version = col_file.get_snap_version().unwrap_or_default();
+            if l0_version > l0_watermark {
+                col_file_ids.push(col_file.id());
+            } else if l0_version <= l0_watermark {
+                break;
             }
         }
 
@@ -1584,7 +1597,7 @@ impl Shard {
         Some(CompactionPriority::FtsCreateL0 {
             col_file_ids,
             active_tracked_indexes: new_active_indexes,
-            snap_version: max_columnar_l0_version,
+            snap_version: std::cmp::max(max_columnar_l0_version, l0_watermark),
         })
     }
 

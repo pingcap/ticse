@@ -131,6 +131,8 @@ message Snapshot {
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;
   uint64 fts_l0_snap_version = 41;
+  // Columnar L0 ids that still need incremental FTS processing after merge.
+  repeated uint64 fts_pending_l0_ids = 42;
   repeated FtsPackedFileInfo fts_l0_files = 45;
   repeated FtsPackedFileInfo fts_l1_files = 46;
   repeated FtsDedFileInfo fts_l2_files = 47;
@@ -172,6 +174,7 @@ message ColumnarCreate {
   bytes smallest = 3;
   bytes biggest = 4;
   uint32 meta_offset = 5;
+  uint64 snap_version = 6;
 }
 
 message ColumnarDelete {
@@ -322,6 +325,9 @@ message FtsUpdate {
   repeated uint64 l2_remove_files = 8;
   // Clear all tracked FTS indexes and files
   bool clear_all = 9;
+  // Removal - remove pending columnar l0 files which are now indexed
+  // (this field allows ids even not in pending list, they will be skipped)
+  repeated uint64 pending_columnar_l0_remove_files = 10;
 }
 
 message ClearColumnar { uint64 restore_version = 1; }
