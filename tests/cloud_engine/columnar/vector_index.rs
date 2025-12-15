@@ -1204,12 +1204,11 @@ fn test_read_extra_columns_with_mvcc() {
     let shard_id = all_ids_vers
         .iter()
         .find(|id_ver| {
-            kvengine
+            !kvengine
                 .get_shard(id_ver.id)
                 .unwrap()
                 .get_all_vec_idx_files()
-                .len()
-                > 0
+                .is_empty()
         })
         .unwrap()
         .id;
