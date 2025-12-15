@@ -10,11 +10,11 @@ use std::{
 };
 
 use api_version::ApiV2;
-use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
-    backup, backup_worker, common::get_all_incremental_backups, error::Error as BrError,
-    metrics::NATIVE_BR_TOUCHED_OBJECTS, restore, restore::RestoreConfig, restore_keyspace,
+    backup, backup_worker, common::get_all_incremental_backups, error::Error as BrError, restore,
+    restore::RestoreConfig, restore_keyspace,
 };
 use rand::prelude::*;
 use security::SecurityConfig;
