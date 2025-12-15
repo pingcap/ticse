@@ -108,8 +108,6 @@ impl TouchObjectsController {
     }
 
     async fn touch_objects_in_epoch(&self, store_id: u64, epoch: u32) -> dfs::Result<usize> {
-        // Skip WALs of the snapshot epoch by starting after the lexicographically
-        // largest possible key of that epoch.
         const BATCH_SIZE: usize = 32;
         let mut start_after = utils::wal_chunk_file_prefix(store_id, epoch);
         let mut total_objs = 0;
