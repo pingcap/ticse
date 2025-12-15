@@ -1174,10 +1174,9 @@ fn test_read_extra_columns_with_mvcc() {
         },
     );
 
-    let step = 200;
     let total_cnt = 1000;
     client.put_kv(
-        (0..step).filter(|&i| i != handle),
+        (0..total_cnt).filter(|&i| i != handle),
         |i: usize| {
             let mut guard = ctx.lock().unwrap();
             build_row_key(keyspace_id, &schema, &mut guard, i)
@@ -1187,19 +1186,6 @@ fn test_read_extra_columns_with_mvcc() {
             build_row_val(&schema, &mut guard, i)
         },
     );
-    for i in ((step)..total_cnt).step_by(step) {
-        client.put_kv(
-            i..i + step,
-            |i: usize| {
-                let mut guard = ctx.lock().unwrap();
-                build_row_key(keyspace_id, &schema, &mut guard, i)
-            },
-            |i| {
-                let mut guard = ctx.lock().unwrap();
-                build_row_val(&schema, &mut guard, i)
-            },
-        );
-    }
     must_wait(
         || {
             for &id_ver in &all_ids_vers {
@@ -1295,8 +1281,6 @@ fn test_read_extra_columns_with_mvcc() {
         assert_eq!(distance, 0.0);
     };
 
-    info!("old_commit_ts: {}", old_commit_ts.into_inner());
-    info!("new_commit_ts: {}", new_commit_ts.into_inner());
     check_at_ts(
         new_commit_ts.into_inner(),
         new_extra_val,
