@@ -31,11 +31,10 @@ use native_br::{
         UnpackRun,
     },
     restore::RestoreConfig,
-    restore_keyspace, step,
+    restore_keyspace, step, TouchObjectsController,
 };
 use pd_client::{pd_control::KeyspaceMeta, PdClient};
 use rand::prelude::*;
-use rfengine::TouchObjectsController;
 use rstest::{fixture, rstest};
 use schema::schema::StorageClass;
 use security::{SecurityConfig, SecurityManager};
@@ -128,11 +127,24 @@ fn test_restore_keyspace_with_archive(#[case] enable_encryption: bool) {
     });
 }
 
+#[test]
+fn test_restore_keyspace_with_archive_touch_and_expire() {
+    test_util::init_log_for_test();
+    // Dedicated case to enable touching objects and expiring WAL objects.
+    test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
+        touch_objects: true,
+        expire_wal_objects: true,
+        ..Default::default()
+    });
+}
+
 struct TestRestoreKeyspaceOptions {
     loop_count: usize,
     target_regions: usize,
     enable_encryption: bool,
     lightweight: bool,
+    touch_objects: bool,
+    expire_wal_objects: bool,
 }
 
 impl Default for TestRestoreKeyspaceOptions {
@@ -142,6 +154,8 @@ impl Default for TestRestoreKeyspaceOptions {
             target_regions: DEFAULT_TARGET_REGIONS,
             enable_encryption: false,
             lightweight: true,
+            touch_objects: false,
+            expire_wal_objects: false,
         }
     }
 }
@@ -605,6 +619,8 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
                 keyspace_id,
                 data_count,
                 options.lightweight,
+                options.touch_objects,
+                options.expire_wal_objects,
                 &runtime,
             );
         }
@@ -624,6 +640,8 @@ fn test_restore_archived_keyspace_impl(
     keyspace_id: u32,
     data_count: usize,
     lightweight: bool,
+    touch_objects: bool,
+    expire_wal_objects: bool,
     runtime: &Runtime,
 ) {
     step!("case: {}:{}", case_idx, loop_idx);
@@ -649,7 +667,7 @@ fn test_restore_archived_keyspace_impl(
         dfs_config.s3_region.clone(),
         dfs_config.s3_bucket.clone(),
     ));
-    let touch_controller = TouchObjectsController::new(s3fs.clone());
+    let touch_controller = touch_objects.then(|| TouchObjectsController::new(s3fs.clone()));
     let reporter = Arc::new(DummyStepReporter::default());
 
     let pd_client = cluster.get_pd_client();
@@ -677,9 +695,7 @@ fn test_restore_archived_keyspace_impl(
 
         // Continuously expire WAL objects under `store_backup` to verify archiving can
         // fall back to the previous archive when WAL chunks have been GC-ed.
-        if idx > 0 {
-            // Wait a while to allow rfengine to touch objects in current epoch.
-            std::thread::sleep(Duration::from_millis(128));
+        if idx > 0 && expire_wal_objects {
             let wal_prefix = format!(
                 "{}/{}/store_backup",
                 dfs_config.s3_bucket, dfs_config.prefix
@@ -747,12 +763,14 @@ fn test_restore_archived_keyspace_impl(
         }
 
         if lightweight {
-            for store in backup_meta.get_stores() {
-                runtime
-                    .block_on(
-                        touch_controller.touch_tip_objects(store.get_store_id(), store.get_epoch()),
-                    )
-                    .expect("touch tip objects");
+            if let Some(controller) = &touch_controller {
+                for store in backup_meta.get_stores() {
+                    runtime
+                        .block_on(
+                            controller.touch_tip_objects(store.get_store_id(), store.get_epoch()),
+                        )
+                        .expect("touch tip objects");
+                }
             }
         }
 

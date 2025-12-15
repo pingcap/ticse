@@ -1008,6 +1008,8 @@ pub struct NativeBrConfig {
     pub backup_delay: ReadableDuration,
     pub backup_ts_wait_timeout: ReadableDuration,
     pub backup_ts_ttl: ReadableDuration,
+    /// Interval for touching WAL/SST tip objects; 0s to disable.
+    pub backup_touch_tip_interval: ReadableDuration,
     #[cfg(feature = "testexport")]
     pub backup_skip_keyspace_meta: bool,
 
@@ -1044,6 +1046,7 @@ impl Default for NativeBrConfig {
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
+            backup_touch_tip_interval: ReadableDuration::secs(24 * 60 * 60),
             #[cfg(feature = "testexport")]
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
@@ -1098,6 +1101,7 @@ impl NativeBrManager {
             pd_client.clone(),
             config.native_br.backup_interval.0,
             config.native_br.backup_batch_interval.0,
+            config.native_br.backup_touch_tip_interval.0,
         );
         let restore_concurrency = std::cmp::max(
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,

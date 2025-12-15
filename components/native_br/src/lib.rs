@@ -18,3 +18,6 @@ mod tiflash;
 pub mod wal;
 
 pub use error::Result;
+mod touch_objects;
+
+pub use touch_objects::TouchObjectsController;

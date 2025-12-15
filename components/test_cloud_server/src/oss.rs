@@ -103,7 +103,7 @@ impl ServiceContext {
     }
 
     fn maybe_override_mtime(&self, file_path: &Path) -> Result<()> {
-        if let Some(as_if_date) = self.as_if_date.lock().unwrap().clone() {
+        if let Some(as_if_date) = *self.as_if_date.lock().unwrap() {
             let file_time = FileTime::from_system_time(as_if_date.into());
             filetime::set_file_mtime(file_path, file_time)?;
         }
@@ -178,12 +178,7 @@ impl ObjectStorageService {
             return Ok(0);
         }
 
-        let now = self
-            .as_if_date
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(Utc::now);
+        let now = self.as_if_date.lock().unwrap().unwrap_or_else(Utc::now);
         let expire = chrono::Duration::from_std(expire_dur)
             .unwrap_or_else(|_| chrono::Duration::max_value());
 

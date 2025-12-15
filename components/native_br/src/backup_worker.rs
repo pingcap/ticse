@@ -9,7 +9,6 @@ use std::{
 use futures::executor::block_on;
 use kvengine::dfs::S3Fs;
 use pd_client::PdClient;
-use rfengine::TouchObjectsController;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
     config::ReadableDuration,
@@ -21,6 +20,10 @@ use tikv_util::{
     time::Instant,
     warn,
     worker::{LazyWorker, Runnable, RunnableWithTimer, Scheduler},
+};
+use tokio::{
+    sync::mpsc::{unbounded_channel, UnboundedReceiver},
+    task::JoinHandle,
 };
 
 use crate::{
@@ -34,12 +37,12 @@ use crate::{
         NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS,
         NATIVE_BR_TOUCHED_OBJECTS,
     },
+    TouchObjectsController,
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
 const MIN_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 const MIN_BATCH_INTERVAL: Duration = Duration::from_secs(1);
-const TOUCH_TIP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 type InstantBackupCallback = Box<dyn FnOnce(SharedResult<Arc<IncrementalBackupFile>>) + Send>;
 
@@ -68,6 +71,7 @@ impl BackupWorker {
         pd_client: Arc<dyn PdClient>,
         periodic_backup_interval: Duration,
         mut batch_interval: Duration,
+        touch_tip_interval: Duration,
     ) -> Self {
         if batch_interval < MIN_BATCH_INTERVAL {
             warn!(
@@ -86,7 +90,13 @@ impl BackupWorker {
         let mut worker = LazyWorker::new("backup-worker");
         let scheduler = worker.scheduler();
 
-        let runner = BackupRunner::new(config, pd_client, periodic_backup_interval, batch_interval);
+        let runner = BackupRunner::new(
+            config,
+            pd_client,
+            periodic_backup_interval,
+            batch_interval,
+            touch_tip_interval,
+        );
         runner.init();
         let ok = worker.start_with_timer(runner);
         assert!(ok);
@@ -177,6 +187,7 @@ struct BackupRunner {
     pd_client: Arc<dyn PdClient>,
     periodic_backup_interval: Duration,
     batch_interval: Duration,
+    touch_tip_interval: Duration,
 
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful backup.
@@ -184,6 +195,7 @@ struct BackupRunner {
     last_touch_time: Option<Instant>,
 
     touch_controller: TouchObjectsController,
+    touch_job: Option<TouchJobState>,
 
     pending_reqs: Vec<BackupRequest>,
     pending_batches: Vec<BackupBatch>,
@@ -197,6 +209,7 @@ impl BackupRunner {
         pd_client: Arc<dyn PdClient>,
         periodic_backup_interval: Duration,
         batch_interval: Duration,
+        touch_tip_interval: Duration,
     ) -> Self {
         let s3fs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
         let touch_controller = TouchObjectsController::new(Arc::clone(&s3fs))
@@ -206,11 +219,13 @@ impl BackupRunner {
             pd_client,
             periodic_backup_interval,
             batch_interval,
+            touch_tip_interval,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
             last_backup_meta: None,
             last_touch_time: None,
             touch_controller,
+            touch_job: None,
             pending_reqs: vec![],
             pending_batches: vec![],
             stop: false,
@@ -354,9 +369,10 @@ impl BackupRunner {
                 info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
                 self.last_backup_ts = backup_ts;
                 if self.periodic_backup_enabled() {
+                    // New backup meta overrides previous touch job context.
+                    self.cancel_touch_job();
                     self.last_backup_meta = Some(backup_meta.clone());
                     self.try_update_service_safe_point(backup_ts);
-                    self.touch_tip_objects_from_meta(&backup_meta);
                 }
 
                 NATIVE_BR_BACKUP_SUCCESS.inc();
@@ -377,32 +393,61 @@ impl BackupRunner {
         }
     }
 
-    fn touch_tip_objects_from_meta(&mut self, meta: &ClusterBackupMeta) {
+    fn schedule_touch_tip_objects(&mut self, meta: &ClusterBackupMeta) {
         if !meta.get_is_lightweight() || !self.should_touch_tip_objects() {
             return;
         }
+        // If a job is running, abort it in favor of the latest backup meta.
+        self.cancel_touch_job();
 
-        info!("backup worker: will touch tip objects."; "last_touch_time" => ?self.last_touch_time);
-        for store in meta.get_stores() {
-            let store_id = store.get_store_id();
-            let epoch = store.get_epoch();
-            match block_on(self.touch_controller.touch_tip_objects(store_id, epoch)) {
-                Ok(touched) => {
-                    info!("backup worker: touched tip objects"; "store_id" => store_id, "epoch" => epoch, "touched" => touched);
-                }
-                Err(err) => {
-                    warn!("backup worker: failed to touch tip objects"; "store_id" => store_id, "epoch" => epoch, "err" => ?err);
-                }
-            }
+        let stores = meta
+            .get_stores()
+            .iter()
+            .map(|s| (s.get_store_id(), s.get_epoch()))
+            .collect::<Vec<_>>();
+        if stores.is_empty() {
+            return;
         }
 
-        self.last_touch_time = Some(Instant::now_coarse());
+        let controller = self.touch_controller.clone();
+        let handle = controller.runtime().handle().clone();
+        let (tx, rx) = unbounded_channel();
+        let total = stores.len();
+        let handle = handle.spawn(async move {
+            let mut handles = Vec::with_capacity(total);
+            for (store_id, epoch) in stores {
+                let tx = tx.clone();
+                let controller = controller.clone();
+                handles.push(tokio::spawn(async move {
+                    let res = controller
+                        .touch_tip_objects(store_id, epoch)
+                        .await
+                        .map_err(|e| format!("{:?}", e));
+                    let _ = tx.send(TouchResult {
+                        store_id,
+                        epoch,
+                        result: res,
+                    });
+                }));
+            }
+            drop(tx);
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        self.touch_job = Some(TouchJobState::new(rx, total, handle));
+        info!("backup worker: scheduled background touch tip objects"; "stores" => total);
     }
 
     fn should_touch_tip_objects(&self) -> bool {
+        let interval = self.touch_tip_interval;
+        if interval.is_zero() {
+            return false;
+        }
         match self.last_touch_time {
             None => true,
-            Some(last) => last.saturating_elapsed() >= TOUCH_TIP_INTERVAL,
+            Some(last) => last.saturating_elapsed() >= interval,
         }
     }
 
@@ -415,6 +460,70 @@ impl BackupRunner {
 
     fn periodic_backup_enabled(&self) -> bool {
         !self.periodic_backup_interval.is_zero()
+    }
+
+    fn poll_touch_job(&mut self) {
+        if let Some(job) = &mut self.touch_job {
+            while let Ok(res) = job.rx.try_recv() {
+                job.pending -= 1;
+                match res.result {
+                    Ok(touched) => {
+                        job.touched += touched;
+                        job.succeeded += 1;
+                        info!("backup worker: touch tip objects progress";
+                            "store_id" => res.store_id,
+                            "epoch" => res.epoch,
+                            "touched" => touched,
+                            "pending" => job.pending,
+                            "succeeded" => job.succeeded,
+                            "failed" => job.failed,
+                        );
+                    }
+                    Err(err) => {
+                        job.failed += 1;
+                        warn!("backup worker: touch tip objects failed";
+                            "store_id" => res.store_id,
+                            "epoch" => res.epoch,
+                            "err" => err,
+                            "pending" => job.pending,
+                            "succeeded" => job.succeeded,
+                            "failed" => job.failed,
+                        );
+                    }
+                }
+            }
+
+            if job.pending == 0 {
+                self.last_touch_time = Some(Instant::now_coarse());
+                info!("backup worker: touch tip objects finished";
+                    "touched" => job.touched,
+                    "succeeded" => job.succeeded,
+                    "failed" => job.failed,
+                    "elapsed" => ?job.started.saturating_elapsed(),
+                );
+                self.touch_job = None;
+            }
+        }
+    }
+
+    fn maybe_schedule_touch_job(&mut self) {
+        if !self.periodic_backup_enabled() || self.touch_job.is_some() {
+            return;
+        }
+        if let Some(meta) = self.last_backup_meta.clone() {
+            self.schedule_touch_tip_objects(&meta);
+        }
+    }
+
+    fn cancel_touch_job(&mut self) {
+        if let Some(job) = self.touch_job.take() {
+            job.handle.abort();
+            info!("backup worker: cancelled touch tip objects job";
+                "pending" => job.pending,
+                "succeeded" => job.succeeded,
+                "failed" => job.failed,
+            );
+        }
     }
 }
 
@@ -444,6 +553,10 @@ impl RunnableWithTimer for BackupRunner {
         if self.stop {
             return;
         }
+
+        // Check background touch job progress.
+        self.poll_touch_job();
+        self.maybe_schedule_touch_job();
 
         if self.last_backup_time.saturating_elapsed() < MIN_BACKUP_INTERVAL {
             // The backup is named according to the seconds of TSO physical time.
@@ -504,6 +617,36 @@ struct BackupBatch {
     reqs: Vec<BackupRequest>,
     backup_ts: u64,
     backup_time: Instant,
+}
+
+struct TouchResult {
+    store_id: u64,
+    epoch: u32,
+    result: std::result::Result<usize, String>,
+}
+
+struct TouchJobState {
+    rx: UnboundedReceiver<TouchResult>,
+    handle: JoinHandle<()>,
+    pending: usize,
+    touched: usize,
+    succeeded: usize,
+    failed: usize,
+    started: Instant,
+}
+
+impl TouchJobState {
+    fn new(rx: UnboundedReceiver<TouchResult>, total: usize, handle: JoinHandle<()>) -> Self {
+        Self {
+            rx,
+            handle,
+            pending: total,
+            touched: 0,
+            succeeded: 0,
+            failed: 0,
+            started: Instant::now_coarse(),
+        }
+    }
 }
 
 #[cfg(test)]

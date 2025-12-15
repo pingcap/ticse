@@ -273,6 +273,7 @@ fn test_periodic_backup() {
         pd_client.clone(),
         Duration::from_secs(2),
         Duration::from_secs(2),
+        Duration::ZERO,
     );
 
     let now = Utc::now().date_naive();
@@ -370,6 +371,7 @@ fn test_batch_backup() {
         pd_client.clone(),
         Duration::from_secs(4),
         Duration::from_secs(2),
+        Duration::ZERO,
     ));
 
     let mut js = tokio::task::JoinSet::new();
@@ -465,6 +467,7 @@ fn test_backup_worker_stop() {
         pd_client,
         Duration::from_secs(30),
         Duration::from_secs(30),
+        Duration::ZERO,
     );
 
     let mut js = tokio::task::JoinSet::new();

@@ -45,8 +45,6 @@ pub use traits::*;
 pub use utils::*;
 pub use write_batch::WriteBatch;
 pub use writer::*;
-pub mod touch_objects;
-pub use touch_objects::TouchObjectsController;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
