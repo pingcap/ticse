@@ -151,7 +151,7 @@ pub(crate) fn spawn_backup(
 fn is_backup_error_retryable(err: &Error) -> bool {
     match err {
         Error::MetaNotFound(_)
-        | Error::HttpNetworkerError(_)
+        | Error::HttpNetworkError(_)
         | Error::RfengineDfsWorkerUnhealthy(_) => true,
         Error::BackupErrorOnStores(errs, _) => errs.iter().all(|e| is_backup_error_retryable(e)),
         Error::SharedError(err) => is_backup_error_retryable(err.inner()),

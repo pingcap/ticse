@@ -143,7 +143,7 @@ pub async fn send_request_to_store_with_retry_opt<F>(
 where
     F: Fn() -> Request<Body>,
 {
-    let is_error_retryable = |err: &Error| matches!(err, Error::HttpNetworkerError(_));
+    let is_error_retryable = |err: &Error| matches!(err, Error::HttpNetworkError(_));
     let client = match security_mgr_or_client {
         Either::Left(security_mgr) => {
             Cow::Owned(security_mgr.http_client(hyper::Client::builder())?)
@@ -365,7 +365,7 @@ async fn fetch_rfengine_wal_chunk(
                     Error::RfengineHttpSvrError(format!("{status}:{msg}"))
                 }
             }
-            Error::HttpNetworkerError(e) => Error::RfengineHttpNetworkError(e),
+            Error::HttpNetworkError(e) => Error::RfengineHttpNetworkError(e),
             _ => err,
         })
 }

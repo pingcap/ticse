@@ -135,9 +135,6 @@ pub struct RestoreKeyspaceArgs {
     /// Max throughput for restore process, e.g. 500GiB. 0 to disable the limit.
     #[clap(long, default_value = "500MiB")]
     pub max_throughput: ReadableSize,
-    /// Whether to request store files to get more accurate estimation.
-    #[clap(long)]
-    pub req_store_files: bool,
 }
 
 pub fn execute_restore_command(cmd: RestoreCommand) {
@@ -319,7 +316,6 @@ fn create_limiter(
         let rate_limit_cfg = RateLimitConfig {
             enable: true,
             max_throughput: args.max_throughput,
-            req_store_files: args.req_store_files,
             ..Default::default()
         };
         let limiter =

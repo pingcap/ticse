@@ -2666,22 +2666,6 @@ impl StatusServer {
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
-                            (Method::GET, path) if path.starts_with("/kv_files_with_type") => {
-                                // For backward compatibility.
-                                // TODO: remove after all tikv-api are using "/kvengine/files_with_type"
-                                let files_with_type = Self::dump_kvengine_files_with_type(req, &ctx.kvengine);
-                                let resp = match serde_json::to_string(&files_with_type) {
-                                    Ok(json) => Response::builder()
-                                        .header(header::CONTENT_TYPE, "application/json")
-                                        .body(Body::from(json))
-                                        .unwrap(),
-                                    Err(err) => make_response(StatusCode::INTERNAL_SERVER_ERROR, format!("Internal Server Error: {:?}", err)),
-                                };
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .kvengine
-                                    .observe(start.saturating_elapsed().as_secs_f64());
-                                Ok(resp)
-                            }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
                                     let res = Self::rfengine_wal_chunk(req, &ctx.rfengine).await;

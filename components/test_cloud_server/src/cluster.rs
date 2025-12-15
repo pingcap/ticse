@@ -1252,7 +1252,7 @@ impl ServerCluster {
             let config = RateLimitConfig {
                 enable: true,
                 max_throughput: ReadableSize::mb(max_throughput),
-                req_store_files: true,
+                req_store_threshold: ReadableSize::kb(256),
                 req_store_timeout: ReadableDuration::secs(30),
                 store_cache_ttl: ReadableDuration::secs(5),
             };

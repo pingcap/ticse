@@ -21,7 +21,7 @@ use crate::{
 
 const REPLICAS_NUM: u64 = 3;
 
-/// The average table file of 16MB has meta size about 360KB.
+/// The typical table file of 16MB has average meta size about 360KB.
 const AVG_TABLE_META_SIZE: u64 = 360 * 1024; // 360KB
 
 /// Used to estimate table file size based on meta offset.
@@ -35,8 +35,10 @@ const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 pub struct RateLimitConfig {
     pub enable: bool,
     pub max_throughput: ReadableSize,
-    /// Whether to request store files to get more accurate estimation.
-    pub req_store_files: bool,
+    /// The threshold of TOTAL size of the restore to request store files.
+    ///
+    /// Set MAX to disable requesting store files.
+    pub req_store_threshold: ReadableSize,
     pub req_store_timeout: ReadableDuration,
     pub store_cache_ttl: ReadableDuration,
 }
@@ -46,7 +48,8 @@ impl Default for RateLimitConfig {
         Self {
             enable: false,
             max_throughput: ReadableSize::mb(500), // 500 MB/s
-            req_store_files: false,                // TODO: enable after TiKV supports it.
+            req_store_threshold: ReadableSize(u64::MAX), /* TODO: set to 10GiB after TiKV
+                                                          * supports it. */
             req_store_timeout: ReadableDuration::secs(15),
             store_cache_ttl: ReadableDuration::minutes(1),
         }
@@ -55,8 +58,15 @@ impl Default for RateLimitConfig {
 
 pub struct ThroughputLimiter {
     limiter: Limiter,
-    req_store_files: bool,
+    req_store_threshold: u64,
     stores_files: StoresFiles,
+}
+
+#[derive(Clone)]
+pub struct SnapshotSize {
+    pub estimated_size: u64,
+    /// `files` is empty if not need to calibrate from TiKV.
+    pub files: Vec<FileWithSize>,
 }
 
 impl ThroughputLimiter {
@@ -70,7 +80,7 @@ impl ThroughputLimiter {
             config.max_throughput.as_mb_f64()
         );
         let limiter = <Limiter>::builder(config.max_throughput.0 as f64)
-            .refill(Duration::from_millis(1))
+            .refill(Duration::from_millis(10))
             .build();
         let stores_files = box_try!(StoresFiles::new(
             config.store_cache_ttl.0,
@@ -80,19 +90,23 @@ impl ThroughputLimiter {
         ));
         Ok(Self {
             limiter,
-            req_store_files: config.req_store_files,
+            req_store_threshold: config.req_store_threshold.0,
             stores_files,
         })
     }
 
-    pub async fn estimate_snapshot_size(
-        &self,
-        cs: &pb::ChangeSet,
-        region: &metapb::Region,
-    ) -> Result<u64> {
+    pub fn req_store_threshold(&self) -> u64 {
+        self.req_store_threshold
+    }
+
+    /// The returned value is the estimated data size of all replicas.
+    pub fn estimate_snapshot_size_locally(cs: &pb::ChangeSet) -> SnapshotSize {
         if !cs.has_restore_shard() {
             debug_assert!(false);
-            return Ok(0);
+            return SnapshotSize {
+                estimated_size: 0,
+                files: vec![],
+            };
         }
 
         let snap = cs.get_restore_shard();
@@ -101,8 +115,11 @@ impl ThroughputLimiter {
             get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
         );
         if sc_spec.must_be_ia() {
-            let data_size = Self::estimate_snapshot_data_size_for_ia(snap);
-            return Ok(data_size);
+            let estimated_size = Self::estimate_snapshot_data_size_for_ia(snap);
+            return SnapshotSize {
+                estimated_size,
+                files: vec![],
+            };
         }
 
         let mut files: Vec<FileWithSize> = vec![];
@@ -122,9 +139,20 @@ impl ThroughputLimiter {
                 .map(|blob| FileWithSize::from(blob)),
         );
 
-        if !self.req_store_files {
-            let snap_size = files.iter().map(|f| f.size).sum::<u64>();
-            return Ok(snap_size * REPLICAS_NUM);
+        let estimated_size = files.iter().map(|f| f.size).sum::<u64>() * REPLICAS_NUM;
+        SnapshotSize {
+            estimated_size,
+            files,
+        }
+    }
+
+    pub async fn calibrate_snapshot_size_from_tikv(
+        &self,
+        snapshot_size: &SnapshotSize,
+        region: &metapb::Region,
+    ) -> Result<u64> {
+        if snapshot_size.files.is_empty() {
+            return Ok(snapshot_size.estimated_size);
         }
 
         let stores = region
@@ -135,7 +163,7 @@ impl ThroughputLimiter {
 
         let nonexisted_files_on_stores = box_try!(
             self.stores_files
-                .get_sst_files_nonexisted_on_stores(files, stores)
+                .get_sst_files_nonexisted_on_stores(snapshot_size.files.clone(), stores)
                 .await
         );
         let total_size = nonexisted_files_on_stores
@@ -147,22 +175,22 @@ impl ThroughputLimiter {
     }
 
     fn estimate_snapshot_data_size_for_ia(snap: &pb::Snapshot) -> u64 {
-        let mut snap_size = 0;
+        let mut estimated_size = 0;
 
-        snap_size += snap
+        estimated_size += snap
             .get_l0_creates()
             .iter()
             .map(|l0| l0.size as u64)
             .sum::<u64>();
-        // Consider only meta size of IA tables.
-        snap_size += snap.get_table_creates().len() as u64 * AVG_TABLE_META_SIZE;
-        snap_size += snap
+        // Calculate only meta size of IA tables.
+        estimated_size += snap.get_table_creates().len() as u64 * AVG_TABLE_META_SIZE;
+        estimated_size += snap
             .get_blob_creates()
             .iter()
             .map(|blob| blob.meta_offset as u64)
             .sum::<u64>();
 
-        snap_size * REPLICAS_NUM
+        estimated_size * REPLICAS_NUM
     }
 
     pub async fn consume_snapshot_size(&self, snapshot_size: u64) {
@@ -175,7 +203,7 @@ impl ThroughputLimiter {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct FileWithSize {
+pub struct FileWithSize {
     id: u64,
     size: u64,
 }

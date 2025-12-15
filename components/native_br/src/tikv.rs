@@ -101,7 +101,7 @@ impl StoresFiles {
                     results.push((store_id, nonexisted_files));
                 }
                 Err(err) => {
-                    error!("get nonexisted sst files from store failed: {:?}", err; "store" => store_id);
+                    error!("StoreFiles: get nonexisted sst files from store failed: {:?}", err; "store" => store_id);
 
                     // Tolerate no more than 1 store (peer) failure.
                     err_count += 1;
@@ -194,7 +194,7 @@ impl StoreFiles {
                         // It should be TiKV not supporting this API.
                         // Consider as no files existed on this store.
                         warn!(
-                            "parse files_with_type response from store {} failed: {}",
+                            "StoreFiles: parse files_with_type response from store {} failed: {}",
                             self.store_id, err
                         );
                         debug_assert!(false);
@@ -211,10 +211,10 @@ impl StoreFiles {
         Ok(())
     }
 
-    // Consider all files nonexisted on error.
+    // Consider as all files nonexisted on error.
     // When refresh failed, it's likely that the store is down, and peers will be
-    // moved to other stores. In this condition, the files are likely nonexisted
-    // on the store, and we should slow down the restore speed as well.
+    // moved to other stores. In this condition, the files are considered as not
+    // existed on the store, and we should slow down the restore speed.
     async fn get_nonexisted_sst_files<F: FileWithId>(
         &self,
         mut input: Vec<F>,

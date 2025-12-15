@@ -59,7 +59,7 @@ pub enum Error {
     #[error("TiKV store disk full {0:?}")]
     StoreDiskFull(Vec<u64> /* stores id */),
     #[error(transparent)]
-    HttpNetworkerError(#[from] HttpNetworkError),
+    HttpNetworkError(#[from] HttpNetworkError),
     #[error("HTTP server return error {0}:{1}")]
     HttpServerError(http::StatusCode, String),
     #[error("HTTP error {0}:{1:?}")]
