@@ -10,7 +10,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 // A (bool, Condvar) pair used to pause/resume a worker thread.
 // the bool means pause state, the default value is false becuase
 // the thread is running by default when it's created.
