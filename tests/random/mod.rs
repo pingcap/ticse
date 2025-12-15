@@ -67,7 +67,7 @@ use tidb_query_datatype::{
 };
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt;
-use tikv_util::{box_err, codec::bytes::encode_bytes, error, info, time::Instant, warn, Either};
+use tikv_util::{box_err, codec::bytes::encode_bytes, error, info, time::Instant, warn};
 use tokio::sync::{OwnedRwLockWriteGuard, Semaphore};
 use txn_types::Key;
 
@@ -323,7 +323,7 @@ pub(crate) async fn request_major_compact_on_store(
     match send_request_to_store_with_retry(
         req,
         &store,
-        Either::Left(security_mgr.as_ref()),
+        security_mgr.as_ref(),
         REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
     )
     .await

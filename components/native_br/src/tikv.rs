@@ -9,23 +9,18 @@ use std::{
 };
 
 use collections::{HashMap, HashSet};
-use http::{Request, StatusCode};
+use http::Request;
 use hyper::Body;
 use parking_lot::Mutex;
 use pd_client::PdClient;
 use security::HttpClient;
-use tikv_util::{box_err, box_try, box_try_join, error, info, time::Instant, Either};
+use tikv_util::{box_err, box_try, box_try_join, error, time::Instant, warn, Either};
 use tokio::sync::RwLock;
 
-use crate::{
-    common::send_request_to_store_with_retry,
-    error::{Error, Result},
-};
+use crate::{common::send_request_to_store_with_retry_opt, error::Result};
 
-// TODO: change to use KV_FILES_WITH_TYPE_API when all TiKV support it.
-const KV_FILES_WITH_TYPE_API_COMPATIBLE: &str = "/kv_files_with_type";
-
-#[allow(dead_code)]
+// NOTE: request this URL before TiKV supports will actually request
+// "/kvengine/files".
 const KV_FILES_WITH_TYPE_API: &str = "/kvengine/files_with_type";
 
 /// Manage the existed files on TiKV servers.
@@ -179,10 +174,10 @@ impl StoreFiles {
         let sec_mgr = self.pd_client.get_security_mgr();
         let uri = box_try!(sec_mgr.build_uri(format!(
             "{}{}?filter=sst",
-            store.status_address, KV_FILES_WITH_TYPE_API_COMPATIBLE
+            store.status_address, KV_FILES_WITH_TYPE_API
         )));
         let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
-        let resp = send_request_to_store_with_retry(
+        let resp = send_request_to_store_with_retry_opt(
             req,
             &store,
             Either::Right(&self.http_client),
@@ -191,21 +186,21 @@ impl StoreFiles {
         .await;
         match resp {
             Ok(resp) => {
-                let mut files_with_type_resp: FilesWithTypeResponse = serde_json::from_slice(&resp)
-                    .map_err(|err| -> Error {
-                        box_err!(
+                match serde_json::from_slice::<FilesWithTypeResponse>(&resp) {
+                    Ok(mut files_with_type_resp) => {
+                        *existed_sst_files = files_with_type_resp.remove("sst").unwrap_or_default();
+                    }
+                    Err(err) => {
+                        // It should be TiKV not supporting this API.
+                        // Consider as no files existed on this store.
+                        warn!(
                             "parse files_with_type response from store {} failed: {}",
-                            self.store_id,
-                            err
-                        )
-                    })?;
-                *existed_sst_files = files_with_type_resp.remove("sst").unwrap_or_default();
-            }
-            Err(Error::HttpServerError(status, _)) if status == StatusCode::NOT_FOUND => {
-                info!("files_with_type API is not supported"; "store" => self.store_id);
-                // The interface is not supported.
-                // Consider no files existed on this store.
-                existed_sst_files.clear();
+                            self.store_id, err
+                        );
+                        debug_assert!(false);
+                        existed_sst_files.clear();
+                    }
+                }
             }
             Err(err) => return Err(box_err!(err)),
         };

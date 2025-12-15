@@ -45,7 +45,7 @@ use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{BoundRange, Key, KvPair, TimestampExt, TransactionOptions, Value};
-use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn, Either};
+use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -1936,13 +1936,8 @@ pub async fn broadcast_schema_update_to_all_stores(
                 ))
                 .unwrap();
             let req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
-            if let Err(err) = send_request_to_store_with_retry(
-                req,
-                &store,
-                Either::Left(security_mgr.as_ref()),
-                timeout,
-            )
-            .await
+            if let Err(err) =
+                send_request_to_store_with_retry(req, &store, security_mgr.as_ref(), timeout).await
             {
                 error!(
                     "broadcast schema update to store {} {} failed: {:?}",
@@ -1969,8 +1964,7 @@ pub async fn get_keyspace_stats_from_store(
         .unwrap();
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
     let resp_bytes =
-        send_request_to_store_with_retry(req, store, Either::Left(security_mgr.as_ref()), timeout)
-            .await?;
+        send_request_to_store_with_retry(req, store, security_mgr.as_ref(), timeout).await?;
     let resp: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)?;
     Ok(resp)
 }

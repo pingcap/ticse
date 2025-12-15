@@ -1252,8 +1252,9 @@ impl ServerCluster {
             let config = RateLimitConfig {
                 enable: true,
                 max_throughput: ReadableSize::mb(max_throughput),
+                req_store_files: true,
+                req_store_timeout: ReadableDuration::secs(30),
                 store_cache_ttl: ReadableDuration::secs(5),
-                store_req_timeout: ReadableDuration::secs(30),
             };
             let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime)
                 .expect("create ThroughputLimiter failed");

@@ -19,29 +19,43 @@ use crate::{
     tikv::{FileWithId, StoresFiles},
 };
 
+const REPLICAS_NUM: u64 = 3;
+
+/// The average table file of 16MB has meta size about 360KB.
+const AVG_TABLE_META_SIZE: u64 = 360 * 1024; // 360KB
+
+/// Used to estimate table file size based on meta offset.
+///
+/// 16MB / (16MB - 360KB) = 1.022
+const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RateLimitConfig {
     pub enable: bool,
     pub max_throughput: ReadableSize,
+    /// Whether to request store files to get more accurate estimation.
+    pub req_store_files: bool,
+    pub req_store_timeout: ReadableDuration,
     pub store_cache_ttl: ReadableDuration,
-    pub store_req_timeout: ReadableDuration,
 }
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            enable: true,
+            enable: false,
             max_throughput: ReadableSize::mb(500), // 500 MB/s
+            req_store_files: false,                // TODO: enable after TiKV supports it.
+            req_store_timeout: ReadableDuration::secs(15),
             store_cache_ttl: ReadableDuration::minutes(1),
-            store_req_timeout: ReadableDuration::secs(15),
         }
     }
 }
 
 pub struct ThroughputLimiter {
     limiter: Limiter,
+    req_store_files: bool,
     stores_files: StoresFiles,
 }
 
@@ -60,12 +74,13 @@ impl ThroughputLimiter {
             .build();
         let stores_files = box_try!(StoresFiles::new(
             config.store_cache_ttl.0,
-            config.store_req_timeout.0,
+            config.req_store_timeout.0,
             pd_client,
             runtime,
         ));
         Ok(Self {
             limiter,
+            req_store_files: config.req_store_files,
             stores_files,
         })
     }
@@ -107,6 +122,11 @@ impl ThroughputLimiter {
                 .map(|blob| FileWithSize::from(blob)),
         );
 
+        if !self.req_store_files {
+            let snap_size = files.iter().map(|f| f.size).sum::<u64>();
+            return Ok(snap_size * REPLICAS_NUM);
+        }
+
         let stores = region
             .get_peers()
             .iter()
@@ -127,8 +147,22 @@ impl ThroughputLimiter {
     }
 
     fn estimate_snapshot_data_size_for_ia(snap: &pb::Snapshot) -> u64 {
+        let mut snap_size = 0;
+
+        snap_size += snap
+            .get_l0_creates()
+            .iter()
+            .map(|l0| l0.size as u64)
+            .sum::<u64>();
         // Consider only meta size of IA tables.
-        snap.get_table_creates().len() as u64 * AVG_TABLE_META_SIZE
+        snap_size += snap.get_table_creates().len() as u64 * AVG_TABLE_META_SIZE;
+        snap_size += snap
+            .get_blob_creates()
+            .iter()
+            .map(|blob| blob.meta_offset as u64)
+            .sum::<u64>();
+
+        snap_size * REPLICAS_NUM
     }
 
     pub async fn consume_snapshot_size(&self, snapshot_size: u64) {
@@ -160,15 +194,6 @@ impl From<&pb::L0Create> for FileWithSize {
         }
     }
 }
-
-const AVG_TABLE_META_SIZE: u64 = 360 * 1024; // 360KB
-
-/// Used to estimate table file size based on meta offset.
-///
-/// The typical table file of 16MB has meta size about 360KB.
-///
-/// 16MB / (16MB - 360KB) = 1.022
-const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 
 impl From<&pb::TableCreate> for FileWithSize {
     fn from(table: &pb::TableCreate) -> Self {

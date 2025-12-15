@@ -119,9 +119,22 @@ pub async fn send_request_to_store(
     }
 }
 
+pub async fn send_request_to_store_with_retry<F>(
+    build_req: F,
+    store: &Store,
+    security_mgr: &SecurityManager,
+    timeout: Duration,
+) -> Result<Bytes>
+where
+    F: Fn() -> Request<Body>,
+{
+    send_request_to_store_with_retry_opt(build_req, store, Either::Left(security_mgr), timeout)
+        .await
+}
+
 /// Send request with timeout of `timeout / 2` for each retry.
 // TODO: Use `HttpClient` only. Callers should reuse the client.
-pub async fn send_request_to_store_with_retry<F>(
+pub async fn send_request_to_store_with_retry_opt<F>(
     build_req: F,
     store: &Store,
     security_mgr_or_client: Either<&SecurityManager, &HttpClient>,
@@ -341,7 +354,7 @@ async fn fetch_rfengine_wal_chunk(
     ))?;
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
     // Use distinct error type for caller to decide whether to tolerate the error.
-    send_request_to_store_with_retry(req, store, Either::Left(security_mgr), timeout)
+    send_request_to_store_with_retry(req, store, security_mgr, timeout)
         .await
         .map_err(|err| match err {
             Error::HttpServerError(status, msg) => {
