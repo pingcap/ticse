@@ -2,15 +2,12 @@
 
 use core::panic;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashSet,
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
     ops::Deref,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -24,7 +21,7 @@ use protobuf::Message;
 use tidb_query_datatype::{
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle, decode_table_id},
+        table::{decode_common_handle, decode_int_handle},
     },
     FieldTypeFlag,
 };
@@ -32,11 +29,9 @@ use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
     memory::{MemoryLimiter, MemoryLimiterGuard},
-    mpsc,
     time::Instant,
 };
-use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
-use tokio::runtime::Handle;
+use tipb::{AnnQueryInfo, ColumnInfo};
 use txn_types::Lock;
 
 use crate::{
@@ -52,7 +47,10 @@ use crate::{
             ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
-        fts_index::FtsBruteForceReader,
+        fts::{
+            validate_schema, FtsBruteForceCondReader, FtsBruteForceReader,
+            FtsDropScoreNullableReader, FtsIndexColumnarReader, FtsJoinReader,
+        },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
@@ -62,7 +60,6 @@ use crate::{
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
         Value,
     },
-    table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
     *,
 };
@@ -999,6 +996,62 @@ impl SnapAccessCore {
             vector_indexes.push(index.to_vector_index_pb());
         }
 
+        let fts_tracked_indexes = snap.mut_fts_indexes();
+        for (table_id, index_ids) in self.data.fts_levels.iter_tracked_indexes() {
+            for index_id in index_ids {
+                let mut tbl_idx_id = pb::fts::TableIndexId::new();
+                tbl_idx_id.set_table_id(*table_id);
+                tbl_idx_id.set_index_id(*index_id);
+                fts_tracked_indexes.push(tbl_idx_id);
+            }
+        }
+
+        let fts_l0_files = snap.mut_fts_l0_files();
+        for file in self.data.fts_levels.l0() {
+            count += 1;
+            let file_bound = file.data_bound();
+            if !range_bounds
+                .iter()
+                .any(|bound| bound.overlap_bound(file_bound))
+            {
+                continue;
+            }
+            overlapped_count += 1;
+            fts_l0_files.push(file.build_info());
+        }
+
+        let fts_l1_files = snap.mut_fts_l1_files();
+        for file in self.data.fts_levels.l1() {
+            count += 1;
+            let file_bound = file.data_bound();
+            if !range_bounds
+                .iter()
+                .any(|bound| bound.overlap_bound(file_bound))
+            {
+                continue;
+            }
+            overlapped_count += 1;
+            fts_l1_files.push(file.build_info());
+        }
+
+        let fts_l2_files = snap.mut_fts_l2_files();
+        for files in self.data.fts_levels.l2().values() {
+            for file in files {
+                count += 1;
+                let file_bound = file.data_bound();
+                if !range_bounds
+                    .iter()
+                    .any(|bound| bound.overlap_bound(file_bound))
+                {
+                    continue;
+                }
+                overlapped_count += 1;
+                fts_l2_files.push(file.build_info());
+            }
+        }
+        snap.set_fts_pending_l0_ids(self.data.fts_levels.pending_columnar_l0_ids().to_vec());
+        snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version.into_inner());
+
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
             self.get_tag(),
@@ -1450,6 +1503,7 @@ impl SnapAccessCore {
             table_schema.pk_col_ids.clone(),
             table_schema.max_col_id,
             table_schema.vector_indexes.clone(),
+            table_schema.fulltext_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             None,
         );
@@ -1592,70 +1646,6 @@ impl SnapAccessCore {
         Ok(Some(mvcc_reader))
     }
 
-    /// `new_fts_columnar_mvcc_reader` will try to construct a reader in
-    /// columnar mode. If `None` is returned, normal tikv row reading will
-    /// be used.
-    /// In `FtsBruteForceReader`, the matching fts_col may be filtered to return
-    /// only the matching rows.
-    pub fn new_fts_columnar_mvcc_reader(
-        &self,
-        table_id: i64,
-        columns: &[ColumnInfo],
-        scan_ctx: Option<&TableScanCtx>,
-        read_ts: u64,
-        fts_query: Arc<FtsQueryInfo>,
-    ) -> Result<Option<FtsBruteForceReader>> {
-        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            return Ok(None);
-        };
-
-        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
-
-        // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
-        // FtsQueryTypeWithScore, we need to read the fts_col column to
-        // perform fts matching or calculate scores. Therefore, we need to
-        // insert fts_col at the end of the schema if fts_col does not exist.
-        let schema_to_read = FtsBruteForceReader::generate_inner_schema(&schema, &fts_query)?;
-
-        let mut readers = self.collect_column_row_readers(&schema_to_read);
-
-        for columnar_level in &self.data.col_levels.levels {
-            if columnar_level.level == 2 {
-                let concat_reader = ColumnarConcatReader::new(
-                    &columnar_level.files,
-                    schema_to_read.clone(),
-                    filter_op.clone(),
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(concat_reader));
-            } else {
-                for col_file in &columnar_level.files {
-                    if !col_file.has_table(schema_to_read.table_id) {
-                        continue;
-                    }
-                    let col_reader = ColumnarTableReader::new(
-                        col_file,
-                        schema_to_read.clone(),
-                        filter_op.clone(),
-                        self.encryption_key.clone(),
-                    );
-                    readers.push(Box::new(col_reader));
-                }
-            }
-        }
-
-        let merged_reader: Box<dyn ColumnarReader> =
-            Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
-
-        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema_to_read, read_ts);
-        let fts_mvcc_reader = FtsBruteForceReader::new(
-            Box::new(inner_mvcc_reader),
-            schema.clone(),
-            fts_query.clone(),
-        )?;
-        Ok(Some(fts_mvcc_reader))
-    }
-
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
 
@@ -1692,6 +1682,189 @@ impl SnapAccessCore {
             }
         }
         readers
+    }
+
+    /// Construct a FTS reader for fallback purpose: It will always fulfill the
+    /// FTS query request but the performance is not optimal. This function
+    /// is used when:
+    /// - Columnar storage is disabled.
+    /// - No FTS index is found for the given query.
+    ///
+    /// IMPORTANT: schema and query must be first validated before calling this
+    /// function.
+    fn new_fts_reader_fallback(
+        &self,
+        query: &clara_fts::Query,
+        schema: Schema,
+        read_ts: u64,
+    ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
+        let schema_row = FtsBruteForceReader::build_inner_schema(&schema, query)?;
+        let mut r_row = self.collect_column_row_readers(&schema_row);
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                let concat_reader = ColumnarConcatReader::new(
+                    &columnar_level.files,
+                    schema_row.clone(),
+                    None,
+                    self.encryption_key.clone(),
+                );
+                r_row.push(Box::new(concat_reader));
+            } else {
+                for col_file in &columnar_level.files {
+                    if !col_file.has_table(schema_row.table_id) {
+                        continue;
+                    }
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema_row.clone(),
+                        None,
+                        self.encryption_key.clone(),
+                    );
+                    r_row.push(Box::new(col_reader));
+                }
+            }
+        }
+        let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
+        let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
+        Ok(FtsBruteForceReader::new(r_mvcc, &schema, query)?)
+    }
+
+    fn new_fts_reader_inner(
+        &self,
+        table_id: i64,
+        query: clara_fts::Query,
+        output_schema: Schema,
+        read_ts: u64,
+        // Optional handle bounds for pruning FTS index search.
+        //
+        // NOTE: int handles are encoded in TiDB row-key format (memcomparable i64,
+        // i.e. `IntPk::encode`), NOT the columnar in-block format (i64 little-endian).
+        // Common handles are raw bytes.
+        start_handle: Option<Bytes>,
+        end_handle: Option<Bytes>,
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
+        if !self.read_columnar {
+            return Ok(None);
+        }
+        if !self
+            .data
+            .fts_levels
+            .has_tracked_index(table_id, query.info().get_index_id())
+        {
+            return Ok(None);
+        }
+        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.into()))?;
+
+        // FTS reader chain overview (handles are int/common depending on schema):
+        //
+        //   A) Indexed hits (Text=NULL, Score=from index)
+        //      FtsIndexReader -> FtsIndexColumnarReader
+        //
+        //   B) Unindexed data (Text=from data, Score=NULL)
+        //      memtables + unconverted row L0s + untracked columnar L0s
+        //
+        //   (A + B) -> ColumnarMergeReader
+        //      -> ColumnarMvccReader
+        //      -> FtsBruteForceCondReader  (fill Score for rows with Score=NULL)
+        //      -> FtsDropScoreNullableReader     (Score becomes NOT NULL)
+        //      -> FtsJoinReader            (fill missing/NULL columns from row iter)
+        //
+        // Reader schema flow:
+        //   inner: (NullableText, NullableScore)
+        //   join output: `output_schema`
+        //
+        // Note: FTS index only covers columnar L0s up to `fts_levels.l0_snap_version`,
+        // except `fts_levels.pending_l0_ids` which are explicitly not covered.
+        //
+        // (NullableText, NullableScore)
+        let read_row_schema = FtsBruteForceCondReader::build_inner_schema(&output_schema, &query);
+        // Readers for unindexed data (memtable, unconverted L0s, and untracked columnar
+        // L0s).
+        let mut readers = self.collect_column_row_readers(&read_row_schema);
+        for col_file in &self.data.col_levels.levels[0].files {
+            if !col_file.has_table(read_row_schema.table_id) {
+                continue;
+            }
+            let snap_version = col_file.get_snap_version().unwrap_or_default();
+            if self
+                .data
+                .fts_levels
+                .is_columnar_l0_tracked(col_file.id(), snap_version)
+            {
+                continue;
+            }
+            readers.push(Box::new(ColumnarTableReader::new(
+                col_file,
+                read_row_schema.clone(),
+                None,
+                self.encryption_key.clone(),
+            )));
+        }
+        // Reader for indexed hits.
+        let index_reader = FtsIndexColumnarReader::new(
+            read_row_schema.clone(),
+            query.clone(),
+            table_id,
+            read_ts,
+            Arc::clone(&self.data.fts_levels),
+            start_handle,
+            end_handle,
+        )?;
+        readers.push(Box::new(index_reader));
+
+        // Merge + MVCC filtering.
+        let merged = ColumnarMergeReader::new(read_row_schema.clone(), readers);
+        let mvcc = ColumnarMvccReader::new(Box::new(merged), &read_row_schema, read_ts);
+
+        // Do a conditional brute force after MVCC, drop nullable score, then join to
+        // output schema.
+        let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
+        let drop_score_null = FtsDropScoreNullableReader::new(cond)?;
+
+        let row_iter = self.new_table_iterator(WRITE_CF, false, false, None);
+        let join = FtsJoinReader::new(
+            drop_score_null,
+            vec![row_iter],
+            output_schema,
+            self.data.blob_tbl_map.clone(),
+            self.encryption_key.clone(),
+        )?;
+
+        Ok(Some(Box::new(join)))
+    }
+
+    pub fn new_fts_reader(
+        &self,
+        table_id: i64,
+        query: clara_fts::Query,
+        schema: Schema,
+        read_ts: u64,
+        // Optional handle bounds for pruning FTS index search.
+        //
+        // NOTE: int handles are encoded in TiDB row-key format (memcomparable i64,
+        // i.e. `IntPk::encode`), NOT the columnar in-block format (i64 little-endian).
+        // Common handles are raw bytes.
+        start_handle: Option<Bytes>,
+        end_handle: Option<Bytes>,
+    ) -> Result<Box<dyn ColumnarFilterReader>> {
+        if let Some(fts_reader) = self.new_fts_reader_inner(
+            table_id,
+            query.clone(),
+            schema.clone(),
+            read_ts,
+            start_handle,
+            end_handle,
+        )? {
+            Ok(fts_reader)
+        } else {
+            warn!(
+                "{} fallback to brute-force FTS reader for table_id {}",
+                self.tag, table_id
+            );
+            Ok(Box::new(
+                self.new_fts_reader_fallback(&query, schema, read_ts)?,
+            ))
+        }
     }
 
     pub fn new_vector_index_reader(
@@ -1883,79 +2056,6 @@ impl SnapAccessCore {
 
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
         self.data.columnar_table_ids.clone()
-    }
-
-    // Filter the columnar table ids that are not empty.
-    // `table_ids` is the list of table ids to filter.
-    // Returns the list of columnar table ids that are not empty. If the table_id is
-    // not in the snapshot, it will be filtered out.
-    // NOTE: The caller should guarantee that table_ids is sorted.
-    pub fn filter_columnar_table_ids_not_empty(&self, table_ids: &[i64]) -> HashSet<i64> {
-        if table_ids.is_empty() {
-            return HashSet::new();
-        }
-        let columnar_table_ids = self
-            .data
-            .columnar_table_ids
-            .iter()
-            .cloned()
-            .collect::<HashSet<_>>();
-        let mut filtered_table_ids = HashSet::new();
-        let mut iter = self.new_memtable_unconverted_l0_iterator();
-        let mut delta_data_table_id = table_ids[0];
-        for &table_id in table_ids {
-            if !columnar_table_ids.contains(&table_id) {
-                continue;
-            }
-
-            // Optimize the seek if there are lots of tables are empty.
-            if table_id >= delta_data_table_id {
-                // Check data exists in the snapshot delta data.
-                let table_key_prefix = encode_table_prefix_key(table_id);
-                iter.seek(table_key_prefix.as_ref());
-                if iter.valid() {
-                    let key = iter.key();
-                    delta_data_table_id = decode_table_id(key.deref()).unwrap_or(i64::MAX);
-                    if key.starts_with(table_key_prefix.as_ref().deref()) {
-                        filtered_table_ids.insert(table_id);
-                        continue;
-                    }
-                } else {
-                    delta_data_table_id = i64::MAX;
-                }
-            }
-
-            // Check data exists in the snapshots columnar files.
-            if self.columnar_files_contains_table(table_id) {
-                filtered_table_ids.insert(table_id);
-            }
-        }
-        filtered_table_ids
-    }
-
-    fn new_memtable_unconverted_l0_iterator(&self) -> Box<dyn table::Iterator> {
-        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
-        for mem_tbl in &self.data.mem_tbls {
-            iters.push(mem_tbl.get_cf(WRITE_CF).new_iterator(false));
-        }
-        for l0 in &self.data.col_levels.unconverted_l0s {
-            let Some(l0_write_cf) = l0.get_cf(WRITE_CF) else {
-                continue;
-            };
-            iters.push(l0_write_cf.new_iterator(false, false));
-        }
-        table::new_merge_iterator(iters, false)
-    }
-
-    fn columnar_files_contains_table(&self, table_id: i64) -> bool {
-        for columnar_level in &self.data.col_levels.levels {
-            for file in &columnar_level.files {
-                if file.has_table(table_id) {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     // validate_cached_value validate the cached value for the given inner_key and
@@ -2228,28 +2328,22 @@ pub struct TableCtx {
     pub ranges: Vec<tipb::KeyRange>,
 }
 
-/// CloudColumnarReaders coordinates reading columnar data from multiple tables,
-/// dispatching per-table work onto worker threads to leverage CPU parallelism.
+/// CloudColumnarReaders is used to read columnar data from multiple tables
+/// sequentially in one shard.
+/// NOTE: This is used in columnar read node.
 pub struct CloudColumnarReaders {
-    runtime: Handle,
     snap_access: SnapAccess,
+    reader: Option<CloudColumnarReader>,
     tables: Vec<TableCtx>,
-    columns: Arc<Vec<ColumnInfo>>,
+    columns: Vec<ColumnInfo>,
     scan_ctx: TableScanCtx,
     ann_query_info: Arc<tipb::AnnQueryInfo>,
     ia_ctx: IaCtx,
     start_ts: u64,
-    concurrency: usize,
-    reader: Option<CloudColumnarReader>,
-    result_rx: Option<mpsc::Receiver<ReadResult>>,
-    current_block: Option<BlockResult>,
-    read_limit: Option<usize>,
-    finished: bool,
 }
 
 impl CloudColumnarReaders {
     pub fn new(
-        runtime: Handle,
         snap_access: SnapAccess,
         tables: Vec<TableCtx>,
         columns: Vec<ColumnInfo>,
@@ -2257,299 +2351,21 @@ impl CloudColumnarReaders {
         ann_query_info: tipb::AnnQueryInfo,
         ia_ctx: IaCtx,
         start_ts: u64,
-        concurrency: usize,
     ) -> Self {
-        let mut table_ids = tables
-            .iter()
-            .map(|table| table.table_id)
-            .collect::<Vec<_>>();
-        table_ids.sort_unstable();
-        let filtered_table_ids = snap_access.filter_columnar_table_ids_not_empty(&table_ids);
-        let tables = tables
-            .into_iter()
-            .filter(|table| filtered_table_ids.contains(&table.table_id))
-            .collect::<Vec<_>>();
-        let concurrency = if tables.len() > 1 && concurrency > 1 {
-            concurrency
-        } else {
-            0
-        };
         Self {
-            runtime,
             snap_access,
+            reader: None,
             tables,
-            columns: Arc::new(columns),
+            columns,
             scan_ctx,
             ann_query_info: Arc::new(ann_query_info),
             ia_ctx,
             start_ts,
-            concurrency,
-            reader: None,
-            result_rx: None,
-            current_block: None,
-            read_limit: None,
-            finished: false,
         }
-    }
-
-    fn need_concurrency(&self) -> bool {
-        self.concurrency > 0
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
-        // If there is only one table, we use sequential read.
-        if !self.need_concurrency() {
-            return self.sequential_read_block(read_limit);
-        }
-
-        if self.finished {
-            self.current_block = None;
-            return Ok(0);
-        }
-        if read_limit == 0 {
-            self.finished = true;
-            self.current_block = None;
-            return Ok(0);
-        }
-        if self.result_rx.is_none() {
-            self.start_workers(read_limit)?;
-        }
-        if let Some(expected) = self.read_limit {
-            debug_assert_eq!(expected, read_limit);
-        }
-        let Some(rx) = self.result_rx.as_ref() else {
-            return Ok(0);
-        };
-        match rx.recv() {
-            Ok(ReadResult::Block(block)) => {
-                let read_count = block.read_count;
-                self.current_block = Some(block);
-                Ok(read_count)
-            }
-            Ok(ReadResult::Finished) => {
-                self.finished = true;
-                self.current_block = None;
-                Ok(0)
-            }
-            Ok(ReadResult::Error(err)) => {
-                self.finished = true;
-                self.current_block = None;
-                Err(err)
-            }
-            Err(_) => {
-                self.finished = true;
-                self.current_block = None;
-                Ok(0)
-            }
-        }
-    }
-
-    pub fn ffi_read_handle(&mut self) -> Vec<u8> {
-        if !self.need_concurrency() {
-            if let Some(reader) = self.reader.as_mut() {
-                return reader.ffi_read_handle();
-            }
-            return vec![];
-        }
-        self.current_block
-            .as_mut()
-            .map(|block| std::mem::take(&mut block.handle_data))
-            .unwrap_or_default()
-    }
-
-    pub fn ffi_read_version(&mut self) -> Vec<u8> {
-        if !self.need_concurrency() {
-            if let Some(reader) = self.reader.as_mut() {
-                return reader.ffi_read_version();
-            }
-            return vec![];
-        }
-        self.current_block
-            .as_mut()
-            .map(|block| std::mem::take(&mut block.version_data))
-            .unwrap_or_default()
-    }
-
-    pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
-        if !self.need_concurrency() {
-            if let Some(reader) = self.reader.as_mut() {
-                return reader.ffi_read_column(col_id);
-            }
-            return vec![];
-        }
-        self.current_block
-            .as_mut()
-            .map(|block| block.take_column_data(col_id))
-            .unwrap_or_default()
-    }
-
-    pub fn ffi_physical_table_id(&self) -> i64 {
-        if !self.need_concurrency() {
-            return self
-                .reader
-                .as_ref()
-                .map(|reader| reader.physical_table_id())
-                .unwrap_or(-1);
-        }
-        self.current_block
-            .as_ref()
-            .map(|block| block.table_id)
-            .unwrap_or(-1)
-    }
-
-    fn start_workers(&mut self, read_limit: usize) -> Result<()> {
-        debug_assert!(self.concurrency > 0);
-
-        let (tx, rx) = mpsc::bounded(self.concurrency * 2);
-        self.read_limit = Some(read_limit);
-
-        let tables = std::mem::take(&mut self.tables);
-        if tables.is_empty() {
-            self.finished = true;
-            self.result_rx = Some(rx);
-            let _ = tx.send(ReadResult::Finished);
-            return Ok(());
-        }
-
-        let table_count = tables.len();
-        let queue = Arc::new(Mutex::new(VecDeque::from(tables)));
-        let worker_count = std::cmp::min(self.concurrency, table_count);
-        let active_workers = Arc::new(AtomicUsize::new(worker_count));
-        let ann_query_info = Arc::clone(&self.ann_query_info);
-        let columns = Arc::clone(&self.columns);
-        let start_ts = self.start_ts;
-
-        for _ in 0..worker_count {
-            let tx_clone = tx.clone();
-            let queue_clone = Arc::clone(&queue);
-            let ann_query = Arc::clone(&ann_query_info);
-            let columns = Arc::clone(&columns);
-            let snap_access = self.snap_access.clone();
-            let ia_ctx = self.ia_ctx.clone();
-            let scan_ctx = self.scan_ctx.clone();
-            let active_workers = Arc::clone(&active_workers);
-
-            self.runtime.spawn_blocking(move || {
-                let send_finished = Self::worker_loop(
-                    &queue_clone,
-                    &tx_clone,
-                    &snap_access,
-                    &ia_ctx,
-                    &columns,
-                    &scan_ctx,
-                    &ann_query,
-                    start_ts,
-                    read_limit,
-                );
-
-                let prev = active_workers.fetch_sub(1, Ordering::AcqRel);
-                if send_finished && prev == 1 {
-                    let _ = tx_clone.send(ReadResult::Finished);
-                }
-            });
-        }
-        drop(tx);
-        self.result_rx = Some(rx);
-        Ok(())
-    }
-
-    fn worker_loop(
-        queue: &Arc<Mutex<VecDeque<TableCtx>>>,
-        tx: &mpsc::Sender<ReadResult>,
-        snap_access: &SnapAccess,
-        ia_ctx: &IaCtx,
-        columns: &Arc<Vec<ColumnInfo>>,
-        scan_ctx: &TableScanCtx,
-        ann_query: &Arc<tipb::AnnQueryInfo>,
-        start_ts: u64,
-        read_limit: usize,
-    ) -> bool {
-        while let Some(table_ctx) = Self::pop_table(queue) {
-            if !Self::process_table(
-                table_ctx,
-                read_limit,
-                tx,
-                snap_access,
-                ia_ctx,
-                columns,
-                scan_ctx,
-                ann_query,
-                start_ts,
-            ) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn pop_table(queue: &Arc<Mutex<VecDeque<TableCtx>>>) -> Option<TableCtx> {
-        let mut guard = queue.lock().unwrap();
-        guard.pop_front()
-    }
-
-    fn process_table(
-        table_ctx: TableCtx,
-        read_limit: usize,
-        tx: &mpsc::Sender<ReadResult>,
-        snap_access: &SnapAccess,
-        ia_ctx: &IaCtx,
-        columns: &Arc<Vec<ColumnInfo>>,
-        scan_ctx: &TableScanCtx,
-        ann_query: &Arc<tipb::AnnQueryInfo>,
-        start_ts: u64,
-    ) -> bool {
-        let mut reader = match CloudColumnarReader::new(
-            snap_access.clone(),
-            ia_ctx.clone(),
-            table_ctx.table_id,
-            table_ctx.ranges.clone(),
-            columns,
-            scan_ctx,
-            Arc::clone(ann_query),
-            start_ts,
-        ) {
-            Ok(reader) => reader,
-            Err(err) => {
-                let err = crate::Error::from(crate::table::Error::Other(err.to_string()));
-                let _ = tx.send(ReadResult::Error(err));
-                return false;
-            }
-        };
-
-        Self::stream_table_blocks(&mut reader, read_limit, tx)
-    }
-
-    fn stream_table_blocks(
-        reader: &mut CloudColumnarReader,
-        read_limit: usize,
-        tx: &mpsc::Sender<ReadResult>,
-    ) -> bool {
-        loop {
-            match reader.ffi_read_block(read_limit) {
-                Ok(0) => return true,
-                Ok(read_count) => {
-                    let block = BlockResult::new(read_count, reader);
-                    if tx.send(ReadResult::Block(block)).is_err() {
-                        return false;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(ReadResult::Error(e));
-                    return false;
-                }
-            }
-        }
-    }
-
-    fn sequential_read_block(&mut self, read_limit: usize) -> Result<usize> {
-        if read_limit == 0 {
-            return Ok(0);
-        }
-
         if self.reader.is_none() {
-            if self.tables.is_empty() {
-                return Ok(0);
-            }
             let table_ctx = self.tables.remove(0);
             self.reader = Some(
                 CloudColumnarReader::new(
@@ -2565,7 +2381,6 @@ impl CloudColumnarReaders {
                 .map_err(|e| crate::table::Error::Other(e.to_string()))?,
             );
         }
-
         loop {
             let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
             if read_count == 0 {
@@ -2581,7 +2396,7 @@ impl CloudColumnarReaders {
                         table_ctx.ranges.clone(),
                         &self.columns,
                         &self.scan_ctx,
-                        Arc::clone(&self.ann_query_info),
+                        self.ann_query_info.clone(),
                         self.start_ts,
                     )
                     .map_err(|e| crate::table::Error::Other(e.to_string()))?,
@@ -2591,69 +2406,34 @@ impl CloudColumnarReaders {
             return Ok(read_count);
         }
     }
-}
 
-struct BlockResult {
-    table_id: i64,
-    read_count: usize,
-    schema: Schema,
-    handle_column_id: i64,
-    version_column_id: i64,
-    handle_data: Vec<u8>,
-    version_data: Vec<u8>,
-    columns: HashMap<i64, Vec<u8>>,
-}
-
-impl BlockResult {
-    fn new(read_count: usize, reader: &mut CloudColumnarReader) -> Self {
-        let schema = reader.schema.clone();
-        let handle_data = reader.ffi_read_handle();
-        let version_data = reader.ffi_read_version();
-        let mut columns = HashMap::with_capacity(schema.columns.len());
-        for col_info in &schema.columns {
-            let col_id = col_info.get_column_id();
-            if col_info.get_pk_handle() {
-                continue;
-            }
-            columns.insert(col_id, reader.ffi_read_column(col_id));
+    pub fn ffi_read_handle(&mut self) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_handle();
         }
-        let handle_column_id = schema.handle_column.get_column_id();
-        let version_column_id = schema.version_column.get_column_id();
-        let table_id = schema.table_id;
-        Self {
-            table_id,
-            read_count,
-            schema,
-            handle_column_id,
-            version_column_id,
-            handle_data,
-            version_data,
-            columns,
-        }
+        vec![]
     }
 
-    // Take the column data and remove it from the block result to avoid cloning.
-    // NOTE: This method can only be called once for each column.
-    fn take_column_data(&mut self, col_id: i64) -> Vec<u8> {
-        if col_id == self.handle_column_id {
-            return std::mem::take(&mut self.handle_data);
+    pub fn ffi_read_version(&mut self) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_version();
         }
-        if col_id == self.version_column_id {
-            return std::mem::take(&mut self.version_data);
-        }
-        if let Some(col_info) = self.schema.find_column_by_id(col_id) {
-            if col_info.get_pk_handle() {
-                return std::mem::take(&mut self.handle_data);
-            }
-        }
-        self.columns.remove(&col_id).unwrap_or_default()
+        vec![]
     }
-}
 
-enum ReadResult {
-    Block(BlockResult),
-    Error(crate::Error),
-    Finished,
+    pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.ffi_read_column(col_id);
+        }
+        vec![]
+    }
+
+    pub fn ffi_physical_table_id(&self) -> i64 {
+        self.reader
+            .as_ref()
+            .map(|reader| reader.physical_table_id())
+            .unwrap_or(-1)
+    }
 }
 
 pub struct CloudColumnarReader {
@@ -2747,6 +2527,7 @@ impl CloudColumnarReader {
             table_schema.pk_col_ids.clone(),
             table_schema.max_col_id,
             table_schema.vector_indexes.clone(),
+            table_schema.fulltext_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             table_schema.partitions.clone(),
         );
@@ -2855,7 +2636,8 @@ impl CloudColumnarReader {
     pub fn ffi_read_handle(&mut self) -> Vec<u8> {
         let start = Instant::now_coarse();
         let mut data = vec![];
-        let col_info = &self.schema.handle_column;
+        let col_id = self.block.get_handle_buf().col_id();
+        let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
         self.block.get_handle_buf().serialize_for_tiflash(
             &mut data,
             col_info.get_tp(),
@@ -2869,7 +2651,8 @@ impl CloudColumnarReader {
     pub fn ffi_read_version(&mut self) -> Vec<u8> {
         let start = Instant::now_coarse();
         let mut data = vec![];
-        let col_info = &self.schema.version_column;
+        let col_id = self.block.get_version_buf().col_id();
+        let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
         self.block.get_version_buf().serialize_for_tiflash(
             &mut data,
             col_info.get_tp(),
@@ -3015,6 +2798,7 @@ mod tests {
             self,
             columnar::ColumnarMetaCache,
             file::InMemFile,
+            fts::FtsCache,
             memtable::CfTable,
             sstable::{test_util::build_test_table_with_kvs, BlockCache},
             InnerKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT,
@@ -3245,6 +3029,7 @@ mod tests {
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
                 columnar_file_cache: None,
+                fts_cache: FtsCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,

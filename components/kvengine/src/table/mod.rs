@@ -3,7 +3,7 @@
 pub mod blobtable;
 pub mod columnar;
 pub mod file;
-pub mod fts_index;
+pub mod fts;
 pub mod memtable;
 pub mod merge_iterator;
 pub mod schema_file;

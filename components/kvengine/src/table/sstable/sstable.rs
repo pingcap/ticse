@@ -609,7 +609,7 @@ impl SsTableCore {
             .get(|| {
                 let filter_data = self.read_filter_data_from_file()?;
                 let filter = self.decode_filter(&filter_data)?;
-                Ok(filter)
+                Ok::<_, Error>(filter)
             })
             .expect("load filter")
     }
@@ -1136,7 +1136,8 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
     dir.join(id_to_filename(id))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
 pub(crate) mod test_util {
     use std::sync::{atomic::Ordering, Arc};
 

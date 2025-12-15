@@ -13,7 +13,9 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
-use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
+use kvenginepb::{
+    fts::TableIndexId, get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex,
+};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
 use slog_global::*;
@@ -61,6 +63,20 @@ pub struct ShardMeta {
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
+
+    // The followings are FTS related fields ============
+    pub fts_l0_snap_version: SnapVersion,
+    /// Currently tracked FTS indexes. We use this list to determine whether
+    /// it is incremental update or index add.
+    pub fts_indexes: HashSet<(i64 /* table_id */, i64 /* index_id */)>,
+    /// FTS Level 0 files (order is not guaranteed).
+    pub fts_l0_files: Vec<kvenginepb::FtsPackedFileInfo>,
+    /// FTS Level 1 packed partitions (order is not guaranteed).
+    pub fts_l1_files: Vec<kvenginepb::FtsPackedFileInfo>,
+    /// FTS Level 2 dedicated partitions grouped by logical partition.
+    pub fts_l2_files: Vec<kvenginepb::FtsDedFileInfo>,
+    /// Columnar L0 ids that still need incremental FTS processing after merge.
+    pub fts_pending_l0_ids: Vec<u64>,
 
     /// The following are memory-based field(s).
     ///
@@ -160,6 +176,21 @@ impl ShardMeta {
                 );
             }
         }
+        for tbl_idx_id in snap.get_fts_indexes() {
+            meta.fts_indexes
+                .insert((tbl_idx_id.table_id, tbl_idx_id.index_id));
+        }
+        for fts_l0_file in snap.get_fts_l0_files() {
+            meta.fts_l0_files.push(fts_l0_file.clone());
+        }
+        for fts_l1_file in snap.get_fts_l1_files() {
+            meta.fts_l1_files.push(fts_l1_file.clone());
+        }
+        for fts_l2_file in snap.get_fts_l2_files() {
+            meta.fts_l2_files.push(fts_l2_file.clone());
+        }
+        meta.fts_pending_l0_ids = snap.get_fts_pending_l0_ids().to_vec();
+        meta.fts_l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         meta
     }
 
@@ -378,6 +409,10 @@ impl ShardMeta {
         }
         if cs.has_update_vector_index() {
             self.apply_update_vector_index(cs.get_update_vector_index());
+            return;
+        }
+        if cs.has_fts_update() {
+            self.apply_fts_update(cs.get_fts_update());
             return;
         }
         if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
@@ -603,9 +638,46 @@ impl ShardMeta {
                 return true;
             }
         }
+        if cs.has_fts_update() {
+            let update = cs.get_fts_update();
+            if self.is_duplicated_fts_update(update) {
+                info!(
+                    "{} skip duplicated fts update {:?}, fts_l0_snap_version: {:?}",
+                    self.tag(),
+                    update,
+                    self.fts_l0_snap_version
+                );
+                return true;
+            }
+        }
         if cs.get_property_key() == STORAGE_CLASS_KEY {
             let sc_spec = StorageClassSpec::unmarshal(Some(&cs.property_value));
             return self.get_storage_class_spec() == sc_spec;
+        }
+
+        false
+    }
+
+    fn is_duplicated_fts_update(&self, update: &pb::FtsUpdate) -> bool {
+        if update.get_set_snap_version() > 0
+            && update.get_set_snap_version() <= self.fts_l0_snap_version.into_inner()
+        {
+            return true;
+        }
+        if update
+            .get_l0_remove_files()
+            .iter()
+            .any(|id| !self.fts_l0_files.iter().any(|file| file.get_id() == *id))
+            || update
+                .get_l1_remove_files()
+                .iter()
+                .any(|id| !self.fts_l1_files.iter().any(|file| file.get_id() == *id))
+            || update
+                .get_l2_remove_files()
+                .iter()
+                .any(|id| !self.fts_l2_files.iter().any(|file| file.get_id() == *id))
+        {
+            return true;
         }
         false
     }
@@ -827,6 +899,9 @@ impl ShardMeta {
         assert!(cs.has_destroy_range());
         self.apply_table_change(cs.get_destroy_range());
         self.apply_table_change_to_unconverted_l0s(cs.get_destroy_range());
+        if cs.has_fts_update() {
+            self.apply_fts_update(cs.get_fts_update());
+        }
         // ChangeSet of DestroyRange contains the corresponding delete-prefixes which
         // should be cleaned up.
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
@@ -849,6 +924,9 @@ impl ShardMeta {
         // During keyspace restoration, truncate_ts will be triggered. We also need
         // manipulate the unconverted_l0s.
         self.apply_table_change_to_unconverted_l0s(cs.get_truncate_ts());
+        if cs.has_fts_update() {
+            self.apply_fts_update(cs.get_fts_update());
+        }
     }
 
     fn apply_trim_over_bound(&mut self, cs: &pb::ChangeSet) {
@@ -856,6 +934,9 @@ impl ShardMeta {
         assert!(cs.has_trim_over_bound());
         self.apply_table_change(cs.get_trim_over_bound());
         self.apply_table_change_to_unconverted_l0s(cs.get_trim_over_bound());
+        if cs.has_fts_update() {
+            self.apply_fts_update(cs.get_fts_update());
+        }
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
@@ -1028,8 +1109,79 @@ impl ShardMeta {
                     new_shard.vector_indexes.push(new_vec_idx);
                 }
             }
+            Self::apply_fts_split_to_new_shard(new_shard, old);
         }
         new_shards
+    }
+
+    fn apply_fts_split_to_new_shard(new_shard: &mut ShardMeta, old_shard: &ShardMeta) {
+        if new_shard.columnar_table_ids.is_empty() {
+            return;
+        }
+        new_shard.fts_l0_snap_version = old_shard.fts_l0_snap_version;
+        for &(table_id, index_id) in &old_shard.fts_indexes {
+            if new_shard.columnar_table_ids.contains(&table_id) {
+                new_shard.fts_indexes.insert((table_id, index_id));
+            }
+        }
+        let new_shard_bound = new_shard.range.data_bound();
+        new_shard.fts_l0_files.extend(
+            old_shard
+                .fts_l0_files
+                .iter()
+                .filter(|file| {
+                    let file_bound = DataBound::new(
+                        InnerKey::from_inner_buf(&file.smallest),
+                        InnerKey::from_inner_buf(&file.biggest),
+                        true,
+                    );
+                    new_shard_bound.overlap_bound(file_bound)
+                })
+                .cloned(),
+        );
+        new_shard.fts_l1_files.extend(
+            old_shard
+                .fts_l1_files
+                .iter()
+                .filter(|file| {
+                    let file_bound = DataBound::new(
+                        InnerKey::from_inner_buf(&file.smallest),
+                        InnerKey::from_inner_buf(&file.biggest),
+                        true,
+                    );
+                    new_shard_bound.overlap_bound(file_bound)
+                })
+                .cloned(),
+        );
+        new_shard.fts_l2_files.extend(
+            old_shard
+                .fts_l2_files
+                .iter()
+                .filter(|file| {
+                    let file_bound = DataBound::new(
+                        InnerKey::from_inner_buf(&file.smallest),
+                        InnerKey::from_inner_buf(&file.biggest),
+                        true,
+                    );
+                    new_shard_bound.overlap_bound(file_bound)
+                })
+                .cloned(),
+        );
+        let pending_l0_ids: Vec<u64> = old_shard
+            .fts_pending_l0_ids
+            .iter()
+            .filter(|id| {
+                old_shard
+                    .files
+                    .get(id)
+                    .map(|fm| new_shard.data_bound().overlap_bound(fm.data_bound()))
+                    .unwrap_or(false)
+            })
+            .copied()
+            .collect();
+        new_shard.fts_pending_l0_ids.extend(pending_l0_ids);
+        new_shard.fts_pending_l0_ids.sort_unstable();
+        new_shard.fts_pending_l0_ids.dedup();
     }
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
@@ -1064,6 +1216,7 @@ impl ShardMeta {
             self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
             self.vector_indexes.clear();
+            self.clear_fts();
             self.schema.clear(self.schema.restore_ver());
         } else {
             self.columnar_table_ids
@@ -1072,7 +1225,7 @@ impl ShardMeta {
             self.columnar_table_ids.dedup();
             self.columnar_table_ids
                 .retain(|id| !comp.get_columnar_table_ids_to_clear().contains(id));
-            let columnar_table_ids = self.columnar_table_ids.as_slice();
+            let columnar_table_ids = self.columnar_table_ids.clone();
             self.vector_indexes
                 .retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
             // If columnar_table_ids is empty, this must be a major compaction to clear the
@@ -1080,6 +1233,8 @@ impl ShardMeta {
             if columnar_table_ids.is_empty() {
                 self.unconverted_l0s.clear();
             }
+
+            self.retain_fts(&columnar_table_ids);
         }
         if comp.get_is_manual_major_compaction() {
             self.del_property(MANUAL_MAJOR_COMPACTION);
@@ -1108,6 +1263,56 @@ impl ShardMeta {
             vec_idx.mut_files().push(file.clone());
         }
         self.vector_indexes.push(vec_idx)
+    }
+
+    /// Applies a combined FTS update to the current ShardMeta.
+    pub fn apply_fts_update(&mut self, update: &pb::FtsUpdate) {
+        if update.get_clear_all() {
+            self.fts_indexes.clear();
+            self.fts_l0_files.clear();
+            self.fts_l1_files.clear();
+            self.fts_l2_files.clear();
+            self.fts_l0_snap_version = SnapVersion::zero();
+            self.fts_pending_l0_ids.clear();
+            return;
+        }
+        for tbl_idx_id in update.get_add_tracked_indexes() {
+            self.fts_indexes
+                .insert((tbl_idx_id.table_id, tbl_idx_id.index_id));
+        }
+        for fts_l0_file in update.get_l0_add_files() {
+            self.fts_l0_files.push(fts_l0_file.clone());
+        }
+        for file in update.get_l1_add_files() {
+            self.fts_l1_files.push(file.clone());
+        }
+        for file in update.get_l2_add_files() {
+            self.fts_l2_files.push(file.clone());
+        }
+        if !update.get_l0_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l0_remove_files().iter().copied().collect();
+            self.fts_l0_files
+                .retain(|file| !remove.contains(&file.get_id()));
+        }
+        if !update.get_l1_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l1_remove_files().iter().copied().collect();
+            self.fts_l1_files
+                .retain(|file| !remove.contains(&file.get_id()));
+        }
+        if !update.get_l2_remove_files().is_empty() {
+            let remove: HashSet<u64> = update.get_l2_remove_files().iter().copied().collect();
+            self.fts_l2_files
+                .retain(|file| !remove.contains(&file.get_id()));
+        }
+        if update.get_set_snap_version() > 0 {
+            self.fts_l0_snap_version = SnapVersion::from(update.get_set_snap_version());
+        }
+        if !update.get_pending_columnar_l0_remove_files().is_empty()
+            && !self.fts_pending_l0_ids.is_empty()
+        {
+            self.fts_pending_l0_ids
+                .retain(|id| !update.get_pending_columnar_l0_remove_files().contains(id));
+        }
     }
 
     pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
@@ -1145,10 +1350,13 @@ impl ShardMeta {
         self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
+        self.clear_fts();
         self.files.retain(|_, fm| {
             fm.file_type != FileType::Columnar
                 && fm.file_type != FileType::Schema
                 && fm.file_type != FileType::VectorIndex
+                && fm.file_type != FileType::FtsPackedFile
+                && fm.file_type != FileType::FtsDedicatedFile
         });
     }
 
@@ -1187,7 +1395,50 @@ impl ShardMeta {
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
+        snap.set_fts_indexes(
+            self.fts_indexes
+                .iter()
+                .map(|&(t, i)| {
+                    let mut tbl_idx_id = TableIndexId::new();
+                    tbl_idx_id.set_table_id(t);
+                    tbl_idx_id.set_index_id(i);
+                    tbl_idx_id
+                })
+                .collect(),
+        );
+        snap.set_fts_l0_snap_version(self.fts_l0_snap_version.into_inner());
+        snap.set_fts_l0_files(self.fts_l0_files.clone().into());
+        snap.set_fts_l1_files(self.fts_l1_files.clone().into());
+        snap.set_fts_l2_files(self.fts_l2_files.clone().into());
+        if !self.fts_indexes.is_empty() {
+            snap.set_fts_pending_l0_ids(self.collect_fts_pending_l0_ids(None));
+        }
         snap
+    }
+
+    fn collect_fts_pending_l0_ids(&self, new_watermark: Option<SnapVersion>) -> Vec<u64> {
+        let mut fts_pending_l0_ids: Vec<u64> = self
+            .fts_pending_l0_ids
+            .iter()
+            .filter(|id| self.files.contains_key(id))
+            .copied()
+            .collect();
+        fts_pending_l0_ids.extend(
+            self.files
+                .iter()
+                .filter(|(_, fm)| {
+                    fm.file_type == FileType::Columnar
+                        && fm.get_level() == 0
+                        && fm.get_snap_version() > self.fts_l0_snap_version
+                        && new_watermark
+                            .map(|watermark| fm.get_snap_version() <= watermark)
+                            .unwrap_or(true)
+                })
+                .map(|(id, _)| *id),
+        );
+        fts_pending_l0_ids.sort_unstable();
+        fts_pending_l0_ids.dedup();
+        fts_pending_l0_ids
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
@@ -1211,6 +1462,8 @@ impl ShardMeta {
                     snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
+                FileType::FtsPackedFile => {} // handled separately.
+                FileType::FtsDedicatedFile => {} // handled separately.
             }
         }
         cs.set_snapshot(snap);
@@ -1335,8 +1588,10 @@ impl ShardMeta {
             // clear all files if exists
             parent.files.clear();
             parent.vector_indexes.clear();
+            parent.clear_fts();
             self.files.clear();
             self.vector_indexes.clear();
+            self.clear_fts();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
             self.del_property(STORAGE_CLASS_KEY);
@@ -1351,6 +1606,8 @@ impl ShardMeta {
             for vec_idx in &source.vector_indexes {
                 self.merge_vector_index(vec_idx);
             }
+
+            self.merge_fts(source);
 
             if clear_target {
                 // `inner_key_off` will be different when merge regions of different keyspaces.
@@ -1402,15 +1659,15 @@ impl ShardMeta {
         );
         // Remove columnar and vector if related table is not in the merged
         // columnar_table_ids.
-        self.retain_columnar_and_vector();
+        self.retain_columnar_and_indexes();
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
     }
 
-    fn retain_columnar_and_vector(&mut self) {
+    fn retain_columnar_and_indexes(&mut self) {
         let columnar_table_ids = self.columnar_table_ids.clone();
         self.files.retain(|_, file| {
-            if !file.is_columnar_file() && !file.is_vector_index_file() {
+            if !file.is_columnar_file() && !file.is_vector_index_file() && !file.is_fts_file() {
                 return true;
             }
             let data_bound = file.data_bound();
@@ -1427,6 +1684,51 @@ impl ShardMeta {
         }
         self.vector_indexes
             .retain(|vec| columnar_table_ids.contains(&vec.table_id));
+        // Retain FTS indexes for tables that are still in columnar_table_ids
+        self.fts_indexes
+            .retain(|(table_id, _)| columnar_table_ids.contains(table_id));
+        self.fts_l0_files.retain(|fts_l0_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l0_file.smallest),
+                InnerKey::from_inner_buf(&fts_l0_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.fts_l1_files.retain(|fts_l1_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l1_file.smallest),
+                InnerKey::from_inner_buf(&fts_l1_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.fts_l2_files.retain(|fts_l2_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l2_file.smallest),
+                InnerKey::from_inner_buf(&fts_l2_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        let files_ref = &self.files;
+        self.fts_pending_l0_ids.retain(|pending_id| {
+            files_ref.get(pending_id).map_or(false, |fm| {
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(fm.data_bound());
+                columnar_table_ids
+                    .iter()
+                    .any(|&id| id >= min_table_id && id <= max_table_id)
+            })
+        });
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
@@ -1444,6 +1746,94 @@ impl ShardMeta {
         } else {
             self.vector_indexes.push(vec_idx.clone());
         }
+    }
+
+    fn merge_fts(&mut self, source: &ShardMeta) {
+        for &(table_id, index_id) in &source.fts_indexes {
+            self.fts_indexes.insert((table_id, index_id));
+        }
+        Self::extend_unique_fts_files(&mut self.fts_l0_files, &source.fts_l0_files, |f| f.get_id());
+        Self::extend_unique_fts_files(&mut self.fts_l1_files, &source.fts_l1_files, |f| f.get_id());
+        Self::extend_unique_fts_files(&mut self.fts_l2_files, &source.fts_l2_files, |f| f.get_id());
+        self.fts_l0_snap_version = max(self.fts_l0_snap_version, source.fts_l0_snap_version);
+        self.fts_pending_l0_ids = self.collect_fts_pending_l0_ids(Some(self.fts_l0_snap_version));
+        self.fts_pending_l0_ids
+            .extend(source.fts_pending_l0_ids.iter().copied());
+        self.fts_pending_l0_ids.sort_unstable();
+        self.fts_pending_l0_ids.dedup();
+    }
+
+    fn extend_unique_fts_files<T, F>(target: &mut Vec<T>, source: &[T], id_fn: F)
+    where
+        T: Clone,
+        F: Fn(&T) -> u64,
+    {
+        let mut existing = HashSet::with_capacity(target.len() + source.len());
+        for item in target.iter() {
+            existing.insert(id_fn(item));
+        }
+        for item in source {
+            let id = id_fn(item);
+            if existing.insert(id) {
+                target.push(item.clone());
+            }
+        }
+    }
+
+    fn clear_fts(&mut self) {
+        self.fts_indexes.clear();
+        self.fts_l0_files.clear();
+        self.fts_l1_files.clear();
+        self.fts_l2_files.clear();
+        self.fts_l0_snap_version = SnapVersion::zero();
+        self.fts_pending_l0_ids.clear();
+    }
+
+    fn retain_fts(&mut self, columnar_table_ids: &[i64]) {
+        self.fts_indexes
+            .retain(|(table_id, _)| columnar_table_ids.contains(table_id));
+        self.fts_l0_files.retain(|fts_l0_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l0_file.smallest),
+                InnerKey::from_inner_buf(&fts_l0_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.fts_l1_files.retain(|fts_l1_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l1_file.smallest),
+                InnerKey::from_inner_buf(&fts_l1_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.fts_l2_files.retain(|fts_l2_file| {
+            let data_bound = DataBound::new(
+                InnerKey::from_inner_buf(&fts_l2_file.smallest),
+                InnerKey::from_inner_buf(&fts_l2_file.biggest),
+                true,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        let files = &self.files;
+        self.fts_pending_l0_ids.retain(|pending_id| {
+            files.get(pending_id).map_or(false, |fm| {
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(fm.data_bound());
+                columnar_table_ids
+                    .iter()
+                    .any(|&id| id >= min_table_id && id <= max_table_id)
+            })
+        });
     }
 
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
@@ -1537,6 +1927,7 @@ impl ShardMeta {
         self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
+        self.clear_fts();
         if let Some(parent) = &mut self.parent {
             parent.clear_columnar_related_meta();
         }
@@ -1562,6 +1953,9 @@ pub struct FileMeta {
 
     // Available ONLY for SST (level 1+) & Columnar & VectorIndex & Blob.
     pub table_meta_off: u32,
+
+    // Used for columnar file to track the snap version.
+    pub snap_version: Option<SnapVersion>,
 }
 
 impl FileMeta {
@@ -1573,6 +1967,7 @@ impl FileMeta {
         biggest: &[u8],
         l0_size: u32,
         table_meta_off: u32,
+        snap_version: Option<SnapVersion>,
     ) -> Self {
         Self {
             cf: cf as i8,
@@ -1582,6 +1977,7 @@ impl FileMeta {
             biggest: Bytes::copy_from_slice(biggest),
             l0_size,
             table_meta_off,
+            snap_version,
         }
     }
 
@@ -1613,14 +2009,24 @@ impl FileMeta {
         self.file_type == FileType::VectorIndex
     }
 
+    pub fn is_fts_file(&self) -> bool {
+        self.file_type == FileType::FtsPackedFile || self.file_type == FileType::FtsDedicatedFile
+    }
+
     pub fn can_use_ia(&self) -> bool {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
             FileType::Columnar => true,
             FileType::VectorIndex => true,
+            FileType::FtsPackedFile => true,
+            FileType::FtsDedicatedFile => true,
             FileType::Blob => true,
             _ => false,
         }
+    }
+
+    pub fn get_snap_version(&self) -> SnapVersion {
+        self.snap_version.unwrap_or(SnapVersion::zero())
     }
 
     pub fn is_l0_sst_with_size(&self) -> bool {
@@ -1636,6 +2042,7 @@ impl FileMeta {
             table.get_biggest(),
             table.size,
             0,
+            None,
         )
     }
 
@@ -1648,6 +2055,7 @@ impl FileMeta {
             table.get_biggest(),
             0,
             table.meta_offset,
+            None,
         )
     }
 
@@ -1660,6 +2068,7 @@ impl FileMeta {
             table.get_biggest(),
             0,
             table.meta_offset,
+            Some(SnapVersion::from(table.snap_version)),
         )
     }
 
@@ -1672,6 +2081,7 @@ impl FileMeta {
             table.get_biggest(),
             0,
             table.get_meta_offset(),
+            None,
         )
     }
 
@@ -1684,11 +2094,51 @@ impl FileMeta {
             vec_idx_file.get_biggest(),
             0,
             vec_idx_file.get_meta_offset(),
+            None,
+        )
+    }
+
+    pub fn from_fts_l0_file(fts_file: &kvenginepb::FtsPackedFileInfo) -> Self {
+        Self::new(
+            0,
+            0,
+            FileType::FtsPackedFile,
+            fts_file.get_smallest(),
+            fts_file.get_biggest(),
+            0,
+            fts_file.get_meta_offset(),
+            None,
+        )
+    }
+
+    pub fn from_fts_l1_file(fts_file: &kvenginepb::FtsPackedFileInfo) -> Self {
+        Self::new(
+            0,
+            1,
+            FileType::FtsPackedFile,
+            fts_file.get_smallest(),
+            fts_file.get_biggest(),
+            0,
+            fts_file.get_meta_offset(),
+            None,
+        )
+    }
+
+    pub fn from_fts_l2_file(fts_file: &kvenginepb::FtsDedFileInfo) -> Self {
+        Self::new(
+            0,
+            2,
+            FileType::FtsDedicatedFile,
+            fts_file.get_smallest(),
+            fts_file.get_biggest(),
+            0,
+            fts_file.get_meta_offset(),
+            None,
         )
     }
 
     pub fn from_schema_meta() -> Self {
-        Self::new(0, 0, FileType::Schema, &[], &[], 0, 0)
+        Self::new(0, 0, FileType::Schema, &[], &[], 0, 0, None)
     }
 
     pub fn to_l0_create(&self, id: u64) -> kvenginepb::L0Create {
@@ -1718,6 +2168,7 @@ impl FileMeta {
         columnar_create.set_smallest(self.smallest.to_vec());
         columnar_create.set_biggest(self.biggest.to_vec());
         columnar_create.set_meta_offset(self.table_meta_off);
+        columnar_create.set_snap_version(self.snap_version.map(|v| v.into_inner()).unwrap_or(0));
         columnar_create
     }
 
@@ -1742,7 +2193,7 @@ impl BoundedDataSet for FileMeta {
 
 impl Default for FileMeta {
     fn default() -> Self {
-        Self::new(0, 0, FileType::Sst, b"", b"", 0, 0)
+        Self::new(0, 0, FileType::Sst, b"", b"", 0, 0, None)
     }
 }
 
@@ -1865,6 +2316,8 @@ impl SchemaFileMeta {
 mod tests {
     use std::iter::{FromIterator, Iterator};
 
+    use tidb_query_datatype::codec::table::encode_row_key;
+
     use super::*;
 
     #[test]
@@ -1915,13 +2368,25 @@ mod tests {
     fn test_delete_file_with_level() {
         let files = vec![
             // L0:
-            (1, FileMeta::new(0, 0, FileType::Sst, b"", b"", 0, 0)),
+            (1, FileMeta::new(0, 0, FileType::Sst, b"", b"", 0, 0, None)),
             // L1:
-            (101, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0)),
-            (102, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0)),
+            (
+                101,
+                FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0, None),
+            ),
+            (
+                102,
+                FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0, None),
+            ),
             // L2:
-            (201, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0)),
-            (202, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0)),
+            (
+                201,
+                FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0, None),
+            ),
+            (
+                202,
+                FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0, None),
+            ),
         ];
 
         // comp_level, top_deletes, bottom_deletes, is_duplicated, result_files
@@ -2200,7 +2665,16 @@ mod tests {
                 let (smallest, biggest) = make_smallest_biggest(t);
                 meta.files.insert(
                     id as u64,
-                    FileMeta::new(WRITE_CF as i32, 3, FileType::Sst, &smallest, &biggest, 0, 0),
+                    FileMeta::new(
+                        WRITE_CF as i32,
+                        3,
+                        FileType::Sst,
+                        &smallest,
+                        &biggest,
+                        0,
+                        0,
+                        None,
+                    ),
                 );
             }
             meta
@@ -2374,5 +2848,362 @@ mod tests {
             assert_eq!(new_idx.files.len(), 1);
             assert_eq!(new_idx.files[0].id, 6);
         }
+    }
+
+    #[test]
+    fn test_fts_meta_merge() {
+        ::test_util::init_log_for_test();
+
+        let keyspace_id = 1;
+        let table_id = 70;
+        let mut target = new_shard_meta_for_range(keyspace_id, table_id, 0, 50, 20);
+        target.fts_l0_snap_version = SnapVersion::from(5);
+        target.fts_indexes.insert((table_id, 1));
+        target
+            .fts_l0_files
+            .push(new_fts_packed_info(8000, table_id, 0, 40, Some(5)));
+        target
+            .fts_l1_files
+            .push(new_fts_packed_info(8100, table_id, 0, 40, None));
+        target
+            .fts_l2_files
+            .push(new_fts_ded_info(8200, table_id, 0, 40));
+
+        let mut source = new_shard_meta_for_range(keyspace_id, table_id, 50, 100, 30);
+        source.fts_l0_snap_version = SnapVersion::from(9);
+        source.fts_indexes.insert((table_id, 2));
+        source.fts_indexes.insert((table_id + 1, 1));
+        let incoming_l0_id = 8300;
+        source.fts_l0_files.push(new_fts_packed_info(
+            incoming_l0_id,
+            table_id,
+            60,
+            90,
+            Some(9),
+        ));
+        source
+            .fts_l1_files
+            .push(new_fts_packed_info(8400, table_id, 60, 95, None));
+        source
+            .fts_l2_files
+            .push(new_fts_ded_info(8500, table_id, 60, 95));
+        source
+            .fts_l2_files
+            .push(new_fts_ded_info(8600, table_id + 1, 60, 95));
+
+        target.commit_merge(&source, 500);
+
+        assert!(target.fts_indexes.contains(&(table_id, 1)));
+        assert!(target.fts_indexes.contains(&(table_id, 2)));
+        assert!(
+            !target
+                .fts_indexes
+                .iter()
+                .any(|(tid, _)| *tid == table_id + 1),
+            "indexes from unrelated tables should be dropped"
+        );
+
+        assert!(
+            target
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == incoming_l0_id),
+            "merged shard should include new L0 file"
+        );
+        assert!(
+            target.fts_l1_files.iter().any(|info| info.get_id() == 8400),
+            "merged shard should include new L1 file"
+        );
+        assert!(
+            target.fts_l2_files.iter().any(|info| info.get_id() == 8500),
+            "merged shard should include new L2 file"
+        );
+        assert!(
+            target.fts_l2_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.biggest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
+            "L2 files belonging to other tables should be removed"
+        );
+        assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    #[test]
+    fn test_fts_meta_split() {
+        ::test_util::init_log_for_test();
+
+        let keyspace_id = 1;
+        let table_id = 70;
+        let mut parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 20);
+        parent.columnar_table_ids.push(table_id + 1);
+        parent.fts_l0_snap_version = SnapVersion::from(11);
+        parent.fts_indexes.insert((table_id, 1));
+        parent.fts_indexes.insert((table_id + 1, 2));
+
+        let left_l0_id = 9000;
+        let right_l0_id = 9001;
+        let other_l0_id = 9002;
+        parent
+            .fts_l0_files
+            .push(new_fts_packed_info(left_l0_id, table_id, 0, 40, Some(11)));
+        parent
+            .fts_l0_files
+            .push(new_fts_packed_info(right_l0_id, table_id, 60, 95, Some(11)));
+        parent.fts_l0_files.push(new_fts_packed_info(
+            other_l0_id,
+            table_id + 1,
+            0,
+            40,
+            Some(11),
+        ));
+
+        let left_l1_id = 9100;
+        let right_l1_id = 9101;
+        let other_l1_id = 9102;
+        parent
+            .fts_l1_files
+            .push(new_fts_packed_info(left_l1_id, table_id, 0, 40, None));
+        parent
+            .fts_l1_files
+            .push(new_fts_packed_info(right_l1_id, table_id, 60, 95, None));
+        parent
+            .fts_l1_files
+            .push(new_fts_packed_info(other_l1_id, table_id + 1, 0, 40, None));
+
+        let left_l2_id = 9200;
+        let right_l2_id = 9201;
+        let other_l2_id = 9202;
+        parent
+            .fts_l2_files
+            .push(new_fts_ded_info(left_l2_id, table_id, 0, 40));
+        parent
+            .fts_l2_files
+            .push(new_fts_ded_info(right_l2_id, table_id, 60, 95));
+        parent
+            .fts_l2_files
+            .push(new_fts_ded_info(other_l2_id, table_id + 1, 0, 40));
+
+        let split_key = outer_row_key(keyspace_id, table_id, 50);
+        let mut split = kvenginepb::Split::new();
+        split.mut_keys().push(split_key.clone());
+        let mut left_props = kvenginepb::Properties::new();
+        left_props.set_shard_id(parent.id + 1);
+        split.mut_new_shards().push(left_props);
+        let mut right_props = kvenginepb::Properties::new();
+        right_props.set_shard_id(parent.id);
+        split.mut_new_shards().push(right_props);
+
+        let new_shards = parent.apply_split(&split, 500, 400);
+        assert_eq!(new_shards.len(), 2);
+
+        let mut left = None;
+        let mut right = None;
+        let parent_start = parent.range.outer_start.clone();
+        for shard in &new_shards {
+            if shard.range.outer_start.as_ref() == parent_start.as_ref() {
+                left = Some(shard);
+            } else if shard.range.outer_start.as_ref() == split_key.as_slice() {
+                right = Some(shard);
+            }
+        }
+        let left = left.expect("left shard should exist");
+        let right = right.expect("right shard should exist");
+
+        assert_eq!(left.fts_l0_snap_version, parent.fts_l0_snap_version);
+        assert_eq!(right.fts_l0_snap_version, parent.fts_l0_snap_version);
+
+        assert!(left.fts_indexes.contains(&(table_id, 1)));
+        assert!(right.fts_indexes.contains(&(table_id, 1)));
+        assert!(left.fts_indexes.iter().all(|(tid, _)| *tid == table_id));
+        assert!(right.fts_indexes.iter().all(|(tid, _)| *tid == table_id));
+
+        assert!(
+            left.fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == left_l0_id),
+            "left shard should keep overlapping L0 file"
+        );
+        assert!(
+            !left
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == right_l0_id),
+            "left shard should drop non-overlapping L0 file"
+        );
+        assert!(
+            !left
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == other_l0_id),
+            "left shard should drop files from other tables"
+        );
+        assert!(
+            right
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == right_l0_id),
+            "right shard should keep overlapping L0 file"
+        );
+        assert!(
+            !right
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == left_l0_id),
+            "right shard should drop non-overlapping L0 file"
+        );
+        assert!(
+            !right
+                .fts_l0_files
+                .iter()
+                .any(|info| info.get_id() == other_l0_id),
+            "right shard should drop files from other tables"
+        );
+
+        assert!(
+            left.fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == left_l1_id),
+            "left shard should keep overlapping L1 file"
+        );
+        assert!(
+            !left
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == right_l1_id),
+            "left shard should drop non-overlapping L1 file"
+        );
+        assert!(
+            right
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == right_l1_id),
+            "right shard should keep overlapping L1 file"
+        );
+        assert!(
+            !right
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == left_l1_id),
+            "right shard should drop non-overlapping L1 file"
+        );
+        assert!(
+            !right
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == other_l1_id),
+            "right shard should drop files from other tables"
+        );
+
+        assert!(
+            left.fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == left_l2_id),
+            "left shard should keep overlapping L2 file"
+        );
+        assert!(
+            !left
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == right_l2_id),
+            "left shard should drop non-overlapping L2 file"
+        );
+        assert!(
+            right
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == right_l2_id),
+            "right shard should keep overlapping L2 file"
+        );
+        assert!(
+            !right
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == left_l2_id),
+            "right shard should drop non-overlapping L2 file"
+        );
+        assert!(
+            left.fts_l2_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.biggest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
+            "left shard should only keep files from target table"
+        );
+        assert!(
+            right.fts_l2_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.biggest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
+            "right shard should only keep files from target table"
+        );
+    }
+
+    fn new_shard_meta_for_range(
+        keyspace_id: u32,
+        table_id: i64,
+        start_handle: i64,
+        end_handle: i64,
+        shard_id: u64,
+    ) -> ShardMeta {
+        let outer_start = outer_row_key(keyspace_id, table_id, start_handle);
+        let outer_end = outer_row_key(keyspace_id, table_id, end_handle);
+        let mut meta = ShardMeta::default();
+        meta.engine_id = 1;
+        meta.id = shard_id;
+        meta.ver = 1;
+        meta.seq = 1;
+        meta.range = ShardRange::new(&outer_start, &outer_end);
+        meta.columnar_table_ids = vec![table_id];
+        meta
+    }
+
+    fn new_fts_packed_info(
+        id: u64,
+        table_id: i64,
+        smallest_handle: i64,
+        biggest_handle: i64,
+        snap_version: Option<u64>,
+    ) -> kvenginepb::FtsPackedFileInfo {
+        let mut info = kvenginepb::FtsPackedFileInfo::new();
+        info.set_id(id);
+        info.set_smallest(encode_row_key(table_id, smallest_handle));
+        info.set_biggest(encode_row_key(table_id, biggest_handle));
+        if let Some(snap_version) = snap_version {
+            info.set_snap_version(snap_version);
+        }
+        info
+    }
+
+    fn new_fts_ded_info(
+        id: u64,
+        table_id: i64,
+        smallest_handle: i64,
+        biggest_handle: i64,
+    ) -> kvenginepb::FtsDedFileInfo {
+        let mut info = kvenginepb::FtsDedFileInfo::new();
+        info.set_id(id);
+        info.set_smallest(encode_row_key(table_id, smallest_handle));
+        info.set_biggest(encode_row_key(table_id, biggest_handle));
+        info
+    }
+
+    fn outer_row_key(keyspace_id: u32, table_id: i64, handle: i64) -> Vec<u8> {
+        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        key.extend_from_slice(&encode_row_key(table_id, handle));
+        key
     }
 }

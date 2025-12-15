@@ -63,6 +63,7 @@ use crate::{
     metrics::{COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM, COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER},
     RaftStoreProxyEngineTrait,
 };
+use kvengine::table::fts::FtsCache;
 
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
@@ -286,6 +287,7 @@ impl CloudHelper {
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
                 columnar_file_cache: None,
+                fts_cache: FtsCache::disabled(),
                 meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
@@ -450,7 +452,6 @@ impl CloudHelper {
                     start.saturating_elapsed_secs()
                 );
                 let reader = CloudColumnarReaders::new(
-                    self.runtime.handle().clone(),
                     snap,
                     tables,
                     columns.to_vec(),
@@ -458,7 +459,6 @@ impl CloudHelper {
                     ann_query_info,
                     self.ia_ctx.clone(),
                     start_ts,
-                    self.read_concurrency,
                 );
                 let elapsed = start.saturating_elapsed_secs();
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);
@@ -637,6 +637,7 @@ async fn request_snapshot_from_leader(
                     block_cache: BlockCache::None,
                     vector_index_cache: Some(vector_index_cache),
                     columnar_file_cache: Some(columnar_file_cache),
+                    fts_cache: FtsCache::disabled(),
                     meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
