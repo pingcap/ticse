@@ -860,6 +860,10 @@ impl PdRunner {
         let mut store_stat = StoreStat::default();
         store_stat.set_cpu_quota(SysQuota::cpu_cores_quota(), cfg.inspect_cpu_util_thd);
 
+        info!("[debugging] update store statistics infos";
+            "cpu_quota" => store_stat.store_cpu_quota,
+            "inspect_cpu_util_thd" => store_stat.store_cpu_busy_thd);
+
         let store_heartbeat_interval = cfg.pd_store_heartbeat_tick_interval.0;
         let interval = store_heartbeat_interval / NUM_COLLECT_STORE_INFOS_PER_HEARTBEAT;
         let mut stats_monitor = StatsMonitor::new(
@@ -1656,6 +1660,14 @@ impl PdRunner {
         self.store_stat.store_cpu_usages = cpu_usages;
         self.store_stat.store_read_io_rates = read_io_rates;
         self.store_stat.store_write_io_rates = write_io_rates;
+
+        let mut cpu_usage = 0_u64;
+        for record in self.store_stat.store_cpu_usages.iter() {
+            cpu_usage += record.get_value();
+        }
+        info!("[debugging] update store statistics infos";
+            "cpu_quota" => cpu_usage,
+            "inspect_cpu_util" => (cpu_usage as f64 / self.store_stat.store_cpu_quota));
     }
 
     fn handle_update_max_timestamp(
