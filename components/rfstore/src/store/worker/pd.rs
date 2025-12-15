@@ -857,6 +857,8 @@ impl PdRunner {
         health_controller: HealthController,
     ) -> PdRunner {
         let cluster_id = pd_client.get_cluster_id().unwrap();
+        // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
+        // usage, which is used to lower down the bias when updating `SlowScore`.
         let mut store_stat = StoreStat::default();
         store_stat.set_cpu_quota(SysQuota::cpu_cores_quota(), cfg.inspect_cpu_util_thd);
 
@@ -890,7 +892,7 @@ impl PdRunner {
             region_peers: HashMap::default(),
             region_map: Default::default(),
             region_buckets: HashMap::default(),
-            store_stat,
+            store_stat, // Use the initialized one.
             store_map: HashMap::default(),
             start_ts: UnixSecs::now(),
             scheduler,
