@@ -27,6 +27,7 @@ use tikv_util::{
     time::{monotonic_raw_now, Instant, ThreadReadId},
 };
 use time::Timespec;
+use raftstore::RegionInfoAccessor;
 use trace_event::types::TraceContext;
 
 use crate::{
@@ -272,6 +273,8 @@ pub struct LocalReader {
     delegates: LruCache<u64, Arc<ReadDelegate>>,
     // A channel to raftstore.
     router: RaftRouter,
+    
+    region_info_accessor: Option<RegionInfoAccessor>,
 }
 
 impl ReadExecutor for LocalReader {
@@ -286,8 +289,10 @@ impl ReadExecutor for LocalReader {
         if let Ok(shard) = shard {
             // If the shard is not leader shard (already evicted by scheduling), skips this
             // get snapshot action.
-            if !shard.is_active() {
-                return Err(Error::NotLeader(region_id, None));
+            if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
+                if !region_info_accessor.region_leaders().read().unwrap().contains(&region_id) {
+                    return Err(Error::NotLeader(region_id, None));
+                }
             }
 
             let start_get_snapshot_time = Instant::now();
@@ -316,12 +321,14 @@ impl LocalReader {
         kv_engine: kvengine::Engine,
         store_readers: Arc<dashmap::DashMap<u64, ReadDelegate>>,
         router: RaftRouter,
+        region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Self {
         LocalReader {
             store_readers,
             kv_engine,
             router,
             delegates: LruCache::with_capacity_and_sample(0, 7),
+            region_info_accessor,
         }
     }
 
@@ -501,6 +508,7 @@ impl Clone for LocalReader {
             kv_engine: self.kv_engine.clone(),
             router: self.router.clone(),
             delegates: LruCache::with_capacity_and_sample(0, 7),
+            region_info_accessor: self.region_info_accessor.clone(),
         }
     }
 }

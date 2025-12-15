@@ -349,6 +349,7 @@ struct SchedulerInner<L: LockManager> {
 
     txn_status_cache: TxnStatusCache,
 
+    #[allow(dead_code)]
     router: Option<RaftRouter>,
 }
 
@@ -619,45 +620,45 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let cmd_id = self.inner.gen_id();
 
-        // Workaround for the issue that the pending command is keep increasing, when
-        // there is no leader in raft group.
-        if let Some(kvengine) = self.inner.engine.as_ref() {
-            let check_shard_active_start_time = Instant::now();
-            let shard_is_active = kvengine
-                .get_shard(region_id)
-                .map(|shard| shard.is_active())
-                .unwrap_or(false);
-            let is_active = fail::eval("scheduler_shard_is_active", |t| {
-                t.and_then(|s: String| s.parse::<bool>().ok())
-            })
-            .flatten()
-            .unwrap_or(shard_is_active);
-            info!("scheduler: check shard active on run_cmd";
-                "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
-                "shard_is_active" => shard_is_active, "check_duration" => ?check_shard_active_start_time.saturating_elapsed());
-            if !is_active {
-                SCHED_STAGE_COUNTER_VEC.get(cmd.tag()).error.inc();
-                let scheduler = self.clone();
-                self.inner.spawn_background(async move {
-                    let leader = scheduler.check_leader(region_id).await;
-                    let mut not_leader_err = kvproto::errorpb::Error::default();
-                    not_leader_err.mut_not_leader().set_region_id(region_id);
-                    if let Some(leader) = leader {
-                        not_leader_err.mut_not_leader().set_leader(leader);
-                    }
-                    let err = StorageError::from(StorageErrorInner::Kv(kv::Error::from(
-                        kv::ErrorInner::Request(not_leader_err),
-                    )));
-                    info!("scheduler: returning not-leader error on pre-check of run_cmd";
-                        "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
-                        "time_cost" => ?check_shard_active_start_time.saturating_elapsed(), "error" => ?err);
-                    callback.execute(ProcessResult::Failed {
-                        err,
-                    });
-                });
-                return;
-            }
-        }
+        // // Workaround for the issue that the pending command is keep increasing, when
+        // // there is no leader in raft group.
+        // if let Some(kvengine) = self.inner.engine.as_ref() {
+        //     let check_shard_active_start_time = Instant::now();
+        //     let shard_is_active = kvengine
+        //         .get_shard(region_id)
+        //         .map(|shard| shard.is_active())
+        //         .unwrap_or(false);
+        //     let is_active = fail::eval("scheduler_shard_is_active", |t| {
+        //         t.and_then(|s: String| s.parse::<bool>().ok())
+        //     })
+        //     .flatten()
+        //     .unwrap_or(shard_is_active);
+        //     info!("scheduler: check shard active on run_cmd";
+        //         "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
+        //         "shard_is_active" => shard_is_active, "check_duration" => ?check_shard_active_start_time.saturating_elapsed());
+        //     if !is_active {
+        //         SCHED_STAGE_COUNTER_VEC.get(cmd.tag()).error.inc();
+        //         let scheduler = self.clone();
+        //         self.inner.spawn_background(async move {
+        //             let leader = scheduler.check_leader(region_id).await;
+        //             let mut not_leader_err = kvproto::errorpb::Error::default();
+        //             not_leader_err.mut_not_leader().set_region_id(region_id);
+        //             if let Some(leader) = leader {
+        //                 not_leader_err.mut_not_leader().set_leader(leader);
+        //             }
+        //             let err = StorageError::from(StorageErrorInner::Kv(kv::Error::from(
+        //                 kv::ErrorInner::Request(not_leader_err),
+        //             )));
+        //             info!("scheduler: returning not-leader error on pre-check of run_cmd";
+        //                 "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
+        //                 "time_cost" => ?check_shard_active_start_time.saturating_elapsed(), "error" => ?err);
+        //             callback.execute(ProcessResult::Failed {
+        //                 err,
+        //             });
+        //         });
+        //         return;
+        //     }
+        // }
 
         self.schedule_command(
             Some(cmd_id),
@@ -667,30 +668,30 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
     }
 
-    async fn check_leader(self, region_id: u64) -> Option<metapb::Peer> {
-        if let Some(router) = self.inner.router.as_ref() {
-            let (cb, fut) = paired_future_callback();
-            let callback = Callback::Read(Box::new(move |res| {
-                cb(res);
-            }));
-            router.send_casual_msg(
-                region_id,
-                CasualMessage::CheckLeader {
-                    shard_ver: 0,
-                    callback,
-                },
-            );
-
-            if let Ok(res) = fut.await {
-                let mut res = res;
-                let mut err = res.response.take_header().take_error();
-                if err.has_not_leader() && err.get_not_leader().has_leader() {
-                    return Some(err.take_not_leader().take_leader());
-                }
-            }
-        }
-        None
-    }
+    // async fn check_leader(self, region_id: u64) -> Option<metapb::Peer> {
+    //     if let Some(router) = self.inner.router.as_ref() {
+    //         let (cb, fut) = paired_future_callback();
+    //         let callback = Callback::Read(Box::new(move |res| {
+    //             cb(res);
+    //         }));
+    //         router.send_casual_msg(
+    //             region_id,
+    //             CasualMessage::CheckLeader {
+    //                 shard_ver: 0,
+    //                 callback,
+    //             },
+    //         );
+    //
+    //         if let Ok(res) = fut.await {
+    //             let mut res = res;
+    //             let mut err = res.response.take_header().take_error();
+    //             if err.has_not_leader() && err.get_not_leader().has_leader() {
+    //                 return Some(err.take_not_leader().take_leader());
+    //             }
+    //         }
+    //     }
+    //     None
+    // }
 
     /// Releases all the latches held by a command.
     fn release_latches(

@@ -146,6 +146,7 @@ impl Simulator for NodeCluster {
             engines.kv.clone(),
             store_meta.readers.clone(),
             router.clone(),
+            None,
         );
 
         node.start(

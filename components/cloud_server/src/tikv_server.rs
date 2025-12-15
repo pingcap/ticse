@@ -675,6 +675,7 @@ impl TikvServer {
                     self.raw_engines.kv.clone(),
                     store_meta.readers.clone(),
                     self.router.clone(),
+                    Some(self.region_info_accessor.clone()),
                 ),
             ),
             self.raw_engines.kv.clone(),
