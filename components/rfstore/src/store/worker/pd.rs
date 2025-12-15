@@ -894,7 +894,7 @@ impl PdRunner {
             region_peers: HashMap::default(),
             region_map: Default::default(),
             region_buckets: HashMap::default(),
-            store_stat: StoreStat::default(),
+            store_stat,
             store_map: HashMap::default(),
             start_ts: UnixSecs::now(),
             scheduler,
