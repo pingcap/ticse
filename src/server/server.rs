@@ -300,7 +300,7 @@ where
 
         SERVER_INFO_GAUGE_VEC
             .with_label_values(&[
-                &("v".to_owned() + env!("CARGO_PKG_VERSION")),
+                &("v".to_owned() + crate::tikv_build_version()),
                 option_env!("TIKV_BUILD_GIT_HASH").unwrap_or("None"),
             ])
             .set(startup_ts as i64);

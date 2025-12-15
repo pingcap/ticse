@@ -152,7 +152,7 @@ where
             }
         }
         if store.get_version().is_empty() {
-            store.set_version(env!("CARGO_PKG_VERSION").to_string());
+            store.set_version(crate::tikv_build_version().to_string());
         }
 
         if let Ok(path) = std::env::current_exe() {
