@@ -12,7 +12,7 @@ use tokio::{
 
 #[derive(Default)]
 // A (bool, Condvar) pair used to pause/resume a worker thread.
-// the bool means pause state, the default value is false becuase
+// the bool means pause state, the default value is false because
 // the thread is running by default when it's created.
 struct ThreadPauser(Arc<(Mutex<bool>, Condvar)>);
 
@@ -58,7 +58,7 @@ impl ScalableTokioRuntime {
             thread_pausers.push(ThreadPauser::default());
         }
 
-        // spawn some blocking tasks to pase the extra threads.
+        // spawn some blocking tasks to pause the extra threads.
         for i in active_thread_count..max_thread_count {
             let fut = thread_pausers[i].pause();
             runtime.spawn(fut);
@@ -159,7 +159,7 @@ mod tests {
         let handle = runtime.handle().unwrap();
 
         fn check_pool_size(handle: &ScalableTokioHandle, pool_size: usize) {
-            // first spawn a sinple task.
+            // first spawn a simple task to ensure the thread pool can handle tasks.
             let (tx, rx) = crate::mpsc::bounded(1);
             handle.spawn(async move {
                 tx.send(()).unwrap();
