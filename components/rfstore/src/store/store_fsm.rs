@@ -291,6 +291,7 @@ impl RaftBatchSystem {
             ctx.trans.clone(),
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
+            ctx.cfg.value().store_io_notify_capacity,
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
