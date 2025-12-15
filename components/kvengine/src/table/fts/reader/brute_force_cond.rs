@@ -76,7 +76,7 @@ impl FtsBruteForceCondReader<()> {
         };
         let opt_score_col = {
             if query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
-                let col = query.info().get_columns().last().unwrap();
+                let col = query_schema.columns.last().unwrap();
                 debug_assert_eq!(col.get_column_id(), super::VIRTUAL_SCORE_COLUMN_ID);
                 debug_assert_eq!(col.get_tp(), FieldTypeTp::Float as i32);
             }

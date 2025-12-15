@@ -164,6 +164,7 @@ pub mod test_util {
             // Create a ColumnInfo for the column_id
             let mut column_info = tipb::ColumnInfo::new();
             column_info.set_column_id(self.column_id);
+            column_info.set_tp(0xfe); // FieldTypeTp::String
             info.mut_columns().push(column_info);
 
             info

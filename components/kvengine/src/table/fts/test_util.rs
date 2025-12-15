@@ -206,7 +206,7 @@ impl TestWriteBatchBuilder {
         self
     }
 
-    pub fn finish(mut self) -> Box<dyn Iterator> {
+    pub fn finish_as_cf(mut self) -> CfTable {
         // For the same key, versions must be inserted from old to new so that
         // SkipList can keep the full version chain.
         self.entries.sort_by(|a, b| match a.key.cmp(&b.key) {
@@ -226,6 +226,11 @@ impl TestWriteBatchBuilder {
             );
         }
         cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        cf_tbl
+    }
+
+    pub fn finish(mut self) -> Box<dyn Iterator> {
+        let cf_tbl = self.finish_as_cf();
         cf_tbl.get_cf(WRITE_CF).new_iterator(false)
     }
 }
