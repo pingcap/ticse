@@ -37,9 +37,13 @@ use test_cloud_server::{
     ServerCluster,
 };
 use tidb_query_datatype::{
-    codec::table::{decode_int_handle, encode_row_key},
+    codec::{
+        data_type::VectorFloat32,
+        row::v2::encoder_for_test::{Column, RowEncoder},
+        table::{decode_int_handle, encode_row_key},
+    },
     expr::EvalContext,
-    FieldTypeAccessor, FieldTypeTp, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2,
     VECTOR_INDEX_TYPE_VECTOR32_HNSW,
 };
@@ -1092,6 +1096,221 @@ fn test_read_distance_from_vector_index() {
 }
 
 #[test]
+fn test_read_extra_columns_with_mvcc() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+        conf.kvengine.vector_index_build_options.delta_size = 32;
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let t1 = table_ids[0];
+    let schema = build_vector_schema_with_extra_col(t1, tipb::VectorDistanceMetric::L2);
+    let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
+    let schema_file_id = 100;
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+    let status_addr = cluster.status_addr(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let all_ids_vers = kvengine.get_all_shard_id_vers();
+    assert_eq!(all_ids_vers.len(), 8);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                schema_file_id,
+            ));
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                if shard.get_schema_file().is_some() {
+                    return true;
+                }
+            }
+            false
+        },
+        10,
+        || "failed to wait schema file".to_string(),
+    );
+
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    let handle = 123usize;
+
+    let old_commit_ts = client.put_kv(
+        handle..handle + 1,
+        |i| {
+            let mut guard = ctx.lock().unwrap();
+            build_row_key(keyspace_id, &schema, &mut guard, i)
+        },
+        |i| {
+            let mut guard = ctx.lock().unwrap();
+            build_row_val(&schema, &mut guard, i)
+        },
+    );
+
+    let new_extra_val = 9999i64;
+    let new_commit_ts = client.put_kv(
+        handle..handle + 1,
+        |i| {
+            let mut guard = ctx.lock().unwrap();
+            build_row_key(keyspace_id, &schema, &mut guard, i)
+        },
+        |i| {
+            let mut guard = ctx.lock().unwrap();
+            build_row_val_with_extra_col(&schema, &mut guard, i, new_extra_val)
+        },
+    );
+
+    let step = 200;
+    let total_cnt = 1000;
+    client.put_kv(
+        (0..step).filter(|&i| i != handle),
+        |i: usize| {
+            let mut guard = ctx.lock().unwrap();
+            build_row_key(keyspace_id, &schema, &mut guard, i)
+        },
+        |i| {
+            let mut guard = ctx.lock().unwrap();
+            build_row_val(&schema, &mut guard, i)
+        },
+    );
+    for i in ((step)..total_cnt).step_by(step) {
+        client.put_kv(
+            i..i + step,
+            |i: usize| {
+                let mut guard = ctx.lock().unwrap();
+                build_row_key(keyspace_id, &schema, &mut guard, i)
+            },
+            |i| {
+                let mut guard = ctx.lock().unwrap();
+                build_row_val(&schema, &mut guard, i)
+            },
+        );
+    }
+    must_wait(
+        || {
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                let vec_idx_files = shard.get_all_vec_idx_files();
+                if !vec_idx_files.is_empty() {
+                    return true;
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build vector index file".to_string(),
+    );
+
+    let shard_id = all_ids_vers
+        .iter()
+        .find(|id_ver| {
+            kvengine
+                .get_shard(id_ver.id)
+                .unwrap()
+                .get_all_vec_idx_files()
+                .len()
+                > 0
+        })
+        .unwrap()
+        .id;
+    let shard = kvengine.get_shard(shard_id).unwrap();
+
+    let target = vec![handle as f32, handle as f32 + 1f32, handle as f32 + 2f32];
+    let mut encoded_query_vector: Vec<u8> = (target.len() as u32).to_le_bytes().to_vec();
+    encoded_query_vector.extend(target.iter().flat_map(|f| f.to_le_bytes()));
+    let mut ann_query = AnnQueryInfo::new();
+    let mut vector_column = ColumnInfo::new();
+    vector_column.set_column_id(2);
+    vector_column.set_flen(3);
+    vector_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+    vector_column.set_flag(schema.columns[0].get_flag());
+    ann_query.set_column(vector_column);
+    ann_query.set_distance_metric(tipb::VectorDistanceMetric::L2);
+    ann_query.set_enable_distance_proj(true);
+    ann_query.set_ref_vec_f32(encoded_query_vector);
+    let ann_query_arc = Arc::new(ann_query);
+
+    let schema_dis = build_vector_schema_with_distance_and_extra_col(t1);
+
+    let check_at_ts = |read_ts: u64, expected_extra: i64, expected_version: u64| {
+        let mut reader = shard
+            .new_snap_access()
+            .new_vector_index_reader(
+                t1,
+                1,
+                2,
+                &target,
+                1,
+                schema_dis.clone(),
+                read_ts,
+                None,
+                None,
+                ann_query_arc.clone(),
+            )
+            .unwrap()
+            .unwrap();
+        block_on(reader.set_int_handle_range(0, Some(total_cnt as i64))).unwrap();
+        let mut block = Block::new(&schema_dis);
+        let cnt = block_on(reader.read_block(&mut block, 10)).unwrap();
+        assert!(cnt > 0, "cnt: {}", cnt);
+
+        let handle_buf = block.get_handle_buf();
+        let mut idx = None;
+        for i in 0..cnt {
+            if handle_buf.get_int_handle_value(i) == handle as i64 {
+                idx = Some(i);
+                break;
+            }
+        }
+        let idx = idx.unwrap();
+
+        let version_buf = block.get_version_buf();
+        assert_eq!(version_buf.get_version(idx), expected_version);
+        assert!(!version_buf.is_null(idx));
+
+        let extra_col_buf = block.get_column(3);
+        let extra_bytes = extra_col_buf.get_value(idx).unwrap();
+        assert_eq!(extra_bytes.len(), 8);
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(extra_bytes);
+        assert_eq!(i64::from_le_bytes(buf), expected_extra);
+
+        let dis_col_buf = block.get_column(VIRTUAL_DISTANCE_COLUMN_ID);
+        let dis_bytes = dis_col_buf.get_value(idx).unwrap();
+        let distance = keep_decimal_points(decode_f64_vec_from_bytes(dis_bytes))[0];
+        assert_eq!(distance, 0.0);
+    };
+
+    info!("old_commit_ts: {}", old_commit_ts.into_inner());
+    info!("new_commit_ts: {}", new_commit_ts.into_inner());
+    check_at_ts(
+        new_commit_ts.into_inner(),
+        new_extra_val,
+        new_commit_ts.into_inner(),
+    );
+    check_at_ts(
+        old_commit_ts.into_inner(),
+        handle as i64,
+        old_commit_ts.into_inner(),
+    );
+    cluster.stop();
+}
+
+#[test]
 fn test_drop_vector_index() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
@@ -1258,6 +1477,142 @@ fn build_vector_schema_with_distance(table_id: i64) -> Schema {
         None,
     )
     .into()
+}
+
+fn build_vector_schema_with_extra_col(table_id: i64, metric: tipb::VectorDistanceMetric) -> Schema {
+    let pk_col_ids = vec![1];
+    let mut handle_column = new_int_handle_column_info();
+    handle_column.set_column_id(1);
+    handle_column.set_pk_handle(true);
+    let version_column = new_version_column_info();
+
+    let mut vector_column = ColumnInfo::new();
+    vector_column.set_column_id(2);
+    vector_column.set_flen(3);
+    vector_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+
+    let mut extra_column = ColumnInfo::new();
+    extra_column.set_column_id(3);
+    extra_column.set_tp(FieldTypeTp::LongLong as i32);
+
+    let columns = vec![vector_column, extra_column];
+
+    let mut vector_index_def = VectorIndexDef::default();
+    vector_index_def.index_id = 1;
+    vector_index_def.col_id = 2;
+    vector_index_def.index_kind = VECTOR_INDEX_TYPE_VECTOR32_HNSW.to_string();
+    match metric {
+        tipb::VectorDistanceMetric::Cosine => {
+            vector_index_def.specs.insert(
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        tipb::VectorDistanceMetric::L2 => {
+            vector_index_def.specs.insert(
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        _ => panic!("Unsupported vector distance metric: {:?}", metric),
+    };
+    let vector_indexes = vec![vector_index_def];
+
+    SchemaBuf::new(
+        table_id,
+        handle_column,
+        version_column,
+        columns,
+        pk_col_ids,
+        0,
+        vector_indexes,
+        StorageClassSpec::default(),
+        None,
+    )
+    .into()
+}
+
+fn build_vector_schema_with_distance_and_extra_col(table_id: i64) -> Schema {
+    let pk_col_ids = vec![1];
+    let mut handle_column = new_int_handle_column_info();
+    handle_column.set_column_id(1);
+    handle_column.set_pk_handle(true);
+    let version_column = new_version_column_info();
+
+    let mut extra_column = ColumnInfo::new();
+    extra_column.set_column_id(3);
+    extra_column.set_tp(FieldTypeTp::LongLong as i32);
+
+    let mut distance_column = ColumnInfo::new();
+    distance_column.set_column_id(VIRTUAL_DISTANCE_COLUMN_ID);
+    distance_column.set_tp(FieldTypeTp::Float as i32);
+
+    let columns = vec![extra_column, distance_column];
+
+    let mut vector_index_def = VectorIndexDef::default();
+    vector_index_def.index_id = 1;
+    vector_index_def.col_id = 2;
+    vector_index_def.index_kind = VECTOR_INDEX_TYPE_VECTOR32_HNSW.to_string();
+    vector_index_def.specs.insert(
+        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
+        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2
+            .as_bytes()
+            .to_vec(),
+    );
+    let vector_indexes = vec![vector_index_def];
+
+    SchemaBuf::new(
+        table_id,
+        handle_column,
+        version_column,
+        columns,
+        pk_col_ids,
+        0,
+        vector_indexes,
+        StorageClassSpec::default(),
+        None,
+    )
+    .into()
+}
+
+fn build_row_val_with_extra_col(
+    schema: &Schema,
+    ctx: &mut EvalContext,
+    i: usize,
+    extra_val: i64,
+) -> Vec<u8> {
+    let mut cols = vec![];
+    for col_info in schema
+        .columns
+        .iter()
+        .filter(|ci| !ci.flag().contains(FieldTypeFlag::PRIMARY_KEY))
+    {
+        match col_info.tp() {
+            FieldTypeTp::LongLong => {
+                if col_info.get_column_id() == 3 {
+                    cols.push(Column::new(3, Some(extra_val)));
+                } else {
+                    cols.push(Column::new(col_info.get_column_id(), Some(i as i64)));
+                }
+            }
+            FieldTypeTp::TiDbVectorFloat32 => {
+                let mut f32_vals = vec![];
+                for j in 0..col_info.get_column_len() {
+                    f32_vals.push(i as f32 + j as f32);
+                }
+                let vec_f32 = VectorFloat32::copy_from_f32(&f32_vals);
+                cols.push(Column::new(col_info.get_column_id(), Some(vec_f32)));
+            }
+            _ => unimplemented!(),
+        }
+    }
+    let mut val = vec![];
+    val.write_row(ctx, cols).unwrap();
+    val
 }
 
 fn decode_f64_vec_from_bytes(bytes: &[u8]) -> Vec<f64> {
