@@ -1639,6 +1639,69 @@ impl Block {
 
         true
     }
+
+    /// Sort rows by handle then version for tests.
+    /// Not implemented in efficient way, only for test use.
+    #[cfg(test)]
+    pub fn sort(&mut self) {
+        let len = self.length();
+        if len <= 1 {
+            return;
+        }
+
+        let int_handle = self.handles.get_fixed_size() == 8;
+        let mut order: Vec<usize> = (0..len).collect();
+        order.sort_by(|&a, &b| {
+            let handle_cmp = if int_handle {
+                let lhs = self.handles.get_int_handle_value(a);
+                let rhs = self.handles.get_int_handle_value(b);
+                lhs.cmp(&rhs)
+            } else {
+                self.handles
+                    .get_not_null_value(a)
+                    .cmp(self.handles.get_not_null_value(b))
+            };
+            if handle_cmp != std::cmp::Ordering::Equal {
+                return handle_cmp;
+            }
+            self.versions
+                .get_version(a)
+                .cmp(&self.versions.get_version(b))
+        });
+
+        let mut sorted_handles = ColumnBuffer::new(
+            self.handles.col_id(),
+            self.handles.get_fixed_size(),
+            self.handles.is_nullable(),
+        );
+        let mut sorted_versions = ColumnBuffer::new(
+            self.versions.col_id(),
+            self.versions.get_fixed_size(),
+            self.versions.is_nullable(),
+        );
+        let mut sorted_columns: Vec<ColumnBuffer> = self
+            .columns
+            .iter()
+            .map(|col| ColumnBuffer::new(col.col_id(), col.get_fixed_size(), col.is_nullable()))
+            .collect();
+
+        for &idx in &order {
+            sorted_handles.push_value(self.handles.get_not_null_value(idx));
+            sorted_versions
+                .push_version(self.versions.get_version(idx), self.versions.is_null(idx));
+            for (src, dst) in self.columns.iter().zip(sorted_columns.iter_mut()) {
+                if src.is_nullable() && src.is_null(idx) {
+                    dst.push_null();
+                } else {
+                    dst.push_value(src.get_not_null_value(idx));
+                }
+            }
+        }
+
+        self.handles = sorted_handles;
+        self.versions = sorted_versions;
+        self.columns = sorted_columns;
+    }
 }
 
 pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {

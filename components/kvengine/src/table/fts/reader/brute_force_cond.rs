@@ -408,15 +408,13 @@ impl Ord for HeapRow {
 
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
-
     use bytes::Buf;
     use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
     use tidb_query_datatype::FieldTypeTp;
 
     use super::{FtsBruteForceCondReader, SCORE_COLUMN_IDX};
     use crate::table::{
-        columnar::{Block, ColumnBuffer, ColumnarFilterReader, MockColumnarFilterReader},
+        columnar::{Block, ColumnarFilterReader, MockColumnarFilterReader},
         fts::{
             reader::VIRTUAL_SCORE_COLUMN_ID,
             test_util::{new_block, SchemaBuilder},
@@ -475,7 +473,7 @@ mod tests {
         let mut output = reader.read_all().await;
         assert_eq!(output.length(), 2);
 
-        sort_block(&mut output);
+        output.sort();
         let expected = new_block::<IntPk>(reader.get_schema(), |row| {
             row(1, 10, false, |datum| {
                 datum.null();
@@ -612,7 +610,7 @@ mod tests {
 
         let mut output = reader.read_all().await;
         assert_eq!(output.length(), 3);
-        sort_block(&mut output);
+        output.sort();
         let expected = new_block::<IntPk>(reader.get_schema(), |row| {
             row(1, 11, false, |datum| {
                 datum("already_scored");
@@ -666,68 +664,6 @@ mod tests {
         }
     }
 
-    fn sort_block(block: &mut Block) {
-        let len = block.length();
-        if len <= 1 {
-            return;
-        }
-
-        let int_handle = block.handles.get_fixed_size() == 8;
-        let mut order: Vec<usize> = (0..len).collect();
-        order.sort_by(|&a, &b| {
-            let handle_cmp = if int_handle {
-                let lhs = block.handles.get_int_handle_value(a);
-                let rhs = block.handles.get_int_handle_value(b);
-                lhs.cmp(&rhs)
-            } else {
-                block
-                    .handles
-                    .get_not_null_value(a)
-                    .cmp(block.handles.get_not_null_value(b))
-            };
-            if handle_cmp != Ordering::Equal {
-                return handle_cmp;
-            }
-            block
-                .versions
-                .get_version(a)
-                .cmp(&block.versions.get_version(b))
-        });
-
-        let mut sorted_handles = ColumnBuffer::new(
-            block.handles.col_id(),
-            block.handles.get_fixed_size(),
-            block.handles.is_nullable(),
-        );
-        let mut sorted_versions = ColumnBuffer::new(
-            block.versions.col_id(),
-            block.versions.get_fixed_size(),
-            block.versions.is_nullable(),
-        );
-        let mut sorted_columns: Vec<ColumnBuffer> = block
-            .columns
-            .iter()
-            .map(|col| ColumnBuffer::new(col.col_id(), col.get_fixed_size(), col.is_nullable()))
-            .collect();
-
-        for &idx in &order {
-            sorted_handles.push_value(block.handles.get_not_null_value(idx));
-            sorted_versions
-                .push_version(block.versions.get_version(idx), block.versions.is_null(idx));
-            for (src, dst) in block.columns.iter().zip(sorted_columns.iter_mut()) {
-                if src.is_nullable() && src.is_null(idx) {
-                    dst.push_null();
-                } else {
-                    dst.push_value(src.get_not_null_value(idx));
-                }
-            }
-        }
-
-        block.handles = sorted_handles;
-        block.versions = sorted_versions;
-        block.columns = sorted_columns;
-    }
-
     #[tokio::test]
     async fn with_score_topk_limits_results() {
         let schema = build_schema();
@@ -768,7 +704,7 @@ mod tests {
         let mut output = reader.read_all().await;
         assert_eq!(output.length(), 3);
 
-        sort_block(&mut output);
+        output.sort();
         let expected = new_block::<IntPk>(reader.get_schema(), |row| {
             row(2, 20, false, |datum| {
                 datum("rust beta");
@@ -825,7 +761,7 @@ mod tests {
 
         let mut output = reader.read_all().await;
         assert_eq!(output.length(), 3);
-        sort_block(&mut output);
+        output.sort();
         let expected = new_block::<IntPk>(reader.get_schema(), |row| {
             row(2, 20, false, |datum| {
                 datum("rust beta");

@@ -1,9 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{convert::TryInto, sync::Arc};
 
 use bytes::Bytes;
-use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
+use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
 use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
 use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
@@ -13,6 +13,7 @@ use crate::{
     compaction::CompactionPriority,
     dfs,
     dfs::FileType,
+    read::SnapAccess,
     shard::ShardDataBuilder,
     table::{
         columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache},
@@ -20,8 +21,8 @@ use crate::{
         fts::{
             lp_key,
             test_util::{
-                new_columnar, new_ded, new_packed, SchemaBuilder, TestColumnarFileBuilder,
-                TestDedicatedFileBuilder, TestPackedFileBuilder,
+                new_block, new_columnar, new_ded, new_packed, new_write_batch, SchemaBuilder,
+                TestColumnarFileBuilder, TestDedicatedFileBuilder, TestPackedFileBuilder,
             },
             EDedicatedFile, FtsCache, FtsLevels, IntPk, OrderedPkIterator, PackedFile, PkReader,
             PkType,
@@ -923,7 +924,9 @@ fn test_fts_l0_compaction_promote_l2() {
     let (engine, apply_tx) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
             opts.fts_build_options.max_l0_files = 1;
-            opts.fts_build_options.min_l2_lp_size = ReadableSize::kb(0);
+            // Ensure L1->L2 promotion relies on LP serialized size (regression coverage for
+            // EPackedFileLp::serialized_size).
+            opts.fts_build_options.min_l2_lp_size = ReadableSize(100);
         });
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
@@ -951,6 +954,15 @@ fn test_fts_l0_compaction_promote_l2() {
             }
         }),
     );
+    let l0_lp_size = block_on(async {
+        let mut iter = l0_file.lp_iter().unwrap();
+        iter.next_lp().await.unwrap().unwrap().serialized_size()
+    });
+    assert!(
+        l0_lp_size >= 100,
+        "test setup: expected LP size >= 100, got {}",
+        l0_lp_size
+    );
 
     let mut fts_levels = FtsLevels::default();
     fts_levels.track_index(table_id, index_id);
@@ -972,14 +984,18 @@ fn test_fts_l0_compaction_promote_l2() {
         || {
             let data = shard.get_data();
             data.fts_levels.l0().is_empty()
-                && data.fts_levels.l2().values().any(|files| !files.is_empty())
+                && (!data.fts_levels.l1().is_empty()
+                    || data.fts_levels.l2().values().any(|files| !files.is_empty()))
         },
         30,
     );
-    assert!(ok, "fts promotion to L2 failed");
+    assert!(ok, "fts L0 compaction did not finish");
 
     let mut current_data = shard.get_data();
-    assert!(current_data.fts_levels.l1().is_empty());
+    assert!(
+        current_data.fts_levels.l1().is_empty(),
+        "expected L0 compaction to promote to L2, but got L1 files"
+    );
     let initial_l2_files: Vec<EDedicatedFile> = current_data
         .fts_levels
         .l2()
@@ -1022,7 +1038,8 @@ fn test_fts_l0_compaction_promote_l2() {
         || {
             let data = shard.get_data();
             data.fts_levels.l0().is_empty()
-                && data.fts_levels.l2().values().any(|files| files.len() >= 2)
+                && (!data.fts_levels.l1().is_empty()
+                    || data.fts_levels.l2().values().any(|files| files.len() >= 2))
         },
         30,
     );
@@ -1061,6 +1078,100 @@ fn test_fts_l0_compaction_promote_l2() {
         8,
         "followup docs should be searchable"
     );
+}
+
+#[test]
+fn test_fts_l0_compaction_no_promotion_below_l2_threshold() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 96;
+    let index_id = 10;
+    let min_l2_lp_size = ReadableSize::mb(64);
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.fts_build_options.max_l0_files = 1;
+            opts.fts_build_options.min_l2_lp_size = min_l2_lp_size;
+        });
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let l0_id = id();
+    let l0_file = put_packed(
+        &engine,
+        l0_id,
+        new_packed(l0_id, 4000).lp(table_id, index_id, |d| {
+            for i in 0..2 {
+                d(i, 4000, false, format!("stayl1 payload {i}"));
+            }
+        }),
+    );
+    let l0_lp_size = block_on(async {
+        let mut iter = l0_file.lp_iter().unwrap();
+        iter.next_lp().await.unwrap().unwrap().serialized_size()
+    });
+    let min_l2_lp_size_usize: usize = min_l2_lp_size.0.try_into().unwrap();
+    assert!(
+        l0_lp_size < min_l2_lp_size_usize,
+        "test setup: expected LP size < {}, got {l0_lp_size}",
+        min_l2_lp_size.0
+    );
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    fts_levels.mut_l0(|files| files.push(l0_file));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l0().is_empty()
+                && (!data.fts_levels.l1().is_empty()
+                    || data.fts_levels.l2().values().any(|files| !files.is_empty()))
+        },
+        30,
+    );
+    assert!(ok, "fts L0 compaction did not finish");
+
+    let data = shard.get_data();
+    assert!(
+        data.fts_levels.l2().values().all(|files| files.is_empty()),
+        "expected no L2 promotion when below threshold"
+    );
+    assert!(
+        !data.fts_levels.l1().is_empty(),
+        "expected L1 outputs when not promoted to L2"
+    );
+    let stayl1_hits: usize = data
+        .fts_levels
+        .l1()
+        .iter()
+        .map(|file| search_packed(file, table_id, index_id, "stayl1").len())
+        .sum();
+    assert_eq!(stayl1_hits, 2, "stayl1 docs should be searchable in L1");
 }
 
 #[test]
@@ -1400,6 +1511,897 @@ fn test_fts_split_merge() {
         3,
         "should have 3 L2 files after merge"
     );
+}
+
+#[test]
+fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
+    ::test_util::init_log_for_test();
+
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 150;
+    let index_id = 1;
+    let text_col_id = 2;
+
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    // Schema includes the FTS index definition, but we intentionally do NOT track
+    // it in `FtsLevels` so `SnapAccessCore::new_fts_reader` must fall back to
+    // brute-force.
+    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: text_col_id,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
+
+    // Columnar L0 data (converted).
+    let col_file_id = id();
+    let col_file = put_columnar(
+        &engine,
+        new_columnar(col_file_id, 5).table::<IntPk>(&table_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(101);
+                datum("alpha from columnar");
+            });
+            row(2, 12, false, |datum| {
+                datum(202);
+                datum("alpha from columnar");
+            });
+            row(3, 11, false, |datum| {
+                datum(303);
+                datum("beta from columnar");
+            });
+        }),
+    );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, col_file);
+
+    // Memtable row data (unconverted).
+    let mem = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(4, 13, |datum| {
+                datum(404);
+                datum("alpha from memtable");
+            });
+        })
+        .finish_as_cf();
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_mem_tbls(vec![mem]);
+    builder.set_fts_levels(FtsLevels::default());
+    shard.set_data(builder.build());
+
+    let snap = SnapAccess::new(&shard);
+    let read_ts = 20;
+
+    // ========================
+    // WithScore (output schema excludes text column).
+    // ========================
+    let scored_query = make_scored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 10,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let scored_schema_no_text = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .fts_score_column(false)
+        .schema();
+    crate::table::fts::validate_schema(&scored_schema_no_text, &scored_query).unwrap();
+    let mut reader = snap
+        .new_fts_reader(
+            table_id,
+            scored_query.clone(),
+            scored_schema_no_text.clone(),
+            read_ts,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut out = block_on(async {
+        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.read_all().await
+    });
+    out.sort();
+    let expected = new_block::<IntPk>(&scored_schema_no_text, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+            datum(0.0);
+        });
+        row(2, 12, false, |datum| {
+            datum(202);
+            datum(0.0);
+        });
+        row(4, 13, false, |datum| {
+            datum(404);
+            datum(0.0);
+        });
+    });
+    assert!(out.cols_eq(&expected, true, &[1]));
+    let score_col = out.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..out.length() {
+        let score = f64::from_le_bytes(score_col.get_value(row).unwrap().try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    // ========================
+    // WithScore (output schema includes text column).
+    // ========================
+    let scored_schema_with_text = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_score_column(false)
+        .schema();
+    crate::table::fts::validate_schema(&scored_schema_with_text, &scored_query).unwrap();
+    let mut reader = snap
+        .new_fts_reader(
+            table_id,
+            scored_query.clone(),
+            scored_schema_with_text.clone(),
+            read_ts,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut out = block_on(async {
+        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.read_all().await
+    });
+    out.sort();
+    let expected = new_block::<IntPk>(&scored_schema_with_text, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+            datum("alpha from columnar");
+            datum(0.0);
+        });
+        row(2, 12, false, |datum| {
+            datum(202);
+            datum("alpha from columnar");
+            datum(0.0);
+        });
+        row(4, 13, false, |datum| {
+            datum(404);
+            datum("alpha from memtable");
+            datum(0.0);
+        });
+    });
+    assert!(out.cols_eq(&expected, true, &[1, text_col_id]));
+    let score_col = out.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..out.length() {
+        let score = f64::from_le_bytes(score_col.get_value(row).unwrap().try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    // ========================
+    // NoScore (output schema excludes both text and score).
+    // ========================
+    let noscore_query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 0,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let noscore_schema_no_text = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .schema();
+    crate::table::fts::validate_schema(&noscore_schema_no_text, &noscore_query).unwrap();
+    let mut reader = snap
+        .new_fts_reader(
+            table_id,
+            noscore_query.clone(),
+            noscore_schema_no_text.clone(),
+            read_ts,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut out = block_on(async {
+        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.read_all().await
+    });
+    out.sort();
+    let expected = new_block::<IntPk>(&noscore_schema_no_text, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+        });
+        row(2, 12, false, |datum| {
+            datum(202);
+        });
+        row(4, 13, false, |datum| {
+            datum(404);
+        });
+    });
+    assert!(out.eq(&expected));
+
+    // ========================
+    // NoScore (output schema includes text column).
+    // ========================
+    let noscore_schema_with_text = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .schema();
+    crate::table::fts::validate_schema(&noscore_schema_with_text, &noscore_query).unwrap();
+    let mut reader = snap
+        .new_fts_reader(
+            table_id,
+            noscore_query,
+            noscore_schema_with_text.clone(),
+            read_ts,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut out = block_on(async {
+        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.read_all().await
+    });
+    out.sort();
+    let expected = new_block::<IntPk>(&noscore_schema_with_text, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+            datum("alpha from columnar");
+        });
+        row(2, 12, false, |datum| {
+            datum(202);
+            datum("alpha from columnar");
+        });
+        row(4, 13, false, |datum| {
+            datum(404);
+            datum("alpha from memtable");
+        });
+    });
+    assert!(out.eq(&expected));
+}
+
+#[test]
+fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
+    ::test_util::init_log_for_test();
+
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 151;
+    let index_id = 1;
+    let text_col_id = 2;
+
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    // Schema includes FTS index definition, but we intentionally do NOT track it in
+    // `FtsLevels`, so `SnapAccessCore::new_fts_reader` must fall back to
+    // brute-force.
+    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: text_col_id,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
+
+    let mem = crate::table::memtable::CfTable::new();
+    let mem_old = crate::table::memtable::CfTable::new();
+    let col_levels = ColumnarLevels::new();
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_mem_tbls(vec![mem.clone(), mem_old.clone()]);
+    builder.set_fts_levels(FtsLevels::default());
+    shard.set_data(builder.build());
+
+    let snap = SnapAccess::new(&shard);
+
+    // Keep an older version in an "old" memtable so tombstones are preserved and
+    // can shadow it later.
+    new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(3, 15, |datum| {
+                datum(33);
+                datum("alpha row 3 v15");
+            });
+        })
+        .apply_to_cf(&mem_old, Some(&snap));
+
+    // MVCC setup:
+    // - 1: updated at ts=30 but still matches query.
+    // - 2: updated at ts=30 and no longer matches query.
+    // - 3: deleted at ts=25.
+    // - 4: inserted at ts=32.
+    new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(1, 10, |datum| {
+                datum(11);
+                datum("alpha row 1 v10");
+            });
+            row.v2(1, 30, |datum| {
+                datum(31);
+                datum("alpha row 1 v30");
+            });
+            row.v2(2, 12, |datum| {
+                datum(22);
+                datum("alpha row 2 v12");
+            });
+            row.v2(2, 30, |datum| {
+                datum(30);
+                datum("beta row 2 v30");
+            });
+            row.delete(3, 25);
+            row.v2(4, 32, |datum| {
+                datum(44);
+                datum("alpha row 4 v32");
+            });
+        })
+        .apply_to_cf(&mem, Some(&snap));
+
+    let read_ts_before = 20;
+    let read_ts_after = 35;
+
+    // ========================
+    // WithScore + text
+    // ========================
+    let scored_query = make_scored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 10,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let scored_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_score_column(false)
+        .schema();
+    crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
+    let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
+        let mut reader = snap
+            .new_fts_reader(
+                table_id,
+                scored_query.clone(),
+                scored_schema.clone(),
+                read_ts,
+                None,
+                None,
+            )
+            .unwrap();
+        block_on(async {
+            reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+            reader.read_all().await
+        })
+    };
+
+    let mut scored_before = read_scored(read_ts_before);
+    scored_before.sort();
+    let expected_before = new_block::<IntPk>(&scored_schema, |row| {
+        row(1, 10, false, |datum| {
+            datum(11);
+            datum("alpha row 1 v10");
+            datum(0.0);
+        });
+        row(2, 12, false, |datum| {
+            datum(22);
+            datum("alpha row 2 v12");
+            datum(0.0);
+        });
+        row(3, 15, false, |datum| {
+            datum(33);
+            datum("alpha row 3 v15");
+            datum(0.0);
+        });
+    });
+    assert!(scored_before.cols_eq(&expected_before, true, &[1, text_col_id]));
+    let score_col_before = scored_before.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..scored_before.length() {
+        let score =
+            f64::from_le_bytes(score_col_before.get_value(row).unwrap().try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    let mut scored_after = read_scored(read_ts_after);
+    scored_after.sort();
+    let expected_after = new_block::<IntPk>(&scored_schema, |row| {
+        row(1, 30, false, |datum| {
+            datum(31);
+            datum("alpha row 1 v30");
+            datum(0.0);
+        });
+        row(4, 32, false, |datum| {
+            datum(44);
+            datum("alpha row 4 v32");
+            datum(0.0);
+        });
+    });
+    assert!(scored_after.cols_eq(&expected_after, true, &[1, text_col_id]));
+    let score_col_after = scored_after.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..scored_after.length() {
+        let score = f64::from_le_bytes(score_col_after.get_value(row).unwrap().try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    // ========================
+    // NoScore + text
+    // ========================
+    let noscore_query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 0,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let noscore_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .schema();
+    crate::table::fts::validate_schema(&noscore_schema, &noscore_query).unwrap();
+    let read_noscore = |read_ts: u64| -> crate::table::columnar::Block {
+        let mut reader = snap
+            .new_fts_reader(
+                table_id,
+                noscore_query.clone(),
+                noscore_schema.clone(),
+                read_ts,
+                None,
+                None,
+            )
+            .unwrap();
+        block_on(async {
+            reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+            reader.read_all().await
+        })
+    };
+
+    let mut noscore_before = read_noscore(read_ts_before);
+    noscore_before.sort();
+    let expected_before = new_block::<IntPk>(&noscore_schema, |row| {
+        row(1, 10, false, |datum| {
+            datum(11);
+            datum("alpha row 1 v10");
+        });
+        row(2, 12, false, |datum| {
+            datum(22);
+            datum("alpha row 2 v12");
+        });
+        row(3, 15, false, |datum| {
+            datum(33);
+            datum("alpha row 3 v15");
+        });
+    });
+    assert!(noscore_before.eq(&expected_before));
+
+    let mut noscore_after = read_noscore(read_ts_after);
+    noscore_after.sort();
+    let expected_after = new_block::<IntPk>(&noscore_schema, |row| {
+        row(1, 30, false, |datum| {
+            datum(31);
+            datum("alpha row 1 v30");
+        });
+        row(4, 32, false, |datum| {
+            datum(44);
+            datum("alpha row 4 v32");
+        });
+    });
+    assert!(noscore_after.eq(&expected_after));
+}
+
+#[test]
+fn test_fts_reader_indexed_end_to_end_scored_and_unscored() {
+    ::test_util::init_log_for_test();
+
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 160;
+    let index_id = 2;
+    let text_col_id = 2;
+
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: text_col_id,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
+
+    // Build a row-based L0 table that serves as the backing store for join.
+    //
+    // These rows must be visible for exact (handle, version) lookups.
+    let row_l0_id = id();
+    let row_l0 = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(1001, 50, |datum| {
+                datum(11);
+                datum("alpha row 1001");
+            });
+            row.v2(1002, 40, |datum| {
+                datum(22);
+                datum("alpha row 1002 v40");
+            });
+            row.v2(1003, 40, |datum| {
+                datum(33);
+                datum("alpha row 1003 v40");
+            });
+            row.v2(1005, 40, |datum| {
+                datum(55);
+                datum("alpha row 1005 v40");
+            });
+            row.v2(1006, 52, |datum| {
+                datum(66);
+                datum("alpha row 1006");
+            });
+        })
+        .finish_as_sst_l0(row_l0_id);
+
+    // Memtable holds unindexed updates / deletes and new data.
+    //
+    // For MVCC / visibility:
+    // - 1002: newer *indexed* version exists but does NOT match query; old indexed
+    //   hit must disappear at a larger `read_ts` (indexed-only visibility).
+    // - 1003: newer *unindexed* update overlaps with indexed hit; old indexed hit
+    //   must disappear at a larger `read_ts` (indexed+unindexed visibility).
+    // - 1005: newer *unindexed* delete overlaps with indexed hit; old indexed hit
+    //   must disappear at a larger `read_ts` (indexed+unindexed visibility).
+    let mem = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            // Newer unindexed update that should shadow the indexed hit for 1003.
+            row.v2(1003, 60, |datum| {
+                datum(333);
+                datum("beta row 1003");
+            });
+            // Unindexed row that should be matched by brute-force after MVCC.
+            row.v2(1004, 55, |datum| {
+                datum(14);
+                datum("alpha mem 1004");
+            });
+        })
+        .finish_as_cf();
+
+    // Unconverted row L0 (unindexed) that should be included as brute-force input.
+    let unconv_l0_id = id();
+    let unconv_l0 = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(1007, 53, |datum| {
+                datum(77);
+                datum("alpha unconverted l0 1007");
+            });
+        })
+        .finish_as_sst_l0(unconv_l0_id);
+
+    // Columnar L0: one file is considered tracked (indexed) and should be skipped
+    // by the "unindexed data" readers; another is untracked and should be read
+    // directly.
+    let tracked_col_file_id = id();
+    let tracked_col_file = put_columnar(
+        &engine,
+        new_columnar(tracked_col_file_id, 10).table::<IntPk>(&table_schema, |row| {
+            row(1001, 50, false, |datum| {
+                datum(111);
+                datum("alpha col tracked");
+            });
+        }),
+    );
+    let untracked_col_file_id = id();
+    let untracked_col_file = put_columnar(
+        &engine,
+        new_columnar(untracked_col_file_id, 200).table::<IntPk>(&table_schema, |row| {
+            row(1006, 52, false, |datum| {
+                datum(666);
+                datum("alpha col untracked");
+            });
+        }),
+    );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.unconverted_l0s.push(unconv_l0.clone());
+    col_levels.add_file(0, tracked_col_file);
+    col_levels.add_file(0, untracked_col_file);
+
+    // FTS index (packed L0):
+    // - "old" file: contains hits that match the query.
+    // - "new" file: only contains a newer version for 1002 that does NOT match the
+    //   query, to test indexed-only visibility.
+    let fts_old_id = id();
+    let fts_old = put_packed(
+        &engine,
+        fts_old_id,
+        new_packed(fts_old_id, 100).lp(table_id, index_id, |d| {
+            d(1001, 50, false, "alpha indexed 1001");
+            d(1002, 40, false, "alpha indexed 1002 v40");
+            d(1003, 40, false, "alpha indexed 1003 v40");
+            d(1005, 40, false, "alpha indexed 1005 v40");
+        }),
+    );
+    let fts_new_id = id();
+    let fts_new = put_packed(
+        &engine,
+        fts_new_id,
+        new_packed(fts_new_id, 150).lp(table_id, index_id, |d| {
+            d(1002, 60, false, "beta indexed 1002 v60");
+        }),
+    );
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    fts_levels.mut_l0(|files| {
+        files.push(fts_old);
+        files.push(fts_new);
+    });
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_l0_tbls(vec![row_l0, unconv_l0]);
+    builder.set_mem_tbls(vec![mem.clone()]);
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+
+    let snap = SnapAccess::new(&shard);
+
+    // Newer unindexed delete that should shadow the indexed hit for 1005.
+    // `CfTable::put_batch` needs a snapshot to decide whether to keep a tombstone
+    // (vs dropping it when no older versions exist).
+    new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.delete(1005, 60);
+        })
+        .apply_to_cf(&mem, Some(&snap));
+
+    let read_ts_before = 55;
+    let read_ts_after = 70;
+    let start = 1000i64;
+    let end = Some(1008i64);
+    // For `SnapAccessCore::new_fts_reader` bounds, int handles are encoded in TiDB
+    // row-key format (memcomparable i64), not little-endian.
+    let start_bytes = Bytes::copy_from_slice(&IntPk::encode(start));
+    let end_bytes = end.map(|e| Bytes::copy_from_slice(&IntPk::encode(e)));
+
+    // Full Data layout:
+    //   ShardData(table_id=160)
+    //   ├─ Row storage (WRITE_CF)
+    //   │  ├─ l0_tbls: [row_l0, unconv_l0]
+    //   │  │  ├─ row_l0: 1001@50, 1002@40, 1003@40, 1005@40, 1006@52
+    //   │  │  └─ unconv_l0: 1007@53
+    //   │  └─ mem_tbls: [mem]
+    //   │     ├─ 1003@60 = "beta row 1003" (unindexed update)
+    //   │     ├─ 1004@55 = "alpha mem 1004" (unindexed new row)
+    //   │     └─ 1005@60 = DELETE tombstone (unindexed delete)
+    //   │
+    //   ├─ Columnar storage (L0 files)
+    //   │  └─ col_levels.level0.files:
+    //   │     ├─ tracked_col_file  snap_version=10  (<= watermark)
+    //   │     │    - 1001@50 text="alpha col tracked"
+    //   │     └─ untracked_col_file snap_version=200 (> watermark)
+    //   │          - 1006@52 text="alpha col untracked"
+    //   │
+    //   └─ FTS index storage
+    //       └─ fts_levels (track_index + l0 files)
+    //           ├─ fts_old snap_version=100: 1001@50,1002@40,1003@40,1005@40
+    //           └─ fts_new snap_version=150: 1002@60 ("beta ...", not matching)
+    //           => l0_snap_version watermark = 150
+
+    // ========================
+    // WithScore
+    // ========================
+    let scored_query = make_scored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 10,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let scored_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_score_column(false)
+        .schema();
+    crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
+    let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
+        let mut reader = snap
+            .new_fts_reader(
+                table_id,
+                scored_query.clone(),
+                scored_schema.clone(),
+                read_ts,
+                Some(start_bytes.clone()),
+                end_bytes.clone(),
+            )
+            .unwrap();
+        block_on(async {
+            reader.set_int_handle_range(start, end).await.unwrap();
+            reader.read_all().await
+        })
+    };
+
+    // MVCC / visibility assertions for WithScore.
+    let mut scored_before = read_scored(read_ts_before);
+    scored_before.sort();
+    let expected_before = new_block::<IntPk>(&scored_schema, |row| {
+        row(1001, 50, false, |datum| {
+            datum(11);
+            datum("alpha row 1001");
+            datum(0.0);
+        });
+        row(1002, 40, false, |datum| {
+            datum(22);
+            datum("alpha row 1002 v40");
+            datum(0.0);
+        });
+        row(1003, 40, false, |datum| {
+            datum(33);
+            datum("alpha row 1003 v40");
+            datum(0.0);
+        });
+        row(1004, 55, false, |datum| {
+            datum(14);
+            datum("alpha mem 1004");
+            datum(0.0);
+        });
+        row(1005, 40, false, |datum| {
+            datum(55);
+            datum("alpha row 1005 v40");
+            datum(0.0);
+        });
+        row(1006, 52, false, |datum| {
+            datum(66);
+            datum("alpha col untracked");
+            datum(0.0);
+        });
+        row(1007, 53, false, |datum| {
+            datum(77);
+            datum("alpha unconverted l0 1007");
+            datum(0.0);
+        });
+    });
+    assert!(scored_before.cols_eq(&expected_before, true, &[1, text_col_id]));
+
+    let mut scored_after = read_scored(read_ts_after);
+    scored_after.sort();
+    let expected_after = new_block::<IntPk>(&scored_schema, |row| {
+        row(1001, 50, false, |datum| {
+            datum(11);
+            datum("alpha row 1001");
+            datum(0.0);
+        });
+        row(1004, 55, false, |datum| {
+            datum(14);
+            datum("alpha mem 1004");
+            datum(0.0);
+        });
+        row(1006, 52, false, |datum| {
+            datum(66);
+            datum("alpha col untracked");
+            datum(0.0);
+        });
+        row(1007, 53, false, |datum| {
+            datum(77);
+            datum("alpha unconverted l0 1007");
+            datum(0.0);
+        });
+    });
+    assert!(scored_after.cols_eq(&expected_after, true, &[1, text_col_id]));
+
+    let score_col_before = scored_before.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..scored_before.length() {
+        let score =
+            f64::from_le_bytes(score_col_before.get_value(row).unwrap().try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+    let score_col_after = scored_after.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..scored_after.length() {
+        let score = f64::from_le_bytes(score_col_after.get_value(row).unwrap().try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    // ========================
+    // NoScore
+    // ========================
+    let noscore_query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 0,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let noscore_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .schema();
+    crate::table::fts::validate_schema(&noscore_schema, &noscore_query).unwrap();
+    let read_noscore = |read_ts: u64| -> crate::table::columnar::Block {
+        let mut reader = snap
+            .new_fts_reader(
+                table_id,
+                noscore_query.clone(),
+                noscore_schema.clone(),
+                read_ts,
+                Some(start_bytes.clone()),
+                end_bytes.clone(),
+            )
+            .unwrap();
+        block_on(async {
+            reader.set_int_handle_range(start, end).await.unwrap();
+            reader.read_all().await
+        })
+    };
+
+    // MVCC / visibility assertions for NoScore.
+    let mut noscore_before = read_noscore(read_ts_before);
+    noscore_before.sort();
+    let expected_before = new_block::<IntPk>(&noscore_schema, |row| {
+        row(1001, 50, false, |datum| {
+            datum(11);
+            datum("alpha row 1001");
+        });
+        row(1002, 40, false, |datum| {
+            datum(22);
+            datum("alpha row 1002 v40");
+        });
+        row(1003, 40, false, |datum| {
+            datum(33);
+            datum("alpha row 1003 v40");
+        });
+        row(1004, 55, false, |datum| {
+            datum(14);
+            datum("alpha mem 1004");
+        });
+        row(1005, 40, false, |datum| {
+            datum(55);
+            datum("alpha row 1005 v40");
+        });
+        row(1006, 52, false, |datum| {
+            datum(66);
+            datum("alpha col untracked");
+        });
+        row(1007, 53, false, |datum| {
+            datum(77);
+            datum("alpha unconverted l0 1007");
+        });
+    });
+    assert!(noscore_before.eq(&expected_before));
+
+    let mut noscore_after = read_noscore(read_ts_after);
+    noscore_after.sort();
+    let expected_after = new_block::<IntPk>(&noscore_schema, |row| {
+        row(1001, 50, false, |datum| {
+            datum(11);
+            datum("alpha row 1001");
+        });
+        row(1004, 55, false, |datum| {
+            datum(14);
+            datum("alpha mem 1004");
+        });
+        row(1006, 52, false, |datum| {
+            datum(66);
+            datum("alpha col untracked");
+        });
+        row(1007, 53, false, |datum| {
+            datum(77);
+            datum("alpha unconverted l0 1007");
+        });
+    });
+    assert!(noscore_after.eq(&expected_after));
 }
 
 fn collect_packed_handles(file: &PackedFile, table_id: i64) -> Vec<i64> {
