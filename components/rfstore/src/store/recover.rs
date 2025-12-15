@@ -12,7 +12,7 @@ use kvengine::{
         tiny_meta::{MetaPackReader, MetaPackScheduler},
         SnapVersion,
     },
-    Engine, FilePrepareType, Shard, ShardMeta,
+    Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -373,12 +373,12 @@ fn recover_change_set(
             // synchronously.
             let cs1 = ctx.engine.prepare_change_set(
                 std::mem::take(&mut cs),
-                false,
-                FilePrepareType::from_shard_meta(meta),
-                None,
-                None,
-                encryption_key.cloned(),
-                meta_pack_reader,
+                PrepareOpts {
+                    prepare_type: FilePrepareType::from_shard_meta(meta),
+                    encryption_key: encryption_key.cloned(),
+                    meta_pack_reader,
+                    ..Default::default()
+                },
             )?;
             ctx.engine.apply_change_set(&cs1)?;
             cs = cs1.into_inner();

@@ -20,6 +20,7 @@ use tikv_util::{
     codec::number::{U32_SIZE, U64_SIZE, U8_SIZE},
     config::ReadableSize,
     mpsc::{paired_callback, Receiver, Sender},
+    sys::thread::StdThreadBuildWrapper,
     time::Instant,
 };
 
@@ -68,21 +69,6 @@ impl TinyMeta {
             return Err(Error::InvalidFileSize);
         };
         Ok(self.data.slice(off..))
-    }
-
-    pub fn from_table_data(
-        file_id: u64,
-        ftype: FileType,
-        data: &[u8],
-        is_table_meta_data: bool,
-    ) -> Result<TypedTinyMeta> {
-        match ftype {
-            FileType::Sst => {
-                let sst_meta = SstTinyMeta::from_table_data(file_id, data, is_table_meta_data)?;
-                Ok(TypedTinyMeta::Sst(sst_meta))
-            }
-            _ => Ok(TypedTinyMeta::None),
-        }
     }
 
     pub fn marshal(&self) -> Result<Vec<u8>> {
@@ -208,62 +194,6 @@ impl TryFrom<TinyMeta> for SstTinyMeta {
 }
 
 impl SstTinyMeta {
-    fn from_table_data(file_id: u64, data: &[u8], is_table_meta_data: bool) -> Result<Self> {
-        let data_len = data.len();
-        let Some(footer_off) = data_len.checked_sub(SsTable::footer_size()) else {
-            error!("SstTinyMeta: extract_footer: invalid file size";
-                "file" => file_id, "data_len" => data_len, "footer_length" => SsTable::footer_size());
-            return Err(Error::InvalidFileSize);
-        };
-        let footer_data = &data[footer_off..];
-        let mut footer = sstable::Footer::default();
-        footer.unmarshal(&footer_data);
-        if !footer.is_match() {
-            error!("SstTinyMeta: footer not match";
-                "file" => file_id, "footer" => LogValue::value(&footer_data));
-            debug_assert!(false);
-            return Err(Error::CorruptedMetaPack(format!(
-                "SstTinyMeta: footer not match: {}",
-                file_id
-            )));
-        }
-
-        let off = if is_table_meta_data {
-            let Some(off) = footer.tiny_meta_offset().checked_sub(footer.meta_offset()) else {
-                error!("SstTinyMeta: extract_tiny_meta: invalid footer";
-                    "file" => file_id, "footer" => LogValue::value(&footer_data));
-                debug_assert!(false);
-                return Err(Error::CorruptedMetaPack(format!(
-                    "SstTinyMeta: invalid footer: {}",
-                    file_id
-                )));
-            };
-            off as usize
-        } else {
-            0
-        };
-
-        if data_len < off {
-            error!("SstTinyMeta: extract_tiny_meta: invalid data length";
-                "file" => file_id, "data_len" => data_len, "off" => off);
-            debug_assert!(false);
-            return Err(Error::CorruptedMetaPack(format!(
-                "SstTinyMeta: invalid data length: {}",
-                file_id
-            )));
-        }
-
-        let tiny_meta_data = &data[off..];
-        Ok(Self {
-            inner: TinyMeta {
-                file_id,
-                _reserved: 0,
-                data: Bytes::copy_from_slice(tiny_meta_data),
-            },
-            footer,
-        })
-    }
-
     fn try_read(&self, off: u64, length: usize) -> Option<Bytes> {
         let tiny_meta_off = self.footer.tiny_meta_offset() as u64;
         if off >= tiny_meta_off && off + length as u64 <= self.file_size() {
@@ -462,6 +392,10 @@ impl ReaderCore {
     pub fn len(&self) -> usize {
         self.metas.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.metas.is_empty()
+    }
 }
 
 pub enum MetaPackTask {
@@ -502,13 +436,45 @@ impl Default for MetaPackConfig {
     }
 }
 
+#[derive(Default, Clone)]
+pub struct CompactKeeper(Arc<CompactKeeperCore>);
+
+#[derive(Default)]
+pub struct CompactKeeperCore {
+    counter: Arc<()>,
+}
+
+pub struct CompactPauseGuard(Arc<()>);
+
+impl CompactKeeperCore {
+    pub fn pause(&self) -> CompactPauseGuard {
+        CompactPauseGuard(self.counter.clone())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        Arc::strong_count(&self.counter) > 1
+    }
+}
+
+impl ops::Deref for CompactKeeper {
+    type Target = CompactKeeperCore;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
 pub struct MetaPacker {
     config: MetaPackConfig,
     path: PathBuf,
+
     worker_tx: Sender<MetaPackTask>,
     worker_rx: Option<Receiver<MetaPackTask>>,
+
     reader: Option<MetaPackReader>,
     init_metas_count: usize,
+
+    compact_keeper: CompactKeeper,
 }
 
 impl MetaPacker {
@@ -526,6 +492,10 @@ impl MetaPacker {
                 }
             }
         }
+    }
+
+    pub fn compact_keeper(&self) -> CompactKeeper {
+        self.compact_keeper.clone()
     }
 }
 
@@ -556,6 +526,7 @@ impl MetaPacker {
             worker_rx: Some(rx),
             reader: Some(reader),
             init_metas_count,
+            compact_keeper: CompactKeeper::default(),
         })
     }
 
@@ -586,13 +557,14 @@ impl MetaPacker {
             path: self.path.clone(),
             rx: self.worker_rx.take().unwrap(),
             kv,
+            compact_keeper: self.compact_keeper.clone(),
             writer: Some(writer),
             metas_count: self.init_metas_count,
             written_bytes: 0,
         };
         std::thread::Builder::new()
             .name("metas-packer".to_string())
-            .spawn(move || {
+            .spawn_wrapper(move || {
                 worker.run();
             })
             .unwrap();
@@ -605,6 +577,7 @@ struct MetasPackWorker {
     path: PathBuf,
     rx: Receiver<MetaPackTask>,
     kv: crate::Engine,
+    compact_keeper: CompactKeeper,
 
     writer: Option<BufWriter<File>>,
 
@@ -622,7 +595,10 @@ impl MetasPackWorker {
                         continue;
                     }
 
-                    if self.written_bytes >= self.config.try_compact_threshold.0 {
+                    if self.written_bytes >= 10 * self.config.try_compact_threshold.0
+                        || (self.written_bytes >= self.config.try_compact_threshold.0
+                            && !self.compact_keeper.is_paused())
+                    {
                         self.written_bytes = 0;
                         self.try_compact();
                     }
