@@ -7,7 +7,9 @@ use std::{
 };
 
 use futures::executor::block_on;
+use kvengine::dfs::S3Fs;
 use pd_client::PdClient;
+use rfengine::TouchObjectsController;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
     config::ReadableDuration,
@@ -28,12 +30,16 @@ use crate::{
         SharedResult,
     },
     error::{Error, SharedError},
-    metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
+    metrics::{
+        NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS,
+        NATIVE_BR_TOUCHED_OBJECTS,
+    },
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
 const MIN_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 const MIN_BATCH_INTERVAL: Duration = Duration::from_secs(1);
+const TOUCH_TIP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 type InstantBackupCallback = Box<dyn FnOnce(SharedResult<Arc<IncrementalBackupFile>>) + Send>;
 
@@ -175,6 +181,9 @@ struct BackupRunner {
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful backup.
     last_backup_meta: Option<ClusterBackupMeta>,
+    last_touch_time: Option<Instant>,
+
+    touch_controller: TouchObjectsController,
 
     pending_reqs: Vec<BackupRequest>,
     pending_batches: Vec<BackupBatch>,
@@ -189,6 +198,9 @@ impl BackupRunner {
         periodic_backup_interval: Duration,
         batch_interval: Duration,
     ) -> Self {
+        let s3fs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
+        let touch_controller = TouchObjectsController::new(Arc::clone(&s3fs))
+            .with_touched_counter(NATIVE_BR_TOUCHED_OBJECTS.clone());
         Self {
             config,
             pd_client,
@@ -197,6 +209,8 @@ impl BackupRunner {
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
             last_backup_meta: None,
+            last_touch_time: None,
+            touch_controller,
             pending_reqs: vec![],
             pending_batches: vec![],
             stop: false,
@@ -340,8 +354,9 @@ impl BackupRunner {
                 info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
                 self.last_backup_ts = backup_ts;
                 if self.periodic_backup_enabled() {
-                    self.last_backup_meta = Some(backup_meta);
+                    self.last_backup_meta = Some(backup_meta.clone());
                     self.try_update_service_safe_point(backup_ts);
+                    self.touch_tip_objects_from_meta(&backup_meta);
                 }
 
                 NATIVE_BR_BACKUP_SUCCESS.inc();
@@ -359,6 +374,35 @@ impl BackupRunner {
                     req.cb(Err(err.clone()));
                 }
             }
+        }
+    }
+
+    fn touch_tip_objects_from_meta(&mut self, meta: &ClusterBackupMeta) {
+        if !meta.get_is_lightweight() || !self.should_touch_tip_objects() {
+            return;
+        }
+
+        info!("backup worker: will touch tip objects."; "last_touch_time" => ?self.last_touch_time);
+        for store in meta.get_stores() {
+            let store_id = store.get_store_id();
+            let epoch = store.get_epoch();
+            match block_on(self.touch_controller.touch_tip_objects(store_id, epoch)) {
+                Ok(touched) => {
+                    info!("backup worker: touched tip objects"; "store_id" => store_id, "epoch" => epoch, "touched" => touched);
+                }
+                Err(err) => {
+                    warn!("backup worker: failed to touch tip objects"; "store_id" => store_id, "epoch" => epoch, "err" => ?err);
+                }
+            }
+        }
+
+        self.last_touch_time = Some(Instant::now_coarse());
+    }
+
+    fn should_touch_tip_objects(&self) -> bool {
+        match self.last_touch_time {
+            None => true,
+            Some(last) => last.saturating_elapsed() >= TOUCH_TIP_INTERVAL,
         }
     }
 

@@ -42,4 +42,10 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 16).unwrap()
     )
     .unwrap();
+    pub static ref NATIVE_BR_TOUCHED_OBJECTS: IntCounterVec = register_int_counter_vec!(
+        "native_br_touched_objects_total",
+        "Number of touched objects per store during lightweight backup",
+        &["store_id"]
+    )
+    .unwrap();
 }

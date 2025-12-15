@@ -35,6 +35,7 @@ use native_br::{
 };
 use pd_client::{pd_control::KeyspaceMeta, PdClient};
 use rand::prelude::*;
+use rfengine::TouchObjectsController;
 use rstest::{fixture, rstest};
 use schema::schema::StorageClass;
 use security::{SecurityConfig, SecurityManager};
@@ -600,6 +601,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
                 &mut cluster,
                 &dfs_config,
                 security_config.clone(),
+                &mut oss,
                 keyspace_id,
                 data_count,
                 options.lightweight,
@@ -618,6 +620,7 @@ fn test_restore_archived_keyspace_impl(
     cluster: &mut ServerCluster,
     dfs_config: &DFSConfig,
     security_config: SecurityConfig,
+    oss: &mut ObjectStorageService,
     keyspace_id: u32,
     data_count: usize,
     lightweight: bool,
@@ -646,6 +649,7 @@ fn test_restore_archived_keyspace_impl(
         dfs_config.s3_region.clone(),
         dfs_config.s3_bucket.clone(),
     ));
+    let touch_controller = TouchObjectsController::new(s3fs.clone());
     let reporter = Arc::new(DummyStepReporter::default());
 
     let pd_client = cluster.get_pd_client();
@@ -666,6 +670,26 @@ fn test_restore_archived_keyspace_impl(
     let mut ref_store_list = Vec::with_capacity(BACKUP_DAYS);
     let mut last_ref_store = client.dump_ref_store();
     for idx in 0..BACKUP_DAYS {
+        // Simulate daily time passing so object mtimes reflect the logical archive
+        // date.
+        let archive_day = date_time.and_utc();
+        oss.set_as_if_date(Some(archive_day));
+
+        // Continuously expire WAL objects under `store_backup` to verify archiving can
+        // fall back to the previous archive when WAL chunks have been GC-ed.
+        if idx > 0 {
+            // Wait a while to allow rfengine to touch objects in current epoch.
+            std::thread::sleep(Duration::from_millis(128));
+            let wal_prefix = format!(
+                "{}/{}/store_backup",
+                dfs_config.s3_bucket, dfs_config.prefix
+            );
+            let expired = oss
+                .expire_path(&wal_prefix, Duration::from_secs(2 * 24 * 60 * 60))
+                .unwrap();
+            info!("expired wal objects before archiving"; "case_idx" => case_idx, "loop_idx" => loop_idx, "backup_idx" => idx, "expired" => expired, "day" => %archive_day.date_naive());
+        }
+
         // Import data.
         let commit_action = CommitAction::AsyncCommitSecondaryKeys(Duration::MAX);
         let write_method = [TxnWriteMethod::Normal, TxnWriteMethod::FileBased]
@@ -720,6 +744,16 @@ fn test_restore_archived_keyspace_impl(
 
         for node_id in cluster.get_nodes() {
             cluster.get_rfengine(node_id).upload_wal_chunk();
+        }
+
+        if lightweight {
+            for store in backup_meta.get_stores() {
+                runtime
+                    .block_on(
+                        touch_controller.touch_tip_objects(store.get_store_id(), store.get_epoch()),
+                    )
+                    .expect("touch tip objects");
+            }
         }
 
         // Archive backup.
