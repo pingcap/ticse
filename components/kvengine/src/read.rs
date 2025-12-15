@@ -2338,6 +2338,7 @@ pub struct CloudColumnarReaders {
     columns: Vec<ColumnInfo>,
     scan_ctx: TableScanCtx,
     ann_query_info: Arc<tipb::AnnQueryInfo>,
+    fts_query_info: Arc<tipb::FtsQueryInfo>,
     ia_ctx: IaCtx,
     start_ts: u64,
 }
@@ -2349,6 +2350,7 @@ impl CloudColumnarReaders {
         columns: Vec<ColumnInfo>,
         scan_ctx: TableScanCtx,
         ann_query_info: tipb::AnnQueryInfo,
+        fts_query_info: tipb::FtsQueryInfo,
         ia_ctx: IaCtx,
         start_ts: u64,
     ) -> Self {
@@ -2359,6 +2361,7 @@ impl CloudColumnarReaders {
             columns,
             scan_ctx,
             ann_query_info: Arc::new(ann_query_info),
+            fts_query_info: Arc::new(fts_query_info),
             ia_ctx,
             start_ts,
         }
@@ -2376,6 +2379,7 @@ impl CloudColumnarReaders {
                     &self.columns,
                     &self.scan_ctx,
                     Arc::clone(&self.ann_query_info),
+                    Arc::clone(&self.fts_query_info),
                     self.start_ts,
                 )
                 .map_err(|e| crate::table::Error::Other(e.to_string()))?,
@@ -2397,6 +2401,7 @@ impl CloudColumnarReaders {
                         &self.columns,
                         &self.scan_ctx,
                         self.ann_query_info.clone(),
+                        Arc::clone(&self.fts_query_info),
                         self.start_ts,
                     )
                     .map_err(|e| crate::table::Error::Other(e.to_string()))?,
@@ -2438,7 +2443,7 @@ impl CloudColumnarReaders {
 
 pub struct CloudColumnarReader {
     tag: String,
-    reader: Box<ColumnarMvccReader>,
+    reader: Box<dyn ColumnarFilterReader>,
     ranges: Vec<tipb::KeyRange>,
     block: Block,
     schema: Schema,
@@ -2459,8 +2464,38 @@ impl CloudColumnarReader {
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
         ann_query: Arc<tipb::AnnQueryInfo>,
+        fts_query: Arc<tipb::FtsQueryInfo>,
         start_ts: u64,
     ) -> Result<Self> {
+        use crate::table::fts;
+
+        let fts_mvcc_reader = if fts_query.get_query_type() != tipb::FtsQueryType::FtsQueryTypeInvalid {
+            let fts_schema = snap_access
+                .new_schema_from_columns(table_id, columns)
+                .ok_or(crate::Error::Other(
+                    "construct schema from columns failed".to_string().into(),
+                ))?;
+            let query = fts::wrap_fts_pb(fts_query.as_ref().clone())
+                .map_err(|e| Error::Other(e.into()))?;
+            fts::validate_schema(&fts_schema, &query)
+                .map_err(|e| Error::Other(e.into()))?;
+
+            let fts_mvcc_result = snap_access.new_fts_reader(
+                table_id,
+                query,
+                fts_schema,
+                start_ts,
+                None,
+                None,
+            )?;
+
+            info!("use fts_index_reader to perform full text search.");
+
+            Some(fts_mvcc_result)
+        } else {
+            None
+        };
+
         let mvcc_reader = if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType {
             let index_id = ann_query.get_index_id();
             let target = ann_query
@@ -2534,9 +2569,13 @@ impl CloudColumnarReader {
         let schema = Schema::new(schema_buf);
         let block = Block::new(&schema);
 
+        let reader: Box<dyn ColumnarFilterReader> = match fts_mvcc_reader {
+            Some(reader) => reader,
+            None => Box::new(mvcc_reader),
+        };
         let reader = Self {
             tag: snap_access.get_tag().to_string(),
-            reader: Box::new(mvcc_reader),
+            reader,
             ranges,
             block,
             schema: schema.clone(),

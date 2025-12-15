@@ -402,6 +402,7 @@ impl CloudHelper {
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
         ann_query_info: tipb::AnnQueryInfo,
+        fts_query_info: tipb::FtsQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReaders, Error> {
         let dfs = self.dfs.clone();
@@ -457,6 +458,7 @@ impl CloudHelper {
                     columns.to_vec(),
                     scan_ctx,
                     ann_query_info,
+                    fts_query_info,
                     self.ia_ctx.clone(),
                     start_ts,
                 );

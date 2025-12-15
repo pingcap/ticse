@@ -654,6 +654,18 @@ pub trait ColumnarFilterReader: Send {
     ) -> crate::table::Result<()>;
     fn get_schema(&self) -> &Schema;
 
+    fn reset(&mut self) {}
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        _tag: &str,
+        _ia_mgr: &IaManager,
+        _keyspace_id: u32,
+        _timeout: Duration,
+    ) -> crate::table::Result<Option<f64>> {
+        Ok(None)
+    }
+
     // Try read block, return the number of rows read and whether the reader is
     // drained.
     async fn try_read_block(
@@ -873,6 +885,21 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         self.src.schema()
     }
 
+    fn reset(&mut self) {
+        self.src.reset().unwrap();
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> crate::table::Result<Option<f64>> {
+        ColumnarMvccReader::prefetch_ia_remote_segments(self, tag, ia_mgr, keyspace_id, timeout)
+            .await
+    }
+
     async fn try_read_block(
         &mut self,
         block: &mut Block,
@@ -996,6 +1023,13 @@ impl ColumnarFilterReader for ColumnarCompactReader {
         self.src.schema()
     }
 
+    fn reset(&mut self) {
+        self.src.reset().unwrap();
+        self.filter.clear();
+        self.prev_int_handle = None;
+        self.prev_common_handle.clear();
+    }
+
     async fn try_read_block(
         &mut self,
         block: &mut Block,
@@ -1109,6 +1143,11 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
 
     fn get_schema(&self) -> &Schema {
         self.src.schema()
+    }
+
+    fn reset(&mut self) {
+        self.src.reset().unwrap();
+        self.filter.clear();
     }
 
     async fn try_read_block(
