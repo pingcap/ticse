@@ -1426,6 +1426,7 @@ impl EngineCore {
             new_levels.remove_l2_files(update.get_l2_remove_files().iter().copied());
         }
 
+        let mut l0_add_rows = 0;
         new_levels.mut_l0(|l0_files| {
             for fts_l0_file_ref in update.get_l0_add_files() {
                 let fts_l0_file = cs
@@ -1433,9 +1434,11 @@ impl EngineCore {
                     .get(&fts_l0_file_ref.get_id())
                     .unwrap()
                     .clone();
+                l0_add_rows += fts_l0_file.props().get_pk_total();
                 l0_files.push(fts_l0_file);
             }
         });
+        let mut l1_add_rows = 0;
         new_levels.mut_l1(|l1| {
             for file_ref in update.get_l1_add_files() {
                 let file = cs
@@ -1443,14 +1446,19 @@ impl EngineCore {
                     .get(&file_ref.get_id())
                     .cloned()
                     .expect("missing FTS L1 file in changeset");
+                l1_add_rows += file.props().get_pk_total();
                 l1.push(file);
             }
         });
+        let mut l2_add_rows = 0;
         new_levels.insert_l2_files(update.get_l2_add_files().iter().map(|file_ref| {
-            cs.fts_l2_files
+            let file = cs
+                .fts_l2_files
                 .get(&file_ref.get_id())
                 .cloned()
-                .expect("missing FTS L2 file in changeset")
+                .expect("missing FTS L2 file in changeset");
+            l2_add_rows += file.props().get_pk_total();
+            file
         }));
 
         if update.get_set_snap_version() > 0 {
@@ -1477,15 +1485,18 @@ impl EngineCore {
         shard.set_data(builder.build());
 
         info!(
-            "{} applied FTS update: tracked {} indexes, L0 +{} / -{} files, L1 +{} / -{} files, L2 +{} / -{} files, new_l0_snap_version: {}",
+            "{} applied FTS update: tracked {} indexes, L0 +{} / -{} files (+{} rows), L1 +{} / -{} files (+{} rows), L2 +{} / -{} files (+{} rows), new_l0_snap_version: {}",
             shard.tag(),
             update.get_add_tracked_indexes().len(),
             update.get_l0_add_files().len(),
             update.get_l0_remove_files().len(),
+            l0_add_rows,
             update.get_l1_add_files().len(),
             update.get_l1_remove_files().len(),
+            l1_add_rows,
             update.get_l2_add_files().len(),
             update.get_l2_remove_files().len(),
+            l2_add_rows,
             new_l0_snap_version,
         );
     }

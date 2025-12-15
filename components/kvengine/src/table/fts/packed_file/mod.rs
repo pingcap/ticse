@@ -859,6 +859,7 @@ impl EPackedFileLp {
         source_guard: FileMmapGuard,
     ) -> Result<EPackedFileLp> {
         entry_data.check_aligned::<u64>()?;
+        let entry_data_full = entry_data.clone();
 
         let mut current_offset = 0usize;
 
@@ -962,7 +963,8 @@ impl EPackedFileLp {
         if is_pk_int {
             Ok(EPackedFileLp::Int(PackedFileLp::<IntPk>(Arc::new(
                 PackedFileLpCore {
-                    entry_data,
+                    entry_data: entry_data_full, /* Keep a full entry data to make
+                                                  * serialized_size work */
                     source_guard,
                     file_id,
                     cache,
@@ -983,7 +985,8 @@ impl EPackedFileLp {
         } else {
             Ok(EPackedFileLp::Common(PackedFileLp::<CommonPk>(Arc::new(
                 PackedFileLpCore {
-                    entry_data,
+                    entry_data: entry_data_full, /* Keep a full entry data to make
+                                                  * serialized_size work */
                     source_guard,
                     file_id,
                     cache,
