@@ -7416,6 +7416,7 @@ dependencies = [
  "memory_trace_macros",
  "online_config",
  "pd_client",
+ "pin-project",
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
@@ -9834,7 +9835,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "8.5.0"
+version = "8.5.4"
 dependencies = [
  "anyhow",
  "api_version",

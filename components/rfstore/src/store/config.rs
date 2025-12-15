@@ -148,8 +148,6 @@ pub struct Config {
     /// If it is 0, it means io tasks are handled in store threads.
     #[online_config(skip)]
     pub store_io_pool_size: usize,
-    #[online_config(skip)]
-    pub store_io_notify_capacity: usize,
 
     #[online_config(skip)]
     pub future_poll_size: usize,
@@ -367,6 +365,9 @@ pub struct Config {
     #[serde(flatten, with = "prefix_store")]
     pub store_batch_system: BatchSystemConfig,
 
+    #[online_config(skip)]
+    pub store_io_notify_capacity: usize,
+
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
     #[doc(hidden)]
@@ -516,7 +517,6 @@ impl Default for Config {
             use_delete_range: false,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             store_io_pool_size: 0,
-            store_io_notify_capacity: 40960,
             future_poll_size: 1,
             apply_yield_duration: ReadableDuration::millis(500),
             apply_yield_write_size: ReadableSize::kb(32),
@@ -582,6 +582,7 @@ impl Default for Config {
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
+            store_io_notify_capacity: 40960,
             cmd_batch: true,
             region_max_size: ReadableSize(0),
             region_split_size: ReadableSize::mb(SPLIT_SIZE_MB),
@@ -781,11 +782,9 @@ impl Config {
             ));
         }
 
-        // Since the following configuration supports online update, in order to
-        // prevent mistakenly inputting too large values, the max limit is made
-        // according to the cpu quota * 10. Notice 10 is only an estimate, not an
-        // empirical value.
-        let limit = (SysQuota::cpu_cores_quota() * 10.0) as usize;
+        // As the nextgen apply thread does not involve IO anymore, we set the pool size
+        // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
+        let limit = get_max_apply_pool_size();
         if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
             return Err(box_err!(
                 "apply-pool-size should be greater than 0 and less than or equal to: {}",
@@ -977,6 +976,12 @@ impl Config {
 
     // TODO
     pub fn write_into_metrics(&self) {}
+}
+
+// the maximum thread count of apply pool size is MAX(2, CPU_CORES/2).
+pub(crate) fn get_max_apply_pool_size() -> usize {
+    let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
+    std::cmp::max(cpu_quota / 2, 2)
 }
 
 #[cfg(test)]
