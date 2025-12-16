@@ -352,17 +352,22 @@ impl ReportRestoreStepTrait for CliRestoreStepReporter {
             self.restore_snapshot_start_time
                 .store(Instant::now_coarse().second(), Ordering::Relaxed);
         } else if step == RestoreStep::RestoreSnapshotsFinished {
-            println!("");
+            println!();
         }
     }
 
     fn report_pending_restore_data_size(&self, data_size: i64) {
-        if data_size > 0 {
-            self.total_restore_size
-                .fetch_add(data_size, Ordering::Relaxed);
-        } else if data_size < 0 {
-            // NOTE: negative `data_size` means a snapshot has been restored or failed.
-            self.restored_size.fetch_add(-data_size, Ordering::Relaxed);
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        match data_size.cmp(&0) {
+            Greater => {
+                self.total_restore_size
+                    .fetch_add(data_size, Ordering::Relaxed);
+            }
+            Less => {
+                // NOTE: negative `data_size` means a snapshot has been restored or failed.
+                self.restored_size.fetch_add(-data_size, Ordering::Relaxed);
+            }
+            Equal => {}
         }
         self.print_progress();
     }

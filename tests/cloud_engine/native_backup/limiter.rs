@@ -159,8 +159,7 @@ fn test_restore_keyspace_throughput_limit() {
     // based on local estimation and should be about ~1MiB x 3.
     let delta_not_calibrated = restore_once_with_threshold(u64::MAX);
     assert!(
-        delta_not_calibrated >= TARGET_RESTORED_BYTES / 2
-            && delta_not_calibrated <= TARGET_RESTORED_BYTES * 2,
+        (TARGET_RESTORED_BYTES / 2..=TARGET_RESTORED_BYTES * 2).contains(&delta_not_calibrated),
         "restored metric delta out of range, delta={}, expected~{}",
         delta_not_calibrated,
         TARGET_RESTORED_BYTES
