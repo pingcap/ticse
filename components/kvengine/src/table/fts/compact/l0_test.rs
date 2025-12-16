@@ -623,7 +623,10 @@ async fn test_index_id_filtering() -> Result<()> {
     };
 
     let file_data = columnar_to_fts_l0(opts).await?;
-    assert!(!file_data.is_empty(), "Should generate FTS data for index 2");
+    assert!(
+        !file_data.is_empty(),
+        "Should generate FTS data for index 2"
+    );
 
     let output = file_data.into_iter().next().unwrap();
     let packed_file = PackedFile::from_buffer(&output.data)?;
@@ -722,6 +725,10 @@ async fn test_columnar_to_fts_splits_l0_files() -> Result<()> {
         }
     }
 
-    assert_eq!(built_indexes.len(), 3, "All requested indexes should be built");
+    assert_eq!(
+        built_indexes.len(),
+        3,
+        "All requested indexes should be built"
+    );
     Ok(())
 }
