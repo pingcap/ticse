@@ -49,7 +49,7 @@ impl Default for RateLimitConfig {
             enable: false,
             max_throughput: ReadableSize::mb(500), // 500 MB/s
             req_store_threshold: ReadableSize(u64::MAX), /* TODO: set to 10GiB after TiKV
-                                                          * supports it. */
+                                                    * supports it. */
             req_store_timeout: ReadableDuration::secs(15),
             store_cache_ttl: ReadableDuration::minutes(1),
         }
