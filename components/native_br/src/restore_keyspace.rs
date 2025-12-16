@@ -133,12 +133,15 @@ pub enum RestoreStep {
     SplitRegions,
     AlignRegions,
     RestoreSnapshotsToServers,
+    RestoreSnapshotsFinished,
     RetainSstFiles,
     Finalize,
 }
 
-pub trait ReportRestoreStepTrait {
+pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_step(&self, step: RestoreStep);
+
+    fn report_pending_restore_data_size(&self, _data_size: i64) {}
 }
 
 pub fn restore_keyspace_with_cfg(
@@ -423,6 +426,7 @@ pub fn restore_keyspace(
             &keyspace_tag,
             runtime,
             pd_client.clone(),
+            &reporter,
             snapshots,
             &mut success_ranges,
             config.timeout_restore_snapshot.0,
@@ -430,6 +434,7 @@ pub fn restore_keyspace(
             &limiter,
         )?;
         restore_bytes += ret.restore_bytes;
+        reporter.report_step(RestoreStep::RestoreSnapshotsFinished);
         step!(
             "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
             ret,
@@ -2722,6 +2727,7 @@ fn restore_snapshots(
     tag: &str,
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
+    reporter: &Arc<dyn ReportRestoreStepTrait>,
     snapshots: Vec<pb::ChangeSet>,
     success_ranges: &mut MergeRanges,
     timeout: Duration,
@@ -2734,6 +2740,7 @@ fn restore_snapshots(
     let mut handles = Vec::with_capacity(snapshots.len());
     for (snap, snapshot_size) in snapshots.into_iter().zip(snapshots_size.into_iter()) {
         let pd_client = pd_client.clone();
+        let reporter = reporter.clone();
         let shard_id = snap.shard_id;
         let start = snap.get_restore_shard().get_outer_start().to_vec();
         let end = snap.get_restore_shard().get_outer_end().to_vec();
@@ -2741,6 +2748,7 @@ fn restore_snapshots(
         let task = async move {
             request_restore_snapshot(
                 pd_client,
+                reporter.as_ref(),
                 &snap,
                 timeout,
                 limiter,
@@ -2802,6 +2810,7 @@ fn restore_snapshots(
 
 async fn request_restore_snapshot(
     pd_client: Arc<dyn PdClient>,
+    reporter: &dyn ReportRestoreStepTrait,
     cs: &pb::ChangeSet,
     timeout: Duration,
     limiter: Option<Arc<ThroughputLimiter>>,
@@ -2870,12 +2879,16 @@ async fn request_restore_snapshot(
             }
 
             if estimated_snapshot_size > 0 {
+                reporter.report_pending_restore_data_size(estimated_snapshot_size as i64);
+                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_snapshot_size as i64);
                 limiter.consume_snapshot_size(estimated_snapshot_size).await;
             }
+        } else {
+            reporter.report_pending_restore_data_size(estimated_snapshot_size as i64);
+            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_snapshot_size as i64);
         }
-
-        NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_snapshot_size as i64);
         tikv_util::defer!({
+            reporter.report_pending_restore_data_size(-(estimated_snapshot_size as i64));
             NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_snapshot_size as i64);
         });
 

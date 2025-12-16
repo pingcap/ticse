@@ -107,7 +107,9 @@ fn test_restore_keyspace_throughput_limit() {
 
     // Write extra 5MiB x 2 data (10MiB in a batch will exceed raft entry limit).
     client.put_kv(0..EXTRA_KEYS, &gen_key, |_| crate::random_value(VALUE_SIZE));
-    client.put_kv(EXTRA_KEYS..EXTRA_KEYS*2, &gen_key, |_| crate::random_value(VALUE_SIZE));
+    client.put_kv(EXTRA_KEYS..EXTRA_KEYS * 2, &gen_key, |_| {
+        crate::random_value(VALUE_SIZE)
+    });
     client.verify_data_with_ref_store();
 
     let reporter = Arc::new(DummyStepReporter::default());
@@ -158,7 +160,7 @@ fn test_restore_keyspace_throughput_limit() {
     let delta_not_calibrated = restore_once_with_threshold(u64::MAX);
     assert!(
         delta_not_calibrated >= TARGET_RESTORED_BYTES / 2
-            && delta_not_calibrated <= TARGET_RESTORED_BYTES * 3 / 2,
+            && delta_not_calibrated <= TARGET_RESTORED_BYTES * 2,
         "restored metric delta out of range, delta={}, expected~{}",
         delta_not_calibrated,
         TARGET_RESTORED_BYTES

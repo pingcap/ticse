@@ -1,6 +1,13 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
+};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Args, Subcommand};
@@ -21,7 +28,7 @@ use pd_client::{
 };
 use security::SecurityManager;
 use slog_global::{error, info};
-use tikv_util::{box_try, config::ReadableSize};
+use tikv_util::{box_try, config::ReadableSize, time::Instant};
 
 use crate::{
     backup::show_backup_summary,
@@ -333,11 +340,67 @@ fn create_limiter(
 }
 
 #[derive(Default)]
-struct CliRestoreStepReporter {}
+struct CliRestoreStepReporter {
+    total_restore_size: AtomicI64,
+    restored_size: AtomicI64,
+    restore_snapshot_start_time: AtomicI64,
+}
 
 impl ReportRestoreStepTrait for CliRestoreStepReporter {
-    fn report_step(&self, _step: RestoreStep) {
-        // TODO: friendly output for cli use.
+    fn report_step(&self, step: RestoreStep) {
+        if step == RestoreStep::RestoreSnapshotsToServers {
+            self.restore_snapshot_start_time
+                .store(Instant::now_coarse().second(), Ordering::Relaxed);
+        } else if step == RestoreStep::RestoreSnapshotsFinished {
+            println!("");
+        }
+    }
+
+    fn report_pending_restore_data_size(&self, data_size: i64) {
+        if data_size > 0 {
+            self.total_restore_size
+                .fetch_add(data_size, Ordering::Relaxed);
+        } else if data_size < 0 {
+            // NOTE: negative `data_size` means a snapshot has been restored or failed.
+            self.restored_size.fetch_add(-data_size, Ordering::Relaxed);
+        }
+        self.print_progress();
+    }
+}
+
+impl CliRestoreStepReporter {
+    fn print_progress(&self) {
+        let total_size = self.total_restore_size.load(Ordering::Relaxed);
+        let restored_size = self.restored_size.load(Ordering::Relaxed);
+        let elapsed = Instant::from_timespec_second_coarse(
+            self.restore_snapshot_start_time.load(Ordering::Relaxed),
+        )
+        .saturating_elapsed();
+
+        let percent = if total_size > 0 {
+            (restored_size as f64 / total_size as f64) * 100.0
+        } else {
+            0.0
+        };
+        let throuthput = if elapsed.as_secs() > 0 {
+            restored_size as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+
+        write!(
+            out,
+            "\r\x1b[2K[{}] Progress: {:.2}% ({}/{}) bytes, {:.2} bytes/sec",
+            now(),
+            percent,
+            restored_size,
+            total_size,
+            throuthput
+        )
+        .unwrap();
+        out.flush().unwrap();
     }
 }
 
