@@ -8,15 +8,17 @@ use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
 use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
 use tikv_util::config::ReadableSize;
+use tipb::{AnnQueryInfo, Executor, KeyRange, TableScan};
 
 use crate::{
     compaction::CompactionPriority,
+    context::IaCtx,
     dfs,
     dfs::FileType,
-    read::SnapAccess,
+    read::{CloudColumnarReader, SnapAccess},
     shard::ShardDataBuilder,
     table::{
-        columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache},
+        columnar::{filter::TableScanCtx, ColumnarFile, ColumnarLevels, ColumnarMetaCache},
         file::{File, InMemFile},
         fts::{
             lp_key,
@@ -1611,7 +1613,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
         )
         .unwrap();
     let mut out = block_on(async {
-        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
         reader.read_all().await
     });
     out.sort();
@@ -1656,7 +1658,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
         )
         .unwrap();
     let mut out = block_on(async {
-        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
         reader.read_all().await
     });
     out.sort();
@@ -1709,7 +1711,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
         )
         .unwrap();
     let mut out = block_on(async {
-        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
         reader.read_all().await
     });
     out.sort();
@@ -1737,7 +1739,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     let mut reader = snap
         .new_fts_reader(
             table_id,
-            noscore_query,
+            noscore_query.clone(),
             noscore_schema_with_text.clone(),
             read_ts,
             None,
@@ -1745,11 +1747,214 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
         )
         .unwrap();
     let mut out = block_on(async {
-        reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
         reader.read_all().await
     });
     out.sort();
     let expected = new_block::<IntPk>(&noscore_schema_with_text, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+            datum("alpha from columnar");
+        });
+        row(2, 12, false, |datum| {
+            datum(202);
+            datum("alpha from columnar");
+        });
+        row(4, 13, false, |datum| {
+            datum(404);
+            datum("alpha from memtable");
+        });
+    });
+    assert!(out.eq(&expected));
+}
+
+#[test]
+fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
+    ::test_util::init_log_for_test();
+
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 152;
+    let index_id = 1;
+    let text_col_id = 2;
+
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    // Schema includes the FTS index definition, but we intentionally do NOT track
+    // it in `FtsLevels` so `SnapAccessCore::new_fts_reader` must fall back to
+    // brute-force.
+    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: text_col_id,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
+
+    // Columnar L0 data (converted).
+    let col_file_id = id();
+    let col_file = put_columnar(
+        &engine,
+        new_columnar(col_file_id, 5).table::<IntPk>(&table_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(101);
+                datum("alpha from columnar");
+            });
+            row(2, 12, false, |datum| {
+                datum(202);
+                datum("alpha from columnar");
+            });
+            row(3, 11, false, |datum| {
+                datum(303);
+                datum("beta from columnar");
+            });
+        }),
+    );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, col_file);
+
+    // Memtable row data (unconverted).
+    let mem = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(4, 13, |datum| {
+                datum(404);
+                datum("alpha from memtable");
+            });
+        })
+        .finish_as_cf();
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_mem_tbls(vec![mem]);
+    builder.set_fts_levels(FtsLevels::default());
+    shard.set_data(builder.build());
+
+    let snap = SnapAccess::new(&shard);
+    let read_ts = 20;
+
+    // Multi-range scan: range 1 contains matched rows 1 & 2; range 2 contains
+    // matched row 4, ensuring range switching is exercised.
+    let ranges_for_cloud = {
+        let mut r1 = KeyRange::default();
+        let mut low1 = keyspace_prefix(keyspace_id);
+        low1.extend_from_slice(&encode_row_key(table_id, i64::MIN));
+        let mut high1 = keyspace_prefix(keyspace_id);
+        high1.extend_from_slice(&encode_row_key(table_id, 3));
+        r1.set_low(low1);
+        r1.set_high(high1);
+
+        let mut r2 = KeyRange::default();
+        let mut low2 = keyspace_prefix(keyspace_id);
+        low2.extend_from_slice(&encode_row_key(table_id, 3));
+        let mut high2 = keyspace_prefix(keyspace_id);
+        high2.extend_from_slice(&encode_row_key(table_id, i64::MAX));
+        r2.set_low(low2);
+        r2.set_high(high2);
+        vec![r1, r2]
+    };
+    let scan_ctx = {
+        let mut tbl_scan = TableScan::default();
+        tbl_scan.set_table_id(table_id);
+        let mut executor = Executor::default();
+        executor.set_tbl_scan(tbl_scan);
+        TableScanCtx::new(executor, vec![])
+    };
+    let ann_query = Arc::new(AnnQueryInfo::default());
+
+    // ========================
+    // WithScore + text
+    // ========================
+    let scored_query = make_scored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 10,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let scored_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_score_column(false)
+        .schema();
+    crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
+
+    let mut reader = CloudColumnarReader::new(
+        snap.clone(),
+        IaCtx::Disabled,
+        table_id,
+        ranges_for_cloud.clone(),
+        &scored_schema.columns,
+        &scan_ctx,
+        Arc::clone(&ann_query),
+        Some(scored_query.info().clone()),
+        read_ts,
+    )
+    .unwrap();
+    let mut out = reader.read_all_for_test().unwrap();
+    out.sort();
+    let expected = new_block::<IntPk>(&scored_schema, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+            datum("alpha from columnar");
+            datum(0.0);
+        });
+        row(2, 12, false, |datum| {
+            datum(202);
+            datum("alpha from columnar");
+            datum(0.0);
+        });
+        row(4, 13, false, |datum| {
+            datum(404);
+            datum("alpha from memtable");
+            datum(0.0);
+        });
+    });
+    assert!(out.cols_eq(&expected, true, &[1, text_col_id]));
+    let score_col = out.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..out.length() {
+        let score = f64::from_le_bytes(score_col.get_value(row).unwrap().try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    // ========================
+    // NoScore + text
+    // ========================
+    let noscore_query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 0,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    let noscore_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .schema();
+    crate::table::fts::validate_schema(&noscore_schema, &noscore_query).unwrap();
+
+    let mut reader = CloudColumnarReader::new(
+        snap,
+        IaCtx::Disabled,
+        table_id,
+        ranges_for_cloud,
+        &noscore_schema.columns,
+        &scan_ctx,
+        ann_query,
+        Some(noscore_query.info().clone()),
+        read_ts,
+    )
+    .unwrap();
+    let mut out = reader.read_all_for_test().unwrap();
+    out.sort();
+    let expected = new_block::<IntPk>(&noscore_schema, |row| {
         row(1, 10, false, |datum| {
             datum(101);
             datum("alpha from columnar");
@@ -1882,7 +2087,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
             )
             .unwrap();
         block_on(async {
-            reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+            reader.set_unbounded_handle_range().await.unwrap();
             reader.read_all().await
         })
     };
@@ -1962,7 +2167,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
             )
             .unwrap();
         block_on(async {
-            reader.set_int_handle_range(i64::MIN, None).await.unwrap();
+            reader.set_unbounded_handle_range().await.unwrap();
             reader.read_all().await
         })
     };

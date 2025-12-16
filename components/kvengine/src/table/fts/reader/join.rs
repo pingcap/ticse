@@ -548,6 +548,26 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
         &self.output_schema
     }
 
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.inner_block.reset();
+        self.decryption_buf.clear();
+        self.row_key_buf.clear();
+        self.row_value_buf.clear();
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &crate::ia::manager::IaManager,
+        keyspace_id: u32,
+        timeout: std::time::Duration,
+    ) -> crate::table::Result<Option<f64>> {
+        self.inner
+            .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
+            .await
+    }
+
     async fn try_read_block(
         &mut self,
         block: &mut Block,

@@ -379,8 +379,12 @@ fn build_columnar_scanner_internal(
         // - common handles are taken from the *row key* bytes (raw handle)
         let fts_start_handle = start_table_key
             .get(PREFIX_LEN..)
+            .filter(|pk| !pk.is_empty())
             .map(Bytes::copy_from_slice);
-        let fts_end_handle = end_table_key.get(PREFIX_LEN..).map(Bytes::copy_from_slice);
+        let fts_end_handle = end_table_key
+            .get(PREFIX_LEN..)
+            .filter(|pk| !pk.is_empty())
+            .map(Bytes::copy_from_slice);
         let reader = snap.new_fts_reader(
             table_id,
             query,

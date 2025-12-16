@@ -286,6 +286,25 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
     }
 
     #[inline]
+    fn reset(&mut self) {
+        self.reset_topk_state();
+        self.inner.reset();
+    }
+
+    #[inline]
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &crate::ia::manager::IaManager,
+        keyspace_id: u32,
+        timeout: std::time::Duration,
+    ) -> crate::table::Result<Option<f64>> {
+        self.inner
+            .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
+            .await
+    }
+
+    #[inline]
     async fn try_read_block(&mut self, block: &mut Block, limit: usize) -> Result<(usize, bool)> {
         // TODO: Currently there are double TopK when unindexed data are very few
         // (indexed part already satisfy TopK).

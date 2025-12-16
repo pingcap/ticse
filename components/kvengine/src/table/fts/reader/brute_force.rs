@@ -326,6 +326,28 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
     }
 
     #[inline]
+    fn reset(&mut self) {
+        self.brute_searcher.clear();
+        self.score_results.clear();
+        self.score_buffer.clear();
+        self.matched_buffer.clear();
+        self.inner_reader.reset();
+    }
+
+    #[inline]
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &crate::ia::manager::IaManager,
+        keyspace_id: u32,
+        timeout: std::time::Duration,
+    ) -> crate::table::Result<Option<f64>> {
+        self.inner_reader
+            .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
+            .await
+    }
+
+    #[inline]
     async fn try_read_block(
         &mut self,
         block: &mut Block,
