@@ -4,6 +4,7 @@ mod raft_extension;
 
 // #[PerformanceCriticalPath]
 use std::{
+    borrow::Cow,
     fmt::{self, Debug, Display, Formatter},
     io::Error as IoError,
     result,
@@ -11,16 +12,17 @@ use std::{
     time::Duration,
 };
 
+use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{KvEngine, Snapshot};
 use futures::{future::BoxFuture, Future, Stream};
 use futures_util::stream::empty;
 use kvproto::{
     errorpb,
-    kvrpcpb::Context,
+    kvrpcpb::{Context, IsolationLevel},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, Response},
 };
-use raft::{eraftpb, StateRole};
+use raft::{eraftpb, eraftpb::MessageType, StateRole};
 pub use raft_extension::RaftRouterWrap;
 use raftstore::{
     coprocessor::{
@@ -28,17 +30,20 @@ use raftstore::{
     },
     errors::Error as RaftServerError,
     router::{LocalReadRouter, RaftStoreRouter},
-    store::{RaftCmdExtraOpts, RegionSnapshot},
+    store::{RaftCmdExtraOpts, ReadIndexContext, RegionSnapshot},
     RegionInfoAccessor,
 };
 use thiserror::Error;
-use tikv_kv::{OnAppliedCb, WriteEvent};
-use tikv_util::future::paired_future_callback;
+use tikv_kv::{Modify, OnAppliedCb, WriteEvent};
+use tikv_util::{future::paired_future_callback, time::Instant};
 use txn_types::{TxnExtra, TxnExtraScheduler};
 
-use crate::storage::{
-    kv,
-    kv::{Engine, Error as KvError, ErrorInner as KvErrorInner, SnapContext, WriteData},
+use crate::{
+    server::metrics::REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC,
+    storage::{
+        kv,
+        kv::{Engine, Error as KvError, ErrorInner as KvErrorInner, SnapContext, WriteData},
+    },
 };
 
 #[derive(Debug, Error)]
@@ -177,6 +182,10 @@ where
         &self.router
     }
 
+    fn modify_on_kv_engine(&self, _region_modifies: HashMap<u64, Vec<Modify>>) -> kv::Result<()> {
+        unimplemented!()
+    }
+
     fn precheck_write_with_ctx(&self, _: &Context) -> kv::Result<()> {
         unimplemented!()
     }
@@ -208,13 +217,13 @@ where
 
 #[derive(Clone)]
 pub struct ReplicaReadLockChecker {
-    _concurrency_manager: ConcurrencyManager,
+    concurrency_manager: ConcurrencyManager,
 }
 
 impl ReplicaReadLockChecker {
-    pub fn new(_concurrency_manager: ConcurrencyManager) -> Self {
+    pub fn new(concurrency_manager: ConcurrencyManager) -> Self {
         ReplicaReadLockChecker {
-            _concurrency_manager,
+            concurrency_manager,
         }
     }
 
@@ -227,7 +236,58 @@ impl ReplicaReadLockChecker {
 impl Coprocessor for ReplicaReadLockChecker {}
 
 impl ReadIndexObserver for ReplicaReadLockChecker {
-    fn on_step(&self, _: &mut eraftpb::Message, _: StateRole) {
-        unimplemented!()
+    fn on_step(&self, msg: &mut eraftpb::Message, role: StateRole) {
+        // Only check and return result if the current peer is a leader.
+        // If it's not a leader, the read index request will be redirected to the leader
+        // later.
+        if msg.get_msg_type() != MessageType::MsgReadIndex || role != StateRole::Leader {
+            return;
+        }
+        assert_eq!(msg.get_entries().len(), 1);
+        let mut rctx = ReadIndexContext::parse(msg.get_entries()[0].get_data()).unwrap();
+        if let Some(mut request) = rctx.request.take() {
+            let begin_instant = Instant::now();
+
+            let start_ts = request.get_start_ts().into();
+            self.concurrency_manager.update_max_ts(start_ts);
+            for range in request.mut_key_ranges().iter_mut() {
+                let key_bound = |key: Vec<u8>| {
+                    if key.is_empty() {
+                        None
+                    } else {
+                        Some(txn_types::Key::from_encoded(key))
+                    }
+                };
+                let start_key = key_bound(range.take_start_key());
+                let end_key = key_bound(range.take_end_key());
+                // The replica read is not compatible with `RcCheckTs` isolation level yet.
+                // It's ensured in the tidb side when `RcCheckTs` is enabled for read requests,
+                // the replica read would not be enabled at the same time.
+                let res = self.concurrency_manager.read_range_check(
+                    start_key.as_ref(),
+                    end_key.as_ref(),
+                    |key, lock| {
+                        txn_types::Lock::check_ts_conflict(
+                            Cow::Borrowed(lock),
+                            key,
+                            start_ts,
+                            &Default::default(),
+                            IsolationLevel::Si,
+                        )
+                    },
+                );
+                if let Err(txn_types::Error(box txn_types::ErrorInner::KeyIsLocked(lock))) = res {
+                    rctx.locked = Some(lock);
+                    REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC
+                        .locked
+                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                } else {
+                    REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC
+                        .unlocked
+                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                }
+            }
+            msg.mut_entries()[0].set_data(rctx.to_bytes().into());
+        }
     }
 }

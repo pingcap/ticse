@@ -367,6 +367,10 @@ impl Engine for RaftKv {
         Some(self.kv_engine.clone())
     }
 
+    fn modify_on_kv_engine(&self, _modifies: HashMap<u64, Vec<Modify>>) -> kv::Result<()> {
+        panic!();
+    }
+
     type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;
     fn async_write(
         &self,
@@ -1020,6 +1024,10 @@ mod tests {
 
         fn kv_engine(&self) -> Option<Self::Local> {
             self.base.kv_engine()
+        }
+
+        fn modify_on_kv_engine(&self, modifies: HashMap<u64, Vec<Modify>>) -> kv::Result<()> {
+            self.base.modify_on_kv_engine(modifies)
         }
 
         type SnapshotRes = <RocksEngine as Engine>::SnapshotRes;

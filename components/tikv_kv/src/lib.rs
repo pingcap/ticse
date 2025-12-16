@@ -35,6 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use collections::HashMap;
 use concurrency_manager::TrackedBackupTs;
 use engine_traits::{
     CfName, IterOptions, KvEngine as LocalEngine, Mutable, ReadOptions, WriteBatch, CF_DEFAULT,
@@ -359,6 +360,11 @@ pub trait Engine: Send + Clone + 'static {
     fn raft_extension(&self) -> &Self::RaftExtension {
         unimplemented!()
     }
+
+    /// Write modifications into internal local engine directly.
+    ///
+    /// region_modifies records each region's modifications.
+    fn modify_on_kv_engine(&self, region_modifies: HashMap<u64, Vec<Modify>>) -> Result<()>;
 
     type SnapshotRes: Future<Output = Result<Self::Snap>> + Send + 'static;
     /// Get a snapshot asynchronously.
