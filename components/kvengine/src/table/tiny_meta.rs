@@ -110,7 +110,7 @@ impl TinyMeta {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub enum TypedTinyMeta {
     #[default]
     None,
@@ -147,6 +147,7 @@ impl TypedTinyMeta {
     }
 }
 
+#[derive(Clone)]
 pub struct SstTinyMeta {
     pub inner: TinyMeta,
     pub footer: sstable::Footer,
@@ -179,7 +180,6 @@ impl TryFrom<TinyMeta> for SstTinyMeta {
         if !footer.is_match() {
             error!("SstTinyMeta: footer not match";
                 "file" => tiny_meta.file_id, "footer" => LogValue::value(&footer_data));
-            debug_assert!(false);
             return Err(Error::CorruptedMetaPack(format!(
                 "SstTinyMeta: footer not match: {}",
                 tiny_meta.file_id
@@ -743,5 +743,286 @@ impl MetasPackWorker {
         }
 
         exist_files
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use rand::prelude::*;
+
+    use super::*;
+    use crate::table::{
+        sstable::builder::{Footer, FOOTER_SIZE, MAGIC_NUMBER, TABLE_FORMAT_V1},
+        ChecksumType, InnerKey, Value, NO_COMPRESSION,
+    };
+
+    #[test]
+    fn test_tiny_meta() {
+        // Test round-trip marshaling/unmarshaling
+        let data = Bytes::from_static(b"footer and properties data");
+        let original = TinyMeta {
+            file_id: 98765,
+            _reserved: 1,
+            data: data.clone(),
+        };
+
+        // Marshal
+        let marshaled = original.marshal().expect("marshal should succeed");
+        assert!(!marshaled.is_empty());
+
+        // Unmarshal
+        let mut slice: &[u8] = &marshaled;
+        let restored = TinyMeta::unmarshal(&mut slice).expect("unmarshal should succeed");
+
+        assert_eq!(restored.file_id, original.file_id);
+        assert_eq!(restored._reserved, original._reserved);
+        assert_eq!(restored.data, original.data);
+        assert!(slice.is_empty()); // All data should be consumed
+    }
+
+    #[test]
+    fn test_tiny_meta_unmarshal_insufficient_data() {
+        {
+            // Test unmarshal with insufficient data
+            let mut slice: &[u8] = &[0u8; 5]; // Less than needed (U64_SIZE + U8_SIZE + U32_SIZE = 13)
+            let result = TinyMeta::unmarshal(&mut slice);
+            assert!(result.is_err());
+            match result {
+                Err(Error::CorruptedMetaPack(msg)) => {
+                    assert!(msg.contains("length mismatch"));
+                }
+                _ => panic!("Expected CorruptedMetaPack error"),
+            }
+        }
+
+        {
+            // Test unmarshal with data length mismatch
+            let mut buf = Vec::new();
+            buf.put_u64_le(12345); // file_id
+            buf.put_u8(0); // reserved
+            buf.put_u32_le(100); // data_len (claiming 100 bytes)
+            buf.put_slice(&[1u8; 50]); // But only provide 50 bytes
+
+            let mut slice: &[u8] = &buf;
+            let result = TinyMeta::unmarshal(&mut slice);
+            assert!(result.is_err());
+            match result {
+                Err(Error::CorruptedMetaPack(msg)) => {
+                    assert!(msg.contains("data length mismatch"));
+                }
+                _ => panic!("Expected CorruptedMetaPack error"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_typed_tiny_meta() {
+        // Test TypedTinyMeta::None variant
+        let none_meta = TypedTinyMeta::None;
+        assert!(none_meta.meta_size().is_none());
+        assert!(none_meta.file_size().is_none());
+        assert!(none_meta.clone().try_into_sst().is_none());
+        assert!(none_meta.into_inner().is_none());
+    }
+
+    #[test]
+    fn test_sst_tiny_meta() {
+        // Test successful conversion with valid SST data
+        let file_id = 12345;
+        let (tiny_meta, table_file_size, table_meta_off) = make_tiny_meta_ext(file_id, 20);
+
+        // Test TypedTinyMeta conversion
+        let typed = tiny_meta.clone().try_convert_to(FileType::Sst);
+        match &typed {
+            TypedTinyMeta::Sst(sst_meta) => {
+                assert_eq!(sst_meta.file_id, file_id);
+                assert_eq!(sst_meta.data, tiny_meta.data);
+
+                assert_eq!(sst_meta.file_size(), table_file_size);
+                assert_eq!(sst_meta.meta_size(), table_file_size - table_meta_off);
+                assert_eq!(
+                    sst_meta.footer.tiny_meta_offset(),
+                    table_file_size as u32 - tiny_meta.data.len() as u32
+                );
+            }
+            _ => panic!("Should convert to Sst variant"),
+        }
+    }
+
+    #[test]
+    fn test_sst_tiny_meta_try_from_invalid() {
+        // Test failed conversion with invalid SST data
+        let tiny_meta = make_invalid_tiny_meta(99999);
+
+        let result = SstTinyMeta::try_from(tiny_meta);
+        assert!(result.is_err());
+        match result {
+            Err(Error::CorruptedMetaPack(msg)) => {
+                assert!(msg.contains("footer not match"));
+            }
+            _ => panic!("Expected CorruptedMetaPack error for invalid footer"),
+        }
+    }
+
+    #[test]
+    fn test_sst_tiny_meta_try_read() {
+        let file_id = 77777;
+        let tiny_meta = make_tiny_meta(file_id, 20);
+        let sst_meta = SstTinyMeta::try_from(tiny_meta).expect("Should convert");
+
+        // Test try_read with valid offset (within tiny meta range)
+        let props_off = sst_meta.footer.properties_offset as u64;
+        let props_len = sst_meta
+            .footer
+            .properties_len(sst_meta.file_size() as usize);
+
+        // Should be able to read properties data
+        let read_result = sst_meta.try_read(props_off, props_len);
+        assert!(read_result.is_some());
+        let read_data = read_result.unwrap();
+        assert_eq!(read_data.len(), props_len);
+
+        // Test try_read with offset outside range
+        let invalid_read = sst_meta.try_read(sst_meta.file_size() + 100, 10);
+        assert!(invalid_read.is_none());
+
+        // Test try_read with offset+length exceeding file size
+        let overflow_read = sst_meta.try_read(sst_meta.file_size() - 5, 10);
+        assert!(overflow_read.is_none());
+    }
+
+    #[test]
+    fn test_sst_tiny_meta_get_footer_and_properties() {
+        let file_id = 88888;
+        let tiny_meta = make_tiny_meta(file_id, 20);
+        let sst_meta = SstTinyMeta::try_from(tiny_meta).expect("Should convert");
+
+        // Test get_footer_and_properties
+        let result = sst_meta.get_footer_and_properties();
+        assert!(result.is_ok());
+        let (footer, props_data) = result.unwrap();
+
+        assert!(footer.is_match());
+        assert_eq!(footer.magic, MAGIC_NUMBER);
+        assert_eq!(footer.table_format_version, TABLE_FORMAT_V1);
+        assert_eq!(
+            props_data.len(),
+            sst_meta
+                .footer
+                .properties_len(sst_meta.file_size() as usize)
+        );
+    }
+
+    fn make_sstable(
+        file_id: u64,
+        n: usize,
+        key_len: usize,
+        val_len: usize,
+        multi_ver: bool,
+    ) -> (
+        Bytes, // file_data
+        u64,   // tiny_meta_off
+        u64,   // meta_off
+    ) {
+        let mut rng = thread_rng();
+
+        let mut builder = sstable::Builder::new(
+            file_id,
+            4096,
+            NO_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        let mut val = vec![0; val_len];
+        let mut ver = n as u64;
+        let mut i = 0;
+        for _ in 0..n {
+            let key = format!("{:0key_len$}", i).into_bytes();
+            rng.fill_bytes(val.as_mut_slice());
+            let value_buf = Value::encode_buf(0u8, &[0], ver, &val);
+            let value = Value::decode(&value_buf);
+            builder.add(InnerKey::from_inner_buf(&key), &value, None);
+
+            if multi_ver && rng.gen_ratio(1, 4) {
+                ver -= 1;
+            } else {
+                i += 1;
+                ver = n as u64;
+            }
+        }
+
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf);
+        let file_data = Bytes::from(buf);
+        (
+            file_data,
+            res.tiny_meta_offset as u64,
+            res.meta_offset as u64,
+        )
+    }
+
+    // Helper function to create a TinyMeta with valid SST footer data
+    // Helper function to create a TinyMeta with valid SST footer data
+    fn make_tiny_meta(file_id: u64, n: usize) -> TinyMeta {
+        let (tiny_meta, ..) = make_tiny_meta_ext(file_id, n);
+        tiny_meta
+    }
+
+    fn make_tiny_meta_ext(
+        file_id: u64,
+        n: usize,
+    ) -> (
+        TinyMeta,
+        u64, // table_file_size
+        u64, // meta_off
+    ) {
+        let (table_data, tiny_meta_off, meta_off) = make_sstable(file_id, n, 7, 10, false);
+        let table_file_size = table_data.len() as u64;
+        (
+            TinyMeta {
+                file_id,
+                _reserved: 0,
+                data: table_data.slice(tiny_meta_off as usize..),
+            },
+            table_file_size,
+            meta_off,
+        )
+    }
+
+    // Helper function to create a TinyMeta with invalid SST footer data
+    fn make_invalid_tiny_meta(file_id: u64) -> TinyMeta {
+        // Create footer with wrong magic number
+        let mut footer = Footer::default();
+        footer.magic = 0xDEADBEEF; // Invalid magic
+        footer.table_format_version = TABLE_FORMAT_V1;
+
+        // Use same structure as valid footer for consistency
+        let data_size = 100;
+        let index_size = 50;
+        let properties_size = 80;
+
+        footer.old_data_offset = 0;
+        footer.index_offset = data_size as u32;
+        footer.old_index_offset = 0;
+        footer.aux_index_offset = 0;
+        footer.properties_offset = (data_size + index_size) as u32;
+        footer.compression_type = 0;
+        footer.checksum_type = 1;
+
+        let mut footer_data = Vec::new();
+        footer.marshal(&mut footer_data);
+
+        let total_size = data_size + index_size + properties_size + FOOTER_SIZE;
+        let mut sst_data = vec![0u8; total_size];
+        let footer_start = total_size - FOOTER_SIZE;
+        sst_data[footer_start..].copy_from_slice(&footer_data);
+
+        TinyMeta {
+            file_id,
+            _reserved: 0,
+            data: Bytes::from(sst_data),
+        }
     }
 }
