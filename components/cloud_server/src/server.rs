@@ -48,6 +48,7 @@ use tikv_util::{
     sys::{get_global_memory_usage, record_global_memory_usage, thread::ThreadBuildWrapper},
     timer::GLOBAL_TIMER_HANDLE,
     worker::Scheduler,
+    yatp_pool::ScalableTokioRuntime,
     Either,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
@@ -147,7 +148,7 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     grpc_thread_load: Arc<ThreadLoadPool>,
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
-    scheduler_runtime: Option<Runtime>,
+    scheduler_runtime: Option<ScalableTokioRuntime>,
     health_service: HealthService,
     timer: Handle,
 }
@@ -167,7 +168,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         read_pool: ReadPool,
         debug_thread_pool: Arc<Runtime>,
         check_leader_scheduler: Scheduler<CheckLeaderTask>,
-        scheduler_runtime: Option<Runtime>,
+        scheduler_runtime: Option<ScalableTokioRuntime>,
     ) -> Result<Self> {
         // A helper thread (or pool) for transport layer.
         let stats_pool = if cfg.value().stats_concurrency > 0 {
@@ -368,9 +369,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         if let Some(read_pool) = self.read_pool.take() {
             read_pool.shutdown();
         }
-        if let Some(runtime) = self.scheduler_runtime.take() {
-            runtime.shutdown_background();
-        }
+        self.scheduler_runtime.take();
         self.health_service
             .set_serving_status("", ServingStatus::NotServing);
         Ok(())

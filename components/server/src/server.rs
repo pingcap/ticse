@@ -864,20 +864,16 @@ where
             cop_read_pools.handle()
         };
 
-        let mut unified_read_pool_scale_receiver = None;
         if self.config.readpool.is_unified_pool_enabled() {
-            let (unified_read_pool_scale_notifier, rx) = mpsc::sync_channel(10);
             cfg_controller.register(
                 tikv::config::Module::Readpool,
                 Box::new(ReadPoolConfigManager::new(
                     unified_read_pool.as_ref().unwrap().handle(),
-                    unified_read_pool_scale_notifier,
                     &self.background_worker,
                     self.config.readpool.unified.max_thread_count,
                     self.config.readpool.unified.auto_adjust_pool_size,
                 )),
             );
-            unified_read_pool_scale_receiver = Some(rx);
         }
 
         // Register cdc.
@@ -1077,7 +1073,7 @@ where
             split_config_manager,
             self.config.server.grpc_concurrency,
             self.config.readpool.unified.max_thread_count,
-            unified_read_pool_scale_receiver,
+            None,
         );
 
         // `ConsistencyCheckObserver` must be registered before `Node::start`.
