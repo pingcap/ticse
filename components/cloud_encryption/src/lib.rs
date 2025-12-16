@@ -1,5 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod metrics;
+
 use std::{
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
@@ -20,7 +22,10 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
+use tikv_util::{defer, info, time::Instant};
 use zeroize::Zeroize;
+
+use crate::metrics::*;
 
 type Hmac256 = Hmac<sha2::Sha256>;
 use kvproto::encryptionpb::MasterKeyKms;
@@ -132,6 +137,7 @@ impl EncryptionKey {
         if self.encryption_header() == encryption_header {
             Ok(self.clone())
         } else {
+            ENCRYPTION_KEY_SWITCH_COUNTER.inc();
             let m = self.key_manager.clone().unwrap();
             let key = m.get_data_key_by_header(
                 self.keyspace_id.expect("keyspace id should be set"),
@@ -329,6 +335,10 @@ impl MasterKeyConfig {
     /// Generates a new master key and its encrypted form using the configured
     /// KMS vendor.
     pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
+        let start = Instant::now_coarse();
+        defer! {
+            MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
+        };
         let vendor = self.vendor.parse::<KmsVendor>();
         match vendor {
             Ok(KmsVendor::Aws) => {
@@ -362,7 +372,19 @@ impl MasterKeyConfig {
     }
 
     /// Decrypts the encrypted master key using the configured KMS vendor.
-    pub async fn decrypt(&self) -> Result<MasterKey> {
+    pub async fn decrypt(&self, is_legacy: bool) -> Result<MasterKey> {
+        let start = Instant::now_coarse();
+        defer!({
+            if !is_legacy {
+                let elapsed = start.saturating_elapsed().as_secs_f64();
+                info!(
+                    "[CMEK] decrypt master key took {}s, cmek_id={}, vendor={}",
+                    elapsed, self.key_id, self.vendor
+                );
+                MASTER_KEY_OPS_DURATION.decrypt.observe(elapsed);
+            }
+        });
+
         let vendor = self.vendor.parse::<KmsVendor>();
         match vendor {
             Ok(KmsVendor::Aws) => {
@@ -391,9 +413,14 @@ impl MasterKeyConfig {
                 Ok(MasterKey::new(&master_key))
             }
             _ => {
-                // use a fixed master key for test.
-                let master_key = vec![1u8; 32];
-                Ok(MasterKey::new(&master_key))
+                if is_legacy {
+                    // use a fixed master key for test.
+                    let master_key = vec![1u8; 32];
+                    Ok(MasterKey::new(&master_key))
+                } else {
+                    // For next-gen, reject unknown vendors.
+                    Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+                }
             }
         }
     }
@@ -585,6 +612,7 @@ impl EncryptionKeyManager {
             data_key_id: k.get_key_id(),
         };
         self.shard_to_current_key.insert(shard_id, key_ref);
+        self.update_encryption_stats();
     }
 
     /// Returns the current encryption key for the given shard, if available.
@@ -605,6 +633,20 @@ impl EncryptionKeyManager {
     /// Deregisters the encryption key associated with a shard.
     pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
         self.shard_to_current_key.remove(&shard_id);
+        self.update_encryption_stats();
+    }
+
+    fn update_encryption_stats(&self) {
+        ENCRYPTION_REGION_COUNT_GAUGE.set(self.shard_to_current_key.len() as i64);
+        let keyspace_count = self
+            .shard_to_current_key
+            .iter()
+            .map(|entry| entry.value().keyspace_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        ENCRYPTION_KEYSPACE_ACTIVE_COUNT_GAUGE.set(keyspace_count as i64);
+        ENCRYPTION_KEYSPACE_REGISTERED_COUNT_GAUGE
+            .set(self.keyspace_to_encryption_entry.len() as i64);
     }
 
     /// Retrieves the data key for a given keyspace and encryption header.
@@ -672,7 +714,10 @@ impl KeyspaceEncryptionEntry {
         if let Some(key) = self.data_key_cache.get(&data_key_id) {
             return Ok(key.value().clone());
         }
-
+        let start = Instant::now_coarse();
+        defer!({
+            ENCRYPTION_KEY_GET_DURATION.observe(start.saturating_elapsed().as_secs_f64());
+        });
         let m = self.meta.read().unwrap();
         let data_key = m
             .data_keys
@@ -717,7 +762,7 @@ impl KeyspaceEncryptionEntry {
             endpoint: master_key.endpoint.clone(),
             cipher_text: base64::encode(master_key.ciphertext.clone()),
         };
-        let fut = master_key_config.decrypt();
+        let fut = master_key_config.decrypt(false /* is_legacy */);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
             // Inside a Tokio runtime (e.g. in
             // `TxnChunkHandler::acquire_keyspace_info`), calling
@@ -808,7 +853,9 @@ mod tests {
         let (master_key, encrypted_key) =
             runtime.block_on(config.generate_new_master_key()).unwrap();
         config.cipher_text = base64::encode(encrypted_key.to_vec());
-        let decoded_master_key = runtime.block_on(config.decrypt()).unwrap();
+        let decoded_master_key = runtime
+            .block_on(config.decrypt(false /* is_legacy */))
+            .unwrap();
         assert_eq!(master_key.export(), decoded_master_key.export());
     }
 
