@@ -59,9 +59,9 @@ pub enum Error {
     #[error("TiKV store disk full {0:?}")]
     StoreDiskFull(Vec<u64> /* stores id */),
     #[error(transparent)]
-    HttpNetworkError(#[from] HttpNetworkError),
-    #[error("HTTP server return error {0}:{1}")]
-    HttpServerError(http::StatusCode, String),
+    HttpRequestError(#[from] HttpRequestError),
+    #[error("HTTP error {0}:{1}")]
+    HttpError(http::StatusCode, String),
     #[error("HTTP error {0}:{1:?}")]
     HttpPbError(http::StatusCode, kvproto::errorpb::Error),
     #[error("Security client error {0}")]
@@ -91,7 +91,7 @@ pub enum Error {
     #[error("WAL chunk integrity error {0}")]
     WalChunkIntegrityError(String),
     #[error("Fetch RfEngine WAL chunk HTTP request error {0}")]
-    RfengineHttpNetworkError(HttpNetworkError),
+    RfengineHttpRequestError(HttpRequestError),
     #[error("Fetch RfEngine WAL chunk service error {0}")]
     RfengineHttpSvrError(String),
     #[error("RfEngine DFS worker unhealthy {0}")]
@@ -105,7 +105,7 @@ pub enum Error {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum HttpNetworkError {
+pub enum HttpRequestError {
     #[error("{0} timeout({1:?})")]
     Timeout(String /* message */, std::time::Duration),
     #[error("HTTP request error {0}: {1}")]

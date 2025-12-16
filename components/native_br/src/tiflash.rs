@@ -13,7 +13,7 @@ use tikv_util::{box_err, retry::sleep_async, time::Instant};
 
 use crate::{
     common::send_request_to_store_with_retry,
-    error::{HttpNetworkError, Result},
+    error::{HttpRequestError, Result},
 };
 
 const WAIT_TIFLASH_REMOVE_REPLICA_INTERVAL: Duration = Duration::from_secs(1);
@@ -103,7 +103,7 @@ async fn wait_tiflash_replica_removed(
         }
     }
     error!("Tiflash remove replica timeout err {:?}", last_err);
-    Err(HttpNetworkError::Timeout(
+    Err(HttpRequestError::Timeout(
         "Wait remove tiflash replica".to_string(),
         WAIT_TIFLASH_REMOVE_REPLICA_TIMEOUT,
     )

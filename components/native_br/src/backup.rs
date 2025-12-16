@@ -372,7 +372,7 @@ async fn backup_store(
             store_backup_meta.merge_from_bytes(&resp).unwrap();
             Ok(store_backup_meta)
         }
-        Err(Error::HttpServerError(_, err_msg))
+        Err(Error::HttpError(_, err_msg))
             if err_msg.contains(rfengine::RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG) =>
         {
             Err(Error::RfengineDfsWorkerUnhealthy(err_msg))

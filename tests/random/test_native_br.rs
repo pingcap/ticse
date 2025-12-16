@@ -151,7 +151,7 @@ pub(crate) fn spawn_backup(
 fn is_backup_error_retryable(err: &Error) -> bool {
     match err {
         Error::MetaNotFound(_)
-        | Error::HttpNetworkError(_)
+        | Error::HttpRequestError(_)
         | Error::RfengineDfsWorkerUnhealthy(_) => true,
         Error::BackupErrorOnStores(errs, _) => errs.iter().all(|e| is_backup_error_retryable(e)),
         Error::SharedError(err) => is_backup_error_retryable(err.inner()),
@@ -293,7 +293,7 @@ pub(crate) fn spawn_restore_keyspace(
                         BROKEN_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
                         continue 'next_restore;
                     }
-                    Err(Error::RfengineHttpNetworkError(err)) => {
+                    Err(Error::RfengineHttpRequestError(err)) => {
                         // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
                         // as there are chances that restoration is performed across the restart of
                         // more than one store.

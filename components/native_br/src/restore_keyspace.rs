@@ -433,8 +433,8 @@ pub fn restore_keyspace(
             &mut bo,
             &limiter,
         )?;
-        restore_bytes += ret.restore_bytes;
         reporter.report_step(RestoreStep::RestoreSnapshotsFinished);
+        restore_bytes += ret.restore_bytes;
         step!(
             "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
             ret,
@@ -746,7 +746,7 @@ impl BackupCluster {
         let is_error_can_tolerate = |err: &Error| -> bool {
             if matches!(
                 err,
-                Error::RfengineHttpNetworkError(_)
+                Error::RfengineHttpRequestError(_)
                     | Error::PdError(pd_client::Error::StoreTombstone(_))
             ) {
                 true
@@ -2737,9 +2737,13 @@ fn restore_snapshots(
     let (snapshots_size, need_calibrate) = estimate_snapshot_size(&snapshots, limiter);
     debug_assert_eq!(snapshots.len(), snapshots_size.len());
 
+    let security_mgr = pd_client.get_security_mgr();
+    let client = security_mgr.http_client(hyper::Client::builder())?;
+
     let mut handles = Vec::with_capacity(snapshots.len());
     for (snap, snapshot_size) in snapshots.into_iter().zip(snapshots_size.into_iter()) {
         let pd_client = pd_client.clone();
+        let client = client.clone();
         let reporter = reporter.clone();
         let shard_id = snap.shard_id;
         let start = snap.get_restore_shard().get_outer_start().to_vec();
@@ -2748,8 +2752,9 @@ fn restore_snapshots(
         let task = async move {
             request_restore_snapshot(
                 pd_client,
-                reporter.as_ref(),
-                &snap,
+                client,
+                reporter,
+                snap,
                 timeout,
                 limiter,
                 snapshot_size,
@@ -2810,16 +2815,16 @@ fn restore_snapshots(
 
 async fn request_restore_snapshot(
     pd_client: Arc<dyn PdClient>,
-    reporter: &dyn ReportRestoreStepTrait,
-    cs: &pb::ChangeSet,
+    client: security::HttpClient,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    cs: pb::ChangeSet,
     timeout: Duration,
     limiter: Option<Arc<ThroughputLimiter>>,
     snapshot_size: SnapshotSize,
     snapshot_size_need_calibrate: bool,
 ) -> Result<RestoreShardResponse> {
-    let post_data = Cow::from(cs.write_to_bytes().unwrap());
     let security_mgr = pd_client.get_security_mgr();
-    let client = security_mgr.http_client(hyper::Client::builder())?;
+    let post_data = Cow::from(cs.write_to_bytes().unwrap());
     let mut last_err = None;
     let mut retry_cnt = 0;
     let start_time = Instant::now();
@@ -2848,12 +2853,6 @@ async fn request_restore_snapshot(
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
         let tag = ShardTag::new(store.get_id(), IdVer::new(cs.shard_id, cs.shard_ver));
 
-        let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
-        let req = Request::post(uri)
-            .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
-            .body(Body::from(post_data.clone()))
-            .unwrap();
-
         let mut estimated_snapshot_size = snapshot_size.estimated_size;
         if let Some(limiter) = limiter.as_ref() {
             if snapshot_size_need_calibrate && !snapshot_size.files.is_empty() {
@@ -2862,7 +2861,7 @@ async fn request_restore_snapshot(
                     .await
                 {
                     Ok(calibrated_snapshot_size) => {
-                        info!(
+                        debug!(
                             "{} request_restore_snapshot: calibrated snapshot size: {} bytes",
                             tag, calibrated_snapshot_size
                         );
@@ -2892,6 +2891,11 @@ async fn request_restore_snapshot(
             NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_snapshot_size as i64);
         });
 
+        let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
+        let req = Request::post(uri)
+            .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
+            .body(Body::from(post_data.clone()))
+            .unwrap();
         match send_request_to_store(req, &store, &client, timeout / 2).await {
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
