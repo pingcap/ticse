@@ -7,8 +7,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use clara_fts::TantivyIndexWriter;
-use clara_fts::TrackedDirectory;
+use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
 use tantivy::directory::RamDirectory;
 
@@ -61,9 +60,7 @@ pub struct FtsL0Output {
 /// 3. Builds FTS indexes for each text column
 /// 4. Creates a new FTS L0 file with the indexed data
 /// 5. Returns the serialized FTS L0 file data
-pub async fn columnar_to_fts_l0(
-    opts: ColumnarToFtsL0Opts<'_>,
-) -> Result<Vec<FtsL0Output>> {
+pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<FtsL0Output>> {
     if opts.index_pairs.is_empty() || opts.columnar_files.is_empty() {
         return Ok(Vec::new());
     }
@@ -169,24 +166,25 @@ pub async fn columnar_to_fts_l0(
         ordered_indexes.sort_unstable_by(|a, b| a.inner.index_id.cmp(&b.inner.index_id));
         has_index_to_build = true;
 
-        let Some((index_dirs, buf_handles, buf_versions, is_common_handle)) = build_fts_dirs_for_table(
-            opts.columnar_files,
-            schema,
-            table_id,
-            ordered_indexes.as_slice(),
-            opts.encryption_key.clone(),
-        )
-        .await
-        .with_context(|| {
-            let index_ids: Vec<i64> = ordered_indexes
-                .iter()
-                .map(|idx| idx.inner.index_id)
-                .collect();
-            format!(
-                "Failed to process table {} with indexes {:?} for FTS indexing",
-                table_id, index_ids
+        let Some((index_dirs, buf_handles, buf_versions, is_common_handle)) =
+            build_fts_dirs_for_table(
+                opts.columnar_files,
+                schema,
+                table_id,
+                ordered_indexes.as_slice(),
+                opts.encryption_key.clone(),
             )
-        })?
+            .await
+            .with_context(|| {
+                let index_ids: Vec<i64> = ordered_indexes
+                    .iter()
+                    .map(|idx| idx.inner.index_id)
+                    .collect();
+                format!(
+                    "Failed to process table {} with indexes {:?} for FTS indexing",
+                    table_id, index_ids
+                )
+            })?
         else {
             continue;
         };
@@ -260,12 +258,14 @@ async fn build_fts_dirs_for_table(
     table_id: i64,
     ordered_indexes: &[FullTextIndexDefWithPos], // The pos can be used to lookup column in schema
     encryption_key: Option<EncryptionKey>,
-) -> Result<Option<(
-    Vec<TrackedDirectory<RamDirectory>>,
-    ColumnBuffer,
-    ColumnBuffer,
-    bool,
-)>> {
+) -> Result<
+    Option<(
+        Vec<TrackedDirectory<RamDirectory>>,
+        ColumnBuffer,
+        ColumnBuffer,
+        bool,
+    )>,
+> {
     // Create individual ColumnarTableReader for each columnar file
     // This is necessary because columnar L0 files can overlap (unlike L2 files)
     let mut readers: Vec<Box<dyn ColumnarReader>> = Vec::new();
