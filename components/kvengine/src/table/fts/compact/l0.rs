@@ -8,7 +8,9 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use clara_fts::TantivyIndexWriter;
+use clara_fts::TrackedDirectory;
 use cloud_encryption::EncryptionKey;
+use tantivy::directory::RamDirectory;
 
 use crate::table::{
     columnar::{
@@ -19,10 +21,9 @@ use crate::table::{
     SnapVersion,
 };
 
-/// Parameters for the Columnar L0 to FTS L0 conversion function
+/// Parameters for the Columnar to FTS L0 conversion function
 pub struct ColumnarToFtsL0Opts<'a> {
-    /// The Columnar L0 files to convert (multiple files can be processed
-    /// together)
+    /// The columnar files to convert (can be from multiple levels).
     pub columnar_files: &'a [ColumnarFile],
 
     /// The schema file containing FullTextIndex definitions
@@ -38,22 +39,33 @@ pub struct ColumnarToFtsL0Opts<'a> {
 
     /// The snap version associated with the resulting packed file.
     pub snap_version: SnapVersion,
+
+    /// Hard cap for a single generated FTS L0 file. When exceeded, a new L0
+    /// file will be started after finishing the current logical partition.
+    /// If set to 0, no splitting will be performed.
+    pub l0_file_max_size: u64,
 }
 
-/// Converts Columnar L0 files to FTS L0 file based on the FullTextIndex
+#[derive(Debug)]
+pub struct FtsL0Output {
+    pub data: Bytes,
+    pub summary: PackedFileBuildSummary,
+}
+
+/// Converts columnar files to FTS L0 file based on the FullTextIndex
 /// definitions in the SchemaFile.
 ///
 /// This function:
-/// 1. Reads the Columnar L0 files using ColumnarMergeReader
+/// 1. Reads the columnar files using ColumnarMergeReader
 /// 2. Extracts text data from columns defined in FullTextIndex
 /// 3. Builds FTS indexes for each text column
 /// 4. Creates a new FTS L0 file with the indexed data
 /// 5. Returns the serialized FTS L0 file data
-pub async fn columnar_l0_to_fts_l0(
+pub async fn columnar_to_fts_l0(
     opts: ColumnarToFtsL0Opts<'_>,
-) -> Result<Option<(Bytes, PackedFileBuildSummary)>> {
+) -> Result<Vec<FtsL0Output>> {
     if opts.index_pairs.is_empty() || opts.columnar_files.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     // Collect only the specified fulltext indexes from the schema file for the
@@ -87,7 +99,7 @@ pub async fn columnar_l0_to_fts_l0(
     }
 
     if fts_indexes_by_table.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     // IMPORTANT:
@@ -96,9 +108,9 @@ pub async fn columnar_l0_to_fts_l0(
     let mut ordered_table_ids: Vec<i64> = fts_indexes_by_table.keys().cloned().collect();
     ordered_table_ids.sort_unstable();
 
-    // Create a PackedFile builder for the FTS L0 file
-    // TODO: Use a local buffer to reduce OOM risk
-
+    // Create a PackedFile builder for the FTS L0 files.
+    // We may split into multiple output files at LP boundaries.
+    let mut outputs = Vec::new();
     let mut target_buffer = Vec::new();
     let mut builder = PackedFileBuilder::new(
         Cursor::new(&mut target_buffer),
@@ -157,8 +169,7 @@ pub async fn columnar_l0_to_fts_l0(
         ordered_indexes.sort_unstable_by(|a, b| a.inner.index_id.cmp(&b.inner.index_id));
         has_index_to_build = true;
 
-        columnar_l0_to_fts_l0_for_table(
-            &mut builder,
+        let Some((index_dirs, buf_handles, buf_versions, is_common_handle)) = build_fts_dirs_for_table(
             opts.columnar_files,
             schema,
             table_id,
@@ -175,45 +186,86 @@ pub async fn columnar_l0_to_fts_l0(
                 "Failed to process table {} with indexes {:?} for FTS indexing",
                 table_id, index_ids
             )
-        })?;
+        })?
+        else {
+            continue;
+        };
+
+        for (indexer_i, dir) in index_dirs.into_iter().enumerate() {
+            let index_id = ordered_indexes[indexer_i].inner.index_id;
+            let lp_key = super::lp_key(table_id, index_id);
+            builder.start_lp(table_id, index_id, !is_common_handle, &lp_key)?;
+
+            if is_common_handle {
+                for row_index in 0..buf_handles.length() {
+                    builder.add_pk_common(
+                        buf_handles.get_not_null_value(row_index),
+                        buf_versions.get_version(row_index),
+                        buf_versions.is_null(row_index),
+                    )?;
+                }
+            } else {
+                for row_index in 0..buf_handles.length() {
+                    builder.add_pk_int(
+                        buf_handles.get_int_handle_value(row_index),
+                        buf_versions.get_version(row_index),
+                        buf_versions.is_null(row_index),
+                    )?;
+                }
+            }
+
+            builder.finish_lp(&dir)?;
+
+            if opts.l0_file_max_size > 0 && builder.written_size() > opts.l0_file_max_size {
+                let summary = builder
+                    .finish(opts.snap_version)
+                    .context("Failed to finish building FTS L0 file")?;
+                if summary.props.pk_total > 0 {
+                    validate_non_empty_summary(&summary)?;
+                    let data = Bytes::from(std::mem::take(&mut target_buffer));
+                    outputs.push(FtsL0Output { data, summary });
+                }
+                builder = PackedFileBuilder::new(
+                    Cursor::new(&mut target_buffer),
+                    PackedFileBuilderOptions::default(),
+                );
+            }
+        }
     }
 
     if !has_index_to_build {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
-    // Finish building the FTS L0 file
+    // Finish the last file.
     let summary = builder
         .finish(opts.snap_version)
         .context("Failed to finish building FTS L0 file")?;
-
-    // The builder is fine to build empty files but we should never inject those
-    // into levels. It will break overlap checks in other compactions.
-    if summary.props.pk_total == 0 {
-        return Ok(None);
-    }
-    if summary.props.smallest_key.is_empty() || summary.props.biggest_key.is_empty() {
-        bail!("Unexpected empty smallest/largest row key in the props");
-    }
-    if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
-        bail!("Unexpected empty smallest/largest LP key in the props");
+    if summary.props.pk_total > 0 {
+        validate_non_empty_summary(&summary)?;
+        outputs.push(FtsL0Output {
+            data: Bytes::from(target_buffer),
+            summary,
+        });
     }
 
-    // TODO (wenxuan): Split if too large
-
-    Ok(Some((Bytes::from(target_buffer), summary)))
+    Ok(outputs)
 }
 
 /// Processes a table's data to extract text content from columns with fulltext
 /// indexes and adds the data to the FTS index.
-async fn columnar_l0_to_fts_l0_for_table(
-    builder: &mut PackedFileBuilder<Cursor<&mut Vec<u8>>>,
+async fn build_fts_dirs_for_table(
     columnar_files: &[ColumnarFile],
     schema: Schema,
     table_id: i64,
     ordered_indexes: &[FullTextIndexDefWithPos], // The pos can be used to lookup column in schema
     encryption_key: Option<EncryptionKey>,
-) -> Result<()> {
+) -> Result<Option<(
+    Vec<TrackedDirectory<RamDirectory>>,
+    ColumnBuffer,
+    ColumnBuffer,
+    bool,
+)>> {
     // Create individual ColumnarTableReader for each columnar file
     // This is necessary because columnar L0 files can overlap (unlike L2 files)
     let mut readers: Vec<Box<dyn ColumnarReader>> = Vec::new();
@@ -232,7 +284,7 @@ async fn columnar_l0_to_fts_l0_for_table(
 
     if readers.is_empty() {
         // No files contain this table
-        return Ok(());
+        return Ok(None);
     }
 
     let mut merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -292,37 +344,29 @@ async fn columnar_l0_to_fts_l0_for_table(
 
     if !is_data_indexed {
         // No data to index, skip this table (and all its indexes)
-        return Ok(());
+        return Ok(None);
     }
 
-    // Now all data is consumed, let's build by logical partition.
-    for (indexer_i, indexer) in indexers.into_iter().enumerate() {
-        let index_id = ordered_indexes[indexer_i].inner.index_id;
-        let lp_key = super::lp_key(table_id, index_id);
-        builder.start_lp(table_id, index_id, !schema.is_common_handle(), &lp_key)?;
-
-        if schema.is_common_handle() {
-            for row_index in 0..buf_handles.length() {
-                builder.add_pk_common(
-                    buf_handles.get_not_null_value(row_index),
-                    buf_versions.get_version(row_index),
-                    buf_versions.is_null(row_index),
-                )?;
-            }
-        } else {
-            for row_index in 0..buf_handles.length() {
-                builder.add_pk_int(
-                    buf_handles.get_int_handle_value(row_index),
-                    buf_versions.get_version(row_index),
-                    buf_versions.is_null(row_index),
-                )?;
-            }
-        }
-
-        let dir = indexer.finalize_as_dir()?;
-        builder.finish_lp(&dir)?;
+    let mut index_dirs = Vec::with_capacity(indexers.len());
+    for indexer in indexers.into_iter() {
+        index_dirs.push(indexer.finalize_as_dir()?);
     }
 
+    Ok(Some((
+        index_dirs,
+        buf_handles,
+        buf_versions,
+        schema.is_common_handle(),
+    )))
+}
+
+fn validate_non_empty_summary(summary: &PackedFileBuildSummary) -> Result<()> {
+    if summary.props.smallest_key.is_empty() || summary.props.biggest_key.is_empty() {
+        bail!("Unexpected empty smallest/largest row key in the props");
+    }
+    if summary.props.smallest_lp_key.is_empty() || summary.props.largest_lp_key.is_empty() {
+        bail!("Unexpected empty smallest/largest LP key in the props");
+    }
     Ok(())
 }
 
