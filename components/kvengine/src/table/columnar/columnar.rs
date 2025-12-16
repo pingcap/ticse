@@ -1575,7 +1575,7 @@ impl Block {
     }
 
     /// Compare all columns for tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     pub fn eq(&self, other: &Block) -> bool {
         fn col_eq(lhs: &ColumnBuffer, rhs: &ColumnBuffer) -> bool {
             lhs.col_id == rhs.col_id
@@ -1601,7 +1601,7 @@ impl Block {
     /// It always compares row count. Handles & version comparison is
     /// controlled by `compare_handles`. Only columns whose ids are listed in
     /// `compare_col_ids` are compared; other columns are ignored.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     pub fn cols_eq(&self, other: &Block, compare_handles: bool, compare_col_ids: &[i64]) -> bool {
         fn col_eq(lhs: &ColumnBuffer, rhs: &ColumnBuffer) -> bool {
             lhs.col_id == rhs.col_id
@@ -1642,7 +1642,7 @@ impl Block {
 
     /// Sort rows by handle then version for tests.
     /// Not implemented in efficient way, only for test use.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     pub fn sort(&mut self) {
         let len = self.length();
         if len <= 1 {

@@ -9,7 +9,10 @@ use kvengine::{
     dfs::FileType,
     table::{
         columnar::Block,
-        fts::{test_util::SchemaBuilder, IntPk, VIRTUAL_SCORE_COLUMN_ID},
+        fts::{
+            test_util::{new_block, SchemaBuilder},
+            IntPk, VIRTUAL_SCORE_COLUMN_ID,
+        },
         schema_file::build_schema_file,
     },
 };
@@ -196,186 +199,189 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
     // ============================================================
     // Query helpers
     // ============================================================
-    let read_scored = |read_ts: u64| -> Vec<(i64, i64, String, f64)> {
+    let scored_query = make_scored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 10,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    assert_eq!(
+        scored_query.info().get_query_type(),
+        tipb::FtsQueryType::FtsQueryTypeWithScore
+    );
+
+    let scored_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_score_column(false)
+        .schema();
+    kvengine::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
+
+    let read_scored = |read_ts: u64| -> Block {
         let shard = kvengine.get_shard(shard_id).unwrap();
         let snap = shard.new_snap_access();
-        let query = make_scored_query(&PlainFtsQueryInfo {
-            query: "alpha".to_string(),
-            top_k: 10,
-            column_id: text_col_id,
-            index_id,
-            ..Default::default()
-        });
-        assert_eq!(
-            query.info().get_query_type(),
-            tipb::FtsQueryType::FtsQueryTypeWithScore
-        );
-        assert_eq!(query.info().get_columns().len(), 1);
-        assert_eq!(query.info().get_columns()[0].get_column_id(), text_col_id);
-        assert_eq!(
-            query.info().get_columns()[0].get_tp(),
-            FieldTypeTp::String as i32
-        );
-        assert!(
-            query
-                .info()
-                .get_columns()
-                .iter()
-                .all(|c| c.get_column_id() != VIRTUAL_SCORE_COLUMN_ID),
-            "score column is in output schema, not FtsQueryInfo"
-        );
-
-        let schema = SchemaBuilder::<IntPk>::new(table_id)
-            .column(1, FieldTypeTp::LongLong)
-            .column(text_col_id, FieldTypeTp::String)
-            .fts_score_column(false)
-            .schema();
-        kvengine::table::fts::validate_schema(&schema, &query).unwrap();
-
         let mut reader = snap
-            .new_fts_reader(table_id, query, schema, read_ts, None, None)
+            .new_fts_reader(
+                table_id,
+                scored_query.clone(),
+                scored_schema.clone(),
+                read_ts,
+                None,
+                None,
+            )
             .unwrap();
         block_on(async {
             reader.set_int_handle_range(0, Some(10)).await.unwrap();
-            let mut rows = Vec::new();
-            let schema = reader.get_schema().clone();
-            let mut block = Block::new(&schema);
-            loop {
-                block.reset();
-                let read = reader.read_block(&mut block, 1024).await.unwrap();
-                if read == 0 {
-                    break;
-                }
-                let cols = block.get_columns();
-                assert_eq!(cols.len(), 3);
-                for row in 0..read {
-                    let handle = block.get_handle_buf().get_int_handle_value(row);
-                    let col1 =
-                        i64::from_le_bytes(cols[0].get_not_null_value(row).try_into().unwrap());
-                    let text = std::str::from_utf8(cols[1].get_not_null_value(row))
-                        .unwrap()
-                        .to_string();
-                    let score =
-                        f64::from_le_bytes(cols[2].get_not_null_value(row).try_into().unwrap());
-                    rows.push((handle, col1, text, score));
-                }
-            }
-            rows.sort_by_key(|(h, ..)| *h);
-            rows
+            reader.read_all().await
         })
     };
 
-    let read_noscore = |read_ts: u64| -> Vec<(i64, i64, String)> {
+    let noscore_query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 0,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    });
+    assert_eq!(
+        noscore_query.info().get_query_type(),
+        tipb::FtsQueryType::FtsQueryTypeNoScore
+    );
+
+    let noscore_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .schema();
+    kvengine::table::fts::validate_schema(&noscore_schema, &noscore_query).unwrap();
+
+    let read_noscore = |read_ts: u64| -> Block {
         let shard = kvengine.get_shard(shard_id).unwrap();
         let snap = shard.new_snap_access();
-        let query = make_unscored_query(&PlainFtsQueryInfo {
-            query: "alpha".to_string(),
-            top_k: 0,
-            column_id: text_col_id,
-            index_id,
-            ..Default::default()
-        });
-        assert_eq!(
-            query.info().get_query_type(),
-            tipb::FtsQueryType::FtsQueryTypeNoScore
-        );
-        assert!(
-            query
-                .info()
-                .get_columns()
-                .iter()
-                .all(|c| c.get_column_id() != VIRTUAL_SCORE_COLUMN_ID),
-            "unscored query schema must not contain score column"
-        );
-
-        let schema = SchemaBuilder::<IntPk>::new(table_id)
-            .column(1, FieldTypeTp::LongLong)
-            .column(text_col_id, FieldTypeTp::String)
-            .schema();
-        kvengine::table::fts::validate_schema(&schema, &query).unwrap();
-
         let mut reader = snap
-            .new_fts_reader(table_id, query, schema, read_ts, None, None)
+            .new_fts_reader(
+                table_id,
+                noscore_query.clone(),
+                noscore_schema.clone(),
+                read_ts,
+                None,
+                None,
+            )
             .unwrap();
         block_on(async {
             reader.set_int_handle_range(0, Some(10)).await.unwrap();
-            let mut rows = Vec::new();
-            let schema = reader.get_schema().clone();
-            let mut block = Block::new(&schema);
-            loop {
-                block.reset();
-                let read = reader.read_block(&mut block, 1024).await.unwrap();
-                if read == 0 {
-                    break;
-                }
-                let cols = block.get_columns();
-                assert_eq!(cols.len(), 2);
-                for row in 0..read {
-                    let handle = block.get_handle_buf().get_int_handle_value(row);
-                    let col1 =
-                        i64::from_le_bytes(cols[0].get_not_null_value(row).try_into().unwrap());
-                    let text = std::str::from_utf8(cols[1].get_not_null_value(row))
-                        .unwrap()
-                        .to_string();
-                    rows.push((handle, col1, text));
-                }
-            }
-            rows.sort_by_key(|(h, ..)| *h);
-            rows
+            reader.read_all().await
         })
     };
 
     // ============================================================
     // Scored query
     // ============================================================
-    let scored_before = read_scored(ts_before);
+    let mut scored_before = read_scored(ts_before);
+    scored_before.sort();
+    let expected_scored_before = new_block::<IntPk>(&scored_schema, |row| {
+        row(1, 0, false, |datum| {
+            datum(101);
+            datum("alpha alpha");
+            datum(0.0);
+        });
+        row(2, 0, false, |datum| {
+            datum(102);
+            datum("alpha beta");
+            datum(0.0);
+        });
+        row(4, 0, false, |datum| {
+            datum(104);
+            datum("alpha");
+            datum(0.0);
+        });
+    });
     assert_eq!(
-        scored_before.iter().map(|(h, ..)| *h).collect::<Vec<_>>(),
+        (0..scored_before.length())
+            .map(|row| scored_before.get_handle_buf().get_int_handle_value(row))
+            .collect::<Vec<_>>(),
         vec![1, 2, 4]
     );
-    assert_eq!(scored_before[0].1, 101);
-    assert_eq!(scored_before[0].2.as_str(), "alpha alpha");
-    assert_eq!(scored_before[1].1, 102);
-    assert_eq!(scored_before[1].2.as_str(), "alpha beta");
-    assert_eq!(scored_before[2].1, 104);
-    assert_eq!(scored_before[2].2.as_str(), "alpha");
-    assert!(scored_before.iter().all(|(_, _, _, s)| *s > 0.0));
+    assert!(scored_before.cols_eq(&expected_scored_before, false, &[1, text_col_id]));
+    let score_col = scored_before.get_column(VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..scored_before.length() {
+        let score = f64::from_le_bytes(score_col.get_not_null_value(row).try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
 
-    let scored_after = read_scored(ts_after);
+    let mut scored_after = read_scored(ts_after);
+    scored_after.sort();
+    let expected_scored_after = new_block::<IntPk>(&scored_schema, |row| {
+        row(4, 0, false, |datum| {
+            datum(404);
+            datum("alpha updated");
+            datum(0.0);
+        });
+        row(6, 0, false, |datum| {
+            datum(106);
+            datum("alpha new");
+            datum(0.0);
+        });
+    });
     assert_eq!(
-        scored_after.iter().map(|(h, ..)| *h).collect::<Vec<_>>(),
+        (0..scored_after.length())
+            .map(|row| scored_after.get_handle_buf().get_int_handle_value(row))
+            .collect::<Vec<_>>(),
         vec![4, 6]
     );
-    assert_eq!(scored_after[0].1, 404);
-    assert_eq!(scored_after[0].2.as_str(), "alpha updated");
-    assert_eq!(scored_after[1].1, 106);
-    assert_eq!(scored_after[1].2.as_str(), "alpha new");
-    assert!(scored_after.iter().all(|(_, _, _, s)| *s > 0.0));
+    assert!(scored_after.cols_eq(&expected_scored_after, false, &[1, text_col_id]));
+    let score_col = scored_after.get_column(VIRTUAL_SCORE_COLUMN_ID);
+    for row in 0..scored_after.length() {
+        let score = f64::from_le_bytes(score_col.get_not_null_value(row).try_into().unwrap());
+        assert!(score > 0.0, "scores must be positive for matched rows");
+    }
 
     // ============================================================
     // Unscored query
     // ============================================================
-    let noscore_before = read_noscore(ts_before);
+    let mut noscore_before = read_noscore(ts_before);
+    noscore_before.sort();
+    let expected_noscore_before = new_block::<IntPk>(&noscore_schema, |row| {
+        row(1, 0, false, |datum| {
+            datum(101);
+            datum("alpha alpha");
+        });
+        row(2, 0, false, |datum| {
+            datum(102);
+            datum("alpha beta");
+        });
+        row(4, 0, false, |datum| {
+            datum(104);
+            datum("alpha");
+        });
+    });
     assert_eq!(
-        noscore_before.iter().map(|(h, ..)| *h).collect::<Vec<_>>(),
+        (0..noscore_before.length())
+            .map(|row| noscore_before.get_handle_buf().get_int_handle_value(row))
+            .collect::<Vec<_>>(),
         vec![1, 2, 4]
     );
-    assert_eq!(noscore_before[0].1, 101);
-    assert_eq!(noscore_before[0].2.as_str(), "alpha alpha");
-    assert_eq!(noscore_before[1].1, 102);
-    assert_eq!(noscore_before[1].2.as_str(), "alpha beta");
-    assert_eq!(noscore_before[2].1, 104);
-    assert_eq!(noscore_before[2].2.as_str(), "alpha");
+    assert!(noscore_before.cols_eq(&expected_noscore_before, false, &[1, text_col_id]));
 
-    let noscore_after = read_noscore(ts_after);
+    let mut noscore_after = read_noscore(ts_after);
+    noscore_after.sort();
+    let expected_noscore_after = new_block::<IntPk>(&noscore_schema, |row| {
+        row(4, 0, false, |datum| {
+            datum(404);
+            datum("alpha updated");
+        });
+        row(6, 0, false, |datum| {
+            datum(106);
+            datum("alpha new");
+        });
+    });
     assert_eq!(
-        noscore_after.iter().map(|(h, ..)| *h).collect::<Vec<_>>(),
+        (0..noscore_after.length())
+            .map(|row| noscore_after.get_handle_buf().get_int_handle_value(row))
+            .collect::<Vec<_>>(),
         vec![4, 6]
     );
-    assert_eq!(noscore_after[0].1, 404);
-    assert_eq!(noscore_after[0].2.as_str(), "alpha updated");
-    assert_eq!(noscore_after[1].1, 106);
-    assert_eq!(noscore_after[1].2.as_str(), "alpha new");
+    assert!(noscore_after.cols_eq(&expected_noscore_after, false, &[1, text_col_id]));
 
     cluster.stop();
     oss.shutdown();

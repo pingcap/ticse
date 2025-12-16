@@ -678,7 +678,7 @@ pub trait ColumnarFilterReader: Send {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     async fn read_all(&mut self) -> Block {
         let schema = self.get_schema().clone();
         let mut out = Block::new(&schema);
