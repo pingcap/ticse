@@ -2269,6 +2269,7 @@ impl StatusServer {
                                 "certificate role error",
                             ));
                         }
+                        info!("incoming http request"; "method" => %method, "path" => %path);
 
                         let mut is_unknown_path = false;
                         let start = Instant::now();
@@ -2404,6 +2405,7 @@ impl StatusServer {
                                 Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
                             }
                         };
+                        info!("finished http request"; "method" => %method, "path" => %path, "duration_ms" => %start.elapsed().as_millis());
                         // Using "unknown" for unknown paths to void creating high cardinality.
                         let path_label = if is_unknown_path {
                             "unknown".to_owned()

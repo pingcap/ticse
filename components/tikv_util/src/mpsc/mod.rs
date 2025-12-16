@@ -4,6 +4,7 @@
 //! crossbeam_channel. Comparing to the crossbeam_channel, this implementation
 //! supports closed detection and try operations.
 pub mod future;
+mod metrics;
 
 use std::{
     cell::Cell,
@@ -18,6 +19,7 @@ use crossbeam::channel::{
     self, RecvError, RecvTimeoutError, SendError, TryRecvError, TrySendError,
 };
 use fail::fail_point;
+use metrics::*;
 
 struct State {
     sender_cnt: AtomicIsize,
@@ -52,6 +54,7 @@ impl State {
 pub struct Sender<T> {
     sender: channel::Sender<T>,
     state: Arc<State>,
+    name: Option<&'static str>,
 }
 
 impl<T> Clone for Sender<T> {
@@ -61,6 +64,7 @@ impl<T> Clone for Sender<T> {
         Sender {
             sender: self.sender.clone(),
             state: self.state.clone(),
+            name: self.name,
         }
     }
 }
@@ -79,6 +83,7 @@ impl<T> Drop for Sender<T> {
 pub struct Receiver<T> {
     receiver: channel::Receiver<T>,
     state: Arc<State>,
+    name: Option<&'static str>,
 }
 
 impl<T> Sender<T> {
@@ -101,7 +106,13 @@ impl<T> Sender<T> {
     #[inline]
     pub fn send(&self, t: T) -> Result<(), SendError<T>> {
         if self.state.is_sender_connected() {
-            self.sender.send(t)
+            let res = self.sender.send(t);
+            if res.is_ok() {
+                if let Some(name) = self.name {
+                    MPSC_PENDING_MSG_COUNT.with_label_values(&[name]).inc();
+                }
+            }
+            res
         } else {
             Err(SendError(t))
         }
@@ -111,7 +122,13 @@ impl<T> Sender<T> {
     #[inline]
     pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
         if self.state.is_sender_connected() {
-            self.sender.try_send(t)
+            let res = self.sender.try_send(t);
+            if res.is_ok() {
+                if let Some(name) = self.name {
+                    MPSC_PENDING_MSG_COUNT.with_label_values(&[name]).inc();
+                }
+            }
+            res
         } else {
             Err(TrySendError::Disconnected(t))
         }
@@ -149,20 +166,38 @@ impl<T> Receiver<T> {
     /// the channel is empty and disconnected.
     #[inline]
     pub fn recv(&self) -> Result<T, RecvError> {
-        self.receiver.recv()
+        let res = self.receiver.recv();
+        if res.is_ok() {
+            if let Some(name) = self.name {
+                MPSC_PENDING_MSG_COUNT.with_label_values(&[name]).dec();
+            }
+        }
+        res
     }
 
     /// Attempts to receive a message from the channel without blocking.
     #[inline]
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        self.receiver.try_recv()
+        let res = self.receiver.try_recv();
+        if res.is_ok() {
+            if let Some(name) = self.name {
+                MPSC_PENDING_MSG_COUNT.with_label_values(&[name]).dec();
+            }
+        }
+        res
     }
 
     /// Waits for a message to be received from the channel,
     /// but only for a limited time.
     #[inline]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
-        self.receiver.recv_timeout(timeout)
+        let res = self.receiver.recv_timeout(timeout);
+        if res.is_ok() {
+            if let Some(name) = self.name {
+                MPSC_PENDING_MSG_COUNT.with_label_values(&[name]).dec();
+            }
+        }
+        res
     }
 }
 
@@ -170,6 +205,9 @@ impl<T> Drop for Receiver<T> {
     #[inline]
     fn drop(&mut self) {
         self.state.connected.store(false, Ordering::Release);
+        if let Some(name) = self.name {
+            MPSC_PENDING_MSG_COUNT.with_label_values(&[name]).set(0);
+        }
     }
 }
 
@@ -182,8 +220,13 @@ pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
         Sender {
             sender,
             state: state.clone(),
+            name: None,
         },
-        Receiver { receiver, state },
+        Receiver {
+            receiver,
+            state,
+            name: None,
+        },
     )
 }
 
@@ -196,8 +239,51 @@ pub fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
         Sender {
             sender,
             state: state.clone(),
+            name: None,
         },
-        Receiver { receiver, state },
+        Receiver {
+            receiver,
+            state,
+            name: None,
+        },
+    )
+}
+
+/// Create an unbounded channel.
+#[inline]
+pub fn unbounded_with_name<T>(name: &'static str) -> (Sender<T>, Receiver<T>) {
+    let state = Arc::new(State::new());
+    let (sender, receiver) = channel::unbounded();
+    (
+        Sender {
+            sender,
+            state: state.clone(),
+            name: Some(name),
+        },
+        Receiver {
+            receiver,
+            state,
+            name: Some(name),
+        },
+    )
+}
+
+/// Create a bounded channel.
+#[inline]
+pub fn bounded_with_name<T>(cap: usize, name: &'static str) -> (Sender<T>, Receiver<T>) {
+    let state = Arc::new(State::new());
+    let (sender, receiver) = channel::bounded(cap);
+    (
+        Sender {
+            sender,
+            state: state.clone(),
+            name: Some(name),
+        },
+        Receiver {
+            receiver,
+            state,
+            name: Some(name),
+        },
     )
 }
 

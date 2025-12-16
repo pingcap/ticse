@@ -16,10 +16,13 @@ use kvproto::{
     raft_cmdpb::{CmdType, RaftCmdRequest, RaftCmdResponse, ReadIndexResponse, Request, Response},
 };
 use pd_client::BucketMeta;
-use raftstore::store::{
-    util::{LeaseState, RemoteLease},
-    worker_metrics::*,
-    TxnExt,
+use raftstore::{
+    store::{
+        util::{LeaseState, RemoteLease},
+        worker_metrics::*,
+        TxnExt,
+    },
+    RegionInfoAccessor,
 };
 use tikv_util::{
     debug, error, info,
@@ -27,7 +30,6 @@ use tikv_util::{
     time::{monotonic_raw_now, Instant, ThreadReadId},
 };
 use time::Timespec;
-use raftstore::RegionInfoAccessor;
 use trace_event::types::TraceContext;
 
 use crate::{
@@ -273,7 +275,7 @@ pub struct LocalReader {
     delegates: LruCache<u64, Arc<ReadDelegate>>,
     // A channel to raftstore.
     router: RaftRouter,
-    
+
     region_info_accessor: Option<RegionInfoAccessor>,
 }
 
@@ -290,7 +292,12 @@ impl ReadExecutor for LocalReader {
             // If the shard is not leader shard (already evicted by scheduling), skips this
             // get snapshot action.
             if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
-                if !region_info_accessor.region_leaders().read().unwrap().contains(&region_id) {
+                if !region_info_accessor
+                    .region_leaders()
+                    .read()
+                    .unwrap()
+                    .contains(&region_id)
+                {
                     return Err(Error::NotLeader(region_id, None));
                 }
             }

@@ -385,15 +385,26 @@ impl Engine for RaftKv {
     }
 
     fn precheck_write_with_ctx(&self, ctx: &Context) -> tikv_kv::Result<()> {
-        let region_id = ctx.get_region_id();
-        if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
-            match region_info_accessor.region_leaders().read().unwrap().get(&region_id) {
-                Some(_) => Ok(()),
-                None => Err(RaftServerError::NotLeader(region_id, None).into()),
+        let start = Instant::now();
+        info!("RaftKv::precheck_write_with_ctx"; "region_id" => ctx.region_id);
+        let res = {
+            let region_id = ctx.get_region_id();
+            if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
+                match region_info_accessor
+                    .region_leaders()
+                    .read()
+                    .unwrap()
+                    .get(&region_id)
+                {
+                    Some(_) => Ok(()),
+                    None => Err(RaftServerError::NotLeader(region_id, None).into()),
+                }
+            } else {
+                Ok(())
             }
-        } else {
-            Ok(())
-        }
+        };
+        info!("RaftKv::precheck_write_with_ctx finished"; "region_id" => ctx.region_id, "result" => ?res, "elapsed" => ?start.saturating_elapsed());
+        res
     }
 
     type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;

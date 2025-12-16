@@ -634,8 +634,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         //     .flatten()
         //     .unwrap_or(shard_is_active);
         //     info!("scheduler: check shard active on run_cmd";
-        //         "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
-        //         "shard_is_active" => shard_is_active, "check_duration" => ?check_shard_active_start_time.saturating_elapsed());
+        //         "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(),
+        // "region_id" => region_id,         "shard_is_active" =>
+        // shard_is_active, "check_duration" =>
+        // ?check_shard_active_start_time.saturating_elapsed());
         //     if !is_active {
         //         SCHED_STAGE_COUNTER_VEC.get(cmd.tag()).error.inc();
         //         let scheduler = self.clone();
@@ -646,12 +648,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         //             if let Some(leader) = leader {
         //                 not_leader_err.mut_not_leader().set_leader(leader);
         //             }
-        //             let err = StorageError::from(StorageErrorInner::Kv(kv::Error::from(
-        //                 kv::ErrorInner::Request(not_leader_err),
-        //             )));
-        //             info!("scheduler: returning not-leader error on pre-check of run_cmd";
-        //                 "cmd_id" => cmd_id, "cmd_type" => ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
-        //                 "time_cost" => ?check_shard_active_start_time.saturating_elapsed(), "error" => ?err);
+        //             let err =
+        // StorageError::from(StorageErrorInner::Kv(kv::Error::from(            
+        // kv::ErrorInner::Request(not_leader_err),             )));
+        //             info!("scheduler: returning not-leader error on pre-check of
+        // run_cmd";                 "cmd_id" => cmd_id, "cmd_type" =>
+        // ?cmd.tag(), "cmd_ts" => %cmd.ts(), "region_id" => region_id,
+        //                 "time_cost" =>
+        // ?check_shard_active_start_time.saturating_elapsed(), "error" => ?err);
         //             callback.execute(ProcessResult::Failed {
         //                 err,
         //             });
@@ -724,6 +728,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker,
             "source" => cmd.ctx().get_request_source()
         );
+        info!(
+            "received new command";
+            "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker,
+            "source" => cmd.ctx().get_request_source()
+        );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
 
@@ -780,9 +789,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // even if the tasks already finished successfully. See
         // cloud-storage-engine#2516 for more details
         self.inner.spawn_background(async move {
-            match unsafe {
+            let check_res = unsafe {
                 with_tls_engine(|engine: &mut E| engine.precheck_write_with_ctx(&cmd_ctx))
-            } {
+            };
+            info!("precheck_write_with_ctx result";
+                "cid" => cid, "tag" => ?tag, "check_res" => ?check_res);
+            match check_res {
                 // Precheck failed, try to return err early.
                 Err(e) => {
                     let cb = sched.inner.try_own_and_take_cb(cid);

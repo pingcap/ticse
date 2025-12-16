@@ -744,9 +744,9 @@ impl IoWorker {
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
         let (sender, receiver) = if io_notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
-            tikv_util::mpsc::unbounded()
+            tikv_util::mpsc::unbounded_with_name("io-worker")
         } else {
-            tikv_util::mpsc::bounded(io_notify_capacity)
+            tikv_util::mpsc::bounded_with_name(io_notify_capacity, "io-worker")
         };
         (
             Self {

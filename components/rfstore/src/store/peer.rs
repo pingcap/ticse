@@ -1369,6 +1369,7 @@ impl Peer {
     pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
+            info!("Peer::on_role_change"; "region_id" => self.region_id, "role" => ?ss.raft_state, "leader_id" => ss.leader_id, "term" => self.term());
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
