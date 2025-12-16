@@ -174,9 +174,10 @@ pub fn get_table_id_from_ingest_files(ingest_files: &kvenginepb::IngestFiles) ->
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::*;
     use crate::table::InnerKey;
-    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn test_keys_belong_to_same_table() {
