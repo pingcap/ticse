@@ -334,6 +334,7 @@ impl Builder {
         BuildResult {
             id: self.sst_fid,
             meta_offset: footer.meta_offset(),
+            tiny_meta_offset: footer.tiny_meta_offset(),
             smallest: self.smallest.clone(),
             biggest: self.biggest.clone(),
         }
@@ -767,6 +768,7 @@ impl BlockAddress {
 pub struct BuildResult {
     pub id: u64,
     pub meta_offset: u32,
+    pub tiny_meta_offset: u32,
     pub smallest: Vec<u8>,
     pub biggest: Vec<u8>,
 }
