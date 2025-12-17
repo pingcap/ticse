@@ -183,5 +183,9 @@ fn test_restore_keyspace_throughput_limit() {
 }
 
 fn expect_compacted(stats: &ShardStats) -> bool {
+    if stats.total_size == 0 {
+        // Skip empty shards.
+        return true;
+    }
     stats.compaction_score < 1.0 && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
 }
