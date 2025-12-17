@@ -1388,15 +1388,14 @@ mod tests {
 
         // 3. open RfEngine with restored dir.
         let wal_size = 4 * 1024 * 1024;
-        let cfg = RfEngineConfig::new(wal_size);
+        let mut cfg = RfEngineConfig::new(wal_size);
+        cfg.batch_compression_threshold = tikv_util::config::ReadableSize(1024);
         // Hack wal file to let RfEngine::open pass.
         let mut wal_writer = WalWriter::new(
             tmp_path2,
-            wal_size,
-            1024,
+            &cfg,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
-            cfg.write_throttle_duration.0,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

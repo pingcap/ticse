@@ -20,13 +20,13 @@ use std::{
 use bytes::{Buf, BufMut};
 use file_system::open_direct_file;
 use tikv_util::{
-    info,
+    error, info,
     mpsc::{Receiver, Sender},
     time::Instant,
     warn,
 };
 
-use crate::{load::wal_exists, write_batch::PeerBatch, *};
+use crate::{config::Config, load::wal_exists, write_batch::PeerBatch, *};
 
 // WAL file will be rotated and overwritten on every `EPOCH_ROTATE_LEN` epoches.
 pub(crate) const EPOCH_ROTATE_LEN: u32 = 4;
@@ -297,16 +297,15 @@ pub(crate) struct WalWriter {
     pub(crate) compacted_epoch: Arc<AtomicU32>,
     pub(crate) writer_type: WriterType,
     pub(crate) write_throttle_duration: Duration,
+    pub(crate) max_batch_size: usize,
 }
 
 impl WalWriter {
     pub(crate) fn new(
         dir: &Path,
-        wal_size: usize,
-        compression_threshold: usize,
+        cfg: &Config,
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
-        write_throttle_duration: Duration,
     ) -> Self {
         let version = Version::V2;
         let mut buf = DmaBuffer::new(INITIAL_BUF_SIZE);
@@ -315,6 +314,10 @@ impl WalWriter {
         unsafe {
             buf.advance_mut(BATCH_HEADER_SIZE);
         }
+        let wal_size = cfg.target_file_size.0 as usize;
+        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
+        let write_throttle_duration = cfg.write_throttle_duration.0;
+        let max_batch_size = cfg.max_batch_size.0 as usize;
         Self {
             dir: dir.to_path_buf(),
             version,
@@ -328,6 +331,7 @@ impl WalWriter {
             compacted_epoch,
             writer_type,
             write_throttle_duration,
+            max_batch_size,
         }
     }
 
@@ -456,7 +460,25 @@ impl WalWriter {
         for peer_batch in wb {
             self.append_region_data(peer_batch);
         }
+        if self.batch_buf.len() > self.max_batch_size {
+            // The batch is unexpectedly too large, we reject the write, find the culprit
+            // region and later panic can blacklist it.
+            tikv_util::set_current_region(self.find_largest_region(wb));
+            error!(
+                "write batch size {} exceed max batch size {}",
+                self.batch_buf.len(),
+                self.max_batch_size
+            );
+            return Err(Error::MaxBatchSizeExceeded);
+        }
         self.flush()
+    }
+
+    fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
+        wb.iter()
+            .max_by_key(|batch| batch.encoded_len())
+            .map(|batch| batch.region_id)
+            .unwrap_or_default()
     }
 
     fn compress_batch(&mut self) {
@@ -811,17 +833,21 @@ impl DoubleWriterWorker {
 mod tests {
     use std::{os::unix::fs::FileExt, sync::atomic::Ordering::SeqCst};
 
+    use bytes::Buf;
     use rand::Rng;
-    use tikv_util::info;
+    use tikv_util::{config::ReadableSize, info};
 
     use super::DmaBuffer;
     use crate::{
         bg_service_worker::wal_file_name,
         config::Config,
         iterator::WalIterator,
-        test_util::{get_epoch_file_off, init_logger, prepare_rfengine, prepare_rfengine_with_idx},
+        test_util::{
+            get_epoch_file_off, init_logger, make_state_kv, prepare_rfengine,
+            prepare_rfengine_with_idx,
+        },
         writer::Version::V2,
-        RfEngine, WalHeader, BATCH_HEADER_SIZE,
+        Error, RfEngine, WalHeader, WriteBatch, BATCH_HEADER_SIZE,
     };
 
     #[test]
@@ -929,5 +955,34 @@ mod tests {
             let new_stats = engine.get_engine_stats();
             assert_eq!(new_stats.total_num_logs, engine_stats.total_num_logs);
         }
+    }
+
+    #[test]
+    fn test_exceed_max_write_batch() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wal_size = 512 * 1024_usize;
+        let dir_path = tmp_dir.path();
+        let sync_wal_path = dir_path.join("wal-sync");
+        let mut cfg = Config::new(wal_size);
+        cfg.wal_sync_dir = sync_wal_path.to_str().unwrap().to_owned();
+        cfg.max_batch_size = ReadableSize(256);
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+
+        let mut wb = WriteBatch::new();
+        let largest_region = 5;
+        for peer_id in 1..=10_u64 {
+            let region_id = peer_id + 1;
+            if region_id == largest_region {
+                let (key, val) = make_state_kv(4, 1);
+                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            }
+            let (key, val) = make_state_kv(3, 1);
+            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+        }
+        let res = engine.persist(wb);
+        let err = res.unwrap_err();
+        assert!(matches!(err, Error::MaxBatchSizeExceeded));
+        assert_eq!(tikv_util::get_current_region(), largest_region);
     }
 }

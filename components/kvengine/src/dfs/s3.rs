@@ -4,14 +4,17 @@ use std::{
     convert::TryFrom,
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -117,6 +120,14 @@ impl S3Fs {
             )),
         }
     }
+
+    /// Set whether to move removed files to STANDARD_IA storage class.
+    /// If false, removed files will keep their current storage class.
+    pub fn set_removed_files_to_ia(&self, removed_files_to_ia: bool) {
+        self.core
+            .removed_files_to_ia
+            .store(removed_files_to_ia, Ordering::Relaxed);
+    }
 }
 
 impl Deref for S3Fs {
@@ -138,6 +149,9 @@ pub struct S3FsCore {
     // `rusoto` uses https by default, but cse uses http as default protocol.
     // this marker indicates the original endpoint has no protocol hence http should be used.
     use_http: bool,
+    // Whether to move removed files to STANDARD_IA storage class.
+    // If false, removed files will keep their current storage class.
+    removed_files_to_ia: AtomicBool,
 }
 
 impl S3FsCore {
@@ -231,6 +245,7 @@ impl S3FsCore {
             runtime,
             virtual_host,
             use_http,
+            removed_files_to_ia: AtomicBool::new(false),
         }
     }
 
@@ -796,6 +811,28 @@ impl S3FsCore {
         Ok(writer.into_inner().freeze())
     }
 
+    pub async fn get_object_with_cache(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        cache_with_hook: Option<&ObjectCacheWithHook>,
+    ) -> crate::dfs::Result<Bytes> {
+        match cache_with_hook {
+            Some(cache_with_hook) => {
+                let ObjectCacheWithHook { cache, hook } = cache_with_hook;
+                let with = async {
+                    match self.get_object(key.clone(), file_name, opts).await {
+                        Ok(data) => hook.invoke(data).map_err(|e| Error::Hook(e)),
+                        Err(err) => Err(err),
+                    }
+                };
+                cache.get_or_insert_async(&key, with).await
+            }
+            None => self.get_object(key, file_name, opts).await,
+        }
+    }
+
     pub async fn get_object_to_writer<W, F>(
         &self,
         key: String,
@@ -1180,6 +1217,11 @@ impl S3FsCore {
 
     /// Choose proper storage class for removed files.
     pub fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
+        // If removed_files_to_ia is disabled, keep the current storage class (use
+        // default).
+        if !self.removed_files_to_ia.load(Ordering::Relaxed) {
+            return STORAGE_CLASS_DEFAULT;
+        }
         // STORAGE_CLASS_STANDARD_IA is more cost efficient than STORAGE_CLASS_STANDARD
         // for NOT small files.
         if file_len.is_some() && file_len.unwrap() > SMALL_FILE_THRESHOLD_BYTES {
@@ -1260,29 +1302,35 @@ impl ObjectStorage for S3Fs {
     fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
+        cache: Option<&ObjectCacheWithHook>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let get_object = |key: String, opts: GetObjectOptions| {
-            let full_key = format!("{}/{}", self.prefix, key);
-            let fs = self.clone();
-            async move {
-                match fs.get_object(full_key, key.clone(), opts).await {
-                    Ok(data) => Ok((key, data)),
-                    Err(err) => Err(format!("get {} failed {:?}", &key, err)),
+        let get_object =
+            |key: String, opts: GetObjectOptions, cache: Option<&ObjectCacheWithHook>| {
+                let full_key = format!("{}/{}", self.prefix, key);
+                let fs = self.clone();
+                let cache = cache.cloned();
+                async move {
+                    match fs
+                        .get_object_with_cache(full_key, key.clone(), opts, cache.as_ref())
+                        .await
+                    {
+                        Ok(data) => Ok((key, data)),
+                        Err(err) => Err(format!("get {} failed {:?}", &key, err)),
+                    }
                 }
-            }
-        };
+            };
 
         let runtime = self.get_runtime();
         if keys.len() == 1 {
             let mut keys = keys;
             let (key, opts) = keys.pop().unwrap();
-            let res = runtime.block_on(get_object(key, opts))?;
+            let res = runtime.block_on(get_object(key, opts, cache))?;
             return Ok(vec![res]);
         }
 
         let mut join_set = tokio::task::JoinSet::new();
         for (key, opts) in keys {
-            join_set.spawn_on(get_object(key, opts), runtime.handle());
+            join_set.spawn_on(get_object(key, opts, cache), runtime.handle());
         }
 
         runtime.block_on(async move {

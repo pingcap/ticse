@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -17,6 +18,7 @@ use engine_traits::ObjectStorage;
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use slog_global::*;
 use tikv_util::{
+    config::ReadableDuration,
     errors::{Context as _, IoError},
     mpsc::{Receiver, Sender},
 };
@@ -24,12 +26,13 @@ use tokio::task::JoinHandle;
 
 use crate::{
     bg_service_worker::Task as BackgroundServiceTask,
-    compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
+    compress_lz4, decompress_lz4, decompress_lz4_to_buffer, get_integral_wal_chunks,
+    get_lz4_decompressed_size, last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
     wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
     writer::EPOCH_ROTATE_LEN,
-    Error, Result, WalChunkMeta,
+    Error, NotifyOnDrop, Result, WalChunkMeta,
 };
 
 /// DFS request statistics meter.
@@ -123,6 +126,8 @@ pub(crate) struct LightweightBackupConfig {
     pub(crate) rlog_cache_capacity: usize,
     pub(crate) rlog_cache_size_threshold: usize,
     pub(crate) memory_limit: usize,
+
+    pub(crate) flush_chunk_interval: Option<ReadableDuration>,
 }
 
 impl LightweightBackupConfig {
@@ -135,6 +140,7 @@ impl LightweightBackupConfig {
         rlog_cache_capacity: usize,
         rlog_cache_size_threshold: usize,
         memory_limit: usize,
+        flush_chunk_interval: Option<ReadableDuration>,
     ) -> Self {
         Self {
             dir,
@@ -145,6 +151,7 @@ impl LightweightBackupConfig {
             rlog_cache_capacity,
             rlog_cache_size_threshold,
             memory_limit,
+            flush_chunk_interval,
         }
     }
 }
@@ -169,6 +176,7 @@ pub(crate) struct ObjectStorageWorker {
     s3fs: Arc<S3Fs>,
     healthy: Healthy,
     memory_limiter: MemoryLimiter,
+    last_chunk_upload_time: Instant,
 
     statistic: Arc<DfsMeter>,
     background_uploads: Vec<BackgroundUpload>,
@@ -213,6 +221,7 @@ impl ObjectStorageWorker {
             healthy: dfs_worker_healthy,
             memory_limiter,
             statistic,
+            last_chunk_upload_time: Instant::now(),
             background_uploads: vec![],
         }
     }
@@ -361,13 +370,14 @@ impl ObjectStorageWorker {
                         self.healthy.set_unhealthy(epoch_id, "handle rotate");
                     }
                 }
-                ObjectStorageTask::Flush => {
+                ObjectStorageTask::Flush(notify) => {
                     // Send flush task before close in normal case. If close without flush, we can
                     // construct the case for wal chunk recovery in random test.
                     if !self.buf.is_empty() && self.next_chunk(false).is_err() {
                         self.healthy.set_unhealthy(self.epoch_id, "handle flush");
                     }
                     self.wait_uploads();
+                    drop(notify);
                 }
                 ObjectStorageTask::Close => unreachable!(),
             }
@@ -540,6 +550,12 @@ impl ObjectStorageWorker {
         {
             return true;
         }
+        if let Some(max_dur) = self.config.flush_chunk_interval
+            && !self.buf.is_empty()
+            && self.last_chunk_upload_time.elapsed() > max_dur.0
+        {
+            return true;
+        }
         false
     }
 
@@ -607,6 +623,8 @@ impl ObjectStorageWorker {
     }
 
     fn next_chunk(&mut self, rotate: bool) -> Result<()> {
+        self.last_chunk_upload_time = Instant::now();
+
         let store_id = self.get_engine_id();
         let file_key = if rotate {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off)
@@ -669,12 +687,12 @@ impl ObjectStorageWorker {
 pub fn assemble_wal_chunks(chunks: Vec<Bytes>) -> Result<BytesMut> {
     let mut epoch_wal = BytesMut::new();
     for chunk in chunks.into_iter() {
-        epoch_wal.put(decompress_wal_chunk(chunk)?);
+        epoch_wal.put(decompress_wal_chunk(&chunk)?);
     }
     Ok(epoch_wal)
 }
 
-pub fn decompress_wal_chunk(chunk: Bytes) -> Result<Bytes> {
+pub fn decompress_wal_chunk(chunk: &Bytes) -> Result<Bytes> {
     // Read chunk header.
     let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
     let decompressed_data = match header.compression_type {
@@ -684,6 +702,29 @@ pub fn decompress_wal_chunk(chunk: Bytes) -> Result<Bytes> {
         CompressionType::NoCompression => chunk.slice(ChunkHeader::len()..),
     };
     Ok(decompressed_data)
+}
+
+pub fn convert_to_decompressed_wal_chunk(chunk: Bytes) -> Result<Bytes> {
+    let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())?;
+    match header.compression_type {
+        CompressionType::Lz4Compression => {
+            let src = chunk.slice(ChunkHeader::len()..);
+
+            let decompressed_size = get_lz4_decompressed_size(&src).ctx("get_decompressed_size")?;
+            let cap = ChunkHeader::len() + decompressed_size;
+            let mut buffer = Vec::with_capacity(cap);
+
+            let chunk_header = ChunkHeader::new(CompressionType::NoCompression);
+            chunk_header.encode_to(&mut buffer);
+            buffer.resize(cap, 0);
+            let size = decompress_lz4_to_buffer(&src, &mut buffer[ChunkHeader::len()..])
+                .ctx("decompress_to_buffer")?;
+            debug_assert_eq!(size, decompressed_size);
+
+            Ok(Bytes::from(buffer))
+        }
+        CompressionType::NoCompression => Ok(chunk),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -779,7 +820,7 @@ impl ChunkHeader {
 pub(crate) enum ObjectStorageTask {
     Sync { epoch_id: u32, file_off: u64 }, // Sync the `epoch_id` wal file to `file_off`.
     Rotate { epoch_id: u32, file_off: u64 }, // Rotate to next epoch.
-    Flush,                                 // Trigger flush the last chunk, mainly for test.
+    Flush(NotifyOnDrop),                   // Trigger flush the last chunk, mainly for test.
     Close,
 }
 
@@ -787,7 +828,7 @@ impl ObjectStorageTask {
     fn epoch_id(&self) -> Option<u32> {
         match self {
             Self::Sync { epoch_id, .. } | Self::Rotate { epoch_id, .. } => Some(*epoch_id),
-            Self::Flush | Self::Close => None,
+            Self::Flush(_) | Self::Close => None,
         }
     }
 }
@@ -877,7 +918,7 @@ impl Drop for MemoryLimiterGuard {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use rand::Rng;
+    use rand::{prelude::*, Rng};
 
     use super::*;
 
@@ -888,6 +929,22 @@ mod tests {
         header.encode_to(&mut buf);
         let header2 = ChunkHeader::decode(&buf).unwrap();
         assert_eq!(header, header2);
+    }
+
+    #[test]
+    fn test_chunk() {
+        let mut data = vec![0u8; 1024];
+        thread_rng().fill_bytes(data.as_mut_slice());
+
+        let chunk_compressed = make_wal_chunk(&data, CompressionType::Lz4Compression);
+        assert_eq!(&decompress_wal_chunk(&chunk_compressed).unwrap(), &data);
+
+        let chunk_no_compress = make_wal_chunk(&data, CompressionType::NoCompression);
+        assert_eq!(&decompress_wal_chunk(&chunk_no_compress).unwrap(), &data);
+
+        let chunk_no_compress1 = convert_to_decompressed_wal_chunk(chunk_compressed).unwrap();
+        assert_eq!(chunk_no_compress1, chunk_no_compress);
+        assert_eq!(decompress_wal_chunk(&chunk_no_compress1).unwrap(), data);
     }
 
     #[test]
@@ -906,6 +963,7 @@ mod tests {
                 1024 * 1024,
                 4096,
                 1 << 20,
+                None,
             ),
             1,
             Arc::new(AtomicU64::new(1)),
@@ -955,6 +1013,7 @@ mod tests {
                 1024 * 1024,
                 4096,
                 1 << 20,
+                None,
             ),
             1,
             Arc::new(AtomicU64::new(1)),
@@ -992,6 +1051,103 @@ mod tests {
         }
 
         random_bytes
+    }
+
+    use std::time::Duration;
+
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::no_interval(
+        None,
+        100,
+        100,
+        1024 * 1024,
+        Some(100),
+        false,
+        "Should not chunk without flush_chunk_interval set"
+    )]
+    #[case::with_interval_before_elapsed(
+        Some(Duration::from_millis(50)),
+        100,
+        100,
+        1024 * 1024,
+        None,
+        false,
+        "Should not chunk immediately after buffer set"
+    )]
+    #[case::with_interval_after_elapsed(
+        Some(Duration::from_millis(50)),
+        100,
+        100,
+        1024 * 1024,
+        Some(60),
+        true,
+        "Should chunk after flush_chunk_interval elapsed"
+    )]
+    fn test_flush_chunk_interval(
+        #[case] flush_interval: Option<Duration>,
+        #[case] buffer_size: usize,
+        #[case] to_read: usize,
+        #[case] target_file_size: usize,
+        #[case] sleep_ms: Option<u64>,
+        #[case] expected_should_chunk: bool,
+        #[case] assertion_msg: &str,
+    ) {
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
+        let dfs_config = kvengine::dfs::DFSConfig::default();
+        let service_worker_epoch = Arc::new(AtomicU32::new(0));
+
+        let mut worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                std::env::temp_dir(),
+                target_file_size,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                dfs_config,
+                1024 * 1024,
+                4096,
+                1 << 20,
+                flush_interval.map(ReadableDuration),
+            ),
+            1,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            rx,
+            tx,
+            service_worker_epoch,
+            Arc::new(DfsMeter::default()),
+        );
+
+        // Set buffer
+        worker.set_buf(vec![0u8; buffer_size]);
+
+        // Sleep if specified
+        if let Some(ms) = sleep_ms {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+
+        // Assert the result
+        assert_eq!(
+            worker.should_chunk(to_read),
+            expected_should_chunk,
+            "{}",
+            assertion_msg
+        );
+    }
+
+    fn make_wal_chunk(buf: &[u8], compression_type: CompressionType) -> Bytes {
+        let chunk_header = ChunkHeader::new(compression_type);
+        let buf_len = buf.len();
+        let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
+        chunk_header.encode_to(&mut chunk);
+        if compression_type == CompressionType::Lz4Compression {
+            compress_lz4(buf, &mut chunk).unwrap();
+        } else {
+            chunk.extend_from_slice(buf);
+        };
+        chunk.into()
     }
 
     #[test]

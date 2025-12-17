@@ -53,6 +53,7 @@ use tikv_util::{
     sys::{get_global_memory_usage, record_global_memory_usage, thread::ThreadBuildWrapper},
     timer::GLOBAL_TIMER_HANDLE,
     worker::Scheduler,
+    yatp_pool::ScalableTokioRuntime,
     Either,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
@@ -131,6 +132,7 @@ impl From<RaftServerError> for Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+#[allow(dead_code)]
 /// The TiKV server
 ///
 /// It hosts various internal components, including gRPC, the raftstore router
@@ -152,10 +154,8 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     grpc_thread_load: Arc<ThreadLoadPool>,
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
-    scheduler_runtime: Option<Runtime>,
-    #[allow(unused)]
-    health_controller: HealthController, /* TODO: make the cmd response compatible with health
-                                          * status. */
+    scheduler_runtime: Option<ScalableTokioRuntime>,
+    health_controller: HealthController,
     health_service: HealthService,
     timer: Handle,
 }
@@ -176,7 +176,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         debug_thread_pool: Arc<Runtime>,
         health_controller: HealthController,
         check_leader_scheduler: Scheduler<CheckLeaderTask>,
-        scheduler_runtime: Option<Runtime>,
+        scheduler_runtime: Option<ScalableTokioRuntime>,
     ) -> Result<Self> {
         // A helper thread (or pool) for transport layer.
         let stats_pool = if cfg.value().stats_concurrency > 0 {
@@ -195,6 +195,12 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             cfg.value().heavy_load_threshold,
         ));
 
+        let health_feedback_interval = if cfg.value().health_feedback_interval.0.is_zero() {
+            None
+        } else {
+            Some(cfg.value().health_feedback_interval.0)
+        };
+
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
         let kv_service = KvService::new(
             store_id,
@@ -206,6 +212,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             cfg.value().enable_request_batch,
             proxy,
             check_leader_scheduler,
+            health_controller.clone(),
+            health_feedback_interval,
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
@@ -393,9 +401,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         if let Some(read_pool) = self.read_pool.take() {
             read_pool.shutdown();
         }
-        if let Some(runtime) = self.scheduler_runtime.take() {
-            runtime.shutdown_background();
-        }
+        self.scheduler_runtime.take();
         self.health_service
             .set_serving_status("", ServingStatus::NotServing);
         Ok(())

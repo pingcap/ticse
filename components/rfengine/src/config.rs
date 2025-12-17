@@ -36,7 +36,7 @@ pub struct Config {
 
     /// Target file size for wal chunk files.
     ///
-    /// Default: "128MB"
+    /// Default: "64MB"
     pub wal_chunk_target_file_size: ReadableSize,
 
     /// Open RfEngine in cli mode used by tools. Skip serde for this field to
@@ -99,6 +99,14 @@ pub struct Config {
 
     /// The number of bytes per second to compact WAL files.
     pub compact_bytes_per_sec: ReadableSize,
+
+    /// The max gap between now and last WAL chunk updated.
+    /// If `None`, will only flush chunks to S3 when the size limit reached or
+    /// shutting down.
+    pub max_wal_chunk_gap_duration: Option<ReadableDuration>,
+    /// modified by test only, skip serde to avoid misconfiguration.
+    #[serde(skip)]
+    pub(crate) max_batch_size: ReadableSize,
 }
 
 #[allow(deprecated)]
@@ -122,6 +130,8 @@ impl Default for Config {
             compaction_concurrency: 2,
             compaction_batch_size: 64,
             compact_bytes_per_sec: ReadableSize::mb(200),
+            max_wal_chunk_gap_duration: None,
+            max_batch_size: ReadableSize::mb(256),
         }
     }
 }

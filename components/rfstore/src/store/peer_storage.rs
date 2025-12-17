@@ -539,6 +539,7 @@ impl PeerStorage {
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
+        validate_states(peer_id, &region, &raft_state, &apply_state)?;
         Ok(PeerStorage {
             engines,
             peer_id,
@@ -909,14 +910,8 @@ fn init_raft_state(
     if let Some(val) = rs_val {
         rs.unmarshal(&val);
     } else {
-        // new split region.
-        rs.last_index = RAFT_INIT_LOG_INDEX;
-        rs.term = RAFT_INIT_LOG_TERM;
-        rs.commit = RAFT_INIT_LOG_INDEX;
-        rs.last_preprocessed_index = RAFT_INIT_LOG_INDEX;
-        let mut wb = rfengine::WriteBatch::new();
-        wb.set_state(peer_id, region.id, rs_key.chunk(), rs.marshal().chunk());
-        raft_engine.write(wb)?;
+        // newly split region must have initialized raft state in preprocess.
+        debug_assert!(false);
     }
     Ok(rs)
 }
@@ -982,6 +977,24 @@ fn init_last_term(
         region.get_id(),
         last_index
     ))
+}
+
+fn validate_states(
+    peer_id: u64,
+    region: &metapb::Region,
+    raft_state: &RaftState,
+    apply_state: &RaftApplyState,
+) -> Result<()> {
+    let commit_index = raft_state.get_commit();
+    let applied_index = apply_state.get_applied_index();
+    if applied_index > commit_index {
+        info!("applied index is larger than recorded commit index";
+            "region_id" => region.get_id(),
+            "peer_id" => peer_id,
+            "apply" => applied_index,
+            "commit" => commit_index);
+    }
+    Ok(())
 }
 
 // When we bootstrap the region we must call this to initialize region local
