@@ -325,10 +325,16 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
         &self.output_schema
     }
 
+    #[inline]
     fn reset(&mut self) {
+        self.brute_searcher.clear();
+        self.score_results.clear();
+        self.score_buffer.clear();
+        self.matched_buffer.clear();
         self.inner_reader.reset();
     }
 
+    #[inline]
     async fn prefetch_ia_remote_segments(
         &mut self,
         tag: &str,

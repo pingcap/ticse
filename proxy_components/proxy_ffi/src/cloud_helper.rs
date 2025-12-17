@@ -458,7 +458,7 @@ impl CloudHelper {
                     columns.to_vec(),
                     scan_ctx,
                     ann_query_info,
-                    fts_query_info,
+                    Some(fts_query_info),
                     self.ia_ctx.clone(),
                     start_ts,
                 );

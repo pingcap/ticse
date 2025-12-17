@@ -34,7 +34,8 @@ use crate::{
         },
         memtable::{CfTable, WriteBatch},
         schema_file::{build_schema_file, Schema, SchemaBuf, SchemaFile},
-        InnerKey,
+        sstable::{BlockCache, L0Builder, L0Table},
+        ChecksumType, InnerKey, SnapVersion, Value,
     },
     Iterator, WRITE_CF,
 };
@@ -166,7 +167,7 @@ pub fn new_schema_file(schemas: &[&Schema]) -> SchemaFile {
 /// ```
 /// let iter = new_write_batch()
 ///     .table::<IntPk>(&schema, |row| {
-///         row.v1(1, 10, false, |datum| {
+///         row.v1(1, 10, |datum| {
 ///             datum(7);
 ///             datum("row1");
 ///         });
@@ -199,14 +200,16 @@ impl TestWriteBatchBuilder {
         let mut builder = TestWriteTableDataAppender::<Pk> {
             schema: schema.clone(),
             entries: Vec::new(),
+            deleted_entries: Vec::new(),
             _marker: std::marker::PhantomData,
         };
         rows(&mut builder);
         self.entries.extend(builder.entries);
+        self.entries.extend(builder.deleted_entries);
         self
     }
 
-    pub fn finish_as_cf(mut self) -> CfTable {
+    pub fn apply_to_cf(mut self, cf_tbl: &CfTable, snap: Option<&crate::SnapAccess>) {
         // For the same key, versions must be inserted from old to new so that
         // SkipList can keep the full version chain.
         self.entries.sort_by(|a, b| match a.key.cmp(&b.key) {
@@ -214,7 +217,6 @@ impl TestWriteBatchBuilder {
             other => other,
         });
 
-        let cf_tbl = CfTable::new();
         let mut wb = WriteBatch::new();
         for e in self.entries {
             wb.put(
@@ -225,11 +227,47 @@ impl TestWriteBatchBuilder {
                 &e.value,
             );
         }
-        cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, snap, WRITE_CF);
+    }
+
+    pub fn finish_as_cf(self) -> CfTable {
+        let cf_tbl = CfTable::new();
+        self.apply_to_cf(&cf_tbl, None);
         cf_tbl
     }
 
-    pub fn finish(mut self) -> Box<dyn Iterator> {
+    pub fn finish_as_sst_l0(mut self, file_id: u64) -> L0Table {
+        // Ensure keys are sorted and versions for the same key are ordered from
+        // newest to oldest so the SST builder can encode version chains.
+        self.entries.sort_by(|a, b| match a.key.cmp(&b.key) {
+            std::cmp::Ordering::Equal => b.version.cmp(&a.version),
+            other => other,
+        });
+
+        assert!(
+            !self.entries.is_empty(),
+            "finish_as_sst_l0() requires at least one entry"
+        );
+
+        let mut builder = L0Builder::new(
+            file_id,
+            4 << 10,
+            SnapVersion::zero(),
+            ChecksumType::Crc32,
+            None,
+        );
+        for e in &self.entries {
+            let val = Value::new_with_meta_version(e.meta, e.version, 0, e.value.as_slice());
+            builder.add(WRITE_CF, InnerKey::from_inner_buf(&e.key), &val, None);
+        }
+        let (_, data) = builder.finish();
+        let file = Arc::new(InMemFile::new(file_id, data));
+        L0Table::new(file, BlockCache::None, false, None)
+            .unwrap()
+            .unwrap()
+    }
+
+    pub fn finish(self) -> Box<dyn Iterator> {
         let cf_tbl = self.finish_as_cf();
         cf_tbl.get_cf(WRITE_CF).new_iterator(false)
     }
@@ -238,6 +276,7 @@ impl TestWriteBatchBuilder {
 pub struct TestWriteTableDataAppender<Pk: PkType> {
     schema: Schema,
     entries: Vec<TestWriteEntry>,
+    deleted_entries: Vec<TestWriteEntry>,
     _marker: std::marker::PhantomData<Pk>,
 }
 
@@ -246,12 +285,8 @@ impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
         &mut self,
         pk: Pk::T<'_>,
         version: u64,
-        deleted: bool,
         fill: impl FnOnce(&mut TestWriteRowAppender),
     ) {
-        if deleted {
-            return;
-        }
         let key = encode_pk_row_key::<Pk>(&self.schema, pk);
         let value = encode_row_value_v1(&self.schema, fill);
         self.entries.push(TestWriteEntry {
@@ -266,12 +301,8 @@ impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
         &mut self,
         pk: Pk::T<'_>,
         version: u64,
-        deleted: bool,
         fill: impl FnOnce(&mut TestWriteRowAppender),
     ) {
-        if deleted {
-            return;
-        }
         let key = encode_pk_row_key::<Pk>(&self.schema, pk);
         let value = encode_row_value_v2(&self.schema, fill);
         self.entries.push(TestWriteEntry {
@@ -279,6 +310,20 @@ impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
             meta: 0,
             version,
             value,
+        });
+    }
+
+    pub fn delete(&mut self, pk: Pk::T<'_>, version: u64) {
+        // NOTE: For deletes that should shadow data in older tables, apply the
+        // resulting write batch with a `SnapAccess` (via `apply_to_cf`) so the
+        // memtable keeps the tombstone. `finish_as_cf()` uses `None` and may
+        // drop such deletes.
+        let key = encode_pk_row_key::<Pk>(&self.schema, pk);
+        self.deleted_entries.push(TestWriteEntry {
+            key,
+            meta: crate::table::BIT_DELETE,
+            version,
+            value: Vec::new(),
         });
     }
 

@@ -355,9 +355,6 @@ pub(crate) fn create_snapshot_tables(
         vector_indexes.sort();
 
         // Restore FTS levels
-        for tbl_idx_id in snap.get_fts_indexes() {
-            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
-        }
         fts_levels.mut_l0(|l0_files| {
             for l0_meta in snap.get_fts_l0_files() {
                 if let Some(l0_segment) = tables.fts_l0_files.get(&l0_meta.get_id()).cloned() {
@@ -396,9 +393,11 @@ pub(crate) fn create_snapshot_tables(
                 None
             }
         }));
+        for tbl_idx_id in snap.get_fts_indexes() {
+            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+        }
         fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         fts_levels.mut_pending_columnar_l0_ids(|ids| {
-            ids.clear();
             ids.extend_from_slice(snap.get_fts_pending_l0_ids());
         });
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());

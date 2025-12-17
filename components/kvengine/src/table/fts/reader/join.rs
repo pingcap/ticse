@@ -550,6 +550,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
 
     fn reset(&mut self) {
         self.inner.reset();
+        self.inner_block.reset();
+        self.decryption_buf.clear();
+        self.row_key_buf.clear();
+        self.row_value_buf.clear();
     }
 
     async fn prefetch_ia_remote_segments(
@@ -955,12 +959,12 @@ mod tests {
                     .column(23, FieldTypeTp::LongLong)
                     .schema(),
                 |row| {
-                    row.v1(1, 10, false, |datum| {
+                    row.v1(1, 10, |datum| {
                         datum(7);
                         datum("row1");
                         datum(9);
                     });
-                    row.v1(2, 10, false, |datum| {
+                    row.v1(2, 10, |datum| {
                         datum(8);
                         datum("row2");
                         datum(10);
@@ -1031,12 +1035,12 @@ mod tests {
                     .column(23, FieldTypeTp::LongLong)
                     .schema(),
                 |row| {
-                    row.v2(1, 10, false, |datum| {
+                    row.v2(1, 10, |datum| {
                         datum(7);
                         datum("row1");
                         datum(9);
                     });
-                    row.v2(2, 10, false, |datum| {
+                    row.v2(2, 10, |datum| {
                         datum(8);
                         datum("row2");
                         datum(10);
@@ -1149,12 +1153,12 @@ mod tests {
                     .column(23, FieldTypeTp::LongLong)
                     .schema(),
                 |row| {
-                    row.v1(1, 10, false, |datum| {
+                    row.v1(1, 10, |datum| {
                         datum(7);
                         datum("row1");
                         datum(9);
                     });
-                    row.v1(2, 10, false, |datum| {
+                    row.v1(2, 10, |datum| {
                         datum(8);
                         datum("row2");
                         datum(10);
@@ -1267,7 +1271,7 @@ mod tests {
         // Row v1 contains only text.
         let iter = new_write_batch()
             .table::<IntPk>(&row_schema, |row| {
-                row.v1(1, 10, false, |datum| {
+                row.v1(1, 10, |datum| {
                     datum.absent();
                     datum("row_text");
                 });
@@ -1318,7 +1322,7 @@ mod tests {
         // Row v2 contains only text.
         let iter = new_write_batch()
             .table::<IntPk>(&row_schema, |row| {
-                row.v2(1, 10, false, |datum| {
+                row.v2(1, 10, |datum| {
                     datum.absent();
                     datum("row_text");
                 });

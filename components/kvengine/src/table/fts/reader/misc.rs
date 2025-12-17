@@ -234,10 +234,12 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsDropScoreNullableReade
         &self.output_schema
     }
 
+    #[inline]
     fn reset(&mut self) {
         self.inner.reset();
     }
 
+    #[inline]
     async fn prefetch_ia_remote_segments(
         &mut self,
         tag: &str,
