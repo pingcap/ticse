@@ -2966,7 +2966,7 @@ fn estimate_snapshot_size(
         .collect();
     let need_calibrate = limiter
         .as_ref()
-        .is_some_and(|x| total_restore_size >= x.req_store_threshold());
+        .is_some_and(|x| total_restore_size >= x.calibrate_threshold());
 
     (snapshots_size, need_calibrate)
 }

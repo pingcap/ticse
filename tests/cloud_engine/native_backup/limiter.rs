@@ -118,14 +118,14 @@ fn test_restore_keyspace_throughput_limit() {
         ..RestoreConfig::default_for_test()
     };
 
-    let restore_once_with_threshold = |req_store_threshold: u64| -> u64 {
+    let restore_once_with_threshold = |calibrate_threshold: u64| -> u64 {
         let before = NATIVE_BR_RESTORED_DATA_SIZE.get();
         let limiter = {
             let config = RateLimitConfig {
                 enable: true,
                 max_throughput: ReadableSize::mb(1024),
-                req_store_threshold: ReadableSize(req_store_threshold),
-                req_store_timeout: ReadableDuration::secs(30),
+                calibrate_restore_size_threshold: ReadableSize(calibrate_threshold),
+                store_req_timeout: ReadableDuration::secs(30),
                 store_cache_ttl: ReadableDuration::ZERO,
             };
             Arc::new(

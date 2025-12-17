@@ -35,11 +35,13 @@ const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 pub struct RateLimitConfig {
     pub enable: bool,
     pub max_throughput: ReadableSize,
-    /// The threshold of TOTAL size of the restore to request store files.
+    /// Calibrate estimated restore size by requesting existed files on TiKV
+    /// stores when exceeds this threshold.
     ///
-    /// Set MAX to disable requesting store files.
-    pub req_store_threshold: ReadableSize,
-    pub req_store_timeout: ReadableDuration,
+    /// Current defaults to MAX to disable calibration. Set to 10GiB after TiKV
+    /// supports it.
+    pub calibrate_restore_size_threshold: ReadableSize,
+    pub store_req_timeout: ReadableDuration,
     pub store_cache_ttl: ReadableDuration,
 }
 
@@ -48,9 +50,8 @@ impl Default for RateLimitConfig {
         Self {
             enable: false,
             max_throughput: ReadableSize::mb(500), // 500 MB/s
-            req_store_threshold: ReadableSize(u64::MAX), /* TODO: set to 10GiB after TiKV
-                                                    * supports it. */
-            req_store_timeout: ReadableDuration::secs(15),
+            calibrate_restore_size_threshold: ReadableSize(u64::MAX),
+            store_req_timeout: ReadableDuration::secs(15),
             store_cache_ttl: ReadableDuration::minutes(1),
         }
     }
@@ -58,7 +59,7 @@ impl Default for RateLimitConfig {
 
 pub struct ThroughputLimiter {
     limiter: Limiter,
-    req_store_threshold: u64,
+    calibrate_threshold: u64,
     stores_files: StoresFiles,
 }
 
@@ -84,19 +85,19 @@ impl ThroughputLimiter {
             .build();
         let stores_files = box_try!(StoresFiles::new(
             config.store_cache_ttl.0,
-            config.req_store_timeout.0,
+            config.store_req_timeout.0,
             pd_client,
             runtime,
         ));
         Ok(Self {
             limiter,
-            req_store_threshold: config.req_store_threshold.0,
+            calibrate_threshold: config.calibrate_restore_size_threshold.0,
             stores_files,
         })
     }
 
-    pub fn req_store_threshold(&self) -> u64 {
-        self.req_store_threshold
+    pub fn calibrate_threshold(&self) -> u64 {
+        self.calibrate_threshold
     }
 
     /// The returned value is the estimated data size of all replicas.

@@ -142,10 +142,12 @@ pub struct RestoreKeyspaceArgs {
     /// Max throughput for restore process, e.g. 500GiB. 0 to disable the limit.
     #[clap(long, default_value = "500MiB")]
     pub max_throughput: ReadableSize,
-    /// The threshold of TOTAL size of the restore to request store files.
+    /// Calibrate estimated restore size by requesting existed files on TiKV
+    /// stores when exceeds this threshold.
+    ///
+    /// NOTE: specify this option to enable calibration after TiKV supports it.
     #[clap(long)]
-    pub req_store_threshold: Option<ReadableSize>, /* TODO: default to 10GiB after TiKV supports
-                                                    * it. */
+    pub calibrate_restore_size_threshold: Option<ReadableSize>,
 }
 
 pub fn execute_restore_command(cmd: RestoreCommand) {
@@ -327,7 +329,9 @@ fn create_limiter(
         let rate_limit_cfg = RateLimitConfig {
             enable: true,
             max_throughput: args.max_throughput,
-            req_store_threshold: args.req_store_threshold.unwrap_or(ReadableSize(u64::MAX)),
+            calibrate_restore_size_threshold: args
+                .calibrate_restore_size_threshold
+                .unwrap_or(ReadableSize(u64::MAX)),
             ..Default::default()
         };
         let limiter =
