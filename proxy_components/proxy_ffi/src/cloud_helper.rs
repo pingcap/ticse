@@ -452,16 +452,29 @@ impl CloudHelper {
                     "begin to make columnar reader, elapsed: {:?}",
                     start.saturating_elapsed_secs()
                 );
-                let reader = CloudColumnarReaders::new(
-                    snap,
-                    tables,
-                    columns.to_vec(),
-                    scan_ctx,
-                    ann_query_info,
-                    Some(fts_query_info),
-                    self.ia_ctx.clone(),
-                    start_ts,
-                );
+                let reader = if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
+                    CloudColumnarReaders::new(
+                        snap,
+                        tables,
+                        columns.to_vec(),
+                        scan_ctx,
+                        ann_query_info,
+                        None,
+                        self.ia_ctx.clone(),
+                        start_ts,
+                    )
+                } else {
+                    CloudColumnarReaders::new(
+                        snap,
+                        tables,
+                        columns.to_vec(),
+                        scan_ctx,
+                        ann_query_info,
+                        Some(fts_query_info),
+                        self.ia_ctx.clone(),
+                        start_ts,
+                    )
+                };
                 let elapsed = start.saturating_elapsed_secs();
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);
                 COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM.observe(elapsed);
