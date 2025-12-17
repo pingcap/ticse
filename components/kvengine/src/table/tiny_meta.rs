@@ -110,7 +110,7 @@ impl TinyMeta {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub enum TypedTinyMeta {
     #[default]
     None,
@@ -412,7 +412,7 @@ pub struct MetaPackConfig {
     /// When enabled, tables' tiny meta (footer + properties) will be packed
     /// into a single file to reduce the IOPS and increase the speed for
     /// kvengine startup.
-    pub enable: bool,
+    pub enabled: bool,
 
     /// Maximum number of pending tasks in the channel.
     pub max_pending: usize,
@@ -428,7 +428,7 @@ pub struct MetaPackConfig {
 impl Default for MetaPackConfig {
     fn default() -> Self {
         Self {
-            enable: false,
+            enabled: false,
             max_pending: 1_000_000, // 100MB as each meta is about 100 bytes.
             try_compact_threshold: ReadableSize::mb(1),
             compact_ratio: 4.0,
@@ -552,7 +552,7 @@ impl MetaPacker {
             .ctx(format!("meta_worker.open.{}", self.path.display()))?;
         let writer = BufWriter::new(f);
 
-        let mut worker = MetasPackWorker {
+        let mut worker = MetaPackWorker {
             config: self.config.clone(),
             path: self.path.clone(),
             rx: self.worker_rx.take().unwrap(),
@@ -560,7 +560,7 @@ impl MetaPacker {
             compact_keeper: self.compact_keeper.clone(),
             writer: Some(writer),
             metas_count: self.init_metas_count,
-            written_bytes: 0,
+            written_bytes_after_try_compact: 0,
         };
         std::thread::Builder::new()
             .name("metas-packer".to_string())
@@ -572,7 +572,7 @@ impl MetaPacker {
     }
 }
 
-struct MetasPackWorker {
+struct MetaPackWorker {
     config: MetaPackConfig,
     path: PathBuf,
     rx: Receiver<MetaPackTask>,
@@ -582,10 +582,10 @@ struct MetasPackWorker {
     writer: Option<BufWriter<File>>,
 
     metas_count: usize,
-    written_bytes: u64,
+    written_bytes_after_try_compact: u64,
 }
 
-impl MetasPackWorker {
+impl MetaPackWorker {
     fn run(&mut self) {
         while let Ok(task) = self.rx.recv() {
             match task {
@@ -595,13 +595,7 @@ impl MetasPackWorker {
                         continue;
                     }
 
-                    if self.written_bytes >= 10 * self.config.try_compact_threshold.0
-                        || (self.written_bytes >= self.config.try_compact_threshold.0
-                            && !self.compact_keeper.is_paused())
-                    {
-                        self.written_bytes = 0;
-                        self.try_compact();
-                    }
+                    self.try_compact();
                 }
                 MetaPackTask::Stop(cb) => {
                     let res = self.handle_stop();
@@ -617,7 +611,7 @@ impl MetasPackWorker {
             let data = box_try!(meta.marshal());
             writer.write_all(&data).ctx("handle_pack.write")?;
 
-            self.written_bytes += data.len() as u64;
+            self.written_bytes_after_try_compact += data.len() as u64;
             self.metas_count += 1;
         }
         Ok(())
@@ -633,12 +627,37 @@ impl MetasPackWorker {
         Ok(())
     }
 
+    fn precheck_compact(&self) -> bool {
+        Self::precheck_compact_impl(
+            self.written_bytes_after_try_compact,
+            &self.config,
+            &self.compact_keeper,
+        )
+    }
+
+    fn precheck_compact_impl(
+        written_bytes_after_try_compact: u64,
+        config: &MetaPackConfig,
+        compact_keeper: &CompactKeeper,
+    ) -> bool {
+        written_bytes_after_try_compact >= 10 * config.try_compact_threshold.0
+            || (written_bytes_after_try_compact >= config.try_compact_threshold.0
+                && !compact_keeper.is_paused())
+    }
+
     fn try_compact(&mut self) {
+        if !self.precheck_compact() {
+            return;
+        }
+        self.written_bytes_after_try_compact = 0;
+
         let exist_files = self.collect_exist_files();
-        if (self.metas_count as f64) >= (exist_files.len() as f64) * self.config.compact_ratio {
-            if let Err(err) = self.compact(exist_files) {
-                warn!("MetaPacker compact error: {:?}", err);
-            }
+        if (self.metas_count as f64) < (exist_files.len() as f64) * self.config.compact_ratio {
+            return;
+        }
+
+        if let Err(err) = self.compact(exist_files) {
+            warn!("MetaPacker compact error: {:?}", err);
         }
     }
 
@@ -748,13 +767,23 @@ impl MetasPackWorker {
 
 #[cfg(test)]
 mod tests {
+    use std::{ops::Deref, sync::Arc};
+
     use bytes::Bytes;
     use rand::prelude::*;
+    use tempfile::TempDir;
 
     use super::*;
-    use crate::table::{
-        sstable::builder::{Footer, FOOTER_SIZE, MAGIC_NUMBER, TABLE_FORMAT_V1},
-        ChecksumType, InnerKey, Value, NO_COMPRESSION,
+    use crate::{
+        table::{
+            file::InMemFile,
+            sstable::{
+                builder::{Footer, FOOTER_SIZE, MAGIC_NUMBER, TABLE_FORMAT_V1},
+                BlockCache, SsTable,
+            },
+            ChecksumType, InnerKey, Value, NO_COMPRESSION,
+        },
+        ShardCf, ShardCfBuilder, ShardDataBuilder,
     };
 
     #[test]
@@ -914,7 +943,261 @@ mod tests {
         );
     }
 
-    fn make_sstable(
+    #[test]
+    fn test_meta_pack() {
+        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let pack_path = tmp_dir.path().join("meta.pack");
+
+        let config = pack_config();
+        let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
+
+        let initial_reader = packer.take_reader().unwrap();
+        assert!(packer.take_reader().is_none());
+        assert!(initial_reader.is_empty());
+
+        packer.start_worker(test_engine.deref().clone()).unwrap();
+        packer.start_worker(test_engine.deref().clone()).unwrap(); // no-op (already started)
+        let scheduler = packer.get_scheduler();
+
+        let mut expected = HashMap::default();
+        for file_id in 1..=20u64 {
+            let meta = make_tiny_meta(file_id, 50);
+            expected.insert(file_id, meta.clone());
+            scheduler.try_pack(meta);
+        }
+
+        packer.stop();
+
+        let mut restarted = MetaPacker::new(pack_path.clone(), config).unwrap();
+        let reader = restarted.take_reader().unwrap();
+        assert_eq!(reader.len(), expected.len());
+
+        for (file_id, expected_meta) in expected {
+            let got = reader.get(file_id).expect("meta should exist");
+            assert_eq!(got.file_id, expected_meta.file_id);
+            assert_eq!(got.data, expected_meta.data);
+
+            let sst_meta = SstTinyMeta::try_from(got).expect("sst meta should be valid");
+            let (_footer, _props) = sst_meta
+                .get_footer_and_properties()
+                .expect("checksum should be valid");
+        }
+    }
+
+    #[test]
+    fn test_meta_pack_truncates_incomplete() {
+        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let pack_path = tmp_dir.path().join("meta.pack");
+
+        let config = pack_config();
+        let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
+        packer.start_worker(test_engine.deref().clone()).unwrap();
+        let scheduler = packer.get_scheduler();
+
+        let mut expected = HashMap::default();
+        for file_id in 1..=10u64 {
+            let meta = make_tiny_meta(file_id, 40);
+            expected.insert(file_id, meta.clone());
+            scheduler.try_pack(meta);
+        }
+        packer.stop();
+
+        let clean_size = fs::metadata(&pack_path).unwrap().len();
+
+        let incomplete_file_id = 999u64;
+        let incomplete = make_tiny_meta(incomplete_file_id, 10).marshal().unwrap();
+        assert!(incomplete.len() > 5);
+
+        {
+            let mut f = OpenOptions::new().append(true).open(&pack_path).unwrap();
+            f.write_all(&incomplete[..5]).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        let corrupted_size = fs::metadata(&pack_path).unwrap().len();
+        assert!(corrupted_size > clean_size);
+
+        let mut restarted = MetaPacker::new(pack_path.clone(), config).unwrap();
+        let reader = restarted.take_reader().unwrap();
+
+        let truncated_size = fs::metadata(&pack_path).unwrap().len();
+        assert_eq!(truncated_size, clean_size);
+        assert!(reader.get(incomplete_file_id).is_none());
+
+        assert_eq!(reader.len(), expected.len());
+        for (file_id, expected_meta) in expected {
+            let got = reader.get(file_id).expect("meta should exist");
+            assert_eq!(got.data, expected_meta.data);
+            SstTinyMeta::try_from(got).expect("sst meta should be valid");
+        }
+    }
+
+    #[test]
+    fn test_meta_pack_compact() {
+        ::test_util::init_log_for_test();
+        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+
+        let shard = test_engine.get_shard(1).unwrap();
+        let mut cf_builder = ShardCfBuilder::new(0);
+        for file_id in 1..=3u64 {
+            cf_builder.add_table(make_sstable(file_id, 20), 1);
+        }
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+        shard.set_data(builder.build());
+
+        let tmp_dir = TempDir::new().unwrap();
+        let pack_path = tmp_dir.path().join("meta.pack");
+
+        let mut metas = Vec::new();
+        let mut keep = HashMap::default();
+        for file_id in 1..=20u64 {
+            let meta = make_tiny_meta(file_id, 30);
+            if file_id <= 3 {
+                keep.insert(file_id, meta.clone());
+            }
+            metas.push(meta);
+        }
+
+        let total_bytes: usize = metas.iter().map(|m| m.marshal().unwrap().len()).sum();
+
+        let config = MetaPackConfig {
+            enabled: true,
+            max_pending: 1024,
+            try_compact_threshold: ReadableSize(total_bytes as u64),
+            compact_ratio: 4.0,
+        };
+
+        let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
+        packer.start_worker(test_engine.deref().clone()).unwrap();
+        let scheduler = packer.get_scheduler();
+
+        for meta in metas {
+            scheduler.try_pack(meta);
+        }
+        packer.stop();
+
+        let header_len = MetaPackHeader::default().marshal().len() as u64;
+        let kept_bytes: u64 = keep
+            .values()
+            .map(|m| m.marshal().unwrap().len() as u64)
+            .sum();
+        let expected_pack_size = header_len + kept_bytes;
+        assert_eq!(fs::metadata(&pack_path).unwrap().len(), expected_pack_size);
+
+        let mut restarted = MetaPacker::new(pack_path.clone(), config).unwrap();
+        let reader = restarted.take_reader().unwrap();
+        assert_eq!(reader.len(), keep.len());
+        for (file_id, expected_meta) in keep {
+            let got = reader.get(file_id).expect("meta should exist");
+            assert_eq!(got.data, expected_meta.data);
+            let sst_meta = SstTinyMeta::try_from(got).unwrap();
+            sst_meta.get_footer_and_properties().unwrap();
+        }
+        for file_id in 4..=20u64 {
+            assert!(reader.get(file_id).is_none());
+        }
+    }
+
+    #[test]
+    fn test_precheck_compact_impl_compact_keeper_pause() {
+        let threshold = ReadableSize::kb(1).0;
+        let config = MetaPackConfig {
+            enabled: true,
+            max_pending: 1,
+            try_compact_threshold: ReadableSize(threshold),
+            compact_ratio: 1.0,
+        };
+        let keeper = CompactKeeper::default();
+
+        let cases = vec![
+            ("below threshold", threshold - 1, false, false),
+            ("at threshold unpaused", threshold, false, true),
+            ("at threshold paused", threshold, true, false),
+            ("force compact paused", 10 * threshold, true, true),
+        ];
+
+        for (name, written_bytes, paused, expected) in cases {
+            let _pause_guard = paused.then(|| keeper.pause());
+            assert_eq!(
+                MetaPackWorker::precheck_compact_impl(written_bytes, &config, &keeper),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_meta_pack_compact_pause() {
+        ::test_util::init_log_for_test();
+        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let pack_path = tmp_dir.path().join("meta.pack");
+
+        let meta1 = make_tiny_meta(1, 10);
+        let threshold_bytes = meta1.marshal().unwrap().len();
+
+        let config = MetaPackConfig {
+            enabled: true,
+            max_pending: 1024,
+            try_compact_threshold: ReadableSize(threshold_bytes as u64),
+            compact_ratio: 1.0,
+        };
+
+        {
+            let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
+            let _pause_guard = packer.compact_keeper().pause();
+            packer.start_worker(test_engine.deref().clone()).unwrap();
+            let scheduler = packer.get_scheduler();
+
+            // Should trigger compact but be paused.
+            scheduler.try_pack(meta1);
+            packer.stop();
+
+            let reader_before = MetaPackReader::open(&pack_path, false).unwrap();
+            assert_eq!(reader_before.len(), 1);
+            assert!(reader_before.get(1).is_some());
+        }
+
+        {
+            let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
+            let pause_guard = packer.compact_keeper().pause();
+            packer.start_worker(test_engine.deref().clone()).unwrap();
+            let scheduler = packer.get_scheduler();
+
+            drop(pause_guard);
+            let meta2 = make_tiny_meta(2, 10);
+            // Should trigger compact.
+            scheduler.try_pack(meta2);
+            packer.stop();
+        }
+
+        let mut restarted = MetaPacker::new(pack_path, config).unwrap();
+        let reader = restarted.take_reader().unwrap();
+        assert!(reader.is_empty());
+    }
+
+    fn pack_config() -> MetaPackConfig {
+        MetaPackConfig {
+            enabled: true,
+            max_pending: 1024,
+            try_compact_threshold: ReadableSize::gb(1),
+            compact_ratio: 1024.0,
+        }
+    }
+
+    fn make_sstable(file_id: u64, n: usize) -> SsTable {
+        let (data, ..) = make_sstable_data(file_id, n, 7, 10, false);
+        let file = InMemFile::new(file_id, data);
+        SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    }
+
+    fn make_sstable_data(
         file_id: u64,
         n: usize,
         key_len: usize,
@@ -963,8 +1246,7 @@ mod tests {
         )
     }
 
-    // Helper function to create a TinyMeta with valid SST footer data
-    // Helper function to create a TinyMeta with valid SST footer data
+    // Helper function to create a valid TinyMeta
     fn make_tiny_meta(file_id: u64, n: usize) -> TinyMeta {
         let (tiny_meta, ..) = make_tiny_meta_ext(file_id, n);
         tiny_meta
@@ -978,7 +1260,7 @@ mod tests {
         u64, // table_file_size
         u64, // meta_off
     ) {
-        let (table_data, tiny_meta_off, meta_off) = make_sstable(file_id, n, 7, 10, false);
+        let (table_data, tiny_meta_off, meta_off) = make_sstable_data(file_id, n, 7, 10, false);
         let table_file_size = table_data.len() as u64;
         (
             TinyMeta {

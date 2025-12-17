@@ -440,7 +440,7 @@ impl MergedEngine {
         }
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         let store_limiter = Arc::new(StoreLimiter::dummy());
-        let mut meta_packer = if ctx.config.meta_pack.enable {
+        let mut meta_packer = if ctx.config.meta_pack.enabled {
             let path = ctx.local_dir.join("metas.pack");
             let meta_packer = MetaPacker::new(path, ctx.config.meta_pack.clone())?;
             Some(meta_packer)
