@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam::channel::RecvTimeoutError;
+use crossbeam::channel::{RecvTimeoutError, TrySendError};
 use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
@@ -693,16 +693,46 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
         return;
     }
+
+    // Try to enqueue an Io task to `IoWorker` in order.
+    // Returns `Some(task)` when the channel is full so the caller can stash it;
+    // returns `None` when the task was sent successfully.
+    let try_send_io_task = |sender: &Sender<Option<IoWorkerTask>>, task| -> Option<IoWorkerTask> {
+        match sender.try_send(Some(task)) {
+            Err(TrySendError::Full(Some(task))) => {
+                return Some(task);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                // Io worker threads are destroyed after store threads during shutdown.
+                panic!("failed to send io task, err: disconnected");
+            }
+            _ => {
+                return None;
+            }
+        }
+    };
+    // Drain any previously stashed tasks first, so older task can be handled in
+    // order. Stop early if the channel is full again and re-stash the unsent
+    // task.
+    while let Some(task) = ctx.pending_flushes.pop_front() {
+        if let Some(task) = try_send_io_task(io_sender, task) {
+            ctx.pending_flushes.push_back(task);
+            return;
+        }
+    }
     let mut raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
     ctx.global.engines.raft.apply(&mut raft_wb);
     let readies = mem::take(&mut ctx.persist_readies);
-    let io_task = IoTask {
+    let io_task = IoWorkerTask::IoTask(IoTask {
         raft_wb,
         readies,
         remove_dependents,
-    };
-    io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
+    });
+    // If the new task couldn't be enqueued, stash it for the next attempt.
+    if let Some(task) = try_send_io_task(io_sender, io_task) {
+        ctx.pending_flushes.push_back(task);
+    }
 }
 
 fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {

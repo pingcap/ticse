@@ -2,7 +2,7 @@
 
 use core::panic;
 use std::{
-    collections::{btree_map::BTreeMap, HashMap, HashSet},
+    collections::{btree_map::BTreeMap, HashMap, HashSet, VecDeque},
     ops::{
         Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut,
@@ -923,6 +923,7 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub(crate) pending_flushes: VecDeque<IoWorkerTask>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
@@ -997,6 +998,7 @@ impl RaftContext {
             persist_readies: vec![],
             raft_wb: rfengine::WriteBatch::new(),
             remove_dependents: vec![],
+            pending_flushes: VecDeque::new(),
             current_time: None,
             raft_metrics: RaftMetrics::new(false),
             cfg,
