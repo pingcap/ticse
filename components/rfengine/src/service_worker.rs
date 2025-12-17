@@ -32,7 +32,7 @@ use crate::{
     metrics::ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER,
     write_batch::{PeerBatch, WriteBatch},
     writer::WalWriter,
-    BackupTask, DfsMeter, Error,
+    BackupTask, DfsMeter, Error, NotifyOnDrop,
 };
 
 // the maximum number of WriteBatch cached in memory for compact.
@@ -64,7 +64,7 @@ pub(crate) enum ServiceTask {
     },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
-    Upload,
+    Upload(NotifyOnDrop),
     Close {
         force: bool,
     },
@@ -78,7 +78,7 @@ impl fmt::Debug for ServiceTask {
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
-            ServiceTask::Upload => write!(f, "ServiceTask::Upload"),
+            ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
             ServiceTask::Close { force } => write!(f, "ServiceTask::Close({})", force),
         }
     }
@@ -223,8 +223,8 @@ impl ServiceWorker {
                     self.handle_rotate(epoch_id, cache_wb_for_compact);
                 }
                 ServiceTask::Truncates(truncates) => drop(truncates),
-                ServiceTask::Upload => {
-                    self.handle_flush();
+                ServiceTask::Upload(sender) => {
+                    self.handle_flush(sender);
                 }
                 ServiceTask::Close { force } => {
                     self.handle_close(force);
@@ -337,14 +337,14 @@ impl ServiceWorker {
         }
     }
 
-    fn handle_flush(&mut self) {
+    fn handle_flush(&mut self, sender: NotifyOnDrop) {
         if self.is_lightweight_enabled() {
             // Send flush task to object storage worker.
             self.dfs_worker_handle
                 .as_ref()
                 .unwrap()
                 .task_sender
-                .send(ObjectStorageTask::Flush)
+                .send(ObjectStorageTask::Flush(sender))
                 .unwrap();
         }
     }
@@ -393,7 +393,8 @@ impl ServiceWorker {
         {
             // If force close, we skip flushing wal chunk and close task thread.
             if !force {
-                task_sender.send(ObjectStorageTask::Flush).unwrap();
+                let (tx, _) = tokio::sync::oneshot::channel();
+                task_sender.send(ObjectStorageTask::Flush(tx)).unwrap();
             }
             task_sender.send(ObjectStorageTask::Close).unwrap();
             handle.join().unwrap();

@@ -25,17 +25,23 @@ use native_br::{
     backup_worker,
     backup_worker::BackupWorker,
     common::get_all_incremental_backups,
-    restore,
+    restore, restore_keyspace,
     restore_keyspace::{
-        restore_keyspace_with_cfg, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
+        restore_keyspace_with_cfg, ObjectCache, ReportRestoreStepTrait, RestoreStep,
+        RestoredKeyspace,
     },
 };
 use pd_client::{pd_control::PdControl, PdClient};
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
-    config::ReadableDuration, debug, error, errors::Context as _, info, time::Instant, warn,
-    HandyRwLock,
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    debug, error,
+    errors::Context as _,
+    info,
+    sys::SysQuota,
+    time::Instant,
+    warn, HandyRwLock,
 };
 use tokio::runtime::Runtime;
 
@@ -678,6 +684,11 @@ pub(crate) struct BrContext {
     pub backup_worker: BackupWorker,
 
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
+    // This was used in cloud-engine.
+    // It may be useful in the future.
+    #[allow(dead_code)]
+    restore_concurrency: usize,
+    object_cache: Option<ObjectCache>,
 }
 
 impl BrContext {
@@ -805,6 +816,7 @@ impl BrContext {
             &self.runtime,
             truncate_ts,
             progress_reporter,
+            self.object_cache.clone(),
         )?)
     }
 
@@ -989,6 +1001,8 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    /// Interval for gathering backup requests as a batch.
+    pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
     /// `backup_ts` to rfengine during backup.
     pub backup_delay: ReadableDuration,
@@ -1003,6 +1017,12 @@ pub struct NativeBrConfig {
     /// Whether to tolerate unavailability of no more than one store when
     /// restore.
     pub restore_tolerate_err: bool,
+
+    pub restore_store_concurrency: usize,
+    pub restore_concurrency_per_core: f64,
+    pub restore_object_cache_capacity: AbsoluteOrPercentSize,
+    pub restore_cache_for_decompressed_wal_chunks: bool,
+    pub wal_chunk_target_file_size: ReadableSize,
 
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
@@ -1020,6 +1040,7 @@ impl Default for NativeBrConfig {
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            backup_batch_interval: ReadableDuration::secs(5),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
@@ -1027,6 +1048,11 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
+            restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
+            restore_concurrency_per_core: 1.0,
+            restore_object_cache_capacity: 0.into(),
+            restore_cache_for_decompressed_wal_chunks: false,
+            wal_chunk_target_file_size: ReadableSize::mb(64),
             lower_memory: false,
         }
     }
@@ -1042,6 +1068,14 @@ impl NativeBrConfig {
         }
 
         Ok(())
+    }
+
+    fn object_cache_average_item_size(&self) -> u64 {
+        if self.restore_cache_for_decompressed_wal_chunks {
+            self.wal_chunk_target_file_size.0
+        } else {
+            self.wal_chunk_target_file_size.0 / 3
+        }
     }
 }
 
@@ -1063,7 +1097,27 @@ impl NativeBrManager {
             backup_config,
             pd_client.clone(),
             config.native_br.backup_interval.0,
+            config.native_br.backup_batch_interval.0,
         );
+        let restore_concurrency = std::cmp::max(
+            (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
+            2,
+        );
+        info!(
+            "native_br: restore concurrency limit: {}",
+            restore_concurrency
+        );
+        let object_cache_capacity = config
+            .native_br
+            .restore_object_cache_capacity
+            .as_memory_size();
+        let object_cache = (object_cache_capacity > 0).then(|| {
+            info!("native_br: create object cache"; "capacity" => object_cache_capacity);
+            ObjectCache::new(
+                object_cache_capacity,
+                config.native_br.object_cache_average_item_size(),
+            )
+        });
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1074,6 +1128,8 @@ impl NativeBrManager {
             backup_worker,
 
             v1x_tasks: Default::default(),
+            restore_concurrency,
+            object_cache,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1269,7 +1325,7 @@ pub mod v1x {
     use kvengine::dfs::{DFSConfig, S3Fs};
     use native_br::{
         backup::IncrementalBackupFile,
-        common::get_all_incremental_backups,
+        common::{get_all_incremental_backups, send_request_to_store},
         packing::{
             offline_pd::OfflinePd, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
             PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
@@ -1287,7 +1343,7 @@ pub mod v1x {
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{defer, info, warn, HandyRwLock};
+    use tikv_util::{box_err, defer, info, warn, HandyRwLock};
     use tokio::task::spawn_blocking;
 
     use crate::{
@@ -1572,6 +1628,9 @@ pub mod v1x {
         pub keyspaces: Vec<KeyspaceBackupInfo>,
     }
 
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    pub struct FlushResult {}
+
     #[derive(Serialize, Deserialize, Clone, Debug)]
     #[serde(tag = "state")]
     pub enum TaskState {
@@ -1775,6 +1834,7 @@ pub mod v1x {
                     .backup_worker
                     .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
                     .await?;
+                let object_cache = br_cx.object_cache.clone();
                 let restored = spawn_blocking(move || {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
@@ -1788,6 +1848,7 @@ pub mod v1x {
                         &br_cx.runtime,
                         None,
                         reporter,
+                        object_cache,
                     )
                 })
                 .await
@@ -1812,6 +1873,7 @@ pub mod v1x {
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
+            let obj_cache = br_cx.object_cache.clone();
             let mut pcfg = PackConfig::default();
             pcfg.offline = true;
             pcfg.dfs = cfg.dfs;
@@ -1831,10 +1893,11 @@ pub mod v1x {
                 // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
                 // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
                 // client...)
-                let mut ctx =
-                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
-                        .await
-                        .unwrap()?;
+                let mut ctx = tokio::task::spawn_blocking(move || {
+                    PackContext::create_from_config(&pcfg2, obj_cache)
+                })
+                .await
+                .unwrap()?;
                 ctx.set_reporter(Arc::new(reporter));
                 let (path, meta) = ctx
                     .execute(
@@ -2266,6 +2329,13 @@ pub mod v1x {
                 }
                 _ => method_not_allowed(&ctx),
             },
+            [.., "cluster", "flush_wal"] => match method {
+                Method::POST => (
+                    handle_flush_wal(ctx).await.json_with_status(StatusCode::OK),
+                    "x_flush_wal",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
             _ => not_found(&ctx),
         };
 
@@ -2483,6 +2553,42 @@ pub mod v1x {
         })
     }
 
+    async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {
+        let pdc = &cx.br.context.pd_client;
+        let mut stores = pdc.get_all_stores(true)?;
+        stores.retain(|store| {
+            let is_tiflash = store
+                .get_labels()
+                .iter()
+                .any(|label| label.get_key() == "engine" && label.get_value().contains("tiflash"));
+            !is_tiflash
+        });
+
+        let sec = pdc.get_security_mgr();
+        let mut store_requests = vec![];
+        for store in stores {
+            let sec = &sec;
+            store_requests.push(async move {
+                let req = {
+                    let uri = sec
+                        .build_uri(format!("{}/rfengine/flush_wal", &store.status_address))
+                        .unwrap();
+                    Request::post(uri).body(Body::empty())
+                }?;
+                let (status_code, _) =
+                    send_request_to_store(req, &store, sec, std::time::Duration::from_secs(600)).await?;
+                if !status_code.is_success() {
+                    warn!("backup v1x: flush store failed."; "status_code" => %status_code, "store_id" => store.id);
+                    return Err(Error::Other(box_err!("store {} failed to flush wal; perhaps its dfs worker isn't healthy", store.id)))
+                }
+                Ok(())
+            });
+        }
+        futures::future::try_join_all(store_requests).await?;
+
+        Ok(FlushResult::default())
+    }
+
     async fn fetch_backup_details(s3fs: &Arc<S3Fs>, backup_name: &str) -> Result<BackupDetails> {
         let (backup_meta, _) = load_norm_backup_meta(s3fs, backup_name).await?;
 
@@ -2525,7 +2631,7 @@ pub mod test_utils {
     use tikv_util::box_try;
 
     use crate::native_br::{
-        BackupItem, ListBackupResponse, RestoreProgressResponse, JSON_TIME_FORMAT,
+        v1x::FlushResult, BackupItem, ListBackupResponse, RestoreProgressResponse, JSON_TIME_FORMAT,
     };
 
     #[derive(Default, Serialize, Deserialize, Debug)]
@@ -2785,6 +2891,16 @@ pub mod test_utils {
                     .get(format!("api/v1/restore_keyspace/{restore_id}?{query}"))
                     .await
             ))
+        }
+
+        pub fn flush_wals(&self) -> HttpResult<FlushResult> {
+            futures::executor::block_on(async {
+                Ok(box_try!(
+                    self.inner
+                        .post("api/v1/x/cluster/flush_wal", &DummyRequest {})
+                        .await
+                ))
+            })
         }
     }
 }

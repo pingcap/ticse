@@ -3006,6 +3006,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "protobuf",
+ "quick_cache",
  "raft",
  "serde",
  "serde_derive",
@@ -6673,13 +6674,13 @@ dependencies = [
 
 [[package]]
 name = "quick_cache"
-version = "0.6.9"
+version = "0.6.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d7c94f8935a9df96bb6380e8592c70edf497a643f94bd23b2f76b399385dbf4"
+checksum = "6b450dad8382b1b95061d5ca1eb792081fb082adf48c678791fe917509596d5f"
 dependencies = [
  "ahash 0.8.11",
  "equivalent",
- "hashbrown 0.14.3",
+ "hashbrown 0.15.3",
  "parking_lot 0.12.5",
 ]
 
@@ -7415,6 +7416,7 @@ dependencies = [
  "memory_trace_macros",
  "online_config",
  "pd_client",
+ "pin-project",
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
@@ -9833,7 +9835,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "8.5.0"
+version = "8.5.4"
 dependencies = [
  "anyhow",
  "api_version",
