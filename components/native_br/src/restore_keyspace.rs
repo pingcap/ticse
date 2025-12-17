@@ -83,6 +83,7 @@ use crate::{
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
+// TODO: get replicas from keyspace config to handle 5 replicas in the future.
 const REPLICAS: usize = 3; // Number of replicas for each region.
 
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
@@ -2734,7 +2735,7 @@ fn restore_snapshots(
     bo: &mut Backoff,
     limiter: &Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredSnapshots> {
-    let (snapshots_size, need_calibrate) = estimate_snapshot_size(&snapshots, limiter);
+    let (snapshots_size, need_calibrate) = estimate_snapshot_size(&snapshots, limiter, REPLICAS);
     debug_assert_eq!(snapshots.len(), snapshots_size.len());
 
     let security_mgr = pd_client.get_security_mgr();
@@ -2821,7 +2822,7 @@ async fn request_restore_snapshot(
     timeout: Duration,
     limiter: Option<Arc<ThroughputLimiter>>,
     snapshot_size: SnapshotSize,
-    snapshot_size_need_calibrate: bool,
+    restore_size_need_calibrate: bool,
 ) -> Result<RestoreShardResponse> {
     let security_mgr = pd_client.get_security_mgr();
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
@@ -2853,23 +2854,28 @@ async fn request_restore_snapshot(
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
         let tag = ShardTag::new(store.get_id(), IdVer::new(cs.shard_id, cs.shard_ver));
 
-        let mut estimated_snapshot_size = snapshot_size.estimated_size;
+        let replicas = region
+            .get_peers()
+            .iter()
+            .filter(|p| p.role == PeerRole::Voter)
+            .count();
+        let mut estimated_restore_size = snapshot_size.estimated_size * replicas as u64;
         if let Some(limiter) = limiter.as_ref() {
-            if snapshot_size_need_calibrate && !snapshot_size.files.is_empty() {
+            if restore_size_need_calibrate && !snapshot_size.files.is_empty() {
                 match limiter
-                    .calibrate_snapshot_size_from_tikv(&snapshot_size, &region)
+                    .calibrate_restore_size_from_tikv(&snapshot_size, &region)
                     .await
                 {
-                    Ok(calibrated_snapshot_size) => {
+                    Ok(calibrated_restore_size) => {
                         debug!(
-                            "{} request_restore_snapshot: calibrated snapshot size: {} bytes",
-                            tag, calibrated_snapshot_size
+                            "{} request_restore_snapshot: calibrated restore size: {} bytes",
+                            tag, calibrated_restore_size
                         );
-                        estimated_snapshot_size = calibrated_snapshot_size;
+                        estimated_restore_size = calibrated_restore_size;
                     }
                     Err(err) => {
                         warn!(
-                            "{} request_restore_snapshot: calibrate snapshot size error: {:?}",
+                            "{} request_restore_snapshot: calibrate restore size error: {:?}",
                             tag, err
                         );
                         debug_assert!(false);
@@ -2877,18 +2883,18 @@ async fn request_restore_snapshot(
                 }
             }
 
-            if estimated_snapshot_size > 0 {
-                reporter.report_pending_restore_data_size(estimated_snapshot_size as i64);
-                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_snapshot_size as i64);
-                limiter.consume_snapshot_size(estimated_snapshot_size).await;
+            if estimated_restore_size > 0 {
+                reporter.report_pending_restore_data_size(estimated_restore_size as i64);
+                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
+                limiter.consume_restore_size(estimated_restore_size).await;
             }
         } else {
-            reporter.report_pending_restore_data_size(estimated_snapshot_size as i64);
-            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_snapshot_size as i64);
+            reporter.report_pending_restore_data_size(estimated_restore_size as i64);
+            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
         }
         tikv_util::defer!({
-            reporter.report_pending_restore_data_size(-(estimated_snapshot_size as i64));
-            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_snapshot_size as i64);
+            reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
+            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
         });
 
         let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
@@ -2900,7 +2906,7 @@ async fn request_restore_snapshot(
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);
-                NATIVE_BR_RESTORED_DATA_SIZE.inc_by(estimated_snapshot_size);
+                NATIVE_BR_RESTORED_DATA_SIZE.inc_by(estimated_restore_size);
                 NATIVE_BR_RESTORED_KV_SIZE.inc_by(resp.restore_bytes);
                 return Ok(resp);
             }
@@ -2923,9 +2929,9 @@ async fn request_restore_snapshot(
                     Duration::from_millis(500)
                 };
                 if let Some(limiter) = limiter.as_ref()
-                    && estimated_snapshot_size > 0
+                    && estimated_restore_size > 0
                 {
-                    limiter.unconsume(estimated_snapshot_size);
+                    limiter.unconsume(estimated_restore_size);
                 }
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
@@ -2939,9 +2945,9 @@ async fn request_restore_snapshot(
                 warn!("{}", err_msg);
                 last_err = Some(Err(box_err!(err_msg)));
                 if let Some(limiter) = limiter.as_ref()
-                    && estimated_snapshot_size > 0
+                    && estimated_restore_size > 0
                 {
-                    limiter.unconsume(estimated_snapshot_size);
+                    limiter.unconsume(estimated_restore_size);
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
@@ -2954,19 +2960,20 @@ async fn request_restore_snapshot(
 fn estimate_snapshot_size(
     snapshots: &[pb::ChangeSet],
     limiter: &Option<Arc<ThroughputLimiter>>,
+    replicas: usize,
 ) -> (Vec<SnapshotSize>, bool /* need_calibrate */) {
-    let mut total_restore_size = 0;
+    let mut total_snapshot_size = 0;
     let snapshots_size = snapshots
         .iter()
         .map(|cs| {
             let snapshot_size = ThroughputLimiter::estimate_snapshot_size_locally(cs);
-            total_restore_size += snapshot_size.estimated_size;
+            total_snapshot_size += snapshot_size.estimated_size;
             snapshot_size
         })
         .collect();
     let need_calibrate = limiter
         .as_ref()
-        .is_some_and(|x| total_restore_size >= x.calibrate_threshold());
+        .is_some_and(|x| total_snapshot_size * replicas as u64 >= x.calibrate_threshold());
 
     (snapshots_size, need_calibrate)
 }

@@ -19,8 +19,6 @@ use crate::{
     tikv::{FileWithId, StoresFiles},
 };
 
-const REPLICAS_NUM: u64 = 3;
-
 /// The typical table file of 16MB has average meta size about 360KB.
 const AVG_TABLE_META_SIZE: u64 = 360 * 1024; // 360KB
 
@@ -52,7 +50,7 @@ impl Default for RateLimitConfig {
             max_throughput: ReadableSize::mb(500), // 500 MB/s
             calibrate_restore_size_threshold: ReadableSize(u64::MAX),
             store_req_timeout: ReadableDuration::secs(15),
-            store_cache_ttl: ReadableDuration::minutes(1),
+            store_cache_ttl: ReadableDuration::minutes(5),
         }
     }
 }
@@ -65,6 +63,7 @@ pub struct ThroughputLimiter {
 
 #[derive(Clone)]
 pub struct SnapshotSize {
+    /// Estimated size of the snapshot (SINGLE replica).
     pub estimated_size: u64,
     /// `files` is empty if not need to calibrate from TiKV.
     pub files: Vec<FileWithSize>,
@@ -140,14 +139,14 @@ impl ThroughputLimiter {
                 .map(|blob| FileWithSize::from(blob)),
         );
 
-        let estimated_size = files.iter().map(|f| f.size).sum::<u64>() * REPLICAS_NUM;
+        let estimated_size = files.iter().map(|f| f.size).sum::<u64>();
         SnapshotSize {
             estimated_size,
             files,
         }
     }
 
-    pub async fn calibrate_snapshot_size_from_tikv(
+    pub async fn calibrate_restore_size_from_tikv(
         &self,
         snapshot_size: &SnapshotSize,
         region: &metapb::Region,
@@ -191,15 +190,15 @@ impl ThroughputLimiter {
             .map(|blob| blob.meta_offset as u64)
             .sum::<u64>();
 
-        estimated_size * REPLICAS_NUM
+        estimated_size
     }
 
-    pub async fn consume_snapshot_size(&self, snapshot_size: u64) {
-        self.limiter.consume(snapshot_size as usize).await;
+    pub async fn consume_restore_size(&self, restore_size: u64) {
+        self.limiter.consume(restore_size as usize).await;
     }
 
-    pub fn unconsume(&self, snapshot_size: u64) {
-        self.limiter.unconsume(snapshot_size as usize);
+    pub fn unconsume(&self, restore_size: u64) {
+        self.limiter.unconsume(restore_size as usize);
     }
 }
 
