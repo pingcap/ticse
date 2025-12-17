@@ -216,6 +216,7 @@ impl TryFrom<&str> for FileType {
             "blob" => FileType::Blob,
             "vec" => FileType::VectorIndex,
             "ftspack" => FileType::FtsPackedFile,
+            "ftsded" => FileType::FtsDedicatedFile,
             _ => {
                 return Err(format!("invalid suffix: {value}"));
             }
