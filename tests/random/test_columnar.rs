@@ -41,7 +41,6 @@ const PARTITION_TABLE_NAME: &str = "partition_test_table";
 const FULLTEXT_TABLE_NAME: &str = "fulltext_documents";
 const FULLTEXT_INSERT_BATCH_SIZE: usize = 5;
 const FULLTEXT_DELETE_BATCH_SIZE: usize = 2;
-const FULLTEXT_QUERY_LIMIT: usize = 10;
 const WORKLOAD_CONCURRENCY: usize = 1;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FULLTEXT_SAMPLE_TITLES: &[&str] = &[
@@ -62,7 +61,7 @@ const FULLTEXT_SAMPLE_TITLES: &[&str] = &[
     "皎月银 国家补贴 心率血氧监测 蓝牙通话 智能手表 男女表",
 ];
 const FULLTEXT_QUERY_KEYWORDS: &[&str] = &[
-    "bluetoothイヤホン",
+    "bluetooth",
     "蓝牙耳机",
     "Noise Cancelling",
     "ワイヤレスイヤホン",
@@ -1948,11 +1947,10 @@ impl FulltextSearchWorkload {
             self_clone.run_insert_delete_loop().await;
         }));
 
-        // TODO: enable fulltext search workload
-        // let self_clone = self.clone_for_workload();
-        // handles.push(tokio::spawn(async move {
-        //     self_clone.run_search_loop().await;
-        // }));
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_search_loop().await;
+        }));
 
         join_all(handles).await;
         info!("{} workload completed", tag);
@@ -2021,7 +2019,7 @@ impl FulltextSearchWorkload {
     async fn run_search_loop(&self) {
         let tag = format!("fulltext-search-{}", self.keyspace_id);
         while self.running.get() {
-            if let Err(err) = self.run_single_search_round().await {
+            if let Err(err) = self.run_single_search_round(&tag).await {
                 error!("{} search round error: {}", tag, err);
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -2029,7 +2027,7 @@ impl FulltextSearchWorkload {
         info!("{} search loop exit", tag);
     }
 
-    async fn run_single_search_round(&self) -> Result<()> {
+    async fn run_single_search_round(&self, tag: &str) -> Result<()> {
         let (keyword, column) = {
             let mut rng = rand::thread_rng();
             let keyword = FULLTEXT_QUERY_KEYWORDS
@@ -2049,101 +2047,67 @@ impl FulltextSearchWorkload {
             .begin()
             .await
             .context("fulltext search begin tx")?;
-        let row_sql = self.build_search_sql(false, &keyword, column);
-        let col_sql = self.build_search_sql(true, &keyword, column);
+        let col_sql = self.build_search_sql(&keyword, column);
 
-        let row_rows = sqlx::query(&row_sql)
-            .fetch_all(&mut tx)
-            .await
-            .with_context(|| format!("row search keyword {}", keyword))?;
         let col_rows = sqlx::query(&col_sql)
             .fetch_all(&mut tx)
             .await
             .with_context(|| format!("column search keyword {}", keyword))?;
 
-        self.compare_search_results(&keyword, column, &row_rows, &col_rows)?;
-
-        let row_count: i64 = sqlx::query(&self.build_count_sql(false, &keyword, column))
-            .fetch_one(&mut tx)
-            .await
-            .with_context(|| format!("row count keyword {}", keyword))?
-            .get("cnt");
-        let col_count: i64 = sqlx::query(&self.build_count_sql(true, &keyword, column))
+        let fts_count: i64 = sqlx::query(&self.build_count_sql(&keyword, column))
             .fetch_one(&mut tx)
             .await
             .with_context(|| format!("column count keyword {}", keyword))?
             .get("cnt");
-        if row_count != col_count {
-            return Err(anyhow::anyhow!(
-                "keyword {} column {} count mismatch: row {}, column {}",
-                keyword,
-                column,
-                row_count,
-                col_count
-            ));
+        assert_eq!(col_rows.len(), fts_count as usize);
+        info!(
+            "{} column search keyword {} result count: {}",
+            tag, keyword, fts_count
+        );
+
+        // For keyword "bluetooth", we query use `like` to check the result.
+        if keyword == "bluetooth" {
+            let like_sql = format!(
+                "SELECT COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE title LIKE '%{}%'",
+                keyword
+            );
+            let like_count: i64 = sqlx::query(&like_sql)
+                .fetch_one(&mut tx)
+                .await
+                .with_context(|| format!("like search keyword {}", keyword))?
+                .get("cnt");
+            assert_eq!(
+                like_count, fts_count,
+                "like search keyword {} result count mismatch, fts count: {}, like count: {}",
+                keyword, fts_count, like_count
+            );
         }
 
         tx.commit().await.context("fulltext search commit")?;
         Ok(())
     }
 
-    fn build_search_sql(&self, use_tiflash: bool, keyword: &str, column: &str) -> String {
+    fn build_search_sql(&self, keyword: &str, column: &str) -> String {
         let escaped_keyword = escape_sql_string(keyword);
         format!(
-            "SELECT {hint} id, title, fts_match_word('{keyword}', {column}) AS score \
+            "SELECT id, title, fts_match_word('{keyword}', {column}) AS score \
             FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
             WHERE fts_match_word('{keyword}', {column}) \
-            ORDER BY score DESC, id ASC \
-            LIMIT {limit}",
-            hint = get_engine_hint(use_tiflash, FULLTEXT_TABLE_NAME),
-            keyword = escaped_keyword,
-            column = column,
-            limit = FULLTEXT_QUERY_LIMIT
-        )
-    }
-
-    fn build_count_sql(&self, use_tiflash: bool, keyword: &str, column: &str) -> String {
-        let escaped_keyword = escape_sql_string(keyword);
-        format!(
-            "SELECT {hint} COUNT(*) as cnt \
-            FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
-            WHERE fts_match_word('{keyword}', {column})",
-            hint = get_engine_hint(use_tiflash, FULLTEXT_TABLE_NAME),
+            ORDER BY score DESC, id ASC",
             keyword = escaped_keyword,
             column = column
         )
     }
 
-    fn compare_search_results(
-        &self,
-        keyword: &str,
-        column: &str,
-        row_rows: &[sqlx::mysql::MySqlRow],
-        col_rows: &[sqlx::mysql::MySqlRow],
-    ) -> Result<()> {
-        if row_rows.len() != col_rows.len() {
-            return Err(anyhow::anyhow!(
-                "keyword {} column {} result count mismatch row {} column {}",
-                keyword,
-                column,
-                row_rows.len(),
-                col_rows.len()
-            ));
-        }
-        for (row, col) in row_rows.iter().zip(col_rows.iter()) {
-            let row_id: i64 = row.get("id");
-            let col_id: i64 = col.get("id");
-            if row_id != col_id {
-                return Err(anyhow::anyhow!(
-                    "keyword {} column {} id mismatch row {} column {}",
-                    keyword,
-                    column,
-                    row_id,
-                    col_id
-                ));
-            }
-        }
-        Ok(())
+    fn build_count_sql(&self, keyword: &str, column: &str) -> String {
+        let escaped_keyword = escape_sql_string(keyword);
+        format!(
+            "SELECT COUNT(*) as cnt \
+            FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+            WHERE fts_match_word('{keyword}', {column})",
+            keyword = escaped_keyword,
+            column = column
+        )
     }
 }
 
