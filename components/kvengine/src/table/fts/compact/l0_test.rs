@@ -1,13 +1,13 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::Result;
 use bytes::Bytes;
 use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
 use kvenginepb::fts::FullTextIndexDef;
 
-use super::{columnar_l0_to_fts_l0, ColumnarToFtsL0Opts};
+use super::{columnar_to_fts_l0, ColumnarToFtsL0Opts};
 use crate::table::{
     columnar::{
         tests::{build_table, new_schema},
@@ -77,13 +77,14 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
         index_pairs: &[(table_id, 1)], // Specify the explicit index_id from fts_index definition
         encryption_key: None,
         snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
     };
 
-    let file_data = columnar_l0_to_fts_l0(opts).await?;
-    assert!(file_data.is_some(), "Should generate FTS data");
+    let file_data = columnar_to_fts_l0(opts).await?;
+    assert!(!file_data.is_empty(), "Should generate FTS data");
 
-    let (file_bytes, _summary) = file_data.unwrap();
-    let packed_file = PackedFile::from_buffer(&file_bytes)?;
+    let output = file_data.into_iter().next().unwrap();
+    let packed_file = PackedFile::from_buffer(&output.data)?;
 
     // Test logical partition structure
     assert!(
@@ -188,10 +189,11 @@ async fn test_edge_cases() -> Result<()> {
         index_pairs: &[], // Empty index pairs list
         encryption_key: None,
         snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
     };
-    let file_data_empty = columnar_l0_to_fts_l0(opts_empty).await?;
+    let file_data_empty = columnar_to_fts_l0(opts_empty).await?;
     assert!(
-        file_data_empty.is_none(),
+        file_data_empty.is_empty(),
         "Empty index pairs list should produce no FTS file"
     );
 
@@ -202,10 +204,11 @@ async fn test_edge_cases() -> Result<()> {
         index_pairs: &[(999, 1)], // Non-existent table ID
         encryption_key: None,
         snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
     };
-    let file_data_nonexistent = columnar_l0_to_fts_l0(opts_nonexistent).await?;
+    let file_data_nonexistent = columnar_to_fts_l0(opts_nonexistent).await?;
     assert!(
-        file_data_nonexistent.is_none(),
+        file_data_nonexistent.is_empty(),
         "Non-existent table should produce no FTS file"
     );
 
@@ -250,16 +253,17 @@ async fn test_multiple_columnar_tables() -> Result<()> {
         index_pairs: &[(table_id_1, 1), (table_id_2, 2)], // Specify both (table, index) pairs
         encryption_key: None,
         snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
     };
 
-    let file_data = columnar_l0_to_fts_l0(opts).await?;
+    let file_data = columnar_to_fts_l0(opts).await?;
     assert!(
-        file_data.is_some(),
+        !file_data.is_empty(),
         "Should generate FTS data for multiple tables"
     );
 
-    let (file_bytes, _summary) = file_data.unwrap();
-    let packed_file = PackedFile::from_buffer(&file_bytes)?;
+    let output = file_data.into_iter().next().unwrap();
+    let packed_file = PackedFile::from_buffer(&output.data)?;
 
     // Test both logical partitions exist
     let lp_1 = packed_file.cached_get_lp(&lp_key(200, 1)).await?;
@@ -344,16 +348,17 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
         index_pairs: &[(table_id, 1), (table_id, 3)], // Specify both index IDs for the same table
         encryption_key: None,
         snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
     };
 
-    let file_data = columnar_l0_to_fts_l0(opts).await?;
+    let file_data = columnar_to_fts_l0(opts).await?;
     assert!(
-        file_data.is_some(),
+        !file_data.is_empty(),
         "Should generate FTS data for multiple indexes"
     );
 
-    let (file_bytes, _summary) = file_data.unwrap();
-    let packed_file = PackedFile::from_buffer(&file_bytes)?;
+    let output = file_data.into_iter().next().unwrap();
+    let packed_file = PackedFile::from_buffer(&output.data)?;
 
     // Test both logical partitions exist for the same table but different indexes
     let lp_index_1 = packed_file.cached_get_lp(&lp_key(400, 1)).await?;
@@ -449,16 +454,17 @@ async fn test_multiple_columnar_files() -> Result<()> {
         index_pairs: &[(table_id, 1)], // Specify the explicit index_id
         encryption_key: None,
         snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
     };
 
-    let file_data = columnar_l0_to_fts_l0(opts).await?;
+    let file_data = columnar_to_fts_l0(opts).await?;
     assert!(
-        file_data.is_some(),
+        !file_data.is_empty(),
         "Should generate FTS data from multiple files"
     );
 
-    let (file_bytes, _summary) = file_data.unwrap();
-    let packed_file = PackedFile::from_buffer(&file_bytes)?;
+    let output = file_data.into_iter().next().unwrap();
+    let packed_file = PackedFile::from_buffer(&output.data)?;
 
     let lp = packed_file.cached_get_lp(&lp_key(500, 1)).await?;
     assert!(lp.is_some(), "Should find logical partition");
@@ -613,13 +619,17 @@ async fn test_index_id_filtering() -> Result<()> {
         index_pairs: &[(table_id, 2)], // Only index_id=2, NOT 1 or 3
         encryption_key: None,
         snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
     };
 
-    let file_data = columnar_l0_to_fts_l0(opts).await?;
-    assert!(file_data.is_some(), "Should generate FTS data for index 2");
+    let file_data = columnar_to_fts_l0(opts).await?;
+    assert!(
+        !file_data.is_empty(),
+        "Should generate FTS data for index 2"
+    );
 
-    let (file_bytes, _summary) = file_data.unwrap();
-    let packed_file = PackedFile::from_buffer(&file_bytes)?;
+    let output = file_data.into_iter().next().unwrap();
+    let packed_file = PackedFile::from_buffer(&output.data)?;
 
     // Verify: ONLY index_id=2 should exist, others should NOT
     let lp_index_1 = packed_file.cached_get_lp(&lp_key(600, 1)).await?;
@@ -657,5 +667,68 @@ async fn test_index_id_filtering() -> Result<()> {
     reader.search(&query, &mut results)?;
     assert!(!results.is_empty(), "Search should find results in index 2");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_columnar_to_fts_splits_l0_files() -> Result<()> {
+    let table_id = 700;
+
+    let fts_index_1 = FullTextIndexDef {
+        index_id: 1,
+        col_id: 2,
+        parser_type: "STANDARD_V1".to_string(),
+        ..Default::default()
+    };
+    let fts_index_2 = FullTextIndexDef {
+        index_id: 2,
+        col_id: 2,
+        parser_type: "STANDARD_V1".to_string(),
+        ..Default::default()
+    };
+    let fts_index_3 = FullTextIndexDef {
+        index_id: 3,
+        col_id: 2,
+        parser_type: "STANDARD_V1".to_string(),
+        ..Default::default()
+    };
+
+    let schema = create_fts_schema(table_id, vec![fts_index_1, fts_index_2, fts_index_3], false);
+    let schema_file = create_schema_file(vec![schema.clone()])?;
+
+    let (col_file, _) = build_table(1, &schema, 0, 16, 1000);
+    let columnar_file = ColumnarFile::open(col_file, None, ColumnarMetaCache::default())?;
+
+    let opts = ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, 1), (table_id, 2), (table_id, 3)],
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 1, // Force split at every LP boundary.
+    };
+
+    let outputs = columnar_to_fts_l0(opts).await?;
+    assert!(outputs.len() > 1, "Should split into multiple output files");
+
+    let mut built_indexes = HashSet::new();
+    for out in outputs {
+        let packed_file = PackedFile::from_buffer(&out.data)?;
+        for index_id in 1..=3 {
+            if packed_file
+                .cached_get_lp(&lp_key(table_id, index_id))
+                .await?
+                .is_some()
+            {
+                built_indexes.insert(index_id);
+            }
+        }
+    }
+
+    assert_eq!(
+        built_indexes.len(),
+        3,
+        "All requested indexes should be built"
+    );
     Ok(())
 }
