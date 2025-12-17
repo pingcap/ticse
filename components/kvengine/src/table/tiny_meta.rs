@@ -4,7 +4,7 @@ use std::{
     convert::{TryFrom, TryInto},
     fmt, fs,
     fs::{File, OpenOptions},
-    io::{BufWriter, Read, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     ops,
     path::{Path, PathBuf},
     sync::Arc,
@@ -350,6 +350,7 @@ impl ReaderCore {
             }
 
             if writable {
+                f.seek(SeekFrom::Start(0)).ctx("meta_reader.seek_header")?;
                 let header = MetaPackHeader::default();
                 let header_bytes = header.marshal();
                 f.write_all(&header_bytes).ctx("meta_reader.write_header")?;
@@ -1029,6 +1030,47 @@ mod tests {
         assert!(reader.get(incomplete_file_id).is_none());
 
         assert_eq!(reader.len(), expected.len());
+        for (file_id, expected_meta) in expected {
+            let got = reader.get(file_id).expect("meta should exist");
+            assert_eq!(got.data, expected_meta.data);
+            SstTinyMeta::try_from(got).expect("sst meta should be valid");
+        }
+    }
+
+    #[test]
+    fn test_meta_pack_recovers_corrupted_header() {
+        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let pack_path = tmp_dir.path().join("meta.pack");
+
+        fs::write(&pack_path, vec![0xABu8; 128]).unwrap();
+        assert!(fs::metadata(&pack_path).unwrap().len() > 0);
+
+        let config = pack_config();
+        let header_len = MetaPackHeader::default().marshal().len() as u64;
+
+        let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
+        assert_eq!(fs::metadata(&pack_path).unwrap().len(), header_len);
+
+        let reader_after_repair = MetaPackReader::open(&pack_path, false).unwrap();
+        assert!(reader_after_repair.is_empty());
+
+        packer.start_worker(test_engine.deref().clone()).unwrap();
+        let scheduler = packer.get_scheduler();
+
+        let mut expected = HashMap::default();
+        for file_id in 1..=10u64 {
+            let meta = make_tiny_meta(file_id, 20);
+            expected.insert(file_id, meta.clone());
+            scheduler.try_pack(meta);
+        }
+        packer.stop();
+
+        let mut restarted = MetaPacker::new(pack_path, config).unwrap();
+        let reader = restarted.take_reader().unwrap();
+        assert_eq!(reader.len(), expected.len());
+
         for (file_id, expected_meta) in expected {
             let got = reader.get(file_id).expect("meta should exist");
             assert_eq!(got.data, expected_meta.data);
