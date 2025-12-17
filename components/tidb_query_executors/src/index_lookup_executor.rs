@@ -26,7 +26,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tikv_util::{
-    Either,
+    error, Either,
     Either::{Left, Right},
     error,
 };
