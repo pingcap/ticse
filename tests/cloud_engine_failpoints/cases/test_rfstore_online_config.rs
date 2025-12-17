@@ -141,7 +141,6 @@ fn test_rfstore_online_config() {
         assert_eq!(apply_pool.get_pool_size(), size);
     }
 
-    // test change store ticker interval.
     // TODO: test more configs here.
 }
 
