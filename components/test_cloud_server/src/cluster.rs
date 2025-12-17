@@ -1254,7 +1254,8 @@ impl ServerCluster {
                 enable: true,
                 max_throughput,
                 calibrate_restore_size_threshold: ReadableSize(max_throughput.0 / 16),
-                store_req_timeout: ReadableDuration::secs(3), // Small timeout to cover error tolerance.
+                store_req_timeout: ReadableDuration::secs(3), /* Small timeout to cover error
+                                                               * tolerance. */
                 store_cache_ttl: ReadableDuration::secs(5),
             };
             let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime)
