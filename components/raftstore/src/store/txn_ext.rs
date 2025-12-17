@@ -249,7 +249,7 @@ impl PeerPessimisticLocks {
         let start_bound = start.map_or(Bound::Unbounded, Bound::Included);
         let end_bound = end.map_or(Bound::Unbounded, Bound::Excluded);
 
-        let mut locks = Vec::with_capacity(limit.min(self.map.len()));
+        let mut locks = Vec::new();
         let mut has_remain = false;
 
         for (key, (lock, _deleted)) in self.map.range((start_bound, end_bound)) {

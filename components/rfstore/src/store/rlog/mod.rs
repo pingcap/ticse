@@ -31,7 +31,6 @@ pub enum CustomRaftLogType {
     ResolveLock = 8,
     SwitchMemTable = 9,
     TriggerTrimOverBound = 10,
-    // Note: 11 was previously TransferLeaderFence, now unused.
     TxnFileRef = 12,
     // Note: Please make sure tiflash proxy is updated if you add a new type.
 }
@@ -49,8 +48,6 @@ impl From<u8> for CustomRaftLogType {
             8 => CustomRaftLogType::ResolveLock,
             9 => CustomRaftLogType::SwitchMemTable,
             10 => CustomRaftLogType::TriggerTrimOverBound,
-            // 11 was previously TransferLeaderFence, now handled via AdminCmdType::TransferLeader.
-            // Old logs with type 11 should not exist in practice since this was never released.
             12 => CustomRaftLogType::TxnFileRef,
             _ => panic!("unexpected custom raft log type: {:?}", v),
         }
@@ -587,8 +584,7 @@ mod tests {
 
     #[test]
     fn test_custom_raft_log_types() {
-        // CustomRaftLogType tags from 1 to 12, except 11 (previously
-        // TransferLeaderFence).
+        // CustomRaftLogType tags from 1 to 12, except 11.
         let ignored = vec![11u8];
         for i in 1u8..=12 {
             if ignored.contains(&i) {

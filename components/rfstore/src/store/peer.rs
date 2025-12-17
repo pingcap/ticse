@@ -3602,13 +3602,12 @@ impl Peer {
         }
 
         let last_index = self.raft_group.raft.raft_log.last_index();
-        let (min_matched, _min_committed) = self.get_min_progress()?;
-        // CSE uses a strict check: all peers must be caught up to last_index.
-        // This is stricter than classic TiKV's merge_max_log_gap check.
+        let (min_matched, min_committed) = self.get_min_progress()?;
         if last_index != min_matched {
             return Err(box_err!(
-                "log gap too large, skip merge: matched: {}, last index: {}, last_snapshot: {}",
+                "log gap too large, skip merge: matched: {}, committed: {}, last index: {}, last_snapshot: {}",
                 min_matched,
+                min_committed,
                 last_index,
                 self.last_sent_snapshot_idx
             ));
@@ -4179,7 +4178,6 @@ impl Peer {
         let mut lock_count = 0;
         for (key, (lock, _deleted)) in &*pessimistic_locks {
             // Note: append_lock expects raw key (not encoded key).
-            // Key::to_raw() decodes the key from its internal encoded form.
             let raw_key = key.to_raw().unwrap();
             builder.append_lock(&raw_key, &lock.to_lock().to_bytes());
             lock_count += 1;
@@ -4358,17 +4356,6 @@ pub trait RequestInspector {
         }
         if req.has_custom_request() {
             return RequestPolicy::ProposeNormal;
-        }
-
-        // Check for write requests (Put, Delete, etc.)
-        // These must go through raft consensus, not read path.
-        for r in req.get_requests() {
-            match r.get_cmd_type() {
-                CmdType::Put | CmdType::Delete | CmdType::DeleteRange | CmdType::Prewrite => {
-                    return RequestPolicy::ProposeNormal;
-                }
-                _ => {}
-            }
         }
 
         if req.get_header().get_read_quorum() {
