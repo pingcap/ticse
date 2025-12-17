@@ -644,7 +644,7 @@ async fn request_snapshot_from_leader(
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
-                    prepare_type: PrepareType::ColumnarOnly,
+                    prepare_type: PrepareType::All,
                     read_columnar: true,
                     columnar_meta_cache: ColumnarMetaCache::default(),
                 };

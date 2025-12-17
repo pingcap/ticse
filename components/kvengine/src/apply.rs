@@ -355,6 +355,9 @@ pub(crate) fn create_snapshot_tables(
         vector_indexes.sort();
 
         // Restore FTS levels
+        for tbl_idx_id in snap.get_fts_indexes() {
+            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+        }
         fts_levels.mut_l0(|l0_files| {
             for l0_meta in snap.get_fts_l0_files() {
                 if let Some(l0_segment) = tables.fts_l0_files.get(&l0_meta.get_id()).cloned() {

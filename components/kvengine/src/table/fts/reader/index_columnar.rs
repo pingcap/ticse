@@ -115,6 +115,7 @@ impl FtsIndexColumnarReader {
         self.block.reset();
 
         if !hits.is_empty() {
+            info!("Fts Index Columnar Reader load {} items", hits.len());
             // Both common and int handles are encoded in memory-comparable order
             hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
 
