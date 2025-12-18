@@ -15,6 +15,7 @@ use cloud_worker::native_br::{test_utils::NativeBrSvcClient, BackupItem, Restore
 use collections::HashMap;
 use fail::cfg_callback;
 use futures::executor::block_on;
+use http::StatusCode;
 use kvengine::dfs::S3Fs;
 use kvproto::{
     kvrpcpb::Op,
@@ -29,7 +30,7 @@ use native_br::{
 };
 use pd_client::PdClient;
 use rand::Rng;
-use security::{SecurityConfig, SecurityManager};
+use security::{HttpClientError, SecurityConfig, SecurityManager};
 use test_cloud_server::{
     alloc_node_id, alloc_node_id_vec,
     client::{
@@ -387,6 +388,19 @@ fn test_native_br_service() {
         .unwrap();
     info!("backup: {:?}", backup);
 
+    // Empty keyspace is illegal and should return HTTP 400.
+    let err = block_on(br_cli.get_restore_progress(1000, "".to_string())).unwrap_err();
+    match err {
+        HttpClientError::Http(status, _) => assert_eq!(status, StatusCode::BAD_REQUEST),
+        err => panic!("unexpected error: {:?}", err),
+    }
+    let err = block_on(br_cli.restore_keyspace_to_backup(100, "".to_string(), None, &backup))
+        .unwrap_err();
+    match err {
+        HttpClientError::Http(status, _) => assert_eq!(status, StatusCode::BAD_REQUEST),
+        err => panic!("unexpected error: {:?}", err),
+    }
+
     // More data.
     client.put_kv(
         DATA_LEN / 3..DATA_LEN * 2 / 3,
@@ -398,7 +412,8 @@ fn test_native_br_service() {
     // Restore.
     let keyspace_name = format!("ks{KEYSPACE_ID}");
     let progress =
-        block_on(br_cli.restore_keyspace_to_backup(1, keyspace_name.clone(), &backup)).unwrap();
+        block_on(br_cli.restore_keyspace_to_backup(1, keyspace_name.clone(), None, &backup))
+            .unwrap();
     info!("create restore: {:?}", progress);
 
     // Must fail due to get keyspace name error.
@@ -434,7 +449,8 @@ fn test_native_br_service() {
 
     // Retry restore.
     let progress =
-        block_on(br_cli.restore_keyspace_to_backup(1, keyspace_name.clone(), &backup)).unwrap();
+        block_on(br_cli.restore_keyspace_to_backup(1, keyspace_name.clone(), None, &backup))
+            .unwrap();
     info!("retry restore: {:?}", progress);
 
     // Wait succeed.
@@ -456,6 +472,121 @@ fn test_native_br_service() {
     // Verify data.
     let (existed, deleted) = client
         .verify_data_with_given_ref_store(&ref_store0, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(existed, DATA_LEN);
+    assert_eq!(deleted, 0);
+
+    fail::remove(mock_get_keyspace_fp);
+    fail::remove(mock_no_tiflash);
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_native_br_service_restore_another_keyspace() {
+    test_util::init_log_for_test();
+    const SOURCE_KEYSPACE_ID: u32 = 1;
+    const TARGET_KEYSPACE_ID: u32 = 2;
+    const DATA_LEN: usize = 100;
+    const VALUE_SIZE: usize = 64;
+
+    let mock_get_keyspace_fp = "pd_ctl::mock_get_keyspace_by_name";
+    let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    let tikv_worker_id = alloc_node_id();
+    let tikv_worker_opts = TikvWorkerOptions {
+        backup_interval: Duration::from_millis(1010),
+        backup_skip_keyspace_meta: true,
+        restore_timeout_pd_control: Duration::from_secs(3),
+        ..Default::default()
+    };
+    cluster.start_tikv_workers(vec![tikv_worker_id], tikv_worker_opts);
+    cluster.wait_region_replicated(&[], 3);
+
+    let pd_client = cluster.get_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(SOURCE_KEYSPACE_ID);
+    client.split_keyspace(TARGET_KEYSPACE_ID);
+
+    let i_to_key = i_to_keyspace_key(SOURCE_KEYSPACE_ID);
+    client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
+    client.verify_data_with_ref_store();
+
+    let datetime0 = Utc::now();
+    let mut expected_ref_store = client.dump_ref_store();
+
+    let security_mgr = Arc::new(SecurityManager::default());
+    let br_cli =
+        NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
+
+    let backup = TryWaiter::timeout(10)
+        .interval(1)
+        .try_wait_result(|| {
+            let mut backups = block_on(br_cli.list_backups(&datetime0)).unwrap();
+            backups
+                .items
+                .pop()
+                .ok_or(Err::<BackupItem, String>("no backup found".to_string()))
+        })
+        .unwrap();
+    info!("backup: {:?}", backup);
+
+    fail::cfg(mock_get_keyspace_fp, "return").unwrap();
+    fail::cfg(mock_no_tiflash, "return").unwrap();
+
+    // Restore from keyspace 1 to keyspace 2.
+    let source_keyspace_name = format!("ks{SOURCE_KEYSPACE_ID}");
+    let target_keyspace_name = format!("ks{TARGET_KEYSPACE_ID}");
+
+    // Empty source_keyspace is illegal and should return HTTP 400.
+    let err = block_on(br_cli.restore_keyspace_to_backup(
+        101,
+        target_keyspace_name.clone(),
+        Some("".to_string()),
+        &backup,
+    ))
+    .unwrap_err();
+    match err {
+        HttpClientError::Http(status, _) => assert_eq!(status, StatusCode::BAD_REQUEST),
+        err => panic!("unexpected error: {:?}", err),
+    }
+
+    block_on(br_cli.restore_keyspace_to_backup(
+        1,
+        target_keyspace_name.clone(),
+        Some(source_keyspace_name),
+        &backup,
+    ))
+    .unwrap();
+
+    TryWaiter::timeout(60).interval(1).must_wait(
+        || {
+            let progress =
+                block_on(br_cli.get_restore_progress(1, target_keyspace_name.clone())).unwrap();
+            info!("restore progress: {:?}", progress);
+            progress.status == RestoreState::Succeed
+        },
+        || "restore not succeed".to_string(),
+    );
+
+    // Verify data has been restored into keyspace 2.
+    expected_ref_store.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
+    let (existed, deleted) = client
+        .verify_data_with_given_ref_store(&expected_ref_store, None, &RequestOptions::default())
         .unwrap();
     assert_eq!(existed, DATA_LEN);
     assert_eq!(deleted, 0);
