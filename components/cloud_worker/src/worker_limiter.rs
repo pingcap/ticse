@@ -39,6 +39,9 @@ impl CoprocessorLimiterConfig {
         if self.global_concurrency_factor > 10.0 {
             return Err("global concurrency factor must be less than 10".into());
         }
+        if self.keyspace_concurrency_factor < 0.0 {
+            return Err("keyspace concurrency factor must be non-negative".into());
+        }
         if self.keyspace_concurrency_factor > 0.0
             && self.global_concurrency_factor < self.keyspace_concurrency_factor
         {
