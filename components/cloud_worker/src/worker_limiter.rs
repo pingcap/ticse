@@ -43,7 +43,7 @@ impl CoprocessorLimiterConfig {
             && self.global_concurrency_factor < self.keyspace_concurrency_factor
         {
             return Err(
-                "global concurrency factor must be greater than keyspace concurrency_factor".into(),
+                "global concurrency factor must be greater than keyspace concurrency factor".into(),
             );
         }
         Ok(())
