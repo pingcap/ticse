@@ -384,6 +384,18 @@ impl Engine for RaftKv {
         panic!();
     }
 
+    fn precheck_write_with_ctx(&self, ctx: &Context) -> tikv_kv::Result<()> {
+        let region_id = ctx.get_region_id();
+        if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
+            match region_info_accessor.region_leaders().read().unwrap().get(&region_id) {
+                Some(_) => Ok(()),
+                None => Err(RaftServerError::NotLeader(region_id, None).into()),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
     type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;
     fn async_write(
         &self,
