@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use bitflags::bitflags;
 use bytes::{Buf, BufMut, Bytes};
 use collections::{HashMap, HashSet};
 use kvenginepb as pb;
@@ -35,18 +36,26 @@ use crate::{
     IoContext,
 };
 
+bitflags! {
+    #[derive(Default)]
+    struct TinyMetaFlags: u8 {
+        const SEGMENT_OFFSETS = 1 << 0;
+    }
+}
+
 #[derive(Clone)]
 pub struct TinyMeta {
     pub file_id: u64,
-    pub _reserved: u8, // Reserved for future use, e.g. support L0 tables.
-    pub data: Bytes,   // Footer + properties.
+    pub footer_and_properties: Bytes, // Footer + properties.
+    pub segment_offsets: Vec<u64>,    // For IA only.
 }
 
 impl fmt::Debug for TinyMeta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TinyMeta")
             .field("id", &self.file_id)
-            .field("data", &self.data.len())
+            .field("footer_and_properties", &self.footer_and_properties.len())
+            .field("segment_offsets", &self.segment_offsets.len())
             .finish()
     }
 }
@@ -62,27 +71,44 @@ impl TinyMeta {
     }
 
     pub fn read_footer(&self, footer_length: usize) -> Result<Bytes> {
-        let data_len = self.data.len();
+        let data_len = self.footer_and_properties.len();
         let Some(off) = data_len.checked_sub(footer_length) else {
             error!("TinyMeta: read_footer: invalid file size";
                 "file_id" => self.file_id, "data_len" => data_len, "footer_length" => footer_length);
             return Err(Error::InvalidFileSize);
         };
-        Ok(self.data.slice(off..))
+        Ok(self.footer_and_properties.slice(off..))
     }
 
     pub fn marshal(&self) -> Result<Vec<u8>> {
-        let cap = U64_SIZE + U8_SIZE + U32_SIZE + self.data.len(); // file_id + reserved + data.len + data
+        let include_segment_offsets = !self.segment_offsets.is_empty();
+        let flag = include_segment_offsets
+            .then_some(TinyMetaFlags::SEGMENT_OFFSETS)
+            .unwrap_or_default();
+
+        // file_id + flag + footer_and_properties.len + footer_and_properties +
+        // [segment_offsets.len + segment_offsets]
+        let cap = U64_SIZE
+            + U8_SIZE
+            + U32_SIZE
+            + self.footer_and_properties.len()
+            + include_segment_offsets as usize * (U32_SIZE + self.segment_offsets.len() * U64_SIZE);
         let mut buf = Vec::with_capacity(cap);
         buf.put_u64_le(self.file_id);
-        buf.put_u8(self._reserved);
-        buf.put_u32_le(box_try!(self.data.len().try_into()));
-        buf.put_slice(&self.data);
+        buf.put_u8(flag.bits());
+        buf.put_u32_le(box_try!(self.footer_and_properties.len().try_into()));
+        buf.put_slice(&self.footer_and_properties);
+        if include_segment_offsets {
+            buf.put_u32_le(box_try!(self.segment_offsets.len().try_into()));
+            for offset in &self.segment_offsets {
+                buf.put_u64_le(*offset);
+            }
+        }
         Ok(buf)
     }
 
     pub fn unmarshal(buf: &mut &[u8]) -> Result<Self> {
-        let expected_len = U64_SIZE + U8_SIZE + U32_SIZE; // file_id + reserved + data.len
+        let expected_len = U64_SIZE + U8_SIZE + U32_SIZE; // file_id + flag + footer_and_properties.len
         if buf.remaining() < expected_len {
             return Err(Error::CorruptedMetaPack(format!(
                 "length mismatch: {} < {}",
@@ -91,21 +117,54 @@ impl TinyMeta {
             )));
         }
         let file_id = buf.get_u64_le();
-        let reserved = buf.get_u8();
-        let data_len = buf.get_u32_le() as usize;
-        if buf.remaining() < data_len {
+        let flag = TinyMetaFlags::from_bits_truncate(buf.get_u8());
+        let footer_and_properties_len = buf.get_u32_le() as usize;
+        if buf.remaining() < footer_and_properties_len {
             return Err(Error::CorruptedMetaPack(format!(
                 "data length mismatch: {} < {}",
                 buf.remaining(),
-                data_len
+                footer_and_properties_len
             )));
         }
-        let data = Bytes::copy_from_slice(&buf[..data_len]);
-        buf.advance(data_len);
+        let footer_and_properties = Bytes::copy_from_slice(&buf[..footer_and_properties_len]);
+        buf.advance(footer_and_properties_len);
+
+        let segment_offsets = if !flag.contains(TinyMetaFlags::SEGMENT_OFFSETS) {
+            vec![]
+        } else {
+            if buf.remaining() < U32_SIZE {
+                return Err(Error::CorruptedMetaPack(format!(
+                    "segment offsets length mismatch: {} < {}",
+                    buf.remaining(),
+                    U32_SIZE
+                )));
+            }
+            let segment_offsets_len = buf.get_u32_le() as usize;
+            let segment_offsets_bytes =
+                segment_offsets_len.checked_mul(U64_SIZE).ok_or_else(|| {
+                    Error::CorruptedMetaPack(format!(
+                        "segment offsets size overflow: {} * {}",
+                        segment_offsets_len, U64_SIZE
+                    ))
+                })?;
+            if buf.remaining() < segment_offsets_bytes {
+                return Err(Error::CorruptedMetaPack(format!(
+                    "segment offsets data length mismatch: {} < {}",
+                    buf.remaining(),
+                    segment_offsets_bytes
+                )));
+            }
+            let mut segment_offsets = Vec::with_capacity(segment_offsets_len);
+            for _ in 0..segment_offsets_len {
+                segment_offsets.push(buf.get_u64_le());
+            }
+            segment_offsets
+        };
+
         Ok(TinyMeta {
             file_id,
-            _reserved: reserved,
-            data,
+            footer_and_properties,
+            segment_offsets,
         })
     }
 }
@@ -198,7 +257,7 @@ impl SstTinyMeta {
         let tiny_meta_off = self.footer.tiny_meta_offset() as u64;
         if off >= tiny_meta_off && off + length as u64 <= self.file_size() {
             let start = (off - tiny_meta_off) as usize;
-            Some(self.data.slice(start..start + length))
+            Some(self.footer_and_properties.slice(start..start + length))
         } else {
             None
         }
@@ -224,7 +283,7 @@ impl SstTinyMeta {
 
     #[inline]
     pub fn file_size(&self) -> u64 {
-        self.footer.tiny_meta_offset() as u64 + self.inner.data.len() as u64
+        self.footer.tiny_meta_offset() as u64 + self.inner.footer_and_properties.len() as u64
     }
 
     #[inline]
@@ -790,11 +849,12 @@ mod tests {
     #[test]
     fn test_tiny_meta() {
         // Test round-trip marshaling/unmarshaling
-        let data = Bytes::from_static(b"footer and properties data");
+        let footer_and_properties = Bytes::from_static(b"footer and properties data");
+        let segment_offsets = vec![3, 7, 11];
         let original = TinyMeta {
             file_id: 98765,
-            _reserved: 1,
-            data: data.clone(),
+            footer_and_properties: footer_and_properties.clone(),
+            segment_offsets: segment_offsets.clone(),
         };
 
         // Marshal
@@ -806,9 +866,36 @@ mod tests {
         let restored = TinyMeta::unmarshal(&mut slice).expect("unmarshal should succeed");
 
         assert_eq!(restored.file_id, original.file_id);
-        assert_eq!(restored._reserved, original._reserved);
-        assert_eq!(restored.data, original.data);
+        assert_eq!(
+            restored.footer_and_properties,
+            original.footer_and_properties
+        );
+        assert_eq!(restored.segment_offsets, original.segment_offsets);
         assert!(slice.is_empty()); // All data should be consumed
+    }
+
+    #[test]
+    fn test_tiny_meta_empty_segment_offsets() {
+        // footer_and_properties is always present; segment_offsets is optional via
+        // flag.
+        let footer_and_properties = Bytes::from_static(b"footer and properties data");
+        let original = TinyMeta {
+            file_id: 123,
+            footer_and_properties: footer_and_properties.clone(),
+            segment_offsets: vec![],
+        };
+
+        let marshaled = original.marshal().expect("marshal should succeed");
+        let mut slice: &[u8] = &marshaled;
+        let restored = TinyMeta::unmarshal(&mut slice).expect("unmarshal should succeed");
+
+        assert_eq!(restored.file_id, original.file_id);
+        assert_eq!(
+            restored.footer_and_properties,
+            original.footer_and_properties
+        );
+        assert!(restored.segment_offsets.is_empty());
+        assert!(slice.is_empty());
     }
 
     #[test]
@@ -867,13 +954,17 @@ mod tests {
         match &typed {
             TypedTinyMeta::Sst(sst_meta) => {
                 assert_eq!(sst_meta.file_id, file_id);
-                assert_eq!(sst_meta.data, tiny_meta.data);
+                assert_eq!(
+                    sst_meta.footer_and_properties,
+                    tiny_meta.footer_and_properties
+                );
+                assert_eq!(sst_meta.segment_offsets, tiny_meta.segment_offsets);
 
                 assert_eq!(sst_meta.file_size(), table_file_size);
                 assert_eq!(sst_meta.meta_size(), table_file_size - table_meta_off);
                 assert_eq!(
                     sst_meta.footer.tiny_meta_offset(),
-                    table_file_size as u32 - tiny_meta.data.len() as u32
+                    table_file_size as u32 - tiny_meta.footer_and_properties.len() as u32
                 );
             }
             _ => panic!("Should convert to Sst variant"),
@@ -978,7 +1069,11 @@ mod tests {
         for (file_id, expected_meta) in expected {
             let got = reader.get(file_id).expect("meta should exist");
             assert_eq!(got.file_id, expected_meta.file_id);
-            assert_eq!(got.data, expected_meta.data);
+            assert_eq!(
+                got.footer_and_properties,
+                expected_meta.footer_and_properties
+            );
+            assert_eq!(got.segment_offsets, expected_meta.segment_offsets);
 
             let sst_meta = SstTinyMeta::try_from(got).expect("sst meta should be valid");
             let (_footer, _props) = sst_meta
@@ -1032,7 +1127,11 @@ mod tests {
         assert_eq!(reader.len(), expected.len());
         for (file_id, expected_meta) in expected {
             let got = reader.get(file_id).expect("meta should exist");
-            assert_eq!(got.data, expected_meta.data);
+            assert_eq!(
+                got.footer_and_properties,
+                expected_meta.footer_and_properties
+            );
+            assert_eq!(got.segment_offsets, expected_meta.segment_offsets);
             SstTinyMeta::try_from(got).expect("sst meta should be valid");
         }
     }
@@ -1073,7 +1172,11 @@ mod tests {
 
         for (file_id, expected_meta) in expected {
             let got = reader.get(file_id).expect("meta should exist");
-            assert_eq!(got.data, expected_meta.data);
+            assert_eq!(
+                got.footer_and_properties,
+                expected_meta.footer_and_properties
+            );
+            assert_eq!(got.segment_offsets, expected_meta.segment_offsets);
             SstTinyMeta::try_from(got).expect("sst meta should be valid");
         }
     }
@@ -1136,7 +1239,11 @@ mod tests {
         assert_eq!(reader.len(), keep.len());
         for (file_id, expected_meta) in keep {
             let got = reader.get(file_id).expect("meta should exist");
-            assert_eq!(got.data, expected_meta.data);
+            assert_eq!(
+                got.footer_and_properties,
+                expected_meta.footer_and_properties
+            );
+            assert_eq!(got.segment_offsets, expected_meta.segment_offsets);
             let sst_meta = SstTinyMeta::try_from(got).unwrap();
             sst_meta.get_footer_and_properties().unwrap();
         }
@@ -1182,7 +1289,11 @@ mod tests {
         let pack_path = tmp_dir.path().join("meta.pack");
 
         let meta1 = make_tiny_meta(1, 10);
-        let threshold_bytes = meta1.marshal().unwrap().len();
+        let meta2 = make_tiny_meta(2, 10);
+        let threshold_bytes = std::cmp::min(
+            meta1.marshal().unwrap().len(),
+            meta2.marshal().unwrap().len(),
+        );
 
         let config = MetaPackConfig {
             enabled: true,
@@ -1213,7 +1324,6 @@ mod tests {
             let scheduler = packer.get_scheduler();
 
             drop(pause_guard);
-            let meta2 = make_tiny_meta(2, 10);
             // Should trigger compact.
             scheduler.try_pack(meta2);
             packer.stop();
@@ -1304,11 +1414,14 @@ mod tests {
     ) {
         let (table_data, tiny_meta_off, meta_off) = make_sstable_data(file_id, n, 7, 10, false);
         let table_file_size = table_data.len() as u64;
+        let mut rng = thread_rng();
+        let amount = rng.gen_range(0..5);
+        let segment_offsets = (0..meta_off).choose_multiple(&mut rng, amount);
         (
             TinyMeta {
                 file_id,
-                _reserved: 0,
-                data: table_data.slice(tiny_meta_off as usize..),
+                footer_and_properties: table_data.slice(tiny_meta_off as usize..),
+                segment_offsets,
             },
             table_file_size,
             meta_off,
@@ -1345,8 +1458,8 @@ mod tests {
 
         TinyMeta {
             file_id,
-            _reserved: 0,
-            data: Bytes::from(sst_data),
+            footer_and_properties: Bytes::from(sst_data),
+            segment_offsets: vec![],
         }
     }
 }

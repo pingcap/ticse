@@ -1302,8 +1302,8 @@ fn try_pack_sstable_meta(
     footer.marshal(&mut buf);
     let tiny_meta = TinyMeta {
         file_id,
-        _reserved: 0,
-        data: buf.into(),
+        footer_and_properties: buf.into(),
+        segment_offsets: vec![],
     };
     meta_pack_scheduler.try_pack(tiny_meta);
 }
