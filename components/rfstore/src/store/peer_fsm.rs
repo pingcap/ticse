@@ -651,12 +651,6 @@ impl<'a> PeerMsgHandler<'a> {
     ///
     /// This prevents lock loss during leader transfer by ensuring all in-memory
     /// pessimistic locks are persisted before the new leader takes over.
-    ///
-    /// Note: Unlike classic TiKV which proposes a TransferLeader command
-    /// through raft to ensure ordering with pending writes, rfstore relies
-    /// on raft's transfer_leader mechanism which waits for log catch-up.
-    /// This means any writes proposed before transfer_leader is called will
-    /// be replicated.
     fn propose_locks_before_transfer_leader(&mut self, msg: &eraftpb::Message) -> bool {
         fail_point!("propose_locks_before_transfer_leader", |_| false);
 
@@ -685,34 +679,6 @@ impl<'a> PeerMsgHandler<'a> {
             return true;
         }
 
-        // Check if there are deleted locks with in-flight writes.
-        // If so, we need to wait for those writes to be applied before transferring.
-        // This prevents the race condition where:
-        // 1. Lock L is marked deleted (write in-flight but not yet proposed)
-        // 2. We skip L in the lock proposal
-        // 3. Transfer completes before write is proposed
-        // 4. Lock L is lost on new leader
-        let has_deleted_locks = (&*pessimistic_locks)
-            .into_iter()
-            .any(|(_, (_, deleted))| *deleted);
-        if has_deleted_locks {
-            let last_index = self.fsm.peer.raft_group.raft.raft_log.last_index();
-            let applied_index = self.fsm.peer.get_store().applied_index();
-            if applied_index < last_index {
-                // There are in-flight writes. Wait for them to be applied.
-                debug!(
-                    "delaying leader transfer due to deleted locks with in-flight writes";
-                    "tag" => self.peer.tag(),
-                    "peer_id" => self.fsm.peer_id(),
-                    "last_index" => last_index,
-                    "applied_index" => applied_index,
-                );
-                // Don't set TransferringLeader status yet - we want new locks to be
-                // accepted while we wait. Return true to let PD retry.
-                return true;
-            }
-        }
-
         // Set status to TransferringLeader and register the reactivation tick.
         pessimistic_locks.status = LocksStatus::TransferringLeader;
         self.fsm.reactivate_memory_lock_ticks = 0;
@@ -731,9 +697,9 @@ impl<'a> PeerMsgHandler<'a> {
         let mut lock_count = 0;
         for (key, (lock, deleted)) in &*pessimistic_locks {
             if *deleted {
-                // Skip locks that are marked as deleted by pending writes.
-                // At this point, we've verified above that all in-flight writes
-                // have been applied, so deleted locks have been properly removed.
+                // Skip locks marked as deleted. The corresponding writes are already
+                // in the raft pipeline and will be proposed. See PeerPessimisticLocks
+                // comments for the safety argument.
                 continue;
             }
             // Note: append_lock expects raw key (not encoded key).

@@ -1498,8 +1498,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
 
-        if (tag == CommandKind::acquire_pessimistic_lock
-            || tag == CommandKind::acquire_pessimistic_lock_resumed)
+        if (matches!(tag, CommandKind::acquire_pessimistic_lock)
+            || matches!(tag, CommandKind::acquire_pessimistic_lock_resumed))
             && pessimistic_lock_mode == PessimisticLockMode::InMemory
             && self.try_write_in_memory_pessimistic_locks(
                 txn_ext.as_deref(),
