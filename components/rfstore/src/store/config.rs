@@ -343,7 +343,6 @@ pub struct Config {
     pub leader_transfer_max_log_lag: u64,
 
     // The lease provided by a successfully proposed and applied entry.
-    // NOTE: this config is o
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
