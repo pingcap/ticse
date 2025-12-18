@@ -30,7 +30,7 @@ use kvengine::{
     },
     table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
-    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, UserMeta, GLOBAL_SHARD_END_KEY,
+    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, UserMeta, GLOBAL_SHARD_END_KEY, prepare,
 };
 use kvproto::{
     coprocessor::DelegateResponse,
@@ -426,6 +426,7 @@ impl CloudHelper {
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
         let tables_clone = tables.clone();
+        let fts_query_info_clone = fts_query_info.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
@@ -442,6 +443,7 @@ impl CloudHelper {
                 shard_ver,
                 &tables_clone,
                 &master_key_clone.unwrap(),
+                fts_query_info_clone,
             )
             .await;
             tx.send(snap).unwrap();
@@ -526,6 +528,7 @@ async fn request_snapshot_from_leader(
     shard_ver: u64,
     tables: &[TableCtx],
     master_key: &MasterKey,
+    fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
     let mut leader_changed = true;
@@ -646,6 +649,12 @@ async fn request_snapshot_from_leader(
                     cs.get_snapshot(),
                 );
 
+                let prepare_type = if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
+                    PrepareType::ColumnarOnly
+                } else {
+                    PrepareType::All
+                };
+
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
@@ -657,7 +666,7 @@ async fn request_snapshot_from_leader(
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
-                    prepare_type: PrepareType::All,
+                    prepare_type,
                     read_columnar: true,
                     columnar_meta_cache: ColumnarMetaCache::default(),
                 };
