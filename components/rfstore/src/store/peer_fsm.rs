@@ -1850,10 +1850,17 @@ impl<'a> PeerMsgHandler<'a> {
             // Other files in the same ChangeSet are not processed in this request.
             // The client will retry the entire batch after compaction completes.
             if ingest_level == 0 {
-                let file_id = table_create.get_id();
-                let shard_id = shard_meta.id;
-                let shard_ver = shard_meta.ver;
-                self.handle_l0_ingest_overlap(shard_id, shard_ver, file_id, callback);
+                self.handle_l0_ingest_overlap(
+                    shard_meta.id,
+                    shard_meta.ver,
+                    table_create.get_id(),
+                    callback,
+                );
+                // Early return is ok because compaction changes the entire
+                // shard's file state. All files' ingest_levels need to be recalculated
+                // based on the new state after compaction completes, so we must let
+                // the client retry the entire batch rather than processing remaining
+                // files with stale state.
                 return;
             }
 
@@ -1882,8 +1889,17 @@ impl<'a> PeerMsgHandler<'a> {
     ///      succeeds
     ///    - Metrics (INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER) allow
     ///      monitoring
-    /// 3. Multiple concurrent requests may all propose compaction, but
-    ///    compaction layer deduplicates (see comment below)
+    /// 3. Race condition: Multiple concurrent requests may all propose
+    ///    compaction within the time window between the first proposal and when
+    ///    the MANUAL_MAJOR_COMPACTION property becomes visible in shard_meta.
+    ///    This is acceptable because: (a) the compaction runner only runs one
+    ///    compaction per shard at a time (checked via shard.compacting flag),
+    ///    (b) duplicate proposals become no-op once compaction completes and
+    ///    clears the property, (c) if compaction is already in progress, later
+    ///    requests see already_compacting=true and return ServerIsBusy
+    ///    immediately. For sequential triggers after compaction completes, the
+    ///    second trigger will propose a new compaction (which is correct if L0
+    ///    fills up again).
     fn handle_l0_ingest_overlap(
         &mut self,
         shard_id: u64,
@@ -1896,18 +1912,6 @@ impl<'a> PeerMsgHandler<'a> {
             .get_property(MANUAL_MAJOR_COMPACTION)
             .map_or(false, |v| !v.is_empty());
 
-        // Multiple concurrent ingest requests may all reach here before the
-        // MANUAL_MAJOR_COMPACTION property is applied and visible in shard
-        // meta. In that case, they can all try to propose a manual major
-        // compaction. This is acceptable because the kvengine compaction
-        // runner only runs one compaction job per shard at a time and marks
-        // the shard as compacting, and once the result is applied it clears
-        // the MANUAL_MAJOR_COMPACTION property so later proposals see no
-        // compaction priority and become no-op. We intentionally do not add
-        // extra synchronization here and rely on the compaction layer to
-        // deduplicate the work.
-
-        // Simple case: compaction already in progress, return ServerIsBusy directly.
         if already_compacting {
             info!(
                 "ingest blocked by ongoing compaction";
@@ -1925,7 +1929,6 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        // Main path: trigger new compaction.
         info!(
             "ingest triggered manual major compaction due to L0 overlap";
             "region_id" => self.region_id(),
@@ -1941,18 +1944,6 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&compact_cs);
         cmd.set_custom_request(custom_builder.build());
 
-        // Propose asynchronously so compaction scheduler can pick it up.
-        // Client will retry after receiving ServerIsBusy.
-        //
-        // Note: We return ServerIsBusy immediately without waiting for proposal
-        // result. This is intentional because:
-        // 1. Proposal is asynchronous and may take time to commit
-        // 2. Even if proposal fails (e.g., due to transient Raft errors), client retry
-        //    may succeed on next attempt when conditions improve
-        // 3. The alternative (waiting for proposal result) would block the ingest path
-        //    and increase latency
-        // If proposal consistently fails, the client will eventually timeout or
-        // the operator can investigate using INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER.
         let region_id = self.region_id();
         let tag = self.peer.tag();
         self.propose_raft_command(
