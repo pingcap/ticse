@@ -10,7 +10,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     backup, backup_worker, common::get_all_incremental_backups, error::Error as BrError, restore,
@@ -273,7 +273,6 @@ fn test_periodic_backup() {
         pd_client.clone(),
         Duration::from_secs(2),
         Duration::from_secs(2),
-        Duration::ZERO,
     );
 
     let now = Utc::now().date_naive();
@@ -371,7 +370,6 @@ fn test_batch_backup() {
         pd_client.clone(),
         Duration::from_secs(4),
         Duration::from_secs(2),
-        Duration::ZERO,
     ));
 
     let mut js = tokio::task::JoinSet::new();
@@ -467,7 +465,6 @@ fn test_backup_worker_stop() {
         pd_client,
         Duration::from_secs(30),
         Duration::from_secs(30),
-        Duration::ZERO,
     );
 
     let mut js = tokio::task::JoinSet::new();
@@ -498,94 +495,6 @@ fn test_backup_worker_stop() {
     });
     assert!(shared_stopped);
 
-    cluster.stop();
-    oss.shutdown();
-}
-
-fn latest_object_mtime(s3fs: &S3Fs, runtime: &Runtime) -> chrono::DateTime<Utc> {
-    let (objects, ..) = runtime
-        .block_on(s3fs.list("", Some("store_backup/"), None))
-        .expect("list objects");
-    objects
-        .iter()
-        .filter_map(|o| chrono::DateTime::parse_from_rfc3339(&o.last_modified).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .max()
-        .expect("at least one object")
-}
-
-#[test]
-fn test_touch_objects_counter_increases() {
-    test_util::init_log_for_test();
-    const KEYSPACE_ID: u32 = 1;
-    const DATA_LEN: usize = 16;
-    const VALUE_SIZE: usize = 64;
-
-    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_touch_");
-    let t0 = Utc::now() - ChronoDuration::days(3);
-    oss.set_as_if_date(Some(t0));
-    let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
-    let runtime = Runtime::new().unwrap();
-
-    let nodes = alloc_node_id_vec(1);
-    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
-        conf.dfs = dfs_config.clone();
-        conf.rfengine.lightweight_backup = true;
-        conf.raft_store.enable_inner_key_offset = true;
-    });
-    cluster.wait_region_replicated(&[], 1);
-    let pd_client = cluster.get_pd_client();
-    let mut client = cluster.new_client();
-    client.split_keyspace(KEYSPACE_ID);
-
-    let gen_key = i_to_keyspace_key(KEYSPACE_ID);
-    client.put_kv(0..DATA_LEN, &gen_key, random_value::<VALUE_SIZE>);
-    client.verify_data_with_ref_store();
-
-    let backup_config = backup::BackupConfig {
-        dfs: dfs_config.clone(),
-        skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
-        ..Default::default()
-    };
-    // Use non-zero touch interval to trigger background touching.
-    let mut backup_worker = backup_worker::BackupWorker::new(
-        backup_config,
-        pd_client.clone(),
-        Duration::from_secs(2),
-        Duration::from_secs(1),
-        Duration::from_secs(1),
-    );
-
-    // Wait until at least one backup file is generated.
-    let now = Utc::now().date_naive();
-    try_wait_result(
-        || match runtime.block_on(get_all_incremental_backups(s3fs.as_ref(), &now, None, 1)) {
-            Ok((files, _)) if !files.is_empty() => Ok(()),
-            Ok(_) => Err("no backup yet".to_string()),
-            Err(e) => Err(format!("failed: {}", e)),
-        },
-        10,
-    )
-    .unwrap();
-
-    // Switch OSS perceived time forward, so touch should refresh mtimes to newer
-    // timestamp.
-    let t1 = t0 + ChronoDuration::days(1);
-    oss.set_as_if_date(Some(t1));
-
-    // Give the touch job a moment to finish.
-    std::thread::sleep(Duration::from_secs(2));
-
-    let after_mtime = latest_object_mtime(&s3fs, &runtime);
-    assert!(
-        after_mtime >= t1,
-        "mtime not refreshed to newer time: {} < {}",
-        after_mtime,
-        t1
-    );
-
-    backup_worker.stop();
     cluster.stop();
     oss.shutdown();
 }

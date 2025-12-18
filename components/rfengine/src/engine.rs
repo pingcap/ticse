@@ -19,7 +19,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
-use chrono::{NaiveDateTime, Utc};
+use chrono::Utc;
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
@@ -1785,7 +1785,7 @@ fn now_unix_millis() -> i64 {
     fail::fail_point!("rfengine::now_unix_millis", |v| {
         v.expect("rfengine::now_unix_millis requires a return value")
             .parse::<i64>()
-            .unwrap()
+            .expect("rfengine::now_unix_millis return value must be an integer")
     });
     Utc::now().naive_utc().timestamp_millis()
 }

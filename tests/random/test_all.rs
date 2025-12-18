@@ -103,7 +103,6 @@ fn test_random_all() {
             pd_client.clone(),
             PERIODIC_BACKUP_INTERVAL,
             BACKUP_BATCH_INTERVAL,
-            Duration::ZERO,
         ))
     };
     let load_data_config = {
