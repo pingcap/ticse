@@ -10,14 +10,16 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
+use chrono::{NaiveDateTime, Utc};
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
@@ -193,6 +195,10 @@ pub struct RfEngineCore {
 
     pub(crate) dfs_worker_healthy: Healthy,
 
+    /// unix mill of last rotate.
+    pub(crate) last_rotate_time: Arc<AtomicI64>,
+    pub(crate) max_epoch_snapshot_interval: Option<Duration>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 }
 
@@ -280,6 +286,8 @@ impl RfEngineCore {
             _lock: lock,
             dfs_statistics: Arc::default(),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
+            last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
+            max_epoch_snapshot_interval: cfg.max_epoch_snapshot_interval.map(|v| v.0),
         };
         let async_offset = en.load(&manifest)?;
         if cfg.cli_mode {
@@ -422,10 +430,13 @@ impl RfEngineCore {
         let old_file_off = writer.get_file_off();
         let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
         if rotated {
+            self.last_rotate_time
+                .store(now_unix_millis(), Ordering::SeqCst);
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             if let Err(e) = self.task_sender.send(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1, // the epoch of the old raft log
                 cache_wb_for_compact: true,
+                require_snapshot: false,
             }) {
                 warn!("send service rotate task failed: {:?}", e);
             }
@@ -434,10 +445,48 @@ impl RfEngineCore {
             warn!("send service write task failed: {:?}", e);
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        if rotated {
-            return Ok(file_off as usize);
+
+        let write_size = if rotated {
+            file_off
+        } else {
+            file_off.saturating_sub(old_file_off)
+        } as usize;
+
+        let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
+        let last_rotation_gap = Duration::from_millis((now_unix_millis() - last_rotation) as u64);
+        if let Some(interval) = self.max_epoch_snapshot_interval
+            && self.lightweight
+            && last_rotation_gap > interval
+            && self.safe_to_rotate_in(epoch_id)
+        {
+            warn!("max_epoch_snapshot_interval exceeded, force rotate.";
+                "last_rotation_gap_ms" => last_rotation_gap.as_millis(),
+                "interval_ms" => interval.as_millis(),
+                "current_epoch" => epoch_id,
+            );
+
+            self.last_rotate_time
+                .store(now_unix_millis(), Ordering::SeqCst);
+            let now = Instant::now_coarse();
+            writer.open_file(epoch_id + 1, 0)?;
+            self.current_epoch_id.store(epoch_id + 1, Ordering::SeqCst);
+            ENGINE_ROTATE_DURATION_HISTOGRAM.observe(now.saturating_elapsed_secs());
+
+            if let Err(e) = self.task_sender.send(ServiceTask::Rotate {
+                epoch_id,
+                cache_wb_for_compact: true,
+                require_snapshot: true,
+            }) {
+                warn!("send service rotate task failed: {:?}", e);
+            }
         }
-        Ok(file_off.saturating_sub(old_file_off) as usize)
+
+        Ok(write_size)
+    }
+
+    fn safe_to_rotate_in(&self, epoch_id: u32) -> bool {
+        let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
+        compacted_epoch + 4 > epoch_id
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1732,9 +1781,21 @@ impl Display for PeerTag {
     }
 }
 
+fn now_unix_millis() -> i64 {
+    fail::fail_point!("rfengine::now_unix_millis", |v| {
+        v.expect("rfengine::now_unix_millis requires a return value")
+            .parse::<i64>()
+            .unwrap()
+    });
+    Utc::now().naive_utc().timestamp_millis()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, time::Duration};
+    use std::{
+        collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, sync::atomic::Ordering,
+        time::Duration,
+    };
 
     use ::test_util::eventually;
     use eraftpb::EntryType;

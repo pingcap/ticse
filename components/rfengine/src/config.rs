@@ -104,6 +104,15 @@ pub struct Config {
     /// modified by test only, skip serde to avoid misconfiguration.
     #[serde(skip)]
     pub(crate) max_batch_size: ReadableSize,
+
+    /// When set, will keep at least one rotation was executed and its snapshot
+    /// was uploaded to DFS every specified duration.
+    ///
+    /// This can prevent archiving lightweight backups failed due to the latter
+    /// references to an expired snapshot.
+    ///
+    /// Default: Disabled
+    pub max_epoch_snapshot_interval: Option<ReadableDuration>,
 }
 
 #[allow(deprecated)]
@@ -128,6 +137,7 @@ impl Default for Config {
             compact_bytes_per_sec: ReadableSize::mb(200),
             max_wal_chunk_gap_duration: None,
             max_batch_size: ReadableSize::mb(256),
+            max_epoch_snapshot_interval: None,
         }
     }
 }

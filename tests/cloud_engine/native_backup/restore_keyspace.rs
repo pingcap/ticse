@@ -13,6 +13,7 @@ use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use engine_traits::ObjectStorage;
+use fail::FailScenario;
 use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
     table::columnar::{
@@ -55,7 +56,7 @@ use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    debug, info,
+    debug, defer, info,
     store::new_learner_peer,
     time, warn,
 };
@@ -69,7 +70,7 @@ use crate::{
 
 const BASIC_DATA_COUNT: usize = 10;
 const RANDOM_VALUE_LEN: usize = 64;
-const NODES_COUNT: usize = 4;
+const NODES_COUNT: usize = 3;
 const KEYSPACE_COUNT: usize = 3;
 const DEFAULT_LOOP_COUNT: usize = 3;
 const DEFAULT_TARGET_REGIONS: usize = 4;
@@ -128,12 +129,12 @@ fn test_restore_keyspace_with_archive(#[case] enable_encryption: bool) {
 }
 
 #[test]
-fn test_restore_keyspace_with_archive_touch_and_expire() {
+fn test_restore_archived_keyspace_with_expiration() {
     test_util::init_log_for_test();
-    // Dedicated case to enable touching objects and expiring WAL objects.
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
-        touch_objects: true,
-        expire_wal_objects: true,
+        expire_store_backup: true,
+        nodes_count: 3,
+        with_failpoints: true,
         ..Default::default()
     });
 }
@@ -143,8 +144,9 @@ struct TestRestoreKeyspaceOptions {
     target_regions: usize,
     enable_encryption: bool,
     lightweight: bool,
-    touch_objects: bool,
-    expire_wal_objects: bool,
+    expire_store_backup: bool,
+    with_failpoints: bool,
+    nodes_count: usize,
 }
 
 impl Default for TestRestoreKeyspaceOptions {
@@ -154,8 +156,9 @@ impl Default for TestRestoreKeyspaceOptions {
             target_regions: DEFAULT_TARGET_REGIONS,
             enable_encryption: false,
             lightweight: true,
-            touch_objects: false,
-            expire_wal_objects: false,
+            expire_store_backup: false,
+            with_failpoints: false,
+            nodes_count: NODES_COUNT,
         }
     }
 }
@@ -538,12 +541,12 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
         (2, 1, 1),
     ];
     let max_data_count = cases.iter().map(|x| x.1).max().unwrap();
-
+    let _scenario = options.with_failpoints.then(|| FailScenario::setup());
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let security_config = new_security_config();
     let pd_wrapper = PdWrapper::new_test(1, &security_config, None);
     let mut cluster = ServerClusterBuilder::new(
-        alloc_node_id_vec(NODES_COUNT),
+        alloc_node_id_vec(options.nodes_count),
         |_, conf: &mut TikvConfig| {
             conf.dfs = dfs_config.clone();
             // Set small mem-table size to make data reach L1 and generate over bound
@@ -554,6 +557,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.target_file_size = ReadableSize::kb(512);
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
+            conf.rfengine.max_epoch_snapshot_interval = Some(ReadableDuration::hours(10));
             conf.raft_store.enable_inner_key_offset = true;
             conf.security = security_config.clone();
         },
@@ -619,8 +623,8 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
                 keyspace_id,
                 data_count,
                 options.lightweight,
-                options.touch_objects,
-                options.expire_wal_objects,
+                options.expire_store_backup,
+                options.with_failpoints,
                 &runtime,
             );
         }
@@ -640,8 +644,8 @@ fn test_restore_archived_keyspace_impl(
     keyspace_id: u32,
     data_count: usize,
     lightweight: bool,
-    touch_objects: bool,
-    expire_wal_objects: bool,
+    expire_store_backup: bool,
+    with_failpoints: bool,
     runtime: &Runtime,
 ) {
     step!("case: {}:{}", case_idx, loop_idx);
@@ -667,7 +671,6 @@ fn test_restore_archived_keyspace_impl(
         dfs_config.s3_region.clone(),
         dfs_config.s3_bucket.clone(),
     ));
-    let touch_controller = touch_objects.then(|| TouchObjectsController::new(s3fs.clone()));
     let reporter = Arc::new(DummyStepReporter::default());
 
     let pd_client = cluster.get_pd_client();
@@ -691,11 +694,10 @@ fn test_restore_archived_keyspace_impl(
         // Simulate daily time passing so object mtimes reflect the logical archive
         // date.
         let archive_day = date_time.and_utc();
-        oss.set_as_if_date(Some(archive_day));
 
         // Continuously expire WAL objects under `store_backup` to verify archiving can
         // fall back to the previous archive when WAL chunks have been GC-ed.
-        if idx > 0 && expire_wal_objects {
+        if idx > 0 && expire_store_backup {
             let wal_prefix = format!(
                 "{}/{}/store_backup",
                 dfs_config.s3_bucket, dfs_config.prefix
@@ -763,18 +765,6 @@ fn test_restore_archived_keyspace_impl(
             let _ = cluster.get_rfengine(node_id).upload_wal_chunk();
         }
 
-        if lightweight {
-            if let Some(controller) = &touch_controller {
-                for store in backup_meta.get_stores() {
-                    runtime
-                        .block_on(
-                            controller.touch_tip_objects(store.get_store_id(), store.get_epoch()),
-                        )
-                        .expect("touch tip objects");
-                }
-            }
-        }
-
         // Archive backup.
         archive::archive_cluster_backup(
             archive_config.clone(),
@@ -788,6 +778,14 @@ fn test_restore_archived_keyspace_impl(
 
         date_time = date_time.checked_add_days(chrono::Days::new(1)).unwrap();
         pd_client.set_tso(TimeStamp::compose(date_time.timestamp_millis() as u64, 0));
+        oss.set_as_if_date(Some(date_time.and_utc()));
+        if with_failpoints {
+            fail::cfg(
+                "rfengine::now_unix_millis",
+                &format!("return({})", date_time.timestamp_millis()),
+            )
+            .unwrap();
+        }
     }
 
     // Delete old backup.
