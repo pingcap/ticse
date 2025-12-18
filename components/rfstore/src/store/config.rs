@@ -301,9 +301,7 @@ pub struct Config {
     pub raft_min_election_timeout_ticks: usize,
     #[online_config(hidden)]
     pub raft_max_election_timeout_ticks: usize,
-    #[online_config(hidden)]
     pub raft_max_size_per_msg: ReadableSize,
-    #[online_config(hidden)]
     pub raft_max_inflight_msgs: usize,
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
@@ -342,6 +340,9 @@ pub struct Config {
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
+    // NOTE: `renew_leader_lease_advance_duration` is only used to determine the `max_lease` of
+    // `Lease`, so it's actually not support OnlineConfig.
+    #[online_config(skip)]
     pub renew_leader_lease_advance_duration: ReadableDuration,
 
     /// This setting can only ensure conf remove will not be proposed by the
@@ -397,6 +398,7 @@ pub struct Config {
     /// Number of schema worker threads for schema-related background tasks.
     /// Used for DDL, schema changes, and metadata management in next-gen
     /// engine.
+    #[online_config(skip)]
     pub schema_worker_count: usize,
     /// Maximum CPU utilization threshold for auxiliary workers.
     /// Lower than main worker to ensure synchronization and avoid contention.
@@ -881,7 +883,9 @@ impl Config {
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
-            self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
+            if self.update_gc_safe_point_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
             self.switch_mem_table_check_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.

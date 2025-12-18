@@ -13,7 +13,10 @@ use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use raftstore::coprocessor::CoprocessorHost;
 use rfstore::{
     router::{LocalReadRouter, RaftStoreRouter},
-    store::{Callback, Engines, LocalReader, RaftBatchSystem, StoreMeta, StoreMsg, Transport},
+    store::{
+        config_manager::RfstoreConfigManager, Callback, Engines, LocalReader, RaftBatchSystem,
+        StoreMeta, StoreMsg, Transport,
+    },
     Error as RaftError, RaftRouter, Result, ServerRaftStoreRouter,
 };
 use sst_importer::SstImporter;
@@ -173,6 +176,15 @@ impl Simulator for NodeCluster {
         }
         self.trans.routers.lock().unwrap().remove(&node_id).unwrap();
     }
+
+    fn get_rfstore_config_manager(&mut self, node_id: u64) -> RfstoreConfigManager {
+        self.nodes
+            .get_mut(&node_id)
+            .unwrap()
+            .mut_raft_batch_system()
+            .get_rfstore_config_manager()
+    }
+
     fn get_node_ids(&self) -> HashSet<u64> {
         self.nodes.keys().cloned().collect()
     }

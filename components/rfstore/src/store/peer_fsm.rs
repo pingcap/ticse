@@ -322,6 +322,8 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "tag" => self.peer.tag(),
         );
+        self.fsm.peer.adjust_cfg_if_changed(self.ctx);
+        self.fsm.ticker.update_peer_ticker(&self.ctx.cfg);
         self.ticker.tick_clock();
         if self.ticker.is_on_tick(PEER_TICK_RAFT) {
             self.on_raft_base_tick();
@@ -1317,6 +1319,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
+        fail::fail_point!("on_split_region_check_tick");
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
             let estimated_size = shard.get_estimated_size();
@@ -1891,6 +1894,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail::fail_point!("on_pd_heartbeat_tick");
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
         self.update_max_lag_metrics();
@@ -2340,6 +2344,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_check_long_tick(&mut self) {
+        fail::fail_point!("on_check_long_tick");
         if self.fsm.peer.pending_remove {
             return;
         }
