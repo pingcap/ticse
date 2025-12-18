@@ -2389,7 +2389,7 @@ impl<'a> StoreMsgHandler<'a> {
                         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
                         // Verify term hasn't changed since the command was proposed
                         if term == peer_fsm.peer.term() {
-                            peer_fsm.peer.ack_transfer_leader_msg(true);
+                            peer_fsm.peer.ack_transfer_leader_msg();
                         }
                     }
                 }

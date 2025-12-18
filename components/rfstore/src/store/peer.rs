@@ -3239,25 +3239,28 @@ impl Peer {
         self.raft_group.transfer_leader(peer.get_id());
     }
 
-    /// Acknowledges a TransferLeader message. This is called on the follower
-    /// that will become the new leader after applying a TransferLeader
-    /// admin command.
+    /// Sends MsgTransferLeader back to leader after applying a TransferLeader
+    /// admin command (AdminCmdType::TransferLeader).
     ///
-    /// If `reply_cmd` is true, the message context is set to indicate this is a
-    /// reply to a TransferLeader command. The leader uses this context to know
-    /// that the follower has applied the command (and therefore all preceding
-    /// entries including pessimistic locks) and it's safe to proceed with
-    /// the actual leadership transfer.
-    pub(crate) fn ack_transfer_leader_msg(&mut self, reply_cmd: bool) {
+    /// This is different from `execute_transfer_leader()` which responds to
+    /// the pre-transfer MsgTransferLeader (a raft message, not a raft log).
+    ///
+    /// The TransferLeader command path is used when there are in-memory
+    /// pessimistic locks that need to be persisted before leader transfer.
+    /// The command goes through raft log replication, acting as a "fence" to
+    /// ensure all preceding entries (including the locks) are committed.
+    ///
+    /// The message includes TRANSFER_LEADER_COMMAND_REPLY_CTX so the leader
+    /// can distinguish this from a regular pre-transfer ACK and know it's
+    /// safe to proceed with the actual leadership transfer.
+    pub(crate) fn ack_transfer_leader_msg(&mut self) {
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_index(self.get_store().applied_index());
         msg.set_log_term(self.term());
-        if reply_cmd {
-            msg.set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
-        }
+        msg.set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
         self.raft_group.raft.msgs.push(msg);
     }
 
@@ -3809,6 +3812,20 @@ impl Peer {
         Ok(Either::Left(propose_index))
     }
 
+    /// Responds to a pre-transfer MsgTransferLeader from the leader.
+    ///
+    /// This handles the initial "pre-transfer" phase where the leader checks
+    /// if this follower is ready to become the new leader. The response
+    /// includes the follower's applied_index so the leader can verify the
+    /// follower has caught up sufficiently.
+    ///
+    /// Note: MsgTransferLeader is a raft message exchanged directly between
+    /// peers, NOT a raft log entry. It does not go through raft replication
+    /// or apply.
+    ///
+    /// This is different from `ack_transfer_leader_msg()` which responds to
+    /// AdminCmdType::TransferLeader (a raft command that goes through the log).
+    /// The command path is used when there are in-memory pessimistic locks.
     pub(crate) fn execute_transfer_leader(
         &mut self,
         _ctx: &mut RaftContext,
