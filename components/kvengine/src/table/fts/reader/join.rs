@@ -39,7 +39,6 @@ use crate::{
         schema_file::Schema,
         Error, InnerKey, Iterator as TableIterator, Result,
     },
-    WRITE_CF,
 };
 
 /// A join reader that fills missing / NULL columns from row-based iterators.
@@ -229,11 +228,12 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
 
         let seek_key = InnerKey::from_inner_buf(&self.row_key_buf);
         for iter in self.iters.iter_mut() {
-            if iter.is_cf_sync(WRITE_CF) {
-                iter.seek(seek_key);
-            } else {
-                iter.seek_async(seek_key).await;
-            }
+            // if iter.is_cf_sync(WRITE_CF) {
+            //     iter.seek(seek_key);
+            // } else {
+            //     iter.seek_async(seek_key).await;
+            // }
+            iter.seek_async(seek_key).await;
             if !iter.valid() {
                 continue;
             }
