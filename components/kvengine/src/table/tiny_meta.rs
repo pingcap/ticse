@@ -346,11 +346,11 @@ impl ReaderCore {
                     "pack_size" => pack_size);
                 if writable {
                     f.set_len(0).ctx("meta_reader.truncate")?;
+                    f.seek(SeekFrom::Start(0)).ctx("meta_reader.seek_header")?;
                 }
             }
 
             if writable {
-                f.seek(SeekFrom::Start(0)).ctx("meta_reader.seek_header")?;
                 let header = MetaPackHeader::default();
                 let header_bytes = header.marshal();
                 f.write_all(&header_bytes).ctx("meta_reader.write_header")?;
