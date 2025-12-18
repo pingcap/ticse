@@ -1247,6 +1247,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_tick(&mut self) {
+        self.store.ticker.update_store_ticker(&self.ctx.cfg);
         let timer = TiInstant::now_coarse();
         self.store.ticker.tick_clock();
         let mut tag = None;
@@ -1417,11 +1418,13 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail::fail_point!("on_store_pd_heartbeat_tick");
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
     }
 
     fn on_update_gc_safe_point(&mut self) {
+        fail::fail_point!("on_update_gc_safe_point");
         if let Err(e) = self
             .ctx
             .global
@@ -1439,6 +1442,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_local_file_gc(&mut self) {
+        fail::fail_point!("on_local_file_gc");
         if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
             error!("local file gc failed";
                 "store_id" => self.store.id,
