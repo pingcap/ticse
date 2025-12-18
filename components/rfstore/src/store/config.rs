@@ -296,9 +296,7 @@ pub struct Config {
     pub raft_min_election_timeout_ticks: usize,
     #[online_config(hidden)]
     pub raft_max_election_timeout_ticks: usize,
-    #[online_config(hidden)]
     pub raft_max_size_per_msg: ReadableSize,
-    #[online_config(hidden)]
     pub raft_max_inflight_msgs: usize,
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
@@ -961,8 +959,12 @@ impl Config {
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
-            self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
-            self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            if self.update_gc_safe_point_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
+            if self.maintenance_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 self.local_file_gc_tick_interval.0 = self.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
