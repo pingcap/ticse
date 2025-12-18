@@ -6,19 +6,5 @@
 
 pub mod apply;
 pub mod metrics;
-mod peer;
-pub mod store;
 
-pub use self::{
-    apply::{
-        check_sst_for_ingestion, create_apply_batch_system, Apply, ApplyBatchSystem, ApplyMetrics,
-        ApplyRes, ApplyRouter, Builder as ApplyPollerBuilder, CatchUpLogs, ChangeObserver,
-        ChangePeer, ExecResult, GenSnapTask, Msg as ApplyTask, Notifier as ApplyNotifier, Proposal,
-        Registration, TaskRes as ApplyTaskRes,
-    },
-    peer::{DestroyPeerJob, PeerFsm, MAX_PROPOSAL_SIZE_RATIO},
-    store::{
-        create_raft_batch_system, RaftBatchSystem, RaftPollerBuilder, RaftRouter, StoreInfo,
-        StoreMeta,
-    },
-};
+pub use self::apply::ChangeObserver;
