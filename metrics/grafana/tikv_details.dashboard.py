@@ -1448,7 +1448,7 @@ def ThreadCPU() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"sub_compaction_worker.*"'],
+                            label_selectors=['name=~"sub_compact_wkr.*"'],
                         ),
                         legend_format="sub_compaction-{{instance}}",
                     ),

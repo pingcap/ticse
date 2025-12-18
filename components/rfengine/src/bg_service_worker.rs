@@ -412,11 +412,13 @@ impl BgServiceWorker {
         // Lambda for scheduling SubCompactionTasks.
         let spawn_batching_subcompaction_task =
             |epoch_id: u32, peer_batches: Vec<PeerBatch>| -> Result<()> {
+                let next_rescheduler = Some(self.sub_compaction_scheduler.clone());
                 if let Err(e) =
                     self.sub_compaction_scheduler
                         .schedule(SubCompactionTask::Compaction {
                             epoch_id,
                             peer_batches,
+                            rescheduler: next_rescheduler,
                         })
                 {
                     warn!(
