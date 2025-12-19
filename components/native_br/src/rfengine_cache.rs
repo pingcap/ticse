@@ -16,7 +16,10 @@ use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 
 use crate::{
-    archive::get_cluster_backup_file_and_meta, error::Error, restore::RestoreConfig,
+    archive::get_cluster_backup_file_and_meta,
+    error::Error,
+    metrics::{NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS},
+    restore::RestoreConfig,
     restore_keyspace::BackupCluster,
 };
 
@@ -72,16 +75,29 @@ impl RfEngineCache {
     ) -> Option<RfEngine> {
         let core = self.core.read().unwrap();
         if truncate_ts > core.backup_ts || truncate_ts < core.safe_ts {
+            NATIVE_BR_RFENGINE_CACHE_MISS.inc();
             return None;
         }
-        let cached = core.engines.get(&store_id).cloned()?;
+        let cached = match core.engines.get(&store_id).cloned() {
+            Some(cached) => cached,
+            None => {
+                NATIVE_BR_RFENGINE_CACHE_MISS.inc();
+                return None;
+            }
+        };
         let mut cfg = RfEngineConfig::default();
         // As we may need to truncate some peers during recover, so write maybe called.
         // Use a small value to reduce disk usage.
         cfg.target_file_size = ReadableSize::mb(8);
         cfg.cli_mode = true;
         cfg.disable_compaction = true;
-        cached.clone_for_keyspace(keyspace_id, dir, &cfg).ok()
+        let cloned = cached.clone_for_keyspace(keyspace_id, dir, &cfg).ok();
+        if cloned.is_some() {
+            NATIVE_BR_RFENGINE_CACHE_HIT.inc();
+        } else {
+            NATIVE_BR_RFENGINE_CACHE_MISS.inc();
+        }
+        cloned
     }
 
     pub fn register_keyspace(&self, keyspace_id: u32, truncate_ts: u64) {
