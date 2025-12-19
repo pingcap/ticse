@@ -247,22 +247,33 @@ pub(crate) async fn handle_restore_keyspace(
         }
     };
 
-    let target_keyspace = query_pairs.get("keyspace");
-    if target_keyspace.is_none() {
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            "Keyspace name is none",
-        ));
-    }
-    let mut source_keyspace = query_pairs.get("source_keyspace");
-    let inplace_restore = source_keyspace.is_none();
-    if inplace_restore {
-        // treat source as target
-        source_keyspace = target_keyspace;
-    }
+    let target_keyspace = match query_pairs.get("keyspace") {
+        Some(ks) if !ks.is_empty() => ks.to_string(),
+        Some(_) => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Keyspace name is empty",
+            ));
+        }
+        None => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Keyspace name is none",
+            ));
+        }
+    };
 
-    let source_keyspace = source_keyspace.unwrap().to_string();
-    let target_keyspace = target_keyspace.unwrap().to_string();
+    // It's inplace restore for "keyspace" when "source_keyspace" is not specified.
+    let source_keyspace = match query_pairs.get("source_keyspace") {
+        Some(ks) if !ks.is_empty() => ks.to_string(),
+        Some(_) => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Source keyspace name is empty",
+            ));
+        }
+        None => target_keyspace.clone(),
+    };
 
     let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
 
@@ -701,6 +712,7 @@ impl RestoreProgressReporter {
             RestoreStep::SplitRegions => (55, "split regions"),
             RestoreStep::AlignRegions => (60, "align regions"),
             RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
+            RestoreStep::RestoreSnapshotsFinished => (85, "restore snapshots finished"),
             RestoreStep::RetainSstFiles => (85, "retain files"),
             RestoreStep::Finalize => (90, "finalize"), // Wait for ClusterCR become normal.
         }
@@ -740,6 +752,7 @@ pub(crate) struct BrContext {
     pub backup_worker: BackupWorker,
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<native_br::limiter::ThroughputLimiter>>,
 }
 
 impl BrContext {
@@ -891,6 +904,7 @@ impl BrContext {
             truncate_ts,
             progress_reporter,
             self.object_cache.clone(),
+            self.limiter.clone(),
         )?)
     }
 
@@ -1097,6 +1111,8 @@ pub struct NativeBrConfig {
 
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
+
+    pub restore_rate_limit: native_br::limiter::RateLimitConfig,
 }
 
 impl Default for NativeBrConfig {
@@ -1125,6 +1141,7 @@ impl Default for NativeBrConfig {
             restore_cache_for_decompressed_wal_chunks: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
             lower_memory: false,
+            restore_rate_limit: native_br::limiter::RateLimitConfig::default(),
         }
     }
 }
@@ -1178,6 +1195,18 @@ impl NativeBrManager {
                 config.native_br.object_cache_average_item_size(),
             )
         });
+        let limiter = if config.native_br.restore_rate_limit.enable {
+            Some(Arc::new(
+                native_br::limiter::ThroughputLimiter::new(
+                    &config.native_br.restore_rate_limit,
+                    pd_client.clone(),
+                    runtime.handle().clone(),
+                )
+                .expect("create restore rate limiter failed"),
+            ))
+        } else {
+            None
+        };
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1188,6 +1217,7 @@ impl NativeBrManager {
             backup_worker,
             restore_concurrency,
             object_cache,
+            limiter,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1396,7 +1426,6 @@ pub mod test_utils {
 
     use chrono::{DateTime, Utc};
     use security::{HttpResult, RestfulClient, SecurityManager};
-    use tikv_util::box_try;
 
     use crate::native_br::{
         BackupItem, ListBackupResponse, RestoreProgressResponse, JSON_TIME_FORMAT,
@@ -1419,7 +1448,7 @@ pub mod test_utils {
         ) -> HttpResult<Self> {
             Ok(Self {
                 cluster_id,
-                inner: box_try!(RestfulClient::new("native_br_cli", endpoints, security_mgr)),
+                inner: RestfulClient::new("native_br_cli", endpoints, security_mgr)?,
             })
         }
 
@@ -1436,33 +1465,33 @@ pub mod test_utils {
                     ),
                 ])
                 .finish();
-            Ok(box_try!(
-                self.inner.get(format!("api/v1/backups?{query}")).await
-            ))
+            self.inner.get(format!("api/v1/backups?{query}")).await
         }
 
         pub async fn restore_keyspace_to_backup(
             &self,
             restore_id: u64,
             keyspace: String,
+            source_keyspace: Option<String>,
             backup: &BackupItem,
         ) -> HttpResult<RestoreProgressResponse> {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs([
-                    ("cluster_id", self.cluster_id.to_string()),
-                    ("keyspace", keyspace),
-                    ("backup_id", backup.id.to_string()),
-                    ("backup_name", backup.name.clone()),
-                ])
-                .finish();
-            Ok(box_try!(
-                self.inner
-                    .put(
-                        format!("api/v1/restore_keyspace/{restore_id}?{query}"),
-                        &DummyRequest {}
-                    )
-                    .await
-            ))
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            serializer.extend_pairs([
+                ("cluster_id", self.cluster_id.to_string()),
+                ("keyspace", keyspace),
+                ("backup_id", backup.id.to_string()),
+                ("backup_name", backup.name.clone()),
+            ]);
+            if let Some(source_keyspace) = source_keyspace {
+                serializer.append_pair("source_keyspace", &source_keyspace);
+            }
+            let query = serializer.finish();
+            self.inner
+                .put(
+                    format!("api/v1/restore_keyspace/{restore_id}?{query}"),
+                    &DummyRequest {},
+                )
+                .await
         }
 
         pub async fn restore_keyspace_to_point_in_time(
@@ -1481,14 +1510,12 @@ pub mod test_utils {
                     ),
                 ])
                 .finish();
-            Ok(box_try!(
-                self.inner
-                    .put(
-                        format!("api/v1/restore_keyspace/{restore_id}?{query}"),
-                        &DummyRequest {}
-                    )
-                    .await
-            ))
+            self.inner
+                .put(
+                    format!("api/v1/restore_keyspace/{restore_id}?{query}"),
+                    &DummyRequest {},
+                )
+                .await
         }
 
         pub async fn get_restore_progress(
@@ -1502,11 +1529,9 @@ pub mod test_utils {
                     ("keyspace", keyspace),
                 ])
                 .finish();
-            Ok(box_try!(
-                self.inner
-                    .get(format!("api/v1/restore_keyspace/{restore_id}?{query}"))
-                    .await
-            ))
+            self.inner
+                .get(format!("api/v1/restore_keyspace/{restore_id}?{query}"))
+                .await
         }
     }
 }
