@@ -2028,18 +2028,12 @@ impl FulltextSearchWorkload {
     }
 
     async fn run_single_search_round(&self, tag: &str) -> Result<()> {
-        let (keyword, column) = {
+        let keyword = {
             let mut rng = rand::thread_rng();
-            let keyword = FULLTEXT_QUERY_KEYWORDS
+            FULLTEXT_QUERY_KEYWORDS
                 .choose(&mut rng)
                 .unwrap()
-                .to_string();
-            let column = if rng.gen_bool(0.3) {
-                "description"
-            } else {
-                "title"
-            };
-            (keyword, column)
+                .to_string()
         };
 
         let mut tx = self
@@ -2047,35 +2041,56 @@ impl FulltextSearchWorkload {
             .begin()
             .await
             .context("fulltext search begin tx")?;
-        let col_sql = self.build_search_sql(&keyword, column);
+        let fts_sql = self.build_search_sql(&keyword, "description");
 
-        let col_rows = sqlx::query(&col_sql)
+        let fts_rows = sqlx::query(&fts_sql)
             .fetch_all(&mut tx)
             .await
             .with_context(|| format!("column search keyword {}", keyword))?;
 
-        let fts_count: i64 = sqlx::query(&self.build_count_sql(&keyword, column))
+        let fts_count: i64 = sqlx::query(&self.build_count_sql(&keyword, "description"))
             .fetch_one(&mut tx)
             .await
             .with_context(|| format!("column count keyword {}", keyword))?
             .get("cnt");
-        assert_eq!(col_rows.len(), fts_count as usize);
+        assert_eq!(fts_rows.len(), fts_count as usize);
         info!(
-            "{} column search keyword {} result count: {}",
+            "{} fts search keyword {} result count: {}",
             tag, keyword, fts_count
         );
 
         // For keyword "bluetooth", we query use `like` to check the result.
         if keyword == "bluetooth" {
             let like_sql = format!(
-                "SELECT COUNT(*) FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE title LIKE '%{}%'",
+                "SELECT id, description FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE description LIKE '%{}%' COLLATE utf8mb4_general_ci ORDER BY id ASC",
                 keyword
             );
-            let like_count: i64 = sqlx::query(&like_sql)
-                .fetch_one(&mut tx)
+            let like_rows: Vec<_> = sqlx::query(&like_sql)
+                .fetch_all(&mut tx)
                 .await
-                .with_context(|| format!("like search keyword {}", keyword))?
-                .get("cnt");
+                .with_context(|| format!("like search keyword {}", keyword))?;
+            let like_count = like_rows.len() as i64;
+
+            info!(
+                "{} like search keyword {} result count: {}, fts count: {}",
+                tag, keyword, like_count, fts_count
+            );
+
+            if like_count != fts_count {
+                info!("{} like search results for '{}':", tag, keyword);
+                for row in &like_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [LIKE] id={}, description={}", id, description);
+                }
+                info!("{} fts search results for '{}':", tag, keyword);
+                for row in &fts_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [FTS] id={}, description={}", id, description);
+                }
+            }
+
             assert_eq!(
                 like_count, fts_count,
                 "like search keyword {} result count mismatch, fts count: {}, like count: {}",
@@ -2090,10 +2105,10 @@ impl FulltextSearchWorkload {
     fn build_search_sql(&self, keyword: &str, column: &str) -> String {
         let escaped_keyword = escape_sql_string(keyword);
         format!(
-            "SELECT id, title, fts_match_word('{keyword}', {column}) AS score \
+            "SELECT id, description, fts_match_word('{keyword}', {column}) AS score \
             FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
             WHERE fts_match_word('{keyword}', {column}) \
-            ORDER BY score DESC, id ASC",
+            ORDER BY id ASC",
             keyword = escaped_keyword,
             column = column
         )
