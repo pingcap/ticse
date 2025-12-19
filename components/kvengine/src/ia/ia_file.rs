@@ -32,6 +32,7 @@ use crate::{
         file::{File, InMemFile, MmapData},
         search, sstable,
         sstable::{Index, SsTable},
+        tiny_meta::TypedTinyMeta,
         vector_index::VectorIndexFileFooter,
         Error, Result,
     },
@@ -68,8 +69,18 @@ impl IaFile {
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
     ) -> Result<Self> {
+        Self::open_with_tiny_meta(id, fm, table_meta_file, mgr, &TypedTinyMeta::default())
+    }
+
+    pub fn open_with_tiny_meta(
+        id: u64,
+        fm: &FileMeta,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+        tiny_meta: &TypedTinyMeta,
+    ) -> Result<Self> {
         match fm.file_type {
-            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr),
+            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr, tiny_meta),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
             FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
             FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr),
@@ -84,6 +95,7 @@ impl IaFile {
         id: u64,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
+        tiny_meta: &TypedTinyMeta,
     ) -> Result<Self> {
         let footer_data = table_meta_file.read_footer(SsTable::footer_size())?;
         let mut footer = sstable::Footer::default();
@@ -113,38 +125,43 @@ impl IaFile {
             mgr,
         };
 
-        // Generate segment offsets.
-        {
-            let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
+        let segment_offsets = match tiny_meta.try_get_sst_segment_offsets() {
+            Some(offsets) => offsets.clone(),
+            None => {
+                // Generate segment offsets.
+                let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
 
-            let idx_data = f.read_table_meta(footer.index_offset as u64, footer.index_len())?;
-            sstable::validate_checksum_with_fix(
-                &idx_data,
-                &footer,
-                table_meta_file.as_ref(),
-                None,
-            )?;
-            let idx = sstable::Index::new(idx_data)?;
-            builder.push_from_sstable_idx(&idx);
-            builder.push_boundary(footer.data_len() as u64);
-
-            if footer.old_data_len() > 0 {
-                debug_assert!(footer.old_index_len() > 0);
-                let old_idx_data =
-                    f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+                let idx_data = f.read_table_meta(footer.index_offset as u64, footer.index_len())?;
                 sstable::validate_checksum_with_fix(
-                    &old_idx_data,
+                    &idx_data,
                     &footer,
                     table_meta_file.as_ref(),
                     None,
                 )?;
-                let old_idx = sstable::Index::new(old_idx_data)?;
-                builder.push_from_sstable_idx(&old_idx);
-                builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
-            }
+                let idx = sstable::Index::new(idx_data)?;
+                builder.push_from_sstable_idx(&idx);
+                builder.push_boundary(footer.data_len() as u64);
 
-            f.segment_offsets = builder.finish();
-        }
+                if footer.old_data_len() > 0 {
+                    debug_assert!(footer.old_index_len() > 0);
+                    let old_idx_data =
+                        f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+                    sstable::validate_checksum_with_fix(
+                        &old_idx_data,
+                        &footer,
+                        table_meta_file.as_ref(),
+                        None,
+                    )?;
+                    let old_idx = sstable::Index::new(old_idx_data)?;
+                    builder.push_from_sstable_idx(&old_idx);
+                    builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
+                }
+
+                builder.finish()
+            }
+        };
+
+        f.segment_offsets = segment_offsets;
 
         debug!("{} open for sst: {:?}", id, f);
         Ok(f)

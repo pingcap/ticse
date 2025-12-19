@@ -28,6 +28,7 @@ use tikv_util::{
 use crate::{
     dfs::FileType,
     error::Result as KvResult,
+    metrics::{META_PACKER_METAS_COUNT, META_PACK_ACTION_COUNTER_VEC},
     table::{
         sstable,
         sstable::{validate_checksum, SsTable},
@@ -195,6 +196,13 @@ impl TypedTinyMeta {
         match self {
             TypedTinyMeta::None => None,
             TypedTinyMeta::Sst(sst_meta) => Some(sst_meta),
+        }
+    }
+
+    pub fn try_get_sst_segment_offsets(&self) -> Option<&Vec<u64>> {
+        match self {
+            TypedTinyMeta::None => None,
+            TypedTinyMeta::Sst(sst_meta) => Some(&sst_meta.segment_offsets),
         }
     }
 
@@ -647,6 +655,8 @@ struct MetaPackWorker {
 
 impl MetaPackWorker {
     fn run(&mut self) {
+        self.refresh_metrics();
+
         while let Ok(task) = self.rx.recv() {
             match task {
                 MetaPackTask::Pack(meta) => {
@@ -673,6 +683,7 @@ impl MetaPackWorker {
 
             self.written_bytes_after_try_compact += data.len() as u64;
             self.metas_count += 1;
+            self.refresh_metrics();
         }
         Ok(())
     }
@@ -795,6 +806,9 @@ impl MetaPackWorker {
         self.writer = Some(writer);
         self.metas_count = new_metas_count;
 
+        self.refresh_metrics();
+        META_PACK_ACTION_COUNTER_VEC.compact.inc();
+
         info!("MetaPacker compacted";
             "exist_files" => exist_files.len(),
             "origin_metas" => origin_metas_count,
@@ -822,6 +836,10 @@ impl MetaPackWorker {
         }
 
         exist_files
+    }
+
+    fn refresh_metrics(&self) {
+        META_PACKER_METAS_COUNT.set(self.metas_count as i64);
     }
 }
 

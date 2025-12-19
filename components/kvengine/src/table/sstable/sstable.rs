@@ -19,7 +19,7 @@ use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
-    ia::{ia_auto_file::IaAutoFile, types::FileSegmentIdent},
+    ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -687,6 +687,10 @@ impl SsTableCore {
 
     pub fn file(&self) -> &Arc<dyn File> {
         &self.file
+    }
+
+    pub fn try_get_ia_file(&self) -> Option<Arc<IaFile>> {
+        self.file.clone().as_any().downcast::<IaFile>().ok()
     }
 
     pub fn try_get_auto_ia_file(&self) -> Option<Arc<IaAutoFile>> {

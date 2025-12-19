@@ -213,6 +213,17 @@ make_static_metric! {
     pub struct PrepareCounterVec: IntCounter {
         "metric" => PrepareMetric,
     }
+
+    pub label_enum MetaPackActionMetric {
+        pack_file,
+        pack_ia_file,
+        pack_auto_ia_file,
+        compact,
+    }
+
+    pub struct MetaPackActionCounterVec: IntCounter {
+        "metric" => MetaPackActionMetric,
+    }
 }
 
 lazy_static! {
@@ -221,6 +232,19 @@ lazy_static! {
         "kv_engine_prepare_counter",
         "Total number of prepare table file operations",
         &["metric"]
+    )
+    .unwrap();
+    pub static ref META_PACK_ACTION_COUNTER_VEC: MetaPackActionCounterVec =
+        register_static_int_counter_vec!(
+            MetaPackActionCounterVec,
+            "kv_engine_meta_packer_action_counter",
+            "Total number of meta pack operations",
+            &["metric"]
+        )
+        .unwrap();
+    pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
+        "kv_engine_meta_packer_metas_count",
+        "Number of metas in meta packer",
     )
     .unwrap();
 }
