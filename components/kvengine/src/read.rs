@@ -1821,7 +1821,9 @@ impl SnapAccessCore {
         let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
         let drop_score_null = FtsDropScoreNullableReader::new(cond)?;
 
-        let row_iter = self.new_table_iterator(WRITE_CF, false, false, None);
+        let row_iter = futures::executor::block_on(
+            self.new_table_iterator_async(WRITE_CF, false, false, None),
+        );
         let join = FtsJoinReader::new(
             drop_score_null,
             vec![row_iter],
