@@ -9,11 +9,11 @@ use futures::stream::{FuturesUnordered, TryStreamExt};
 use tidb_query_datatype::codec::table::{
     ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_LEN,
 };
-use tipb::FtsQueryType;
 
 use crate::table::fts::{
     compact::lp_key,
     dedicated_file::{DedicatedFile, EDedicatedFile},
+    delta_cache::FtsDeltaSource,
     iter::{PkReader, PkType},
     level::FtsLevels,
     packed_file::{PackedFile, PackedFileLp},
@@ -29,7 +29,6 @@ pub struct FtsIndexReader<Pk: PkType> {
     query: Query,
 
     lp_key: [u8; 16],
-    need_score: bool,
 
     _marker: PhantomData<Pk>,
 }
@@ -45,7 +44,6 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     ) -> Self {
         Self {
             lp_key: lp_key(table_id, query.info().get_index_id()),
-            need_score: query.info().get_query_type() == FtsQueryType::FtsQueryTypeWithScore,
             levels,
             table_id,
             read_ts,
@@ -57,20 +55,33 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         }
     }
 
-    pub async fn search(&self) -> Result<Vec<Hit>> {
-        if self.need_score && self.query.info().get_top_k() == 0 {
-            return Ok(Vec::new());
+    /// Searches both the official FTS levels and additional in-memory delta
+    /// sources.
+    ///
+    /// Delta sources must be immutable sources that implement the same MVCC
+    /// conflict resolution semantics as packed/dedicated files (via
+    /// `has_newer_version` on their packed LP metadata).
+    pub async fn search(&self, delta_sources: &[FtsDeltaSource]) -> Result<Vec<Hit>> {
+        let mut sources = self.collect_stable_sources().await?;
+        for delta in delta_sources {
+            let lp = delta.entry.lp().as_pk::<Pk>()?.clone();
+            sources.push(SearchSource {
+                reader: Arc::clone(delta.entry.index_reader()),
+                lp: SourceLp::Packed(lp),
+                level: 0,
+                seq: delta.seq,
+            });
         }
-        let sources = self.collect_sources().await?;
         if sources.is_empty() {
             return Ok(Vec::new());
         }
+        sources.sort_unstable_by_key(|s| (s.level, Reverse(s.seq)));
         self.collect_hits(&sources).await
     }
 
     /// Collect all Logical Partitions to be read.
     /// Results are ordered by (level, !seq).
-    async fn collect_sources(&self) -> Result<Vec<SearchSource<Pk>>> {
+    async fn collect_stable_sources(&self) -> Result<Vec<SearchSource<Pk>>> {
         let lp_key = self.lp_key.as_slice();
         let table_id = self.table_id;
         let index_id = self.query.info().get_index_id();
@@ -132,11 +143,10 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             .chain(l2)
             .map(|task| Self::collect_source(task, lp_key))
             .collect();
-        let mut sources: Vec<_> = futures
+        let sources: Vec<_> = futures
             .try_filter_map(|maybe_source| async move { Ok(maybe_source) })
             .try_collect()
             .await?;
-        sources.sort_unstable_by_key(|s| (s.level, Reverse(s.seq)));
         Ok(sources)
     }
 
@@ -230,8 +240,8 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     /// Collects Top K (or all, if TopK not specified) hits from all sources.
     /// The returned hits are not sorted.
     async fn collect_hits(&self, sources: &[SearchSource<Pk>]) -> Result<Vec<Hit>> {
-        let top_k = self.query.info().get_top_k() as usize;
-        let (shrink_threshold, shrink_to) = if self.need_score {
+        let top_k = super::effective_top_k(&self.query);
+        let (shrink_threshold, shrink_to) = if let Some(top_k) = top_k {
             // Keep TopK*2 final results, because some may be filtered out later due to
             // MVCC.
             (top_k * 4, top_k * 2)
@@ -316,7 +326,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         }
 
         // Finally keep only TopK if needed.
-        if self.need_score {
+        if let Some(top_k) = top_k {
             shrink_top_k(&mut hits, top_k);
         }
 
@@ -487,7 +497,7 @@ mod tests {
             }),
         );
 
-        let sources = reader.collect_sources().await.unwrap();
+        let sources = reader.collect_stable_sources().await.unwrap();
         assert_eq!(sources.len(), 1);
 
         reader.start_pk = Some(Bytes::copy_from_slice(&IntPk::encode(10)));
@@ -526,11 +536,11 @@ mod tests {
         });
         let fresh_reader =
             FtsIndexReader::<IntPk>::new(levels.clone(), TABLE_ID, 100, None, None, query.clone());
-        let fresh_hits = fresh_reader.search().await.unwrap();
+        let fresh_hits = fresh_reader.search(&[]).await.unwrap();
         assert_hits(&fresh_hits, &[(1, 50), (2, 40), (3, 35)]);
 
         let stale_reader = FtsIndexReader::<IntPk>::new(levels, TABLE_ID, 45, None, None, query);
-        let stale_hits = stale_reader.search().await.unwrap();
+        let stale_hits = stale_reader.search(&[]).await.unwrap();
         assert_hits(&stale_hits, &[(1, 30), (2, 40), (3, 35)]);
     }
 
@@ -576,7 +586,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search().await.unwrap();
+        let hits = reader.search(&[]).await.unwrap();
 
         assert_hits(&hits, &[(10, 8), (11, 5), (20, 6), (25, 3)]);
         assert!(
@@ -614,7 +624,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search().await.unwrap();
+        let hits = reader.search(&[]).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].score.is_finite());
     }
@@ -642,7 +652,10 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search().await.unwrap();
-        assert!(hits.is_empty());
+        let hits = reader.search(&[]).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(IntPk::decode(hits[0].pk.as_ref()).unwrap(), 1);
+        assert_eq!(hits[0].version, 5);
+        assert!(hits[0].score.is_finite());
     }
 }
