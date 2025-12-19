@@ -24,7 +24,7 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
-    metrics::ENGINE_IA_SYNC_READ_COUNTER,
+    metrics::{ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
     new_blob_filename, new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
         blobtable::{self, blobtable::BlobTable},
@@ -126,6 +126,7 @@ impl IaFile {
 
         match tiny_meta.try_get_sst_segment_offsets() {
             Some(offsets) => {
+                PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
                 f.segment_offsets = offsets.to_vec();
             }
             None => {
@@ -144,7 +145,7 @@ impl IaFile {
         let idx_data = self.read_table_meta(footer.index_offset as u64, footer.index_len())?;
         sstable::validate_checksum_with_fix(
             &idx_data,
-            &footer,
+            footer,
             self.table_meta_file.as_ref(),
             None,
         )?;
@@ -158,7 +159,7 @@ impl IaFile {
                 self.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
             sstable::validate_checksum_with_fix(
                 &old_idx_data,
-                &footer,
+                footer,
                 self.table_meta_file.as_ref(),
                 None,
             )?;

@@ -206,6 +206,7 @@ make_static_metric! {
         remote_ia_files,
         remote_auto_ia_files,
         tiny_meta_hit,
+        tiny_meta_segment_offsets_hit,
         load_parent_shards,
         load_shards,
     }
