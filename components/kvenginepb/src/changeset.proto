@@ -277,3 +277,9 @@ message ClearColumnar { uint64 restore_version = 1; }
 message MetaPackHeader {
   uint32 version = 1;
 }
+
+message TinyMeta {
+  uint64 file_id = 1;
+  bytes footer_and_properties = 2;
+  repeated uint64 segment_offsets = 3;
+}
