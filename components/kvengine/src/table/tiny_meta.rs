@@ -202,7 +202,9 @@ impl TypedTinyMeta {
     pub fn try_get_sst_segment_offsets(&self) -> Option<&[u64]> {
         match self {
             TypedTinyMeta::None => None,
-            TypedTinyMeta::Sst(sst_meta) => Some(&sst_meta.segment_offsets),
+            TypedTinyMeta::Sst(sst_meta) => {
+                (!sst_meta.segment_offsets.is_empty()).then_some(&sst_meta.segment_offsets)
+            }
         }
     }
 
