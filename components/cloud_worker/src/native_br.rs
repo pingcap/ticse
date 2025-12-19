@@ -263,6 +263,7 @@ pub(crate) async fn handle_restore_keyspace(
         }
     };
 
+    // It's inplace restore for "keyspace" when "source_keyspace" is not specified.
     let source_keyspace = match query_pairs.get("source_keyspace") {
         Some(ks) if !ks.is_empty() => ks.to_string(),
         Some(_) => {
