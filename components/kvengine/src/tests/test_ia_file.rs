@@ -11,7 +11,8 @@ use crate::{
     next, next_async,
     table::{
         file::InMemFile,
-        sstable::{BlockCache, SsTable}, tiny_meta::TypedTinyMeta,
+        sstable::{BlockCache, SsTable},
+        tiny_meta::TypedTinyMeta,
     },
     tests::{new_table, new_test_engine_opt},
     util::test_util::KeyBuilder,
