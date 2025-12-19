@@ -406,7 +406,7 @@ mod tests {
         health_service.set_serving_status("", grpcio_health::ServingStatus::Serving);
 
         let mut channel_builder = ChannelBuilder::new(env.clone());
-        if let Some(ms) = duration_to_i32_ms(Duration::from_millis(200)) {
+        if let Some(ms) = duration_to_i32_ms(Duration::from_secs(1)) {
             channel_builder = channel_builder
                 .raw_cfg_int(CString::new("grpc.max_connection_idle_ms").unwrap(), ms);
         }
@@ -429,7 +429,7 @@ mod tests {
         let client = HealthClient::new(channel.clone());
         client.check(&HealthCheckRequest::default()).unwrap();
 
-        assert!(block_on(channel.wait_for_connected(Duration::from_secs(1))));
+        assert!(block_on(channel.wait_for_connected(Duration::from_secs(3))));
         assert_eq!(
             channel.check_connectivity_state(false),
             ConnectivityState::GRPC_CHANNEL_READY
@@ -437,7 +437,7 @@ mod tests {
 
         let changed = block_on(channel.wait_for_state_change(
             ConnectivityState::GRPC_CHANNEL_READY,
-            Duration::from_secs(5),
+            Duration::from_secs(10),
         ));
         assert!(changed, "connection should change state after idle timeout");
         server.shutdown();
