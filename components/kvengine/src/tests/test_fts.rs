@@ -2301,7 +2301,8 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
         .finish_as_sst_l0(unconv_l0_id);
 
     // Columnar L0:
-    // - tracked_col_file: already covered by FTS and should not be read as unindexed source.
+    // - tracked_col_file: already covered by FTS and should not be read as
+    //   unindexed source.
     // - untracked_col_file: unindexed source.
     //   - DeltaCache disabled: brute-force input.
     //   - DeltaCache enabled: searched via delta index.

@@ -141,12 +141,15 @@ impl SnapAccess {
         Self { core }
     }
 
-    /// Test-only constructor that injects an [`FtsDeltaCache`] into the snapshot.
+    /// Test-only constructor that injects an [`FtsDeltaCache`] into the
+    /// snapshot.
     #[cfg(test)]
     pub fn new_with_fts_delta_cache(shard: &Shard, fts_delta_cache: FtsDeltaCache) -> Self {
         let mut core = SnapAccessCore::new(shard);
         core.fts_delta_cache = fts_delta_cache;
-        Self { core: Arc::new(core) }
+        Self {
+            core: Arc::new(core),
+        }
     }
 
     pub async fn from_change_set(
