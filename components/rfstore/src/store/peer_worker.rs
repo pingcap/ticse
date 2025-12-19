@@ -266,19 +266,44 @@ impl RaftWorker {
                 return;
             }
 
+            info!(
+                "debugging for loopping, store_id: {}, handle store msg costs: {:?}",
+                store_id,
+                loop_start.saturating_elapsed()
+            );
+            let start = tikv_util::time::Instant::now_coarse();
             if self.receive_msgs(&mut inboxes).is_err() {
                 return; // channel closed, exit loop
             }
-
+            let costs = start.saturating_elapsed();
+            if costs > Duration::from_millis(50) {
+                info!(
+                    "store_id: {} receive_msgs takes too long, costs: {:?}",
+                    store_id, costs
+                );
+            }
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
+            let sync_costs = start.saturating_elapsed();
+            if sync_costs > Duration::from_millis(50) {
+                info!(
+                    "store_id: {} sync_aux_worker takes too long, costs: {:?}",
+                    store_id, sync_costs
+                );
+            }
 
             let send_start = tikv_util::time::Instant::now_coarse();
             let mut inboxes_vec: Vec<PeerInbox> =
                 inboxes.inboxes.drain().map(|(_, inbox)| inbox).collect();
             self.try_send_aux_task(&mut inboxes_vec);
-            STORE_SEND_AUX_TASK_DURATION_HISTOGRAM
-                .observe(duration_to_sec(send_start.saturating_elapsed()));
+            let send_costs = send_start.saturating_elapsed();
+            STORE_SEND_AUX_TASK_DURATION_HISTOGRAM.observe(duration_to_sec(send_costs));
+            if send_costs > Duration::from_millis(50) {
+                info!(
+                    "store_id: {} try_send_aux_task takes too long, costs: {:?}",
+                    store_id, send_costs
+                );
+            }
 
             let process_start = tikv_util::time::Instant::now_coarse();
             inboxes_vec.into_iter().for_each(|mut inbox| {
@@ -639,9 +664,17 @@ impl RaftAuxWorker {
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
+            let end_ts = tikv_util::time::Instant::now();
             persist_states(&mut self.ctx, &self.io_sender);
             self.result_tx.send(()).unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());
+            let end_costs = end_ts.saturating_elapsed();
+            if end_costs > Duration::from_millis(50) {
+                info!(
+                    "store_id: {} raft_aux_worker handle persists takes too long, costs: {:?}",
+                    store_id, end_costs
+                );
+            }
         }
     }
 }
