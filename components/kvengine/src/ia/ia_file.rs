@@ -144,7 +144,7 @@ impl IaFile {
         let idx_data = self.read_table_meta(footer.index_offset as u64, footer.index_len())?;
         sstable::validate_checksum_with_fix(
             &idx_data,
-            &footer,
+            footer,
             self.table_meta_file.as_ref(),
             None,
         )?;
@@ -158,7 +158,7 @@ impl IaFile {
                 self.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
             sstable::validate_checksum_with_fix(
                 &old_idx_data,
-                &footer,
+                footer,
                 self.table_meta_file.as_ref(),
                 None,
             )?;
