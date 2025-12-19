@@ -1559,33 +1559,26 @@ impl Shard {
         // Collect columnar L0 files newer than the FTS watermark for incremental
         // indexing
         let l0_watermark = data.fts_levels.l0_snap_version;
-        let mut col_file_ids = vec![];
+        let mut col_file_ids: HashSet<u64> = HashSet::new();
 
         // Filter columnar L0 files >= current snap_version or explicitly pending.
+        // "Explicitly pending" files usually comes from shard merge. In that case,
+        // the merged shard's L0 watermark has already been advanced beyond some of the
+        // existing L0 files, but those files still need to be indexed.
+
         // Columnar l0 files are sorted by version descendingly, so we can stop once
         // we see a file <= l0_watermark and there is no remaining pending item.
-        // The `pending_l0_ids` has higher priority than the columnar L0 files.
-        if !data.fts_levels.pending_l0_ids.is_empty() {
-            let pending_ids = data.fts_levels.pending_l0_ids.clone();
-            let max_pending_version = data.col_levels.levels[0]
-                .files
-                .iter()
-                .filter(|file| pending_ids.contains(&file.id()))
-                .map(|file| file.get_snap_version().unwrap_or_default())
-                .max()
-                .unwrap_or_default();
-            return Some(CompactionPriority::FtsCreateL0 {
-                col_file_ids: data.fts_levels.pending_l0_ids.clone(),
-                active_tracked_indexes: new_active_indexes,
-                snap_version: std::cmp::max(max_pending_version, l0_watermark),
-            });
-        }
         for col_file in &data.col_levels.levels[0].files {
             let l0_version = col_file.get_snap_version().unwrap_or_default();
             if l0_version > l0_watermark {
-                col_file_ids.push(col_file.id());
+                col_file_ids.insert(col_file.id());
             } else if l0_version <= l0_watermark {
                 break;
+            }
+        }
+        if !data.fts_levels.pending_columnar_l0_ids().is_empty() {
+            for pending_id in data.fts_levels.pending_columnar_l0_ids() {
+                col_file_ids.insert(*pending_id);
             }
         }
 
@@ -1595,7 +1588,7 @@ impl Shard {
         }
 
         Some(CompactionPriority::FtsCreateL0 {
-            col_file_ids,
+            col_file_ids: col_file_ids.into_iter().collect(),
             active_tracked_indexes: new_active_indexes,
             snap_version: std::cmp::max(max_columnar_l0_version, l0_watermark),
         })
@@ -2285,7 +2278,7 @@ impl ShardDataBuilder {
                 .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
             self.fts_levels
                 .take()
-                .unwrap_or_else(|| self.old.fts_levels.clone()),
+                .unwrap_or_else(|| (*self.old.fts_levels).clone()),
             self.persisted_version
                 .take()
                 .unwrap_or(self.old.persisted_version),
@@ -2402,7 +2395,7 @@ impl ShardData {
                 col_levels,
                 vector_indexes,
                 columnar_table_ids,
-                fts_levels,
+                fts_levels: Arc::new(fts_levels),
                 persisted_version,
             }),
         }
@@ -2438,7 +2431,7 @@ pub(crate) struct ShardDataCore {
     // columnar_table_ids is the list of columnar table ids that have been columnar major
     // compacted.
     pub(crate) columnar_table_ids: Vec<i64>,
-    pub(crate) fts_levels: FtsLevels,
+    pub(crate) fts_levels: Arc<FtsLevels>,
     pub(crate) persisted_version: SnapVersion,
 }
 

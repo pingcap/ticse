@@ -9161,6 +9161,7 @@ dependencies = [
  "api_version",
  "async-trait",
  "bytes",
+ "clara_fts",
  "codec",
  "collections",
  "fail 0.5.0",

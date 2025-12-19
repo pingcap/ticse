@@ -367,7 +367,7 @@ fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) ->
 
 #[cfg(test)]
 mod tests {
-    use tantivy::{common::BitSet, DocAddress};
+    use tantivy::{common::BitSet, DocAddress, DocSet};
 
     use super::*;
 
@@ -398,16 +398,47 @@ mod tests {
         let reader = index.reader()?;
         let searcher = reader.searcher();
         let field_body = index.schema().get_field("body")?;
-        let mut out = Vec::new();
-        for doc_id in 0..searcher.num_docs() {
-            let doc: tantivy::TantivyDocument = searcher.doc(DocAddress::new(0, doc_id as u32))?;
-            let value = doc.get_first(field_body).unwrap();
-            match value {
-                tantivy::schema::OwnedValue::Str(s) => out.push(s.to_string()),
-                _ => bail!("unexpected field type"),
+        let segment_readers = searcher.segment_readers();
+        if segment_readers.len() != 1 {
+            bail!("expected 1 segment, got {}", segment_readers.len());
+        }
+
+        // We intentionally do NOT rely on Tantivy "stored fields".
+        // Production FTS indexes only need postings / doc ids, not the original text.
+        //
+        // Test convention here: each doc is a single unique token (e.g. "a0"),
+        // so we can reconstruct "doc texts" by inverting term -> postings(doc_id).
+        let inv = segment_readers[0].inverted_index(field_body)?;
+        let mut out: Vec<Option<String>> = vec![None; searcher.num_docs() as usize];
+        let mut term_stream = inv.terms().stream()?;
+        while term_stream.advance() {
+            let term_bytes = term_stream.key();
+            let term_str = String::from_utf8_lossy(term_bytes).to_string();
+            let term = tantivy::Term::from_field_bytes(field_body, term_bytes);
+            let Some(mut postings) =
+                inv.read_postings(&term, tantivy::schema::IndexRecordOption::Basic)?
+            else {
+                continue;
+            };
+            while postings.doc() != tantivy::TERMINATED {
+                let doc_id = postings.doc() as usize;
+                match &out[doc_id] {
+                    None => out[doc_id] = Some(term_str.clone()),
+                    Some(prev) => bail!(
+                        "doc {} unexpectedly matched multiple terms: {:?} and {:?}",
+                        doc_id,
+                        prev,
+                        term_str
+                    ),
+                }
+                postings.advance();
             }
         }
-        Ok(out)
+
+        out.into_iter()
+            .enumerate()
+            .map(|(doc_id, v)| v.ok_or_else(|| anyhow::anyhow!("missing term for doc {}", doc_id)))
+            .collect()
     }
 
     #[test]

@@ -537,7 +537,7 @@ impl EngineCore {
         // vector index
         let mut new_vec_indexes = data.vector_indexes.clone();
         // fts
-        let mut new_fts_levels = data.fts_levels.clone();
+        let mut new_fts_levels = data.fts_levels.deref().clone();
         let mut new_fts_l0_files = vec![];
         let mut new_fts_l1_files = vec![];
 

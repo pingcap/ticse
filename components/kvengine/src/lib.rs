@@ -10,6 +10,8 @@
 #![feature(let_chains)]
 #![feature(async_fn_track_caller)]
 #![feature(debug_closure_helpers)]
+#![feature(unboxed_closures)]
+#![feature(fn_traits)]
 #![allow(clippy::diverging_sub_expression)]
 #![allow(internal_features)]
 #![cfg_attr(test, feature(test))]

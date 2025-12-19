@@ -30,16 +30,13 @@ impl<D: Directory> TantivyIndexWriter<D> {
         let mut schema_builder = Schema::builder();
         let field_body = schema_builder.add_text_field(
             "body",
-            tantivy::schema::TextOptions::default()
-                .set_indexing_options(
-                    tantivy::schema::TextFieldIndexing::default()
-                        .set_tokenizer(tokenizer_name)
-                        .set_fieldnorms(true)
-                        .set_index_option(
-                            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
-                        ),
-                )
-                .set_stored(), // TODO: No need to store
+            // Intentionally not stored: callers only need doc ids / scores.
+            tantivy::schema::TextOptions::default().set_indexing_options(
+                tantivy::schema::TextFieldIndexing::default()
+                    .set_tokenizer(tokenizer_name)
+                    .set_fieldnorms(true)
+                    .set_index_option(tantivy::schema::IndexRecordOption::WithFreqsAndPositions),
+            ),
         );
         if field_body.field_id() != crate::FIELD_BODY.field_id() {
             bail!("Unexpected field id for body");
