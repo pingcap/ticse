@@ -989,6 +989,25 @@ impl ColumnBuffer {
         }
     }
 
+    pub fn mut_not_null_value(&mut self, idx: usize) -> &mut [u8] {
+        debug_assert!(
+            !self.nullable || self.nulls[idx] == 0,
+            "id: {}, nulls: {:?}, idx {}",
+            self.col_id,
+            self.nulls,
+            idx
+        );
+        if self.fixed_size == 0 {
+            let start = self.offsets[idx] as usize;
+            let end = self.offsets[idx + 1] as usize;
+            &mut self.data_buf[start..end]
+        } else {
+            let start = idx * self.fixed_size;
+            let end = (idx + 1) * self.fixed_size;
+            &mut self.data_buf[start..end]
+        }
+    }
+
     pub fn get_value(&self, idx: usize) -> Option<&[u8]> {
         if self.nullable && self.nulls[idx] == 1 {
             return None;
@@ -1553,6 +1572,135 @@ impl Block {
             }
         }
         unreachable!()
+    }
+
+    /// Compare all columns for tests.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn eq(&self, other: &Block) -> bool {
+        fn col_eq(lhs: &ColumnBuffer, rhs: &ColumnBuffer) -> bool {
+            lhs.col_id == rhs.col_id
+                && lhs.nullable == rhs.nullable
+                && lhs.fixed_size == rhs.fixed_size
+                && lhs.data_buf == rhs.data_buf
+                && lhs.offsets == rhs.offsets
+                && lhs.nulls == rhs.nulls
+        }
+
+        col_eq(&self.handles, &other.handles)
+            && col_eq(&self.versions, &other.versions)
+            && self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(other.columns.iter())
+                .all(|(lhs, rhs)| col_eq(lhs, rhs))
+    }
+
+    /// Compares selected columns by column id for tests.
+    ///
+    /// It always compares row count. Handles & version comparison is
+    /// controlled by `compare_handles`. Only columns whose ids are listed in
+    /// `compare_col_ids` are compared; other columns are ignored.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn cols_eq(&self, other: &Block, compare_handles: bool, compare_col_ids: &[i64]) -> bool {
+        fn col_eq(lhs: &ColumnBuffer, rhs: &ColumnBuffer) -> bool {
+            lhs.col_id == rhs.col_id
+                && lhs.nullable == rhs.nullable
+                && lhs.fixed_size == rhs.fixed_size
+                && lhs.data_buf == rhs.data_buf
+                && lhs.offsets == rhs.offsets
+                && lhs.nulls == rhs.nulls
+        }
+
+        if self.length() != other.length() {
+            return false;
+        }
+        if compare_handles {
+            if !col_eq(&self.handles, &other.handles) {
+                return false;
+            }
+            if !col_eq(&self.versions, &other.versions) {
+                return false;
+            }
+        }
+
+        for &col_id in compare_col_ids {
+            let lhs = self.columns.iter().find(|c| c.col_id() as i64 == col_id);
+            let rhs = other.columns.iter().find(|c| c.col_id() as i64 == col_id);
+            match (lhs, rhs) {
+                (Some(lhs), Some(rhs)) => {
+                    if !col_eq(lhs, rhs) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+
+        true
+    }
+
+    /// Sort rows by handle then version for tests.
+    /// Not implemented in efficient way, only for test use.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn sort(&mut self) {
+        let len = self.length();
+        if len <= 1 {
+            return;
+        }
+
+        let int_handle = self.handles.get_fixed_size() == 8;
+        let mut order: Vec<usize> = (0..len).collect();
+        order.sort_by(|&a, &b| {
+            let handle_cmp = if int_handle {
+                let lhs = self.handles.get_int_handle_value(a);
+                let rhs = self.handles.get_int_handle_value(b);
+                lhs.cmp(&rhs)
+            } else {
+                self.handles
+                    .get_not_null_value(a)
+                    .cmp(self.handles.get_not_null_value(b))
+            };
+            if handle_cmp != std::cmp::Ordering::Equal {
+                return handle_cmp;
+            }
+            self.versions
+                .get_version(a)
+                .cmp(&self.versions.get_version(b))
+        });
+
+        let mut sorted_handles = ColumnBuffer::new(
+            self.handles.col_id(),
+            self.handles.get_fixed_size(),
+            self.handles.is_nullable(),
+        );
+        let mut sorted_versions = ColumnBuffer::new(
+            self.versions.col_id(),
+            self.versions.get_fixed_size(),
+            self.versions.is_nullable(),
+        );
+        let mut sorted_columns: Vec<ColumnBuffer> = self
+            .columns
+            .iter()
+            .map(|col| ColumnBuffer::new(col.col_id(), col.get_fixed_size(), col.is_nullable()))
+            .collect();
+
+        for &idx in &order {
+            sorted_handles.push_value(self.handles.get_not_null_value(idx));
+            sorted_versions
+                .push_version(self.versions.get_version(idx), self.versions.is_null(idx));
+            for (src, dst) in self.columns.iter().zip(sorted_columns.iter_mut()) {
+                if src.is_nullable() && src.is_null(idx) {
+                    dst.push_null();
+                } else {
+                    dst.push_value(src.get_not_null_value(idx));
+                }
+            }
+        }
+
+        self.handles = sorted_handles;
+        self.versions = sorted_versions;
+        self.columns = sorted_columns;
     }
 }
 

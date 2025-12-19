@@ -393,9 +393,13 @@ pub(crate) fn create_snapshot_tables(
                 None
             }
         }));
+        for tbl_idx_id in snap.get_fts_indexes() {
+            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+        }
         fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
-        fts_levels.set_pending_l0_ids(snap.get_fts_pending_l0_ids().to_vec());
-
+        fts_levels.mut_pending_columnar_l0_ids(|ids| {
+            ids.extend_from_slice(snap.get_fts_pending_l0_ids());
+        });
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
     }
     builder.set_l0_tbls(l0_tbls);
@@ -1344,8 +1348,13 @@ impl EngineCore {
         let mut vector_indexes = old_data.vector_indexes.clone();
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
 
-        let mut fts_levels = old_data.fts_levels.clone();
-        fts_levels.retain_for_tables(&columnar_table_ids);
+        let mut fts_levels = (*old_data.fts_levels).clone();
+        let columnar_l0_ids: Vec<u64> = new_col_levels.levels[0]
+            .files
+            .iter()
+            .map(|file| file.id())
+            .collect();
+        fts_levels.retain_for_tables(&columnar_table_ids, &columnar_l0_ids);
 
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
@@ -1400,7 +1409,7 @@ impl EngineCore {
             return;
         }
 
-        let mut new_levels = data.fts_levels.clone();
+        let mut new_levels = (*data.fts_levels).clone();
 
         for table_index_id in update.get_add_tracked_indexes() {
             new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
@@ -1419,6 +1428,7 @@ impl EngineCore {
             new_levels.remove_l2_files(update.get_l2_remove_files().iter().copied());
         }
 
+        let mut l0_add_rows = 0;
         new_levels.mut_l0(|l0_files| {
             for fts_l0_file_ref in update.get_l0_add_files() {
                 let fts_l0_file = cs
@@ -1426,9 +1436,11 @@ impl EngineCore {
                     .get(&fts_l0_file_ref.get_id())
                     .unwrap()
                     .clone();
+                l0_add_rows += fts_l0_file.props().get_pk_total();
                 l0_files.push(fts_l0_file);
             }
         });
+        let mut l1_add_rows = 0;
         new_levels.mut_l1(|l1| {
             for file_ref in update.get_l1_add_files() {
                 let file = cs
@@ -1436,14 +1448,19 @@ impl EngineCore {
                     .get(&file_ref.get_id())
                     .cloned()
                     .expect("missing FTS L1 file in changeset");
+                l1_add_rows += file.props().get_pk_total();
                 l1.push(file);
             }
         });
+        let mut l2_add_rows = 0;
         new_levels.insert_l2_files(update.get_l2_add_files().iter().map(|file_ref| {
-            cs.fts_l2_files
+            let file = cs
+                .fts_l2_files
                 .get(&file_ref.get_id())
                 .cloned()
-                .expect("missing FTS L2 file in changeset")
+                .expect("missing FTS L2 file in changeset");
+            l2_add_rows += file.props().get_pk_total();
+            file
         }));
 
         if update.get_set_snap_version() > 0 {
@@ -1451,11 +1468,16 @@ impl EngineCore {
         }
 
         if !update.get_pending_columnar_l0_remove_files().is_empty()
-            && !new_levels.pending_l0_ids.is_empty()
+            && !new_levels.pending_columnar_l0_ids().is_empty()
         {
-            new_levels
-                .pending_l0_ids
-                .retain(|id| !update.get_pending_columnar_l0_remove_files().contains(id));
+            new_levels.mut_pending_columnar_l0_ids(|ids| {
+                let remove: HashSet<u64> = update
+                    .get_pending_columnar_l0_remove_files()
+                    .iter()
+                    .copied()
+                    .collect();
+                ids.retain(|id| !remove.contains(id));
+            });
         }
 
         let new_l0_snap_version = new_levels.l0_snap_version;
@@ -1465,15 +1487,18 @@ impl EngineCore {
         shard.set_data(builder.build());
 
         info!(
-            "{} applied FTS update: tracked {} indexes, L0 +{} / -{} files, L1 +{} / -{} files, L2 +{} / -{} files, new_l0_snap_version: {}",
+            "{} applied FTS update: tracked {} indexes, L0 +{} / -{} files (+{} rows), L1 +{} / -{} files (+{} rows), L2 +{} / -{} files (+{} rows), new_l0_snap_version: {}",
             shard.tag(),
             update.get_add_tracked_indexes().len(),
             update.get_l0_add_files().len(),
             update.get_l0_remove_files().len(),
+            l0_add_rows,
             update.get_l1_add_files().len(),
             update.get_l1_remove_files().len(),
+            l1_add_rows,
             update.get_l2_add_files().len(),
             update.get_l2_remove_files().len(),
+            l2_add_rows,
             new_l0_snap_version,
         );
     }
