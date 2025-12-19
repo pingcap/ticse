@@ -765,6 +765,15 @@ pub(crate) fn start_workloads(
 }
 
 pub(crate) async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
+    // Disable scheduler limit config.
+    let configs = vec![
+        ("merge-schedule-limit", "0"),
+        ("region-schedule-limit", "0"),
+        ("replica-schedule-limit", "0"),
+        ("leader-schedule-limit", "0"),
+        ("hot-region-schedule-limit", "0"),
+    ];
+    pd_ctl.set_config(&configs).await.unwrap();
     // Pause all schedulers to make stats stable.
     pd_ctl
         .pause_or_resume_scheduler("all", Duration::from_secs(3600))
@@ -855,6 +864,7 @@ pub(crate) async fn verify_cluster(
     // stats.
     verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(60));
     verify_region_info_accessor(cluster);
+    verify_rfengine_keyspace_id(cluster);
 
     if switches.tpc_switch_on {
         check_tpc();
@@ -1072,6 +1082,7 @@ pub(crate) struct Switches {
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
+    pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
 }
 
 impl Switches {
@@ -1107,7 +1118,7 @@ impl Switches {
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
-
+        let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         Self {
             remote_cop_min_block_size,
             columnar_switch_on,
@@ -1133,6 +1144,7 @@ impl Switches {
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
             enable_columnar_fulltext_workload,
+            rep_log_level,
         }
     }
 }

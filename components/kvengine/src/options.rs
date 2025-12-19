@@ -147,7 +147,7 @@ impl Default for Options {
             build_columnar: AtomicBool::new(false),
             build_fts_index: AtomicBool::new(true),
             read_columnar: false,
-            gc_lock_extra_cf: false,
+            gc_lock_extra_cf: true,
             low_space_threshold: 0,
         }
     }

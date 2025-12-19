@@ -38,16 +38,17 @@ use std::{
 use collections::HashMap;
 use concurrency_manager::TrackedBackupTs;
 use engine_traits::{
-    CfName, IterOptions, KvEngine as LocalEngine, Mutable, MvccProperties, ReadOptions, WriteBatch,
-    CF_DEFAULT, CF_LOCK,
+    CfName, IterOptions, KvEngine as LocalEngine, Mutable, ReadOptions, WriteBatch, CF_DEFAULT,
+    CF_LOCK,
 };
 use error_code::{self, ErrorCode, ErrorCodeExt};
-use futures::{compat::Future01CompatExt, future::BoxFuture, prelude::*};
+use futures::{compat::Future01CompatExt, prelude::*};
 use into_other::IntoOther;
 use kvenginepb::TxnFileRef;
 use kvproto::{
     errorpb::Error as ErrorHeader,
     kvrpcpb::{Context, DiskFullOpt, ExtraOp as TxnExtraOp, KeyRange},
+    metapb::{Peer, RegionEpoch},
     raft_cmdpb,
 };
 use pd_client::BucketMeta;
@@ -60,7 +61,7 @@ use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
 pub use self::{
     btree_engine::{BTreeEngine, BTreeEngineIterator, BTreeEngineSnapshot},
     cursor::{Cursor, CursorBuilder},
-    mock_engine::{ExpectedWrite, MockEngineBuilder},
+    mock_engine::{ExpectedWrite, MockEngine, MockEngineBuilder},
     raft_extension::{FakeExtension, RaftExtension},
     rocksdb_engine::{RocksEngine, RocksSnapshot},
     stats::{
@@ -312,6 +313,14 @@ impl WriteEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtraRegionOverride {
+    pub region_id: u64,
+    pub region_epoch: RegionEpoch,
+    pub peer: Peer,
+    pub check_term: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SnapContext<'a> {
     pub pb_ctx: &'a Context,
@@ -324,6 +333,15 @@ pub struct SnapContext<'a> {
     pub key_ranges: Vec<KeyRange>,
     // Marks that this read is a FlashbackToVersionReadPhase.
     pub for_flashback: bool,
+    // extra_region_override overrides some context fields in the `pb_ctx` for the secondary
+    // regions.
+    // The "extra region" means the regions that are not the source region
+    // in a request.
+    // For example, if a cop-task contains a `IndexLookUp` executor which needs to
+    // access look up the primary rows,
+    // it will set this field to get the extra region snapshot
+    // in lookup phase.
+    pub extra_region_override: Option<ExtraRegionOverride>,
 }
 
 /// Engine defines the common behaviour for a storage engine type.
@@ -398,8 +416,6 @@ pub trait Engine: Send + Clone + 'static {
         })
     }
 
-    fn release_snapshot(&mut self) {}
-
     fn snapshot(&mut self, ctx: SnapContext<'_>) -> Result<Self::Snap> {
         let deadline = Instant::now() + DEFAULT_TIMEOUT;
         let timeout = GLOBAL_TIMER_HANDLE.delay(deadline).compat();
@@ -430,36 +446,9 @@ pub trait Engine: Send + Clone + 'static {
         self.write(ctx, WriteData::from_modifies(vec![Modify::Delete(cf, key)]))
     }
 
-    fn get_mvcc_properties_cf(
-        &self,
-        _: CfName,
-        _safe_point: TimeStamp,
-        _start: &[u8],
-        _end: &[u8],
-    ) -> Option<MvccProperties> {
-        None
-    }
-
     // Some engines have a `TxnExtraScheduler`. This method is to send the extra
     // to the scheduler.
     fn schedule_txn_extra(&self, _txn_extra: TxnExtra) {}
-
-    /// Mark the start of flashback.
-    // It's an infrequent API, use trait object for simplicity.
-    fn start_flashback(&self, _ctx: &Context) -> BoxFuture<'static, Result<()>> {
-        Box::pin(futures::future::ready(Ok(())))
-    }
-
-    /// Mark the end of flashback.
-    // It's an infrequent API, use trait object for simplicity.
-    fn end_flashback(&self, _ctx: &Context) -> BoxFuture<'static, Result<()>> {
-        Box::pin(futures::future::ready(Ok(())))
-    }
-
-    /// Application may operate on local engine directly, the method is to hint
-    /// the engine there is probably a notable difference in range, so
-    /// engine may update its statistics.
-    fn hint_change_in_range(&self, _start_key: Vec<u8>, _end_key: Vec<u8>) {}
 
     fn get_kvengine(&self) -> Option<kvengine::Engine> {
         None

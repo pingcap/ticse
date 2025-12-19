@@ -15,7 +15,7 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use bytes::{Buf, BufMut, BytesMut};
-use collections::HashMap;
+use collections::{HashMap, HashMapExt, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
@@ -220,6 +220,7 @@ impl StatusServer {
         peer_id: u64,
         region_id: u64,
         ver: u64,
+        keyspace_id: u32,
         index: u64,
         term: u64,
         inner_key_off: u32,
@@ -259,7 +260,7 @@ impl StatusServer {
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(term.to_le_bytes().to_vec());
         let cs_val = cs.write_to_bytes().unwrap();
-        write_engine_meta_bytes(wb, peer_id, region_id, &cs_val);
+        write_engine_meta_bytes(wb, peer_id, region_id, keyspace_id, &cs_val);
         Ok(cs)
     }
 
@@ -267,6 +268,7 @@ impl StatusServer {
         wb: &mut WriteBatch,
         peer_id: u64,
         region_id: u64,
+        keyspace_id: u32,
         index: u64,
         term: u64,
     ) {
@@ -274,7 +276,13 @@ impl StatusServer {
         ts_val.put_u64_le(term);
         ts_val.put_u64_le(index);
         let ts = ts_val.freeze();
-        wb.set_state(peer_id, region_id, RAFT_TRUNCATED_STATE_KEY, ts.chunk());
+        wb.set_state(
+            peer_id,
+            region_id,
+            keyspace_id,
+            RAFT_TRUNCATED_STATE_KEY,
+            ts.chunk(),
+        );
     }
 
     fn write_raft_state(
@@ -282,6 +290,7 @@ impl StatusServer {
         peer_id: u64,
         region_id: u64,
         ver: u64,
+        keyspace_id: u32,
         index: u64,
         term: u64,
     ) -> RaftState {
@@ -293,7 +302,7 @@ impl StatusServer {
         rs_val.put_u64_le(index);
         let rs = rs_val.freeze();
         let key = raft_state_key(ver);
-        wb.set_state(peer_id, region_id, key.chunk(), rs.chunk());
+        wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), rs.chunk());
         let mut raft_state = RaftState::default();
         raft_state.unmarshal(rs.chunk());
         raft_state
@@ -888,7 +897,11 @@ impl StatusServer {
             // get all active shard stats lite.
             let all_active_lite = engine.get_all_active_shard_stats_lite();
             res = serde_json::to_string(&all_active_lite);
+        } else if path.starts_with("/kvengine/files_with_type") {
+            let files_with_type = Self::dump_kvengine_files_with_type(req, engine);
+            res = serde_json::to_string(&files_with_type);
         } else if path.starts_with("/kvengine/files") {
+            // NOTE: Must be the last for /kvengine/files... paths.
             let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
                 .get_all_shard_id_vers()
                 .iter()
@@ -922,6 +935,36 @@ impl StatusServer {
                 .unwrap(),
             Err(_) => make_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         })
+    }
+
+    /// Request: /kvengine/files_with_type?filter=sst,sst_ia,txn,col
+    /// Response: { "sst": [file_id1, file_id2], "blob": [file_id3], ... }
+    /// Note: currently support "sst" only.
+    fn dump_kvengine_files_with_type(
+        req: Request<Body>,
+        engine: &kvengine::Engine,
+    ) -> HashMap<String /* file_suffix */, HashSet<u64 /* file_id */>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let Some(filter_str) = query_pairs.get("filter").map(|s| s.as_ref()) else {
+            return HashMap::default();
+        };
+        let filter_types: HashSet<&str> = filter_str.split(',').collect();
+        let mut files_with_type: HashMap<String, HashSet<u64>> =
+            HashMap::with_capacity(filter_types.len());
+        engine.get_all_shard_id_vers().iter().for_each(|id_ver| {
+            let Some(shard) = engine.get_shard(id_ver.id) else {
+                return;
+            };
+            if filter_types.contains("sst") {
+                let (local_files, _) = shard.get_local_sst_files();
+                files_with_type
+                    .entry("sst".to_string())
+                    .or_default()
+                    .extend(local_files);
+            }
+        });
+        files_with_type
     }
 
     async fn add_remote_compactor(
@@ -1164,7 +1207,11 @@ impl StatusServer {
                             format!("region {} peer {} not exists", region_id, peer_id).as_str(),
                         ));
                     }
-                    vec![(peer_id, region_id, cs.unwrap().shard_ver)]
+                    let cs = cs.unwrap();
+                    let keyspace_id =
+                        ApiV2::get_u32_keyspace_id_by_key(&cs.get_snapshot().outer_start)
+                            .unwrap_or_default();
+                    vec![(peer_id, region_id, cs.shard_ver, keyspace_id)]
                 }
                 None => {
                     return Ok(bad_request_resp(
@@ -1204,7 +1251,7 @@ impl StatusServer {
                     "body not empty only support single region clear",
                 ));
             }
-            let (_, target_shard_id, target_shard_ver) = target_regions[0];
+            let (_, target_shard_id, target_shard_ver, _) = target_regions[0];
             let mut delegate_resp = DelegateResponse::default();
             delegate_resp.merge_from_bytes(body.chunk()).unwrap();
             let mut change_set = kvenginepb::ChangeSet::default();
@@ -1229,7 +1276,7 @@ impl StatusServer {
         } else {
             None
         };
-        for (peer_id, region_id, region_version) in target_regions {
+        for (peer_id, region_id, region_version, keyspace_id) in target_regions {
             let shard_stats = engine.get_shard_stat(region_id);
             info!(
                 "unsafe recover region {} peer {} shard_stats {:?}",
@@ -1262,7 +1309,7 @@ impl StatusServer {
                 "unsafe_recover region: {} peer: {} truncate raft log to {}",
                 region_id, peer_id, last_index
             );
-            wb.truncate_raft_log(peer_id, region_id, last_index);
+            wb.truncate_raft_log(peer_id, region_id, keyspace_id, last_index);
 
             let raft_log_term = rf
                 .get_term(peer_id, origin_last_index)
@@ -1291,6 +1338,7 @@ impl StatusServer {
                 peer_id,
                 region_id,
                 region_version,
+                keyspace_id,
                 last_index,
                 term,
                 inner_key_off,
@@ -1306,7 +1354,7 @@ impl StatusServer {
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
 
-            Self::write_truncated_state(&mut wb, peer_id, region_id, last_index, term);
+            Self::write_truncated_state(&mut wb, peer_id, region_id, keyspace_id, last_index, term);
             info!(
                 "unsafe_recover region: {} peer: {} reset truncated state to truncated_index: {} truncated_term: {}",
                 region_id, peer_id, last_index, term
@@ -1317,6 +1365,7 @@ impl StatusServer {
                 peer_id,
                 region_id,
                 region_version,
+                keyspace_id,
                 last_index,
                 term,
             );
@@ -1410,7 +1459,7 @@ impl StatusServer {
             if let Some(regions) = collect_prefix_regions(rf, &prefix) {
                 regions
                     .into_iter()
-                    .map(|(_, region_id, _)| region_id)
+                    .map(|(_, region_id, ..)| region_id)
                     .collect::<Vec<_>>()
             } else {
                 return Ok(not_found_resp("collect none region with prefix"));
@@ -1717,10 +1766,12 @@ impl StatusServer {
         FileType,
         u64,         // start_off
         Option<u64>, // end_off
+        bool,        // check_exists_only
     ) {
         let mut file_type: Option<FileType> = None;
         let mut start_off: Option<u64> = None;
         let mut end_off: Option<u64> = None;
+        let mut check_exists_only: Option<bool> = None;
         if let Some(query) = req.uri().query() {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1733,11 +1784,15 @@ impl StatusServer {
             end_off = query_pairs
                 .get("end_off")
                 .and_then(|s| s.parse::<u64>().ok());
+            check_exists_only = query_pairs
+                .get("check_exists_only")
+                .and_then(|s| s.parse::<bool>().ok());
         }
         (
             file_type.unwrap_or(FileType::Sst),
             start_off.unwrap_or_default(),
             end_off,
+            check_exists_only.unwrap_or_default(),
         )
     }
 
@@ -1752,7 +1807,7 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
         }
         let id = id_opt.unwrap();
-        let (file_type, start_off, end_off) = Self::get_dfs_read_args(&req);
+        let (file_type, start_off, end_off, check_exists_only) = Self::get_dfs_read_args(&req);
         let handle_res = tokio::runtime::Handle::try_current();
         if let Err(handle_err) = handle_res {
             error!("Failed to get tokio runtime handle: {:?}", handle_err);
@@ -1778,9 +1833,11 @@ impl StatusServer {
             .spawn_blocking(move || match file_type {
                 FileType::TxnChunk => {
                     debug_assert_eq!(start_off, 0);
-                    engine.get_txn_chunk_manager().read_local_chunk(id)
+                    engine
+                        .get_txn_chunk_manager()
+                        .read_local_chunk(id, check_exists_only)
                 }
-                _ => engine.read_local_file(id, file_type, start_off, end_off),
+                _ => engine.read_local_file(id, file_type, start_off, end_off, check_exists_only),
             })
             .await;
         if let Err(handle_err) = spawn_res {

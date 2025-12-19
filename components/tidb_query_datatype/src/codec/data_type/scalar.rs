@@ -153,27 +153,6 @@ impl<'a> From<Option<JsonRef<'a>>> for ScalarValue {
     }
 }
 
-impl<'a> From<BytesRef<'a>> for ScalarValue {
-    #[inline]
-    fn from(s: BytesRef<'a>) -> ScalarValue {
-        ScalarValue::Bytes(Some(s.to_vec()))
-    }
-}
-
-impl<'a> From<&'a str> for ScalarValue {
-    #[inline]
-    fn from(s: &'a str) -> ScalarValue {
-        ScalarValue::Bytes(Some(s.as_bytes().to_vec()))
-    }
-}
-
-impl From<String> for ScalarValue {
-    #[inline]
-    fn from(s: String) -> ScalarValue {
-        ScalarValue::Bytes(Some(s.into_bytes()))
-    }
-}
-
 impl<'a> From<Option<BytesRef<'a>>> for ScalarValue {
     #[inline]
     fn from(s: Option<BytesRef<'a>>) -> ScalarValue {
@@ -192,6 +171,14 @@ impl From<f64> for ScalarValue {
     #[inline]
     fn from(s: f64) -> ScalarValue {
         ScalarValue::Real(Real::new(s).ok())
+    }
+}
+
+impl From<&str> for ScalarValue {
+    #[inline]
+    fn from(s: &str) -> ScalarValue {
+        let bytes = Bytes::from(s);
+        ScalarValue::Bytes(Some(bytes))
     }
 }
 

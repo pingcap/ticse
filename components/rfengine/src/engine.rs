@@ -8,7 +8,7 @@ use std::{
     fs::{create_dir_all, File, OpenOptions},
     mem,
     ops::{Deref, DerefMut},
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -17,14 +17,15 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use engine_traits::{GetObjectOptions, ObjectStorage};
+use engine_traits::ObjectStorage;
 use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
 use kvengine::dfs::{Dfs, S3Fs};
-use kvproto::raft_serverpb::StoreIdent;
+use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
 use protobuf::Message;
 use raft_proto::eraftpb;
-use rfenginepb::{ClusterBackupMeta, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
+use rfenginepb::{ChangeSet, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
     error,
     errors::Context as _,
@@ -50,8 +51,8 @@ pub const MIN_EPOCH_ROTATE_LEN: usize = 4;
 pub const MAX_EPOCH_ROTATE_LEN: usize = 32;
 
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
-pub const MAX_EPOCH_BACKWARD: u32 = 100;
-const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
+pub const MAX_EPOCH_BACKWARD: u32 = 64;
+pub const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -149,6 +150,8 @@ pub struct RfEngineCore {
 
     pub(crate) lightweight: bool,
 
+    pub(crate) dfs_worker_healthy: Healthy,
+
     pub(crate) epoch_rotate_len: usize,
 
     // Initializes current epoch id during loading engine and update it after wal rotation of sync
@@ -237,12 +240,13 @@ impl RfEngineCore {
             service_worker_handle: Mutex::new(None),
             engine_id,
             lightweight: cfg.lightweight_backup,
+            dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             _lock: lock,
         };
-        let async_offset = en.load(&manifest)?;
+        let (async_epoch_id, async_offset) = en.load(&manifest)?;
         if cfg.disable_compaction {
             return Ok(en);
         }
@@ -250,7 +254,7 @@ impl RfEngineCore {
             let async_wal_writer = if en.is_async_wal_enabled() {
                 let mut async_wal_writer =
                     WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
-                async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
+                async_wal_writer.open_file(async_epoch_id, async_offset)?;
                 Some(async_wal_writer)
             } else {
                 None
@@ -266,9 +270,8 @@ impl RfEngineCore {
                     None
                 } else if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap())
                 {
-                    // If panic_mark_dfs_worker_file exists, skip init dfs worker thread and mark
-                    // dfs worker unhealthy.
-                    dfs_worker_healthy.set_unhealthy(u32::MAX, "open");
+                    // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
+                    en.dfs_worker_healthy.set_unhealthy();
                     error!(
                         "lightweight backup is enabled, but panic_mark_dfs_worker_file exists, skip init dfs worker thread"
                     );
@@ -296,11 +299,10 @@ impl RfEngineCore {
             } else {
                 None
             };
-            let epoch_id = en.current_epoch_id.load(Ordering::SeqCst);
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
                 cfg,
-                epoch_id,
+                async_epoch_id,
                 async_wal_writer,
                 service_rx,
                 manifest,
@@ -540,6 +542,10 @@ impl RfEngineCore {
         self.lightweight
     }
 
+    pub fn is_dfs_worker_healthy(&self) -> bool {
+        self.dfs_worker_healthy.is_healthy()
+    }
+
     pub(crate) fn try_send_task(&self, task: ServiceTask) {
         if let Err(SendError(task)) = self.task_sender.send(task) {
             warn!("send service task failed: {:?}", task);
@@ -554,20 +560,8 @@ impl RfEngineCore {
     }
 }
 
-fn restore_all_raft_logs(
-    object_storage: &Arc<dyn ObjectStorage>,
-    store_meta: &StoreBackupMeta,
-    dir: &Path,
-    snapshot_rlog: Option<String>,
-) -> Result<()> {
-    let store_id = store_meta.store_id;
-    let raft_file_key = snapshot_rlog
-        .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
-    let raft_file = object_storage
-        .get_objects(vec![(raft_file_key, GetObjectOptions::default())], None)
-        .unwrap();
-    let (_, rlog_data) = raft_file.first().unwrap();
-    restore_all_raft_logs_with_snap_rlog_file(None, store_meta, dir, rlog_data)
+pub(crate) fn get_delayed_to_epoch_id(manifest: &ChangeSet) -> u32 {
+    manifest.get_epoch_id() + manifest.get_delayed_epoches()
 }
 
 fn decompress_snap_rlog_file(compression_type: u32, content: &[u8]) -> Result<Cow<'_, [u8]>> {
@@ -619,73 +613,17 @@ fn restore_all_raft_logs_with_snap_rlog_file(
     Ok(())
 }
 
-fn restore_keyspace_raft_logs(
-    object_storage: &Arc<dyn ObjectStorage>,
-    store_meta: &StoreBackupMeta,
-    dir: &Path,
-    keyspace_id: u32,
-    snapshot_rlog: Option<String>,
-) {
-    let store_id = store_meta.store_id;
-    let raft_file_key = snapshot_rlog
-        .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
-    let option = GetObjectOptions {
-        start_off: Some(store_meta.raft_meta_start_off),
-        end_off: None,
-    };
-    let raft_meta_data = object_storage
-        .get_objects(vec![(raft_file_key.clone(), option)], None)
-        .unwrap();
-    let (_, rlog_meta_data) = raft_meta_data.first().unwrap();
-    let mut raft_meta = StoreRaftLogBackupMeta::default();
-    raft_meta.merge_from_bytes(rlog_meta_data.chunk()).unwrap();
-    let keyspace_meta = raft_meta.raft_logs.get(&keyspace_id);
-    if keyspace_meta.is_none() {
-        info!("There is no raft log files for keyspace {}", keyspace_id);
-        return;
-    }
-    let raft_files = keyspace_meta.unwrap().get_files();
-    info!(
-        "Restore {} raft files for keyspace {}",
-        raft_files.len(),
-        keyspace_id
-    );
-    if raft_files.is_empty() {
-        return;
-    }
-    let option = GetObjectOptions {
-        start_off: Some(raft_files.first().unwrap().start_off),
-        end_off: Some(raft_files.last().unwrap().end_off),
-    };
-    let keyspace_raft_data = object_storage
-        .get_objects(vec![(raft_file_key, option)], None)
-        .unwrap();
-    let (_, keyspace_raft_data) = keyspace_raft_data.first().unwrap();
-    let mut cur_offset = 0;
-    for file in raft_files {
-        let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
-        let data_len = (file.end_off - file.start_off) as usize;
-        fs::write(
-            path,
-            &keyspace_raft_data.chunk()[cur_offset..cur_offset + data_len],
-        )
-        .unwrap();
-        cur_offset += data_len;
-    }
-}
-
 pub fn find_latest_snapshot(
     object_storage: Arc<dyn ObjectStorage>,
     prefix: &str,
-    store_meta: &StoreBackupMeta,
+    store_id: u64,
+    epoch_id: u32,
 ) -> Result<Option<String>> {
-    let epoch_id = store_meta.get_epoch();
     let start_epoch = if epoch_id > MAX_EPOCH_BACKWARD {
         epoch_id - MAX_EPOCH_BACKWARD
     } else {
         1
     };
-    let store_id = store_meta.get_store_id();
 
     // Find the latest snapshot smaller than cluster_backup epoch.
     let snapshot = match object_storage.list_objects(
@@ -698,8 +636,9 @@ pub fn find_latest_snapshot(
                 None
             } else {
                 objects.into_iter().rev().find(|obj| {
-                    let obj_epoch = parse_epoch_from_snapshot_key(Some(obj.key.deref())).unwrap();
-                    obj_epoch < epoch_id
+                    let snap_delayed_to_epoch =
+                        parse_delayed_to_epoch_from_snapshot_key(Some(obj.key.deref())).unwrap();
+                    snap_delayed_to_epoch < epoch_id
                 })
             }
         }
@@ -772,66 +711,6 @@ fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_i
                 || get_keyspace_id_from_peer(peer).is_some_and(|x| x == keyspace_id)
         })
         .for_each(|peer| cs.mut_peers().push(peer));
-}
-
-// If keyspace is none, restore all keyspaces, else, only restore given one.
-pub fn restore(
-    object_storage: Arc<dyn ObjectStorage>,
-    cluster_backup: &ClusterBackupMeta,
-    store_id: u64,
-    dir: &Path,
-    keyspace: Option<u32>,
-    epoch_rotate_len: usize,
-) {
-    let store_meta = cluster_backup
-        .get_stores()
-        .iter()
-        .find(|x| x.store_id == store_id)
-        .expect("store not found");
-    init_wal_files(dir, None, None, epoch_rotate_len).unwrap();
-    let wal_chunks = store_meta.get_wal_chunks();
-    if !wal_chunks.is_empty() {
-        let keys: Vec<(String, GetObjectOptions)> = wal_chunks
-            .iter()
-            .map(|chunk| {
-                (
-                    wal_file_key(store_id, chunk.epoch, chunk.start_off, chunk.end_off),
-                    GetObjectOptions::default(),
-                )
-            })
-            .collect();
-        let mut objects = object_storage.get_objects(keys, None).unwrap();
-        objects.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let wal_path = wal_file_name(
-            dir,
-            store_meta.get_manifest().epoch_id + 1,
-            epoch_rotate_len,
-        );
-        let file = OpenOptions::new().write(true).open(wal_path).unwrap();
-        for (i, (_, data)) in objects.into_iter().enumerate() {
-            file.write_all_at(&data, store_meta.get_wal_chunks()[i].start_off)
-                .unwrap();
-        }
-        let end_off = wal_chunks.last().unwrap().end_off;
-        let eof = vec![0u8; 4096];
-        file.write_all_at(&eof, end_off).unwrap();
-        file.sync_data().unwrap();
-    }
-    match keyspace {
-        Some(keyspace_id) => {
-            restore_keyspace_raft_logs(&object_storage, store_meta, dir, keyspace_id, None)
-        }
-        None => restore_all_raft_logs(&object_storage, store_meta, dir, None).unwrap(),
-    }
-    let manifest_file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(manifest_path(dir))
-        .unwrap();
-    if store_meta.has_manifest() {
-        persist_change_set(&manifest_file, 0, store_meta.get_manifest()).unwrap();
-    }
 }
 
 pub(crate) fn init_wal_files(
@@ -920,7 +799,7 @@ pub fn load_store_ident(rf: &RfEngine) -> Option<StoreIdent> {
 pub fn save_store_ident(rf: &RfEngine, store_ident: &StoreIdent) {
     let val = store_ident.write_to_bytes().unwrap();
     let mut wb = WriteBatch::new();
-    wb.set_state(0, 0, STORE_IDENT_KEY, &val);
+    wb.set_state(0, 0, 0, STORE_IDENT_KEY, &val);
     rf.write(wb).unwrap();
 }
 
@@ -928,6 +807,8 @@ pub fn save_store_ident(rf: &RfEngine, store_ident: &StoreIdent) {
 pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
+    pub(crate) keyspace_id: u32,
+    pub(crate) has_region_meta: bool,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
     pub(crate) states_encoded_len: usize,
 }
@@ -935,9 +816,10 @@ pub(crate) struct PeerMeta {
 const ENTRY_BASE_LEN: usize = 2 /* key len */ + 4 /* value len */;
 
 impl PeerMeta {
-    pub(crate) fn new(region_id: u64) -> Self {
+    pub(crate) fn new(region_id: u64, keyspace_id: u32) -> Self {
         Self {
             region_id,
+            keyspace_id,
             ..Default::default()
         }
     }
@@ -947,6 +829,9 @@ impl PeerMeta {
     }
 
     pub fn set_state_bytes(&mut self, key: Bytes, val: Bytes) {
+        if key[0] == REGION_META_KEY_BYTE && !val.is_empty() {
+            self.has_region_meta = true;
+        }
         let key_len = key.len();
         self.states_encoded_len += key_len + val.len() + ENTRY_BASE_LEN;
         let old = self.states.insert(key, val);
@@ -958,11 +843,18 @@ impl PeerMeta {
     pub fn remove_state(&mut self, key: &[u8]) {
         if let Some(old) = self.states.remove(key) {
             self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
+            if self.has_region_meta && key[0] == REGION_META_KEY_BYTE {
+                self.has_region_meta = self.get_latest_state(REGION_META_KEY_PREFIX).is_some()
+            }
         }
     }
 
     pub fn get_state(&self, key: &[u8]) -> Option<&[u8]> {
         self.states.get(key).map(|v| v.chunk())
+    }
+
+    pub fn get_state_bytes(&self, key: &[u8]) -> Option<Bytes> {
+        self.states.get(key).cloned()
     }
 
     pub fn get_latest_state(&self, key_prefix: &[u8]) -> Option<&[u8]> {
@@ -973,21 +865,40 @@ impl PeerMeta {
             .map(|(_, v)| v.chunk())
     }
 
+    pub fn get_latest_peer_state(&self) -> Option<RegionLocalState> {
+        let bin = self.get_latest_state(REGION_META_KEY_PREFIX)?;
+        let mut region_local_state = RegionLocalState::new();
+        region_local_state.merge_from_bytes(bin).unwrap();
+        Some(region_local_state)
+    }
+
+    pub fn get_keyspace_id(&self) -> Option<u32> {
+        if self.keyspace_id > 0 {
+            return Some(self.keyspace_id);
+        }
+        if !self.has_region_meta {
+            return None;
+        }
+        self.get_latest_peer_state().map(|local_state| {
+            ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
+                .unwrap_or_default()
+        })
+    }
+
     pub(crate) fn merge(&mut self, other: &PeerMeta, keep_empty: bool) {
         assert_eq!(self.region_id, other.region_id);
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
         }
+        if let Some(keyspace_id) = other.get_keyspace_id() {
+            self.keyspace_id = keyspace_id;
+        }
         for (key, val) in &other.states {
-            let old = if keep_empty || !val.is_empty() {
-                self.states_encoded_len += key.len() + val.len() + ENTRY_BASE_LEN;
-                self.states.insert(key.clone(), val.clone())
+            if keep_empty || !val.is_empty() {
+                self.set_state_bytes(key.clone(), val.clone());
             } else {
-                self.states.remove(key)
+                self.remove_state(key)
             };
-            if let Some(old) = old {
-                self.states_encoded_len -= key.len() + old.len() + ENTRY_BASE_LEN;
-            }
         }
     }
 }
@@ -1015,10 +926,10 @@ impl DerefMut for PeerData {
 }
 
 impl PeerData {
-    pub(crate) fn new(peer_id: u64, region_id: u64) -> Self {
+    pub(crate) fn new(peer_id: u64, region_id: u64, keyspace_id: u32) -> Self {
         Self {
             peer_id,
-            meta: PeerMeta::new(region_id),
+            meta: PeerMeta::new(region_id, keyspace_id),
             ..Default::default()
         }
     }
@@ -1075,6 +986,7 @@ impl PeerData {
         PeerStats {
             peer_id: self.peer_id,
             region_id: self.meta.region_id,
+            keyspace_id: self.meta.keyspace_id,
             size,
             num_logs,
             num_states: self.meta.states.len(),
@@ -1103,6 +1015,7 @@ pub struct EngineStats {
 pub struct PeerStats {
     pub peer_id: u64,
     pub region_id: u64,
+    pub keyspace_id: u32,
     pub size: usize,
     pub num_logs: usize,
     pub num_states: usize,
@@ -1156,9 +1069,9 @@ mod tests {
         let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
-            let (key, val) = make_state_kv(2, 1);
+            let (key, val) = make_state_kv(3, 1);
             let region_id = peer_id + 1;
-            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
         }
         engine.write(wb).unwrap();
 
@@ -1170,12 +1083,13 @@ mod tests {
                     continue;
                 }
                 let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                let keyspace_id = 1;
+                wb.append_raft_log(peer_id, region_id, keyspace_id, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+                wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), val.chunk());
                 if idx % 100 == 0 && peer_id != 1 {
-                    truncated_regions.push((peer_id, region_id, idx - 100));
-                    wb.truncate_raft_log(peer_id, region_id, idx - 100);
+                    truncated_regions.push((peer_id, region_id, keyspace_id, idx - 100));
+                    wb.truncate_raft_log(peer_id, region_id, keyspace_id, idx - 100);
                 }
             }
             engine.write(wb).unwrap();
@@ -1209,8 +1123,8 @@ mod tests {
         for _ in 0..2 {
             let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
             let mut wb = WriteBatch::new();
-            for &(peer_id, region_id, truncated_idx) in truncated_regions.iter() {
-                wb.truncate_raft_log(peer_id, region_id, truncated_idx);
+            for &(peer_id, region_id, keyspace_id, truncated_idx) in truncated_regions.iter() {
+                wb.truncate_raft_log(peer_id, region_id, keyspace_id, truncated_idx);
             }
             engine.apply(&wb);
             engine.iterate_all_states(false, |peer_id, _, key, _| {
@@ -1245,9 +1159,9 @@ mod tests {
     #[test]
     fn test_region_data() {
         init_logger();
-        let mut region_data = PeerData::new(1, 2);
+        let mut region_data = PeerData::new(1, 2, 1);
 
-        let mut region_batch = PeerBatch::new(1, 2);
+        let mut region_batch = PeerBatch::new(1, 2, 1);
         for i in 1..=5 {
             region_batch.append_raft_log(RaftLogOp::new(&new_raft_entry(
                 EntryType::EntryNormal,
@@ -1272,6 +1186,7 @@ mod tests {
             PeerStats {
                 peer_id: 1,
                 region_id: 2,
+                keyspace_id: 1,
                 size: 20,
                 num_logs: 5,
                 num_states: 0,
@@ -1281,7 +1196,7 @@ mod tests {
             }
         );
 
-        region_batch = PeerBatch::new(1, 2);
+        region_batch = PeerBatch::new(1, 2, 1);
         region_batch.truncate(5);
         region_batch.set_state(b"k1", b"v1");
         region_batch.set_state(b"k2", b"v2");
@@ -1300,6 +1215,7 @@ mod tests {
             PeerStats {
                 peer_id: 1,
                 region_id: 2,
+                keyspace_id: 1,
                 size: 0,
                 num_logs: 0,
                 num_states: 2,
@@ -1309,14 +1225,14 @@ mod tests {
             }
         );
 
-        region_batch = PeerBatch::new(1, 2);
+        region_batch = PeerBatch::new(1, 2, 1);
         region_batch.truncate(5);
         region_batch.set_state(b"k1", b"");
         assert!(region_data.apply(&region_batch).is_empty());
         assert!(region_data.get_state(b"k1").is_none());
         assert_eq!(region_data.get_state(b"k2"), Some(&b"v2".to_vec().into()));
 
-        region_batch = PeerBatch::new(1, 2);
+        region_batch = PeerBatch::new(1, 2, 1);
         region_batch.truncate(100);
         assert!(region_data.apply(&region_batch).is_empty());
         assert_eq!(region_data.truncated_idx, 100);
@@ -1336,11 +1252,12 @@ mod tests {
         let mut wb = WriteBatch::new();
         for peer_id in 1..=2 {
             let region_id = peer_id + 1;
+            let keyspace_id = 1;
             for i in 1..=10 {
                 let entry = new_raft_entry(EntryType::EntryNormal, peer_id, i, b"data", 0);
                 let (state_key, state_val) = (&[STATE_PREFIX, i as u8], &[i as u8]);
-                wb.append_raft_log(peer_id, region_id, &entry);
-                wb.set_state(peer_id, region_id, state_key, state_val);
+                wb.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+                wb.set_state(peer_id, region_id, keyspace_id, state_key, state_val);
 
                 let (entries, states) = data_map
                     .entry(peer_id)
@@ -1493,18 +1410,19 @@ mod tests {
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
-            let (key, val) = make_state_kv(2, 1);
+            let (key, val) = make_state_kv(3, 1);
             let region_id = peer_id + 1;
-            wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
         }
         engine.write(wb).unwrap();
         for idx in 1..=1050_u64 {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
                 let region_id = peer_id + 1;
-                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                let keyspace_id = 1;
+                wb.append_raft_log(peer_id, region_id, keyspace_id, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
-                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+                wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), val.chunk());
             }
             engine.write(wb).unwrap();
         }
@@ -1554,7 +1472,7 @@ mod tests {
             offsets.pop().unwrap();
             for (idx, offset) in offsets.iter().enumerate() {
                 if idx == 0 || idx == offsets.len() / 2 || idx == offsets.len() - 1 {
-                    for pos in &vec![0, 4, 8, 12] {
+                    for pos in &[0, 4, 8, 12] {
                         let fd = OpenOptions::new()
                             .read(true)
                             .write(true)
@@ -1595,30 +1513,30 @@ mod tests {
         {
             let mut wb = WriteBatch::new();
             let (key, val) = make_region_state(10, 42);
-            wb.set_state(1, 2, &key, &val);
+            wb.set_state(1, 2, 1, &key, &val);
             engine.write(wb).unwrap();
         }
         for i in 1..=50 {
             let mut wb = WriteBatch::new();
-            wb.append_raft_log(1, 2, &make_log_data(i, 128));
+            wb.append_raft_log(1, 2, 1, &make_log_data(i, 128));
             engine.write(wb).unwrap();
         }
 
         // Truncate all index.
         let mut wb = WriteBatch::new();
-        wb.truncate_raft_log(1, 2, TRUNCATE_ALL_INDEX);
+        wb.truncate_raft_log(1, 2, 1, TRUNCATE_ALL_INDEX);
         engine.write(wb).unwrap();
 
         // Write more batch to trigger WAL compaction.
         {
             let mut wb = WriteBatch::new();
             let (key, val) = make_region_state(11, 43);
-            wb.set_state(2, 3, &key, &val);
+            wb.set_state(2, 3, 0, &key, &val);
             engine.write(wb).unwrap();
         }
         for i in 1..=10 {
             let mut wb = WriteBatch::new();
-            wb.append_raft_log(2, 3, &make_log_data(i, wal_size));
+            wb.append_raft_log(2, 3, 0, &make_log_data(i, wal_size));
             engine.write(wb).unwrap();
         }
 

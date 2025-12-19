@@ -20,14 +20,12 @@ use std::{
 
 use api_version::ApiV1Ttl;
 use causal_ts::Config as CausalTsConfig;
-use encryption_export::DataKeyManager;
 use engine_rocks::{
     config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
-    get_env,
     properties::MvccPropertiesCollectorFactory,
     raw::{
         BlockBasedOptions, Cache, ChecksumType, CompactionPriority, DBCompactionStyle,
-        DBCompressionType, DBRateLimiterMode, DBRecoveryMode, Env, LRUCacheOptions,
+        DBCompressionType, DBRateLimiterMode, DBRecoveryMode, LRUCacheOptions,
         PrepopulateBlockCache,
     },
     util::{FixedPrefixSliceTransform, FixedSuffixSliceTransform, NoopSliceTransform},
@@ -40,19 +38,15 @@ use engine_traits::{
     CfOptions as _, CfOptionsExt, DbOptions as _, DbOptionsExt, TabletAccessor,
     TabletErrorCollector, TitanCfOptions as _, CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE,
 };
-use file_system::IoRateLimiter;
 use keys::region_raft_prefix_len;
 use kvengine::{dfs::DFSConfig, KvEngineConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
-use raft_log_engine::{
-    RaftEngineConfig as RawRaftEngineConfig, ReadableSize as RaftEngineReadableSize,
-};
 use raftstore::{
     coprocessor::{Config as CopConfig, RegionInfoAccessor},
-    store::{CompactionGuardGeneratorFactory, Config as RaftstoreConfig, SplitConfig},
+    store::{Config as RaftstoreConfig, SplitConfig},
 };
 use resource_control::Config as ResourceControlConfig;
 use resource_metering::Config as ResourceMeteringConfig;
@@ -74,10 +68,8 @@ use tikv_util::{
 use crate::{
     import::Config as ImportConfig,
     server::{
-        gc_worker::{GcConfig, RawCompactionFilterFactory, WriteCompactionFilterFactory},
-        lock_manager::Config as PessimisticTxnConfig,
-        ttl::TtlCompactionFilterFactory,
-        Config as ServerConfig, CONFIG_ROCKSDB_GAUGE,
+        gc_worker::GcConfig, lock_manager::Config as PessimisticTxnConfig, Config as ServerConfig,
+        CONFIG_ROCKSDB_GAUGE,
     },
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
 };
@@ -95,7 +87,6 @@ pub const MIN_BLOCK_CACHE_SHARD_SIZE: usize = 128 * MIB as usize;
 
 /// Maximum of 15% of system memory can be used by Raft Engine. Normally its
 /// memory usage is much smaller than that.
-const RAFT_ENGINE_MEMORY_LIMIT_RATE: f64 = 0.15;
 
 const LOCKCF_MIN_MEM: usize = 256 * MIB as usize;
 const LOCKCF_MAX_MEM: usize = GIB as usize;
@@ -581,20 +572,6 @@ macro_rules! build_cf_opt {
         if $opt.enable_doubly_skiplist {
             cf_opts.set_doubly_skiplist();
         }
-        if $opt.enable_compaction_guard {
-            if let Some(provider) = $region_info_provider {
-                let factory = CompactionGuardGeneratorFactory::new(
-                    $cf_name,
-                    provider.clone(),
-                    $opt.compaction_guard_min_output_file_size.0,
-                )
-                .unwrap();
-                cf_opts.set_sst_partitioner_factory(factory);
-                cf_opts.set_target_file_size_base($opt.compaction_guard_max_output_file_size.0);
-            } else {
-                warn!("compaction guard is disabled due to region info provider not available")
-            }
-        }
         cf_opts
     }};
 }
@@ -666,10 +643,10 @@ impl DefaultCfConfig {
     pub fn build_opt(
         &self,
         cache: &Option<Cache>,
-        region_info_accessor: Option<&RegionInfoAccessor>,
+        _region_info_accessor: Option<&RegionInfoAccessor>,
         api_version: ApiVersion,
     ) -> RocksCfOptions {
-        let mut cf_opts = build_cf_opt!(self, CF_DEFAULT, cache, region_info_accessor);
+        let mut cf_opts = build_cf_opt!(self, CF_DEFAULT, cache, _region_info_accessor);
         let f = RangePropertiesCollectorFactory {
             prop_size_index_distance: self.prop_size_index_distance,
             prop_keys_index_distance: self.prop_keys_index_distance,
@@ -688,21 +665,8 @@ impl DefaultCfConfig {
                     "tikv.ttl-properties-collector",
                     TtlPropertiesCollectorFactory::<ApiV1Ttl>::default(),
                 );
-                cf_opts
-                    .set_compaction_filter_factory(
-                        "ttl_compaction_filter_factory",
-                        TtlCompactionFilterFactory::<ApiV1Ttl>::default(),
-                    )
-                    .unwrap();
             }
-            ApiVersion::V2 => {
-                cf_opts
-                    .set_compaction_filter_factory(
-                        "apiv2_gc_compaction_filter_factory",
-                        RawCompactionFilterFactory,
-                    )
-                    .unwrap();
-            }
+            ApiVersion::V2 => {}
         }
         cf_opts.set_titan_cf_options(&self.titan.build_opts());
         cf_opts
@@ -782,9 +746,9 @@ impl WriteCfConfig {
     pub fn build_opt(
         &self,
         cache: &Option<Cache>,
-        region_info_accessor: Option<&RegionInfoAccessor>,
+        _region_info_accessor: Option<&RegionInfoAccessor>,
     ) -> RocksCfOptions {
-        let mut cf_opts = build_cf_opt!(self, CF_WRITE, cache, region_info_accessor);
+        let mut cf_opts = build_cf_opt!(self, CF_WRITE, cache, _region_info_accessor);
         // Prefix extractor(trim the timestamp at tail) for write cf.
         cf_opts
             .set_prefix_extractor(
@@ -804,12 +768,6 @@ impl WriteCfConfig {
             prop_keys_index_distance: self.prop_keys_index_distance,
         };
         cf_opts.add_table_properties_collector_factory("tikv.range-properties-collector", f);
-        cf_opts
-            .set_compaction_filter_factory(
-                "write_compaction_filter_factory",
-                WriteCompactionFilterFactory,
-            )
-            .unwrap();
         cf_opts.set_titan_cf_options(&self.titan.build_opts());
         cf_opts
     }
@@ -878,8 +836,8 @@ impl Default for LockCfConfig {
 
 impl LockCfConfig {
     pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        let no_region_info_accessor: Option<&RegionInfoAccessor> = None;
-        let mut cf_opts = build_cf_opt!(self, CF_LOCK, cache, no_region_info_accessor);
+        let _no_region_info_accessor: Option<&RegionInfoAccessor> = None;
+        let mut cf_opts = build_cf_opt!(self, CF_LOCK, cache, _no_region_info_accessor);
         cf_opts
             .set_prefix_extractor("NoopSliceTransform", NoopSliceTransform)
             .unwrap();
@@ -954,8 +912,8 @@ impl Default for RaftCfConfig {
 
 impl RaftCfConfig {
     pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        let no_region_info_accessor: Option<&RegionInfoAccessor> = None;
-        let mut cf_opts = build_cf_opt!(self, CF_RAFT, cache, no_region_info_accessor);
+        let _no_region_info_accessor: Option<&RegionInfoAccessor> = None;
+        let mut cf_opts = build_cf_opt!(self, CF_RAFT, cache, _no_region_info_accessor);
         cf_opts
             .set_prefix_extractor("NoopSliceTransform", NoopSliceTransform)
             .unwrap();
@@ -1330,8 +1288,8 @@ impl Default for RaftDefaultCfConfig {
 
 impl RaftDefaultCfConfig {
     pub fn build_opt(&self, cache: &Option<Cache>) -> RocksCfOptions {
-        let no_region_info_accessor: Option<&RegionInfoAccessor> = None;
-        let mut cf_opts = build_cf_opt!(self, CF_DEFAULT, cache, no_region_info_accessor);
+        let _no_region_info_accessor: Option<&RegionInfoAccessor> = None;
+        let mut cf_opts = build_cf_opt!(self, CF_DEFAULT, cache, _no_region_info_accessor);
         let f = FixedPrefixSliceTransform::new(region_raft_prefix_len());
         cf_opts
             .set_memtable_insert_hint_prefix_extractor("RaftPrefixSliceTransform", f)
@@ -1501,43 +1459,6 @@ impl RaftDbConfig {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
-#[serde(default, rename_all = "kebab-case")]
-pub struct RaftEngineConfig {
-    pub enable: bool,
-    #[serde(flatten)]
-    config: RawRaftEngineConfig,
-}
-
-impl Default for RaftEngineConfig {
-    fn default() -> Self {
-        Self {
-            enable: true,
-            config: RawRaftEngineConfig::default(),
-        }
-    }
-}
-
-impl RaftEngineConfig {
-    fn validate(&mut self) -> Result<(), Box<dyn Error>> {
-        self.config.sanitize().map_err(Box::new)?;
-        if self.config.memory_limit.is_none() {
-            let total_mem = SysQuota::memory_limit_in_bytes() as f64;
-            let memory_limit = total_mem * RAFT_ENGINE_MEMORY_LIMIT_RATE;
-            self.config.memory_limit = Some(RaftEngineReadableSize(memory_limit as u64));
-        }
-        Ok(())
-    }
-
-    pub fn config(&self) -> RawRaftEngineConfig {
-        self.config.clone()
-    }
-
-    pub fn mut_config(&mut self) -> &mut RawRaftEngineConfig {
-        &mut self.config
     }
 }
 
@@ -3006,9 +2927,6 @@ pub struct TikvConfig {
     pub raftdb: RaftDbConfig,
 
     #[online_config(skip)]
-    pub raft_engine: RaftEngineConfig,
-
-    #[online_config(skip)]
     pub rfengine: RfEngineConfig,
 
     #[online_config(skip)]
@@ -3089,7 +3007,6 @@ impl Default for TikvConfig {
             pd: PdConfig::default(),
             rocksdb: DbConfig::default(),
             raftdb: RaftDbConfig::default(),
-            raft_engine: RaftEngineConfig::default(),
             rfengine: RfEngineConfig::default(),
             kvengine: KvEngineConfig::default(),
             storage: StorageConfig::default(),
@@ -3121,15 +3038,6 @@ impl TikvConfig {
         }
     }
 
-    pub fn infer_raft_engine_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
-        if self.raft_engine.config.dir.is_empty() {
-            let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
-            config::canonicalize_sub_path(data_dir, "raft-engine")
-        } else {
-            config::canonicalize_path(&self.raft_engine.config.dir)
-        }
-    }
-
     pub fn infer_kv_engine_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
         let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
         config::canonicalize_sub_path(data_dir, DEFAULT_ROCKSDB_SUB_DIR)
@@ -3149,11 +3057,6 @@ impl TikvConfig {
         }
 
         self.raft_store.raftdb_path = self.infer_raft_db_path(None)?;
-        self.raft_engine.config.dir = self.infer_raft_engine_path(None)?;
-
-        if self.raft_engine.config.dir == self.raft_store.raftdb_path {
-            return Err("raft_engine.config.dir can't be same as raft_store.raftdb_path".into());
-        }
 
         self.rfengine.wal_sync_dir = self
             .rfengine
@@ -3239,7 +3142,6 @@ impl TikvConfig {
 
         self.rocksdb.validate()?;
         self.raftdb.validate()?;
-        self.raft_engine.validate()?;
         self.rfengine.validate(&self.raft_store.raftdb_path)?;
         self.server.validate()?;
         self.pd.validate()?;
@@ -3579,9 +3481,6 @@ impl TikvConfig {
         let last_raftdb_dir = last_cfg
             .infer_raft_db_path(None)
             .map_err(|e| e.to_string())?;
-        let last_raft_engine_dir = last_cfg
-            .infer_raft_engine_path(None)
-            .map_err(|e| e.to_string())?;
 
         // FIXME: We cannot reliably determine the actual value of
         // `last_cfg.raft_engine.enable`, because some old versions don't have
@@ -3600,13 +3499,6 @@ impl TikvConfig {
                 "raft db wal dir have been changed, former is '{}', \
                 current is '{}', please check if it is expected.",
                 last_cfg.raftdb.wal_dir, self.raftdb.wal_dir
-            ));
-        }
-        if last_raft_engine_dir != self.raft_engine.config.dir {
-            return Err(format!(
-                "raft engine dir have been changed, former is '{}', \
-                 current is '{}', please check if it is expected.",
-                last_raft_engine_dir, self.raft_engine.config.dir
             ));
         }
 
@@ -3683,24 +3575,6 @@ impl TikvConfig {
         let total = SysQuota::memory_limit_in_bytes();
         // Reserve some space for page cache. The
         ReadableSize((total as f64 * MEMORY_USAGE_LIMIT_RATE) as u64)
-    }
-
-    pub fn build_shared_rocks_env(
-        &self,
-        key_manager: Option<Arc<DataKeyManager>>,
-        limiter: Option<Arc<IoRateLimiter>>,
-    ) -> Result<Arc<Env>, String> {
-        let env = get_env(key_manager, limiter)?;
-        if !self.raft_engine.enable {
-            // RocksDB makes sure there are at least `max_background_flushes`
-            // high-priority workers in env. That is not enough when multiple
-            // RocksDB instances share the same env. We manually configure the
-            // worker count in this case.
-            env.set_high_priority_background_threads(
-                self.raftdb.max_background_flushes + self.rocksdb.max_background_flushes,
-            );
-        }
-        Ok(env)
     }
 }
 
@@ -4199,7 +4073,6 @@ mod tests {
     use futures::executor::block_on;
     use grpcio::ResourceQuota;
     use itertools::Itertools;
-    use raftstore::coprocessor::region_info_accessor::MockRegionInfoProvider;
     use slog::Level;
     use tempfile::Builder;
     use tikv_kv::RocksEngine as RocksDBEngine;
@@ -4208,12 +4081,11 @@ mod tests {
         logger::get_log_level,
         quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
-        worker::{dummy_scheduler, ReceiverWrapper},
     };
 
     use super::*;
     use crate::{
-        server::{config::ServerConfigManager, ttl::TtlCheckerTask},
+        server::config::ServerConfigManager,
         storage::{
             config_manager::StorageConfigManger,
             lock_manager::MockLockManager,
@@ -4264,25 +4136,9 @@ mod tests {
         tikv_cfg.validate().unwrap();
         tikv_cfg.check_critical_cfg_with(&last_cfg).unwrap();
 
-        // Enable Raft Engine.
-        let mut tikv_cfg = TikvConfig::default();
-        let mut last_cfg = TikvConfig::default();
-        tikv_cfg.raft_engine.enable = true;
-        last_cfg.raft_engine.enable = true;
-
-        tikv_cfg.raft_engine.mut_config().dir = "/raft/wal_dir".to_owned();
-        tikv_cfg.validate().unwrap();
-        tikv_cfg.check_critical_cfg_with(&last_cfg).unwrap_err();
-
-        last_cfg.raft_engine.mut_config().dir = "/raft/wal_dir".to_owned();
-        tikv_cfg.validate().unwrap();
-        tikv_cfg.check_critical_cfg_with(&last_cfg).unwrap();
-
         // Disable Raft Engine and uses RocksDB.
         let mut tikv_cfg = TikvConfig::default();
         let mut last_cfg = TikvConfig::default();
-        tikv_cfg.raft_engine.enable = false;
-        last_cfg.raft_engine.enable = false;
 
         tikv_cfg.raftdb.wal_dir = "/raft/wal_dir".to_owned();
         tikv_cfg.validate().unwrap();
@@ -4608,7 +4464,6 @@ mod tests {
     ) -> (
         Storage<RocksDBEngine, MockLockManager, F>,
         ConfigController,
-        ReceiverWrapper<TtlCheckerTask>,
         Arc<FlowController>,
     ) {
         assert_eq!(F::TAG, cfg.storage.api_version());
@@ -4646,18 +4501,16 @@ mod tests {
                 shared,
             )),
         );
-        let (scheduler, receiver) = dummy_scheduler();
         cfg_controller.register(
             Module::Storage,
             Box::new(StorageConfigManger::new(
                 Arc::new(DummyFactory::new(Some(engine), "".to_string())),
                 shared,
-                scheduler,
                 flow_controller.clone(),
                 storage.get_scheduler(),
             )),
         );
-        (storage, cfg_controller, receiver, flow_controller)
+        (storage, cfg_controller, flow_controller)
     }
 
     #[test]
@@ -4665,7 +4518,7 @@ mod tests {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.storage.flow_control.l0_files_threshold = 50;
         cfg.validate().unwrap();
-        let (storage, cfg_controller, _, flow_controller) = new_engines::<ApiV1>(cfg);
+        let (storage, cfg_controller, flow_controller) = new_engines::<ApiV1>(cfg);
         let db = storage.get_engine().get_rocksdb();
         assert_eq!(
             db.get_options_cf(CF_DEFAULT)
@@ -4944,23 +4797,6 @@ mod tests {
     }
 
     #[test]
-    fn test_change_ttl_check_poll_interval() {
-        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        cfg.storage.block_cache.shared = true;
-        cfg.validate().unwrap();
-        let (_, cfg_controller, mut rx, _) = new_engines::<ApiV1>(cfg);
-
-        // Can not update shared block cache through rocksdb module
-        cfg_controller
-            .update_config("storage.ttl_check_poll_interval", "10s")
-            .unwrap();
-        match rx.recv() {
-            None => unreachable!(),
-            Some(TtlCheckerTask::UpdatePollInterval(d)) => assert_eq!(d, Duration::from_secs(10)),
-        }
-    }
-
-    #[test]
     fn test_change_quota_config() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.quota.foreground_cpu_time = 1000;
@@ -5078,12 +4914,10 @@ mod tests {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
-        let (scheduler, _receiver) = dummy_scheduler();
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
-                scheduler,
                 version_tracker.clone(),
                 ResourceQuota::new(None),
             )),
@@ -5183,68 +5017,6 @@ mod tests {
                 "security.encryption.master-keys".to_owned(),
             ],
         );
-    }
-
-    #[test]
-    fn test_raft_engine_dir() {
-        let content = r#"
-            [raft-engine]
-            enable = true
-        "#;
-        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(
-            cfg.raft_engine.config.dir,
-            config::canonicalize_sub_path(&cfg.storage.data_dir, "raft-engine").unwrap()
-        );
-    }
-
-    #[test]
-    fn test_compaction_guard() {
-        // Test comopaction guard disabled.
-        {
-            let config = DefaultCfConfig {
-                target_file_size_base: ReadableSize::mb(16),
-                enable_compaction_guard: false,
-                ..Default::default()
-            };
-            let provider = Some(MockRegionInfoProvider::new(vec![]));
-            let cf_opts = build_cf_opt!(config, CF_DEFAULT, None /* cache */, provider);
-            assert_eq!(
-                config.target_file_size_base.0,
-                cf_opts.get_target_file_size_base()
-            );
-        }
-        // Test compaction guard enabled but region info provider is missing.
-        {
-            let config = DefaultCfConfig {
-                target_file_size_base: ReadableSize::mb(16),
-                enable_compaction_guard: true,
-                ..Default::default()
-            };
-            let provider: Option<MockRegionInfoProvider> = None;
-            let cf_opts = build_cf_opt!(config, CF_DEFAULT, None /* cache */, provider);
-            assert_eq!(
-                config.target_file_size_base.0,
-                cf_opts.get_target_file_size_base()
-            );
-        }
-        // Test compaction guard enabled.
-        {
-            let config = DefaultCfConfig {
-                target_file_size_base: ReadableSize::mb(16),
-                enable_compaction_guard: true,
-                compaction_guard_min_output_file_size: ReadableSize::mb(4),
-                compaction_guard_max_output_file_size: ReadableSize::mb(64),
-                ..Default::default()
-            };
-            let provider = Some(MockRegionInfoProvider::new(vec![]));
-            let cf_opts = build_cf_opt!(config, CF_DEFAULT, None /* cache */, provider);
-            assert_eq!(
-                config.compaction_guard_max_output_file_size.0,
-                cf_opts.get_target_file_size_base()
-            );
-        }
     }
 
     #[test]
@@ -5541,7 +5313,6 @@ mod tests {
         cfg.pd.retry_max_count = default_cfg.pd.retry_max_count; // Both -1 and isize::MAX are the same.
         cfg.storage.block_cache.capacity = None; // Either `None` and a value is computed or `Some(_)` fixed value.
         cfg.memory_usage_limit = None;
-        cfg.raft_engine.mut_config().memory_limit = None;
         cfg.rocksdb.defaultcf.level0_slowdown_writes_trigger = None;
         cfg.rocksdb.defaultcf.level0_stop_writes_trigger = None;
         cfg.rocksdb.defaultcf.soft_pending_compaction_bytes_limit = None;
