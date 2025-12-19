@@ -126,7 +126,7 @@ impl IaFile {
 
         match tiny_meta.try_get_sst_segment_offsets() {
             Some(offsets) => {
-                f.segment_offsets = offsets.clone();
+                f.segment_offsets = offsets.to_vec();
             }
             None => {
                 f.generate_segment_offsets_for_sst(&footer)?;
