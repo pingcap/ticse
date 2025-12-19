@@ -221,6 +221,11 @@ impl FtsLevels {
         self.tracked_indexes.iter()
     }
 
+    /// Reference to tracked indexes.
+    pub fn tracked_indexes_ref(&self) -> &HashMap<i64, HashSet<i64>> {
+        &self.tracked_indexes
+    }
+
     /// Check if incremental indexing is needed.
     pub fn needs_delta_indexing(&self, max_columnar_l0_version: SnapVersion) -> bool {
         !self.tracked_indexes.is_empty()
