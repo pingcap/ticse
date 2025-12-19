@@ -8,9 +8,9 @@ use clara_fts::{BruteScoredSearcher, Query};
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use super::{build_stringify_fn, StringifyFn};
 use crate::table::{
     columnar::{Block, ColumnarFilterReader},
+    fts::util::{build_stringify_fn, StringifyFn},
     schema_file::{Schema, SchemaBuf},
     Error, Result,
 };
@@ -118,13 +118,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         let string_fn = build_stringify_fn(&inner.get_schema().columns[TEXT_COLUMN_IDX])?;
         let brute_searcher =
             BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
-        let top_k = if query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
-            && query.info().get_top_k() > 0
-        {
-            Some(query.info().get_top_k())
-        } else {
-            None
-        };
+        let top_k = super::effective_top_k(query).map(|k| k as u32);
         Ok(Self {
             inner,
             top_k,
@@ -739,6 +733,39 @@ mod tests {
             });
         });
         assert!(output.eq(&expected));
+    }
+
+    #[tokio::test]
+    async fn zero_top_k_means_unlimited() {
+        let schema = build_schema();
+        let block = new_block::<IntPk>(&schema, |row| {
+            row(1, 20, false, |datum| {
+                datum("rust alpha");
+                datum(0.3);
+            });
+            row(2, 20, false, |datum| {
+                datum("rust beta");
+                datum(0.9);
+            });
+            row(3, 20, false, |datum| {
+                datum("rust gamma");
+                datum(0.8);
+            });
+        });
+        let mut reader = FtsBruteForceCondReader::new(
+            MockColumnarFilterReader::new(schema.clone(), block),
+            &make_scored_query(&PlainFtsQueryInfo {
+                query: "rust".into(),
+                column_id: TEXT_COL_ID,
+                index_id: 1,
+                top_k: 0,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        let output = reader.read_all().await;
+        assert_eq!(output.length(), 3);
     }
 
     #[tokio::test]

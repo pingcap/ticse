@@ -48,8 +48,8 @@ use crate::{
             ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         fts::{
-            validate_schema, FtsBruteForceCondReader, FtsBruteForceReader,
-            FtsDropScoreNullableReader, FtsIndexColumnarReader, FtsJoinReader,
+            validate_schema, FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
+            FtsDropScoreNullableReader, FtsJoinReader,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
@@ -139,6 +139,14 @@ impl SnapAccess {
     pub fn new(shard: &Shard) -> Self {
         let core = Arc::new(SnapAccessCore::new(shard));
         Self { core }
+    }
+
+    /// Test-only constructor that injects an [`FtsDeltaCache`] into the snapshot.
+    #[cfg(test)]
+    pub fn new_with_fts_delta_cache(shard: &Shard, fts_delta_cache: FtsDeltaCache) -> Self {
+        let mut core = SnapAccessCore::new(shard);
+        core.fts_delta_cache = fts_delta_cache;
+        Self { core: Arc::new(core) }
     }
 
     pub async fn from_change_set(
@@ -358,6 +366,7 @@ pub struct SnapAccessCore {
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
+    fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
 }
@@ -380,6 +389,7 @@ impl SnapAccessCore {
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -393,7 +403,9 @@ impl SnapAccessCore {
         write_cf_only: bool,
     ) -> Result<Self> {
         let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
-        Ok(Self::new(&shard))
+        let mut ret = Self::new(&shard);
+        ret.fts_delta_cache = ctx.fts_delta_cache.clone();
+        Ok(ret)
     }
 
     #[maybe_async::both]
@@ -1778,39 +1790,22 @@ impl SnapAccessCore {
         //
         // (NullableText, NullableScore)
         let read_row_schema = FtsBruteForceCondReader::build_inner_schema(&output_schema, &query);
-        // Readers for unindexed data (memtable, unconverted L0s, and untracked columnar
-        // L0s).
-        let mut readers = self.collect_column_row_readers(&read_row_schema);
-        for col_file in &self.data.col_levels.levels[0].files {
-            if !col_file.has_table(read_row_schema.table_id) {
-                continue;
-            }
-            let snap_version = col_file.get_snap_version().unwrap_or_default();
-            if self
-                .data
-                .fts_levels
-                .is_columnar_l0_tracked(col_file.id(), snap_version)
-            {
-                continue;
-            }
-            readers.push(Box::new(ColumnarTableReader::new(
-                col_file,
-                read_row_schema.clone(),
-                None,
-                self.encryption_key.clone(),
-            )));
-        }
-        // Reader for indexed hits.
-        let index_reader = FtsIndexColumnarReader::new(
-            read_row_schema.clone(),
-            query.clone(),
+        let readers = crate::table::fts::build_fts_delta_readers(
+            &self.fts_delta_cache,
+            &self.tag,
             table_id,
+            &query,
+            read_row_schema.clone(),
             read_ts,
             Arc::clone(&self.data.fts_levels),
+            &self.data.mem_tbls,
+            &self.data.col_levels.unconverted_l0s,
+            &self.data.col_levels.levels[0].files,
+            self.data.blob_tbl_map.clone(),
+            self.encryption_key.clone(),
             start_handle,
             end_handle,
         )?;
-        readers.push(Box::new(index_reader));
 
         // Merge + MVCC filtering.
         let merged = ColumnarMergeReader::new(read_row_schema.clone(), readers);
@@ -2885,7 +2880,7 @@ mod tests {
             self,
             columnar::ColumnarMetaCache,
             file::InMemFile,
-            fts::FtsCache,
+            fts::{FtsCache, FtsDeltaCache},
             memtable::CfTable,
             sstable::{test_util::build_test_table_with_kvs, BlockCache},
             InnerKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT,
@@ -3117,6 +3112,7 @@ mod tests {
                 vector_index_cache: None,
                 columnar_file_cache: None,
                 fts_cache: FtsCache::disabled(),
+                fts_delta_cache: FtsDeltaCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,
