@@ -137,7 +137,7 @@ impl IaFile {
         Ok(f)
     }
 
-    fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<Vec<u64>> {
+    fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<()> {
         let segment_size = self.mgr.segment_size();
         let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
 
@@ -167,7 +167,8 @@ impl IaFile {
             builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
         }
 
-        Ok(builder.finish())
+        self.segment_offsets = builder.finish();
+        Ok(())
     }
 
     fn open_for_columnar(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
