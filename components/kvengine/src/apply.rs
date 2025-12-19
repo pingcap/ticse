@@ -17,12 +17,12 @@ use crate::{
     context::PrepareType,
     dfs::FileType,
     meta::is_move_down,
+    metrics::META_PACK_ACTION_COUNTER_VEC,
     table::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
         schema_file::SchemaFile,
-        sstable,
         sstable::{BlockCache, L0Table, OpenSsTableCtx, SsTable},
         tiny_meta::{MetaPackScheduler, TinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
@@ -129,9 +129,8 @@ impl ChangeSet {
                     let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
 
                     try_pack_sstable_meta(
+                        &ln_table,
                         meta_pack_scheduler,
-                        id,
-                        ln_table.footer(),
                         ctx.props_data_from_file.as_deref(),
                     );
                     self.ln_tables.insert(id, ln_table);
@@ -1288,22 +1287,39 @@ impl EngineCore {
 }
 
 fn try_pack_sstable_meta(
+    sstable: &SsTable,
     meta_pack_scheduler: Option<&MetaPackScheduler>,
-    file_id: u64,
-    footer: sstable::Footer,
     props_data: Option<&[u8]>,
 ) {
     let Some((meta_pack_scheduler, props_data)) = meta_pack_scheduler.zip(props_data) else {
         return;
     };
 
+    let segment_offsets = sstable
+        .try_get_ia_file()
+        .map(|f| {
+            META_PACK_ACTION_COUNTER_VEC.pack_ia_file.inc();
+            f.segment_offsets.clone()
+        })
+        .or_else(|| {
+            sstable.try_get_auto_ia_file().map(|f| {
+                META_PACK_ACTION_COUNTER_VEC.pack_auto_ia_file.inc();
+                f.ia_file.segment_offsets.clone()
+            })
+        })
+        .unwrap_or_else(|| {
+            META_PACK_ACTION_COUNTER_VEC.pack_file.inc();
+            vec![]
+        });
+
     let mut buf = Vec::with_capacity(props_data.len() + SsTable::footer_size());
     buf.put_slice(props_data);
-    footer.marshal(&mut buf);
+    sstable.footer().marshal(&mut buf);
+
     let tiny_meta = TinyMeta {
-        file_id,
-        _reserved: 0,
-        data: buf.into(),
+        file_id: sstable.id(),
+        footer_and_properties: buf.into(),
+        segment_offsets,
     };
     meta_pack_scheduler.try_pack(tiny_meta);
 }

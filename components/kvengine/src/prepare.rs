@@ -34,7 +34,7 @@ use crate::{
         ia_file::{table_meta_file_local_path, IaFile},
     },
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
-    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC_STATIC},
+    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC},
     table::{
         file::{FdCache, File, InMemFile, LocalFile},
         get_local_dir,
@@ -322,7 +322,7 @@ impl EngineCore {
                 .and_then(|reader| reader.get(id))
                 .map(|tm| tm.try_convert_to(fm.file_type))
                 .map(|typed_tm| {
-                    PREPARE_COUNTER_VEC_STATIC.tiny_meta_hit.inc();
+                    PREPARE_COUNTER_VEC.tiny_meta_hit.inc();
                     typed_tm
                 })
                 .unwrap_or_default();
@@ -332,14 +332,14 @@ impl EngineCore {
             let file: Option<Arc<dyn File>> = match &prepare_type {
                 FilePrepareType::Local => {
                     self.open_local_file(id, fm.file_type, None).ok().map(|f| {
-                        PREPARE_COUNTER_VEC_STATIC.local_files.inc();
+                        PREPARE_COUNTER_VEC.local_files.inc();
                         Arc::new(f) as _
                     })
                 }
                 FilePrepareType::Ia => self
                     .try_open_local_ia_file(tag, id, fm, use_direct_io, &tiny_meta)?
                     .map(|f| {
-                        PREPARE_COUNTER_VEC_STATIC.local_ia_files.inc();
+                        PREPARE_COUNTER_VEC.local_ia_files.inc();
                         Arc::new(f) as _
                     }),
                 FilePrepareType::AutoIa(spec) => {
@@ -353,7 +353,7 @@ impl EngineCore {
                     )?;
                     table_meta_file = table_meta_f;
                     ia_auto_f.map(|f| {
-                        PREPARE_COUNTER_VEC_STATIC.local_auto_ia_files.inc();
+                        PREPARE_COUNTER_VEC.local_auto_ia_files.inc();
                         Arc::new(f) as _
                     })
                 }
@@ -401,9 +401,7 @@ impl EngineCore {
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
         }
-        PREPARE_COUNTER_VEC_STATIC
-            .total_files
-            .inc_by(ids.len() as u64);
+        PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
         info!("{} load tables by ids", tag; "ids" => ids.len(),
             "takes" => ?start_time.saturating_elapsed(), "available_permits" => available_permits);
         Ok(())
@@ -477,19 +475,19 @@ impl EngineCore {
             PreparedFileResult::Local { local_data } => self
                 .save_and_open_table(id, &fm, local_data, permit, use_direct_io)
                 .map(|f| {
-                    PREPARE_COUNTER_VEC_STATIC.remote_files.inc();
+                    PREPARE_COUNTER_VEC.remote_files.inc();
                     Arc::new(f) as _
                 })?,
             PreparedFileResult::Ia { table_meta_data } => self
                 .save_and_open_ia_file(id, &fm, table_meta_data, Some(permit), use_direct_io)
                 .map(|f| {
-                    PREPARE_COUNTER_VEC_STATIC.remote_ia_files.inc();
+                    PREPARE_COUNTER_VEC.remote_ia_files.inc();
                     Arc::new(f) as _
                 })?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
                 .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io)
                 .map(|f| {
-                    PREPARE_COUNTER_VEC_STATIC.remote_auto_ia_files.inc();
+                    PREPARE_COUNTER_VEC.remote_auto_ia_files.inc();
                     Arc::new(f) as _
                 })?,
         };
@@ -786,7 +784,9 @@ impl EngineCore {
             };
         }
         if let Ok(table_meta_file) = table_meta_file {
-            if let Ok(ia_file) = IaFile::open(id, fm, Arc::new(table_meta_file), ia_mgr) {
+            if let Ok(ia_file) =
+                IaFile::open_with_tiny_meta(id, fm, Arc::new(table_meta_file), ia_mgr, tiny_meta)
+            {
                 return Ok(Some(ia_file));
             }
         }

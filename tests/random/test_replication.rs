@@ -182,7 +182,7 @@ fn test_random_replication() {
     rep_config.merged_engine.mem_table_size = cluster.get_mem_table_size();
     rep_config.merged_engine.raft_write_batch_size = ReadableSize::kb(256);
     rep_config.merged_engine.meta_pack = MetaPackConfig {
-        enable: true,
+        enabled: true,
         max_pending: 1000,
         try_compact_threshold: ReadableSize::kb(2),
         compact_ratio: 2.0,

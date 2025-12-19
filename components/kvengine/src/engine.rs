@@ -35,7 +35,9 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, LOAD_SHARDS_SECONDS, PREPARE_COUNTER_VEC_STATIC},
+    metrics::{
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM, LOAD_SHARDS_SECONDS_HISTOGRAM, PREPARE_COUNTER_VEC,
+    },
     table::{
         columnar::ColumnarMetaCache,
         file::FdCache,
@@ -314,13 +316,11 @@ impl Engine {
         let end_time = Instant::now_coarse();
         let load_parents_time = load_shards_time.saturating_duration_since(start_time);
         let total_time = end_time.saturating_duration_since(start_time);
-        PREPARE_COUNTER_VEC_STATIC
+        PREPARE_COUNTER_VEC
             .load_parent_shards
             .inc_by(parents.len() as u64);
-        PREPARE_COUNTER_VEC_STATIC
-            .load_shards
-            .inc_by(metas.len() as u64);
-        LOAD_SHARDS_SECONDS.set(total_time.as_secs() as f64);
+        PREPARE_COUNTER_VEC.load_shards.inc_by(metas.len() as u64);
+        LOAD_SHARDS_SECONDS_HISTOGRAM.observe(total_time.as_secs_f64());
         info!("load_shards: finished";
             "shards" => metas.len(),
             "parents" => parents.len(),

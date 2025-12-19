@@ -12,6 +12,7 @@ use crate::{
     table::{
         file::InMemFile,
         sstable::{BlockCache, SsTable},
+        tiny_meta::TypedTinyMeta,
     },
     tests::{new_table, new_test_engine_opt},
     util::test_util::KeyBuilder,
@@ -115,7 +116,7 @@ pub(crate) fn open_ia_file_from_sst(t: &SsTable, mgr: IaManager) -> IaFile {
         )
         .unwrap();
     let meta_file = InMemFile::new(t.id(), meta_data);
-    IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr).unwrap()
+    IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, &TypedTinyMeta::default()).unwrap()
 }
 
 pub(crate) fn convert_local_sst_to_ia(t: &SsTable, mgr: IaManager) -> SsTable {
