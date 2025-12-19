@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to work with code in this repository.
 
 ## Project Overview
 
@@ -44,13 +44,31 @@ If you want to learn more about `kvengine`, please refer to `../../doc/architect
 - **Iterator Architecture**: `ConcatIterator` and `MergeIterator` for efficient scanning
 - **MVCC with Raft**: Transaction consistency through Raft consensus coordination
 
-## Development Guidelines
+## Test Guidelines
+
+### Unit Tests
 
 IMPORTANT: When you want to run tests, you should always run tests like this to effectively only test for the changes you made, as there are too many tests if you do not specify a filter:
 
 ```bash
-cargo test --package kvengine --lib -- table::fts:: --nocapture
+cargo test --package kvengine --lib -- table::vector_index --nocapture
 ```
+
+### Integration Tests
+
+IMPORTANT: Most integration tests of this module are placed in `../../tests/cloud_engine`. You should only run relevant integration tests that are affected by your changes as well.
+
+For example, to run all integration tests whose names contain "vector_index":
+
+```bash
+cargo test --package tests --test cloud_engine --features testexport vector_index -- --nocapture
+```
+
+Notice the `--features testexport` flag is required to enable exporting some test-only APIs from kvengine.
+
+You should always run integration tests along with `tail` (for at least 100 lines), `grep` or redirecting test stdout to a file to see the detailed logs, because integration tests usually print a lot, which prevent you from seeing test failures.
+
+To debug integration test failures step by step, you could add debug logs with tags like `testdebug`, and then use `grep` to filter out relevant logs. Never read all logs, there are too many.
 
 ## Important Notes
 

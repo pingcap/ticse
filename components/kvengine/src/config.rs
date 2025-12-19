@@ -199,7 +199,7 @@ impl Default for Config {
             build_columnar: false,
             build_fts_index: true, // TODO: change to false before release.
             read_columnar: false,
-            gc_lock_extra_cf: false,
+            gc_lock_extra_cf: true,
         }
     }
 }

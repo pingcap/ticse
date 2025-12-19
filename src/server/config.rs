@@ -11,10 +11,9 @@ use regex::Regex;
 use tikv_util::{
     config::{self, ReadableDuration, ReadableSize, VersionTrack},
     sys::SysQuota,
-    worker::Scheduler,
 };
 
-use super::{snap::Task as SnapTask, Result};
+use super::Result;
 pub use crate::storage::config::Config as StorageConfig;
 
 pub const DEFAULT_CLUSTER_ID: u64 = 0;
@@ -162,6 +161,8 @@ pub struct Config {
     #[online_config(skip)]
     pub enable_request_batch: bool,
     #[online_config(skip)]
+    pub enable_index_lookup_pushdown: bool,
+    #[online_config(skip)]
     pub background_thread_count: usize,
     // If handle time is larger than the threshold, it will print slow log in end point.
     #[online_config(skip)]
@@ -272,6 +273,7 @@ impl Default for Config {
             heavy_load_threshold: 75,
             heavy_load_wait_duration: None,
             enable_request_batch: true,
+            enable_index_lookup_pushdown: false,
             reject_messages_on_memory_ratio: 0.2,
             background_thread_count,
             end_point_slow_log_threshold: ReadableDuration::secs(1),
@@ -423,7 +425,6 @@ impl Config {
 }
 
 pub struct ServerConfigManager {
-    tx: Scheduler<SnapTask>,
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
 }
@@ -433,12 +434,10 @@ unsafe impl Sync for ServerConfigManager {}
 
 impl ServerConfigManager {
     pub fn new(
-        tx: Scheduler<SnapTask>,
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
     ) -> ServerConfigManager {
         ServerConfigManager {
-            tx,
             config,
             grpc_mem_quota,
         }
@@ -457,9 +456,6 @@ impl ConfigManager for ServerConfigManager {
                 self.grpc_mem_quota
                     .clone()
                     .resize_memory(mem_quota.0 as usize);
-            }
-            if let Err(e) = self.tx.schedule(SnapTask::RefreshConfigEvent) {
-                error!("server configuration manager schedule refresh snapshot work task failed"; "err"=> ?e);
             }
         }
         info!("server configuration changed"; "change" => ?c);

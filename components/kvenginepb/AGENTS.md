@@ -1,5 +1,6 @@
 # AGENTS.md
 
+<<<<<<< HEAD
 `kvenginepb` sits inside the TiKV workspace (`../..`). Root files `Cargo.toml` and `build.rs` define the crate and wire up code generation; `src/*.proto` are the canonical schemas, while their generated `*.rs` siblings plus `lib.rs` expose the Rust API.
 
 ## Guidelines
@@ -69,6 +70,40 @@ layout.mut_meta().offset = 123;
 ```
 
 ## Core Structures
+=======
+This file provides guidance to work with code in this repository.
+
+## Project Overview
+
+`kvenginepb` is a protobuf definitions library that provides serialization formats for the `kvengine` distributed storage engine. It defines the protocol buffer schemas for changeset operations, FTS (Full-Text Search) structures, and storage metadata used throughout the TiKV Cloud Storage Engine.
+
+`kvenginepb` is a sub-component of the TiKV Rust project workspace. All TiKV source code is available at `../..`.
+
+## Architecture
+
+### Core Components
+
+**Protobuf Definitions:**
+
+- `changeset.proto` - Defines `ChangeSet` and related messages for tracking storage engine state changes
+- `fts.proto` - Defines Full-Text Search structures including `FullTextIndexDef`, packed file formats, and dedicated file structures
+
+**Generated Code:**
+
+IMPORTANT: These code are generated and very long. Prefer reading from protobuf definition files first.
+
+- `changeset.rs` - Generated Rust bindings for changeset protocol buffers
+- `fts.rs` - Generated Rust bindings for FTS protocol buffers
+- `lib.rs` - Main library interface with utility functions
+
+### Key Design Patterns
+
+- **Storage Operation Tracking**: `ChangeSet` messages capture all types of storage operations (flush, compaction, split, etc.)
+- **Multi-Format Storage Support**: Supports row storage, columnar storage, vector indexes, and full-text search
+- **Incremental Processing**: Includes snapshot versions and sequence numbers for incremental operations
+
+### Core Data Structures
+>>>>>>> cloud-engine
 
 **ChangeSet Operations:**
 
@@ -80,6 +115,7 @@ layout.mut_meta().offset = 123;
 - `ColumnarCompaction` - Columnar storage operations
 - `UpdateVectorIndex` - Vector index updates
 
+<<<<<<< HEAD
 ## Core Files
 
 - `src/changeset.proto` - Defines `ChangeSet` and related messages for tracking storage engine state changes
@@ -87,3 +123,25 @@ layout.mut_meta().offset = 123;
 - `src/lib.rs` - Library interface with utility functions
 - `build.rs` - Protobuf code generation build script
 - Generated files (`changeset.rs`, `fts.rs`) are created in `src/` during build
+=======
+**FTS Structures:**
+
+- `FullTextIndexDef` - Full-text index definitions with parser configuration
+- `PackedFileIndexBlock` - Efficient packed file storage format
+- `DedicatedFilePropertyBlock` - Dedicated file metadata and structure
+
+## File Organization
+
+- `src/changeset.proto` - Storage operation definitions
+- `src/fts.proto` - Full-text search structure definitions
+- `src/lib.rs` - Library interface with utility functions
+- `build.rs` - Protobuf code generation build script
+- Generated files (`changeset.rs`, `fts.rs`) are created in `src/` during build
+
+## Integration Points
+
+- **kvengine**: Primary consumer of changeset messages for state management
+- **clara_fts**: Uses FTS protobuf definitions for index file formats
+- **Storage Layer**: ChangeSet messages coordinate distributed storage operations
+- **Compaction Services**: Remote compaction uses changeset messages for coordination
+>>>>>>> cloud-engine

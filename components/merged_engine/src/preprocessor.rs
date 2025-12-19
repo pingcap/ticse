@@ -66,7 +66,12 @@ impl Preprocessor {
         let mut region_state = raft
             .load_region_state(shard_meta.id, shard_meta.ver)
             .unwrap_or_else(|| {
-                panic!("{} failed to load region state", shard_meta.tag());
+                let states = raft.get_peer_all_states(shard_meta.id, false);
+                panic!(
+                    "{} failed to load region state, states: {:?}",
+                    shard_meta.tag(),
+                    states
+                );
             });
         let merge_state = region_state
             .has_merge_state()
@@ -116,5 +121,9 @@ impl Preprocessor {
 
     pub(crate) fn mut_shard_meta(&mut self) -> Option<&mut ShardMeta> {
         self.shard_meta.as_mut()
+    }
+
+    pub(crate) fn pending_merge_state(&self) -> Option<&MergeState> {
+        self.pending_merge_state.as_ref()
     }
 }

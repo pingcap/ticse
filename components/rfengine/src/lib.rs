@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 #![feature(let_chains)]
+#![feature(extract_if)]
 #![cfg_attr(test, feature(test))]
 // Bytes as map key
 #![allow(clippy::mutable_key_type)]
@@ -84,8 +85,12 @@ pub enum Error {
     Backup(String),
     #[error("Async writer disabled")]
     AsyncWriterDisabled,
+    #[error("max batch size exceeded")]
+    MaxBatchSizeExceeded,
     #[error("Other error: {0}")]
     Other(String),
+    #[error("dfs error: {0}")]
+    Dfs(String),
 }
 
 impl From<std::io::Error> for Error {

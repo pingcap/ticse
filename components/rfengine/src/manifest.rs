@@ -28,6 +28,7 @@ const REWRITE_DIFF: u32 = 10;
 #[derive(Debug)]
 pub(crate) struct Manifest {
     pub(crate) epoch_id: u32,
+    pub(crate) delayed_epoches: u32,
     pub(crate) file_path: PathBuf,
     pub(crate) file: File,
     pub(crate) peers: HashMap<u64, PeerMetaFiles>,
@@ -57,9 +58,9 @@ impl DerefMut for PeerMetaFiles {
 }
 
 impl PeerMetaFiles {
-    fn new(region_id: u64) -> Self {
+    fn new(region_id: u64, keyspace_id: u32) -> Self {
         Self {
-            meta: PeerMeta::new(region_id),
+            meta: PeerMeta::new(region_id, keyspace_id),
             files: Default::default(),
         }
     }
@@ -97,6 +98,7 @@ impl Manifest {
             .open(&file_path)?;
         let mut manifest = Self {
             epoch_id: 0,
+            delayed_epoches: 0,
             engine_id,
             file_path,
             file,
@@ -157,14 +159,14 @@ impl Manifest {
     fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
         assert!(cs.epoch_id > self.epoch_id);
         self.epoch_id = cs.epoch_id;
+        self.delayed_epoches = cs.delayed_epoches;
         if self.first_epoch == 0 {
             self.first_epoch = cs.epoch_id;
         }
         for peer_meta_pb in cs.get_peers() {
-            let peer_meta = self
-                .peers
-                .entry(peer_meta_pb.peer_id)
-                .or_insert_with(|| PeerMetaFiles::new(peer_meta_pb.region_id));
+            let peer_meta = self.peers.entry(peer_meta_pb.peer_id).or_insert_with(|| {
+                PeerMetaFiles::new(peer_meta_pb.region_id, peer_meta_pb.keyspace_id)
+            });
             if peer_meta.truncated_idx < peer_meta_pb.truncated_index {
                 peer_meta.truncated_idx = peer_meta_pb.truncated_index;
             }
@@ -174,6 +176,12 @@ impl Manifest {
                 } else {
                     peer_meta.set_state(state_pb.get_key(), state_pb.get_value());
                 }
+            }
+            let pb_keyspace_id = peer_meta_pb.get_keyspace_id();
+            if pb_keyspace_id > 0 {
+                peer_meta.keyspace_id = pb_keyspace_id;
+            } else if peer_meta.keyspace_id == 0 {
+                peer_meta.keyspace_id = peer_meta.get_keyspace_id().unwrap_or_default();
             }
             for file in peer_meta_pb.get_files() {
                 peer_meta.files.push_back(file.into());
@@ -200,6 +208,7 @@ impl Manifest {
     pub(crate) fn to_change_set(&self, exclude_tombstone: bool) -> rfenginepb::ChangeSet {
         let mut cs = rfenginepb::ChangeSet::default();
         cs.epoch_id = self.epoch_id;
+        cs.delayed_epoches = self.delayed_epoches;
         for (&peer_id, peer_meta) in &self.peers {
             if exclude_tombstone && peer_meta.truncated_idx == TRUNCATE_ALL_INDEX {
                 continue;
@@ -208,6 +217,7 @@ impl Manifest {
             meta_pb.set_peer_id(peer_id);
             meta_pb.set_region_id(peer_meta.region_id);
             meta_pb.set_truncated_index(peer_meta.truncated_idx);
+            meta_pb.set_keyspace_id(peer_meta.keyspace_id);
             for (key, val) in &peer_meta.states {
                 let mut state = rfenginepb::PeerState::new();
                 state.set_key(key.to_vec());
@@ -265,13 +275,6 @@ impl Manifest {
 
     pub(crate) fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::SeqCst)
-    }
-
-    /// Check if we should do snapshot in `handle_rotate`.
-    ///
-    /// We only do snapshot every EPOCH_ROTATE_LEN(4) epochs.
-    pub(crate) fn should_snapshot(&self) -> bool {
-        self.epoch_id % EPOCH_SNAPSHOT_LEN == 0
     }
 
     /// The epoch of next snapshot.
