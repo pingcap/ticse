@@ -267,7 +267,17 @@ impl From<SstTinyMeta> for TinyMeta {
 }
 
 impl SstTinyMeta {
-    pub fn from_sstable(sstable: &SsTable, properties_data: &[u8]) -> Self {
+    pub fn from_sstable(
+        sstable: &SsTable,
+        footer: sstable::Footer,
+        properties_data: &[u8],
+    ) -> Self {
+        debug_assert_eq!(sstable.footer(), footer);
+
+        let mut buf = Vec::with_capacity(properties_data.len() + SsTable::footer_size());
+        buf.put_slice(properties_data);
+        footer.marshal(&mut buf);
+
         let segment_offsets = sstable
             .try_get_ia_file()
             .map(|f| f.segment_offsets.clone())
@@ -278,17 +288,13 @@ impl SstTinyMeta {
             })
             .unwrap_or_default();
 
-        let mut buf = Vec::with_capacity(properties_data.len() + SsTable::footer_size());
-        buf.put_slice(properties_data);
-        sstable.footer().marshal(&mut buf);
-
         Self {
             inner: TinyMeta {
                 file_id: sstable.id(),
                 footer_and_properties: buf.into(),
                 segment_offsets,
             },
-            footer: sstable.footer(),
+            footer,
         }
     }
 

@@ -11,7 +11,7 @@ use crate::{
     next, next_async,
     table::{
         file::InMemFile,
-        sstable::{BlockCache, OpenSsTableCtx, SsTable},
+        sstable::{BlockCache, NewSsTableCtx, SsTable},
         tiny_meta::SstTinyMeta,
     },
     tests::{new_table, new_test_engine_opt},
@@ -148,12 +148,14 @@ fn test_open_for_sst_with_tiny_meta_matches() {
     let ia_file = Arc::new(open_ia_file_from_sst(&t, mgr.clone()));
     let meta_file = ia_file.table_meta_file().clone();
 
-    let mut ctx = OpenSsTableCtx::default();
+    let mut ctx = NewSsTableCtx::default();
     let ia_table =
         SsTable::new_with_ctx(ia_file.clone(), BlockCache::None, None, &mut ctx).unwrap();
 
-    let props_data = ctx.props_data_from_file.expect("props data");
-    let sst_tiny_meta = SstTinyMeta::from_sstable(&ia_table, props_data.as_ref());
+    let (footer, props_data) = ctx
+        .footer_and_properties_data
+        .expect("footer and props data");
+    let sst_tiny_meta = SstTinyMeta::from_sstable(&ia_table, footer, props_data.as_ref());
     assert!(!sst_tiny_meta.segment_offsets.is_empty());
     let ia_with_tiny = IaFile::open_for_sst(t.id(), meta_file, mgr, Some(&sst_tiny_meta)).unwrap();
 

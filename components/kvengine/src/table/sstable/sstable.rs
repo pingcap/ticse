@@ -69,7 +69,7 @@ impl SsTable {
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let mut ctx = OpenSsTableCtx::default();
+        let mut ctx = NewSsTableCtx::default();
         Self::new_with_ctx(file, cache, encryption_key, &mut ctx)
     }
 
@@ -77,7 +77,7 @@ impl SsTable {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
-        ctx: &mut OpenSsTableCtx,
+        ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
         let size = file.size();
         let core = SsTableCore::new(file, 0, size, cache, encryption_key, ctx)?;
@@ -94,7 +94,7 @@ impl SsTable {
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let mut ctx = OpenSsTableCtx::default();
+        let mut ctx = NewSsTableCtx::default();
         let core = SsTableCore::new(file, start, end, cache, encryption_key, &mut ctx)?;
         Ok(Self {
             core: Arc::new(core),
@@ -310,18 +310,14 @@ impl SsTableCore {
         end_off: u64,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
-        ctx: &mut OpenSsTableCtx,
+        ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
         let size = end_off - start_off;
 
-        let (footer, props_data) = match ctx
-            .tiny_meta
-            .take() // NOTE: taken out.
-            .and_then(|x| x.get_footer_and_properties().ok())
-        {
+        let (footer, props_data) = match ctx.take_footer_and_properties() {
             Some(x) => x,
             None => {
-                let (footer, props_data) = Self::get_footer_and_properties_from_file(
+                let (footer, props_data) = Self::read_footer_and_properties_from_file(
                     file.as_ref(),
                     start_off,
                     end_off,
@@ -329,7 +325,7 @@ impl SsTableCore {
                 )?;
                 if end_off == file.size() {
                     // Handle normal SST (not L0) only by now.
-                    ctx.props_data_from_file = Some(props_data.clone());
+                    ctx.put_footer_and_properties(footer, props_data.clone());
                 }
                 (footer, props_data)
             }
@@ -399,7 +395,7 @@ impl SsTableCore {
         Ok(core)
     }
 
-    fn get_footer_and_properties_from_file(
+    fn read_footer_and_properties_from_file(
         file: &dyn File,
         start_off: u64,
         end_off: u64,
@@ -1192,11 +1188,24 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
 }
 
 #[derive(Default)]
-pub struct OpenSsTableCtx {
-    pub tiny_meta: Option<SstTinyMeta>,
+pub struct NewSsTableCtx {
+    // Input
+    pub(crate) tiny_meta: Option<SstTinyMeta>,
 
-    // Used for get properties data from `SsTable::new`.
-    pub props_data_from_file: Option<Bytes>,
+    // Output
+    pub(crate) footer_and_properties_data: Option<(Footer, Bytes)>,
+}
+
+impl NewSsTableCtx {
+    pub fn take_footer_and_properties(&mut self) -> Option<(Footer, Bytes)> {
+        self.tiny_meta
+            .take()
+            .and_then(|x| x.get_footer_and_properties().ok())
+    }
+
+    pub fn put_footer_and_properties(&mut self, footer: Footer, props_data: Bytes) {
+        self.footer_and_properties_data = Some((footer, props_data));
+    }
 }
 
 #[cfg(test)]

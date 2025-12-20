@@ -22,7 +22,7 @@ use crate::{
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
         schema_file::SchemaFile,
-        sstable::{BlockCache, L0Table, OpenSsTableCtx, SsTable},
+        sstable::{BlockCache, L0Table, NewSsTableCtx, SsTable},
         tiny_meta::{MetaPackScheduler, SstTinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
         BoundedDataSet, SnapVersion, TxnFile,
@@ -121,17 +121,13 @@ impl ChangeSet {
                     let l0_table = L0Table::new(file, cache, false, encryption_key)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
-                    let mut ctx = OpenSsTableCtx {
+                    let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
                         ..Default::default()
                     };
                     let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
 
-                    try_pack_sstable_meta(
-                        &ln_table,
-                        meta_pack_scheduler,
-                        ctx.props_data_from_file.as_deref(),
-                    );
+                    try_pack_sstable_meta(&ln_table, meta_pack_scheduler, ctx);
                     self.ln_tables.insert(id, ln_table);
                 }
             }
@@ -1288,13 +1284,15 @@ impl EngineCore {
 fn try_pack_sstable_meta(
     sstable: &SsTable,
     meta_pack_scheduler: Option<&MetaPackScheduler>,
-    props_data: Option<&[u8]>,
+    ctx: NewSsTableCtx,
 ) {
-    let Some((meta_pack_scheduler, props_data)) = meta_pack_scheduler.zip(props_data) else {
+    let Some((meta_pack_scheduler, (footer, props_data))) =
+        meta_pack_scheduler.zip(ctx.footer_and_properties_data)
+    else {
         return;
     };
 
-    let tiny_meta = SstTinyMeta::from_sstable(sstable, props_data);
+    let tiny_meta = SstTinyMeta::from_sstable(sstable, footer, &props_data);
     meta_pack_scheduler.try_pack(tiny_meta.into());
 }
 
