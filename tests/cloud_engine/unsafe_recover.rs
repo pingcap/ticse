@@ -73,8 +73,8 @@ fn test_unsafe_recover(#[case] encryption: bool) {
         thread::sleep(Duration::from_secs(1));
 
         request_unsafe_recover(&cluster, target_node_id, right_region.id);
-        // Stop one non-target node so quorum is lost while the target is down, preventing a
-        // competing leader from being elected with a stale log.
+        // Stop one non-target node so quorum is lost while the target is down,
+        // preventing a competing leader from being elected with a stale log.
         let current_leader_node_id = block_on(pd_client.get_region_leader_by_id(right_region.id))
             .ok()
             .flatten()
@@ -86,7 +86,10 @@ fn test_unsafe_recover(#[case] encryption: bool) {
             });
         let node_to_stop = match current_leader_node_id {
             Some(leader_node_id) if leader_node_id != target_node_id => Some(leader_node_id),
-            _ => nodes.iter().copied().find(|node_id| *node_id != target_node_id),
+            _ => nodes
+                .iter()
+                .copied()
+                .find(|node_id| *node_id != target_node_id),
         };
         if let Some(node_id) = node_to_stop {
             cluster.stop_node(node_id);
