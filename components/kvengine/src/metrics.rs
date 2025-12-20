@@ -216,9 +216,7 @@ make_static_metric! {
     }
 
     pub label_enum MetaPackActionMetric {
-        pack_file,
-        pack_ia_file,
-        pack_auto_ia_file,
+        pack,
         compact,
     }
 

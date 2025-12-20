@@ -192,19 +192,17 @@ impl TypedTinyMeta {
         }
     }
 
-    pub fn try_into_sst(self) -> Option<SstTinyMeta> {
+    pub fn into_sst(self) -> Option<SstTinyMeta> {
         match self {
             TypedTinyMeta::None => None,
             TypedTinyMeta::Sst(sst_meta) => Some(sst_meta),
         }
     }
 
-    pub fn try_get_sst_segment_offsets(&self) -> Option<&[u64]> {
+    pub fn as_sst(&self) -> Option<&SstTinyMeta> {
         match self {
             TypedTinyMeta::None => None,
-            TypedTinyMeta::Sst(sst_meta) => {
-                (!sst_meta.segment_offsets.is_empty()).then_some(&sst_meta.segment_offsets)
-            }
+            TypedTinyMeta::Sst(sst_meta) => Some(sst_meta),
         }
     }
 
@@ -262,7 +260,38 @@ impl TryFrom<TinyMeta> for SstTinyMeta {
     }
 }
 
+impl Into<TinyMeta> for SstTinyMeta {
+    fn into(self) -> TinyMeta {
+        self.inner
+    }
+}
+
 impl SstTinyMeta {
+    pub fn from_sstable(sstable: &SsTable, properties_data: &[u8]) -> Self {
+        let segment_offsets = sstable
+            .try_get_ia_file()
+            .map(|f| f.segment_offsets.clone())
+            .or_else(|| {
+                sstable
+                    .try_get_auto_ia_file()
+                    .map(|f| f.ia_file.segment_offsets.clone())
+            })
+            .unwrap_or_default();
+
+        let mut buf = Vec::with_capacity(properties_data.len() + SsTable::footer_size());
+        buf.put_slice(properties_data);
+        sstable.footer().marshal(&mut buf);
+
+        Self {
+            inner: TinyMeta {
+                file_id: sstable.id(),
+                footer_and_properties: buf.into(),
+                segment_offsets,
+            },
+            footer: sstable.footer(),
+        }
+    }
+
     fn try_read(&self, off: u64, length: usize) -> Option<Bytes> {
         let tiny_meta_off = self.footer.tiny_meta_offset() as u64;
         if off >= tiny_meta_off && off + length as u64 <= self.file_size() {
@@ -686,6 +715,7 @@ impl MetaPackWorker {
             self.written_bytes_after_try_compact += data.len() as u64;
             self.metas_count += 1;
             self.refresh_metrics();
+            META_PACK_ACTION_COUNTER_VEC.pack.inc();
         }
         Ok(())
     }
@@ -959,7 +989,8 @@ mod tests {
         let none_meta = TypedTinyMeta::None;
         assert!(none_meta.meta_size().is_none());
         assert!(none_meta.file_size().is_none());
-        assert!(none_meta.clone().try_into_sst().is_none());
+        assert!(none_meta.as_sst().is_none());
+        assert!(none_meta.clone().into_sst().is_none());
         assert!(none_meta.into_inner().is_none());
     }
 

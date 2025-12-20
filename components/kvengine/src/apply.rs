@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use bytes::{Buf, BufMut};
+use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
@@ -17,14 +17,13 @@ use crate::{
     context::PrepareType,
     dfs::FileType,
     meta::is_move_down,
-    metrics::META_PACK_ACTION_COUNTER_VEC,
     table::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, OpenSsTableCtx, SsTable},
-        tiny_meta::{MetaPackScheduler, TinyMeta, TypedTinyMeta},
+        tiny_meta::{MetaPackScheduler, SstTinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
         BoundedDataSet, SnapVersion, TxnFile,
     },
@@ -123,7 +122,7 @@ impl ChangeSet {
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
                     let mut ctx = OpenSsTableCtx {
-                        tiny_meta: tiny_meta.try_into_sst(),
+                        tiny_meta: tiny_meta.into_sst(),
                         ..Default::default()
                     };
                     let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
@@ -1295,33 +1294,8 @@ fn try_pack_sstable_meta(
         return;
     };
 
-    let segment_offsets = sstable
-        .try_get_ia_file()
-        .map(|f| {
-            META_PACK_ACTION_COUNTER_VEC.pack_ia_file.inc();
-            f.segment_offsets.clone()
-        })
-        .or_else(|| {
-            sstable.try_get_auto_ia_file().map(|f| {
-                META_PACK_ACTION_COUNTER_VEC.pack_auto_ia_file.inc();
-                f.ia_file.segment_offsets.clone()
-            })
-        })
-        .unwrap_or_else(|| {
-            META_PACK_ACTION_COUNTER_VEC.pack_file.inc();
-            vec![]
-        });
-
-    let mut buf = Vec::with_capacity(props_data.len() + SsTable::footer_size());
-    buf.put_slice(props_data);
-    sstable.footer().marshal(&mut buf);
-
-    let tiny_meta = TinyMeta {
-        file_id: sstable.id(),
-        footer_and_properties: buf.into(),
-        segment_offsets,
-    };
-    meta_pack_scheduler.try_pack(tiny_meta);
+    let tiny_meta = SstTinyMeta::from_sstable(sstable, props_data);
+    meta_pack_scheduler.try_pack(tiny_meta.into());
 }
 
 #[cfg(test)]
