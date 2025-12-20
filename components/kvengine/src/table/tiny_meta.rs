@@ -260,9 +260,9 @@ impl TryFrom<TinyMeta> for SstTinyMeta {
     }
 }
 
-impl Into<TinyMeta> for SstTinyMeta {
-    fn into(self) -> TinyMeta {
-        self.inner
+impl From<SstTinyMeta> for TinyMeta {
+    fn from(sst_tiny_meta: SstTinyMeta) -> TinyMeta {
+        sst_tiny_meta.inner
     }
 }
 
