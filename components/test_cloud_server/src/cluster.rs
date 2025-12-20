@@ -1271,6 +1271,9 @@ impl ServerCluster {
 
     pub fn create_region_panic_mark(&self, node_id: u16, region_id: u64) {
         let path = self.region_panic_mark_path(node_id, region_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
         fs::write(path, "10").unwrap();
     }
 

@@ -10,7 +10,6 @@ use kvengine::ShardStats;
 use pd_client::PdClient;
 use rstest::rstest;
 use test_cloud_server::{alloc_node_id_vec, must_wait, ServerCluster};
-use test_pd_client::PdClientExt;
 use test_util::init_log_for_test;
 use tikv_util::{codec::bytes::encode_bytes, info};
 
@@ -19,7 +18,6 @@ use crate::generate_keyspace_key;
 #[rstest]
 #[case(false)]
 #[case::encryption(true)]
-#[ignore] // TODO: fix the flaky test
 fn test_unsafe_recover(#[case] encryption: bool) {
     init_log_for_test();
 
@@ -69,16 +67,54 @@ fn test_unsafe_recover(#[case] encryption: bool) {
 
     // Perform unsafe recover.
     {
+        let mut stopped_node = None;
         cluster.create_region_panic_mark(target_node_id, right_region.id);
         cluster.restart_node(target_node_id, Duration::from_secs(0), false, |_, _| {});
         thread::sleep(Duration::from_secs(1));
 
         request_unsafe_recover(&cluster, target_node_id, right_region.id);
+        // Stop one non-target node so quorum is lost while the target is down, preventing a
+        // competing leader from being elected with a stale log.
+        let current_leader_node_id = block_on(pd_client.get_region_leader_by_id(right_region.id))
+            .ok()
+            .flatten()
+            .map(|(_region, leader)| {
+                *nodes
+                    .iter()
+                    .find(|node_id| cluster.get_store_id(**node_id) == leader.store_id)
+                    .unwrap()
+            });
+        let node_to_stop = match current_leader_node_id {
+            Some(leader_node_id) if leader_node_id != target_node_id => Some(leader_node_id),
+            _ => nodes.iter().copied().find(|node_id| *node_id != target_node_id),
+        };
+        if let Some(node_id) = node_to_stop {
+            cluster.stop_node(node_id);
+            stopped_node = Some(node_id);
+        }
         cluster.remove_region_panic_mark(target_node_id, right_region.id);
         cluster.restart_node(target_node_id, Duration::from_secs(0), false, |_, _| {});
         thread::sleep(Duration::from_secs(3));
 
-        must_transfer_leader(&cluster, right_region.id, target_node_id);
+        let target_store_id = cluster.get_store_id(target_node_id);
+        must_wait(
+            || {
+                let Some((_region, leader)) =
+                    block_on(pd_client.get_region_leader_by_id(right_region.id))
+                        .ok()
+                        .flatten()
+                else {
+                    return false;
+                };
+                leader.store_id == target_store_id
+            },
+            60,
+            || format!("wait for leader on store {}", target_store_id),
+        );
+        if let Some(node_id) = stopped_node {
+            cluster.restart_node(node_id, Duration::from_secs(0), false, |_, _| {});
+            cluster.wait_region_replicated(&i_to_key(100), 3);
+        }
 
         right_stats = cluster
             .get_kvengine(target_node_id)
@@ -107,30 +143,4 @@ fn request_unsafe_recover(cluster: &ServerCluster, node_id: u16, region_id: u64)
     let resp = block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
     let resp = String::from_utf8_lossy(&resp);
     info!("request_unsafe_recover"; "req" => &addr, "resp" => resp.as_ref());
-}
-
-fn must_transfer_leader(cluster: &ServerCluster, region_id: u64, node_id: u16) {
-    let store_id = cluster.get_store_id(node_id);
-    let pd_client = cluster.get_pd_client();
-    let region = block_on(pd_client.get_region_by_id(region_id))
-        .unwrap()
-        .unwrap();
-    let leader = region
-        .get_peers()
-        .iter()
-        .find(|p| p.store_id == store_id)
-        .cloned()
-        .unwrap();
-    pd_client.transfer_leader(region.id, leader, vec![]);
-    must_wait(
-        || {
-            cluster
-                .get_kvengine(node_id)
-                .get_shard_stat_opt(region.id)
-                .unwrap()
-                .active
-        },
-        10,
-        || "wait for active timeout".to_string(),
-    );
 }

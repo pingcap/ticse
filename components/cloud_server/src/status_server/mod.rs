@@ -14,7 +14,7 @@ use std::{
 };
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};

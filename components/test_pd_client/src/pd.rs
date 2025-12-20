@@ -1064,11 +1064,6 @@ impl TestPdClient {
         }
     }
 
-    pub fn cancel_operator(&self, region_id: u64) -> bool {
-        let mut cluster = self.cluster.wl();
-        cluster.operators.remove(&region_id).is_some()
-    }
-
     pub fn get_region_epoch(&self, region_id: u64) -> metapb::RegionEpoch {
         block_on(self.get_region_by_id(region_id))
             .unwrap()
