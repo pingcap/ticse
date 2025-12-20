@@ -2,11 +2,10 @@
 
 use std::{
     borrow::Cow,
-    cmp::min,
     collections::{HashMap, VecDeque},
     fmt, fs,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     mem,
     path::{Path, PathBuf},
     sync::{
@@ -26,7 +25,6 @@ use protobuf::Message;
 use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
-    WalChunk,
 };
 use slog_global::*;
 use tikv_util::{
@@ -41,8 +39,6 @@ use crate::{
     write_batch::PeerBatch,
     *,
 };
-
-const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 
 // Maximum size of snapshot. This size is determined by maximum object size of
 // S3, which is 5 GiB.
@@ -59,8 +55,8 @@ pub(crate) struct WorkerHandle {
 
 impl WorkerHandle {
     pub(crate) fn try_send(&self, task: CompactTask) {
-        if let Err(SendError(t)) = self.task_sender.send(task) {
-            warn!("failed to send task {:?}", t);
+        if let Err(SendError(_)) = self.task_sender.send(task) {
+            warn!("failed to send task");
         }
     }
 }
@@ -73,6 +69,8 @@ pub(crate) struct CompactWorker {
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     epoch_rotate_len: usize,
+    delay_compaction_epoches: u32,
+    truncated_indexes: HashMap<u64, u64>, // peer_id -> truncated_index
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
     rlog_cache: RlogCache,
@@ -107,6 +105,7 @@ impl CompactWorker {
             (RlogCache::none(), CompressionType::NoCompression)
         };
         let epoch_rotate_len = cfg.epoch_rotate_len;
+        let delay_compaction_epoches = cfg.delay_compaction_epoches as u32;
         let sync_concurrency = cfg.compact_wal_sync_concurrency;
         let rlog_file_size = cfg.rlog_file_size.0 as u32;
         Self {
@@ -117,6 +116,8 @@ impl CompactWorker {
             buf: vec![],
             compacted_epoch,
             epoch_rotate_len,
+            delay_compaction_epoches,
+            truncated_indexes: HashMap::new(),
             rlog_cache,
             rlog_compression_type: compress_type,
             rate_limiter,
@@ -129,8 +130,10 @@ impl CompactWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                CompactTask::Compact { epoch_id } => self.handle_compact(epoch_id),
-                CompactTask::HeavyBackup(task) => self.handle_heavy_backup(task),
+                CompactTask::UpdateTruncatedIndexes {
+                    truncated_idxes: truncated,
+                } => self.handle_update_truncated_idxes(truncated),
+                CompactTask::Rotate { epoch_id } => self.handle_rotate(epoch_id),
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
                 }
@@ -139,15 +142,7 @@ impl CompactWorker {
         }
     }
 
-    fn handle_heavy_backup(&mut self, task: BackupTask) {
-        if task.config.incremental {
-            self.incremental_backup(task);
-        } else {
-            self.full_backup(task);
-        }
-    }
-
-    fn handle_compact_with_backoff(&mut self, epoch_id: u32) {
+    fn handle_compact_with_backoff(&mut self, epoch_id: u32, delayed_epoches: u32) {
         let mut back_off = backoff::ExponentialBackoff::new(
             Duration::from_secs(5),
             Duration::from_secs(60),
@@ -159,7 +154,7 @@ impl CompactWorker {
             if next_delay.is_err() {
                 panic!("compact epoch {} retry times exceeded", epoch_id);
             }
-            match self.compact(epoch_id) {
+            match self.compact(epoch_id, delayed_epoches) {
                 Ok(_) => break,
                 Err(err) => {
                     error!(
@@ -175,20 +170,53 @@ impl CompactWorker {
         }
     }
 
-    fn handle_compact(&mut self, epoch_id: u32) {
-        info!("handle compact {}", epoch_id);
-        if let Err(err) = self.compact(epoch_id) {
-            let engine_id = self.manifest.get_engine_id();
-            error!(
-                "{}: failed to compact epoch {} {:?}",
-                engine_id, epoch_id, err
-            );
-            self.handle_compact_with_backoff(epoch_id);
-            info!("handle compact {} success after retry", epoch_id);
+    fn handle_update_truncated_idxes(&mut self, truncated_idxes: Vec<(u64, u64)>) {
+        for (peer_id, truncated_idx) in truncated_idxes {
+            let old_truncated_idx = self
+                .truncated_indexes
+                .get(&peer_id)
+                .cloned()
+                .unwrap_or_default();
+            if old_truncated_idx < truncated_idx {
+                self.truncated_indexes.insert(peer_id, truncated_idx);
+            } else {
+                let unsafe_recover_restore = old_truncated_idx == TRUNCATE_ALL_INDEX
+                    && truncated_idx != TRUNCATE_ALL_INDEX
+                    && truncated_idx > 0;
+                if unsafe_recover_restore {
+                    self.truncated_indexes.insert(peer_id, truncated_idx);
+                }
+            }
         }
     }
 
-    fn compact(&mut self, epoch_id: u32) -> Result<()> {
+    fn handle_rotate(&mut self, epoch_id: u32) {
+        let engine_id = self.manifest.get_engine_id();
+        let delay_epoches = self.delay_compaction_epoches;
+        let compact_epoch = epoch_id.saturating_sub(delay_epoches);
+        if compact_epoch <= self.manifest.epoch_id {
+            // Do not compact an smaller epoch.
+            info!(
+                "{}: skip duplicated epoch compaction at epoch {}",
+                engine_id, compact_epoch
+            );
+            return;
+        }
+        info!(
+            "{}: handle rotate {}, compact {}",
+            engine_id, epoch_id, compact_epoch
+        );
+        if let Err(err) = self.compact(compact_epoch, delay_epoches) {
+            error!(
+                "{}: failed to compact epoch {} {:?}",
+                engine_id, compact_epoch, err
+            );
+            self.handle_compact_with_backoff(compact_epoch, delay_epoches);
+            info!("handle compact {} success after retry", compact_epoch);
+        }
+    }
+
+    fn compact(&mut self, epoch_id: u32, delayed_epoches: u32) -> Result<()> {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(&self.dir, epoch_id, self.epoch_rotate_len)?;
@@ -199,6 +227,7 @@ impl CompactWorker {
         })?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
+        change_set.set_delayed_epoches(delayed_epoches);
         let mut generated_files = 0;
         let mut cached_files = 0;
         for (_, mut peer_batch) in batch.peers {
@@ -223,7 +252,12 @@ impl CompactWorker {
                 state_pb.set_value(v.to_vec());
                 peer_meta_pb.mut_states().push(state_pb);
             }
-            peer_batch.truncate(peer_batch.truncated_idx);
+            let latest_truncated_idx = self
+                .truncated_indexes
+                .get(&peer_batch.peer_id)
+                .cloned()
+                .unwrap_or(peer_batch.truncated_idx);
+            peer_batch.truncate(latest_truncated_idx);
             if !peer_batch.raft_logs.is_empty() {
                 let files = self.write_raft_log_files(peer_batch)?;
                 for (file, is_cached) in files {
@@ -244,7 +278,8 @@ impl CompactWorker {
         let pending_tasks = self.task_rx.len();
         let cache_size = self.rlog_cache.cache_size();
         info!(
-            "{}: compact wal", engine_id;
+            "{}: compact wal {}", engine_id, epoch_id;
+            "delayed_epoches" => delayed_epoches,
             "size" => it.offset,
             "generated_files" => generated_files,
             "cached_files" => cached_files,
@@ -365,7 +400,7 @@ impl CompactWorker {
         backup_meta.set_epoch(epoch_id);
 
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        let rlog_obj_res = self.backup_raft_log_files(&manifest, &mut backup_meta, true);
+        let rlog_obj_res = self.backup_raft_log_files(&manifest, &mut backup_meta);
         if rlog_obj_res.is_err() {
             let rlog_obj_err = rlog_obj_res.unwrap_err();
             warn!(
@@ -398,55 +433,6 @@ impl CompactWorker {
             .send(ObjectStorageTask::Snapshot(Ok(prepared_snap)));
     }
 
-    fn full_backup(&mut self, task: BackupTask) {
-        let engine_id = self.manifest.get_engine_id();
-        info!("{}: start backup task", engine_id);
-        let ob_start_time = Instant::now();
-        let wal_epoch = self.manifest.epoch_id + 1;
-        let mut objects = vec![];
-        let mut backup_meta = StoreBackupMeta::default();
-        backup_meta.set_store_id(engine_id);
-        match self.backup_wal(&mut backup_meta, wal_epoch, 0, task.file_off) {
-            Ok(mut objs) => objects.append(&mut objs),
-            Err(e) => {
-                return backup_callback(
-                    task,
-                    Err(Error::Backup(format!("backup wal failed {:?}", e))),
-                    "full_fail",
-                    ob_start_time,
-                );
-            }
-        }
-        let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&manifest, &mut backup_meta, false) {
-            Ok(obj) => objects.push(obj),
-            Err(e) => {
-                return backup_callback(
-                    task,
-                    Err(Error::Backup(format!("backup raft log failed {:?}", e))),
-                    "full_fail",
-                    ob_start_time,
-                );
-            }
-        }
-        backup_meta.set_manifest(manifest);
-        let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
-        info!(
-            "backup write file count: {}, size: {}, raft meta offset {}",
-            objects.len(),
-            total_size,
-            backup_meta.raft_meta_start_off,
-        );
-        // Starts a background task in case the object storage is slow and blocking WAL
-        // compaction.
-        thread::spawn(move || {
-            if let Err(err) = task.object_storage.put_objects(objects) {
-                return backup_callback(task, Err(Error::Backup(err)), "full_fail", ob_start_time);
-            }
-            backup_callback(task, Ok(backup_meta), "full_success", ob_start_time);
-        });
-    }
-
     fn get_keyspace_id_from_peer(store_id: u64, peer_meta: &rfenginepb::PeerMeta) -> u32 {
         match utils::get_keyspace_id_from_peer(peer_meta) {
             Some(keyspace_id) => keyspace_id,
@@ -472,7 +458,6 @@ impl CompactWorker {
         &mut self,
         manifest: &rfenginepb::ChangeSet,
         store_meta: &mut StoreBackupMeta,
-        is_snapshot: bool,
     ) -> Result<(String, Bytes)> {
         let store_id = self.manifest.get_engine_id();
         // keyspace_id -> Vec<(peer_id, RaftLogFile)>
@@ -508,11 +493,8 @@ impl CompactWorker {
                 .and_modify(|k| k.append(&mut files))
                 .or_insert_with(|| files);
         }
-        let object_key = if is_snapshot {
-            snapshot_rlog_key(store_id, manifest.get_epoch_id())
-        } else {
-            store_raft_log_file_key(store_id, manifest.get_epoch_id())
-        };
+        let delayed_to_epoch_id = get_delayed_to_epoch_id(manifest);
+        let object_key = snapshot_rlog_key(store_id, delayed_to_epoch_id);
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
         let mut object = BytesMut::with_capacity(raft_log_size + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
@@ -569,108 +551,6 @@ impl CompactWorker {
         object.put_slice(&meta);
 
         Ok((object_key, object.freeze()))
-    }
-
-    fn backup_wal(
-        &mut self,
-        backup_meta: &mut StoreBackupMeta,
-        wal_epoch: u32,
-        start_off: u64,
-        end_off: u64,
-    ) -> Result<Vec<(String, Bytes)>> {
-        let wal_file_name = wal_file_name(&self.dir, wal_epoch, self.epoch_rotate_len);
-        let mut wal_file = fs::File::open(wal_file_name)?;
-        let mut chunks = vec![];
-        let mut total_size = 0;
-        let backup_size = end_off - start_off;
-        while total_size < backup_size {
-            let chunk_size = min(MAX_WAL_CHUNK_SIZE, backup_size - total_size);
-            let chunk = vec![0u8; chunk_size as usize];
-            chunks.push(chunk);
-            total_size += chunk_size;
-        }
-        let mut objects = vec![];
-        let mut offset = start_off;
-        if offset > 0 {
-            wal_file.seek(SeekFrom::Start(offset))?;
-        }
-        for mut chunk in chunks.drain(..) {
-            wal_file.read_exact(chunk.as_mut_slice())?;
-            let mut wal_chunk = WalChunk::default();
-            wal_chunk.set_epoch(wal_epoch);
-            wal_chunk.set_start_off(offset);
-            wal_chunk.set_end_off(offset + chunk.len() as u64);
-            let wal_key = wal_file_key(
-                backup_meta.get_store_id(),
-                wal_chunk.get_epoch(),
-                wal_chunk.get_start_off(),
-                wal_chunk.get_end_off(),
-            );
-            backup_meta.mut_wal_chunks().push(wal_chunk);
-            offset += chunk.len() as u64;
-            objects.push((wal_key, Bytes::from(chunk)));
-        }
-        Ok(objects)
-    }
-
-    fn incremental_backup(&mut self, mut task: BackupTask) {
-        let engine_id = self.manifest.get_engine_id();
-        let wal_epoch = self.manifest.epoch_id + 1;
-        // If epoch is not matched, fallback to full backup.
-        if wal_epoch != task.config.wal_epoch {
-            warn!(
-                "Fallback to full backup as wal epoch changed, cur: {}, input:{}",
-                wal_epoch, task.config.wal_epoch
-            );
-            task.config.incremental = false;
-            task.config.start_offset = 0;
-            return self.full_backup(task);
-        }
-        let ob_start_time = Instant::now();
-        if task.file_off < task.config.start_offset {
-            let msg = format!(
-                "WAL offset invalid, current {}, given start {}",
-                task.file_off, task.config.start_offset
-            );
-            return backup_callback(task, Err(Error::Backup(msg)), "incr_fail", ob_start_time);
-        }
-        info!(
-            "Engine {} start incremental backup task, epoch {}",
-            engine_id, wal_epoch
-        );
-        let mut backup_meta = StoreBackupMeta::default();
-        backup_meta.set_store_id(engine_id);
-        let mut objects = vec![];
-        match self.backup_wal(
-            &mut backup_meta,
-            wal_epoch,
-            task.config.start_offset,
-            task.file_off,
-        ) {
-            Ok(mut objs) => objects.append(&mut objs),
-            Err(e) => {
-                return backup_callback(
-                    task,
-                    Err(Error::Backup(format!("Backup WAL failed {:?}", e))),
-                    "incr_fail",
-                    ob_start_time,
-                );
-            }
-        }
-        let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
-        info!(
-            "incremental backup read file count: {}, size: {}",
-            objects.len(),
-            total_size
-        );
-        // Starts a background task in case the object storage is slow and blocking WAL
-        // compaction.
-        thread::spawn(move || {
-            if let Err(err) = task.object_storage.put_objects(objects) {
-                return backup_callback(task, Err(Error::Backup(err)), "incr_fail", ob_start_time);
-            }
-            backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
-        });
     }
 
     fn sync_files(&mut self) {
@@ -780,10 +660,9 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) 
     dir.join(format!("{}.wal", idx))
 }
 
-#[derive(Debug)]
 pub(crate) enum CompactTask {
-    Compact { epoch_id: u32 },
-    HeavyBackup(BackupTask),
+    Rotate { epoch_id: u32 },
+    UpdateTruncatedIndexes { truncated_idxes: Vec<(u64, u64)> }, // Vec<(peer_id, truncated_idx)>
     PrepareSnapshot,
     Close,
 }
@@ -795,7 +674,6 @@ pub(crate) enum CompactTask {
 pub struct BackupConfig {
     pub cluster_id: u64,
     pub store_id: u64,
-    pub incremental: bool,
     pub wal_epoch: u32,
     pub start_offset: u64,
     pub lightweight: bool,
@@ -992,7 +870,7 @@ mod tests {
     use crate::{
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
-        raft_log_file_name, region_state_key, store_raft_log_file_key,
+        raft_log_file_name, region_state_key,
         test_util::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
         write_batch::PeerBatch,
         CompactWorker, RfEngine, RfEngineConfig, WalWriter, WriterType,
@@ -1101,10 +979,9 @@ mod tests {
         }
         assert!(!with_cache || cached_file_cnt > 0);
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker
-            .backup_raft_log_files(&cs, &mut store_meta, false)
-            .unwrap();
-        let raft_file_key = store_raft_log_file_key(engine_id, epoch);
+        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let delayed_to_epoch = get_delayed_to_epoch_id(&cs);
+        let raft_file_key = snapshot_rlog_key(engine_id, delayed_to_epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
         let size = object.len();
@@ -1253,10 +1130,9 @@ mod tests {
 
         // 1. backup
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker
-            .backup_raft_log_files(&cs, &mut store_meta, false)
-            .unwrap();
-        let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
+        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let delayed_to_epoch_id = get_delayed_to_epoch_id(&cs);
+        let raft_file_key = snapshot_rlog_key(engine_id, delayed_to_epoch_id);
         assert_eq!(raft_file_key, key);
 
         let mut raft_meta = StoreRaftLogBackupMeta::default();

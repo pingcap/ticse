@@ -112,7 +112,7 @@ pub use self::{
     },
     raw::RawStore,
     read_pool::{build_read_pool, build_read_pool_for_test},
-    txn::{CloudStore, Latches, Lock as LatchLock, ProcessResult, Scanner, SnapshotStore, Store},
+    txn::{CloudStore, Latches, Lock as LatchLock, ProcessResult, Scanner, Store},
     types::{
         PessimisticLockKeyResult, PessimisticLockResults, PrewriteResult, SecondaryLocksStatus,
         StorageCallback, TxnStatus,
@@ -127,10 +127,9 @@ use crate::{
         kv::{with_tls_engine, Modify, WriteData},
         lock_manager::{LockManager, MockLockManager},
         metrics::{CommandKind, *},
-        mvcc::PointGetterBuilder,
         txn::{
             commands::{RawAtomicStore, RawCompareAndSwap, TypedCommand},
-            flow_controller::{EngineFlowController, FlowController},
+            flow_controller::FlowController,
             scheduler::Scheduler as TxnScheduler,
             Command, ErrorInner as TxnError,
         },
@@ -341,24 +340,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.engine.snapshot(Default::default()).unwrap()
     }
 
-    pub fn release_snapshot(&mut self) {
-        self.engine.release_snapshot();
-    }
-
     pub fn get_readpool_queue_per_worker(&self) -> usize {
         self.read_pool.get_queue_size_per_worker()
     }
 
     pub fn get_normal_pool_size(&self) -> usize {
         self.read_pool.get_normal_pool_size()
-    }
-
-    fn with_perf_context<Fn, T>(cmd: CommandKind, f: Fn) -> T
-    where
-        Fn: FnOnce() -> T,
-    {
-        // Safety: the read pools ensure that a TLS engine exists.
-        unsafe { with_perf_context::<E, _, _>(cmd, f) }
     }
 
     #[inline]
@@ -850,17 +837,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         tracker,
                     ));
                 }
-                Self::with_tls_engine(|engine| engine.release_snapshot());
                 for req_snap in req_snaps {
                     let (
                         snap,
                         key,
                         start_ts,
-                        isolation_level,
+                        _isolation_level,
                         fill_cache,
                         bypass_locks,
-                        access_locks,
-                        region_id,
+                        _access_locks,
+                        _region_id,
                         id,
                         source,
                         tracker,
@@ -890,42 +876,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     source,
                                 );
                             } else {
-                                let buckets = snapshot.ext().get_buckets();
-                                match PointGetterBuilder::new(snapshot, start_ts)
-                                    .fill_cache(fill_cache)
-                                    .isolation_level(isolation_level)
-                                    .bypass_locks(bypass_locks)
-                                    .access_locks(access_locks)
-                                    .build()
-                                {
-                                    Ok(mut point_getter) => {
-                                        let v = point_getter.get(&key);
-                                        let stat = point_getter.take_statistics();
-                                        metrics::tls_collect_read_flow(
-                                            region_id,
-                                            Some(key.as_encoded()),
-                                            Some(key.as_encoded()),
-                                            &stat,
-                                            buckets.as_ref(),
-                                        );
-                                        statistics.add(&stat);
-                                        consumer.consume(
-                                            id,
-                                            v.map_err(|e| Error::from(txn::Error::from(e)))
-                                                .map(|v| (v, stat)),
-                                            begin_instant,
-                                            source,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        consumer.consume(
-                                            id,
-                                            Err(Error::from(txn::Error::from(e))),
-                                            begin_instant,
-                                            source,
-                                        );
-                                    }
-                                }
+                                unimplemented!()
                             }
                         }
                         Err(e) => {
@@ -1410,7 +1361,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 let snapshot =
                     Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx)).await?;
-                Self::with_perf_context(CMD, || {
+                {
                     let begin_instant = Instant::now();
                     let mut statistics = Statistics::default();
                     let buckets = snapshot.ext().get_buckets();
@@ -1454,7 +1405,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     ));
 
                     Ok(locks)
-                })
+                }
             }
             .in_resource_metering_tag(resource_tag),
             priority,
@@ -1776,7 +1727,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let snap = Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx));
                     snaps.push((id, key, ctx, req, snap));
                 }
-                Self::with_tls_engine(|engine| engine.release_snapshot());
                 let begin_instant = Instant::now();
                 for (id, key, mut ctx, mut req, snap) in snaps {
                     let cf = req.take_cf();
@@ -3223,7 +3173,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
             },
-            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            Arc::new(FlowController::NoLimit),
             DummyReporter,
             self.resource_tag_factory,
             Arc::new(QuotaLimiter::default()),
@@ -3254,7 +3204,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
             },
-            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),

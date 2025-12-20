@@ -1,25 +1,16 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt::Write,
     path::Path,
     str::FromStr,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc},
     thread,
     time::Duration,
 };
 
-use collections::HashMap;
-use encryption_export::{
-    data_key_manager_from_config, DataKeyManager, FileConfig, MasterKeyConfig,
-};
-use engine_rocks::{config::BlobRunMode, RocksEngine, RocksSnapshot};
-use engine_test::raft::RaftTestEngine;
-use engine_traits::{
-    Engines, Iterable, Peekable, RaftEngineDebug, RaftEngineReadOnly, TabletFactory, ALL_CFS,
-    CF_DEFAULT, CF_RAFT,
-};
-use file_system::IoRateLimiter;
+use encryption_export::{FileConfig, MasterKeyConfig};
+use engine_rocks::{config::BlobRunMode, RocksEngine};
+use engine_traits::Peekable;
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, Environment};
 use kvproto::{
@@ -30,25 +21,16 @@ use kvproto::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, CmdType,
         RaftCmdRequest, RaftCmdResponse, Request, StatusCmdType, StatusRequest,
     },
-    raft_serverpb::{
-        PeerState, RaftApplyState, RaftLocalState, RaftTruncatedState, RegionLocalState,
-    },
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
 use protobuf::RepeatedField;
 use raft::eraftpb::ConfChangeType;
-use raftstore::{
-    store::{fsm::RaftRouter, *},
-    RaftRouterCompactedEventSender, Result,
-};
-use rand::RngCore;
-use server::server::ConfiguredRaftEngine;
-use tempfile::TempDir;
+use raftstore::{store::*, Result};
 use test_pd_client::TestPdClient;
-use tikv::{config::*, server::KvEngineFactoryBuilder, storage::point_key_range};
+use tikv::{config::*, storage::point_key_range};
 pub use tikv_util::store::{find_peer, new_learner_peer, new_peer};
-use tikv_util::{config::*, escape, time::ThreadReadId, worker::LazyWorker, HandyRwLock};
+use tikv_util::{config::*, escape, time::ThreadReadId, HandyRwLock};
 use txn_types::Key;
 
 use crate::{Cluster, Config, ServerCluster, Simulator};
@@ -93,39 +75,6 @@ pub fn must_get_cf_equal(engine: &RocksEngine, cf: &str, key: &[u8], value: &[u8
 
 pub fn must_get_cf_none(engine: &RocksEngine, cf: &str, key: &[u8]) {
     must_get(engine, cf, key, None);
-}
-
-pub fn must_region_cleared(engine: &Engines<RocksEngine, RaftTestEngine>, region: &metapb::Region) {
-    let id = region.get_id();
-    let state_key = keys::region_state_key(id);
-    let state: RegionLocalState = engine.kv.get_msg_cf(CF_RAFT, &state_key).unwrap().unwrap();
-    assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
-    let start_key = keys::data_key(region.get_start_key());
-    let end_key = keys::data_key(region.get_end_key());
-    for cf in ALL_CFS {
-        engine
-            .kv
-            .scan(cf, &start_key, &end_key, false, |k, v| {
-                panic!(
-                    "[region {}] unexpected ({:?}, {:?}) in cf {:?}",
-                    id, k, v, cf
-                );
-            })
-            .unwrap();
-    }
-
-    engine
-        .raft
-        .scan_entries(id, |_| panic!("[region {}] unexpected entry", id))
-        .unwrap();
-
-    let state: Option<RaftLocalState> = engine.raft.get_raft_state(id).unwrap();
-    assert!(
-        state.is_none(),
-        "[region {}] raft state key should be removed: {:?}",
-        id,
-        state
-    );
 }
 
 lazy_static! {
@@ -347,7 +296,7 @@ impl Drop for CallbackLeakDetector {
     }
 }
 
-pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback<RocksSnapshot>, mpsc::Receiver<RaftCmdResponse>) {
+pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback, mpsc::Receiver<RaftCmdResponse>) {
     let mut is_read = cmd.has_status_request();
     let mut is_write = cmd.has_admin_request();
     for req in cmd.get_requests() {
@@ -364,7 +313,7 @@ pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback<RocksSnapshot>, mpsc::Receiver
     let (tx, rx) = mpsc::channel();
     let mut detector = CallbackLeakDetector::default();
     let cb = if is_read {
-        Callback::read(Box::new(move |resp: ReadResponse<RocksSnapshot>| {
+        Callback::read(Box::new(move |resp: ReadResponse| {
             detector.called = true;
             // we don't care error actually.
             let _ = tx.send(resp.response);
@@ -383,7 +332,7 @@ pub fn make_cb_ext(
     cmd: &RaftCmdRequest,
     proposed: Option<ExtCallback>,
     committed: Option<ExtCallback>,
-) -> (Callback<RocksSnapshot>, mpsc::Receiver<RaftCmdResponse>) {
+) -> (Callback, mpsc::Receiver<RaftCmdResponse>) {
     let (cb, receiver) = make_cb(cmd);
     if let Callback::Write { cb, .. } = cb {
         (Callback::write_ext(cb, proposed, committed), receiver)
@@ -437,7 +386,7 @@ pub fn async_read_on_peer<T: Simulator>(
 pub fn batch_read_on_peer<T: Simulator>(
     cluster: &mut Cluster<T>,
     requests: &[(metapb::Peer, metapb::Region)],
-) -> Vec<ReadResponse<RocksSnapshot>> {
+) -> Vec<ReadResponse> {
     let batch_id = Some(ThreadReadId::new());
     let (tx, rx) = mpsc::sync_channel(3);
     let mut results = vec![];
@@ -566,52 +515,6 @@ pub fn must_contains_error(resp: &RaftCmdResponse, msg: &str) {
     assert!(err_msg.contains(msg), "{:?}", resp);
 }
 
-pub fn create_test_engine(
-    // TODO: pass it in for all cases.
-    router: Option<RaftRouter<RocksEngine, RaftTestEngine>>,
-    limiter: Option<Arc<IoRateLimiter>>,
-    cfg: &Config,
-) -> (
-    Engines<RocksEngine, RaftTestEngine>,
-    Option<Arc<DataKeyManager>>,
-    TempDir,
-    LazyWorker<String>,
-) {
-    let dir = test_util::temp_dir("test_cluster", cfg.prefer_mem);
-    let mut cfg = cfg.clone();
-    cfg.storage.data_dir = dir.path().to_str().unwrap().to_string();
-    cfg.raft_store.raftdb_path = cfg.infer_raft_db_path(None).unwrap();
-    cfg.raft_engine.mut_config().dir = cfg.infer_raft_engine_path(None).unwrap();
-    let key_manager =
-        data_key_manager_from_config(&cfg.security.encryption, dir.path().to_str().unwrap())
-            .unwrap()
-            .map(Arc::new);
-    let cache = cfg.storage.block_cache.build_shared_cache();
-    let env = cfg
-        .build_shared_rocks_env(key_manager.clone(), limiter)
-        .unwrap();
-
-    let sst_worker = LazyWorker::new("sst-recovery");
-    let scheduler = sst_worker.scheduler();
-
-    let raft_engine = RaftTestEngine::build(&cfg, &env, &key_manager, &cache);
-
-    let mut builder =
-        KvEngineFactoryBuilder::new(env, &cfg, dir.path()).sst_recovery_sender(Some(scheduler));
-    if let Some(cache) = cache {
-        builder = builder.block_cache(cache);
-    }
-    if let Some(router) = router {
-        builder = builder.compaction_event_sender(Arc::new(RaftRouterCompactedEventSender {
-            router: Mutex::new(router),
-        }));
-    }
-    let factory = builder.build();
-    let engine = factory.create_shared_db().unwrap();
-    let engines = Engines::new(engine, raft_engine);
-    (engines, key_manager, dir, sst_worker)
-}
-
 pub fn configure_for_request_snapshot<T: Simulator>(cluster: &mut Cluster<T>) {
     // We don't want to generate snapshots due to compact log.
     cluster.cfg.raft_store.raft_log_gc_threshold = 1000;
@@ -717,47 +620,6 @@ pub fn configure_for_causal_ts<T: Simulator>(
     let cfg = &mut cluster.cfg.causal_ts;
     cfg.renew_interval = ReadableDuration::from_str(renew_interval).unwrap();
     cfg.renew_batch_min_size = renew_batch_min_size;
-}
-
-/// Keep putting random kvs until specified size limit is reached.
-pub fn put_till_size<T: Simulator>(
-    cluster: &mut Cluster<T>,
-    limit: u64,
-    range: &mut dyn Iterator<Item = u64>,
-) -> Vec<u8> {
-    put_cf_till_size(cluster, CF_DEFAULT, limit, range)
-}
-
-pub fn put_cf_till_size<T: Simulator>(
-    cluster: &mut Cluster<T>,
-    cf: &'static str,
-    limit: u64,
-    range: &mut dyn Iterator<Item = u64>,
-) -> Vec<u8> {
-    assert!(limit > 0);
-    let mut len = 0;
-    let mut rng = rand::thread_rng();
-    let mut key = String::new();
-    let mut value = vec![0; 64];
-    while len < limit {
-        let batch_size = std::cmp::min(1024, limit - len);
-        let mut reqs = vec![];
-        for _ in 0..batch_size / 74 + 1 {
-            key.clear();
-            let key_id = range.next().unwrap();
-            write!(key, "{:09}", key_id).unwrap();
-            rng.fill_bytes(&mut value);
-            // plus 1 for the extra encoding prefix
-            len += key.len() as u64 + 1;
-            len += value.len() as u64;
-            reqs.push(new_put_cf_cmd(cf, key.as_bytes(), &value));
-        }
-        cluster.batch_put(key.as_bytes(), reqs).unwrap();
-        // Approximate size of memtable is inaccurate for small data,
-        // we flush it to SST so we can use the size properties instead.
-        cluster.must_flush_cf(cf, true);
-    }
-    key.into_bytes()
 }
 
 pub fn new_mutation(op: Op, k: &[u8], v: &[u8]) -> Mutation {
@@ -1130,74 +992,6 @@ pub fn must_check_txn_status(
 
 pub fn get_tso(pd_client: &TestPdClient) -> u64 {
     block_on(pd_client.get_tso()).unwrap().into_inner()
-}
-
-pub fn get_raft_msg_or_default<M: protobuf::Message + Default>(
-    engines: &Engines<RocksEngine, RaftTestEngine>,
-    key: &[u8],
-) -> M {
-    engines
-        .kv
-        .get_msg_cf(CF_RAFT, key)
-        .unwrap()
-        .unwrap_or_default()
-}
-
-pub fn check_compacted(
-    all_engines: &HashMap<u64, Engines<RocksEngine, RaftTestEngine>>,
-    before_states: &HashMap<u64, RaftTruncatedState>,
-    compact_count: u64,
-    must_compacted: bool,
-) -> bool {
-    // Every peer must have compacted logs, so the truncate log state index/term
-    // must > than before.
-    let mut compacted_idx = HashMap::default();
-
-    for (&id, engines) in all_engines {
-        let mut state: RaftApplyState = get_raft_msg_or_default(engines, &keys::apply_state_key(1));
-        let after_state = state.take_truncated_state();
-
-        let before_state = &before_states[&id];
-        let idx = after_state.get_index();
-        let term = after_state.get_term();
-        if idx == before_state.get_index() || term == before_state.get_term() {
-            if must_compacted {
-                panic!(
-                    "Should be compacted, but Raft truncated state is not updated: {} state={:?}",
-                    id, before_state
-                );
-            }
-            return false;
-        }
-        if idx - before_state.get_index() < compact_count {
-            if must_compacted {
-                panic!(
-                    "Should be compacted, but compact count is too small: {} {}<{}",
-                    id,
-                    idx - before_state.get_index(),
-                    compact_count
-                );
-            }
-            return false;
-        }
-        assert!(term > before_state.get_term());
-        compacted_idx.insert(id, idx);
-    }
-
-    // wait for actual deletion.
-    sleep_ms(250);
-
-    for (id, engines) in all_engines {
-        for i in 0..compacted_idx[id] {
-            if engines.raft.get_entry(1, i).unwrap().is_some() {
-                if must_compacted {
-                    panic!("Should be compacted, but found entry: {} {}", id, i);
-                }
-                return false;
-            }
-        }
-    }
-    true
 }
 
 pub fn must_raw_put(client: &TikvClient, ctx: Context, key: Vec<u8>, value: Vec<u8>) {

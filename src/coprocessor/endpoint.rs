@@ -15,13 +15,13 @@ use std::{
 };
 
 use ::tracker::{
-    set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, GLOBAL_TRACKERS,
+    get_tls_tracker_token, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
+    TrackerToken, GLOBAL_TRACKERS,
 };
 use anyhow::anyhow;
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
 use kvengine::{
@@ -99,9 +99,6 @@ pub struct Endpoint<E: Engine> {
     concurrency_manager: ConcurrencyManager,
 
     region_info_accessor: Option<RegionInfoAccessor>,
-
-    // Perf stats level
-    perf_level: PerfLevel,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -188,7 +185,6 @@ impl<E: Engine> Endpoint<E> {
             semaphore,
             concurrency_manager,
             region_info_accessor,
-            perf_level: cfg.end_point_perf_level,
             resource_tag_factory,
             recursion_limit: cfg.end_point_recursion_limit,
             batch_row_limit: cfg.end_point_batch_row_limit,
@@ -348,7 +344,6 @@ impl<E: Engine> Endpoint<E> {
                     Some(is_desc_scan),
                     start_ts.into(),
                     cache_match_version,
-                    self.perf_level,
                     lazy_remote_pattern,
                 );
                 with_tls_tracker(|tracker| {
@@ -428,7 +423,6 @@ impl<E: Engine> Endpoint<E> {
                     None,
                     start_ts.into(),
                     cache_match_version,
-                    self.perf_level,
                     None,
                 );
                 with_tls_tracker(|tracker| {
@@ -479,7 +473,6 @@ impl<E: Engine> Endpoint<E> {
                     None,
                     start_ts.into(),
                     cache_match_version,
-                    self.perf_level,
                     None,
                 );
                 with_tls_tracker(|tracker| {
@@ -581,6 +574,7 @@ impl<E: Engine> Endpoint<E> {
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_ctx: Option<RemoteContext>,
+        tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         keyspace_read_limiter: Option<(
             KeyspaceReadLimiter,
@@ -635,7 +629,7 @@ impl<E: Engine> Endpoint<E> {
         tracker.on_slow_down();
 
         let (mut request_type, mut is_remote) = (RequestType::Unknown, false);
-        with_tls_tracker(|tracker| {
+        GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
             request_type = tracker.req_info.request_type;
             is_remote = tracker.req_info.is_remote;
         });
@@ -776,6 +770,7 @@ impl<E: Engine> Endpoint<E> {
         } else {
             (None, None)
         };
+        let tracker_token = get_tls_tracker_token();
         let res = self
             .read_pool
             .spawn_handle(
@@ -784,6 +779,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker,
                     r.handler_builder,
                     remote_ctx,
+                    tracker_token,
                     resource_publisher,
                     keyspace_read_limiter,
                 )
@@ -1100,7 +1096,6 @@ impl<E: Engine> Endpoint<E> {
             None,
             req.start_ts.into(),
             None,
-            self.perf_level,
             None,
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
@@ -1249,7 +1244,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     Some(is_desc_scan),
                     start_ts.into(),
                     cache_match_version,
-                    PerfLevel::Uninitialized,
                     None,
                 );
                 // FIXME: Fix the `Locked` error of async commit.
@@ -1305,7 +1299,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 None,
                 start_ts.into(),
                 cache_match_version,
-                PerfLevel::Uninitialized,
                 None,
             );
             Box::new(
@@ -1341,8 +1334,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 None,
                 start_ts.into(),
                 cache_match_version,
-                // FIXME: How do we set this?
-                PerfLevel::Uninitialized,
                 None,
             );
             with_tls_tracker(|tracker| {
@@ -1745,6 +1736,7 @@ mod tests {
 
     use futures::executor::{block_on, block_on_stream};
     use kvproto::kvrpcpb::{IsolationLevel, LockInfo};
+    use more_asserts::{assert_ge, assert_lt};
     use protobuf::Message;
     use raft::StateRole;
     use raftstore::RegionInfo;
@@ -1944,7 +1936,6 @@ mod tests {
             None,
             TimeStamp::max(),
             None,
-            PerfLevel::EnableCount,
             None,
         );
         block_on(copr.handle_unary_request(ParseCopRequestResult {

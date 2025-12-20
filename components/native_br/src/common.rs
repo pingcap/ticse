@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
+    borrow::Cow,
     cell::Cell,
     fmt::{self, Formatter},
     fs,
@@ -29,13 +30,13 @@ use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
-    find_latest_snapshot, get_integral_wal_chunks, parse_epoch_from_snapshot_key,
+    find_latest_snapshot, get_integral_wal_chunks, parse_delayed_to_epoch_from_snapshot_key,
     snapshot_store_meta_key, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine, WalChunkMeta,
     MAX_EPOCH_BACKWARD,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
-use security::{SecurityConfig, SecurityManager};
+use security::{HttpClient, SecurityConfig, SecurityManager};
 use slog_global::{error, warn};
 use tikv_util::{
     box_err, box_try, box_try_join, codec::bytes::decode_bytes, debug, http::HeaderExt, info,
@@ -70,11 +71,10 @@ pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Con
 pub async fn send_request_to_store(
     req: Request<Body>,
     store: &Store,
-    security_mgr: &SecurityManager,
+    client: &HttpClient,
     timeout: Duration,
 ) -> Result<(StatusCode, Bytes)> {
     debug_assert!(!timeout.is_zero());
-    let client = security_mgr.http_client(hyper::Client::builder())?;
     let uri_str = format!("{}", req.uri());
     let resp = tokio::time::timeout(timeout, client.request(req))
         .await
@@ -129,12 +129,34 @@ pub async fn send_request_to_store_with_retry<F>(
 where
     F: Fn() -> Request<Body>,
 {
+    send_request_to_store_with_retry_opt(build_req, store, Either::Left(security_mgr), timeout)
+        .await
+}
+
+/// Send request with timeout of `timeout / 2` for each retry.
+///
+/// Perfer to `HttpClient`. Callers should reuse the client.
+pub async fn send_request_to_store_with_retry_opt<F>(
+    build_req: F,
+    store: &Store,
+    security_mgr_or_client: Either<&SecurityManager, &HttpClient>,
+    timeout: Duration,
+) -> Result<Bytes>
+where
+    F: Fn() -> Request<Body>,
+{
     let is_error_retryable = |err: &Error| matches!(err, Error::HttpRequestError(_));
+    let client = match security_mgr_or_client {
+        Either::Left(security_mgr) => {
+            Cow::Owned(security_mgr.http_client(hyper::Client::builder())?)
+        }
+        Either::Right(client) => Cow::Borrowed(client),
+    };
     let mut last_err: Option<Error> = None;
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {
         let req = build_req();
-        match send_request_to_store(req, store, security_mgr, timeout / 2).await {
+        match send_request_to_store(req, store, client.as_ref(), timeout / 2).await {
             Ok((_, resp)) => return Ok(resp),
             Err(err) if is_error_retryable(&err) => {
                 last_err = Some(err);
@@ -945,8 +967,8 @@ pub fn collect_snapshot_meta_rlog_files(
         epoch_id, store_id,
     );
     let snap_key = find_latest_snapshot(dfs.clone(), prefix, store_id, epoch_id)?;
-    let snap_epoch = parse_epoch_from_snapshot_key(snap_key.as_deref());
-    if snap_epoch.is_none() {
+    let snap_delayed_to_epoch = parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref());
+    if snap_delayed_to_epoch.is_none() {
         // If no snapshot available and the epoch_id > MAX_EPOCH_BACKWARD, it means
         // data incomplete.
         if epoch_id > MAX_EPOCH_BACKWARD {
@@ -967,15 +989,15 @@ pub fn collect_snapshot_meta_rlog_files(
             ..Default::default()
         });
     }
-    let snap_epoch = snap_epoch.unwrap();
+    let snap_delayed_to_epoch = snap_delayed_to_epoch.unwrap();
     info!(
-        "fetch last snapshot {} snap epoch {} before backup epoch {} for store {}",
+        "fetch last snapshot {} snap_delayed_to_epoch {} before backup epoch {} for store {}",
         snap_key.as_deref().unwrap(),
-        snap_epoch,
+        snap_delayed_to_epoch,
         epoch_id,
         store_id
     );
-    let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
+    let store_meta_key = snapshot_store_meta_key(store_id, snap_delayed_to_epoch);
     let full_key = format!("{}/{}", dfs.get_prefix(), store_meta_key);
     let meta_data = dfs
         .get_runtime()
@@ -998,7 +1020,9 @@ pub fn collect_snapshot_meta_rlog_files(
     store_backup_meta
         .merge_from_bytes(meta_data.chunk())
         .unwrap();
-    assert_eq!(snap_epoch, store_backup_meta.get_manifest().epoch_id);
+    let snap_epoch = store_backup_meta.get_manifest().get_epoch_id();
+    let delayed_epoches = store_backup_meta.get_manifest().get_delayed_epoches();
+    assert_eq!(snap_delayed_to_epoch, snap_epoch + delayed_epoches);
 
     info!(
         "collect snapshot rlog {:?} for store {}",

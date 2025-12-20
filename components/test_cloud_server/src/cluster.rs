@@ -38,6 +38,7 @@ use kvproto::{
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
+use native_br::limiter::{RateLimitConfig, ThroughputLimiter};
 use pd_client::{check_regions_boundary, pd_control, PdClient};
 use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
@@ -48,13 +49,13 @@ use rfstore::{
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
-use test_raftstore::find_peer;
 use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
+    store::find_peer,
     sys::SysQuota,
     thd_name,
     thread_group::GroupProperties,
@@ -188,11 +189,14 @@ impl ServerCluster {
         if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
             || dfs_conf.s3_endpoint == "local"
         {
+            info!("prepare_dfs: use builtin dfs");
             let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
             Arc::new(builtin_dfs)
         } else if dfs_conf.s3_endpoint == "memory" {
+            info!("prepare_dfs: use memory");
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
+            info!("prepare_dfs: use S3Fs");
             Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
         }
     }
@@ -1238,6 +1242,28 @@ impl ServerCluster {
         })
     }
 
+    pub fn create_restore_limiter_randomly(
+        &self,
+        runtime: tokio::runtime::Handle,
+    ) -> Option<Arc<ThroughputLimiter>> {
+        use rand::prelude::*;
+        let max_throughput_mb = *[0u64, 4, 32].choose(&mut thread_rng()).unwrap();
+        (max_throughput_mb > 0).then(|| {
+            let max_throughput = ReadableSize::mb(max_throughput_mb);
+            let config = RateLimitConfig {
+                enable: true,
+                max_throughput,
+                calibrate_restore_size_threshold: ReadableSize(max_throughput.0 / 16),
+                store_req_timeout: ReadableDuration::secs(3), /* Small timeout to cover error
+                                                               * tolerance. */
+                store_cache_ttl: ReadableDuration::secs(5),
+            };
+            let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime)
+                .expect("create ThroughputLimiter failed");
+            Arc::new(limiter)
+        })
+    }
+
     fn region_panic_mark_path(&self, node_id: u16, region_id: u64) -> PathBuf {
         Path::new(&self.get_node_config(node_id).storage.data_dir)
             .join(format!("panic_region_{}", region_id))
@@ -1405,7 +1431,6 @@ pub fn new_test_config(
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.peer_long_check_interval = ReadableDuration::secs(2);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
-    config.raft_store.store_batch_system.pool_size = 2;
     config.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     config.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE_DEF);
     config.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
@@ -1418,13 +1443,13 @@ pub fn new_test_config(
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.rfengine.enable_compact_rate_limiter = rng.gen_bool(0.5);
     config.rfengine.epoch_rotate_len = rng.gen_range(4..=8);
+    config.rfengine.delay_compaction_epoches = config.rfengine.epoch_rotate_len - 4;
     // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",
     // base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
     config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
     config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
-    config.kvengine.gc_lock_extra_cf = true;
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
