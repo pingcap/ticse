@@ -63,6 +63,7 @@ raftstore = { path = "../raftstore" }
 rand = "0.8"
 resource_metering = { workspace = true }
 rfengine = { path = "../rfengine" }
+smallvec = "1.4"
 schema = { workspace = true }
 serde = "1.0"
 serde_derive = "1.0"

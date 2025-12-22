@@ -908,7 +908,6 @@ impl Applier {
         mem_states.update(mem_table_size, unpersisted_props_size);
         self.maybe_propose_switch_mem_table(ctx, timer);
         let elapsed = timer.saturating_elapsed_secs();
-        ctx.apply_time.observe(elapsed); // waterfall
         STORE_APPLY_LOG_HISTOGRAM.observe(elapsed);
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
@@ -1016,6 +1015,10 @@ impl Applier {
         }
 
         if let Some(cmd_cb) = cmd_cb {
+            let now = std::time::Instant::now();
+            for tracker in cmd_cb.write_trackers() {
+                tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
+            }
             cmd_cb.invoke_with_response(response);
         }
     }

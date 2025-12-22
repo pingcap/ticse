@@ -110,6 +110,15 @@ pub(crate) struct ProposalQueue {
 }
 
 impl ProposalQueue {
+    /// Find the trackers of given index.
+    /// Caller should check if term is matched before using trackers.
+    pub fn find_trackers(&self, index: u64) -> Option<(u64, &[TimeTracker])> {
+        self.queue
+            .binary_search_by_key(&index, |p: &Proposal| p.index)
+            .ok()
+            .map(|i| (self.queue[i].term, self.queue[i].cb.write_trackers()))
+    }
+
     fn find_propose_time(&self, term: u64, index: u64) -> Option<Timespec> {
         self.queue
             .binary_search_by_key(&(term, index), |p: &Proposal| (p.term, p.index))
@@ -1162,6 +1171,59 @@ impl Peer {
         Ok(())
     }
 
+    pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for index in pre_persist_index + 1..=self.raft_group.raft.raft_log.persisted {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    for tracker in trackers {
+                        tracker.observe(now, &metrics.wf_persist_log, |t| {
+                            &mut t.metrics.wf_persist_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for index in pre_commit_index + 1..=self.raft_group.raft.raft_log.committed {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    let commit_persisted = index <= self.raft_group.raft.raft_log.persisted;
+                    let hist = if commit_persisted {
+                        &metrics.wf_commit_log
+                    } else {
+                        &metrics.wf_commit_not_persist_log
+                    };
+                    for tracker in trackers {
+                        tracker.observe(now, hist, |t| {
+                            t.metrics.commit_not_persisted = !commit_persisted;
+                            &mut t.metrics.wf_commit_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     /// Checks and updates `peer_heartbeats` for the peer.
     pub fn check_peers(&mut self) {
         if !self.is_leader() {
@@ -1712,6 +1774,26 @@ impl Peer {
         if !ready.messages().is_empty() {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+
+            // Waterfall metrics, track the point in time of sending entries to other peers.
+            let now = Instant::now();
+            for index in raft_msgs
+                .iter()
+                .flat_map(|msg| msg.get_message().get_entries())
+                .map(|e| e.get_index())
+            {
+                if !ctx.raft_metrics.waterfall_metrics {
+                    break;
+                }
+                if let Some((_, trackers)) = self.proposals.find_trackers(index) {
+                    for tracker in trackers {
+                        tracker.observe(now, &ctx.raft_metrics.wf_send_proposal, |t| {
+                            &mut t.metrics.wf_send_proposal_nanos
+                        });
+                    }
+                }
+            }
+
             self.send_raft_messages(ctx, raft_msgs);
         }
 
@@ -1719,6 +1801,25 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+
+        // Waterfall metrics, track the point in time of sending entries to IoWorker's
+        // queue.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics {
+            let now = Instant::now();
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            trackers.push(*tracker);
+                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                                &mut t.metrics.wf_send_to_queue_nanos
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1749,6 +1850,8 @@ impl Peer {
                 return;
             }
         }
+        ctx.raft_wb_entry_trackers.push(trackers);
+
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
                 self.heartbeat_pd(ctx)

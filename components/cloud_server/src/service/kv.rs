@@ -736,7 +736,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
         // We must deal with all requests which acquire read-quorum in raftstore-thread,
         // so just send it as an command.
-        self.ch.send_command(cmd, trace_ctx, Callback::Read(cb));
+        self.ch.send_command(cmd, trace_ctx, Callback::read(cb));
 
         let task = async move {
             let mut res = f.await?;

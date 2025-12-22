@@ -634,7 +634,7 @@ impl StatusServer {
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
         let (cb, fut) = paired_future_callback();
-        let callback = Callback::Read(Box::new(move |res| {
+        let callback = Callback::read(Box::new(move |res| {
             cb(res);
         }));
         router.send_casual_msg(

@@ -16,6 +16,7 @@ use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use pin_project::pin_project;
 use raftstore::store::{
+    local_metrics::RaftMetrics,
     metrics::{
         STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
         STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
@@ -97,6 +98,7 @@ impl PeerInbox {
                 &self.peer.applier,
                 apply_pool,
                 msgs,
+                &ctx.raft_metrics,
             );
         }
         let Some(statistics) = statistics else {
@@ -404,6 +406,7 @@ impl RaftWorker {
                         &peer.applier,
                         &self.apply_pool,
                         msgs,
+                        &self.ctx.raft_metrics,
                     );
                 }
             }
@@ -553,12 +556,18 @@ fn maybe_send_apply(
     pending_state: &Arc<Mutex<ApplyTaskState>>,
     applier: &Arc<Mutex<Applier>>,
     apply_pool: &FuturePool,
-    msgs: Vec<ApplyMsg>,
+    mut msgs: Vec<ApplyMsg>,
+    metrics: &RaftMetrics,
 ) {
     if msgs.is_empty() {
         return;
     }
-    let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
+    let now = std::time::Instant::now();
+    let mut estimated_size = 0;
+    for msg in &mut msgs {
+        estimated_size += msg.estimated_size();
+        msg.on_schedule(metrics, now);
+    }
 
     let apply_task = ApplyTask {
         msgs,
