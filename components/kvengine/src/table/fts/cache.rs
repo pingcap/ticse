@@ -91,6 +91,7 @@ impl CacheKeyRef<'_> {
 }
 
 impl CacheKey {
+    #[inline]
     fn key_weight(&self) -> u64 {
         const BASE: u64 = size_of::<CacheKey>() as u64;
         match self {
@@ -100,6 +101,7 @@ impl CacheKey {
         }
     }
 
+    #[inline]
     fn value_weight(&self) -> u64 {
         match self {
             Self::DedicatedHBlock { .. } => size_of::<HBlockAccessor<IntPk>>() as u64,
@@ -110,6 +112,7 @@ impl CacheKey {
         }
     }
 
+    #[inline]
     fn total_weight(&self) -> u64 {
         self.key_weight() + self.value_weight()
     }
@@ -246,11 +249,6 @@ impl FtsCache {
 
     pub fn disabled() -> Self {
         Self(None)
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.0.as_ref().map_or(0, |core| core.cache.len())
     }
 
     #[inline]
@@ -587,7 +585,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test]
     async fn disabled_cache_bypasses_storage() -> Result<()> {
         let cache = FtsCache::disabled();
         let key = CacheKeyRef::DedicatedHBlock {
@@ -705,7 +703,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test]
     async fn invalid_mmap_guard_evicts_on_access() -> Result<()> {
         let guard_valid = Arc::new(AtomicBool::new(true));
         let cache = FtsCache::new(
@@ -723,7 +721,7 @@ mod tests {
                 FileMmapGuard::Test(guard_valid.clone()),
             ))
         })?;
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.0.unwrap().cache.len(), 1);
 
         guard_valid.store(false, Ordering::SeqCst);
 
@@ -731,12 +729,12 @@ mod tests {
         // removed from the cache so it won't be held for long.
         let stale = cache.get::<Foo>(key).expect("entry should exist");
         assert!(Arc::ptr_eq(&first, &stale));
-        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.0.unwrap().cache.len(), 0);
         assert!(cache.get::<Foo>(key).is_none());
         Ok(())
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test]
     async fn invalid_mmap_guard_evicts_in_background() -> Result<()> {
         let guard_valid = Arc::new(AtomicBool::new(true));
         let cache = FtsCache::new(
@@ -754,12 +752,12 @@ mod tests {
                 FileMmapGuard::Test(guard_valid.clone()),
             ))
         })?;
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.0.unwrap().cache.len(), 1);
 
         guard_valid.store(false, Ordering::SeqCst);
 
         tokio::time::timeout(Duration::from_secs(1), async {
-            while cache.len() > 0 {
+            while cache.0.unwrap().cache.len() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
