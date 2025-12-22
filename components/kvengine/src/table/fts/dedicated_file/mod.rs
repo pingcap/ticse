@@ -16,8 +16,8 @@ use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
     table::{
-        file::{File, TtlCache},
-        fts::{CacheKeyRef, FtsCache},
+        file::{File, FileMmapGuard, TtlCache},
+        fts::{CacheKeyRef, FtsCache, FtsCacheValue},
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
@@ -712,14 +712,14 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         self.0
             .cache
             .get_async(CacheKeyRef::DedicatedIndex { file_id: self.id() }, async {
-                let bytes_dir = self.load_tantivy_directory().await?;
+                let (bytes_dir, mmap_guards) = self.load_tantivy_directory().await?;
                 let reader = Arc::new(clara_fts::IndexReader::new(bytes_dir)?);
-                Ok(reader)
+                Ok(FtsCacheValue::with_mmap_guards(reader, mmap_guards))
             })
             .await
     }
 
-    async fn load_tantivy_directory(&self) -> Result<BytesDirRO> {
+    async fn load_tantivy_directory(&self) -> Result<(BytesDirRO, Vec<FileMmapGuard>)> {
         let props = self.props();
         let footer = self.footer();
         let data_off = footer.data_block_offset;
@@ -727,15 +727,25 @@ impl<Pk: PkType> DedicatedFile<Pk> {
 
         let load = |off: u64, size: u64| async move {
             if size == 0 {
-                return Ok(Bytes::new());
+                return Ok::<_, anyhow::Error>((Bytes::new(), Option::<FileMmapGuard>::None));
             }
-            self.file()
+            let (b, guard) = self
+                .file()
                 .mmap_range(data_off + off, size as usize)
-                .await
-                .map(|(b, _)| b)
+                .await?;
+            Ok::<_, anyhow::Error>((b, Some(guard)))
         };
 
-        let (meta_json, managed_json, term, idx, pos, store, fast, fieldnorm) = tokio::try_join!(
+        let (
+            (meta_json, meta_guard),
+            (managed_json, managed_guard),
+            (term, term_guard),
+            (idx, idx_guard),
+            (pos, pos_guard),
+            (store, store_guard),
+            (fast, fast_guard),
+            (fieldnorm, fieldnorm_guard),
+        ) = tokio::try_join!(
             load(layout.get_meta().offset, layout.get_meta().size),
             load(layout.get_managed().offset, layout.get_managed().size),
             load(layout.get_term().offset, layout.get_term().size),
@@ -746,20 +756,40 @@ impl<Pk: PkType> DedicatedFile<Pk> {
             load(layout.get_fieldnorm().offset, layout.get_fieldnorm().size),
         )?;
 
-        Ok(BytesDirRO {
-            meta_json,
-            managed_json,
-            term,
-            idx,
-            pos,
-            store,
-            fast,
-            fieldnorm,
-        })
+        let mut mmap_guards = Vec::new();
+        for guard in [
+            meta_guard,
+            managed_guard,
+            term_guard,
+            idx_guard,
+            pos_guard,
+            store_guard,
+            fast_guard,
+            fieldnorm_guard,
+        ] {
+            mmap_guards.extend(guard);
+        }
+
+        Ok((
+            BytesDirRO {
+                meta_json,
+                managed_json,
+                term,
+                idx,
+                pos,
+                store,
+                fast,
+                fieldnorm,
+            },
+            mmap_guards,
+        ))
     }
 
     /// Load handle block from disk with checksum verification
-    async fn load_hblock_accessor(&self, hblock_idx: usize) -> Result<HBlockAccessor<Pk>> {
+    async fn load_hblock_accessor(
+        &self,
+        hblock_idx: usize,
+    ) -> Result<(HBlockAccessor<Pk>, FileMmapGuard)> {
         // Get handle index block
         let iblock = self.get_iblock()?;
 
@@ -773,7 +803,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         let block_end_offset = iblock.hblock_offsets[hblock_idx + 1];
         let block_len = block_end_offset - block_offset;
 
-        let (data, _) = self
+        let (data, guard) = self
             .0
             .file
             .mmap_range(block_offset, block_len as usize)
@@ -805,7 +835,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
             }
         }
 
-        Ok(block_accessor)
+        Ok((block_accessor, guard))
     }
 
     /// Find the index of Handle Block that contains the given doc id,
@@ -859,8 +889,8 @@ impl<Pk: PkType> DedicatedFile<Pk> {
                     block_idx: block_idx as u64,
                 },
                 async {
-                    let accessor = self.load_hblock_accessor(block_idx).await?;
-                    Ok(Arc::new(accessor))
+                    let (accessor, guard) = self.load_hblock_accessor(block_idx).await?;
+                    Ok(FtsCacheValue::with_mmap_guard(Arc::new(accessor), guard))
                 },
             )
             .await
