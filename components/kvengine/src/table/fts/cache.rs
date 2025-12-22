@@ -721,7 +721,7 @@ mod tests {
                 FileMmapGuard::Test(guard_valid.clone()),
             ))
         })?;
-        assert_eq!(cache.0.unwrap().cache.len(), 1);
+        assert_eq!(cache.0.as_deref().unwrap().cache.len(), 1);
 
         guard_valid.store(false, Ordering::SeqCst);
 
@@ -729,7 +729,7 @@ mod tests {
         // removed from the cache so it won't be held for long.
         let stale = cache.get::<Foo>(key).expect("entry should exist");
         assert!(Arc::ptr_eq(&first, &stale));
-        assert_eq!(cache.0.unwrap().cache.len(), 0);
+        assert_eq!(cache.0.as_deref().unwrap().cache.len(), 0);
         assert!(cache.get::<Foo>(key).is_none());
         Ok(())
     }
@@ -752,12 +752,12 @@ mod tests {
                 FileMmapGuard::Test(guard_valid.clone()),
             ))
         })?;
-        assert_eq!(cache.0.unwrap().cache.len(), 1);
+        assert_eq!(cache.0.as_deref().unwrap().cache.len(), 1);
 
         guard_valid.store(false, Ordering::SeqCst);
 
         tokio::time::timeout(Duration::from_secs(1), async {
-            while cache.0.unwrap().cache.len() > 0 {
+            while cache.0.as_deref().unwrap().cache.len() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

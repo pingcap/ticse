@@ -113,7 +113,12 @@ pub async fn merge_fts_l0_l1(
 
     // Main merge loop
     while let Some(Reverse(item)) = lp_heap.peek() {
-        let this_lp_key = item.lp.lp_key().clone(); // lp_key is Bytes, clone is cheap
+        // NOTE: `lp.lp_key()` may be backed by mmapped Bytes (IA segment). It is
+        // fine to keep a zero-copy `Bytes` clone within this function for
+        // grouping/comparison, but never let it escape (e.g. put into outputs /
+        // caches) without copying; otherwise it can pin the source mmap (and
+        // thus inode/blocks) even after the source file is removed.
+        let this_lp_key = item.lp.lp_key().clone();
 
         // Collect all LPs with the same key
         lps_to_merge.clear();
@@ -203,7 +208,7 @@ pub async fn merge_fts_l0_l1(
                 let (data, summary) =
                     write_lp_to_dedicated(&lps_to_merge, &merge_mapping, ded_opt)?;
                 outputs.l2_files.push(L2FileOutput {
-                    lp_key: this_lp_key.clone(),
+                    lp_key: this_lp_key.as_ref().to_vec(),
                     data,
                     summary,
                 });
@@ -241,7 +246,7 @@ pub struct L1FileOutput {
 /// Represents a newly built L2 DedicatedFile for a specific logical partition.
 #[derive(Debug)]
 pub struct L2FileOutput {
-    pub lp_key: Bytes,
+    pub lp_key: Vec<u8>,
     pub data: Bytes,
     pub summary: DedicatedFileBuildSummary,
 }
