@@ -801,7 +801,12 @@ pub fn snapshot<E: Engine>(
     async move {
         let result = val.await;
         with_tls_tracker(|tracker| {
-            tracker.metrics.get_snapshot_nanos += begin.elapsed().as_nanos() as u64;
+            let duration = begin.elapsed().as_nanos() as u64;
+            tracker.metrics.get_snapshot_nanos += duration;
+            info!(
+                "debugging for kv::snapshot, costs: {}ns, request_info: {:?}",
+                duration, tracker.req_info
+            );
         });
         fail_point!("after-snapshot");
         result

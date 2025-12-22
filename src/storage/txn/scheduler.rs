@@ -649,7 +649,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         //                 not_leader_err.mut_not_leader().set_leader(leader);
         //             }
         //             let err =
-        // StorageError::from(StorageErrorInner::Kv(kv::Error::from(            
+        // StorageError::from(StorageErrorInner::Kv(kv::Error::from(
         // kv::ErrorInner::Request(not_leader_err),             )));
         //             info!("scheduler: returning not-leader error on pre-check of
         // run_cmd";                 "cmd_id" => cmd_id, "cmd_type" =>
@@ -953,6 +953,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 // The program is currently in scheduler worker threads.
                 // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
                 let get_snap_start_time = Instant::now();
+                info!("scheduler: try to get kv::snapshot";
+                    "cid" => cid, "tag" => ?tag,
+                    "ts" => %task.cmd.ts(),
+                    "region_id" => task.cmd.ctx().get_region_id());
                 let get_snap_res = unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx) ) }
                 .await;
 
