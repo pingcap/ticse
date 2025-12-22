@@ -5,7 +5,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -119,6 +119,7 @@ impl ServiceWorker {
         lightweight_backup: Option<(LightweightBackupConfig, Arc<S3Fs>)>,
         healthy: Healthy,
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
+        #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
     ) -> Self {
         let engine_id = manifest.engine_id.clone();
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
@@ -132,6 +133,8 @@ impl ServiceWorker {
             compacted_epoch.clone(),
             lightweight_backup.as_ref(),
             compact_rate_limiter,
+            #[cfg(any(test, feature = "testexport"))]
+            compact_force_stop,
         );
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())
