@@ -12,8 +12,6 @@ pub(crate) mod check_txn_status;
 pub(crate) mod cleanup;
 pub(crate) mod commit;
 pub(crate) mod compare_and_swap;
-pub(crate) mod flashback_to_version;
-pub(crate) mod flashback_to_version_read_phase;
 pub(crate) mod mvcc_by_key;
 pub(crate) mod mvcc_by_start_ts;
 pub(crate) mod pause;
@@ -45,11 +43,6 @@ use collections::HashMap;
 pub use commit::Commit;
 pub use compare_and_swap::RawCompareAndSwap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
-pub use flashback_to_version::FlashbackToVersion;
-pub use flashback_to_version_read_phase::{
-    new_flashback_rollback_lock_cmd, new_flashback_write_cmd, FlashbackToVersionReadPhase,
-    FlashbackToVersionState,
-};
 use kvproto::kvrpcpb::*;
 pub use mvcc_by_key::MvccByKey;
 pub use mvcc_by_start_ts::MvccByStartTs;
@@ -111,8 +104,6 @@ pub enum Command {
     MvccByStartTs(MvccByStartTs),
     RawCompareAndSwap(RawCompareAndSwap),
     RawAtomicStore(RawAtomicStore),
-    FlashbackToVersionReadPhase(FlashbackToVersionReadPhase),
-    FlashbackToVersion(FlashbackToVersion),
     TxnFile(TxnFileCommand),
 }
 
@@ -415,31 +406,6 @@ impl From<MvccGetByStartTsRequest> for TypedCommand<Option<(Key, MvccInfo)>> {
     }
 }
 
-impl From<PrepareFlashbackToVersionRequest> for TypedCommand<()> {
-    fn from(mut req: PrepareFlashbackToVersionRequest) -> Self {
-        new_flashback_rollback_lock_cmd(
-            req.get_start_ts().into(),
-            req.get_version().into(),
-            Key::from_raw(req.get_start_key()),
-            Key::from_raw(req.get_end_key()),
-            req.take_context(),
-        )
-    }
-}
-
-impl From<FlashbackToVersionRequest> for TypedCommand<()> {
-    fn from(mut req: FlashbackToVersionRequest) -> Self {
-        new_flashback_write_cmd(
-            req.get_start_ts().into(),
-            req.get_commit_ts().into(),
-            req.get_version().into(),
-            Key::from_raw(req.get_start_key()),
-            Key::from_raw(req.get_end_key()),
-            req.take_context(),
-        )
-    }
-}
-
 /// Represents for a scheduler command, when should the response sent to the
 /// client. For most cases, the response should be sent after the result being
 /// successfully applied to the storage (if needed). But in some special cases,
@@ -685,8 +651,6 @@ impl Command {
             Command::MvccByStartTs(t) => t,
             Command::RawCompareAndSwap(t) => t,
             Command::RawAtomicStore(t) => t,
-            Command::FlashbackToVersionReadPhase(t) => t,
-            Command::FlashbackToVersion(t) => t,
             Command::TxnFile(t) => t,
         }
     }
@@ -713,8 +677,6 @@ impl Command {
             Command::MvccByStartTs(t) => t,
             Command::RawCompareAndSwap(t) => t,
             Command::RawAtomicStore(t) => t,
-            Command::FlashbackToVersionReadPhase(t) => t,
-            Command::FlashbackToVersion(t) => t,
             Command::TxnFile(t) => t,
         }
     }
@@ -730,7 +692,6 @@ impl Command {
             Command::MvccByKey(t) => t.process_read(snapshot, statistics).await,
             Command::MvccByStartTs(t) => t.process_read(snapshot, statistics).await,
             Command::PessimisticRollbackReadPhase(t) => t.process_read(snapshot, statistics).await,
-            Command::FlashbackToVersionReadPhase(t) => t.process_read(snapshot, statistics).await,
             _ => panic!("unsupported read command"),
         }
     }
@@ -758,7 +719,6 @@ impl Command {
             Command::Pause(t) => t.process_write(snapshot, context).await,
             Command::RawCompareAndSwap(t) => t.process_write(snapshot, context).await,
             Command::RawAtomicStore(t) => t.process_write(snapshot, context).await,
-            Command::FlashbackToVersion(t) => t.process_write(snapshot, context).await,
             Command::TxnFile(t) => t.process_write(snapshot, context).await,
             _ => panic!("unsupported write command"),
         }
