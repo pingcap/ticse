@@ -17,7 +17,7 @@ use crate::{
     codecutil::{next_aligned_offset, BytesExt},
     table::{
         file::{File, FileMmapGuard, TtlCache},
-        fts::{dedicated_file::BytesDirRO, CacheKeyRef, FtsCache},
+        fts::{dedicated_file::BytesDirRO, CacheKeyRef, FtsCache, FtsCacheValue},
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
@@ -482,7 +482,7 @@ impl PackedFile {
     async fn load_data_block_at(
         &self,
         data_block_idx: usize,
-    ) -> Result<Arc<PackedFileDataBlockAccessor>> {
+    ) -> Result<FtsCacheValue<PackedFileDataBlockAccessor>> {
         let index_block = self.get_index_block()?;
 
         let offset = index_block.data_block_offsets[data_block_idx];
@@ -513,7 +513,8 @@ impl PackedFile {
             }
         }
 
-        Ok(data_block)
+        let source_guard = data_block.source_guard.clone();
+        Ok(FtsCacheValue::with_mmap_guard(data_block, source_guard))
     }
 
     /// Get a logical partition for future access.
@@ -526,12 +527,12 @@ impl PackedFile {
                     file_id: self.id(),
                     lp_key,
                 },
-                async { Ok(self.get_lp(lp_key).await?.map(Arc::new)) },
+                async { self.get_lp(lp_key).await },
             )
             .await
     }
 
-    async fn get_lp(&self, lp_key: &[u8]) -> Result<Option<EPackedFileLp>> {
+    async fn get_lp(&self, lp_key: &[u8]) -> Result<Option<FtsCacheValue<EPackedFileLp>>> {
         let lp_filter = self.get_lp_filter()?;
         let key_hash = farmhash::fingerprint64(lp_key);
         if !lp_filter.contains(&key_hash) {
@@ -547,7 +548,13 @@ impl PackedFile {
         };
 
         let data_block = self.cached_data_block_at(data_block_idx).await?;
-        data_block.find_lp(lp_key)
+        let Some(lp) = data_block.find_lp(lp_key)? else {
+            return Ok(None);
+        };
+        Ok(Some(FtsCacheValue::with_mmap_guard(
+            Arc::new(lp),
+            data_block.source_guard.clone(),
+        )))
     }
 
     /// Find the data block index that may contain the given logical partition
@@ -1071,7 +1078,10 @@ impl<Pk: PkType> PackedFileLp<Pk> {
             || {
                 let bytes_dir = self.tantivy_directory();
                 let reader = Arc::new(clara_fts::IndexReader::new(bytes_dir)?);
-                Ok(reader)
+                Ok(FtsCacheValue::with_mmap_guard(
+                    reader,
+                    self.0.source_guard.clone(),
+                ))
             },
         )
     }

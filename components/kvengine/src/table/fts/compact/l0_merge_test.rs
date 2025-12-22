@@ -506,7 +506,7 @@ async fn merge_promotes_large_lp_to_l2() -> Result<()> {
     assert_eq!(outputs.l2_files.len(), 1);
 
     let l2 = &outputs.l2_files[0];
-    assert_eq!(l2.lp_key.as_ref(), lp.as_slice());
+    assert_eq!(l2.lp_key.as_slice(), lp.as_slice());
     assert_eq!(l2.summary.props.get_lp_key(), lp.to_vec());
 
     let dedicated = DedicatedFile::from_buffer(l2.data.as_ref())?;
@@ -540,7 +540,7 @@ async fn merge_routes_existing_l2_lp_to_dedicated() -> Result<()> {
     assert_eq!(outputs.l2_files.len(), 1);
 
     let l2 = &outputs.l2_files[0];
-    assert_eq!(l2.lp_key.as_ref(), lp.as_slice());
+    assert_eq!(l2.lp_key.as_slice(), lp.as_slice());
     Ok(())
 }
 
