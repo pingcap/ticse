@@ -39,6 +39,7 @@ macro_rules! try_force_stop {
     ($worker:expr) => {{
         #[cfg(any(test, feature = "testexport"))]
         if $worker.force_stop.load(Ordering::SeqCst) {
+            info!("compact worker force stop");
             return;
         }
     }};
@@ -48,6 +49,7 @@ macro_rules! try_force_stop_err {
     ($worker:expr) => {{
         #[cfg(any(test, feature = "testexport"))]
         if $worker.force_stop.load(Ordering::SeqCst) {
+            info!("compact worker force stop");
             return Err(Error::CompactWorkerForceStop);
         }
     }};
