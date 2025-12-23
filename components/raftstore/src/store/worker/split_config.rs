@@ -18,6 +18,9 @@ pub const DEFAULT_QPS_THRESHOLD: usize = 3000;
 pub const DEFAULT_BIG_REGION_QPS_THRESHOLD: usize = 7000;
 pub const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
 pub const DEFAULT_BIG_REGION_BYTE_THRESHOLD: usize = 100 * 1024 * 1024;
+// Regions larger than this size (in MB) are considered big regions
+// and will use higher thresholds to avoid excessive splitting.
+const LARGE_REGION_SIZE_IN_MB: u64 = 4096;
 
 // We get balance score by
 // abs(sample.left-sample.right)/(sample.right+sample.left). It will be used to
@@ -154,8 +157,18 @@ impl SplitConfig {
             .unwrap_or(REGION_CPU_OVERLOAD_THRESHOLD_RATIO)
     }
 
+    /// Optimizes split configuration thresholds based on region size.
+    ///
+    /// For regions larger than or equal to 4GB (`LARGE_REGION_SIZE_IN_MB`),
+    /// this method applies higher thresholds to avoid excessive splitting:
+    /// - `qps_threshold`: Uses `DEFAULT_BIG_REGION_QPS_THRESHOLD` (7000)
+    /// - `byte_threshold`: Uses `DEFAULT_BIG_REGION_BYTE_THRESHOLD` (100MB)
+    /// - `region_cpu_overload_threshold_ratio`: Uses
+    ///   `BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO` (0.75)
+    ///
+    /// This method only sets values for fields that are currently `None`,
+    /// allowing explicit configuration to override the automatic optimization.
     pub fn optimize_for(&mut self, region_size: ReadableSize) {
-        const LARGE_REGION_SIZE_IN_MB: u64 = 4096;
         let big_size = region_size.as_mb() >= LARGE_REGION_SIZE_IN_MB;
         if self.qps_threshold.is_none() {
             self.qps_threshold = Some(if big_size {
