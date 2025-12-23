@@ -1635,7 +1635,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(false)]
-    #[case(true)]
+    #[case::wal_sync(true)]
     fn test_rfengine_compact_force_restart(#[case] with_wal_sync: bool) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -1650,6 +1650,8 @@ mod tests {
         let region_id = 2;
         let keyspace_id = 1;
         let (key1, val1) = make_state_kv(b'a', 1);
+        let key1_vec = key1.clone().freeze().to_vec();
+        let val1_vec = val1.clone().freeze().to_vec();
         let mut wb = WriteBatch::new();
         wb.set_state(peer_id, region_id, keyspace_id, key1.chunk(), val1.chunk());
         engine.write(wb).unwrap();
@@ -1719,7 +1721,10 @@ mod tests {
 
         let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
         // SHOULD NOT BE NONE !
-        assert!(engine.get_state(peer_id, key1.chunk()).is_none());
+        assert_eq!(
+            val1_vec.as_slice(),
+            engine.get_state(peer_id, &key1_vec).unwrap().as_ref()
+        );
         assert_eq!(
             val2_vec.as_slice(),
             engine.get_state(peer_id, &key2_vec).unwrap().as_ref()
