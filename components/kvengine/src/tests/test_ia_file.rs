@@ -156,7 +156,11 @@ fn test_open_for_sst_with_tiny_meta_matches() {
         .footer_and_properties_data
         .expect("footer and props data");
     let sst_tiny_meta = SstTinyMeta::from_sstable(&ia_table, footer, props_data.as_ref());
-    assert!(!sst_tiny_meta.segment_offsets.is_empty());
+    let segment_offsets = sst_tiny_meta
+        .segment_offsets
+        .as_ref()
+        .expect("segment offsets should be present");
+    assert!(!segment_offsets.is_empty());
     let ia_with_tiny = IaFile::open_for_sst(t.id(), meta_file, mgr, Some(&sst_tiny_meta)).unwrap();
 
     assert_eq!(ia_file.id, ia_with_tiny.id);

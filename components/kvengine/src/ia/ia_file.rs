@@ -130,15 +130,21 @@ impl IaFile {
             mgr,
         };
 
-        match tiny_meta_opt {
-            Some(tiny_meta) if !tiny_meta.segment_offsets.is_empty() => {
+        match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
+            Some(segment_offsets) if segment_offsets.len() >= 2 => {
+                // Require at least two offsets to avoid out-of-bounds in align_to_segment.
                 PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
-                f.segment_offsets = tiny_meta.segment_offsets.to_vec();
+                f.segment_offsets = segment_offsets.clone();
             }
-            _ => {
+            Some(segment_offsets) => {
+                warn!("{} open for sst: invalid tiny meta segment offsets: {:?}", id, segment_offsets);
+                debug_assert!(false);
                 f.generate_segment_offsets_for_sst(&footer)?;
             }
-        };
+            None => {
+                f.generate_segment_offsets_for_sst(&footer)?;
+            }
+        }
 
         debug!("{} open for sst: {:?}", id, f);
         Ok(f)

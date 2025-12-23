@@ -47,8 +47,8 @@ bitflags! {
 #[derive(Clone)]
 pub struct TinyMeta {
     pub file_id: u64,
-    pub footer_and_properties: Bytes, // Footer + properties.
-    pub segment_offsets: Vec<u64>,    // For IA only.
+    pub footer_and_properties: Bytes,      // Footer + properties.
+    pub segment_offsets: Option<Vec<u64>>, // For IA only.
 }
 
 impl fmt::Debug for TinyMeta {
@@ -56,7 +56,10 @@ impl fmt::Debug for TinyMeta {
         f.debug_struct("TinyMeta")
             .field("id", &self.file_id)
             .field("footer_and_properties", &self.footer_and_properties.len())
-            .field("segment_offsets", &self.segment_offsets.len())
+            .field(
+                "segment_offsets",
+                &self.segment_offsets.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }
@@ -82,7 +85,8 @@ impl TinyMeta {
     }
 
     pub fn marshal(&self) -> Result<Vec<u8>> {
-        let include_segment_offsets = !self.segment_offsets.is_empty();
+        let include_segment_offsets = self.segment_offsets.is_some();
+        let segment_offsets_len = self.segment_offsets.as_ref().map_or(0, Vec::len);
         let flag = include_segment_offsets
             .then_some(TinyMetaFlags::SEGMENT_OFFSETS)
             .unwrap_or_default();
@@ -93,15 +97,15 @@ impl TinyMeta {
             + U8_SIZE
             + U32_SIZE
             + self.footer_and_properties.len()
-            + include_segment_offsets as usize * (U32_SIZE + self.segment_offsets.len() * U64_SIZE);
+            + include_segment_offsets as usize * (U32_SIZE + segment_offsets_len * U64_SIZE);
         let mut buf = Vec::with_capacity(cap);
         buf.put_u64_le(self.file_id);
         buf.put_u8(flag.bits());
         buf.put_u32_le(box_try!(self.footer_and_properties.len().try_into()));
         buf.put_slice(&self.footer_and_properties);
-        if include_segment_offsets {
-            buf.put_u32_le(box_try!(self.segment_offsets.len().try_into()));
-            for offset in &self.segment_offsets {
+        if let Some(segment_offsets) = &self.segment_offsets {
+            buf.put_u32_le(box_try!(segment_offsets.len().try_into()));
+            for offset in segment_offsets {
                 buf.put_u64_le(*offset);
             }
         }
@@ -131,7 +135,7 @@ impl TinyMeta {
         buf.advance(footer_and_properties_len);
 
         let segment_offsets = if !flag.contains(TinyMetaFlags::SEGMENT_OFFSETS) {
-            vec![]
+            None
         } else {
             if buf.remaining() < U32_SIZE {
                 return Err(Error::CorruptedMetaPack(format!(
@@ -159,7 +163,7 @@ impl TinyMeta {
             for _ in 0..segment_offsets_len {
                 segment_offsets.push(buf.get_u64_le());
             }
-            segment_offsets
+            Some(segment_offsets)
         };
 
         Ok(TinyMeta {
@@ -285,8 +289,7 @@ impl SstTinyMeta {
                 sstable
                     .try_get_auto_ia_file()
                     .map(|f| f.ia_file.segment_offsets.clone())
-            })
-            .unwrap_or_default();
+            });
 
         Self {
             inner: TinyMeta {
@@ -690,6 +693,32 @@ struct MetaPackWorker {
     written_bytes_after_try_compact: u64,
 }
 
+#[derive(Default)]
+struct ExistedFiles {
+    sst_files: HashSet<u64>,
+    sst_ia_files: HashSet<u64>,
+    blacklist: HashSet<u64>,
+}
+
+impl ExistedFiles {
+    fn len(&self) -> usize {
+        // Ignore the overlapped files (IaAutoFiles only, which should be rare).
+        self.sst_files.len() + self.sst_ia_files.len() + self.blacklist.len()
+    }
+
+    fn contains(&self, tiny_meta: &TinyMeta) -> bool {
+        let file_id = tiny_meta.file_id;
+        if self.blacklist.contains(&file_id) {
+            return true;
+        }
+        if tiny_meta.segment_offsets.is_some() {
+            self.sst_ia_files.contains(&file_id)
+        } else {
+            self.sst_files.contains(&file_id)
+        }
+    }
+}
+
 impl MetaPackWorker {
     fn run(&mut self) {
         self.refresh_metrics();
@@ -770,7 +799,7 @@ impl MetaPackWorker {
         }
     }
 
-    fn compact(&mut self, exist_files: HashSet<u64>) -> KvResult<()> {
+    fn compact(&mut self, exist_files: ExistedFiles) -> KvResult<()> {
         let start_time = Instant::now_coarse();
 
         if let Some(writer) = self.writer.as_mut() {
@@ -806,7 +835,7 @@ impl MetaPackWorker {
             .ctx("compact.write_header")?;
 
         for tiny_meta in reader.metas.values() {
-            if exist_files.contains(&tiny_meta.file_id) {
+            if exist_files.contains(tiny_meta) {
                 match tiny_meta.marshal() {
                     Ok(data) => {
                         compact_writer.write_all(&data).ctx("compact.write")?;
@@ -859,17 +888,20 @@ impl MetaPackWorker {
         Ok(())
     }
 
-    fn collect_exist_files(&self) -> HashSet<u64> {
-        let mut exist_files = HashSet::default();
+    fn collect_exist_files(&self) -> ExistedFiles {
+        let mut exist_files = ExistedFiles::default();
 
-        exist_files.extend(self.kv.get_files_in_blacklist().as_ref());
+        let blacklist = self.kv.get_files_in_blacklist();
+        exist_files.blacklist.extend(blacklist.as_ref());
 
         let shard_id_vers = self.kv.get_all_shard_id_vers();
         for id_ver in shard_id_vers {
             let Some(shard) = self.kv.get_shard(id_ver.id) else {
                 continue;
             };
-            exist_files.extend(shard.get_all_sst_files());
+            let (local_files, ia_files) = shard.get_local_sst_files();
+            exist_files.sst_files.extend(local_files);
+            exist_files.sst_ia_files.extend(ia_files);
             // TODO: Handle other file types.
         }
 
@@ -887,10 +919,12 @@ mod tests {
 
     use bytes::Bytes;
     use rand::prelude::*;
+    use schema::schema::{StorageClass, StorageClassSpec};
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
+        ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
         table::{
             file::InMemFile,
             sstable::{
@@ -899,59 +933,40 @@ mod tests {
             },
             ChecksumType, InnerKey, Value, NO_COMPRESSION,
         },
-        ShardCf, ShardCfBuilder, ShardDataBuilder,
+        ShardCf, ShardCfBuilder, ShardDataBuilder, STORAGE_CLASS_KEY,
     };
 
     #[test]
     fn test_tiny_meta() {
-        // Test round-trip marshaling/unmarshaling
+        // Test round-trip marshaling/unmarshaling.
         let footer_and_properties = Bytes::from_static(b"footer and properties data");
-        let segment_offsets = vec![3, 7, 11];
-        let original = TinyMeta {
-            file_id: 98765,
-            footer_and_properties: footer_and_properties.clone(),
-            segment_offsets: segment_offsets.clone(),
-        };
+        let cases = [
+            (98765, Some(vec![3, 7, 11])),
+            (123, None),
+            (456, Some(vec![])),
+        ];
 
-        // Marshal
-        let marshaled = original.marshal().expect("marshal should succeed");
-        assert!(!marshaled.is_empty());
+        for (file_id, segment_offsets) in cases {
+            let original = TinyMeta {
+                file_id,
+                footer_and_properties: footer_and_properties.clone(),
+                segment_offsets,
+            };
 
-        // Unmarshal
-        let mut slice: &[u8] = &marshaled;
-        let restored = TinyMeta::unmarshal(&mut slice).expect("unmarshal should succeed");
+            let marshaled = original.marshal().expect("marshal should succeed");
+            assert!(!marshaled.is_empty());
 
-        assert_eq!(restored.file_id, original.file_id);
-        assert_eq!(
-            restored.footer_and_properties,
-            original.footer_and_properties
-        );
-        assert_eq!(restored.segment_offsets, original.segment_offsets);
-        assert!(slice.is_empty()); // All data should be consumed
-    }
+            let mut slice: &[u8] = &marshaled;
+            let restored = TinyMeta::unmarshal(&mut slice).expect("unmarshal should succeed");
 
-    #[test]
-    fn test_tiny_meta_empty_segment_offsets() {
-        // footer_and_properties is always present; segment_offsets is optional via
-        // flag.
-        let footer_and_properties = Bytes::from_static(b"footer and properties data");
-        let original = TinyMeta {
-            file_id: 123,
-            footer_and_properties: footer_and_properties.clone(),
-            segment_offsets: vec![],
-        };
-
-        let marshaled = original.marshal().expect("marshal should succeed");
-        let mut slice: &[u8] = &marshaled;
-        let restored = TinyMeta::unmarshal(&mut slice).expect("unmarshal should succeed");
-
-        assert_eq!(restored.file_id, original.file_id);
-        assert_eq!(
-            restored.footer_and_properties,
-            original.footer_and_properties
-        );
-        assert!(restored.segment_offsets.is_empty());
-        assert!(slice.is_empty());
+            assert_eq!(restored.file_id, original.file_id);
+            assert_eq!(
+                restored.footer_and_properties,
+                original.footer_and_properties
+            );
+            assert_eq!(restored.segment_offsets, original.segment_offsets);
+            assert!(slice.is_empty()); // All data should be consumed.
+        }
     }
 
     #[test]
@@ -1004,7 +1019,8 @@ mod tests {
     fn test_sst_tiny_meta() {
         // Test successful conversion with valid SST data
         let file_id = 12345;
-        let (tiny_meta, table_file_size, table_meta_off) = make_tiny_meta_ext(file_id, 20);
+        let (tiny_meta, table_data, table_meta_off) = make_tiny_meta_ext(file_id, 20, false);
+        let table_file_size = table_data.len() as u64;
 
         // Test TypedTinyMeta conversion
         let typed = tiny_meta.clone().try_convert_to(FileType::Sst);
@@ -1244,10 +1260,16 @@ mod tests {
         let (test_engine, _applier_tx) = crate::tests::new_test_engine();
 
         let shard = test_engine.get_shard(1).unwrap();
+        let (meta1, data1, _) = make_tiny_meta_ext(1, 30, false);
+        let (meta2, data2, _) = make_tiny_meta_ext(2, 30, false);
+        let (meta3, data3, _) = make_tiny_meta_ext(3, 30, false);
+        let t1 = make_sstable_from_data(1, data1);
+        let t2 = make_sstable_from_data(2, data2);
+        let t3 = make_sstable_from_data(3, data3);
         let mut cf_builder = ShardCfBuilder::new(0);
-        for file_id in 1..=3u64 {
-            cf_builder.add_table(make_sstable(file_id, 20), 1);
-        }
+        cf_builder.add_table(t1.clone(), 1);
+        cf_builder.add_table(t2.clone(), 1);
+        cf_builder.add_table(t3.clone(), 1);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
         shard.set_data(builder.build());
@@ -1258,7 +1280,12 @@ mod tests {
         let mut metas = Vec::new();
         let mut keep = HashMap::default();
         for file_id in 1..=20u64 {
-            let meta = make_tiny_meta(file_id, 30);
+            let meta = match file_id {
+                1 => meta1.clone(),
+                2 => meta2.clone(),
+                3 => meta3.clone(),
+                _ => make_tiny_meta_ext(file_id, 30, false).0,
+            };
             if file_id <= 3 {
                 keep.insert(file_id, meta.clone());
             }
@@ -1306,6 +1333,72 @@ mod tests {
         }
         for file_id in 4..=20u64 {
             assert!(reader.get(file_id).is_none());
+        }
+
+        // Transit to IA
+        {
+            let sc_spec: StorageClassSpec = StorageClass::Ia.into();
+            shard.set_property(STORAGE_CLASS_KEY, &sc_spec.marshal());
+
+            let ia_rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_name("ia-mgr")
+                .enable_all()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let options = IaManagerOptionsBuilder::default().build().unwrap();
+            let mgr = IaManager::new(options, test_engine.fs.clone(), None, ia_rt.into()).unwrap();
+
+            let (ia_meta1, ia_data1, _) = make_tiny_meta_ext(1, 30, true);
+            let (ia_meta21, ia_data21, _) = make_tiny_meta_ext(21, 30, true);
+            let ia_t1 = convert_local_sst_to_ia(&make_sstable_from_data(1, ia_data1), mgr.clone());
+            let ia_t21 = convert_local_sst_to_ia(&make_sstable_from_data(21, ia_data21), mgr);
+
+            let mut ia_cf_builder = ShardCfBuilder::new(0);
+            ia_cf_builder.add_table(ia_t1, 1);
+            ia_cf_builder.add_table(ia_t21, 1);
+            let mut builder = ShardDataBuilder::new(shard.get_data());
+            builder.set_cfs([ia_cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+            shard.set_data(builder.build());
+
+            let mut ia_metas = Vec::new();
+            let mut ia_keep = HashMap::default();
+            for meta in [ia_meta1, ia_meta21] {
+                ia_keep.insert(meta.file_id, meta.clone());
+                ia_metas.push(meta);
+            }
+
+            let ia_total_bytes: usize = ia_metas.iter().map(|m| m.marshal().unwrap().len()).sum();
+            let ia_config = MetaPackConfig {
+                enabled: true,
+                max_pending: 1024,
+                try_compact_threshold: ReadableSize(ia_total_bytes as u64),
+                compact_ratio: 1.0,
+            };
+
+            let mut packer = MetaPacker::new(pack_path.clone(), ia_config.clone()).unwrap();
+            packer.start_worker(test_engine.deref().clone()).unwrap();
+            let scheduler = packer.get_scheduler();
+
+            for meta in ia_metas {
+                scheduler.try_pack(meta);
+            }
+            packer.stop();
+
+            let mut restarted = MetaPacker::new(pack_path, ia_config).unwrap();
+            let reader = restarted.take_reader().unwrap();
+            assert_eq!(reader.len(), ia_keep.len());
+            for (file_id, expected_meta) in ia_keep {
+                let got = reader.get(file_id).expect("meta should exist");
+                assert_eq!(
+                    got.footer_and_properties,
+                    expected_meta.footer_and_properties
+                );
+                assert_eq!(got.segment_offsets, expected_meta.segment_offsets);
+            }
+            for file_id in 2..=20u64 {
+                assert!(reader.get(file_id).is_none());
+            }
         }
     }
 
@@ -1400,8 +1493,7 @@ mod tests {
         }
     }
 
-    fn make_sstable(file_id: u64, n: usize) -> SsTable {
-        let (data, ..) = make_sstable_data(file_id, n, 7, 10, false);
+    fn make_sstable_from_data(file_id: u64, data: Bytes) -> SsTable {
         let file = InMemFile::new(file_id, data);
         SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
     }
@@ -1457,32 +1549,46 @@ mod tests {
 
     // Helper function to create a valid TinyMeta
     fn make_tiny_meta(file_id: u64, n: usize) -> TinyMeta {
-        let (tiny_meta, ..) = make_tiny_meta_ext(file_id, n);
+        let with_offsets = thread_rng().gen_ratio(1, 2);
+        let (tiny_meta, ..) = make_tiny_meta_ext(file_id, n, with_offsets);
         tiny_meta
     }
 
     fn make_tiny_meta_ext(
         file_id: u64,
         n: usize,
+        with_offsets: bool,
     ) -> (
         TinyMeta,
-        u64, // table_file_size
+        Bytes, // table_data
         u64, // meta_off
     ) {
         let (table_data, tiny_meta_off, meta_off) = make_sstable_data(file_id, n, 7, 10, false);
-        let table_file_size = table_data.len() as u64;
         let mut rng = thread_rng();
         let amount = rng.gen_range(0..5);
-        let segment_offsets = (0..meta_off).choose_multiple(&mut rng, amount);
+        let segment_offsets = with_offsets.then(|| (0..meta_off).choose_multiple(&mut rng, amount));
         (
             TinyMeta {
                 file_id,
                 footer_and_properties: table_data.slice(tiny_meta_off as usize..),
                 segment_offsets,
             },
-            table_file_size,
+            table_data,
             meta_off,
         )
+    }
+
+    fn convert_local_sst_to_ia(t: &SsTable, mgr: IaManager) -> SsTable {
+        let meta_data = t
+            .file()
+            .read(
+                t.meta_offset() as u64,
+                t.size() as usize - t.meta_offset() as usize,
+            )
+            .unwrap();
+        let meta_file = InMemFile::new(t.id(), meta_data);
+        let ia_file = IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None).unwrap();
+        SsTable::new(Arc::new(ia_file), BlockCache::None, None).unwrap()
     }
 
     // Helper function to create a TinyMeta with invalid SST footer data
@@ -1516,7 +1622,7 @@ mod tests {
         TinyMeta {
             file_id,
             footer_and_properties: Bytes::from(sst_data),
-            segment_offsets: vec![],
+            segment_offsets: None,
         }
     }
 }
