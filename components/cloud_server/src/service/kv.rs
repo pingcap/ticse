@@ -1777,7 +1777,20 @@ fn future_copr<E: Engine>(
         ctx.get_trace_control_flags(),
     ));
     let ret = copr.parse_and_handle_unary_request(req, peer);
-    async move { Ok(ret.await) }.boxed()
+    async move {
+        let resp = ret.await;
+        // Log response size for debugging memory issues
+        let resp_size = resp.compute_size() as usize;
+        if resp_size > 512 * 1024 {
+            // Log if response > 512KB
+            info!("[DEBUG-GRPC-MEM] large coprocessor response";
+                "resp_size" => resp_size,
+                "data_len" => resp.data.len(),
+            );
+        }
+        Ok(resp)
+    }
+    .boxed()
 }
 
 macro_rules! txn_command_future {
