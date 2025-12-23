@@ -260,8 +260,13 @@ mod tests {
     use std::sync::Arc;
 
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
-    use tikv_util::config::VersionTrack;
+    use tikv_util::config::{ReadableSize, VersionTrack};
 
+    use super::{
+        BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO, DEFAULT_BIG_REGION_BYTE_THRESHOLD,
+        DEFAULT_BIG_REGION_QPS_THRESHOLD, DEFAULT_BYTE_THRESHOLD, DEFAULT_QPS_THRESHOLD,
+        REGION_CPU_OVERLOAD_THRESHOLD_RATIO,
+    };
     use crate::store::{
         worker::split_config::{get_sample_num, DEFAULT_SAMPLE_NUM},
         SplitConfig, SplitConfigManager,
@@ -286,12 +291,6 @@ mod tests {
 
     #[test]
     fn test_optimize_for_small_region() {
-        use tikv_util::config::ReadableSize;
-
-        use super::{
-            DEFAULT_BYTE_THRESHOLD, DEFAULT_QPS_THRESHOLD, REGION_CPU_OVERLOAD_THRESHOLD_RATIO,
-        };
-
         let mut cfg = SplitConfig::default();
         // Small region (1GB < 4GB threshold)
         cfg.optimize_for(ReadableSize::gb(1));
@@ -306,13 +305,6 @@ mod tests {
 
     #[test]
     fn test_optimize_for_big_region() {
-        use tikv_util::config::ReadableSize;
-
-        use super::{
-            BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO, DEFAULT_BIG_REGION_BYTE_THRESHOLD,
-            DEFAULT_BIG_REGION_QPS_THRESHOLD,
-        };
-
         let mut cfg = SplitConfig::default();
         // Big region (5GB >= 4GB threshold)
         cfg.optimize_for(ReadableSize::gb(5));
@@ -328,13 +320,6 @@ mod tests {
 
     #[test]
     fn test_optimize_for_boundary_region() {
-        use tikv_util::config::ReadableSize;
-
-        use super::{
-            BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO, DEFAULT_BIG_REGION_BYTE_THRESHOLD,
-            DEFAULT_BIG_REGION_QPS_THRESHOLD,
-        };
-
         let mut cfg = SplitConfig::default();
         // Exactly 4GB (boundary case, should use big region thresholds)
         cfg.optimize_for(ReadableSize::gb(4));
@@ -350,8 +335,6 @@ mod tests {
 
     #[test]
     fn test_optimize_for_respects_explicit_config() {
-        use tikv_util::config::ReadableSize;
-
         let mut cfg = SplitConfig::default();
         // Set explicit values before optimization
         cfg.qps_threshold = Some(5000);
