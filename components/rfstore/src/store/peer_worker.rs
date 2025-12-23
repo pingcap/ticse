@@ -266,11 +266,6 @@ impl RaftWorker {
                 return;
             }
 
-            info!(
-                "debugging for loopping, store_id: {}, handle store msg costs: {:?}",
-                store_id,
-                loop_start.saturating_elapsed()
-            );
             let start = tikv_util::time::Instant::now_coarse();
             if self.receive_msgs(&mut inboxes).is_err() {
                 return; // channel closed, exit loop
