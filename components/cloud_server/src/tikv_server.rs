@@ -20,7 +20,7 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic::AtomicU64, Arc, Once},
+    sync::{Arc, Once},
     thread, u64,
 };
 
@@ -37,6 +37,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use kvengine::{
     dfs::Dfs,
+    ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
     IoContext,
 };
@@ -50,13 +51,7 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{
-    coprocessor::{
-        BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
-        RawConsistencyCheckObserver,
-    },
-    RegionInfoAccessor,
-};
+use raftstore::{coprocessor::CoprocessorHost, RegionInfoAccessor};
 use resource_control::{
     CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
     TransferLeaderSubscriber,
@@ -76,17 +71,15 @@ use tikv::{
     coprocessor,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
-        config::Config as ServerConfig, lock_manager::LockManager, raftkv::ReplicaReadLockChecker,
-        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID,
+        config::Config as ServerConfig, lock_manager::LockManager, CPU_CORES_QUOTA_GAUGE,
+        DEFAULT_CLUSTER_ID,
     },
     storage::{
-        mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
         SCHED_WRITE_FLOW_GAUGE,
     },
     tikv_build_version,
 };
-use tikv_kv::Engine;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
@@ -137,7 +130,7 @@ pub struct TikvServer {
     raft_kv: Option<RaftKv>,
     servers: Option<Servers>,
     region_info_accessor: RegionInfoAccessor,
-    coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
+    coprocessor_host: Option<CoprocessorHost>,
     to_stop: Vec<Box<dyn Stop>>,
     lock_files: Vec<File>,
     concurrency_manager: ConcurrencyManager,
@@ -230,6 +223,8 @@ impl TikvServer {
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
         {
+            info!("disable IA because builtin DFS is used");
+            config.kvengine.ia = IaConfig::disabled();
             let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
             Arc::new(builtin_dfs)
         } else if dfs_conf.s3_endpoint == "memory" {
@@ -438,13 +433,10 @@ impl TikvServer {
         if !config.rocksdb.wal_dir.is_empty() {
             ensure_dir_exist(&config.rocksdb.wal_dir).unwrap();
         }
-        if config.raft_engine.enable {
-            ensure_dir_exist(&config.raft_engine.config().dir).unwrap();
-        } else {
-            ensure_dir_exist(&config.raft_store.raftdb_path).unwrap();
-            if !config.raftdb.wal_dir.is_empty() {
-                ensure_dir_exist(&config.raftdb.wal_dir).unwrap();
-            }
+
+        ensure_dir_exist(&config.raft_store.raftdb_path).unwrap();
+        if !config.raftdb.wal_dir.is_empty() {
+            ensure_dir_exist(&config.raftdb.wal_dir).unwrap();
         }
 
         check_system_config(&config);
@@ -795,22 +787,6 @@ impl TikvServer {
         }
         let importer = Arc::new(importer);
 
-        // `ConsistencyCheckObserver` must be registered before `Node::start`.
-        let safe_point = Arc::new(AtomicU64::new(0));
-        let observer = match self.config.coprocessor.consistency_check_method {
-            ConsistencyCheckMethod::Mvcc => {
-                BoxConsistencyCheckObserver::new(MvccConsistencyCheckObserver::new(safe_point))
-            }
-            ConsistencyCheckMethod::Raw => {
-                BoxConsistencyCheckObserver::new(RawConsistencyCheckObserver::default())
-            }
-        };
-        self.coprocessor_host
-            .as_mut()
-            .unwrap()
-            .registry
-            .register_consistency_check_observer(100, observer);
-
         node.start(
             self.raw_engines.clone(),
             Box::new(server.transport()),
@@ -845,7 +821,6 @@ impl TikvServer {
             self.config.import.clone(),
             self.config.raft_store.raft_entry_max_size,
             self.router.clone(),
-            raft_kv.kv_engine().unwrap(),
             servers.importer.clone(),
         );
         if servers
@@ -881,7 +856,7 @@ impl TikvServer {
         // Backup service.
         let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
         let backup_scheduler = backup_worker.scheduler();
-        let backup_service = backup::Service::<kvengine::Engine>::new(backup_scheduler);
+        let backup_service = backup::Service::new(backup_scheduler);
         if servers
             .server
             .register_service(create_backup(backup_service))
@@ -894,7 +869,6 @@ impl TikvServer {
             servers.node.id(),
             raft_kv.clone(),
             self.region_info_accessor.clone(),
-            raft_kv.kv_engine().unwrap(),
             self.config.backup.clone(),
             self.concurrency_manager.clone(),
             self.config.storage.api_version(),
@@ -1193,6 +1167,7 @@ impl TikvServer {
             opt_ks_gc_sp_cache,
             master_key,
             security_mgr,
+            true,
         )?;
         Ok((kv_engine, sender, receiver))
     }
