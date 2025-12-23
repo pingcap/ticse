@@ -248,7 +248,7 @@ impl ServiceWorker {
     fn handle_write(&mut self, wb: Vec<PeerBatch>) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
-            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb).unwrap();
+            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false).unwrap();
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;

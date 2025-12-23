@@ -56,7 +56,7 @@ use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    debug, defer, info,
+    debug, info,
     store::new_learner_peer,
     time, warn,
 };

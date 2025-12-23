@@ -428,7 +428,13 @@ impl RfEngineCore {
         let wb = Arc::new(wb.into_vector());
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
-        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
+
+        let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
+        let last_rotation_gap = Duration::from_millis((now_unix_millis() - last_rotation) as u64);
+        let need_rotate = self
+            .max_epoch_snapshot_interval
+            .is_some_and(|interval| self.lightweight && last_rotation_gap > interval);
+        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
         if rotated {
             self.last_rotate_time
                 .store(now_unix_millis(), Ordering::SeqCst);
@@ -436,7 +442,7 @@ impl RfEngineCore {
             if let Err(e) = self.task_sender.send(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1, // the epoch of the old raft log
                 cache_wb_for_compact: true,
-                require_snapshot: false,
+                require_snapshot: need_rotate,
             }) {
                 warn!("send service rotate task failed: {:?}", e);
             }
@@ -452,41 +458,7 @@ impl RfEngineCore {
             file_off.saturating_sub(old_file_off)
         } as usize;
 
-        let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
-        let last_rotation_gap = Duration::from_millis((now_unix_millis() - last_rotation) as u64);
-        if let Some(interval) = self.max_epoch_snapshot_interval
-            && self.lightweight
-            && last_rotation_gap > interval
-            && self.safe_to_rotate_in(epoch_id)
-        {
-            warn!("max_epoch_snapshot_interval exceeded, force rotate.";
-                "last_rotation_gap_ms" => last_rotation_gap.as_millis(),
-                "interval_ms" => interval.as_millis(),
-                "current_epoch" => epoch_id,
-            );
-
-            self.last_rotate_time
-                .store(now_unix_millis(), Ordering::SeqCst);
-            let now = Instant::now_coarse();
-            writer.open_file(epoch_id + 1, 0)?;
-            self.current_epoch_id.store(epoch_id + 1, Ordering::SeqCst);
-            ENGINE_ROTATE_DURATION_HISTOGRAM.observe(now.saturating_elapsed_secs());
-
-            if let Err(e) = self.task_sender.send(ServiceTask::Rotate {
-                epoch_id,
-                cache_wb_for_compact: true,
-                require_snapshot: true,
-            }) {
-                warn!("send service rotate task failed: {:?}", e);
-            }
-        }
-
         Ok(write_size)
-    }
-
-    fn safe_to_rotate_in(&self, epoch_id: u32) -> bool {
-        let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
-        compacted_epoch + 4 > epoch_id
     }
 
     pub fn is_empty(&self) -> bool {
