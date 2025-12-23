@@ -67,7 +67,7 @@ impl BruteScoredSearcher {
             total_tokens: 0,
             per_row_per_token_hits: Vec::new(),
             per_token_doc_hits: vec![0; query.query_tokens().len()],
-            buf_per_token_hits: Vec::new(),
+            buf_per_token_hits: vec![0; query.query_tokens().len()],
         })
     }
 
@@ -95,9 +95,7 @@ impl BruteScoredSearcher {
         // We don't actually store the tokenlized data, only store metadata,
         // which is enough.
 
-        self.buf_per_token_hits.clear();
-        self.buf_per_token_hits
-            .resize(self.query.query_tokens().len(), 0);
+        self.buf_per_token_hits.fill(0);
 
         let mut this_doc_tokens = 0u32;
         let mut src_tokens = self.text_tokenizer.token_stream(body);
@@ -123,6 +121,58 @@ impl BruteScoredSearcher {
                 self.per_token_doc_hits[idx] += 1;
             }
         }
+    }
+
+    /// Scores a single document using globally prepared BM25 weights.
+    ///
+    /// This is used by readers that need to score unindexed rows while keeping
+    /// scores comparable to indexed hits.
+    ///
+    /// Returns 0.0 when the document is empty or does not match any query term.
+    pub fn score_document(&mut self, body: &str) -> f32 {
+        debug_assert!(
+            self.need_score,
+            "score_document should only be used for WithScore queries"
+        );
+        debug_assert!(
+            self.query.prepared_bm25().is_some(),
+            "score_document requires prepared BM25 statistics"
+        );
+        let prepared = self.query.prepared_bm25().unwrap();
+        debug_assert_eq!(
+            prepared.weights_by_token_idx().len(),
+            self.query.query_tokens().len(),
+            "PreparedBm25 must be aligned to query_tokens"
+        );
+
+        self.buf_per_token_hits.fill(0);
+
+        let mut dl = 0u32;
+        let mut token_stream = self.text_tokenizer.token_stream(body);
+        while token_stream.advance() {
+            let token = token_stream.token();
+            dl += 1;
+            if let Some(&idx) = self.query.query_tokens().get(token.text.as_str()) {
+                self.buf_per_token_hits[idx] += 1;
+            }
+        }
+        if dl == 0 {
+            return 0.0;
+        }
+
+        let fieldnorm_id = crate::fieldnorm_to_id(dl);
+        let weights = prepared.weights_by_token_idx();
+        let token_occurs = self.query.token_occurs();
+
+        let mut score = 0.0f32;
+        for idx in 0..weights.len() {
+            let tf = self.buf_per_token_hits[idx];
+            if tf == 0 {
+                continue;
+            }
+            score += weights[idx].score(fieldnorm_id, tf) * (token_occurs[idx] as f32);
+        }
+        score
     }
 
     pub fn add_null(&mut self) {
@@ -382,6 +432,43 @@ mod tests {
         for query in queries {
             assert_scores_eq(query)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_score_document_same_as_index_with_prepared_stats() -> Result<()> {
+        let idx = crate::index_for_test(SCORE_SAMPLE_DOCS)?.finalize()?;
+        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
+
+        let query_obj = make_scored_query(&PlainFtsQueryInfo {
+            query: "machine learning machine learning".to_string(),
+            tokenizer: "STANDARD_V1".to_string(),
+            ..Default::default()
+        });
+
+        let mut results_index = Vec::new();
+        index_reader.search(&query_obj, &mut results_index)?;
+        let index_score = results_index
+            .iter()
+            .find(|r| r.doc_id == 0)
+            .map(|r| r.score)
+            .expect("doc 0 should match query");
+        assert!(index_score.is_finite());
+        assert!(index_score > 0.0);
+
+        let mut stats = crate::Bm25Stats::empty(&query_obj);
+        index_reader.accumulate_bm25_stats(&query_obj, &mut stats)?;
+        assert!(query_obj.prepare_bm25_once(stats)?);
+
+        let mut brute = BruteScoredSearcher::new(&query_obj)?;
+        let brute_score = brute.score_document(SCORE_SAMPLE_DOCS[0]);
+        assert!(brute_score.is_finite());
+        assert!(
+            (brute_score - index_score).abs() < 0.001,
+            "Score mismatch: index={} brute={}",
+            index_score,
+            brute_score
+        );
         Ok(())
     }
 }
