@@ -11,15 +11,27 @@ use tikv_util::{
     info,
 };
 
+// The constants below are migrated from tikv/tikv:
+// https://github.com/tikv/tikv/blob/master/components/raftstore/src/store/worker/split_config.rs
+// The threshold values are empirically determined based on TiKV's production
+// experience to balance between avoiding hot regions and preventing excessive
+// region splits.
+
 const DEFAULT_DETECT_TIMES: u64 = 10;
 const DEFAULT_SAMPLE_THRESHOLD: u64 = 100;
 pub(crate) const DEFAULT_SAMPLE_NUM: usize = 20;
+// Default QPS threshold for triggering load-based split on normal regions.
 pub const DEFAULT_QPS_THRESHOLD: usize = 3000;
+// Higher QPS threshold for big regions (>=4GB) to avoid excessive splitting.
+// Big regions typically have more data and can handle higher load before
+// splitting becomes beneficial.
 pub const DEFAULT_BIG_REGION_QPS_THRESHOLD: usize = 7000;
+// Default byte threshold (30MB) for triggering load-based split.
 pub const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
+// Higher byte threshold (100MB) for big regions to reduce split frequency.
 pub const DEFAULT_BIG_REGION_BYTE_THRESHOLD: usize = 100 * 1024 * 1024;
-// Regions larger than this size (in MB) are considered big regions
-// and will use higher thresholds to avoid excessive splitting.
+// Regions larger than this size (4GB) are considered big regions and will use
+// higher thresholds to avoid excessive splitting.
 const LARGE_REGION_SIZE_IN_MB: u64 = 4096;
 
 // We get balance score by
@@ -51,7 +63,10 @@ const DEFAULT_UNIFIED_READ_POOL_THREAD_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.8;
 // `REGION_CPU_OVERLOAD_THRESHOLD_RATIO` as a percentage of the Unified Read
 // Poll, it will be added into the hot region list and may be split later as the
 // top hot CPU region.
+// Default CPU overload threshold ratio (25%) for normal regions.
 pub const REGION_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.25;
+// Higher CPU overload threshold ratio (75%) for big regions to tolerate more
+// CPU load before triggering splits.
 pub const BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.75;
 
 lazy_static! {
@@ -267,5 +282,87 @@ mod tests {
         cfg_manager.dispatch(config_change).unwrap();
 
         assert_eq!(get_sample_num(), 50);
+    }
+
+    #[test]
+    fn test_optimize_for_small_region() {
+        use tikv_util::config::ReadableSize;
+
+        use super::{
+            DEFAULT_BYTE_THRESHOLD, DEFAULT_QPS_THRESHOLD, REGION_CPU_OVERLOAD_THRESHOLD_RATIO,
+        };
+
+        let mut cfg = SplitConfig::default();
+        // Small region (1GB < 4GB threshold)
+        cfg.optimize_for(ReadableSize::gb(1));
+
+        assert_eq!(cfg.qps_threshold(), DEFAULT_QPS_THRESHOLD);
+        assert_eq!(cfg.byte_threshold(), DEFAULT_BYTE_THRESHOLD);
+        assert!(
+            (cfg.region_cpu_overload_threshold_ratio() - REGION_CPU_OVERLOAD_THRESHOLD_RATIO).abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn test_optimize_for_big_region() {
+        use tikv_util::config::ReadableSize;
+
+        use super::{
+            BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO, DEFAULT_BIG_REGION_BYTE_THRESHOLD,
+            DEFAULT_BIG_REGION_QPS_THRESHOLD,
+        };
+
+        let mut cfg = SplitConfig::default();
+        // Big region (5GB >= 4GB threshold)
+        cfg.optimize_for(ReadableSize::gb(5));
+
+        assert_eq!(cfg.qps_threshold(), DEFAULT_BIG_REGION_QPS_THRESHOLD);
+        assert_eq!(cfg.byte_threshold(), DEFAULT_BIG_REGION_BYTE_THRESHOLD);
+        assert!(
+            (cfg.region_cpu_overload_threshold_ratio() - BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO)
+                .abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn test_optimize_for_boundary_region() {
+        use tikv_util::config::ReadableSize;
+
+        use super::{
+            BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO, DEFAULT_BIG_REGION_BYTE_THRESHOLD,
+            DEFAULT_BIG_REGION_QPS_THRESHOLD,
+        };
+
+        let mut cfg = SplitConfig::default();
+        // Exactly 4GB (boundary case, should use big region thresholds)
+        cfg.optimize_for(ReadableSize::gb(4));
+
+        assert_eq!(cfg.qps_threshold(), DEFAULT_BIG_REGION_QPS_THRESHOLD);
+        assert_eq!(cfg.byte_threshold(), DEFAULT_BIG_REGION_BYTE_THRESHOLD);
+        assert!(
+            (cfg.region_cpu_overload_threshold_ratio() - BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO)
+                .abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn test_optimize_for_respects_explicit_config() {
+        use tikv_util::config::ReadableSize;
+
+        let mut cfg = SplitConfig::default();
+        // Set explicit values before optimization
+        cfg.qps_threshold = Some(5000);
+        cfg.byte_threshold = Some(50 * 1024 * 1024);
+        cfg.region_cpu_overload_threshold_ratio = Some(0.5);
+
+        // Even for big region, explicit values should be preserved
+        cfg.optimize_for(ReadableSize::gb(5));
+
+        assert_eq!(cfg.qps_threshold(), 5000);
+        assert_eq!(cfg.byte_threshold(), 50 * 1024 * 1024);
+        assert!((cfg.region_cpu_overload_threshold_ratio() - 0.5).abs() < f64::EPSILON);
     }
 }
