@@ -66,6 +66,7 @@ use tikv_util::{
 };
 use time::Timespec;
 use trace_event::types::TraceContext;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
 
@@ -2795,7 +2796,14 @@ impl Peer {
             "peer_id" => self.peer.get_id(),
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
+        let time = monotonic_raw_now();
         for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+            cb.read_tracker().map(|tracker| {
+                GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                    t.metrics.read_index_confirm_wait_nanos =
+                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                })
+            });
             // leader reports key is locked
             if let Some(locked) = read.locked.take() {
                 let mut response = raft_cmdpb::Response::default();
