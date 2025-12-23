@@ -1720,7 +1720,6 @@ mod tests {
         drop(engine);
 
         let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
-        // SHOULD NOT BE NONE !
         assert_eq!(
             val1_vec.as_slice(),
             engine.get_state(peer_id, &key1_vec).unwrap().as_ref()

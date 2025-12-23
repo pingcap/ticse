@@ -1,11 +1,13 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(any(test, feature = "testexport"))]
+use std::sync::atomic::AtomicBool;
 use std::{
     fmt, fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -121,7 +123,7 @@ impl ServiceWorker {
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
     ) -> Self {
         let engine_id = manifest.engine_id.clone();
-        let epoch_id = manifest.epoch_id;
+        let epoch_id = manifest.epoch_id + 1;
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
         let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
         let mut compact_worker = CompactWorker::new(
