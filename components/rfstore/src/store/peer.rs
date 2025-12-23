@@ -1213,7 +1213,7 @@ impl Peer {
             return pending_peers;
         }
 
-        // TODO: add metrics
+        // TODO: add metrics.
         let progresses = status.progress.unwrap().iter();
         for (&id, progress) in progresses {
             if id == self.peer.get_id() {
