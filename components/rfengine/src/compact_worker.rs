@@ -195,7 +195,7 @@ impl CompactWorker {
         let delay_epoches = self.delay_compaction_epoches;
         let compact_epoch = epoch_id.saturating_sub(delay_epoches);
         if compact_epoch <= self.manifest.epoch_id {
-            // Do not compact an smaller epoch.
+            // Do not compact at smaller epoch.
             info!(
                 "{}: skip duplicated epoch compaction at epoch {}",
                 engine_id, compact_epoch

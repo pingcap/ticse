@@ -111,7 +111,6 @@ impl ServiceWorker {
     pub(crate) fn new(
         dir: PathBuf,
         cfg: &RfEngineConfig,
-        epoch_id: u32,
         async_wal_writer: Option<WalWriter>,
         rx: Receiver<ServiceTask>,
         manifest: Manifest,
@@ -121,6 +120,7 @@ impl ServiceWorker {
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
     ) -> Self {
         let engine_id = manifest.engine_id.clone();
+        let epoch_id = manifest.epoch_id;
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
         let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
         let mut compact_worker = CompactWorker::new(
@@ -368,14 +368,23 @@ impl ServiceWorker {
     }
 
     fn handle_rotate(&mut self, epoch_id: u32) {
-        self.epoch_id.store(epoch_id + 1, Ordering::SeqCst);
+        let prev_region_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
+        assert_eq!(prev_region_id, epoch_id); // panic on unexpected to avoid data corruption.
         if let Some(writer) = self.async_wal_writer.as_mut() {
-            debug_assert_eq!(writer.epoch_id, epoch_id);
-            let file_off = writer.file_off;
-            writer.rotate().unwrap();
-            if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
-                // Send rotate task to object storage worker.
-                dfs_worker_handle.try_send(ObjectStorageTask::Rotate { epoch_id, file_off });
+            assert!(
+                writer.epoch_id >= epoch_id,
+                "invalid rotate epoch_id {}, async writer epoch_id {}",
+                epoch_id,
+                writer.epoch_id,
+            );
+            if writer.epoch_id == epoch_id {
+                let file_off = writer.file_off;
+                writer.rotate().unwrap();
+
+                if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
+                    // Send rotate task to object storage worker.
+                    dfs_worker_handle.try_send(ObjectStorageTask::Rotate { epoch_id, file_off });
+                }
             }
         }
         self.compact_worker_handle
