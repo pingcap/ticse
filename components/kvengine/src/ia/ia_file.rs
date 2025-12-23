@@ -137,7 +137,10 @@ impl IaFile {
                 f.segment_offsets = segment_offsets.clone();
             }
             Some(segment_offsets) => {
-                warn!("{} open for sst: invalid tiny meta segment offsets: {:?}", id, segment_offsets);
+                warn!(
+                    "{} open for sst: invalid tiny meta segment offsets: {:?}",
+                    id, segment_offsets
+                );
                 debug_assert!(false);
                 f.generate_segment_offsets_for_sst(&footer)?;
             }

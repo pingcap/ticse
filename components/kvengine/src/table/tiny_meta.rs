@@ -1561,7 +1561,7 @@ mod tests {
     ) -> (
         TinyMeta,
         Bytes, // table_data
-        u64, // meta_off
+        u64,   // meta_off
     ) {
         let (table_data, tiny_meta_off, meta_off) = make_sstable_data(file_id, n, 7, 10, false);
         let mut rng = thread_rng();
