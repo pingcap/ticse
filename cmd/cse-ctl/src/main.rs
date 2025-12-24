@@ -9,6 +9,7 @@ mod archive;
 mod backup;
 mod check_columnar;
 mod check_table;
+mod columnar;
 mod common;
 mod dfsgc;
 mod http;
@@ -18,6 +19,7 @@ mod region;
 mod resolve_lock;
 mod restore;
 mod schema_file;
+mod fts;
 mod sst;
 mod stats;
 mod test;
@@ -38,6 +40,7 @@ use crate::{
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_columnar::{execute_check_columnar, CheckColumnarArgs},
     check_table::{execute_check_table, CheckTableArgs},
+    columnar::{execute_show_columnar, ShowColumnarArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
@@ -45,6 +48,7 @@ use crate::{
     resolve_lock::{execute_resolve_lock, ResolveLockArgs},
     restore::{execute_restore_command, RestoreCommand},
     schema_file::{execute_show_schema, ShowSchemaArgs},
+    fts::{execute_show_fts, ShowFtsArgs},
     sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
     stats::{execute_stats, StatsArgs},
     test::{execute_test, TestArgs},
@@ -201,8 +205,10 @@ enum ShowCommands {
     Backup(ShowBackupArgs),
     BackupList(ShowBackupListArgs),
     Sst(ShowSstArgs),
+    Columnar(ShowColumnarArgs),
     ScanBadTableFile(ScanBadTableFileArgs),
     Archive(ShowArchiveArgs),
+    Fts(ShowFtsArgs),
     TxnChunk(ShowTxnChunkArgs),
     TxnLog(ShowTxnLogArgs),
     Schema(ShowSchemaArgs),
@@ -218,6 +224,12 @@ fn execute_show(args: ShowArgs) {
         }
         ShowCommands::Sst(args) => {
             execute_show_sst(args);
+        }
+        ShowCommands::Columnar(args) => {
+            execute_show_columnar(args);
+        }
+        ShowCommands::Fts(args) => {
+            execute_show_fts(args);
         }
         ShowCommands::ScanBadTableFile(args) => {
             execute_scan_bad_table(args);
