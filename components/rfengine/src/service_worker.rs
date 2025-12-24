@@ -378,14 +378,13 @@ impl ServiceWorker {
         if let Some(writer) = self.async_wal_writer.as_mut() {
             assert!(
                 writer.epoch_id >= epoch_id,
-                "invalid rotate epoch_id {}, async writer epoch_id {}",
+                "invalid rotate epoch {}, async writer epoch {}",
                 epoch_id,
                 writer.epoch_id,
             );
             if writer.epoch_id == epoch_id {
                 let file_off = writer.file_off;
                 writer.rotate().unwrap();
-
                 if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
                     // Send rotate task to object storage worker.
                     dfs_worker_handle.try_send(ObjectStorageTask::Rotate { epoch_id, file_off });
