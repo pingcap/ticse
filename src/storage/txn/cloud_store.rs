@@ -184,7 +184,9 @@ impl<S: Snapshot> CloudStore<S> {
             if let Some(val) = cache.get(snap, &raw_key, start_ts, has_lock) {
                 let hit_item = if cache.is_double_check() {
                     let origin_item = snap.get(WRITE_CF, &raw_key, start_ts).await;
-                    if origin_item.version != val.version {
+                    if origin_item.version != val.version
+                        || origin_item.get_value() != val.value.chunk()
+                    {
                         error!(
                             "value cache mismatch: read missing or invalid";
                             "key" => log_wrappers::Value::key(&raw_key),
