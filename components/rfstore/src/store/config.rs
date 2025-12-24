@@ -148,8 +148,6 @@ pub struct Config {
     /// If it is 0, it means io tasks are handled in store threads.
     #[online_config(skip)]
     pub store_io_pool_size: usize,
-    #[online_config(skip)]
-    pub store_io_notify_capacity: usize,
 
     #[online_config(skip)]
     pub future_poll_size: usize,
@@ -280,10 +278,6 @@ pub struct Config {
     // They represent the main operational parameters for Raftstore.
     // =====================================================================
 
-    // When the approximate size of raft log entries exceed this value,
-    // gc will be forced trigger.
-    pub raft_log_gc_size_limit: Option<ReadableSize>,
-
     // minimizes disruption when a partitioned node rejoins the cluster by using a two phase
     // election.
     #[online_config(skip)]
@@ -307,15 +301,19 @@ pub struct Config {
     pub raft_min_election_timeout_ticks: usize,
     #[online_config(hidden)]
     pub raft_max_election_timeout_ticks: usize,
-    #[online_config(hidden)]
     pub raft_max_size_per_msg: ReadableSize,
-    #[online_config(hidden)]
     pub raft_max_inflight_msgs: usize,
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
 
+    // When the approximate size of raft log entries exceed this value,
+    // gc will be forced trigger.
+    pub raft_log_gc_size_limit: Option<ReadableSize>,
     // Interval to gc unnecessary raft log.
     pub raft_log_gc_tick_interval: ReadableDuration,
+    /// The maximum raft log numbers that applied_index can be ahead of
+    /// persisted_index.
+    pub max_apply_unpersisted_log_limit: u64,
 
     // Interval (ms) to check region whether need to be split or not.
     pub split_region_check_tick_interval: ReadableDuration,
@@ -348,6 +346,9 @@ pub struct Config {
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
+    // NOTE: `renew_leader_lease_advance_duration` is only used to determine the `max_lease` of
+    // `Lease`, so it's actually not support OnlineConfig.
+    #[online_config(skip)]
     pub renew_leader_lease_advance_duration: ReadableDuration,
 
     /// This setting can only ensure conf remove will not be proposed by the
@@ -364,6 +365,9 @@ pub struct Config {
     #[online_config(submodule)]
     #[serde(flatten, with = "prefix_store")]
     pub store_batch_system: BatchSystemConfig,
+
+    #[online_config(skip)]
+    pub store_io_notify_capacity: usize,
 
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
@@ -419,6 +423,7 @@ pub struct Config {
     /// Number of schema worker threads for schema-related background tasks.
     /// Used for DDL, schema changes, and metadata management in next-gen
     /// engine.
+    #[online_config(skip)]
     pub schema_worker_count: usize,
     /// Maximum CPU utilization threshold for auxiliary workers.
     /// Lower than main worker to ensure synchronization and avoid contention.
@@ -481,7 +486,6 @@ impl Default for Config {
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
             raft_log_gc_threshold: 50,
             raft_log_gc_count_limit: None,
-            raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_reserve_max_ticks: 6,
             raft_engine_purge_interval: ReadableDuration::secs(10),
             raft_entry_cache_life_time: ReadableDuration::secs(30),
@@ -515,7 +519,6 @@ impl Default for Config {
             use_delete_range: false,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             store_io_pool_size: 0,
-            store_io_notify_capacity: 40960,
             future_poll_size: 1,
             apply_yield_duration: ReadableDuration::millis(500),
             apply_yield_write_size: ReadableSize::kb(32),
@@ -558,7 +561,11 @@ impl Default for Config {
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
             raft_entry_max_size: ReadableSize::mb(8),
+            raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
+            // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
+            // usage can be higher than OP; pick a more conservative default.
+            max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
@@ -577,6 +584,7 @@ impl Default for Config {
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
+            store_io_notify_capacity: 40960,
             cmd_batch: true,
             region_max_size: ReadableSize(0),
             region_split_size: ReadableSize::mb(SPLIT_SIZE_MB),
@@ -776,11 +784,9 @@ impl Config {
             ));
         }
 
-        // Since the following configuration supports online update, in order to
-        // prevent mistakenly inputting too large values, the max limit is made
-        // according to the cpu quota * 10. Notice 10 is only an estimate, not an
-        // empirical value.
-        let limit = (SysQuota::cpu_cores_quota() * 10.0) as usize;
+        // As the nextgen apply thread does not involve IO anymore, we set the pool size
+        // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
+        let limit = get_max_apply_pool_size();
         if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
             return Err(box_err!(
                 "apply-pool-size should be greater than 0 and less than or equal to: {}",
@@ -916,8 +922,12 @@ impl Config {
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
-            self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
-            self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            if self.update_gc_safe_point_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
+            if self.maintenance_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 self.local_file_gc_tick_interval.0 = self.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
@@ -972,6 +982,12 @@ impl Config {
 
     // TODO
     pub fn write_into_metrics(&self) {}
+}
+
+// the maximum thread count of apply pool size is MAX(2, CPU_CORES/2).
+pub(crate) fn get_max_apply_pool_size() -> usize {
+    let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
+    std::cmp::max(cpu_quota / 2, 2)
 }
 
 #[cfg(test)]
