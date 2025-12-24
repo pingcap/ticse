@@ -12,6 +12,7 @@ mod check_table;
 mod columnar;
 mod common;
 mod dfsgc;
+mod fts;
 mod http;
 mod mvcc;
 mod recovery;
@@ -19,7 +20,6 @@ mod region;
 mod resolve_lock;
 mod restore;
 mod schema_file;
-mod fts;
 mod sst;
 mod stats;
 mod test;
@@ -42,13 +42,13 @@ use crate::{
     check_table::{execute_check_table, CheckTableArgs},
     columnar::{execute_show_columnar, ShowColumnarArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
+    fts::{execute_show_fts, ShowFtsArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
     recovery::{execute_recovery, RecoveryArgs},
     resolve_lock::{execute_resolve_lock, ResolveLockArgs},
     restore::{execute_restore_command, RestoreCommand},
     schema_file::{execute_show_schema, ShowSchemaArgs},
-    fts::{execute_show_fts, ShowFtsArgs},
     sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
     stats::{execute_stats, StatsArgs},
     test::{execute_test, TestArgs},
