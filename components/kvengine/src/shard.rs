@@ -1639,13 +1639,6 @@ impl Shard {
         self.get_fts_add_index_priority(&data)
     }
 
-    /// Expose for test only.
-    #[cfg(test)]
-    pub(crate) fn test_get_fts_compaction_priority(&self) -> Option<CompactionPriority> {
-        let data = self.get_data();
-        self.get_fts_compaction_priority(&data)
-    }
-
     #[cfg(test)]
     pub(crate) fn test_get_fts_cleanup_priority(&self) -> Option<CompactionPriority> {
         let data = self.get_data();
