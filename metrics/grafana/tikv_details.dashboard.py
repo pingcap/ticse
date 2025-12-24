@@ -1971,12 +1971,14 @@ def RaftWaterfall() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel_histogram_quantiles(
-                title="Store write kv db end duration",
-                description="Time from request scheduling to when the batch's snapshot state is written to KV DB",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_raftstore_store_wf_write_kvdb_end_duration_seconds",
-            ),
+            # No longer exist in rfstore.
+            #
+            # graph_panel_histogram_quantiles(
+            #     title="Store write kv db end duration",
+            #     description="Time from request scheduling to when the batch's snapshot state is written to KV DB",
+            #     yaxes=yaxes(left_format=UNITS.SECONDS),
+            #     metric="tikv_raftstore_store_wf_write_kvdb_end_duration_seconds",
+            # ),
             graph_panel_histogram_quantiles(
                 title="Store before write duration",
                 description="Time from request scheduling to just before it is written to Raft Engine",
