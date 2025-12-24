@@ -790,36 +790,6 @@ impl ColumnarFile {
         self.core.tables.keys().cloned().collect()
     }
 
-    /// Build a minimal [`Schema`] for reading this columnar file.
-    ///
-    /// This schema only contains handle/version columns (and empty `columns`),
-    /// which is sufficient for debugging handle/version/delete information.
-    pub fn infer_table_schema(&self, table_id: i64) -> crate::table::Result<Schema> {
-        use schema::schema::StorageClassSpec;
-
-        use crate::table::schema_file::SchemaBuf;
-
-        let table_meta = self.try_get_table(table_id)?;
-        let handle_column: ColumnInfo = table_meta.handle_column.col_info.clone();
-        let version_column: ColumnInfo = table_meta.version_column.col_info.clone();
-        let max_col_id = handle_column
-            .get_column_id()
-            .max(version_column.get_column_id());
-        let schema_buf = SchemaBuf::new(
-            table_id,
-            handle_column,
-            version_column,
-            vec![],
-            vec![],
-            max_col_id,
-            vec![],
-            vec![],
-            StorageClassSpec::default(),
-            None,
-        );
-        Ok(Schema::new(schema_buf))
-    }
-
     /// The offset of first table meta (index).
     #[inline]
     pub fn get_meta_offset(&self) -> u32 {
