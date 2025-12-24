@@ -2085,55 +2085,57 @@ def RaftIO() -> RowPanel:
             metric="tikv_raftstore_apply_log_duration_seconds",
         )
     )
-    layout.row(
-        heatmap_panel_graph_panel_histogram_quantile_pairs(
-            heatmap_title="Raft Client Wait Connection Ready Duration",
-            heatmap_description="The time consumed for Raft Client wait connection ready",
-            graph_title="99% Raft Client Wait Connection Ready Duration",
-            graph_description="The time consumed for Raft Client wait connection ready per TiKV instance",
-            yaxis_format=UNITS.SECONDS,
-            metric="tikv_server_raft_client_wait_ready_duration",
-            graph_by_labels=["to"],
-        )
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Store io task reschedule",
-                description="The throughput of disk write per IO type",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_io_reschedule_region_total",
-                        ),
-                        legend_format="rechedule-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_io_reschedule_pending_tasks_total",
-                        ),
-                        legend_format="pending-task-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Write task block duration per server " + OPTIONAL_QUANTILE_INPUT,
-                description="The time consumed when store write task block on each TiKV instance",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_store_write_msg_block_wait_duration_seconds",
-                            by_labels=["instance"],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="{{instance}}-" + OPTIONAL_QUANTILE_INPUT,
-                    ),
-                ],
-            ),
-        ]
-    )
+    # Not supported in rfstore.
+    #
+    # layout.row(
+    #     heatmap_panel_graph_panel_histogram_quantile_pairs(
+    #         heatmap_title="Raft Client Wait Connection Ready Duration",
+    #         heatmap_description="The time consumed for Raft Client wait connection ready",
+    #         graph_title="99% Raft Client Wait Connection Ready Duration",
+    #         graph_description="The time consumed for Raft Client wait connection ready per TiKV instance",
+    #         yaxis_format=UNITS.SECONDS,
+    #         metric="tikv_server_raft_client_wait_ready_duration",
+    #         graph_by_labels=["to"],
+    #     )
+    # )
+    # layout.row(
+    #     [
+    #         graph_panel(
+    #             title="Store io task reschedule",
+    #             description="The throughput of disk write per IO type",
+    #             targets=[
+    #                 target(
+    #                     expr=expr_sum(
+    #                         "tikv_raftstore_io_reschedule_region_total",
+    #                     ),
+    #                     legend_format="rechedule-{{instance}}",
+    #                 ),
+    #                 target(
+    #                     expr=expr_sum(
+    #                         "tikv_raftstore_io_reschedule_pending_tasks_total",
+    #                     ),
+    #                     legend_format="pending-task-{{instance}}",
+    #                 ),
+    #             ],
+    #         ),
+    #         graph_panel(
+    #             title="Write task block duration per server " + OPTIONAL_QUANTILE_INPUT,
+    #             description="The time consumed when store write task block on each TiKV instance",
+    #             yaxes=yaxes(left_format=UNITS.SECONDS),
+    #             targets=[
+    #                 target(
+    #                     expr=expr_histogram_quantile(
+    #                         0.99,
+    #                         "tikv_raftstore_store_write_msg_block_wait_duration_seconds",
+    #                         by_labels=["instance"],
+    #                         is_optional_quantile=True,
+    #                     ),
+    #                     legend_format="{{instance}}-" + OPTIONAL_QUANTILE_INPUT,
+    #                 ),
+    #             ],
+    #         ),
+    #     ]
+    # )
     return layout.row_panel
 
 
@@ -3280,48 +3282,50 @@ def Storage() -> RowPanel:
             label_selectors=['type="snapshot_read_index_confirm"'],
         ),
     )
-    layout.row(
-        [
-            graph_panel(
-                title="Process Stat Cpu Usage",
-                description="CPU usage measured over a 30 second window",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_storage_process_stat_cpu_usage",
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="Full compaction duration seconds",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_duration_seconds",
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel_histogram_quantiles(
-                title="Full compaction pause duration",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_pause_duration_seconds",
-                hide_count=True,
-            ),
-            graph_panel_histogram_quantiles(
-                title="Full compaction per-increment duration",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_increment_duration_seconds",
-                hide_count=True,
-            ),
-        ]
-    )
+    # No longer exist.
+    #
+    # layout.row(
+    #     [
+    #         graph_panel(
+    #             title="Process Stat Cpu Usage",
+    #             description="CPU usage measured over a 30 second window",
+    #             yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+    #             targets=[
+    #                 target(
+    #                     expr=expr_sum(
+    #                         "tikv_storage_process_stat_cpu_usage",
+    #                     ),
+    #                     additional_groupby=True,
+    #                 ),
+    #             ],
+    #         ),
+    #         graph_panel_histogram_quantiles(
+    #             title="Full compaction duration seconds",
+    #             description="",
+    #             yaxes=yaxes(left_format=UNITS.SECONDS),
+    #             metric="tikv_storage_full_compact_duration_seconds",
+    #             hide_count=True,
+    #         ),
+    #     ]
+    # )
+    # layout.row(
+    #     [
+    #         graph_panel_histogram_quantiles(
+    #             title="Full compaction pause duration",
+    #             description="",
+    #             yaxes=yaxes(left_format=UNITS.SECONDS),
+    #             metric="tikv_storage_full_compact_pause_duration_seconds",
+    #             hide_count=True,
+    #         ),
+    #         graph_panel_histogram_quantiles(
+    #             title="Full compaction per-increment duration",
+    #             description="",
+    #             yaxes=yaxes(left_format=UNITS.SECONDS),
+    #             metric="tikv_storage_full_compact_increment_duration_seconds",
+    #             hide_count=True,
+    #         ),
+    #     ]
+    # )
     layout.row(
         [
             graph_panel(
@@ -8989,7 +8993,8 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
-        InMemoryEngine(),
+        # Not supported.
+        # InMemoryEngine(),
         CloudWorkerService(),
         LocalFileGC(),
         # Scheduler and Read Pools
