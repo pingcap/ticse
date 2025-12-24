@@ -18,7 +18,7 @@ use grpcio::{
     ChannelBuilder, Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer,
     ServerBuilder,
 };
-use grpcio_health::{create_health, HealthService, ServingStatus};
+use grpcio_health::create_health;
 use health_controller::HealthController;
 use hyper::Error as HttpError;
 use kvproto::tikvpb::*;
@@ -150,7 +150,6 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<Runtime>,
     health_controller: HealthController,
-    health_service: HealthService,
     timer: Handle,
 }
 
@@ -226,12 +225,11 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             .default_compression_algorithm(cfg.value().grpc_compression_algorithm(false))
             .default_gzip_compression_level(cfg.value().grpc_gzip_compression_level)
             .build_args();
-        let health_service = HealthService::default();
         let builder = {
             let mut sb = ServerBuilder::new(Arc::clone(&env))
                 .channel_args(channel_args)
                 .register_service(create_tikv(kv_service))
-                .register_service(create_health(health_service.clone()));
+                .register_service(create_health(health_controller.get_grpc_health_service()));
             sb = security_mgr.bind(sb, &ip, addr.port());
             Either::Left(sb)
         };
@@ -247,7 +245,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         let raft_client = RaftClient::new(conn_builder);
 
         let trans = ServerTransport::new(raft_client);
-        health_service.set_serving_status("", ServingStatus::NotServing);
 
         let svr = Server {
             env: Arc::clone(&env),
@@ -261,7 +258,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             debug_thread_pool,
             scheduler_runtime,
             health_controller,
-            health_service,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
 
@@ -357,8 +353,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 option_env!("TIKV_BUILD_GIT_HASH").unwrap_or("None"),
             ])
             .set(startup_ts as i64);
-        self.health_service
-            .set_serving_status("", ServingStatus::Serving);
+        self.health_controller.set_is_serving(true);
 
         info!("TiKV is ready to serve");
         Ok(())
@@ -378,8 +373,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         if let Some(runtime) = self.scheduler_runtime.take() {
             runtime.shutdown_background();
         }
-        self.health_service
-            .set_serving_status("", ServingStatus::NotServing);
+        self.health_controller.set_is_serving(false);
         Ok(())
     }
 
