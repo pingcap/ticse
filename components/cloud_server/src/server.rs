@@ -21,7 +21,7 @@ use grpcio::{
     },
     Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer, ServerBuilder,
 };
-use grpcio_health::{create_health, HealthService, ServingStatus};
+use grpcio_health::create_health;
 use health_controller::HealthController;
 use hyper::Error as HttpError;
 use kvproto::tikvpb::*;
