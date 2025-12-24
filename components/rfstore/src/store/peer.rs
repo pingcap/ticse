@@ -4186,8 +4186,6 @@ impl Peer {
         }
 
         // Build the lock proposal command using CustomBuilder format.
-        // CSE uses CustomBuilder with CustomRaftLogType::PessimisticLock format
-        // instead of Put requests.
         // Include ALL locks including deleted ones, because merge should include
         // all locks that the source region has.
         let mut builder = CustomBuilder::new();
