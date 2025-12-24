@@ -171,7 +171,8 @@ impl LockResolver {
         let mut reader = CloudReader::new(snap, false);
         let start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
-        let (kv_pairs, _) = reader.scan_locks(Some(&start), Some(&end), |_| true, 10)?;
+        let (kv_pairs, _) =
+            reader.scan_locks_from_storage(Some(&start), Some(&end), |_| true, 10)?;
         assert!(
             kv_pairs.is_empty(),
             "{} has more locks to resolve: {:?}",
@@ -201,8 +202,12 @@ impl LockResolver {
         loop {
             // Resolve all locks, because LOCK_CF can't be truncated during truncate_ts. And
             // the lock value in LOCK_CF is invalid for the new keyspace.
-            let (kv_pairs, is_remain) =
-                reader.scan_locks(Some(&start), Some(&end), |_| true, self.batch_size)?;
+            let (kv_pairs, is_remain) = reader.scan_locks_from_storage(
+                Some(&start),
+                Some(&end),
+                |_| true,
+                self.batch_size,
+            )?;
             info!("{} scan_locks", self.tag; "shard_id" => shard_id, "locks" => ?kv_pairs);
             if is_remain {
                 let mut raw_last = kv_pairs

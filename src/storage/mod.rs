@@ -1510,70 +1510,25 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx)).await?;
                 let result = Self::with_perf_context(CMD, || {
                     let begin_instant = Instant::now();
-                    let mut statistics = Statistics::default();
                     let buckets = snapshot.ext().get_buckets();
-                    let mut reader = mvcc::CloudReader::new(
-                        snapshot.get_kvengine_snap().unwrap().clone(),
-                        !ctx.get_not_fill_cache(),
-                    );
 
-                    // Scan storage locks
-                    let storage_result = reader
+                    // Use SnapshotReader to scan both storage and in-memory locks
+                    let mut reader =
+                        mvcc::SnapshotReader::new(max_ts, snapshot, !ctx.get_not_fill_cache());
+
+                    let (scan_result, _has_remain) = reader
                         .scan_locks(
                             start_key.as_ref(),
                             end_key.as_ref(),
                             |lock| lock.ts <= max_ts,
                             limit,
                         )
-                        .map_err(txn::Error::from);
-                    statistics.add(&reader.statistics);
-                    let (storage_locks, _) = storage_result?;
+                        .map_err(txn::Error::from)?;
 
-                    // Scan in-memory pessimistic locks with staleness check
-                    let mem_locks_result: txn::Result<Vec<(Key, Lock)>> = match snapshot
-                        .ext()
-                        .get_txn_ext()
-                    {
-                        Some(txn_ext) => {
-                            let snap_term = snapshot
-                                .ext()
-                                .get_term()
-                                .map_or(0, std::num::NonZeroU64::get);
-                            let snap_version = snapshot.ext().get_data_version().unwrap_or(0);
+                    let statistics = reader.take_statistics();
 
-                            let locks = txn_ext.pessimistic_locks.read();
-
-                            // Check for staleness: if term or version changed, the lock
-                            // table may have been cleared (leader transfer) or locks
-                            // redistributed (region split/merge).
-                            if (snap_term != 0 && locks.term != snap_term)
-                                || (snap_version != 0 && locks.version != snap_version)
-                            {
-                                let mut err = kvproto::errorpb::Error::default();
-                                err.set_stale_command(kvproto::errorpb::StaleCommand::default());
-                                Err(txn::Error::from(kv::Error::from(err)))
-                            } else {
-                                let (result, _has_remain) = locks.scan_locks(
-                                    start_key.as_ref(),
-                                    end_key.as_ref(),
-                                    |_key, lock| lock.start_ts <= max_ts,
-                                    limit,
-                                );
-                                Ok(result)
-                            }
-                        }
-                        None => Ok(Vec::new()),
-                    };
-                    let mem_locks = mem_locks_result?;
-
-                    // Merge storage locks and in-memory locks, sorted by key
-                    // Both lists are already sorted since we use BTreeMap for in-memory locks
-                    // and storage iterator also returns sorted results.
-                    let (merged, _has_remain) =
-                        mvcc::merge_lock_lists(storage_locks, mem_locks, limit);
-
-                    let mut locks = Vec::with_capacity(merged.len());
-                    for (key, lock) in merged {
+                    let mut locks = Vec::with_capacity(scan_result.len());
+                    for (key, lock) in scan_result {
                         let lock_info =
                             lock.into_lock_info(key.into_raw().map_err(txn::Error::from)?);
                         locks.push(lock_info);

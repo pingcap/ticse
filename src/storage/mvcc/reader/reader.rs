@@ -290,28 +290,65 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     where
         F: Fn(&Lock) -> bool,
     {
-        // Scan storage locks
-        let (storage_locks, storage_has_remain) =
-            self.cloud_reader.scan_locks(start, end, &filter, limit)?;
+        // Scan in-memory pessimistic locks first
+        let (mem_locks, mem_has_remain) =
+            match self.load_in_memory_pessimistic_lock_range(start, end, &filter, limit) {
+                Ok(Some((locks, has_remain))) => (locks, has_remain),
+                Ok(None) => (Vec::new(), false),
+                Err(e) => return Err(e),
+            };
 
-        // Scan in-memory pessimistic locks
-        let mem_locks = match self.load_in_memory_pessimistic_lock_range(start, end, &filter, limit)
-        {
-            Ok(Some((locks, _))) => locks,
-            Ok(None) => Vec::new(),
-            Err(e) => return Err(e),
-        };
-
-        // If no in-memory locks, return storage results directly
+        // If no in-memory locks, just scan storage directly
         if mem_locks.is_empty() {
-            return Ok((storage_locks, storage_has_remain));
+            return self
+                .cloud_reader
+                .scan_locks_from_storage(start, end, &filter, limit);
         }
 
-        // Merge the two sorted lists
-        let (merged, has_remain) = super::merge_lock_lists(storage_locks, mem_locks, limit);
+        // Scan storage locks
+        let (storage_locks, _storage_has_remain) = self
+            .cloud_reader
+            .scan_locks_from_storage(start, end, &filter, limit)?;
 
-        // has_remain is true if either source has more or if merged list exceeded limit
-        Ok((merged, has_remain || storage_has_remain))
+        // Merge the two sorted lists, with in-memory locks taking precedence
+        let effective_limit = if limit > 0 { limit } else { usize::MAX };
+        let mut result =
+            Vec::with_capacity(effective_limit.min(storage_locks.len() + mem_locks.len()));
+
+        let mut storage_iter = storage_locks.into_iter().peekable();
+        let mut mem_iter = mem_locks.into_iter().peekable();
+
+        while result.len() < effective_limit {
+            match (storage_iter.peek(), mem_iter.peek()) {
+                (Some((sk, _)), Some((mk, _))) => {
+                    use std::cmp::Ordering;
+                    match sk.cmp(mk) {
+                        Ordering::Less => {
+                            result.push(storage_iter.next().unwrap());
+                        }
+                        Ordering::Greater => {
+                            result.push(mem_iter.next().unwrap());
+                        }
+                        Ordering::Equal => {
+                            // In-memory lock takes precedence
+                            result.push(mem_iter.next().unwrap());
+                            storage_iter.next(); // Skip the storage lock
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    result.push(storage_iter.next().unwrap());
+                }
+                (None, Some(_)) => {
+                    result.push(mem_iter.next().unwrap());
+                }
+                (None, None) => break,
+            }
+        }
+
+        let has_remain =
+            storage_iter.peek().is_some() || mem_iter.peek().is_some() || mem_has_remain;
+        Ok((result, has_remain))
     }
 }
 

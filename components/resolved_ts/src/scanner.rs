@@ -219,7 +219,7 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
         _checkpoint_ts: TimeStamp,
     ) -> Result<(Vec<(Key, Lock)>, bool)> {
         let (locks, has_remaining) = reader
-            .scan_locks(
+            .scan_locks_from_storage(
                 start,
                 None,
                 |lock| matches!(lock.lock_type, LockType::Put | LockType::Delete),

@@ -361,9 +361,13 @@ impl CloudReader {
     /// start key `start`. At most `limit` locks will be returned. If
     /// `limit` is set to `0`, it means unlimited.
     ///
+    /// Note: This only scans locks persisted in storage (LOCK_CF), not
+    /// in-memory pessimistic locks. Use `SnapshotReader::scan_locks` for
+    /// scanning both.
+    ///
     /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
     /// there MAY be remaining locks that can be scanned.
-    pub fn scan_locks<F>(
+    pub fn scan_locks_from_storage<F>(
         &mut self,
         start: Option<&Key>,
         end: Option<&Key>,

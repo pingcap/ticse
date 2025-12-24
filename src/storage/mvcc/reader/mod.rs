@@ -5,7 +5,7 @@ mod point_getter;
 mod reader;
 mod scanner;
 
-use txn_types::{Key, Lock, TimeStamp, Write, WriteType};
+use txn_types::{TimeStamp, Write, WriteType};
 
 #[cfg(test)]
 pub use self::reader::tests as reader_tests;
@@ -53,64 +53,6 @@ pub struct OverlappedWrite {
     pub write: Write,
     /// GC fence for `overlapped_write`. PTAL at `txn_types::Write::gc_fence`.
     pub gc_fence: TimeStamp,
-}
-
-/// Merges two sorted lists of locks into a single sorted list.
-///
-/// Both `storage_locks` and `mem_locks` must be sorted by key in ascending
-/// order. In-memory locks take precedence over storage locks for the same key.
-/// The result is truncated to `limit` entries (0 means no limit).
-pub fn merge_lock_lists(
-    storage_locks: Vec<(Key, Lock)>,
-    mem_locks: Vec<(Key, Lock)>,
-    limit: usize,
-) -> (Vec<(Key, Lock)>, bool) {
-    if mem_locks.is_empty() {
-        let has_remain = limit > 0 && storage_locks.len() > limit;
-        let result = if has_remain {
-            storage_locks.into_iter().take(limit).collect()
-        } else {
-            storage_locks
-        };
-        return (result, has_remain);
-    }
-
-    let effective_limit = if limit > 0 { limit } else { usize::MAX };
-    let mut result = Vec::with_capacity(effective_limit.min(storage_locks.len() + mem_locks.len()));
-
-    let mut storage_iter = storage_locks.into_iter().peekable();
-    let mut mem_iter = mem_locks.into_iter().peekable();
-
-    while result.len() < effective_limit {
-        match (storage_iter.peek(), mem_iter.peek()) {
-            (Some((sk, _)), Some((mk, _))) => {
-                use std::cmp::Ordering;
-                match sk.cmp(mk) {
-                    Ordering::Less => {
-                        result.push(storage_iter.next().unwrap());
-                    }
-                    Ordering::Greater => {
-                        result.push(mem_iter.next().unwrap());
-                    }
-                    Ordering::Equal => {
-                        // In-memory lock takes precedence
-                        result.push(mem_iter.next().unwrap());
-                        storage_iter.next(); // Skip the storage lock
-                    }
-                }
-            }
-            (Some(_), None) => {
-                result.push(storage_iter.next().unwrap());
-            }
-            (None, Some(_)) => {
-                result.push(mem_iter.next().unwrap());
-            }
-            (None, None) => break,
-        }
-    }
-
-    let has_remain = storage_iter.peek().is_some() || mem_iter.peek().is_some();
-    (result, has_remain)
 }
 
 impl TxnCommitRecord {
