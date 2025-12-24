@@ -1028,7 +1028,7 @@ impl RaftContext {
             raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],
             current_time: None,
-            raft_metrics: RaftMetrics::new(false),
+            raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
             cfg_tracker,
         }
