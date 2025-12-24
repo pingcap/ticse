@@ -2174,6 +2174,12 @@ impl Engine {
             snap_version = snap_version.max(l0.snap_version());
             total_size += l0.size();
         }
+
+        // After merge, the target shard persisted snap version may be greater than the
+        // snap_version of the unconverted l0s. We should use the greater one to
+        // guarantee the columnar l0 file version monotonically increasing.
+        snap_version = snap_version.max(data.fts_levels.l0_snap_version + 1);
+
         let num_l0s = source_row_tables.len();
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
@@ -2400,24 +2406,29 @@ impl Engine {
         // Then, all L1 files overlapped with [min_lp, max_lp] will be compacted
         // together with L0 files to form new L1 files.
 
-        let mut min_lp = levels.l0()[0].props().get_smallest_lp_key().to_vec();
-        let mut max_lp = levels.l0()[0].props().get_largest_lp_key().to_vec();
-        for l0_file in levels.l0() {
-            let l0_begin = l0_file.props().get_smallest_lp_key();
-            let l0_end = l0_file.props().get_largest_lp_key();
-            if l0_begin < min_lp.as_slice() {
-                min_lp.clear();
-                min_lp.extend_from_slice(l0_begin);
+        // There maybe no L0 files to compact if the L1 files have overlapping lp keys.
+        let mut min_lp = vec![];
+        let mut max_lp = vec![];
+        if !levels.l0().is_empty() {
+            min_lp = levels.l0()[0].props().get_smallest_lp_key().to_vec();
+            max_lp = levels.l0()[0].props().get_largest_lp_key().to_vec();
+            for l0_file in levels.l0() {
+                let l0_begin = l0_file.props().get_smallest_lp_key();
+                let l0_end = l0_file.props().get_largest_lp_key();
+                if l0_begin < min_lp.as_slice() {
+                    min_lp.clear();
+                    min_lp.extend_from_slice(l0_begin);
+                }
+                if l0_end > max_lp.as_slice() {
+                    max_lp.clear();
+                    max_lp.extend_from_slice(l0_end);
+                }
             }
-            if l0_end > max_lp.as_slice() {
-                max_lp.clear();
-                max_lp.extend_from_slice(l0_end);
-            }
-        }
 
-        assert!(!min_lp.is_empty());
-        assert!(!max_lp.is_empty());
-        assert!(min_lp <= max_lp);
+            assert!(!min_lp.is_empty());
+            assert!(!max_lp.is_empty());
+            assert!(min_lp <= max_lp);
+        }
 
         let mut l1_file_ids: HashSet<u64> = HashSet::new();
         for l1_file in levels.l1() {
@@ -6390,6 +6401,7 @@ async fn fts_create_l0_update(
     let mut ret = pb::FtsUpdate::default();
     ret.mut_pending_columnar_l0_remove_files()
         .extend_from_slice(&req.col_l0_file_ids);
+    ret.set_set_snap_version(req.snap_version.into_inner());
 
     if convert_outputs.is_empty() {
         info!("FTS L0 update result: no data generated");
@@ -6412,8 +6424,6 @@ async fn fts_create_l0_update(
         ret.mut_l0_add_files().push(info);
         info!("FTS L0 update result: created file {}", file_id);
     }
-
-    ret.set_set_snap_version(req.snap_version.into_inner());
 
     Ok(ret)
 }
@@ -6481,14 +6491,18 @@ async fn fts_add_index_update(
     // Create result protobuf message
     // FtsAddIndex sets add_tracked_indexes with the new indexes being added
     let mut ret = pb::FtsUpdate::default();
-    let columnar_file_ids: Vec<u64> = req
-        .col_file_ids
-        .iter()
-        .filter(|(_, level)| *level == 0)
-        .map(|(id, _)| *id)
-        .collect();
-    ret.mut_pending_columnar_l0_remove_files()
-        .extend(columnar_file_ids);
+    // NOTE: Do NOT touch `pending_columnar_l0_ids` here.
+    //
+    // `pending_columnar_l0_ids` is a shard-global marker for columnar L0 files that
+    // are <= the FTS watermark but are *not* guaranteed to be indexed for all
+    // currently tracked indexes (typically after shard merge when the watermark
+    // advances).
+    //
+    // FtsAddIndex only builds indexes for `req.fts_indexes_to_add` (new indexes).
+    // It does not guarantee those columnar L0s are indexed for existing tracked
+    // indexes, so emitting `pending_columnar_l0_remove_files` here can
+    // incorrectly clear pending work and permanently hide unindexed data from
+    // reads.
     for info in &req.fts_indexes_to_add {
         let mut index_id = TableIndexId::new();
         index_id.set_table_id(info.0);

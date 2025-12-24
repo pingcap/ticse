@@ -1406,13 +1406,13 @@ impl ShardMeta {
         snap.set_fts_l1_files(self.fts_l1_files.clone().into());
         snap.set_fts_l2_files(self.fts_l2_files.clone().into());
         if !self.fts_indexes.is_empty() {
-            snap.set_fts_pending_l0_ids(self.collect_fts_pending_l0_ids(None));
+            snap.set_fts_pending_l0_ids(self.collect_fts_pending_l0_ids(&[]));
         }
         snap
     }
 
-    fn collect_fts_pending_l0_ids(&self, new_watermark: Option<SnapVersion>) -> Vec<u64> {
-        let mut fts_pending_l0_ids: Vec<u64> = self
+    fn collect_fts_pending_l0_ids(&self, source_pending_l0_ids: &[u64]) -> Vec<u64> {
+        let mut fts_pending_l0_ids: HashSet<u64> = self
             .fts_pending_l0_ids
             .iter()
             .filter(|id| self.files.contains_key(id))
@@ -1425,15 +1425,11 @@ impl ShardMeta {
                     fm.file_type == FileType::Columnar
                         && fm.get_level() == 0
                         && fm.get_snap_version() > self.fts_l0_snap_version
-                        && new_watermark
-                            .map(|watermark| fm.get_snap_version() <= watermark)
-                            .unwrap_or(true)
                 })
                 .map(|(id, _)| *id),
         );
-        fts_pending_l0_ids.sort_unstable();
-        fts_pending_l0_ids.dedup();
-        fts_pending_l0_ids
+        fts_pending_l0_ids.extend(source_pending_l0_ids.iter().copied());
+        fts_pending_l0_ids.into_iter().collect()
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
@@ -1750,12 +1746,8 @@ impl ShardMeta {
         Self::extend_unique_fts_files(&mut self.fts_l0_files, &source.fts_l0_files, |f| f.get_id());
         Self::extend_unique_fts_files(&mut self.fts_l1_files, &source.fts_l1_files, |f| f.get_id());
         Self::extend_unique_fts_files(&mut self.fts_l2_files, &source.fts_l2_files, |f| f.get_id());
+        self.fts_pending_l0_ids = self.collect_fts_pending_l0_ids(&source.fts_pending_l0_ids);
         self.fts_l0_snap_version = max(self.fts_l0_snap_version, source.fts_l0_snap_version);
-        self.fts_pending_l0_ids = self.collect_fts_pending_l0_ids(Some(self.fts_l0_snap_version));
-        self.fts_pending_l0_ids
-            .extend(source.fts_pending_l0_ids.iter().copied());
-        self.fts_pending_l0_ids.sort_unstable();
-        self.fts_pending_l0_ids.dedup();
     }
 
     fn extend_unique_fts_files<T, F>(target: &mut Vec<T>, source: &[T], id_fn: F)

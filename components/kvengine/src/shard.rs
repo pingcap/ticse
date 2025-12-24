@@ -1489,6 +1489,18 @@ impl Shard {
     }
 
     fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        // When `pending_columnar_l0_ids` is non-empty, it means there exist columnar L0
+        // files <= the current incremental watermark that are not yet indexed for the
+        // currently tracked indexes (usually after shard merge). Running FtsAddIndex in
+        // this state would create overlap between newly-built index data and delta
+        // reads and can also incorrectly clear pending work if the add-index
+        // path tries to "ack" those pending files.
+        //
+        // Always drain pending incremental work first (FtsCreateL0), then build new
+        // indexes from historical columnar data.
+        if !data.fts_levels.pending_columnar_l0_ids().is_empty() {
+            return None;
+        }
         let schema_file = data.schema_file.as_ref()?;
         let mut new_indexes = Vec::new();
         for (&table_id, table_schema) in schema_file.iter_tables() {
@@ -1637,6 +1649,13 @@ impl Shard {
     pub(crate) fn test_get_fts_add_index_priority(&self) -> Option<CompactionPriority> {
         let data = self.get_data();
         self.get_fts_add_index_priority(&data)
+    }
+
+    /// Expose for test only.
+    #[cfg(test)]
+    pub(crate) fn test_get_fts_compaction_priority(&self) -> Option<CompactionPriority> {
+        let data = self.get_data();
+        self.get_fts_compaction_priority(&data)
     }
 
     #[cfg(test)]

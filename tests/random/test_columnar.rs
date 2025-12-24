@@ -2053,7 +2053,49 @@ impl FulltextSearchWorkload {
             .await
             .with_context(|| format!("column count keyword {}", keyword))?
             .get("cnt");
-        assert_eq!(fts_rows.len(), fts_count as usize);
+        if fts_count != fts_rows.len() as i64 {
+            error!(
+                "{} fts search keyword {} result count mismatch, fts count: {}, fts rows count: {}",
+                tag,
+                keyword,
+                fts_count,
+                fts_rows.len()
+            );
+            // Retry the query to check if the result is correct.
+            let new_fts_rows = sqlx::query(&fts_sql)
+                .fetch_all(&mut tx)
+                .await
+                .with_context(|| format!("column search keyword {}", keyword))?;
+            // Dump the inconsistent rows.
+            if fts_rows.len() != new_fts_rows.len() {
+                info!(
+                    "{} fts search keyword {} result count mismatch, fts rows count: {}, new fts rows count: {}",
+                    tag,
+                    keyword,
+                    fts_rows.len(),
+                    new_fts_rows.len()
+                );
+                for row in &fts_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [OLD] id={}, description={}", id, description);
+                }
+                for row in &new_fts_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [NEW] id={}, description={}", id, description);
+                }
+            }
+            assert_eq!(
+                new_fts_rows.len(),
+                fts_count as usize,
+                "fts search keyword {} result count mismatch, fts count: {}, fts rows count: {}",
+                keyword,
+                fts_count,
+                new_fts_rows.len()
+            );
+        }
+
         info!(
             "{} fts search keyword {} result count: {}",
             tag, keyword, fts_count

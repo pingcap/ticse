@@ -919,6 +919,104 @@ fn test_fts_add_index() {
 }
 
 #[test]
+fn test_fts_add_index_waits_for_pending_columnar_l0() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 96;
+    let tracked_index_id = 10;
+    let new_index_id = 11;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: tracked_index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .fts_index(FullTextIndexDef {
+            index_id: new_index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let columnar_l0_file_id = id();
+    let columnar_l0_file = put_columnar(
+        &engine,
+        new_columnar(columnar_l0_file_id, 100).table::<IntPk>(&schema, |row| {
+            row(1, 90, false, |datum| {
+                datum(1);
+                datum("pending delta payload");
+            });
+        }),
+    );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, columnar_l0_file);
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, tracked_index_id);
+    fts_levels.l0_snap_version = SnapVersion::from(200);
+    fts_levels.mut_pending_columnar_l0_ids(|ids| ids.push(columnar_l0_file_id));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // Pending incremental work must take precedence; do not schedule add-index
+    // while `pending_columnar_l0_ids` is non-empty.
+    let priority = shard
+        .test_get_fts_compaction_priority()
+        .expect("fts compaction priority should exist");
+    match priority {
+        CompactionPriority::FtsCreateL0 {
+            col_file_ids,
+            active_tracked_indexes,
+            snap_version,
+        } => {
+            assert_eq!(active_tracked_indexes, vec![(table_id, tracked_index_id)]);
+            assert_eq!(snap_version, SnapVersion::from(200));
+            assert_eq!(col_file_ids, vec![columnar_l0_file_id]);
+        }
+        other => panic!("unexpected priority {:?}", other),
+    }
+    assert!(
+        shard.test_get_fts_add_index_priority().is_none(),
+        "fts add-index must be suppressed while pending columnar L0s exist"
+    );
+
+    // Once pending is cleared, add-index should be eligible again.
+    let mut new_levels = (*shard.get_data().fts_levels).clone();
+    new_levels.mut_pending_columnar_l0_ids(|ids| ids.clear());
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_fts_levels(new_levels);
+    shard.set_data(builder.build());
+
+    let add_index = shard
+        .test_get_fts_add_index_priority()
+        .expect("fts add-index priority should exist after pending is cleared");
+    match add_index {
+        CompactionPriority::FtsAddIndex { new_indexes } => {
+            assert_eq!(new_indexes, vec![(table_id, new_index_id)]);
+        }
+        other => panic!("unexpected priority {:?}", other),
+    }
+}
+
+#[test]
 fn test_fts_l0_compaction_promote_l2() {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
