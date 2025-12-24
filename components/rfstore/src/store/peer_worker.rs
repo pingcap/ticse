@@ -815,6 +815,7 @@ impl IoWorker {
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
             }
+            // Waterfall metrics: record the timestamp right before persisting raft entries.
             if self.metrics.waterfall_metrics {
                 for trackers in &mut task.raft_wb_entry_trackers {
                     for tracker in trackers {
@@ -844,6 +845,7 @@ impl IoWorker {
             STORE_WRITE_TRIGGER_SIZE_HISTOGRAM.observe(write_size as f64);
         }
 
+        // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
         for mut task in tasks {
             if self.metrics.waterfall_metrics {

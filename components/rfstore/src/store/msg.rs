@@ -115,7 +115,10 @@ impl PeerMsg {
 
 #[derive(Debug)]
 pub(crate) enum ApplyMsg {
-    Apply(MsgApply),
+    Apply {
+        start: std::time::Instant,
+        apply: MsgApply,
+    },
     Registration(MsgRegistration),
     PendingSplit(kvenginepb::ChangeSet),
     ApplyChangeSet(kvengine::ChangeSet),
@@ -161,13 +164,13 @@ impl ApplyMsg {
         match self {
             // Currently only MsgApply (potentially large) is
             // considered.
-            ApplyMsg::Apply(m) => m.estimated_size(),
+            ApplyMsg::Apply { apply: m, .. } => m.estimated_size(),
             _ => 0,
         }
     }
 
     pub fn on_schedule(&mut self, metrics: &RaftMetrics, now: std::time::Instant) {
-        if let ApplyMsg::Apply(m) = self {
+        if let ApplyMsg::Apply { apply: m, .. } = self {
             for cb in &mut m.cbs {
                 for tracker in cb.cb.write_trackers_mut() {
                     tracker.observe(now, &metrics.store_time, |t| {

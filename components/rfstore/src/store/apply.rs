@@ -62,10 +62,11 @@ use tikv_util::{
     spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
-    time::{duration_to_sec, Instant},
+    time::{duration_to_sec, Instant, InstantExt},
     txn_debug, warn,
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, LockType, Write, WriteType};
 
 use self::memory::MEMTRACE_APPLYS;
@@ -2097,7 +2098,19 @@ impl Applier {
         }
 
         match msg {
-            ApplyMsg::Apply(apply) => {
+            ApplyMsg::Apply { start, apply } => {
+                let apply_wait = start.saturating_elapsed();
+                ctx.apply_wait.observe(apply_wait.as_secs_f64());
+                for tracker in apply
+                    .cbs
+                    .iter()
+                    .flat_map(|p| p.cb.write_trackers())
+                    .flat_map(|ts| ts.as_tracker_token())
+                {
+                    GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                        t.metrics.apply_wait_nanos = apply_wait.as_nanos() as u64;
+                    });
+                }
                 self.handle_apply(ctx, apply);
             }
             ApplyMsg::Registration(reg) => {

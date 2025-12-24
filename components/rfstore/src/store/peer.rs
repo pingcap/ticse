@@ -1172,6 +1172,8 @@ impl Peer {
         Ok(())
     }
 
+    // Waterfall metrics: record the timestamp when raft entries persistence is
+    // reported to raft state machine.
     pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
         if !metrics.waterfall_metrics || self.proposals.is_empty() {
             return;
@@ -1195,6 +1197,7 @@ impl Peer {
         }
     }
 
+    // Waterfall metrics: record the timestamp when raft entries are committed.
     pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
         if !metrics.waterfall_metrics || self.proposals.is_empty() {
             return;
@@ -1776,7 +1779,8 @@ impl Peer {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
 
-            // Waterfall metrics, track the point in time of sending entries to other peers.
+            // Waterfall metrics: record the timestamp when raft entries are sent to other
+            // peers.
             let now = Instant::now();
             for index in raft_msgs
                 .iter()
@@ -1803,8 +1807,8 @@ impl Peer {
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
 
-        // Waterfall metrics, track the point in time of sending entries to IoWorker's
-        // queue.
+        // Waterfall metrics: record the timestamp when raft entries are sent to
+        // IoWorker's queue.
         let mut trackers = vec![];
         if ctx.raft_metrics.waterfall_metrics {
             let now = Instant::now();
@@ -1971,13 +1975,16 @@ impl Peer {
         } else {
             vec![]
         };
-        let apply_msg = ApplyMsg::Apply(MsgApply {
-            term: self.term(),
-            entries: committed_entries,
-            new_role,
-            cbs,
-            bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-        });
+        let apply_msg = ApplyMsg::Apply {
+            start: Instant::now(),
+            apply: MsgApply {
+                term: self.term(),
+                entries: committed_entries,
+                new_role,
+                cbs,
+                bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
+            },
+        };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
@@ -4480,7 +4487,10 @@ impl<'a> PreprocessContext<'a> {
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
-        let msg = ApplyMsg::Apply(MsgApply::new_for_replication(entries));
+        let msg = ApplyMsg::Apply {
+            start: Instant::now(),
+            apply: MsgApply::new_for_replication(entries),
+        };
         self.apply_msgs.msgs.push(msg);
     }
 

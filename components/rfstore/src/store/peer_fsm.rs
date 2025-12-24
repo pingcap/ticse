@@ -228,6 +228,8 @@ impl<'a> PeerMsgHandler<'a> {
                         .raft_metrics
                         .propose_wait_time
                         .observe(propose_time.as_secs_f64());
+                    // Waterfall metrics: record when this read-only raft command finishes waiting
+                    // and is ready to be proposed.
                     if self.ctx.raft_metrics.waterfall_metrics {
                         cmd.callback.read_tracker().map(|tracker| {
                             GLOBAL_TRACKERS.with_tracker(tracker, |t| {
@@ -1184,6 +1186,8 @@ impl<'a> PeerMsgHandler<'a> {
             );
         }
 
+        // Waterfall metrics: record when this raft command finishes waiting and is
+        // ready to be proposed.
         if self.ctx.raft_metrics.waterfall_metrics {
             let now = std::time::Instant::now();
             for tracker in cb.write_trackers() {
