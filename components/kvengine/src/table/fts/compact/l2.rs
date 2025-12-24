@@ -91,7 +91,7 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     let data = Bytes::from(buffer);
 
     Ok(Some(super::L2FileOutput {
-        lp_key: Bytes::copy_from_slice(lp_key),
+        lp_key: lp_key.to_vec(),
         data,
         summary,
     }))

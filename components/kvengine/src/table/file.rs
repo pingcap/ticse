@@ -23,10 +23,44 @@ use crate::{
     table::table,
 };
 
+/// A guard that describes whether the underlying entity of a mmapped `Bytes`
+/// slice is still the expected one.
+///
+/// For non-IA files this is always [`FileMmapGuard::None`].
+///
+/// For IA files, the returned `Bytes` may pin in-memory data or local segment
+/// files (via mmap). If you keep the returned `Bytes` (or any slices derived
+/// from them) for a long time (e.g. storing into a cache, or building a
+/// Tantivy directory/index reader and then caching it), you **must** keep the
+/// corresponding [`FileMmapGuard`] alongside and proactively drop the cached
+/// value once [`FileMmapGuard::is_valid`] becomes `false`. Otherwise IA may
+/// unlink/evict segment files while the mmap is still alive, and the disk
+/// space (inode/blocks) will not be reclaimed until the last `Bytes` reference
+/// is dropped.
 #[derive(Clone)]
 pub enum FileMmapGuard {
     None,
     Ia(IaMmapSource),
+    #[cfg(test)]
+    Test(Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl FileMmapGuard {
+    /// Returns whether the mmapped bytes are still backed by the expected
+    /// underlying entity.
+    ///
+    /// Note: even when this returns `false`, previously returned `Bytes` are
+    /// still readable. Callers should drop them as soon as possible to release
+    /// pinned memory or disk space (inode/blocks).
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            FileMmapGuard::None => true,
+            FileMmapGuard::Ia(source) => source.is_valid(),
+            #[cfg(test)]
+            FileMmapGuard::Test(valid) => valid.load(Relaxed),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -97,6 +131,11 @@ pub trait File: std::any::Any + Sync + Send {
         unimplemented!()
     }
 
+    /// Mmaps a range of this file, returning both the `Bytes` and a guard.
+    ///
+    /// Callers that keep the returned `Bytes` for a long time must keep the
+    /// returned [`FileMmapGuard`] alongside and use it to invalidate/drop the
+    /// cached value when needed.
     async fn mmap_range(&self, offset: u64, length: usize)
     -> table::Result<(Bytes, FileMmapGuard)>;
 
