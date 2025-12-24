@@ -32,6 +32,7 @@ use kvproto::{
     raft_serverpb::{ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage},
     *,
 };
+use parking_lot::RwLockUpgradableReadGuard;
 use pd_client::{new_bucket_write_stats, simple_merge_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
 use raft::{
@@ -3825,7 +3826,6 @@ impl Peer {
     ///
     /// This is different from `ack_transfer_leader_msg()` which responds to
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
-    /// The command path is used when there are in-memory pessimistic locks.
     pub(crate) fn execute_transfer_leader(
         &mut self,
         _ctx: &mut RaftContext,
@@ -4133,13 +4133,6 @@ impl Peer {
         // The merge cannot proceed without leadership.
         self.prepare_merge_fence = 0;
         self.pending_prepare_merge = None;
-        {
-            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
-            if pessimistic_locks.status == LocksStatus::MergingRegion {
-                pessimistic_locks.status = LocksStatus::Normal;
-            }
-        }
-
         let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
         pessimistic_locks.status = LocksStatus::NotLeader;
         pessimistic_locks.clear();
@@ -4158,10 +4151,9 @@ impl Peer {
         size_limit: usize,
     ) -> Result<()> {
         fail_point!("propose_locks_before_prepare_merge", |_| Ok(()));
-        let pessimistic_locks = self.txn_ext.pessimistic_locks.read();
+        let pessimistic_locks = self.txn_ext.pessimistic_locks.upgradable_read();
         if pessimistic_locks.is_empty() {
-            drop(pessimistic_locks);
-            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            let mut pessimistic_locks = RwLockUpgradableReadGuard::upgrade(pessimistic_locks);
             pessimistic_locks.status = LocksStatus::MergingRegion;
             return Ok(());
         }
@@ -4198,9 +4190,6 @@ impl Peer {
             lock_count += 1;
         }
 
-        // Release read lock before taking write lock
-        drop(pessimistic_locks);
-
         let mut cmd = RaftCmdRequest::default();
         cmd.set_custom_request(builder.build());
         cmd.mut_header().set_region_id(self.region_id);
@@ -4217,11 +4206,9 @@ impl Peer {
             ));
         }
 
-        // Set status to MergingRegion
-        {
-            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
-            pessimistic_locks.status = LocksStatus::MergingRegion;
-        }
+        let mut pessimistic_locks = RwLockUpgradableReadGuard::upgrade(pessimistic_locks);
+        pessimistic_locks.status = LocksStatus::MergingRegion;
+        drop(pessimistic_locks);
 
         debug!(
             "propose pessimistic locks before prepare merge";

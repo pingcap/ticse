@@ -7415,6 +7415,7 @@ dependencies = [
  "log_wrappers",
  "memory_trace_macros",
  "online_config",
+ "parking_lot 0.12.5",
  "pd_client",
  "pin-project",
  "prometheus",
