@@ -18,6 +18,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
+use fail::fail_point;
 use kvengine::dfs::{Dfs, S3Fs};
 use protobuf::Message;
 use rfenginepb::StoreBackupMeta;
@@ -443,6 +444,7 @@ impl ObjectStorageWorker {
         if self.skip_sync_before_epoch < next_snap_epoch {
             self.skip_sync_before_epoch = next_snap_epoch;
         }
+        fail_point!("dfs_worker_set_unhealthy");
         self.healthy.set_unhealthy();
     }
 
@@ -482,6 +484,7 @@ impl ObjectStorageWorker {
                         self.get_engine_id(),
                         snap.delayed_to_epoch_id
                     );
+                    fail_point!("dfs_worker_recover_healthy");
                     self.healthy.set_healthy();
                 }
             }

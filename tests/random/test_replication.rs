@@ -331,6 +331,10 @@ fn test_random_replication() {
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
+    sync_handles.push(spawn_dfs_unhealthy_chaos(
+        Duration::from_secs(3),
+        running.clone(),
+    ));
 
     for i in 6..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
