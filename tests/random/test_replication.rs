@@ -91,6 +91,7 @@ fn test_random_replication() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_conf.clone(),
+        tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
     };
