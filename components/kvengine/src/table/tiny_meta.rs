@@ -37,6 +37,8 @@ use crate::{
     IoContext,
 };
 
+const FORCE_COMPACT_WRITTEN_BYTES: u64 = 100 * 1024 * 1024; // 100MB
+
 bitflags! {
     #[derive(Default)]
     struct TinyMetaFlags: u8 {
@@ -779,7 +781,7 @@ impl MetaPackWorker {
         config: &MetaPackConfig,
         compact_keeper: &CompactKeeper,
     ) -> bool {
-        written_bytes_after_try_compact >= 10 * config.try_compact_threshold.0
+        written_bytes_after_try_compact >= FORCE_COMPACT_WRITTEN_BYTES
             || (written_bytes_after_try_compact >= config.try_compact_threshold.0
                 && !compact_keeper.is_paused())
     }
@@ -1417,7 +1419,12 @@ mod tests {
             ("below threshold", threshold - 1, false, false),
             ("at threshold unpaused", threshold, false, true),
             ("at threshold paused", threshold, true, false),
-            ("force compact paused", 10 * threshold, true, true),
+            (
+                "force compact paused",
+                FORCE_COMPACT_WRITTEN_BYTES,
+                true,
+                true,
+            ),
         ];
 
         for (name, written_bytes, paused, expected) in cases {
