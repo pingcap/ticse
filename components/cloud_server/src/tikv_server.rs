@@ -828,7 +828,7 @@ impl TikvServer {
         let cop_read_pool_handle = unified_read_pool.handle();
 
         let server_config = Arc::new(VersionTrack::new(self.config.server.clone()));
-
+        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),

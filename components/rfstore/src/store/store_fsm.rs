@@ -157,12 +157,11 @@ impl RaftBatchSystem {
 
         // Optimize Rfstore configurations if necessary.
         {
-            self.conf
-                .update(|conf| {
-                    conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dir_str);
-                    Ok::<(), ()>(())
-                })
-                .unwrap();
+            cfg.update(|conf| {
+                conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dir_str);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
         }
         // Create schedulers for inspecting latency jitters of disk I/O operations.
         let mut disk_check_schedulers = HashMap::new();
