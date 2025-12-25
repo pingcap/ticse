@@ -1149,6 +1149,8 @@ pub struct NativeBrConfig {
     /// Whether to tolerate unavailability of no more than one store when
     /// restore.
     pub restore_tolerate_err: bool,
+    /// Whether to use rfengine cache on restore.
+    pub retore_use_rfengine_cache: bool,
 
     pub restore_store_concurrency: usize,
     pub restore_concurrency_per_core: f64,
@@ -1182,6 +1184,7 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
+            retore_use_rfengine_cache: true,
             restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
             restore_concurrency_per_core: 1.0,
             restore_object_cache_capacity: 0.into(),
@@ -1255,12 +1258,16 @@ impl NativeBrManager {
             None
         };
         let rfengine_cache_dir = data_dir.join("rfengine_cache");
-        let rfengine_cache = RfEngineCache::new(
-            rfengine_cache_dir,
-            config.to_restore_config(),
-            s3fs.clone(),
-            pd_client.clone(),
-        );
+        let rfengine_cache = if config.native_br.retore_use_rfengine_cache {
+            Some(RfEngineCache::new(
+                rfengine_cache_dir,
+                config.to_restore_config(),
+                s3fs.clone(),
+                pd_client.clone(),
+            ))
+        } else {
+            None
+        };
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1272,7 +1279,7 @@ impl NativeBrManager {
             restore_concurrency,
             object_cache,
             limiter,
-            rfengine_cache: Some(rfengine_cache),
+            rfengine_cache,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);

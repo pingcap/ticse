@@ -18,7 +18,7 @@ use tikv_util::config::ReadableSize;
 
 // The minimum GC life time is actually 10 minutes, we reserve 2 minute in case
 // backup takes too long.
-const CONSERVATIVE_MIN_GC_DURATION: Duration = Duration::from_secs(8 * 10);
+const CONSERVATIVE_MIN_GC_DURATION: Duration = Duration::from_secs(8 * 60);
 
 use crate::{
     archive::get_cluster_backup_file_and_meta,
