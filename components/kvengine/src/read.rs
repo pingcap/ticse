@@ -770,14 +770,25 @@ impl SnapAccessCore {
 
         let scf = self.data.get_cf(WRITE_CF);
         for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 || lh.max_ts < since_ts {
+            if lh.tables.len() == 0 || lh.max_ts <= since_ts {
                 continue;
             }
             if lh.tables.len() == 1 {
                 iters.push(lh.tables[0].new_iterator(false, true));
                 continue;
             }
-            iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
+            let tables = lh
+                .tables
+                .iter()
+                .filter(|x| x.max_ts > since_ts)
+                .cloned()
+                .collect::<Vec<_>>();
+            debug_assert!(!tables.is_empty()); // Should not be empty.
+            if !tables.is_empty() {
+                iters.push(Box::new(ConcatIterator::new_with_tables(
+                    tables, false, true,
+                )));
+            }
         }
         Box::new(AsyncMergeIterator::new(iters, false, false))
     }
