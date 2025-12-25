@@ -32,7 +32,7 @@ use crate::{
         file::{File, InMemFile, MmapData},
         search, sstable,
         sstable::{Index, SsTable},
-        tiny_meta::TypedTinyMeta,
+        tiny_meta::{SstTinyMeta, TypedTinyMeta},
         vector_index::VectorIndexFileFooter,
         Error, Result,
     },
@@ -80,7 +80,7 @@ impl IaFile {
         tiny_meta: &TypedTinyMeta,
     ) -> Result<Self> {
         match fm.file_type {
-            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr, tiny_meta),
+            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr, tiny_meta.as_sst()),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
             FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
             FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr),
@@ -95,22 +95,28 @@ impl IaFile {
         id: u64,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
-        tiny_meta: &TypedTinyMeta,
+        tiny_meta_opt: Option<&SstTinyMeta>,
     ) -> Result<Self> {
-        let footer_data = table_meta_file.read_footer(SsTable::footer_size())?;
-        let mut footer = sstable::Footer::default();
-        footer.unmarshal(&footer_data);
-        if !footer.is_match() {
-            error!("{} open for sst: footer not match", id; "footer" => LogValue::value(&footer_data));
-            if let Some(path) = table_meta_file.path() {
-                if let Err(err) = std::fs::remove_file(path) {
-                    warn!("{} open for sst: remove interrupted meta file: failed", id; "err" => ?err);
+        let footer = match tiny_meta_opt {
+            Some(tiny_meta) => tiny_meta.footer,
+            None => {
+                let footer_data = table_meta_file.read_footer(SsTable::footer_size())?;
+                let mut footer = sstable::Footer::default();
+                footer.unmarshal(&footer_data);
+                if !footer.is_match() {
+                    error!("{} open for sst: footer not match", id; "footer" => LogValue::value(&footer_data));
+                    if let Some(path) = table_meta_file.path() {
+                        if let Err(err) = std::fs::remove_file(path) {
+                            warn!("{} open for sst: remove interrupted meta file: failed", id; "err" => ?err);
+                        }
+                    }
+                    return Err(Error::IaMgr(
+                        format!("{id} open for sst: footer not match",),
+                    ));
                 }
+                footer
             }
-            return Err(Error::IaMgr(
-                format!("{id} open for sst: footer not match",),
-            ));
-        }
+        };
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.meta_offset() as u64;
@@ -124,15 +130,24 @@ impl IaFile {
             mgr,
         };
 
-        match tiny_meta.try_get_sst_segment_offsets() {
-            Some(offsets) => {
+        match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
+            Some(segment_offsets) if segment_offsets.len() >= 2 => {
+                // Require at least two offsets to avoid out-of-bounds in align_to_segment.
                 PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
-                f.segment_offsets = offsets.to_vec();
+                f.segment_offsets = segment_offsets.clone();
+            }
+            Some(segment_offsets) => {
+                warn!(
+                    "{} open for sst: invalid tiny meta segment offsets: {:?}",
+                    id, segment_offsets
+                );
+                debug_assert!(false);
+                f.generate_segment_offsets_for_sst(&footer)?;
             }
             None => {
                 f.generate_segment_offsets_for_sst(&footer)?;
             }
-        };
+        }
 
         debug!("{} open for sst: {:?}", id, f);
         Ok(f)
@@ -169,6 +184,7 @@ impl IaFile {
         }
 
         self.segment_offsets = builder.finish();
+        debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
         Ok(())
     }
 
