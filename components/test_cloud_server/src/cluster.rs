@@ -651,7 +651,7 @@ impl ServerCluster {
         panic!("kvengine is not empty");
     }
 
-    fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
+    pub fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
         for (node_id, server) in &self.servers {
             if server.get_store_id() == store_id {
                 return Some(*node_id);
