@@ -2297,9 +2297,13 @@ impl Engine {
             for col_file in &col_level.files {
                 let should_process = match col_level.level {
                     0 => {
-                        // L0: Only files <= current FTS snap_version
+                        // L0: Only files <= current FTS snap_version and not pending
                         let l0_version = col_file.get_snap_version().unwrap_or_default();
                         l0_version <= current_fts_snap_version
+                            && !data
+                                .fts_levels
+                                .pending_columnar_l0_ids()
+                                .contains(&col_file.id())
                     }
                     1 | 2 => {
                         // L1, L2: Process all files (historical data)
