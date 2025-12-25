@@ -337,6 +337,8 @@ impl Builder {
             tiny_meta_offset: footer.tiny_meta_offset(),
             smallest: self.smallest.clone(),
             biggest: self.biggest.clone(),
+            #[cfg(test)]
+            tiny_meta_offset: footer.tiny_meta_offset(),
         }
     }
 
@@ -771,6 +773,9 @@ pub struct BuildResult {
     pub tiny_meta_offset: u32,
     pub smallest: Vec<u8>,
     pub biggest: Vec<u8>,
+
+    #[cfg(test)]
+    pub tiny_meta_offset: u32,
 }
 
 pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {

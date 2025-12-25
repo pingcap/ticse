@@ -74,11 +74,11 @@ impl TinyMeta {
         }
     }
 
-    pub fn read_footer(&self, footer_length: usize) -> Result<Bytes> {
+    fn read_footer(&self, footer_length: usize) -> Result<Bytes> {
         let data_len = self.footer_and_properties.len();
         let Some(off) = data_len.checked_sub(footer_length) else {
             error!("TinyMeta: read_footer: invalid file size";
-                "file_id" => self.file_id, "data_len" => data_len, "footer_length" => footer_length);
+                "file" => self.file_id, "data_len" => data_len, "footer_length" => footer_length);
             return Err(Error::InvalidFileSize);
         };
         Ok(self.footer_and_properties.slice(off..))
