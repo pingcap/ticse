@@ -1588,6 +1588,11 @@ impl ShardMeta {
             self.del_property(STORAGE_CLASS_KEY);
         }
         if !clear_source {
+            // Merge FTS state before merging source columnar file metas into `self.files`.
+            // Otherwise, pending calculation based on target watermark may mistakenly
+            // include source columnar L0s that are already indexed in the source shard.
+            self.merge_fts(source);
+
             for (&id, source_file) in &source.files {
                 parent.files.insert(id, source_file.clone());
             }
@@ -1597,8 +1602,6 @@ impl ShardMeta {
             for vec_idx in &source.vector_indexes {
                 self.merge_vector_index(vec_idx);
             }
-
-            self.merge_fts(source);
 
             if clear_target {
                 // `inner_key_off` will be different when merge regions of different keyspaces.
