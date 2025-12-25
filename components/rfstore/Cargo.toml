@@ -63,7 +63,6 @@ raftstore = { path = "../raftstore" }
 rand = "0.8"
 resource_metering = { workspace = true }
 rfengine = { path = "../rfengine" }
-smallvec = "1.4"
 schema = { workspace = true }
 serde = "1.0"
 serde_derive = "1.0"
@@ -74,6 +73,7 @@ slog = { version = "2.3", features = [
 ] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 slog-term = "2.4"
+smallvec = "1.4"
 sst_importer = { path = "../sst_importer" }
 strum = { version = "0.20", features = ["derive"] }
 strum_macros = "0.24"
