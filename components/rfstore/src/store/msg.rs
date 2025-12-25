@@ -643,7 +643,7 @@ impl Callback {
     #[inline]
     pub fn write_trackers(&self) -> &[TimeTracker] {
         match self {
-            Callback::Write { trackers, .. } => &trackers,
+            Callback::Write { trackers, .. } => trackers,
             _ => &[],
         }
     }
