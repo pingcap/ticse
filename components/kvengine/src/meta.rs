@@ -660,7 +660,7 @@ impl ShardMeta {
 
     fn is_duplicated_fts_update(&self, update: &pb::FtsUpdate) -> bool {
         if update.get_set_snap_version() > 0
-            && update.get_set_snap_version() <= self.fts_l0_snap_version.into_inner()
+            && update.get_set_snap_version() < self.fts_l0_snap_version.into_inner()
         {
             return true;
         }
