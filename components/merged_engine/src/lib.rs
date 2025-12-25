@@ -1135,6 +1135,10 @@ impl MergedEngine {
             })
     }
 
+    pub fn update_store_progress(&mut self, store_id: u64, epoch: u32, offset: u64) {
+        self.manifest.update_store_progress(store_id, epoch, offset);
+    }
+
     pub fn get_synced_target_ts(&self) -> TimeStamp {
         self.manifest.synced_target_ts
     }

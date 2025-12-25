@@ -508,9 +508,20 @@ impl WalCache {
 }
 
 #[derive(Debug)]
+pub(crate) struct ToleratedError {
+    pub(crate) err: Error,
+    pub(crate) target: Option<StoreProgress>,
+}
+
+#[derive(Debug)]
 pub(crate) enum UpdateWalResult {
-    Finished { wal_size: u64 },
-    NotFinished { wal_size: u64 },
+    Finished {
+        wal_size: u64,
+        tolerated_errs: Vec<ToleratedError>,
+    },
+    NotFinished {
+        wal_size: u64,
+    },
 }
 
 impl UpdateWalResult {
