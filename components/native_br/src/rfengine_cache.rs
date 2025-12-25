@@ -5,6 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use engine_traits::ObjectCache;
@@ -14,6 +15,10 @@ use rfengine::{RfEngine, RfEngineConfig};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
+
+// The minimum GC life time is actually 10 minutes, we reserve 2 minute in case
+// backup takes too long.
+const CONSERVATIVE_MIN_GC_DURATION: Duration = Duration::from_secs(8 * 10);
 
 use crate::{
     archive::get_cluster_backup_file_and_meta,
@@ -43,7 +48,7 @@ impl RfEngineCache {
                 dfs,
                 pd_client,
                 backup_ts: 0,
-                safe_ts: 0,
+                conservative_safe_ts: 0,
                 engines: HashMap::new(),
             })),
             keyspace_tasks: Arc::new(RwLock::new(HashMap::new())),
@@ -57,7 +62,7 @@ struct RfEngineCacheCore {
     dfs: Arc<S3Fs>,
     pd_client: Arc<dyn PdClient>,
     backup_ts: u64,
-    safe_ts: u64,
+    conservative_safe_ts: u64,
     engines: HashMap<u64, RfEngine>,
 }
 
@@ -74,7 +79,7 @@ impl RfEngineCache {
         dir: &Path,
     ) -> Option<RfEngine> {
         let core = self.core.read().unwrap();
-        if truncate_ts > core.backup_ts || truncate_ts < core.safe_ts {
+        if truncate_ts > core.backup_ts || truncate_ts < core.conservative_safe_ts {
             NATIVE_BR_RFENGINE_CACHE_MISS.inc();
             return None;
         }
@@ -119,7 +124,8 @@ impl RfEngineCache {
         let mut valid_keyspaces = Vec::new();
         let mut keyspace_tasks = self.keyspace_tasks.write().unwrap();
         for (keyspace_id, truncate_ts) in keyspace_tasks.drain() {
-            if backup_meta.safe_ts <= truncate_ts && truncate_ts <= backup_meta.backup_ts {
+            let conservative_safe_ts = get_conservative_safe_ts(backup_meta.backup_ts);
+            if conservative_safe_ts <= truncate_ts && truncate_ts <= backup_meta.backup_ts {
                 valid_keyspaces.push(keyspace_id);
             }
         }
@@ -179,7 +185,7 @@ impl RfEngineCache {
             core.engines.insert(store_id, rfengine);
         }
         core.backup_ts = backup_meta.get_backup_ts();
-        core.safe_ts = backup_meta.get_safe_ts();
+        core.conservative_safe_ts = get_conservative_safe_ts(backup_meta.backup_ts);
         Ok(())
     }
 
@@ -196,4 +202,13 @@ impl RfEngineCache {
         }
         store_keyspace_ids
     }
+}
+
+// The safe_ts from the ClusterBackupMeta is not reliable as we use keyspace
+// level safe ts v2. So we use a more conservative value here.
+fn get_conservative_safe_ts(backup_ts: u64) -> u64 {
+    let backup_ts = txn_types::TimeStamp::new(backup_ts);
+    let new_physical =
+        backup_ts.physical() as i64 - CONSERVATIVE_MIN_GC_DURATION.as_millis() as i64;
+    txn_types::TimeStamp::compose(new_physical as u64, 0).into_inner()
 }
