@@ -25,7 +25,7 @@ use kvengine::{
         file::{FdCache, File},
         is_deleted,
         schema_file::SchemaFile,
-        sstable::BlockCache,
+        sstable::{BlockCache, BlockCacheType},
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     table_id::encode_table_prefix_key,
@@ -76,6 +76,9 @@ const SNAPSHOT_CACHE_SIZE: usize = 10240; // 10k shards
 const SNAPSHOT_CACHE_CAP: u64 = 1024 * 1024 * 1024; // 1GB snapshot size with memtable
 
 const BUCKET_SIZE: u64 = 1024 * 1024 * 96; // 96MB bucket size
+const SSTABLE_BLOCK_CACHE_SIZE: u64 = 500 * 1024 * 1024; // 500MB
+// Keep in sync with sstable builder default block size.
+const SSTABLE_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -184,6 +187,8 @@ pub struct CloudHelper {
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
+    fts_index_cache: FtsCache,
+    block_cache: BlockCache,
     columnar_file_cache: ColumnarFileCache,
     snapshot_cache: SnapCache,
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
@@ -218,6 +223,9 @@ impl CloudHelper {
         let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), Arc::new(dir));
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
+        let fts_index_cache = FtsCache::new(256 * 1024 * 1024); // 256MB
+        let block_cache =
+            BlockCache::new(BlockCacheType::Quick, SSTABLE_BLOCK_CACHE_SIZE, SSTABLE_BLOCK_SIZE);
         let cache_cap = columnar_file_cache_config.cache_cap.as_memory_size();
         let columnar_file_cache =
             ColumnarFileCache::new(columnar_file_cache_config.cache_size, cache_cap);
@@ -237,6 +245,8 @@ impl CloudHelper {
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
+            fts_index_cache,
+            block_cache,
             columnar_file_cache,
             snapshot_cache,
             meta_file_cache,
@@ -422,6 +432,8 @@ impl CloudHelper {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
+        let fts_index_cache = self.fts_index_cache.clone();
+        let block_cache = self.block_cache.clone();
         let snap_cache = self.snapshot_cache.clone();
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
@@ -434,6 +446,8 @@ impl CloudHelper {
                 dfs,
                 ia_ctx,
                 vector_index_cache,
+                fts_index_cache,
+                block_cache,
                 columnar_file_cache,
                 snap_cache,
                 meta_file_cache,
@@ -519,6 +533,8 @@ async fn request_snapshot_from_leader(
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
+    fts_index_cache: FtsCache,
+    block_cache: BlockCache,
     columnar_file_cache: ColumnarFileCache,
     snap_cache: SnapCache,
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
@@ -658,10 +674,10 @@ async fn request_snapshot_from_leader(
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
-                    block_cache: BlockCache::None,
+                    block_cache,
                     vector_index_cache: Some(vector_index_cache),
                     columnar_file_cache: Some(columnar_file_cache),
-                    fts_cache: FtsCache::disabled(),
+                    fts_cache: fts_index_cache,
                     meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
