@@ -37,6 +37,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use kvengine::{
     dfs::Dfs,
+    ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
     IoContext,
 };
@@ -79,7 +80,6 @@ use tikv::{
     },
     tikv_build_version,
 };
-use tikv_kv::Engine;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
@@ -130,7 +130,7 @@ pub struct TikvServer {
     raft_kv: Option<RaftKv>,
     servers: Option<Servers>,
     region_info_accessor: RegionInfoAccessor,
-    coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
+    coprocessor_host: Option<CoprocessorHost>,
     to_stop: Vec<Box<dyn Stop>>,
     lock_files: Vec<File>,
     concurrency_manager: ConcurrencyManager,
@@ -223,6 +223,8 @@ impl TikvServer {
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
         {
+            info!("disable IA because builtin DFS is used");
+            config.kvengine.ia = IaConfig::disabled();
             let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
             Arc::new(builtin_dfs)
         } else if dfs_conf.s3_endpoint == "memory" {
@@ -819,7 +821,6 @@ impl TikvServer {
             self.config.import.clone(),
             self.config.raft_store.raft_entry_max_size,
             self.router.clone(),
-            raft_kv.kv_engine().unwrap(),
             servers.importer.clone(),
         );
         if servers
@@ -855,7 +856,7 @@ impl TikvServer {
         // Backup service.
         let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
         let backup_scheduler = backup_worker.scheduler();
-        let backup_service = backup::Service::<kvengine::Engine>::new(backup_scheduler);
+        let backup_service = backup::Service::new(backup_scheduler);
         if servers
             .server
             .register_service(create_backup(backup_service))
@@ -868,11 +869,9 @@ impl TikvServer {
             servers.node.id(),
             raft_kv.clone(),
             self.region_info_accessor.clone(),
-            raft_kv.kv_engine().unwrap(),
             self.config.backup.clone(),
             self.concurrency_manager.clone(),
             self.config.storage.api_version(),
-            None,
         );
         self.cfg_controller.as_mut().unwrap().register(
             tikv::config::Module::Backup,
@@ -1169,6 +1168,7 @@ impl TikvServer {
             opt_ks_gc_sp_cache,
             master_key,
             security_mgr,
+            true,
         )?;
         Ok((kv_engine, sender, receiver))
     }

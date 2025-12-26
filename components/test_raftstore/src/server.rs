@@ -5,10 +5,8 @@ use std::{
     usize,
 };
 
-use causal_ts::CausalTsProviderImpl;
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
-use engine_rocks::{RocksEngine, RocksSnapshot};
 use grpcio::Service;
 use grpcio_health::HealthService;
 use kvproto::raft_cmdpb::*;
@@ -27,7 +25,7 @@ use txn_types::TxnExtraScheduler;
 
 use super::*;
 
-pub type SimulateEngine = RaftKv<RocksEngine, MockRaftStoreRouter>;
+pub type SimulateEngine = RaftKv<MockRaftStoreRouter>;
 
 #[derive(Default, Clone)]
 pub struct AddressMap {
@@ -64,7 +62,7 @@ impl StoreAddrResolver for AddressMap {
 }
 
 type PendingServices = Vec<Box<dyn Fn() -> Service>>;
-type CopHooks = Vec<Box<dyn Fn(&mut CoprocessorHost<RocksEngine>)>>;
+type CopHooks = Vec<Box<dyn Fn(&mut CoprocessorHost)>>;
 
 pub struct ServerCluster {
     pub storages: HashMap<u64, SimulateEngine>,
@@ -75,7 +73,6 @@ pub struct ServerCluster {
     pub health_services: HashMap<u64, HealthService>,
     pub security_mgr: Arc<SecurityManager>,
     pub txn_extra_schedulers: HashMap<u64, Arc<dyn TxnExtraScheduler>>,
-    pub causal_ts_providers: HashMap<u64, Arc<CausalTsProviderImpl>>,
 }
 
 impl ServerCluster {
@@ -88,10 +85,6 @@ impl ServerCluster {
     }
 
     pub fn get_concurrency_manager(&self, _node_id: u64) -> ConcurrencyManager {
-        unimplemented!()
-    }
-
-    pub fn get_causal_ts_provider(&self, _node_id: u64) -> Option<Arc<CausalTsProviderImpl>> {
         unimplemented!()
     }
 }
@@ -109,7 +102,7 @@ impl Simulator for ServerCluster {
         &self,
         _node_id: u64,
         _request: RaftCmdRequest,
-        _cb: Callback<RocksSnapshot>,
+        _cb: Callback,
         _opts: RaftCmdExtraOpts,
     ) -> Result<()> {
         unimplemented!()
@@ -120,7 +113,7 @@ impl Simulator for ServerCluster {
         _node_id: u64,
         _batch_id: Option<ThreadReadId>,
         _request: RaftCmdRequest,
-        _cb: Callback<RocksSnapshot>,
+        _cb: Callback,
     ) {
         unimplemented!()
     }

@@ -2,8 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ops,
-    path::Path,
+    fs, ops,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
@@ -1263,6 +1263,26 @@ impl ServerCluster {
             Arc::new(limiter)
         })
     }
+
+    fn region_panic_mark_path(&self, node_id: u16, region_id: u64) -> PathBuf {
+        Path::new(&self.get_node_config(node_id).storage.data_dir)
+            .join(format!("panic_region_{}", region_id))
+    }
+
+    pub fn create_region_panic_mark(&self, node_id: u16, region_id: u64) {
+        let path = self.region_panic_mark_path(node_id, region_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, "10").unwrap();
+    }
+
+    pub fn remove_region_panic_mark(&self, node_id: u16, region_id: u64) {
+        let path = self.region_panic_mark_path(node_id, region_id);
+        if let Err(e) = fs::remove_file(&path) {
+            warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
+        }
+    }
 }
 
 impl Drop for ServerCluster {
@@ -1433,6 +1453,7 @@ pub fn new_test_config(
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
     config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
     config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
+    config.kvengine.value_cache_double_check = rng.gen_bool(0.5);
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
