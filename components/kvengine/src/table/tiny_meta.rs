@@ -37,6 +37,8 @@ use crate::{
     IoContext,
 };
 
+const FORCE_COMPACT_WRITTEN_BYTES: u64 = 100 * 1024 * 1024; // 100MB
+
 bitflags! {
     #[derive(Default)]
     struct TinyMetaFlags: u8 {
@@ -365,7 +367,7 @@ impl MetaPackHeader {
         let mut buf = Vec::with_capacity(cap);
         buf.put_u32_le(header_len);
         self.inner.write_to_vec(&mut buf).unwrap();
-        assert_eq!(buf.len(), cap);
+        debug_assert_eq!(buf.len(), cap);
         buf
     }
 
@@ -517,9 +519,9 @@ pub enum MetaPackTask {
 pub struct MetaPackConfig {
     /// Whether to enable tables meta pack.
     ///
-    /// When enabled, tables' tiny meta (footer + properties) will be packed
-    /// into a single file to reduce the IOPS and increase the speed for
-    /// kvengine startup.
+    /// When enabled, tables' tiny meta (footer + properties + ...) will be
+    /// packed into a single file to reduce the IOPS and increase the speed
+    /// for kvengine startup.
     pub enabled: bool,
 
     /// Maximum number of pending tasks in the channel.
@@ -528,6 +530,7 @@ pub struct MetaPackConfig {
     /// Try to compact after append `trigger_compact_threshold` bytes
     /// of meta data.
     pub try_compact_threshold: ReadableSize,
+
     /// The ratio of `all_files_in_pack / all_files_in_kvengine` when trigger a
     /// compaction.
     pub compact_ratio: f64,
@@ -671,7 +674,7 @@ impl MetaPacker {
             written_bytes_after_try_compact: 0,
         };
         std::thread::Builder::new()
-            .name("metas-packer".to_string())
+            .name("meta-packer".to_string())
             .spawn_wrapper(move || {
                 worker.run();
             })
@@ -778,7 +781,7 @@ impl MetaPackWorker {
         config: &MetaPackConfig,
         compact_keeper: &CompactKeeper,
     ) -> bool {
-        written_bytes_after_try_compact >= 10 * config.try_compact_threshold.0
+        written_bytes_after_try_compact >= FORCE_COMPACT_WRITTEN_BYTES
             || (written_bytes_after_try_compact >= config.try_compact_threshold.0
                 && !compact_keeper.is_paused())
     }
@@ -884,7 +887,6 @@ impl MetaPackWorker {
             "new_pack_size" => new_pack_size,
             "drop_metas" => drop_metas_count,
             "takes" => ?start_time.saturating_elapsed());
-
         Ok(())
     }
 
@@ -1417,7 +1419,12 @@ mod tests {
             ("below threshold", threshold - 1, false, false),
             ("at threshold unpaused", threshold, false, true),
             ("at threshold paused", threshold, true, false),
-            ("force compact paused", 10 * threshold, true, true),
+            (
+                "force compact paused",
+                FORCE_COMPACT_WRITTEN_BYTES,
+                true,
+                true,
+            ),
         ];
 
         for (name, written_bytes, paused, expected) in cases {
