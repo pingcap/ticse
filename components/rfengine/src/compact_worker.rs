@@ -1047,8 +1047,8 @@ pub(crate) enum CompactTask {
         epoch_id: u32,
         // cache write batch for compact.
         compact_wb: Option<WriteBatch>,
-        // Normally, a snapshot will be taken and uploaded to DFS every `EPOCH_SNAPSHOT_LEN` epoches.
-        // When this set, will upload a snapshot immediately.
+        // Normally, a snapshot will be taken and uploaded to DFS every `EPOCH_SNAPSHOT_LEN`
+        // epoches. When this set, will upload a snapshot immediately.
         require_snapshot: bool,
     },
     HeavyBackup(BackupTask),
