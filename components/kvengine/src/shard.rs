@@ -1577,8 +1577,17 @@ impl Shard {
             }
         }
         if !data.fts_levels.pending_columnar_l0_ids().is_empty() {
+            // Filter out stale pending IDs (e.g. removed by columnar compaction) to
+            // avoid repeatedly scheduling tasks for missing files.
+            let valid_l0_ids: HashSet<u64> = data.col_levels.levels[0]
+                .files
+                .iter()
+                .map(|f| f.id())
+                .collect();
             for pending_id in data.fts_levels.pending_columnar_l0_ids() {
-                col_file_ids.insert(*pending_id);
+                if valid_l0_ids.contains(pending_id) {
+                    col_file_ids.insert(*pending_id);
+                }
             }
         }
 

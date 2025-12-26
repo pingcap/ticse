@@ -743,12 +743,11 @@ impl Engine {
             source_snap.get_fts_l0_snap_version().into(),
         );
         if !fts_levels.is_empty() {
-            let l0_snap_version = fts_levels.l0_snap_version;
             fts_levels.mut_pending_columnar_l0_ids(|ids| {
                 ids.clear();
                 ids.extend(collect_pending_fts_l0_columnar_ids(
                     old_data,
-                    l0_snap_version,
+                    source_snap.get_fts_pending_l0_ids(),
                 ));
             });
         }
@@ -938,7 +937,10 @@ pub fn need_clear_region_data_on_merge(
     )
 }
 
-fn collect_pending_fts_l0_columnar_ids(data: &ShardData, new_watermark: SnapVersion) -> Vec<u64> {
+fn collect_pending_fts_l0_columnar_ids(
+    data: &ShardData,
+    source_pending_l0_ids: &[u64],
+) -> Vec<u64> {
     let valid_ids: HashSet<u64> = data.col_levels.levels[0]
         .files
         .iter()
@@ -953,15 +955,14 @@ fn collect_pending_fts_l0_columnar_ids(data: &ShardData, new_watermark: SnapVers
         .copied()
         .collect();
     let old_watermark = data.fts_levels.l0_snap_version;
-    // For files between old and new watermark, they are newly added pending files
+    // For files newer than old watermark, add them to pending ids.
     for col_file in &data.col_levels.levels[0].files {
         let l0_version = col_file.get_snap_version().unwrap_or_default();
-        if l0_version > old_watermark && l0_version <= new_watermark {
+        if l0_version > old_watermark {
             pending.insert(col_file.id());
-        } else {
-            break;
         }
     }
+    pending.extend(source_pending_l0_ids.iter().copied());
     pending.into_iter().collect()
 }
 
