@@ -9,8 +9,10 @@ mod archive;
 mod backup;
 mod check_columnar;
 mod check_table;
+mod columnar;
 mod common;
 mod dfsgc;
+mod fts;
 mod http;
 mod mvcc;
 mod recovery;
@@ -38,7 +40,9 @@ use crate::{
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_columnar::{execute_check_columnar, CheckColumnarArgs},
     check_table::{execute_check_table, CheckTableArgs},
+    columnar::{execute_show_columnar, ShowColumnarArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
+    fts::{execute_show_fts, ShowFtsArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
     recovery::{execute_recovery, RecoveryArgs},
@@ -201,8 +205,10 @@ enum ShowCommands {
     Backup(ShowBackupArgs),
     BackupList(ShowBackupListArgs),
     Sst(ShowSstArgs),
+    Columnar(ShowColumnarArgs),
     ScanBadTableFile(ScanBadTableFileArgs),
     Archive(ShowArchiveArgs),
+    Fts(ShowFtsArgs),
     TxnChunk(ShowTxnChunkArgs),
     TxnLog(ShowTxnLogArgs),
     Schema(ShowSchemaArgs),
@@ -218,6 +224,12 @@ fn execute_show(args: ShowArgs) {
         }
         ShowCommands::Sst(args) => {
             execute_show_sst(args);
+        }
+        ShowCommands::Columnar(args) => {
+            execute_show_columnar(args);
+        }
+        ShowCommands::Fts(args) => {
+            execute_show_fts(args);
         }
         ShowCommands::ScanBadTableFile(args) => {
             execute_scan_bad_table(args);
