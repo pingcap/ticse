@@ -6,7 +6,7 @@ use std::{
     fmt::{Debug, Display, Formatter},
     iter::Iterator as StdIterator,
     mem::size_of,
-    ops::Deref,
+    ops::{Add, Deref},
     path::PathBuf,
     ptr, result, slice,
     sync::{atomic, atomic::AtomicU64},
@@ -518,6 +518,8 @@ pub enum Error {
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
+    #[error("Corrupted meta pack: {0}")]
+    CorruptedMetaPack(String),
     #[error("{0}")]
     Other(String),
 }
@@ -526,6 +528,12 @@ impl From<dfs::Error> for Error {
     #[inline]
     fn from(e: dfs::Error) -> Error {
         Error::Io(e.to_string())
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for Error {
+    fn from(e: Box<dyn std::error::Error + Send + Sync>) -> Error {
+        Error::Other(e.to_string())
     }
 }
 
@@ -1052,6 +1060,22 @@ impl SnapVersion {
 
     pub fn is_not_zero(self) -> bool {
         self.0 != 0
+    }
+}
+
+impl Add<u64> for SnapVersion {
+    type Output = SnapVersion;
+
+    fn add(self, rhs: u64) -> Self::Output {
+        SnapVersion(self.0 + rhs)
+    }
+}
+
+impl Add<SnapVersion> for SnapVersion {
+    type Output = SnapVersion;
+
+    fn add(self, rhs: SnapVersion) -> Self::Output {
+        SnapVersion(self.0 + rhs.0)
     }
 }
 

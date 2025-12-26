@@ -9,11 +9,11 @@ use futures::stream::{FuturesUnordered, TryStreamExt};
 use tidb_query_datatype::codec::table::{
     ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_LEN,
 };
-use tipb::FtsQueryType;
 
 use crate::table::fts::{
     compact::lp_key,
     dedicated_file::{DedicatedFile, EDedicatedFile},
+    delta_cache::FtsDeltaSource,
     iter::{PkReader, PkType},
     level::FtsLevels,
     packed_file::{PackedFile, PackedFileLp},
@@ -29,7 +29,6 @@ pub struct FtsIndexReader<Pk: PkType> {
     query: Query,
 
     lp_key: [u8; 16],
-    need_score: bool,
 
     _marker: PhantomData<Pk>,
 }
@@ -45,7 +44,6 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     ) -> Self {
         Self {
             lp_key: lp_key(table_id, query.info().get_index_id()),
-            need_score: query.info().get_query_type() == FtsQueryType::FtsQueryTypeWithScore,
             levels,
             table_id,
             read_ts,
@@ -57,20 +55,48 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         }
     }
 
-    pub async fn search(&self) -> Result<Vec<Hit>> {
-        if self.need_score && self.query.info().get_top_k() == 0 {
-            return Ok(Vec::new());
+    /// Searches both the official FTS levels and additional in-memory delta
+    /// sources.
+    ///
+    /// Delta sources must be immutable sources that implement the same MVCC
+    /// conflict resolution semantics as packed/dedicated files (via
+    /// `has_newer_version` on their packed LP metadata).
+    pub async fn search(&self, delta_sources: &[FtsDeltaSource]) -> Result<Vec<Hit>> {
+        let mut sources = self.collect_stable_sources().await?;
+        for delta in delta_sources {
+            let lp = delta.entry.lp().as_pk::<Pk>()?.clone();
+            sources.push(SearchSource {
+                reader: Arc::clone(delta.entry.index_reader()),
+                lp: SourceLp::Packed(lp),
+                level: 0,
+                seq: delta.seq,
+            });
         }
-        let sources = self.collect_sources().await?;
         if sources.is_empty() {
             return Ok(Vec::new());
         }
+        sources.sort_unstable_by_key(|s| (s.level, Reverse(s.seq)));
+
+        // Prepare global BM25 statistics so that scores from different Tantivy
+        // indexes are on the same scale and can be compared directly.
+        if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
+            && self.query.prepared_bm25().is_none()
+            && !self.query.query_tokens().is_empty()
+        {
+            let mut stats = clara_fts::Bm25Stats::empty(&self.query);
+            for src in &sources {
+                src.reader.accumulate_bm25_stats(&self.query, &mut stats)?;
+            }
+            // Best-effort: ignore if another concurrent path already prepared it.
+            let _ = self.query.prepare_bm25_once(stats)?;
+        }
+
         self.collect_hits(&sources).await
     }
 
     /// Collect all Logical Partitions to be read.
     /// Results are ordered by (level, !seq).
-    async fn collect_sources(&self) -> Result<Vec<SearchSource<Pk>>> {
+    async fn collect_stable_sources(&self) -> Result<Vec<SearchSource<Pk>>> {
         let lp_key = self.lp_key.as_slice();
         let table_id = self.table_id;
         let index_id = self.query.info().get_index_id();
@@ -132,11 +158,10 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             .chain(l2)
             .map(|task| Self::collect_source(task, lp_key))
             .collect();
-        let mut sources: Vec<_> = futures
+        let sources: Vec<_> = futures
             .try_filter_map(|maybe_source| async move { Ok(maybe_source) })
             .try_collect()
             .await?;
-        sources.sort_unstable_by_key(|s| (s.level, Reverse(s.seq)));
         Ok(sources)
     }
 
@@ -230,8 +255,8 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     /// Collects Top K (or all, if TopK not specified) hits from all sources.
     /// The returned hits are not sorted.
     async fn collect_hits(&self, sources: &[SearchSource<Pk>]) -> Result<Vec<Hit>> {
-        let top_k = self.query.info().get_top_k() as usize;
-        let (shrink_threshold, shrink_to) = if self.need_score {
+        let top_k = super::effective_top_k(&self.query);
+        let (shrink_threshold, shrink_to) = if let Some(top_k) = top_k {
             // Keep TopK*2 final results, because some may be filtered out later due to
             // MVCC.
             (top_k * 4, top_k * 2)
@@ -316,7 +341,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         }
 
         // Finally keep only TopK if needed.
-        if self.need_score {
+        if let Some(top_k) = top_k {
             shrink_top_k(&mut hits, top_k);
         }
 
@@ -426,9 +451,13 @@ impl<Pk: PkType> SourceLp<Pk> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
-    use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
+    use anyhow::Result;
+    use clara_fts::{
+        index_for_test,
+        test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo},
+    };
 
     use super::*;
     use crate::table::fts::{
@@ -487,7 +516,7 @@ mod tests {
             }),
         );
 
-        let sources = reader.collect_sources().await.unwrap();
+        let sources = reader.collect_stable_sources().await.unwrap();
         assert_eq!(sources.len(), 1);
 
         reader.start_pk = Some(Bytes::copy_from_slice(&IntPk::encode(10)));
@@ -526,11 +555,11 @@ mod tests {
         });
         let fresh_reader =
             FtsIndexReader::<IntPk>::new(levels.clone(), TABLE_ID, 100, None, None, query.clone());
-        let fresh_hits = fresh_reader.search().await.unwrap();
+        let fresh_hits = fresh_reader.search(&[]).await.unwrap();
         assert_hits(&fresh_hits, &[(1, 50), (2, 40), (3, 35)]);
 
         let stale_reader = FtsIndexReader::<IntPk>::new(levels, TABLE_ID, 45, None, None, query);
-        let stale_hits = stale_reader.search().await.unwrap();
+        let stale_hits = stale_reader.search(&[]).await.unwrap();
         assert_hits(&stale_hits, &[(1, 30), (2, 40), (3, 35)]);
     }
 
@@ -576,7 +605,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search().await.unwrap();
+        let hits = reader.search(&[]).await.unwrap();
 
         assert_hits(&hits, &[(10, 8), (11, 5), (20, 6), (25, 3)]);
         assert!(
@@ -614,7 +643,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search().await.unwrap();
+        let hits = reader.search(&[]).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].score.is_finite());
     }
@@ -642,7 +671,107 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search().await.unwrap();
-        assert!(hits.is_empty());
+        let hits = reader.search(&[]).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(IntPk::decode(hits[0].pk.as_ref()).unwrap(), 1);
+        assert_eq!(hits[0].version, 5);
+        assert!(hits[0].score.is_finite());
+    }
+
+    #[test]
+    fn global_bm25_scores_match_combined_index() -> Result<()> {
+        // Two independent indexes should produce the same scores as a single combined
+        // index when using prepared global BM25 statistics.
+        let docs_a = ["alpha beta beta", "alpha alpha", "gamma"];
+        let docs_b = ["alpha beta", "beta", "delta alpha"];
+        let docs_all: Vec<&str> = docs_a.iter().chain(docs_b.iter()).copied().collect();
+
+        let idx_a = index_for_test(&docs_a)?.finalize()?;
+        let idx_b = index_for_test(&docs_b)?.finalize()?;
+        let idx_all = index_for_test(&docs_all)?.finalize()?;
+
+        let reader_a = clara_fts::IndexReader::from_tantivy_index(idx_a)?;
+        let reader_b = clara_fts::IndexReader::from_tantivy_index(idx_b)?;
+        let reader_all = clara_fts::IndexReader::from_tantivy_index(idx_all)?;
+
+        let plain_info = PlainFtsQueryInfo {
+            query: "alpha beta beta".to_string(),
+            tokenizer: "STANDARD_V1".to_string(),
+            ..Default::default()
+        };
+
+        // Prepare global BM25 stats from (A + B).
+        let query_prepared = make_scored_query(&plain_info);
+        let mut stats = clara_fts::Bm25Stats::empty(&query_prepared);
+        reader_a.accumulate_bm25_stats(&query_prepared, &mut stats)?;
+        reader_b.accumulate_bm25_stats(&query_prepared, &mut stats)?;
+        assert!(query_prepared.prepare_bm25_once(stats)?);
+
+        let mut results_a = Vec::new();
+        reader_a.search(&query_prepared, &mut results_a)?;
+        let mut results_b = Vec::new();
+        reader_b.search(&query_prepared, &mut results_b)?;
+
+        // Combined index uses its own local BM25 statistics (which are already global).
+        let query_combined = make_scored_query(&plain_info);
+        let mut results_all = Vec::new();
+        reader_all.search(&query_combined, &mut results_all)?;
+
+        let mut score_all: HashMap<u32, f32> = HashMap::with_capacity(results_all.len());
+        for r in results_all {
+            score_all.insert(r.doc_id, r.score);
+        }
+
+        assert_eq!(score_all.len(), results_a.len() + results_b.len());
+        for r in results_a {
+            let expected = score_all.get(&r.doc_id).unwrap();
+            assert!(
+                (r.score - expected).abs() < 0.001,
+                "doc {} score mismatch: split={} combined={}",
+                r.doc_id,
+                r.score,
+                expected
+            );
+        }
+
+        let offset = docs_a.len() as u32;
+        for r in results_b {
+            let combined_doc_id = r.doc_id + offset;
+            let expected = score_all.get(&combined_doc_id).unwrap();
+            assert!(
+                (r.score - expected).abs() < 0.001,
+                "doc {} (combined {}) score mismatch: split={} combined={}",
+                r.doc_id,
+                combined_doc_id,
+                r.score,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepares_global_bm25_for_with_score_query() {
+        let l0 = new_packed(61, 900)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 10, false, "alpha");
+                d(2, 9, false, "alpha");
+            })
+            .finish_as_file();
+        let mut levels = build_levels();
+        levels.mut_l0(|files| files.push(l0));
+        let levels = Arc::new(levels);
+
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "alpha".into(),
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        let reader = FtsIndexReader::<IntPk>::new(levels, TABLE_ID, 20, None, None, query.clone());
+        let _ = reader.search(&[]).await.unwrap();
+        assert!(
+            query.prepared_bm25().is_some(),
+            "FtsIndexReader should prepare global BM25 stats for WithScore queries"
+        );
     }
 }

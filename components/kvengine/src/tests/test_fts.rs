@@ -6,6 +6,7 @@ use bytes::Bytes;
 use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
 use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
+use rstest::rstest;
 use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
 use tikv_util::config::ReadableSize;
 use tipb::{AnnQueryInfo, Executor, KeyRange, TableScan};
@@ -26,8 +27,8 @@ use crate::{
                 new_block, new_columnar, new_ded, new_packed, new_write_batch, SchemaBuilder,
                 TestColumnarFileBuilder, TestDedicatedFileBuilder, TestPackedFileBuilder,
             },
-            EDedicatedFile, FtsCache, FtsLevels, IntPk, OrderedPkIterator, PackedFile, PkReader,
-            PkType,
+            EDedicatedFile, FtsCache, FtsDeltaCache, FtsDeltaKind, FtsLevels, IntPk,
+            OrderedPkIterator, PackedFile, PkReader, PkType,
         },
         schema_file::{build_schema_file, Schema, SchemaFile},
         SnapVersion,
@@ -2205,8 +2206,10 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
     assert!(noscore_after.eq(&expected_after));
 }
 
-#[test]
-fn test_fts_reader_indexed_end_to_end_scored_and_unscored() {
+#[rstest]
+#[case::delta_cache_off(false)]
+#[case::delta_cache_on(true)]
+fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_enabled: bool) {
     ::test_util::init_log_for_test();
 
     let keyspace_id = KEYSPACE_ID;
@@ -2255,7 +2258,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored() {
             });
             row.v2(1006, 52, |datum| {
                 datum(66);
-                datum("alpha row 1006");
+                datum("alpha col untracked");
             });
         })
         .finish_as_sst_l0(row_l0_id);
@@ -2284,7 +2287,9 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored() {
         })
         .finish_as_cf();
 
-    // Unconverted row L0 (unindexed) that should be included as brute-force input.
+    // Unconverted row L0 (unindexed).
+    // - DeltaCache disabled: brute-force input.
+    // - DeltaCache enabled: searched via delta index.
     let unconv_l0_id = id();
     let unconv_l0 = new_write_batch()
         .table::<IntPk>(&table_schema, |row| {
@@ -2295,9 +2300,12 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored() {
         })
         .finish_as_sst_l0(unconv_l0_id);
 
-    // Columnar L0: one file is considered tracked (indexed) and should be skipped
-    // by the "unindexed data" readers; another is untracked and should be read
-    // directly.
+    // Columnar L0:
+    // - tracked_col_file: already covered by FTS and should not be read as
+    //   unindexed source.
+    // - untracked_col_file: unindexed source.
+    //   - DeltaCache disabled: brute-force input.
+    //   - DeltaCache enabled: searched via delta index.
     let tracked_col_file_id = id();
     let tracked_col_file = put_columnar(
         &engine,
@@ -2362,7 +2370,12 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored() {
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let fts_delta_cache = if delta_cache_enabled {
+        FtsDeltaCache::new(ReadableSize::mb(64).0)
+    } else {
+        FtsDeltaCache::disabled()
+    };
+    let snap = SnapAccess::new_with_fts_delta_cache(&shard, fts_delta_cache.clone());
 
     // Newer unindexed delete that should shadow the indexed hit for 1005.
     // `CfTable::put_batch` needs a snapshot to decide whether to keep a tombstone
@@ -2607,6 +2620,41 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored() {
         });
     });
     assert!(noscore_after.eq(&expected_after));
+
+    // Verify DeltaCache was actually exercised (or not) for immutable sources.
+    if delta_cache_enabled {
+        assert!(
+            fts_delta_cache
+                .get(FtsDeltaKind::RowL0, unconv_l0_id, table_id, index_id)
+                .is_some()
+        );
+        assert!(
+            fts_delta_cache
+                .get(
+                    FtsDeltaKind::ColumnarL0,
+                    untracked_col_file_id,
+                    table_id,
+                    index_id
+                )
+                .is_some()
+        );
+    } else {
+        assert!(
+            fts_delta_cache
+                .get(FtsDeltaKind::RowL0, unconv_l0_id, table_id, index_id)
+                .is_none()
+        );
+        assert!(
+            fts_delta_cache
+                .get(
+                    FtsDeltaKind::ColumnarL0,
+                    untracked_col_file_id,
+                    table_id,
+                    index_id
+                )
+                .is_none()
+        );
+    }
 }
 
 fn collect_packed_handles(file: &PackedFile, table_id: i64) -> Vec<i64> {

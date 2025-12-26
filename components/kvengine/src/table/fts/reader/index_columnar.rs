@@ -4,11 +4,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
+use cloud_encryption::EncryptionKey;
+use futures::{stream, StreamExt, TryStreamExt};
+use tikv_util::sys::SysQuota;
 
 use crate::table::{
     self,
+    blobtable::blobtable::BlobTable,
     columnar::{Block, ColumnarReader},
-    fts::{level::FtsLevels, CommonPk, FtsIndexReader, IntPk, PkType},
+    fts::{
+        delta_cache::{FtsDeltaBuildSpec, FtsDeltaSource},
+        level::FtsLevels,
+        CommonPk, FtsDeltaCache, FtsIndexReader, IntPk, PkType,
+    },
     schema_file::Schema,
     Error, Result,
 };
@@ -31,6 +39,11 @@ pub struct FtsIndexColumnarReader {
     table_id: i64,
     read_ts: u64,
     fts_levels: Arc<FtsLevels>,
+    delta_sources: Vec<FtsDeltaSource>,
+    delta_build_specs: Vec<FtsDeltaBuildSpec>,
+    fts_delta_cache: FtsDeltaCache,
+    blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+    encryption_key: Option<EncryptionKey>,
     start_handle: Option<Bytes>, // Inclusive
     end_handle: Option<Bytes>,   // Exclusive
 
@@ -47,6 +60,11 @@ impl FtsIndexColumnarReader {
         table_id: i64,
         read_ts: u64,
         fts_levels: Arc<FtsLevels>,
+        delta_sources: Vec<FtsDeltaSource>,
+        delta_build_specs: Vec<FtsDeltaBuildSpec>,
+        fts_delta_cache: FtsDeltaCache,
+        blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+        encryption_key: Option<EncryptionKey>,
         // Handle bounds for FTS index search.
         //
         // NOTE: int handles are encoded in *TiDB row-key* format (i64 memcomparable,
@@ -74,6 +92,11 @@ impl FtsIndexColumnarReader {
             table_id,
             read_ts,
             fts_levels,
+            delta_sources,
+            delta_build_specs,
+            fts_delta_cache,
+            blob_tables,
+            encryption_key,
             start_handle,
             end_handle,
             loaded: false,
@@ -86,6 +109,50 @@ impl FtsIndexColumnarReader {
             return Ok(());
         }
 
+        // Lazily build delta indexes for immutable unindexed sources so the
+        // first query pays the build cost only once (singleflight).
+        if !self.delta_build_specs.is_empty() {
+            let parser_type: String = self
+                .output_schema
+                .fulltext_indexes
+                .iter()
+                .find(|idx| idx.index_id == self.query.info().get_index_id())
+                .map(|idx| idx.parser_type.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.query.info().get_query_tokenizer())
+                .to_string();
+            let schema = self.output_schema.clone();
+            let blob_tables = Arc::clone(&self.blob_tables);
+            let encryption_key = self.encryption_key.clone();
+
+            let cache = self.fts_delta_cache.clone();
+            let specs = std::mem::take(&mut self.delta_build_specs);
+            let concurrency = (SysQuota::cpu_cores_quota() as usize).clamp(1, 8);
+            let mut built: Vec<FtsDeltaSource> = stream::iter(specs)
+                .map(|spec| {
+                    let schema = schema.clone();
+                    let parser_type = parser_type.clone();
+                    let blob_tables = Arc::clone(&blob_tables);
+                    let encryption_key = encryption_key.clone();
+                    let cache = cache.clone();
+                    async move {
+                        let seq = spec.input.snap_version().into_inner();
+                        let entry = cache
+                            .get_or_build(spec, schema, &parser_type, blob_tables, encryption_key)
+                            .await
+                            .map_err(|e| Error::Other(e.to_string()))?;
+                        Ok::<Option<FtsDeltaSource>, Error>(
+                            entry.map(|entry| FtsDeltaSource { entry, seq }),
+                        )
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .try_filter_map(|x| async move { Ok(x) })
+                .try_collect()
+                .await?;
+            self.delta_sources.append(&mut built);
+        }
+
         let mut hits = if self.output_schema.is_common_handle() {
             FtsIndexReader::<CommonPk>::new(
                 self.fts_levels.clone(),
@@ -95,7 +162,7 @@ impl FtsIndexColumnarReader {
                 self.end_handle.clone(),
                 self.query.clone(),
             )
-            .search()
+            .search(&self.delta_sources)
             .await
             .map_err(|e| Error::Other(e.to_string()))?
         } else {
@@ -107,7 +174,7 @@ impl FtsIndexColumnarReader {
                 self.end_handle.clone(),
                 self.query.clone(),
             )
-            .search()
+            .search(&self.delta_sources)
             .await
             .map_err(|e| Error::Other(e.to_string()))?
         };
@@ -115,7 +182,6 @@ impl FtsIndexColumnarReader {
         self.block.reset();
 
         if !hits.is_empty() {
-            info!("Fts Index Columnar Reader load {} items", hits.len());
             // Both common and int handles are encoded in memory-comparable order
             hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
 
@@ -203,7 +269,7 @@ mod tests {
             level::FtsLevels,
             reader::FtsIndexReader,
             test_util::{new_block, new_packed, SchemaBuilder},
-            IntPk,
+            FtsDeltaCache, IntPk,
         },
     };
 
@@ -236,14 +302,26 @@ mod tests {
 
         let hits =
             FtsIndexReader::<IntPk>::new(levels.clone(), TABLE_ID, 20, None, None, query.clone())
-                .search()
+                .search(&[])
                 .await
                 .unwrap();
         assert_eq!(hits.len(), 1);
 
-        let mut reader =
-            FtsIndexColumnarReader::new(schema.clone(), query, TABLE_ID, 20, levels, None, None)
-                .unwrap();
+        let mut reader = FtsIndexColumnarReader::new(
+            schema.clone(),
+            query,
+            TABLE_ID,
+            20,
+            levels,
+            vec![],
+            vec![],
+            FtsDeltaCache::disabled(),
+            Arc::new(std::collections::HashMap::new()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let mut block = Block::new(&schema);
         let rows = reader.read(&mut block, 8).await.unwrap();
         assert_eq!(rows, 1);

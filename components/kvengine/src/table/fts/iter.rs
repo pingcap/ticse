@@ -99,11 +99,7 @@ pub trait OrderedPkIterator {
 ///
 /// Returns true, if the `target_pk` is found and it has a version that is newer
 /// than `target_version` and not newer than `target_max_version`.
-///
-/// (super) visibility to restrict the usage within this module. It should be
-/// only used by dedicated_file and packed_file modules. It should not be used
-/// by other modules.
-pub(super) fn has_newer_version(
+pub fn has_newer_version(
     target_pk_encoded: &[u8],
     target_version: u64,
     target_max_version: u64,

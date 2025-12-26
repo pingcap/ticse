@@ -228,11 +228,6 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
 
         let seek_key = InnerKey::from_inner_buf(&self.row_key_buf);
         for iter in self.iters.iter_mut() {
-            // if iter.is_cf_sync(WRITE_CF) {
-            //     iter.seek(seek_key);
-            // } else {
-            //     iter.seek_async(seek_key).await;
-            // }
             iter.seek_async(seek_key).await;
             if !iter.valid() {
                 continue;
@@ -1078,6 +1073,67 @@ mod tests {
                 datum(8);
                 datum("inner2");
                 datum(10);
+            });
+        });
+        assert!(out.eq(&expected));
+    }
+
+    #[tokio::test]
+    async fn does_not_read_row_when_all_output_columns_present() {
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(17, FieldTypeTp::VarString)
+            .fts_score_column(false)
+            .schema();
+        let inner_block = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum("inner1");
+                datum(0.8); // Score
+            });
+            row(2, 10, false, |datum| {
+                datum("inner2");
+                datum(0.5); // Score
+            });
+        });
+
+        let row_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(17, FieldTypeTp::VarString)
+            .schema();
+        let iter = new_write_batch()
+            .table::<IntPk>(&row_schema, |row| {
+                row.v2(1, 10, |datum| {
+                    datum("row1");
+                });
+                row.v2(2, 10, |datum| {
+                    datum("row2");
+                });
+            })
+            .finish();
+
+        let seek_count = Arc::new(AtomicUsize::new(0));
+        let iter = Box::new(CountingRowIter::new(iter, Arc::clone(&seek_count)));
+
+        let inner = MockColumnarFilterReader::new(schema.clone(), inner_block);
+        let mut reader =
+            FtsJoinReader::new(inner, vec![iter], schema, Arc::new(HashMap::new()), None).unwrap();
+
+        let mut out = Block::new(reader.get_schema());
+        let (read, drained) = reader.try_read_block(&mut out, 32).await.unwrap();
+        assert!(drained);
+        assert_eq!(read, 2);
+        assert_eq!(
+            seek_count.load(Ordering::Relaxed),
+            0,
+            "expected join to not seek row iterator"
+        );
+
+        let expected = new_block::<IntPk>(reader.get_schema(), |row| {
+            row(1, 10, false, |datum| {
+                datum("inner1");
+                datum(0.8);
+            });
+            row(2, 10, false, |datum| {
+                datum("inner2");
+                datum(0.5);
             });
         });
         assert!(out.eq(&expected));

@@ -660,7 +660,7 @@ impl ShardMeta {
 
     fn is_duplicated_fts_update(&self, update: &pb::FtsUpdate) -> bool {
         if update.get_set_snap_version() > 0
-            && update.get_set_snap_version() <= self.fts_l0_snap_version.into_inner()
+            && update.get_set_snap_version() < self.fts_l0_snap_version.into_inner()
         {
             return true;
         }
@@ -1008,17 +1008,12 @@ impl ShardMeta {
         let new_ver = old.ver + new_shards_len as u64 - 1;
 
         let mut parent = old.clone();
-        // This check is for compatibility. the old tikv-server may not able to apply
-        // ChangeSet during parent recover if we remove the write CF sst files.
-        // TODO: remove this check after all tikv-server has been upgraded.
-        if parent.data_sequence >= parent.seq {
-            // We only need lock CF files to recover the mem-table.
-            // remove other files to reduce memory usage and rfengine manifest file size.
-            parent.files.retain(|_, fm| {
-                (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
-            });
-            parent.vector_indexes.clear();
-        }
+        // We only need lock CF files to recover the mem-table.
+        // remove other files to reduce memory usage and rfengine manifest file size.
+        parent.files.retain(|_, fm| {
+            (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
+        });
+        parent.vector_indexes.clear();
 
         for i in 0..new_shards_len {
             let (start_key, end_key) = get_splitting_start_end(
@@ -1411,13 +1406,13 @@ impl ShardMeta {
         snap.set_fts_l1_files(self.fts_l1_files.clone().into());
         snap.set_fts_l2_files(self.fts_l2_files.clone().into());
         if !self.fts_indexes.is_empty() {
-            snap.set_fts_pending_l0_ids(self.collect_fts_pending_l0_ids(None));
+            snap.set_fts_pending_l0_ids(self.collect_fts_pending_l0_ids(&[]));
         }
         snap
     }
 
-    fn collect_fts_pending_l0_ids(&self, new_watermark: Option<SnapVersion>) -> Vec<u64> {
-        let mut fts_pending_l0_ids: Vec<u64> = self
+    fn collect_fts_pending_l0_ids(&self, source_pending_l0_ids: &[u64]) -> Vec<u64> {
+        let mut fts_pending_l0_ids: HashSet<u64> = self
             .fts_pending_l0_ids
             .iter()
             .filter(|id| self.files.contains_key(id))
@@ -1430,15 +1425,11 @@ impl ShardMeta {
                     fm.file_type == FileType::Columnar
                         && fm.get_level() == 0
                         && fm.get_snap_version() > self.fts_l0_snap_version
-                        && new_watermark
-                            .map(|watermark| fm.get_snap_version() <= watermark)
-                            .unwrap_or(true)
                 })
                 .map(|(id, _)| *id),
         );
-        fts_pending_l0_ids.sort_unstable();
-        fts_pending_l0_ids.dedup();
-        fts_pending_l0_ids
+        fts_pending_l0_ids.extend(source_pending_l0_ids.iter().copied());
+        fts_pending_l0_ids.into_iter().collect()
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
@@ -1597,6 +1588,11 @@ impl ShardMeta {
             self.del_property(STORAGE_CLASS_KEY);
         }
         if !clear_source {
+            // Merge FTS state before merging source columnar file metas into `self.files`.
+            // Otherwise, pending calculation based on target watermark may mistakenly
+            // include source columnar L0s that are already indexed in the source shard.
+            self.merge_fts(source);
+
             for (&id, source_file) in &source.files {
                 parent.files.insert(id, source_file.clone());
             }
@@ -1606,8 +1602,6 @@ impl ShardMeta {
             for vec_idx in &source.vector_indexes {
                 self.merge_vector_index(vec_idx);
             }
-
-            self.merge_fts(source);
 
             if clear_target {
                 // `inner_key_off` will be different when merge regions of different keyspaces.
@@ -1755,12 +1749,8 @@ impl ShardMeta {
         Self::extend_unique_fts_files(&mut self.fts_l0_files, &source.fts_l0_files, |f| f.get_id());
         Self::extend_unique_fts_files(&mut self.fts_l1_files, &source.fts_l1_files, |f| f.get_id());
         Self::extend_unique_fts_files(&mut self.fts_l2_files, &source.fts_l2_files, |f| f.get_id());
+        self.fts_pending_l0_ids = self.collect_fts_pending_l0_ids(&source.fts_pending_l0_ids);
         self.fts_l0_snap_version = max(self.fts_l0_snap_version, source.fts_l0_snap_version);
-        self.fts_pending_l0_ids = self.collect_fts_pending_l0_ids(Some(self.fts_l0_snap_version));
-        self.fts_pending_l0_ids
-            .extend(source.fts_pending_l0_ids.iter().copied());
-        self.fts_pending_l0_ids.sort_unstable();
-        self.fts_pending_l0_ids.dedup();
     }
 
     fn extend_unique_fts_files<T, F>(target: &mut Vec<T>, source: &[T], id_fn: F)
