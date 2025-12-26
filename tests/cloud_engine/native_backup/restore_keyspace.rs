@@ -557,7 +557,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.target_file_size = ReadableSize::kb(512);
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
-            conf.rfengine.max_epoch_snapshot_interval = Some(ReadableDuration::hours(10));
+            conf.rfengine.force_rotate_interval = Some(ReadableDuration::hours(10));
             conf.raft_store.enable_inner_key_offset = true;
             conf.security = security_config.clone();
         },

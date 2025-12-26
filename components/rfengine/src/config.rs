@@ -112,7 +112,7 @@ pub struct Config {
     /// references to an expired snapshot.
     ///
     /// Default: Disabled
-    pub max_epoch_snapshot_interval: Option<ReadableDuration>,
+    pub force_rotate_interval: Option<ReadableDuration>,
 }
 
 #[allow(deprecated)]
@@ -137,7 +137,7 @@ impl Default for Config {
             compact_bytes_per_sec: ReadableSize::mb(200),
             max_wal_chunk_gap_duration: None,
             max_batch_size: ReadableSize::mb(256),
-            max_epoch_snapshot_interval: None,
+            force_rotate_interval: None,
         }
     }
 }

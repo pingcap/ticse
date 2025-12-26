@@ -197,7 +197,7 @@ pub struct RfEngineCore {
 
     /// unix mill of last rotate.
     pub(crate) last_rotate_time: Arc<AtomicI64>,
-    pub(crate) max_epoch_snapshot_interval: Option<Duration>,
+    pub(crate) force_rotation_interval: Option<Duration>,
 
     _lock: fslock::LockFile, // hold lock to avoid release
 }
@@ -287,7 +287,7 @@ impl RfEngineCore {
             dfs_statistics: Arc::default(),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
-            max_epoch_snapshot_interval: cfg.max_epoch_snapshot_interval.map(|v| v.0),
+            force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
         };
         let async_offset = en.load(&manifest)?;
         if cfg.cli_mode {
@@ -432,7 +432,7 @@ impl RfEngineCore {
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
         let last_rotation_gap = Duration::from_millis((now_unix_millis() - last_rotation) as u64);
         let need_rotate = self
-            .max_epoch_snapshot_interval
+            .force_rotation_interval
             .is_some_and(|interval| self.lightweight && last_rotation_gap > interval);
         let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
         if rotated {

@@ -417,7 +417,7 @@ impl WalWriter {
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
         let mut throttle_sleep = Duration::ZERO;
-        if self.should_rotate() || request_rotate {
+        if self.should_rotate(request_rotate) {
             while !self.safe_to_rotate() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 throttle_sleep += std::time::Duration::from_secs(1);
@@ -516,9 +516,9 @@ impl WalWriter {
         }
     }
 
-    fn should_rotate(&self) -> bool {
+    fn should_rotate(&self, ignore_size: bool) -> bool {
         let current_size = self.buf.len() + self.file_off as usize;
-        current_size > self.wal_size && self.writer_type != WriterType::Async
+        (ignore_size || current_size > self.wal_size) && self.writer_type != WriterType::Async
     }
 
     // If the current epoch id is 5, the rotated epoch id is 6, it would overwrite
@@ -812,7 +812,11 @@ impl DoubleWriterWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(msg) = self.rx.recv() {
             match msg {
-                DoubleWriterMessage::Write { wb, res_tx, request_rotate } => {
+                DoubleWriterMessage::Write {
+                    wb,
+                    res_tx,
+                    request_rotate,
+                } => {
                     if !self.healthy {
                         continue;
                     }
