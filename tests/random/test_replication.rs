@@ -311,9 +311,14 @@ fn test_random_replication() {
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
+    let dfs_unhealthy_store_id = {
+        let node_id = *cluster.get_nodes().first().unwrap();
+        cluster.get_rfengine(node_id).get_engine_id()
+    };
     sync_handles.push(spawn_dfs_unhealthy_chaos(
         Duration::from_secs(3),
         running.clone(),
+        dfs_unhealthy_store_id,
     ));
 
     for i in 6..=10 {

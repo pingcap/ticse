@@ -48,6 +48,7 @@ use native_br::{common::send_request_to_store_with_retry, error::Error::HttpErro
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
+use rfengine::set_dfs_worker_failpoint_target_store_id;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
@@ -457,14 +458,20 @@ pub(crate) fn spawn_oss_chaos(
     })
 }
 
-pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, running: Running) -> JoinHandle<()> {
+pub(crate) fn spawn_dfs_unhealthy_chaos(
+    interval: Duration,
+    running: Running,
+    store_id: u64,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let s3fs_put_wal_chunks_error_fp = "s3fs_put_wal_chunks_error";
+        let put_wal_chunk_error_fp = "dfs_worker_put_wal_chunk_error";
         let unhealthy_fp = "dfs_worker_set_unhealthy";
         let healthy_fp = "dfs_worker_recover_healthy";
 
         let (unhealthy_tx, unhealthy_rx) = mpsc::unbounded();
         let (healthy_tx, healthy_rx) = mpsc::unbounded();
+
+        set_dfs_worker_failpoint_target_store_id(store_id);
 
         fail::cfg_callback(unhealthy_fp, move || {
             let _ = unhealthy_tx.send(());
@@ -481,12 +488,15 @@ pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, running: Running) ->
             let wait_ms = rng.gen_range(1..=max_ms);
             sleep(Duration::from_millis(wait_ms));
 
-            fail::cfg(s3fs_put_wal_chunks_error_fp, "1*return").unwrap();
+            fail::cfg(put_wal_chunk_error_fp, "1*return").unwrap();
 
             match unhealthy_rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(()) => {
                     let count = DFS_UNHEALTHY_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
-                    info!("spawn_dfs_unhealthy_chaos: unhealthy triggered {}", count);
+                    info!(
+                        "spawn_dfs_unhealthy_chaos: store {} unhealthy triggered {}",
+                        store_id, count
+                    );
                 }
                 Err(err) => {
                     warn!(
@@ -499,7 +509,10 @@ pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, running: Running) ->
 
             match healthy_rx.recv_timeout(Duration::from_secs(60)) {
                 Ok(()) => {
-                    info!("spawn_dfs_unhealthy_chaos: recovered healthy");
+                    info!(
+                        "spawn_dfs_unhealthy_chaos: store {} recovered healthy",
+                        store_id
+                    );
                 }
                 Err(err) => {
                     warn!("spawn_dfs_unhealthy_chaos: healthy wait timeout: {:?}", err);
@@ -507,9 +520,10 @@ pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, running: Running) ->
             }
         }
 
-        fail::remove(s3fs_put_wal_chunks_error_fp);
+        fail::remove(put_wal_chunk_error_fp);
         fail::remove(unhealthy_fp);
         fail::remove(healthy_fp);
+        set_dfs_worker_failpoint_target_store_id(0);
     })
 }
 
