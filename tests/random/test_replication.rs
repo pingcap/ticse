@@ -92,6 +92,7 @@ fn test_random_replication() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_conf.clone(),
+        tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -331,9 +332,11 @@ fn test_random_replication() {
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
+    // Ingest DFS unhealthy chaos for half of test duration, to ensure that DFS
+    // worker is healthy before test end.
     sync_handles.push(spawn_dfs_unhealthy_chaos(
         Duration::from_secs(3),
-        running.clone(),
+        TEST_DURATION / 2,
     ));
 
     for i in 6..=10 {

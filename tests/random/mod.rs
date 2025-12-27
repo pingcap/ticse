@@ -457,7 +457,7 @@ pub(crate) fn spawn_oss_chaos(
     })
 }
 
-pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, running: Running) -> JoinHandle<()> {
+pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, timeout: Duration) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let s3fs_put_wal_chunks_error_fp = "s3fs_put_wal_chunks_error";
         let unhealthy_fp = "dfs_worker_set_unhealthy";
@@ -477,7 +477,8 @@ pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, running: Running) ->
 
         let mut rng = thread_rng();
         let max_ms = interval.as_millis().max(1) as u64;
-        while running.get() {
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < timeout {
             let wait_ms = rng.gen_range(1..=max_ms);
             sleep(Duration::from_millis(wait_ms));
 
@@ -510,6 +511,8 @@ pub(crate) fn spawn_dfs_unhealthy_chaos(interval: Duration, running: Running) ->
         fail::remove(s3fs_put_wal_chunks_error_fp);
         fail::remove(unhealthy_fp);
         fail::remove(healthy_fp);
+
+        info!("spawn_dfs_unhealthy_chaos thread exit");
     })
 }
 
