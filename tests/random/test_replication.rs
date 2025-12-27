@@ -311,15 +311,19 @@ fn test_random_replication() {
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
-    // We can only tolerate unhealthy of no more than one DFS worker.
+
+    // Ingest DFS unhealthy chaos for half of test duration, to ensure that DFS
+    // worker is healthy before test end.
+    // Speicify store id as we can only tolerate unhealthy of no more than one
+    // store.
     let dfs_unhealthy_store_id = {
         let node_id = *cluster.get_nodes().first().unwrap();
         cluster.get_rfengine(node_id).get_engine_id()
     };
     sync_handles.push(spawn_dfs_unhealthy_chaos(
-        Duration::from_secs(3),
-        running.clone(),
         dfs_unhealthy_store_id,
+        Duration::from_secs(3),
+        TEST_DURATION / 2,
     ));
 
     for i in 6..=10 {

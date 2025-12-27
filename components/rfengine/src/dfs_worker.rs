@@ -18,6 +18,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
+#[cfg(feature = "failpoints")]
 use fail::fail_point;
 use kvengine::dfs::{Dfs, S3Fs};
 use protobuf::Message;
@@ -132,7 +133,9 @@ impl SnapshotState {
 }
 
 #[cfg(feature = "failpoints")]
-static DFS_WORKER_FAILPOINT_TARGET_STORE_ID: AtomicU64 = AtomicU64::new(0);
+lazy_static::lazy_static! {
+    static ref DFS_WORKER_FAILPOINT_TARGET_STORE_ID: AtomicU64 = AtomicU64::new(0);
+}
 
 #[cfg(feature = "failpoints")]
 pub fn set_dfs_worker_failpoint_target_store_id(store_id: u64) {
@@ -468,12 +471,12 @@ impl ObjectStorageWorker {
         if self.skip_sync_before_epoch < next_snap_epoch {
             self.skip_sync_before_epoch = next_snap_epoch;
         }
+        self.healthy.set_unhealthy();
         fail_point!(
             "dfs_worker_set_unhealthy",
             failpoint_target_matches_store(self.get_engine_id()),
             |_| {}
         );
-        self.healthy.set_unhealthy();
     }
 
     fn try_wait_snap_and_recover_healthy(&mut self) {
@@ -512,12 +515,12 @@ impl ObjectStorageWorker {
                         self.get_engine_id(),
                         snap.delayed_to_epoch_id
                     );
+                    self.healthy.set_healthy();
                     fail_point!(
                         "dfs_worker_recover_healthy",
                         failpoint_target_matches_store(self.get_engine_id()),
                         |_| {}
                     );
-                    self.healthy.set_healthy();
                 }
             }
             res => {

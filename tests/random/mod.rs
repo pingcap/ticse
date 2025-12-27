@@ -459,9 +459,9 @@ pub(crate) fn spawn_oss_chaos(
 }
 
 pub(crate) fn spawn_dfs_unhealthy_chaos(
-    interval: Duration,
-    running: Running,
     store_id: u64,
+    interval: Duration,
+    timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let put_wal_chunk_error_fp = "dfs_worker_put_wal_chunk_error";
@@ -484,7 +484,8 @@ pub(crate) fn spawn_dfs_unhealthy_chaos(
 
         let mut rng = thread_rng();
         let max_ms = interval.as_millis().max(1) as u64;
-        while running.get() {
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < timeout {
             let wait_ms = rng.gen_range(1..=max_ms);
             sleep(Duration::from_millis(wait_ms));
 
