@@ -311,6 +311,7 @@ fn test_random_replication() {
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
+    // We can only tolerate unhealthy of no more than one DFS worker.
     let dfs_unhealthy_store_id = {
         let node_id = *cluster.get_nodes().first().unwrap();
         cluster.get_rfengine(node_id).get_engine_id()
