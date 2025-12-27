@@ -18,6 +18,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
+#[cfg(feature = "failpoints")]
 use fail::fail_point;
 use kvengine::dfs::{Dfs, S3Fs};
 use protobuf::Message;
@@ -128,6 +129,32 @@ impl SnapshotState {
             SnapshotState::Persisting(background_snapshot) => Some(background_snapshot),
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(feature = "failpoints")]
+lazy_static::lazy_static! {
+    static ref DFS_WORKER_FAILPOINT_TARGET_STORE_ID: AtomicU64 = AtomicU64::new(0);
+}
+
+#[cfg(feature = "failpoints")]
+pub fn set_dfs_worker_failpoint_target_store_id(store_id: u64) {
+    DFS_WORKER_FAILPOINT_TARGET_STORE_ID.store(store_id, Ordering::Release);
+}
+
+#[cfg(not(feature = "failpoints"))]
+pub fn set_dfs_worker_failpoint_target_store_id(_store_id: u64) {}
+
+fn failpoint_target_matches_store(store_id: u64) -> bool {
+    #[cfg(feature = "failpoints")]
+    {
+        let target = DFS_WORKER_FAILPOINT_TARGET_STORE_ID.load(Ordering::Acquire);
+        target == 0 || target == store_id
+    }
+    #[cfg(not(feature = "failpoints"))]
+    {
+        let _ = store_id;
+        false
     }
 }
 
@@ -444,8 +471,12 @@ impl ObjectStorageWorker {
         if self.skip_sync_before_epoch < next_snap_epoch + 1 {
             self.skip_sync_before_epoch = next_snap_epoch + 1;
         }
-        fail_point!("dfs_worker_set_unhealthy");
         self.healthy.set_unhealthy();
+        fail_point!(
+            "dfs_worker_set_unhealthy",
+            failpoint_target_matches_store(self.get_engine_id()),
+            |_| {}
+        );
     }
 
     fn try_wait_snap_and_recover_healthy(&mut self) {
@@ -484,8 +515,12 @@ impl ObjectStorageWorker {
                         self.get_engine_id(),
                         snap.delayed_to_epoch_id
                     );
-                    fail_point!("dfs_worker_recover_healthy");
                     self.healthy.set_healthy();
+                    fail_point!(
+                        "dfs_worker_recover_healthy",
+                        failpoint_target_matches_store(self.get_engine_id()),
+                        |_| {}
+                    );
                 }
             }
             res => {
@@ -843,6 +878,11 @@ impl ObjectStorageWorker {
                     chunk.len()
                 );
                 let _acquired = mem_limiter.acquire(chunk.len())?;
+                fail_point!(
+                    "dfs_worker_put_wal_chunk_error",
+                    failpoint_target_matches_store(store_id),
+                    |_| Err(Error::Dfs("dfs_worker_put_wal_chunk_error".to_string()))
+                );
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
                 let res = fs
                     .put_objects(vec![(file_key, Bytes::from(chunk))])

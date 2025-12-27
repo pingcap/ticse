@@ -66,7 +66,14 @@ path = "cloud_engine_benches/storage_class/mod.rs"
 
 [features]
 default = ["failpoints", "testexport", "cloud-aws", "cloud-gcp", "cloud-azure"]
-failpoints = ["fail/failpoints", "tikv/failpoints", "pd_client/failpoints", "tikv_util/failpoints", "native_br/failpoints", "rfengine/failpoints"]
+failpoints = [
+    "fail/failpoints",
+    "tikv/failpoints",
+    "pd_client/failpoints",
+    "tikv_util/failpoints",
+    "native_br/failpoints",
+    "rfengine/failpoints",
+]
 cloud-aws = ["external_storage_export/cloud-aws"]
 cloud-gcp = ["external_storage_export/cloud-gcp"]
 cloud-azure = ["external_storage_export/cloud-azure"]
