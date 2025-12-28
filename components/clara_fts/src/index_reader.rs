@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use anyhow::{bail, Result};
-use tantivy::query::ConstScorer;
+use tantivy::query::{Bm25StatisticsProvider, ConstScorer};
 
 /// IndexReader reads index file for full text searching.
 pub struct IndexReader {
@@ -95,30 +95,35 @@ impl IndexReader {
         self.index_reader.searcher().num_docs() as usize
     }
 
-    /// Returns the stored content for a doc id.
-    pub fn get(&self, doc_id: u32, result: &mut String) -> Result<()> {
-        // TODO: Performance is not measured, possibly need to improve.
-        result.clear();
-        let searcher = self.index_reader.searcher();
-        let doc = searcher.doc::<tantivy::TantivyDocument>(tantivy::DocAddress::new(0, doc_id))?;
-        let value = doc
-            .get_first(crate::FIELD_BODY)
-            .ok_or_else(|| anyhow::anyhow!("No value for doc_id={}", doc_id))?;
-        match value {
-            tantivy::schema::OwnedValue::Str(s) => {
-                result.push_str(s);
-                Ok(())
-            }
-            _ => bail!("Unexpected field type for doc_id={}", doc_id),
+    /// Adds this index's BM25 statistics to `stats`.
+    ///
+    /// The document count follows Tantivy's BM25 convention: `max_doc`
+    /// (including empty-placeholder documents), not `num_docs`.
+    ///
+    /// `stats.doc_freqs_by_token_idx` must be aligned to
+    /// `Query::query_tokens()`'s `token_index`.
+    pub fn accumulate_bm25_stats(
+        &self,
+        query: &crate::Query,
+        stats: &mut crate::Bm25Stats,
+    ) -> Result<()> {
+        if stats.doc_freqs_by_token_idx.len() != query.query_tokens().len() {
+            bail!(
+                "bm25 stats buffer length {} does not match query_tokens length {}",
+                stats.doc_freqs_by_token_idx.len(),
+                query.query_tokens().len()
+            );
         }
-    }
+        let searcher = self.index_reader.searcher();
+        stats.total_docs += Bm25StatisticsProvider::total_num_docs(&searcher)?;
+        stats.total_tokens +=
+            Bm25StatisticsProvider::total_num_tokens(&searcher, crate::FIELD_BODY)?;
 
-    /// Only used in tests as a handy get().
-    #[cfg(test)]
-    fn get_for_test(&self, doc_id: u32) -> Result<String> {
-        let mut result = String::new();
-        self.get(doc_id, &mut result)?;
-        Ok(result)
+        let doc_freqs_by_token_idx = &mut stats.doc_freqs_by_token_idx;
+        for (idx, term) in query.query_terms_by_token_idx().iter().enumerate() {
+            doc_freqs_by_token_idx[idx] += searcher.doc_freq(term)?;
+        }
+        Ok(())
     }
 
     /// Searches the index for documents matching the query.
@@ -190,12 +195,14 @@ impl IndexReader {
             bail!("Expected 1 segment, got {}", segment_readers.len());
         }
 
-        let weight =
-            query
-                .tantivy_query()
-                .weight(tantivy::query::EnableScoring::enabled_from_searcher(
-                    &searcher,
-                ))?;
+        let enable_scoring = match query.prepared_bm25() {
+            Some(_) => {
+                tantivy::query::EnableScoring::enabled_from_statistics_provider(query, &searcher)
+            }
+            None => tantivy::query::EnableScoring::enabled_from_searcher(&searcher),
+        };
+
+        let weight = query.tantivy_query().weight(enable_scoring)?;
 
         let docset = weight.scorer(&segment_readers[0], 1.0)?;
         Ok(ResultIter { docset })
@@ -308,23 +315,7 @@ mod tests {
         )?;
         assert!(results.is_empty());
 
-        assert_eq!(
-            reader.get_for_test(0)?,
-            "Being too popular can be such a hassle".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(1)?,
-            "Who knew the people would adore me so much?".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(2)?,
-            "The world is but a stage.".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(3)?,
-            "Why cry, when you can laugh instead?".to_owned()
-        );
-        assert!(reader.get_for_test(4).is_err());
+        assert_eq!(reader.n_docs(), 4);
     });
 
     write_read_test!(test_null, get_writer, finalize, {
@@ -375,26 +366,7 @@ mod tests {
             &mut results,
         )?;
         assert!(results.is_empty());
-
-        assert_eq!(
-            reader.get_for_test(0)?,
-            "Being too popular can be such a hassle".to_owned()
-        );
-        assert!(reader.get_for_test(1).is_err());
-        assert_eq!(
-            reader.get_for_test(2)?,
-            "Who knew the people would adore me so much?".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(3)?,
-            "The world is but a stage.".to_owned()
-        );
-        assert!(reader.get_for_test(4).is_err());
-        assert!(reader.get_for_test(5).is_err());
-        assert_eq!(
-            reader.get_for_test(6)?,
-            "Why cry, when you can laugh instead?".to_owned()
-        );
+        assert_eq!(reader.n_docs(), 7);
     });
 
     write_read_test!(test_indexer_empty, get_writer, finalize, {
@@ -589,6 +561,90 @@ mod tests {
 
         _ = finalize;
     });
+
+    #[test]
+    fn test_scored_search_uses_prepared_global_bm25_stats() -> Result<()> {
+        // Two independent indexes should produce the same scores as a single combined
+        // index when using prepared global BM25 statistics.
+        let docs_a: [&str; 3] = ["alpha beta beta", "alpha alpha", "gamma"];
+        let docs_b: [&str; 7] = [
+            "alpha beta",
+            "beta",
+            "delta alpha",
+            "epsilon",
+            "alpha beta beta beta",
+            "beta beta",
+            "zeta",
+        ];
+        let docs_all: Vec<&str> = docs_a.iter().chain(docs_b.iter()).copied().collect();
+
+        let idx_a = crate::index_for_test(&docs_a)?.finalize()?;
+        let idx_b = crate::index_for_test(&docs_b)?.finalize()?;
+        let idx_all = crate::index_for_test(&docs_all)?.finalize()?;
+
+        let reader_a = IndexReader::from_tantivy_index(idx_a)?;
+        let reader_b = IndexReader::from_tantivy_index(idx_b)?;
+        let reader_all = IndexReader::from_tantivy_index(idx_all)?;
+
+        let plain_info = PlainFtsQueryInfo {
+            query: "alpha beta beta".to_string(),
+            tokenizer: "STANDARD_V1".to_string(),
+            ..Default::default()
+        };
+
+        // Combined index uses its own local BM25 statistics (which are already global).
+        let query_combined = make_scored_query(&plain_info);
+        let mut results_all = Vec::new();
+        reader_all.search(&query_combined, &mut results_all)?;
+        results_all.sort_by_key(|r| r.doc_id);
+
+        // Prepare global BM25 stats from (A + B).
+        let query_prepared = make_scored_query(&plain_info);
+        let mut stats = crate::Bm25Stats::empty(&query_prepared);
+        reader_a.accumulate_bm25_stats(&query_prepared, &mut stats)?;
+        reader_b.accumulate_bm25_stats(&query_prepared, &mut stats)?;
+        assert!(query_prepared.prepare_bm25_once(stats)?);
+
+        let mut results_split = Vec::new();
+
+        let mut results_a = Vec::new();
+        reader_a.search(&query_prepared, &mut results_a)?;
+        results_split.extend(results_a);
+
+        let mut results_b = Vec::new();
+        reader_b.search(&query_prepared, &mut results_b)?;
+        let offset = docs_a.len() as u32;
+        results_split.extend(results_b.into_iter().map(|r| ScoredResult {
+            doc_id: r.doc_id + offset,
+            score: r.score,
+        }));
+
+        results_split.sort_by_key(|r| r.doc_id);
+
+        assert_eq!(
+            results_split.len(),
+            results_all.len(),
+            "Length mismatch: split={:?}, all={:?}",
+            results_split,
+            results_all
+        );
+
+        for (split, combined) in results_split.iter().zip(results_all.iter()) {
+            assert_eq!(
+                split.doc_id, combined.doc_id,
+                "Docid mismatch: split={:?}, all={:?}",
+                results_split, results_all
+            );
+            assert!(
+                (split.score - combined.score).abs() < 0.001,
+                "Doc {} score mismatch: split={} combined={}",
+                split.doc_id,
+                split.score,
+                combined.score
+            );
+        }
+        Ok(())
+    }
 
     const TOPK_SAMPLES: &[&str] = &[
         // 0
