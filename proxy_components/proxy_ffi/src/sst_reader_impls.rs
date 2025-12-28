@@ -230,7 +230,9 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         .unwrap();
 
     let mut fts_query_info_pb = tipb::FtsQueryInfo::default();
-    fts_query_info_pb.merge_from_bytes(fts_query_info.to_slice()).unwrap();
+    fts_query_info_pb
+        .merge_from_bytes(fts_query_info.to_slice())
+        .unwrap();
 
     let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
     let master_key = proxy_ptr.as_ref().master_key.clone();
@@ -242,8 +244,16 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         &columns,
         table_scan_pb,
         filter_conditions_pb,
-        ann_query_info_pb,
-        fts_query_info_pb,
+        if ann_query_info_pb.get_query_type() == tipb::AnnQueryType::InvalidQueryType {
+            None
+        } else {
+            Some(ann_query_info_pb)
+        },
+        if fts_query_info_pb.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
+            None
+        } else {
+            Some(fts_query_info_pb)
+        },
         master_key,
     );
 

@@ -23,6 +23,7 @@ use kvengine::{
             filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
         },
         file::{FdCache, File},
+        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache},
         is_deleted,
         schema_file::SchemaFile,
         sstable::{BlockCache, BlockCacheType},
@@ -30,7 +31,7 @@ use kvengine::{
     },
     table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
-    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, UserMeta, GLOBAL_SHARD_END_KEY, prepare,
+    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, UserMeta, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{
     coprocessor::DelegateResponse,
@@ -63,7 +64,6 @@ use crate::{
     metrics::{COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM, COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER},
     RaftStoreProxyEngineTrait,
 };
-use kvengine::table::fts::FtsCache;
 
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
@@ -76,9 +76,6 @@ const SNAPSHOT_CACHE_SIZE: usize = 10240; // 10k shards
 const SNAPSHOT_CACHE_CAP: u64 = 1024 * 1024 * 1024; // 1GB snapshot size with memtable
 
 const BUCKET_SIZE: u64 = 1024 * 1024 * 96; // 96MB bucket size
-const SSTABLE_BLOCK_CACHE_SIZE: u64 = 500 * 1024 * 1024; // 500MB
-// Keep in sync with sstable builder default block size.
-const SSTABLE_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -187,7 +184,8 @@ pub struct CloudHelper {
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
-    fts_index_cache: FtsCache,
+    fts_cache: FtsCache,
+    fts_delta_cache: FtsDeltaCache,
     block_cache: BlockCache,
     columnar_file_cache: ColumnarFileCache,
     snapshot_cache: SnapCache,
@@ -223,9 +221,13 @@ impl CloudHelper {
         let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), Arc::new(dir));
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
-        let fts_index_cache = FtsCache::new(256 * 1024 * 1024); // 256MB
-        let block_cache =
-            BlockCache::new(BlockCacheType::Quick, SSTABLE_BLOCK_CACHE_SIZE, SSTABLE_BLOCK_SIZE);
+        let fts_cache = FtsCache::new(FtsCacheConfig::default(), runtime.handle().clone());
+        let fts_delta_cache = FtsDeltaCache::new(100 * 1024 * 1024);
+        let block_cache = BlockCache::new(
+            BlockCacheType::Quick,
+            100 * 1024 * 1024, // 100MB
+            64 * 1024,
+        );
         let cache_cap = columnar_file_cache_config.cache_cap.as_memory_size();
         let columnar_file_cache =
             ColumnarFileCache::new(columnar_file_cache_config.cache_size, cache_cap);
@@ -245,7 +247,8 @@ impl CloudHelper {
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
-            fts_index_cache,
+            fts_cache,
+            fts_delta_cache,
             block_cache,
             columnar_file_cache,
             snapshot_cache,
@@ -298,6 +301,7 @@ impl CloudHelper {
                 vector_index_cache: None,
                 columnar_file_cache: None,
                 fts_cache: FtsCache::disabled(),
+                fts_delta_cache: FtsDeltaCache::disabled(),
                 meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
@@ -411,8 +415,8 @@ impl CloudHelper {
         columns: &[ColumnInfo],
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
-        ann_query_info: tipb::AnnQueryInfo,
-        fts_query_info: tipb::FtsQueryInfo,
+        ann_query_info: Option<tipb::AnnQueryInfo>,
+        fts_query_info: Option<tipb::FtsQueryInfo>,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReaders, Error> {
         let dfs = self.dfs.clone();
@@ -432,21 +436,28 @@ impl CloudHelper {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
-        let fts_index_cache = self.fts_index_cache.clone();
+        let fts_cache = self.fts_cache.clone();
+        let fts_delta_cache = self.fts_delta_cache.clone();
         let block_cache = self.block_cache.clone();
         let snap_cache = self.snapshot_cache.clone();
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
         let tables_clone = tables.clone();
-        let fts_query_info_clone = fts_query_info.clone();
+        let prepare_type = if fts_query_info.is_some() {
+            PrepareType::All
+        } else {
+            PrepareType::ColumnarOnly
+        };
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
+                prepare_type,
                 pd_client,
                 http_client,
                 dfs,
                 ia_ctx,
                 vector_index_cache,
-                fts_index_cache,
+                fts_cache,
+                fts_delta_cache,
                 block_cache,
                 columnar_file_cache,
                 snap_cache,
@@ -457,7 +468,6 @@ impl CloudHelper {
                 shard_ver,
                 &tables_clone,
                 &master_key_clone.unwrap(),
-                fts_query_info_clone,
             )
             .await;
             tx.send(snap).unwrap();
@@ -468,29 +478,18 @@ impl CloudHelper {
                     "begin to make columnar reader, elapsed: {:?}",
                     start.saturating_elapsed_secs()
                 );
-                let reader = if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
-                    CloudColumnarReaders::new(
-                        snap,
-                        tables,
-                        columns.to_vec(),
-                        scan_ctx,
-                        ann_query_info,
-                        None,
-                        self.ia_ctx.clone(),
-                        start_ts,
-                    )
-                } else {
-                    CloudColumnarReaders::new(
-                        snap,
-                        tables,
-                        columns.to_vec(),
-                        scan_ctx,
-                        ann_query_info,
-                        Some(fts_query_info),
-                        self.ia_ctx.clone(),
-                        start_ts,
-                    )
-                };
+                let reader = CloudColumnarReaders::new(
+                    self.runtime.handle().clone(),
+                    snap,
+                    tables,
+                    columns.to_vec(),
+                    scan_ctx,
+                    ann_query_info,
+                    fts_query_info,
+                    self.ia_ctx.clone(),
+                    start_ts,
+                    self.read_concurrency,
+                )?;
                 let elapsed = start.saturating_elapsed_secs();
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);
                 COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM.observe(elapsed);
@@ -528,12 +527,14 @@ fn build_ia_mgr(
 }
 
 async fn request_snapshot_from_leader(
+    prepare_type: PrepareType,
     pd_client: Arc<PdClientWithCache>,
     http_client: security::HttpClient,
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
-    fts_index_cache: FtsCache,
+    fts_cache: FtsCache,
+    fts_delta_cache: FtsDeltaCache,
     block_cache: BlockCache,
     columnar_file_cache: ColumnarFileCache,
     snap_cache: SnapCache,
@@ -544,7 +545,6 @@ async fn request_snapshot_from_leader(
     shard_ver: u64,
     tables: &[TableCtx],
     master_key: &MasterKey,
-    fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
     let mut leader_changed = true;
@@ -665,19 +665,14 @@ async fn request_snapshot_from_leader(
                     cs.get_snapshot(),
                 );
 
-                let prepare_type = if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
-                    PrepareType::ColumnarOnly
-                } else {
-                    PrepareType::All
-                };
-
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
                     block_cache,
                     vector_index_cache: Some(vector_index_cache),
                     columnar_file_cache: Some(columnar_file_cache),
-                    fts_cache: fts_index_cache,
+                    fts_cache,
+                    fts_delta_cache,
                     meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
