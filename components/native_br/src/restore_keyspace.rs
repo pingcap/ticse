@@ -159,7 +159,7 @@ pub fn restore_keyspace_with_cfg(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
-    rfengines_cache: Option<RfEngineCache>,
+    rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
@@ -206,7 +206,7 @@ pub fn restore_keyspace_with_cfg(
         reporter,
         object_cache,
         limiter,
-        rfengines_cache,
+        rfengine_cache,
     )
 }
 
