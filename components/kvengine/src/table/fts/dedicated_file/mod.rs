@@ -854,15 +854,30 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         let lo = ranks[rank_idx] as usize;
         let hi = ranks[rank_idx + 1] as usize;
 
-        let block_idx = if hi <= lo + 1 {
-            // Fast path
-            lo
-        } else {
-            // Slow path
-            let relative = docids[lo..=hi]
-                .partition_point(|v| (*v as usize) <= doc_id)
-                .saturating_sub(1);
-            lo + relative
+        let block_idx = match hi.cmp(&lo) {
+            std::cmp::Ordering::Less => {
+                // Best-effort: this should not happen for a well-formed rank array.
+                lo
+            }
+            std::cmp::Ordering::Equal => lo,
+            std::cmp::Ordering::Greater if hi == lo + 1 => {
+                // `hi` is the block that contains doc_id at the next rank boundary
+                // (doc_id = (rank_idx+1) * stride), but the boundary between `lo`
+                // and `hi` blocks may still fall *within* this stride window.
+                //
+                // When that happens, doc_id may belong to `hi` even though
+                // `lo = rank[rank_idx]`. If we always return `lo`, it can lead to
+                // out-of-bounds local doc IDs.
+                let hi_start = docids[hi] as usize;
+                if doc_id >= hi_start { hi } else { lo }
+            }
+            std::cmp::Ordering::Greater => {
+                // Slow path
+                let relative = docids[lo..=hi]
+                    .partition_point(|v| (*v as usize) <= doc_id)
+                    .saturating_sub(1);
+                lo + relative
+            }
         };
         let local_idx = doc_id - docids[block_idx] as usize;
         Ok((block_idx, local_idx))
