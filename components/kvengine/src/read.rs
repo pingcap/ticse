@@ -3050,10 +3050,12 @@ impl CloudColumnarReader {
 
     fn init(&mut self) -> Result<()> {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
+            let ia_mgr = ia_mgr.clone();
+            let _enter = ia_mgr.enter_runtime();
             let start = Instant::now_coarse();
             let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
                 &self.tag,
-                ia_mgr,
+                &ia_mgr,
                 self.keyspace_id,
                 Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
             ))
@@ -3062,8 +3064,10 @@ impl CloudColumnarReader {
             })?;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
+            futures::executor::block_on(self.update_range_handle());
+        } else {
+            futures::executor::block_on(self.update_range_handle());
         }
-        futures::executor::block_on(self.update_range_handle());
         self.inited = true;
         Ok(())
     }
@@ -3111,7 +3115,13 @@ impl CloudColumnarReader {
         }
         self.block.reset();
         let start = Instant::now_coarse();
-        let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
+        let ret = if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
+            let ia_mgr = ia_mgr.clone();
+            let _enter = ia_mgr.enter_runtime();
+            futures::executor::block_on(self.read_block_with_range(read_limit))
+        } else {
+            futures::executor::block_on(self.read_block_with_range(read_limit))
+        };
         self.read_block_cost += start.saturating_elapsed_secs();
         ret
     }
