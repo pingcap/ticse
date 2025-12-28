@@ -326,9 +326,10 @@ impl EngineCore {
                             id,
                             ia_mgr.get_meta_fd_cache(),
                             meta_file_path.clone(),
+                            None,
                         );
                         if table_meta_file.is_err()
-                            && let Ok(local_file) = self.open_local_file(id, fm.file_type)
+                            && let Ok(local_file) = self.open_local_file(id, fm.file_type, None)
                         {
                             let table_meta_off = fm.table_meta_off as u64;
                             // Read table meta from local sst file.
@@ -350,6 +351,7 @@ impl EngineCore {
                                     id,
                                     ia_mgr.get_meta_fd_cache(),
                                     meta_file_path,
+                                    Some(data.len() as u64),
                                 );
                             };
                         }
@@ -383,7 +385,7 @@ impl EngineCore {
                 };
                 self.ia_ctx.clone()
             } else {
-                if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
+                if let Ok(local_file) = self.open_local_file(id, fm.file_type, None) {
                     match cs.add_file(
                         id,
                         Arc::new(local_file),
@@ -486,7 +488,7 @@ impl EngineCore {
         let (id, meta, data, ia_ctx, _permit, _memory_guard) = result_tx.recv().unwrap()?;
         fail_point!("doing_recv_file_data");
         fail_point!("return_recv_file_data", |_| { Ok(()) });
-        let data_len = data.len();
+        let data_len = data.len() as u64;
         let file = if let Some((ia_mgr, data_dir)) = ia_ctx {
             let meta_file_path = table_meta_file_local_path(id, meta.file_type, data_dir.deref());
             self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
@@ -494,18 +496,19 @@ impl EngineCore {
                 id,
                 ia_mgr.get_meta_fd_cache(),
                 meta_file_path,
+                Some(data_len),
             )?;
             let table_meta_file = Arc::new(meta_file);
             Arc::new(IaFile::open(id, meta.file_type, table_meta_file, ia_mgr)?) as _
         } else {
             self.write_local_file(id, data, use_direct_io, meta.file_type)?;
-            let file = self.open_local_file(id, meta.file_type)?;
+            let file = self.open_local_file(id, meta.file_type, Some(data_len))?;
             Arc::new(file) as _
         };
         cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&meta.get_level().to_string()])
-            .inc_by(data_len as u64);
+            .inc_by(data_len);
 
         // _memory_guard will be dropped here, releasing the memory after file
         // processing is complete
@@ -717,9 +720,14 @@ impl EngineCore {
         }
     }
 
-    pub fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {
+    pub fn open_local_file(
+        &self,
+        id: u64,
+        file_type: FileType,
+        file_size: Option<u64>,
+    ) -> Result<LocalFile> {
         let path = self.local_file_path(id, file_type);
-        self.open_local_file_with_file_path(id, Some(self.fd_cache.clone()), path)
+        self.open_local_file_with_file_path(id, Some(self.fd_cache.clone()), path, file_size)
     }
 
     fn open_local_file_with_file_path(
@@ -727,11 +735,13 @@ impl EngineCore {
         id: u64,
         fd_cache: Option<FdCache>,
         file_path: PathBuf,
+        file_size_opt: Option<u64>,
     ) -> Result<LocalFile> {
         let _guard = self.lock_file(id);
-        Ok(LocalFile::open(
+        Ok(LocalFile::open_ext(
             id,
             file_path,
+            file_size_opt,
             fd_cache,
             self.loaded.load(Relaxed),
         )?)

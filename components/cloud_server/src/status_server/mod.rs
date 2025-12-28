@@ -1557,7 +1557,7 @@ impl StatusServer {
                     .read_local_chunk(id)
                     .map(|chunk| chunk.len() as u64),
                 _ => kvengine
-                    .open_local_file(id, file_type)
+                    .open_local_file(id, file_type, None)
                     .map(|file| file.size()),
             };
             callback(res)
