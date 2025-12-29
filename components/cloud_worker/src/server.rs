@@ -353,6 +353,7 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     http_response!(http::StatusCode::OK, "OK")
 }
 
+/// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Return `StatusCode::SERVICE_UNAVAILABLE` to indicate that the request can be
@@ -511,6 +512,7 @@ async fn handle_remote_coprocessor_internal(
     let snap = RegionSnapshot::from_snapshot(snap_access, None);
     let process_start = Instant::now_coarse();
     let before_duration = process_start.saturating_duration_since(start_ts);
+    // Calculate the remaining duration of the request timeout for cop processing
     let remaining_duration = match timeout.checked_sub(before_duration) {
         Some(dur) => dur,
         None => {
