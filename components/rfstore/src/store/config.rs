@@ -591,11 +591,10 @@ impl Default for Config {
             inspect_interval: ReadableDuration::millis(100),
             inspect_kvdb_interval: ReadableDuration::millis(100),
             inspect_network_interval: ReadableDuration::millis(0), // disabled by default
-            // The default value of `inspect_cpu_util_thd` is 0.5, which means
-            // when the cpu utilization is greater than 40%, the store might be
-            // regarded as a slow node if there exists delayed inspected messages.
-            // It's good enough for most cases to reduce the false positive rate.
-            inspect_cpu_util_thd: 0.5,
+            // Default `inspect_cpu_util_thd` is 0.6: when CPU utilization falls below
+            // 50%, delayed inspected messages are treated as a slow-store signal. This
+            // keeps the false-positive rate low for typical workloads.
+            inspect_cpu_util_thd: 0.6,
             // Extra configs for Next-gen
             local_file_gc_tick_interval: ReadableDuration::minutes(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
