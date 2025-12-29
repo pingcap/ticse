@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::VecDeque,
     sync::{atomic::Ordering, Arc},
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use bitflags::bitflags;
@@ -59,7 +59,7 @@ use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error, info,
-    time::{duration_to_sec, monotonic_raw_now, Instant},
+    time::{duration_to_sec, monotonic_raw_now, Instant, InstantExt},
     warn,
     worker::Scheduler,
     Either,
@@ -233,7 +233,7 @@ impl ProposalContext {
 
 /// `ConsistencyState` is used for consistency check.
 pub struct ConsistencyState {
-    pub last_check_time: Instant,
+    pub last_check_time: StdInstant,
     // (computed_result_or_to_be_verified, index, hash)
     pub index: u64,
     pub context: Vec<u8>,
@@ -442,7 +442,7 @@ pub(crate) struct Peer {
     /// The cache of meta information for Region's other Peers.
     peer_cache: RefCell<HashMap<u64, metapb::Peer>>,
     /// Record the last instant of each peer's heartbeat response.
-    pub(crate) peer_heartbeats: HashMap<u64, Instant>,
+    pub(crate) peer_heartbeats: HashMap<u64, StdInstant>,
 
     pub(crate) proposals: ProposalQueue,
     pub(crate) pending_reads: ReadIndexQueue,
@@ -487,14 +487,14 @@ pub(crate) struct Peer {
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
-    pub peers_start_pending_time: Vec<(u64, Instant)>,
+    pub peers_start_pending_time: Vec<(u64, StdInstant)>,
 
     /// A inaccurate cache about which peer is marked as down.
     pub(crate) down_peer_ids: Vec<u64>,
 
     pub(crate) need_campaign: bool,
 
-    leader_missing_time: Option<Instant>,
+    leader_missing_time: Option<StdInstant>,
     leader_lease: Lease,
 
     pub(crate) peer_stat: PeerStat,
@@ -621,7 +621,7 @@ impl Peer {
             pending_remove: false,
             delay_destroy: false,
             delay_destroy_merged_target: None,
-            leader_missing_time: Some(Instant::now()),
+            leader_missing_time: Some(StdInstant::now()),
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
@@ -740,7 +740,7 @@ impl Peer {
         raft_wb: &mut rfengine::WriteBatch,
         merged_target: Option<Region>,
     ) -> Result<()> {
-        let t = Instant::now();
+        let t = StdInstant::now();
 
         let mut region = self.get_preprocessed_region().clone();
         info!(
@@ -1098,7 +1098,7 @@ impl Peer {
         );
         self.maybe_report_snapshot(&m);
         if self.is_leader() && m.get_from() != raft::INVALID_ID {
-            self.peer_heartbeats.insert(m.get_from(), Instant::now());
+            self.peer_heartbeats.insert(m.get_from(), StdInstant::now());
             // As the leader we know we are not missing.
             self.leader_missing_time.take();
         } else if m.get_from() == self.leader_id() {
@@ -1204,7 +1204,7 @@ impl Peer {
         for peer in region.get_peers() {
             self.peer_heartbeats
                 .entry(peer.get_id())
-                .or_insert_with(Instant::now);
+                .or_insert_with(StdInstant::now);
         }
     }
 
@@ -1265,7 +1265,7 @@ impl Peer {
                         .iter()
                         .any(|&(pid, _)| pid == id)
                     {
-                        let now = Instant::now();
+                        let now = StdInstant::now();
                         self.peers_start_pending_time.push((id, now));
                         debug!(
                             "peer start pending";
@@ -1344,13 +1344,13 @@ impl Peer {
         // longer than it should be.
         match self.leader_missing_time {
             None => {
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::Valid
             }
             Some(instant) if instant.saturating_elapsed() >= cfg.max_leader_missing_duration.0 => {
                 // Resets the `leader_missing_time` to avoid sending the same tasks to
                 // PD worker continuously during the leader missing timeout.
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::ToValidate
             }
             Some(instant)
