@@ -140,10 +140,4 @@ lazy_static! {
         "tikv_raft_enable_unpersisted_apply_regions",
         "The number of regions that enable apply unpersisted raft log."
     ).unwrap();
-
-    pub static ref LOCK_CACHE_LEN: IntGauge =
-        register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
-    pub static ref LOCK_CACHE_CAPCITY: IntGauge =
-        register_int_gauge!("rfstore_lock_cache_capacity", "The capacity of lock cache").unwrap();
-
 }
