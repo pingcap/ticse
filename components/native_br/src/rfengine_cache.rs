@@ -50,6 +50,7 @@ impl RfEngineCache {
                 backup_ts: 0,
                 conservative_safe_ts: 0,
                 engines: HashMap::new(),
+                keyspace_ids: Vec::new(),
             })),
             keyspace_tasks: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -64,6 +65,7 @@ struct RfEngineCacheCore {
     backup_ts: u64,
     conservative_safe_ts: u64,
     engines: HashMap<u64, RfEngine>,
+    keyspace_ids: Vec<u32>,
 }
 
 impl RfEngineCache {
@@ -80,6 +82,10 @@ impl RfEngineCache {
     ) -> Option<RfEngine> {
         let core = self.core.read().unwrap();
         if truncate_ts > core.backup_ts || truncate_ts < core.conservative_safe_ts {
+            NATIVE_BR_RFENGINE_CACHE_MISS.inc();
+            return None;
+        }
+        if !core.keyspace_ids.contains(&keyspace_id) {
             NATIVE_BR_RFENGINE_CACHE_MISS.inc();
             return None;
         }
@@ -186,6 +192,7 @@ impl RfEngineCache {
         }
         core.backup_ts = backup_meta.get_backup_ts();
         core.conservative_safe_ts = get_conservative_safe_ts(backup_meta.backup_ts);
+        core.keyspace_ids = keyspace_ids;
         Ok(())
     }
 
