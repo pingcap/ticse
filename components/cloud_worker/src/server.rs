@@ -493,11 +493,7 @@ async fn handle_remote_coprocessor_internal(
         Some(dur) => dur,
         None => {
             info!("before process timeout"; "tag" => tag);
-            let body = hyper::Body::from("before process timeout");
-            return Ok(hyper::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(body)
-                .unwrap());
+            return http_response!(http::StatusCode::REQUEST_TIMEOUT, "before process timeout");
         }
     };
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
