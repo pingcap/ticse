@@ -148,6 +148,8 @@ impl Runner {
             }),
             notifier,
             receiver,
+            // Use individual background thread for inspecting latencies to prevent mutual
+            // interference between tasks.
             bg_worker: Some(Builder::new("disk_checker").thread_count(1).create()),
             pool: Arc::new(pool),
         }
