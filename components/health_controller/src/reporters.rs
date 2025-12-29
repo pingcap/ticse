@@ -347,6 +347,84 @@ mod tests {
     }
 
     #[test]
+    fn test_unified_slow_score() {
+        // Covers both disk factors and verifies independence.
+        let cfg = create_test_config();
+
+        // Case A: RaftDisk has timeouts, KvDisk does not.
+        let mut unified = UnifiedSlowScore::new(&cfg);
+        for i in 0..crate::slow_score::DISK_ROUND_TICKS {
+            // Record for Raft: duration >= threshold -> timeout when not busy.
+            let raft_id = unified.get(InspectFactor::RaftDisk).get_last_tick_id();
+            let raft_dur = InspectDuration {
+                wait_duration: None,
+                process_duration: Some(Duration::from_secs(1)),
+            };
+            unified.record_disk(raft_id, InspectFactor::RaftDisk, &raft_dur, true);
+
+            // Record for Kv: duration < threshold -> no timeout.
+            let kv_id = unified.get(InspectFactor::KvDisk).get_last_tick_id();
+            let kv_dur = InspectDuration {
+                wait_duration: None,
+                process_duration: Some(Duration::from_millis(100)),
+            };
+            unified.record_disk(kv_id, InspectFactor::KvDisk, &kv_dur, true);
+
+            // Advance one tick for both factors.
+            let raft_tick = unified.tick(InspectFactor::RaftDisk);
+            let kv_tick = unified.tick(InspectFactor::KvDisk);
+
+            if i + 1 == crate::slow_score::DISK_ROUND_TICKS {
+                assert!(raft_tick.updated_score.is_some());
+                assert!(kv_tick.updated_score.is_some());
+            }
+        }
+
+        // After a full round, RaftDisk score should be > 1, KvDisk should stay at 1.
+        let raft_score = unified.get(InspectFactor::RaftDisk).get();
+        let kv_score = unified.get(InspectFactor::KvDisk).get();
+        assert!(raft_score > 1.0);
+        assert_eq!(kv_score, 1.0);
+        assert_eq!(unified.get_disk_score(), raft_score);
+
+        // Case B: KvDisk has timeouts, RaftDisk does not.
+        let mut unified_b = UnifiedSlowScore::new(&cfg);
+        for i in 0..crate::slow_score::DISK_ROUND_TICKS {
+            // Record for Kv: duration >= threshold -> timeout when not busy.
+            let kv_id = unified_b.get(InspectFactor::KvDisk).get_last_tick_id();
+            let kv_dur = InspectDuration {
+                wait_duration: None,
+                process_duration: Some(Duration::from_secs(1)),
+            };
+            unified_b.record_disk(kv_id, InspectFactor::KvDisk, &kv_dur, true);
+
+            // Record for Raft: duration < threshold -> no timeout.
+            let raft_id = unified_b.get(InspectFactor::RaftDisk).get_last_tick_id();
+            let raft_dur = InspectDuration {
+                wait_duration: None,
+                process_duration: Some(Duration::from_millis(100)),
+            };
+            unified_b.record_disk(raft_id, InspectFactor::RaftDisk, &raft_dur, true);
+
+            // Advance one tick for both factors.
+            let kv_tick = unified_b.tick(InspectFactor::KvDisk);
+            let raft_tick = unified_b.tick(InspectFactor::RaftDisk);
+
+            if i + 1 == crate::slow_score::DISK_ROUND_TICKS {
+                assert!(kv_tick.updated_score.is_some());
+                assert!(raft_tick.updated_score.is_some());
+            }
+        }
+
+        // After a full round, KvDisk score should be > 1, RaftDisk should stay at 1.
+        let kv_score_b = unified_b.get(InspectFactor::KvDisk).get();
+        let raft_score_b = unified_b.get(InspectFactor::RaftDisk).get();
+        assert!(kv_score_b > 1.0);
+        assert_eq!(raft_score_b, 1.0);
+        assert_eq!(unified_b.get_disk_score(), kv_score_b);
+    }
+
+    #[test]
     fn test_unified_slow_score_record_network() {
         let cfg = create_test_config();
         let mut unified_slow_score = UnifiedSlowScore::new(&cfg);

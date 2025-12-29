@@ -18,7 +18,7 @@ use tikv_util::{
     debug,
     time::Instant,
     warn,
-    worker::{Runnable, Worker},
+    worker::{Builder, Runnable, Worker},
 };
 
 #[derive(Debug)]
@@ -148,7 +148,7 @@ impl Runner {
             }),
             notifier,
             receiver,
-            bg_worker: None,
+            bg_worker: Some(Builder::new("disk_checker").thread_count(1).create()),
             pool: Arc::new(pool),
         }
     }
@@ -186,6 +186,9 @@ impl Runner {
 
     #[inline]
     pub fn bind_background_worker(&mut self, bg_worker: Worker) {
+        if let Some(bg_worker) = self.bg_worker.take() {
+            bg_worker.stop();
+        }
         self.bg_worker = Some(bg_worker);
     }
 
