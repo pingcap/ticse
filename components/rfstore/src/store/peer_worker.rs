@@ -4,11 +4,10 @@ use std::{
     cell::RefCell,
     cmp::min,
     collections::{hash_map::Entry, HashMap, VecDeque},
-    fmt::Debug,
     mem::{self, MaybeUninit},
     sync::{Arc, Mutex},
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, Instant as StdInstant},
 };
 
 use crossbeam::channel::RecvTimeoutError;
@@ -30,7 +29,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     sys::{thread::StdThreadBuildWrapper, SysQuota},
-    time::{duration_to_sec, Instant as StdInstant, InstantExt},
+    time::{duration_to_sec, Instant, InstantExt},
     warn,
     yatp_pool::FuturePool,
 };
@@ -81,7 +80,7 @@ impl PeerInbox {
         }
         let msg_len = self.msgs.len();
         let region_id = peer_fsm.region_id();
-        let start = StdInstant::now_coarse();
+        let start = Instant::now_coarse();
         tikv_util::set_current_region_thread_local(region_id);
         PeerMsgHandler::new(&mut peer_fsm, ctx).handle_msgs(&mut self.msgs);
         peer_fsm.peer.handle_raft_ready(ctx, None);
@@ -245,7 +244,7 @@ impl RaftWorker {
             self.aux_handles.push(aux_handle);
         }
         loop {
-            let loop_start = StdInstant::now_coarse();
+            let loop_start = Instant::now_coarse();
 
             self.maybe_update_cfg();
             self.handle_store_msg();
@@ -266,14 +265,14 @@ impl RaftWorker {
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
 
-            let send_start = StdInstant::now_coarse();
+            let send_start = Instant::now_coarse();
             let mut inboxes_vec: Vec<PeerInbox> =
                 inboxes.inboxes.drain().map(|(_, inbox)| inbox).collect();
             self.try_send_aux_task(&mut inboxes_vec);
             STORE_SEND_AUX_TASK_DURATION_HISTOGRAM
                 .observe(duration_to_sec(send_start.saturating_elapsed()));
 
-            let process_start = StdInstant::now_coarse();
+            let process_start = Instant::now_coarse();
             inboxes_vec.into_iter().for_each(|mut inbox| {
                 inbox.process(&mut self.ctx, &self.apply_pool, Some(&mut inbox_peer_stats));
             });
@@ -354,7 +353,7 @@ impl RaftWorker {
 
     fn sync_aux_worker(&mut self) {
         let timer = if self.active_aux_count != 0 {
-            Some(StdInstant::now_coarse())
+            Some(Instant::now_coarse())
         } else {
             None
         };
@@ -422,7 +421,7 @@ impl RaftWorker {
     fn receive_msgs(&mut self, inboxes: &mut Inboxes) -> std::result::Result<(), RecvTimeoutError> {
         self.batch_msg_count = 0;
         let res = self.receiver.recv_timeout(Duration::from_millis(10));
-        let receive_time = StdInstant::now_coarse();
+        let receive_time = Instant::now_coarse();
         match res {
             Ok((region_id, msg)) => {
                 let mut batch_size = msg.size();
@@ -878,7 +877,7 @@ impl std::future::Future for ApplyFuture {
     type Output = ();
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let start = StdInstant::now_coarse();
+        let start = Instant::now_coarse();
 
         let apply_ctx = APPLY_CTX_STATE.with_borrow_mut(|c| {
             // SAFETY: this call is safe because we have already init the ApplyContext when
