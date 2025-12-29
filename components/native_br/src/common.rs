@@ -1018,7 +1018,7 @@ pub fn collect_snapshot_meta_rlog_files(
     let full_key = format!("{}/{}", dfs.get_prefix(), store_meta_key);
     let meta_data = dfs
         .get_runtime()
-        .block_on(dfs.get_object_with_cache(
+        .block_on(dfs.get_object(
             full_key,
             store_meta_key.clone(),
             GetObjectOptions::default(),
@@ -1048,7 +1048,7 @@ pub fn collect_snapshot_meta_rlog_files(
     let full_key = format!("{}/{}", dfs.get_prefix(), raft_file_key);
     let rlog_data = dfs
         .get_runtime()
-        .block_on(dfs.get_object_with_cache(
+        .block_on(dfs.get_object(
             full_key,
             raft_file_key.clone(),
             GetObjectOptions::default(),
@@ -1562,7 +1562,7 @@ where
         let cache = cache.cloned();
         async move {
             match dfs
-                .get_object_with_cache(full_key, meta_key, opts, cache.as_ref())
+                .get_object(full_key, meta_key, opts, cache.as_ref())
                 .await
             {
                 Ok(data) => Ok((meta, data)),

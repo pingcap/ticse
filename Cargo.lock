@@ -3052,6 +3052,7 @@ dependencies = [
 name = "engine_traits"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "bytes",
  "case_macros",
  "error_code",

@@ -423,7 +423,7 @@ impl AzBlobFsCore {
 	}
     }
 
-    pub async fn get_object(
+    pub async fn _get_object(
 	&self,
 	key: String,
 	file_name: String,
@@ -446,14 +446,14 @@ impl AzBlobFsCore {
             Some(cache_with_hook) => {
                 let ObjectCacheWithHook { cache, hook } = cache_with_hook;
                 let with = async {
-                    match self.get_object(key.clone(), file_name, opts).await {
+                    match self._get_object(key.clone(), file_name, opts).await {
                         Ok(data) => hook.invoke(data).map_err(|e| Error::Hook(e)),
                         Err(err) => Err(err),
                     }
                 };
                 cache.get_or_insert_async(&key, with).await
             }
-            None => self.get_object(key, file_name, opts).await,
+            None => self._get_object(key, file_name, opts).await,
         }
     }
 

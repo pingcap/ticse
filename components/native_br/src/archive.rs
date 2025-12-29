@@ -6,7 +6,7 @@ use bstr::ByteSlice;
 use bytes::{Buf, BufMut, Bytes};
 use chrono::NaiveDate;
 use collections::{HashMap, HashSet};
-use engine_traits::GetObjectOptions;
+use engine_traits::{GetObjectOptions, PutObjectOptions};
 use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, StorageBackend, STORAGE_CLASS_GLACIER_IR};
 use kvenginepb::PackedBackup;
 use pd_client::PdClient;
@@ -1392,13 +1392,14 @@ impl ArchiveWriter {
         let key = archive_package_key(self.s3fs.get_prefix(), self.date.clone(), self.package_id);
         let data = Bytes::from(self.buf.to_vec());
         runtime
-            .block_on(self.s3fs.put_object_with_options(
+            .block_on(self.s3fs.put_object(
                 key.clone(),
                 data,
                 key.clone(),
-                None,
-                Some(STORAGE_CLASS_GLACIER_IR),
-                None,
+                PutObjectOptions{
+                    storage_class: Some(STORAGE_CLASS_GLACIER_IR.to_owned()),
+                    ..Default::default()
+                },
             ))
             .unwrap();
         info!("cluster archive package {} on {}", key, self.date.clone());

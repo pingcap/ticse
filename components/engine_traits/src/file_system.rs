@@ -5,6 +5,7 @@ use std::{result::Result as StdResult, sync::Arc};
 use bytes::Bytes;
 use file_system::{get_io_rate_limiter, get_io_type, IoOp, IoRateLimiter};
 use serde::{Deserialize, Serialize};
+use async_trait::async_trait;
 
 use crate::Result;
 
@@ -89,6 +90,12 @@ impl GetObjectOptions {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PutObjectOptions {
+    pub storage_class: Option<String>,
+    pub checksum: Option<u32>,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
@@ -99,30 +106,31 @@ pub struct ListObjectContent {
     pub size: u64, // in bytes.
 }
 
+#[async_trait]
 pub trait ObjectStorage: Sync + Send {
-    fn put_objects(&self, objects: Vec<(String, Bytes)>) -> StdResult<(), String>;
+    async fn put_objects(&self, objects: Vec<(String, Bytes)>) -> StdResult<(), String>;
 
     /// Note: The order of returned objects may not be the same as `keys`.
-    fn get_objects(
+    async fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
         cache: Option<&ObjectCacheWithHook>,
     ) -> StdResult<Vec<(String, Bytes)>, String>;
 
-    fn list_objects(
+    async fn list_objects(
         &self,
         start_after: &str, // The key to start after when listing objects (exclusive).
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> StdResult<(Vec<ListObjectContent>, Option<String>), String>;
 
-    // fn delete_object(&self, key: String) -> StdResult<(), String>;
+    async fn delete_object(&self, key: String) -> StdResult<(), String>;
 
-    // fn get_object(&self, key: String) -> StdResult<Bytes, String>;
+    async fn put_object(&self, key: String, data: Bytes, file_name: String, opts: PutObjectOptions) -> StdResult<(), String>;
 
-    // fn get_prefixy(&self) -> StdResult<String, String>;
+    async fn get_object(&self, key: String, file_name: String, opts: GetObjectOptions, cache: Option<&ObjectCacheWithHook>) -> StdResult<Bytes, String>;
 
-    // fn put_object(&self, key: String) -> StdResult<(), String>;
+    // fn get_prefix(&self) -> StdResult<String, String>;
 
     // fn get_object_to_writer(&self) -> StdResult<(), String>;
 }

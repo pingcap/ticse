@@ -16,6 +16,7 @@ file_system = { workspace = true }
 kvproto = { workspace = true }
 log_wrappers = { workspace = true }
 protobuf = "2"
+async-trait = "0.1"
 # 0.6.18 requires rustc >=1.80.0 where `size_of` enters `prelude`.
 # See https://github.com/rust-lang/rust/pull/123168
 quick_cache = "=0.6.14"
