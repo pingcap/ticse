@@ -20,11 +20,17 @@ debug-trace-mem-table = []
 [dependencies]
 aligned-vec = "0.6.1"
 aliyun = { workspace = true }
+azure_core = { version = "0.18", default-features = false, features = ["hmac_openssl"] }
+azure_identity = "0.18"
+azure_storage = { version = "0.18", default-features = false }
+azure_storage_blobs = { version = "0.18", default-features = false }
 api_version = { path = "../api_version" }
 arrow-buffer = "53.1.0"
 async-recursion = "1.1"
 async-trait = "0.1"
 aws = { path = "../cloud/aws" }
+azure = { path = "../cloud/azure" }
+cloud = { path = "../cloud" }
 backtrace = "0.3"
 base64 = "0.13"
 bincode = "1.3"

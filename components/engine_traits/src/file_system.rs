@@ -115,6 +115,16 @@ pub trait ObjectStorage: Sync + Send {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> StdResult<(Vec<ListObjectContent>, Option<String>), String>;
+
+    // fn delete_object(&self, key: String) -> StdResult<(), String>;
+
+    // fn get_object(&self, key: String) -> StdResult<Bytes, String>;
+
+    // fn get_prefixy(&self) -> StdResult<String, String>;
+
+    // fn put_object(&self, key: String) -> StdResult<(), String>;
+
+    // fn get_object_to_writer(&self) -> StdResult<(), String>;
 }
 
 /// The hook will be invoked when the object insert to object cache.

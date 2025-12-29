@@ -128,6 +128,10 @@ impl S3Fs {
             .removed_files_to_ia
             .store(removed_files_to_ia, Ordering::Relaxed);
     }
+
+    pub fn get_runtime(&self) -> &Runtime {
+	&self.core.runtime
+    }
 }
 
 impl Deref for S3Fs {

@@ -20,7 +20,7 @@ use grpcio_health::{create_health, HealthService, ServingStatus};
 use http::Request;
 use hyper::{http, Body, StatusCode, Uri};
 use kvengine::{
-    dfs::{Dfs, S3Fs},
+    dfs::{Dfs, StorageBackend},
     table::InnerKey,
     Engine, SnapAccess, UserMeta, GLOBAL_SHARD_END_KEY, LOCK_CF, WRITE_CF,
 };
@@ -139,7 +139,7 @@ pub struct ReplicationWorker {
 impl ReplicationWorker {
     pub fn new(
         pd: Arc<dyn PdClient>,
-        fs: Arc<S3Fs>,
+        fs: Arc<dyn StorageBackend>,
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,

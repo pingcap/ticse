@@ -15,7 +15,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvengine::dfs::{DFSConfig, Dfs, S3Fs, StorageBackend};
 use slog_global::*;
 use tikv_util::{
     config::ReadableDuration,
@@ -173,7 +173,7 @@ pub(crate) struct ObjectStorageWorker {
     epoch_id: u32,
     start_off: u64, // The start offset of the current chunk.
     sync_off: u64,  // The offset of the syncing of current wal.
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<dyn StorageBackend>,
     healthy: Healthy,
     memory_limiter: MemoryLimiter,
     last_chunk_upload_time: Instant,

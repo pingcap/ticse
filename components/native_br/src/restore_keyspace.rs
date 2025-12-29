@@ -26,7 +26,7 @@ use http::{header, Request};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs::{self, Dfs, FileType, S3Fs},
+    dfs::{self, Dfs, FileType, S3Fs, StorageBackend},
     encryption_key_from_shard_properties,
     ia::util::IaConfig,
     limiter::StoreLimiter,
@@ -153,7 +153,7 @@ pub fn restore_keyspace_with_cfg(
     target_keyspace_name: &str,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<dyn StorageBackend>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
@@ -208,7 +208,7 @@ pub fn restore_keyspace_with_cfg(
 }
 
 pub async fn load_norm_backup_meta(
-    s3fs: &Arc<S3Fs>,
+    s3fs: &dyn StorageBackend,
     backup_name: &str,
 ) -> Result<(ClusterBackupMeta, Option<ArchiveReader>)> {
     match get_cluster_backup_file_and_meta(s3fs, backup_name.to_owned()).await {
@@ -227,7 +227,7 @@ pub async fn load_norm_backup_meta(
             };
 
             let backup_date = backup_file.created_at().date_naive();
-            let archive_reader = ArchiveReader::new_async(s3fs.clone(), &backup_date).await?;
+            let archive_reader = ArchiveReader::new_async(s3fs, &backup_date).await?;
             let backup_meta = archive_reader
                 .read_meta_file_async()
                 .await
@@ -246,7 +246,7 @@ pub fn restore_keyspace(
     target_keyspace_id: u32,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<dyn StorageBackend>,
     config: RestoreConfig,
     pd_client: Arc<dyn PdClient>,
     pd_control: Option<PdControl>,
@@ -284,7 +284,7 @@ pub fn restore_keyspace(
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     if config.restore_packed_backup {
-        let packed = get_packed_backup_meta(&s3fs, backup_name.to_owned())?;
+        let packed = get_packed_backup_meta(&*s3fs, backup_name.to_owned())?;
         let mut env = RestorePackEnv {
             dfs: s3fs.clone(),
             pd_client: pd_client.clone(),
@@ -299,7 +299,7 @@ pub fn restore_keyspace(
     }
     let (cluster_backup, archive_reader) = s3fs
         .get_runtime()
-        .block_on(load_norm_backup_meta(&s3fs, backup_name))?;
+        .block_on(load_norm_backup_meta(&*s3fs, backup_name))?;
     let truncate_ts = if archive_reader.is_none() {
         truncate_ts
     } else {
@@ -523,7 +523,7 @@ pub fn prepare_and_restore_cluster(
 
     reporter.report_step(RestoreStep::RetainSstFiles);
     let files = cluster.get_all_shard_files(None, None);
-    match retain_sst_files(files, &cluster.dfs) {
+    match retain_sst_files(files, &*cluster.dfs) {
         Err(e) => {
             return Err(box_err!(
                 "Keyspace {} fail to retain restored sst files in s3, {:?}",
@@ -652,7 +652,7 @@ pub struct BackupClusterOptions {
     pub path: PathBuf,
     pub pd_client: Arc<dyn PdClient>,
     pub pd_control: Option<PdControl>,
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn StorageBackend>,
     pub restore_conf: RestoreConfig,
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
@@ -670,7 +670,7 @@ pub struct BackupCluster {
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
     pd_control: Option<PdControl>,
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn StorageBackend>,
     security_conf: SecurityConfig,
     master_key: MasterKey,
     keyspace_id: u32,
@@ -769,7 +769,7 @@ impl BackupCluster {
         cluster_meta: &ClusterBackupMeta,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<dyn StorageBackend>,
         restore_conf: RestoreConfig,
         keyspace_id: u32,
         target_keyspace_id: u32,
@@ -1001,7 +1001,7 @@ impl BackupCluster {
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         pd_control: Option<PdControl>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<dyn StorageBackend>,
         restore_conf: RestoreConfig,
         target_keyspace_id: u32,
         truncate_ts: u64,
@@ -1118,7 +1118,7 @@ impl BackupCluster {
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<dyn StorageBackend>,
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
@@ -1128,7 +1128,7 @@ impl BackupCluster {
     ) -> Result<RfEngine> {
         let object_cache_no_hook: Option<ObjectCacheWithHook> = object_cache.map(Into::into);
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
-            ArchiveReader::read_store_rlog_files(&dfs, date, store_meta)?
+            ArchiveReader::read_store_rlog_files(&*dfs, date, store_meta)?
         } else {
             collect_snapshot_meta_rlog_files(
                 dfs.clone(),
@@ -1189,7 +1189,7 @@ impl BackupCluster {
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<dyn StorageBackend>,
     ) -> Result<RfEngine> {
         rfengine::restore(
             dfs.clone(),
@@ -1209,7 +1209,7 @@ impl BackupCluster {
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<dyn StorageBackend>,
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
@@ -1688,7 +1688,7 @@ impl BackupCluster {
     pub fn check_all_shard_files(&self) -> Result<()> {
         if let Some(archive_reader) = &self.archive_reader {
             let files = self.get_all_shard_files(None, None);
-            let not_found_files = get_not_found_files(&self.dfs, files)?;
+            let not_found_files = get_not_found_files(&*self.dfs, files)?;
             archive_reader.restore_files(not_found_files)?;
         }
         Ok(())

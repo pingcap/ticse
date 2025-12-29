@@ -12,7 +12,7 @@ use chrono::Utc;
 use engine_traits::ObjectCache;
 use futures::{stream::FuturesUnordered, TryStreamExt};
 use kvengine::{
-    dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
+    dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs, StorageBackend},
     util::TxnFileRefPropertyHelper,
     IdAllocator, TXN_FILE_REF,
 };
@@ -114,8 +114,8 @@ pub fn pack_backup_with_cfg(
 
 pub struct PackEnv {
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
-    pub tmpfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn StorageBackend>,
+    pub tmpfs: Arc<dyn StorageBackend>,
     pub offline: bool,
 
     pub work_path: PathBuf,
@@ -161,7 +161,7 @@ impl PackContext {
         let hnd = dfs.get_runtime().handle();
 
         let (backup_meta, archive_reader) =
-            hnd.block_on(load_norm_backup_meta(&dfs, &config.backup_name))?;
+            hnd.block_on(load_norm_backup_meta(&*dfs, &config.backup_name))?;
         let (pd_client, keyspace_meta) = if config.offline {
             let pd_client = hnd.block_on(OfflinePd::new(
                 backup_meta.cluster_id,
@@ -388,7 +388,7 @@ impl PackContext {
 }
 
 pub struct MigratePackEnv {
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn StorageBackend>,
     packed: PackedBackup,
     exotic_path: String,
 }
@@ -429,7 +429,7 @@ impl MigratePackEnv {
         self.save_patched_meta_to(&key, patch).await
     }
 
-    pub async fn load_exotic(s3fs: Arc<S3Fs>, exotic_path: &str) -> Result<Self> {
+    pub async fn load_exotic(s3fs: Arc<dyn StorageBackend>, exotic_path: &str) -> Result<Self> {
         let uuid = Uuid::new_v4();
         let now = Utc::now();
         let tmp = packed_backup_prefixed(
@@ -460,7 +460,7 @@ impl MigratePackEnv {
 }
 
 pub struct RestorePackEnv<'a> {
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn StorageBackend>,
     pub pd_client: Arc<dyn PdClient>,
     pub pd_control: Option<PdControl>,
     pub target_keyspace: u32,

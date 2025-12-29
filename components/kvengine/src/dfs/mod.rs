@@ -5,6 +5,7 @@ mod metrics;
 mod remote_cached;
 mod s3;
 mod s3_overlay;
+mod azblob;
 
 use std::{
     any::Any,
@@ -23,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use engine_traits::ObjectStorage;
 use async_trait::async_trait;
 use bytes::Bytes;
 pub use config::Config as DFSConfig;
@@ -31,6 +33,7 @@ use metrics::*;
 use moka::future::ConcurrentCacheExt;
 pub use remote_cached::*;
 pub use s3::*;
+pub use azblob::AzBlobFs;
 pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
 use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
@@ -237,14 +240,18 @@ impl TryFrom<&str> for FileType {
     }
 }
 
+pub trait StorageBackend: Dfs + ObjectStorage {}
+
+impl<T: Dfs + ObjectStorage> StorageBackend for T {}
+
 #[derive(Clone)]
 pub struct CacheFs {
     cache: moka::future::Cache<u64, Bytes>,
-    s3_fs: Arc<S3Fs>,
+    s3_fs: Arc<dyn StorageBackend>,
 }
 
 impl CacheFs {
-    pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
+    pub fn new(cache_size: u64, s3_fs: Arc<dyn StorageBackend>) -> Self {
         let builder = moka::future::CacheBuilder::new(cache_size);
         // Do not set TTL to make the memory usage stable over time.
         let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);
@@ -571,6 +578,8 @@ pub enum Error {
     TxnChunkNotExists(u64),
     #[error("S3 error {0}")]
     S3(String),
+    #[error("AzBlob error {0}")]
+    AzBlob(String),
     #[error("Hook error {0}")]
     Hook(String),
     #[error("Other error {0}")]
@@ -598,6 +607,12 @@ impl From<hyper::Error> for Error {
 impl<E: Debug> From<rusoto_core::RusotoError<E>> for Error {
     fn from(err: rusoto_core::RusotoError<E>) -> Self {
         Error::S3(format!("{:?}", err))
+    }
+}
+
+impl From<azure_core::Error> for Error {
+    fn from(err: azure_core::Error) -> Self {
+	Error::AzBlob(format!("{:?}", err))
     }
 }
 

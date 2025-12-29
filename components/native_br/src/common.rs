@@ -24,7 +24,7 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
-use kvengine::dfs::{self, Dfs, S3Fs};
+use kvengine::dfs::{self, Dfs, StorageBackend};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
@@ -327,7 +327,7 @@ macro_rules! step_error( ($($args:tt)+) => {
     }
 };);
 
-pub fn retain_sst_files(files: Vec<TableFile>, s3fs: &S3Fs) -> Result<usize> {
+pub fn retain_sst_files(files: Vec<TableFile>, s3fs: &dyn StorageBackend) -> Result<usize> {
     let mut idx = 0;
     let mut total_cnt = 0;
     while idx < files.len() {
@@ -338,7 +338,7 @@ pub fn retain_sst_files(files: Vec<TableFile>, s3fs: &S3Fs) -> Result<usize> {
     Ok(total_cnt)
 }
 
-fn retain_sst_files_in_batch(files: &[TableFile], s3fs: &S3Fs, first_batch: bool) -> Result<usize> {
+fn retain_sst_files_in_batch(files: &[TableFile], s3fs: &dyn StorageBackend, first_batch: bool) -> Result<usize> {
     let runtime = s3fs.get_runtime();
     let file_cnt = files.len();
     let mut handles = Vec::with_capacity(file_cnt);
@@ -400,7 +400,7 @@ async fn fetch_rfengine_wal_chunk(
 
 pub struct ReplayWalLogsContext<'a> {
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn StorageBackend>,
     pub store_id: u64,
     pub cluster_backup: &'a ClusterBackupMeta,
     pub rf_engine: &'a RfEngine,
@@ -486,7 +486,7 @@ fn replay_wal_logs_from_archive(
 
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
-        let chunks = get_archived_wals_from_addresses(&ctx.dfs, date, addrs)?;
+        let chunks = get_archived_wals_from_addresses(&*ctx.dfs, date, addrs)?;
         replay_wal_chunks(tag, ctx, chunks, None, epoch, backup_epoch, backup_offset)?;
     }
 
@@ -495,7 +495,7 @@ fn replay_wal_logs_from_archive(
 
 pub struct CollectWalChunksContext {
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn StorageBackend>,
     pub store_id: u64,
     pub complete_wal_chunks: bool,
     pub fetch_wal_timeout: Duration,
@@ -803,7 +803,7 @@ fn collect_wal_chunk_metas_with_online_rfengine(
 // size about 512MB (see `target_file_size`) at most, so it's safe to keep all
 // data in memory.
 fn collect_all_chunk_files(
-    dfs: &S3Fs,
+    dfs: &dyn StorageBackend,
     epoch_id: u32,
     chunk_metas: Vec<WalChunkMeta>,
     wal_chunks_cache: Option<&ObjectCacheWithHook>,
@@ -836,7 +836,7 @@ fn collect_all_chunk_files(
 }
 
 fn collect_all_chunk_files_with_cache_dir(
-    dfs: &S3Fs,
+    dfs: &dyn StorageBackend,
     epoch_id: u32,
     chunk_metas: Vec<WalChunkMeta>,
     cache_dir: &Path,
@@ -960,7 +960,7 @@ fn replay_wal_chunks(
 }
 
 pub fn collect_snapshot_meta_rlog_files(
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn StorageBackend>,
     prefix: &str,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
@@ -1134,7 +1134,7 @@ impl fmt::Debug for StoreRlog {
 pub fn collect_store_wal_rlog_files(
     tag: &str,
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<dyn StorageBackend>,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     timeout: Duration,
@@ -1192,7 +1192,7 @@ pub fn collect_store_wal_rlog_files(
 
 /// Return full path of incremental backups in S3.
 pub async fn get_all_incremental_backups(
-    s3fs: &S3Fs,
+    s3fs: &dyn StorageBackend,
     start_date: &chrono::NaiveDate,
     start_time: Option<&NaiveTime>,
     max_count: usize,
@@ -1235,7 +1235,7 @@ pub async fn get_all_incremental_backups(
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
-pub async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
+pub async fn get_latest_backup_meta(s3fs: &dyn StorageBackend, cluster_id: u64) -> Result<ClusterBackupMeta> {
     let now = Utc::now();
     let (files, _) = get_all_incremental_backups(s3fs, &now.date_naive(), None, usize::MAX).await?;
     if files.is_empty() {
@@ -1267,7 +1267,7 @@ pub async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<Clus
     Ok(meta)
 }
 
-pub fn check_store_id_exists(s3fs: &S3Fs, store_id: u64) -> Result<bool> {
+pub fn check_store_id_exists(s3fs: &dyn StorageBackend, store_id: u64) -> Result<bool> {
     let prefix = format!("store_backup/{:016x}/", store_id);
     let (files, ..) = s3fs
         .get_runtime()
@@ -1495,7 +1495,7 @@ impl ObjectMeta for WalChunkMeta {
 
 // Note: The order of metas in result will change.
 pub async fn get_objects_to_files<M>(
-    dfs: &S3Fs,
+    dfs: &dyn StorageBackend,
     metas: Vec<(M, GetObjectOptions)>,
     dir: &Path,
 ) -> Result<Vec<(M, TempLocalObject)>>
@@ -1548,7 +1548,7 @@ where
 // Note: The order of metas in result will change.
 // TODO: eliminate duplicated codes with `get_objects_to_files`.
 pub async fn get_objects_with_cache<M>(
-    dfs: &S3Fs,
+    dfs: &dyn StorageBackend,
     metas: Vec<(M, GetObjectOptions)>,
     cache: Option<&ObjectCacheWithHook>,
 ) -> Result<Vec<(M, Bytes)>>
