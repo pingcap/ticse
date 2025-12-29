@@ -167,7 +167,7 @@ impl RaftBatchSystem {
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
-            let mut disk_check_runner = if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+            let disk_check_runner = if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
                 DiskCheckRunner::new_multi(vec![
                     rfdb_dir.unwrap().to_path_buf(),
                     rf_wal_dir.unwrap().to_path_buf(),
@@ -175,7 +175,6 @@ impl RaftBatchSystem {
             } else {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
-            disk_check_runner.bind_background_worker(background_worker.clone());
             let disk_check_scheduler =
                 background_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
@@ -184,8 +183,7 @@ impl RaftBatchSystem {
                 path_in_diff_mount_point(rfdb_dir_str, kvdb_dir_str)
                     && path_in_diff_mount_point(rf_wal_dir_str, kvdb_dir_str);
             if kvengine_independent_with_rfengine {
-                let mut disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
-                disk_check_runner.bind_background_worker(background_worker.clone());
+                let disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
                 let disk_check_scheduler =
                     background_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
