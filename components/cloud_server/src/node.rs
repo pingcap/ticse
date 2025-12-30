@@ -64,7 +64,6 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         resource_tag_factory,
         quota_limiter,
         feature_gate,
-        None,
         region_info_accessor,
     )?;
     Ok(store)
@@ -167,7 +166,7 @@ impl Node {
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
         mut store_meta: StoreMeta,
-        coprocessor_host: CoprocessorHost<kvengine::Engine>,
+        coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
@@ -363,7 +362,7 @@ impl Node {
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
         store_meta: StoreMeta,
-        coprocessor_host: CoprocessorHost<kvengine::Engine>,
+        coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
