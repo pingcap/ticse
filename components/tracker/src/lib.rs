@@ -69,7 +69,11 @@ impl Tracker {
         // And note that the time before flushing the raft message to the RPC channel is
         // also counted in this value (to be improved in the future).
         detail.set_commit_log_nanos(
-            self.metrics.wf_commit_log_nanos - self.metrics.wf_batch_wait_nanos,
+            // Some requests can respond before committing log, e.g., acquire_pessimistic_lock.
+            // Use saturating_sub to avoid underflow.
+            self.metrics
+                .wf_commit_log_nanos
+                .saturating_sub(self.metrics.wf_batch_wait_nanos),
         );
         detail.set_apply_batch_wait_nanos(self.metrics.apply_wait_nanos);
         // When async_prewrite_apply is set, the `apply_time_nanos` could be less than
