@@ -54,7 +54,11 @@ impl Tracker {
                 .saturating_sub(self.metrics.wf_send_to_queue_nanos),
         );
         detail.set_persist_log_nanos(
-            self.metrics.wf_persist_log_nanos - self.metrics.wf_send_to_queue_nanos,
+            // Some requests can respond before persisting log, e.g., acquire_pessimistic_lock.
+            // Use saturating_sub to avoid underflow.
+            self.metrics
+                .wf_persist_log_nanos
+                .saturating_sub(self.metrics.wf_send_to_queue_nanos),
         );
         detail.set_raft_db_write_leader_wait_nanos(
             self.metrics.store_mutex_lock_nanos + self.metrics.store_thread_wait_nanos,
