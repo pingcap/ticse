@@ -1971,14 +1971,6 @@ def RaftWaterfall() -> RowPanel:
     )
     layout.row(
         [
-            # No longer exist in rfstore.
-            #
-            # graph_panel_histogram_quantiles(
-            #     title="Store write kv db end duration",
-            #     description="Time from request scheduling to when the batch's snapshot state is written to KV DB",
-            #     yaxes=yaxes(left_format=UNITS.SECONDS),
-            #     metric="tikv_raftstore_store_wf_write_kvdb_end_duration_seconds",
-            # ),
             graph_panel_histogram_quantiles(
                 title="Store before write duration",
                 description="Time from request scheduling to just before it is written to Raft Engine",
@@ -3282,50 +3274,6 @@ def Storage() -> RowPanel:
             label_selectors=['type="snapshot_read_index_confirm"'],
         ),
     )
-    # No longer exist.
-    #
-    # layout.row(
-    #     [
-    #         graph_panel(
-    #             title="Process Stat Cpu Usage",
-    #             description="CPU usage measured over a 30 second window",
-    #             yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-    #             targets=[
-    #                 target(
-    #                     expr=expr_sum(
-    #                         "tikv_storage_process_stat_cpu_usage",
-    #                     ),
-    #                     additional_groupby=True,
-    #                 ),
-    #             ],
-    #         ),
-    #         graph_panel_histogram_quantiles(
-    #             title="Full compaction duration seconds",
-    #             description="",
-    #             yaxes=yaxes(left_format=UNITS.SECONDS),
-    #             metric="tikv_storage_full_compact_duration_seconds",
-    #             hide_count=True,
-    #         ),
-    #     ]
-    # )
-    # layout.row(
-    #     [
-    #         graph_panel_histogram_quantiles(
-    #             title="Full compaction pause duration",
-    #             description="",
-    #             yaxes=yaxes(left_format=UNITS.SECONDS),
-    #             metric="tikv_storage_full_compact_pause_duration_seconds",
-    #             hide_count=True,
-    #         ),
-    #         graph_panel_histogram_quantiles(
-    #             title="Full compaction per-increment duration",
-    #             description="",
-    #             yaxes=yaxes(left_format=UNITS.SECONDS),
-    #             metric="tikv_storage_full_compact_increment_duration_seconds",
-    #             hide_count=True,
-    #         ),
-    #     ]
-    # )
     layout.row(
         [
             graph_panel(
