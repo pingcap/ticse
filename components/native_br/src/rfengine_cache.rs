@@ -14,7 +14,7 @@ use pd_client::PdClient;
 use rfengine::{RfEngine, RfEngineConfig};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use tikv::config::TikvConfig;
-use tikv_util::config::ReadableSize;
+use tikv_util::{config::ReadableSize, info};
 
 // The minimum GC life time is actually 10 minutes, we reserve 2 minute in case
 // backup takes too long.
@@ -82,16 +82,28 @@ impl RfEngineCache {
     ) -> Option<RfEngine> {
         let core = self.core.read().unwrap();
         if truncate_ts > core.backup_ts || truncate_ts < core.conservative_safe_ts {
+            info!(
+                "RfengineCache miss for keyspace {}, truncate_ts {} not in range [{}, {}]",
+                keyspace_id, truncate_ts, core.conservative_safe_ts, core.backup_ts,
+            );
             NATIVE_BR_RFENGINE_CACHE_MISS.inc();
             return None;
         }
         if !core.keyspace_ids.contains(&keyspace_id) {
+            info!(
+                "RfengineCache miss for keyspace {}, not registered",
+                keyspace_id,
+            );
             NATIVE_BR_RFENGINE_CACHE_MISS.inc();
             return None;
         }
         let cached = match core.engines.get(&store_id).cloned() {
             Some(cached) => cached,
             None => {
+                info!(
+                    "RfengineCache miss for keyspace {}, store {} not found",
+                    keyspace_id, store_id,
+                );
                 NATIVE_BR_RFENGINE_CACHE_MISS.inc();
                 return None;
             }
@@ -104,6 +116,10 @@ impl RfEngineCache {
         cfg.disable_compaction = true;
         let cloned = cached.clone_for_keyspace(keyspace_id, dir, &cfg).ok();
         if cloned.is_some() {
+            info!(
+                "RfengineCache hit for keyspace {} on store {}",
+                keyspace_id, store_id,
+            );
             NATIVE_BR_RFENGINE_CACHE_HIT.inc();
         } else {
             NATIVE_BR_RFENGINE_CACHE_MISS.inc();
@@ -146,6 +162,10 @@ impl RfEngineCache {
     ) -> crate::Result<()> {
         let mut core = self.core.write().unwrap();
         if core.backup_ts >= backup_ts {
+            info!(
+                "RfengineCache already filled for backup {}, ts {}",
+                backup_name, backup_ts
+            );
             return Ok(());
         }
         let Ok((_, backup_meta)) =
@@ -193,6 +213,10 @@ impl RfEngineCache {
         core.backup_ts = backup_meta.get_backup_ts();
         core.conservative_safe_ts = get_conservative_safe_ts(backup_meta.backup_ts);
         core.keyspace_ids = keyspace_ids;
+        info!(
+            "RfengineCache fill for keyspaces {:?}, ts {}",
+            core.keyspace_ids, core.backup_ts
+        );
         Ok(())
     }
 
