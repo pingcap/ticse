@@ -332,7 +332,8 @@ impl Engine {
         self.loaded.store(true, Ordering::Relaxed);
     }
 
-    // This method is used for merged_engine to prepare remote files on adding keyspace.
+    // This method is used for merged_engine to prepare remote files on adding
+    // keyspace.
     pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));

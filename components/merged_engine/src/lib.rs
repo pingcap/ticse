@@ -472,10 +472,7 @@ impl MergedEngine {
         kv.set_loaded();
 
         if let Some(meta_pack) = meta_packer.as_mut() {
-            if let Err(err) = meta_pack.start_worker(kv.clone()) {
-                error!("start meta packer worker failed: {:?}", err);
-                debug_assert!(false);
-            }
+            box_try!(meta_pack.start_worker(kv.clone()));
         }
 
         // Should be invoked after `load_shards_impl` (to setup the dependency).
