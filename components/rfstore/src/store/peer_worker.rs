@@ -660,16 +660,12 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     // returns `None` when the task was sent successfully.
     let try_send_io_task = |sender: &Sender<Option<IoWorkerTask>>, task| -> Option<IoWorkerTask> {
         match sender.try_send(Some(task)) {
-            Err(TrySendError::Full(Some(task))) => {
-                return Some(task);
-            }
+            Err(TrySendError::Full(Some(task))) => Some(task),
             Err(TrySendError::Disconnected(_)) => {
                 // Io worker threads are destroyed after store threads during shutdown.
                 panic!("failed to send io task, err: disconnected");
             }
-            _ => {
-                return None;
-            }
+            _ => None,
         }
     };
     // Drain any previously stashed tasks first, so older task can be handled in
