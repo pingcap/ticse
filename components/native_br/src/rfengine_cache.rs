@@ -211,7 +211,8 @@ impl RfEngineCache {
             core.engines.insert(store_id, rfengine);
         }
         core.backup_ts = backup_meta.get_backup_ts();
-        core.conservative_safe_ts = get_conservative_safe_ts(backup_meta.backup_ts);
+        core.conservative_safe_ts =
+            get_conservative_safe_ts(backup_meta.backup_ts).max(backup_meta.safe_ts);
         core.keyspace_ids = keyspace_ids;
         info!(
             "RfengineCache fill for keyspaces {:?}, ts {}",
