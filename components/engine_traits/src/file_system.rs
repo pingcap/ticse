@@ -1,11 +1,14 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{result::Result as StdResult, sync::Arc};
+use std::{
+    result::Result as StdResult,
+    sync::Arc,
+};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use file_system::{get_io_rate_limiter, get_io_type, IoOp, IoRateLimiter};
 use serde::{Deserialize, Serialize};
-use async_trait::async_trait;
 
 use crate::Result;
 
@@ -57,6 +60,77 @@ impl FileSystemInspector for EngineFileSystemInspector {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+pub struct Tags {
+    tag_set: TagSet,
+}
+
+impl Tags {
+    pub fn new_single_deleted() -> Self {
+        Self {
+            tag_set: TagSet {
+                tag: vec![Tag::new_deleted()],
+            },
+        }
+    }
+
+    pub fn add_tag(&mut self, key: String, value: String) {
+        self.tag_set.tag.push(Tag { key, value });
+    }
+
+    pub fn has_deleted_tag(&self) -> bool {
+        self.tag_set.tag.iter().any(|tag| tag.is_deleted())
+    }
+
+    pub fn to_url_encoded(&self) -> String {
+        let mut se = url::form_urlencoded::Serializer::new(String::new());
+        for tag in &self.tag_set.tag {
+            se.append_pair(&tag.key, &tag.value);
+        }
+        se.finish()
+    }
+
+    pub fn from_url_encoded(s: &str) -> Self {
+        let mut tags = Tags::default();
+        for (key, value) in url::form_urlencoded::parse(s.as_bytes()) {
+            tags.add_tag(key.to_string(), value.to_string());
+        }
+        tags
+    }
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct TagSet {
+    tag: Vec<Tag>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct Tag {
+    #[serde(rename = "$unflatten=Key")]
+    key: String,
+    #[serde(rename = "$unflatten=Value")]
+    value: String,
+}
+
+impl Tag {
+    fn new_deleted() -> Self {
+        Self {
+            key: "deleted".to_string(),
+            value: "true".to_string(),
+        }
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.key == "deleted" && self.value == "true"
+    }
+}
+
 /// (`start_off`, `end_off`):
 /// * (None, None): read total object.
 /// * (Some(s), Some(e)): read range [s, e).
@@ -94,6 +168,13 @@ impl GetObjectOptions {
 pub struct PutObjectOptions {
     pub storage_class: Option<String>,
     pub checksum: Option<u32>,
+    pub tags: Option<Tags>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CopyObjectOptions {
+    pub storage_class: Option<String>,
+    pub tags: Option<Tags>,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -108,6 +189,10 @@ pub struct ListObjectContent {
 
 #[async_trait]
 pub trait ObjectStorage: Sync + Send {
+    fn get_prefix(&self) -> &str;
+
+    fn get_bucket(&self) -> &str;
+
     async fn put_objects(&self, objects: Vec<(String, Bytes)>) -> StdResult<(), String>;
 
     /// Note: The order of returned objects may not be the same as `keys`.
@@ -126,11 +211,28 @@ pub trait ObjectStorage: Sync + Send {
 
     async fn delete_object(&self, key: String) -> StdResult<(), String>;
 
-    async fn put_object(&self, key: String, data: Bytes, file_name: String, opts: PutObjectOptions) -> StdResult<(), String>;
+    async fn copy_object(
+        &self,
+        src_key: String,
+        dest_key: String,
+        opts: CopyObjectOptions,
+    ) -> StdResult<(), String>;
 
-    async fn get_object(&self, key: String, file_name: String, opts: GetObjectOptions, cache: Option<&ObjectCacheWithHook>) -> StdResult<Bytes, String>;
+    async fn put_object(
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+        opts: PutObjectOptions,
+    ) -> StdResult<(), String>;
 
-    // fn get_prefix(&self) -> StdResult<String, String>;
+    async fn get_object(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        cache: Option<&ObjectCacheWithHook>,
+    ) -> StdResult<Bytes, String>;
 
     // fn get_object_to_writer(&self) -> StdResult<(), String>;
 }

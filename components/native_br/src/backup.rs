@@ -11,7 +11,7 @@ use fail::fail_point;
 use futures::{compat::Stream01CompatExt, executor::block_on, StreamExt};
 use http::Request;
 use hyper::Body;
-use kvengine::dfs::{DFSConfig, S3Fs, StorageBackend};
+use kvengine::dfs::{DFSConfig, S3Fs};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;

@@ -3057,6 +3057,7 @@ dependencies = [
  "case_macros",
  "error_code",
  "fail 0.5.0",
+ "farmhash",
  "file_system",
  "kvproto",
  "log_wrappers",
@@ -3073,6 +3074,7 @@ dependencies = [
  "toml",
  "tracker",
  "txn_types",
+ "url",
 ]
 
 [[package]]

@@ -9,7 +9,7 @@ use std::{
 
 use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs, StorageBackend};
+use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use kvproto::raft_serverpb::StoreIdent;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -254,7 +254,7 @@ fn setup_raft_engine(
     lightweight: bool,
     conf: &TikvConfig,
     path: &str,
-    dfs: Arc<dyn StorageBackend>,
+    dfs: Arc<S3Fs>,
     lower_memory: bool,
 ) -> Result<()> {
     let snap_epoch_opt = if lightweight {
@@ -353,12 +353,12 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
     ));
 }
 
-pub fn get_cluster_backup_meta(s3fs: &dyn StorageBackend, name: String) -> ClusterBackupMeta {
+pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
     let runtime = s3fs.get_runtime();
     runtime.block_on(get_cluster_backup_meta_async(s3fs, name))
 }
 
-pub async fn get_cluster_backup_meta_async(s3fs: &dyn StorageBackend, name: String) -> ClusterBackupMeta {
+pub async fn get_cluster_backup_meta_async(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
     let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
     let data = s3fs
         .get_object(backup_key, name, engine_traits::GetObjectOptions::default())

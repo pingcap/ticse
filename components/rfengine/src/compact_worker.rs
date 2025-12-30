@@ -23,7 +23,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use file_system::IoRateLimiter;
-use kvengine::dfs::StorageBackend;
+use kvengine::dfs::S3Fs;
 use protobuf::Message;
 use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
@@ -75,7 +75,7 @@ pub(crate) struct CompactWorker {
     >,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
-    s3fs: Option<Arc<dyn StorageBackend>>,
+    s3fs: Option<Arc<S3Fs>>,
     last_snap_epoch_id: u32,
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
@@ -105,7 +105,7 @@ impl CompactWorker {
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup_cfg: Option<&LightweightBackupConfig>,
-        s3fs: Option<Arc<dyn StorageBackend>>,
+        s3fs: Option<Arc<S3Fs>>,
         healthy: Healthy,
         rate_limiter: Arc<IoRateLimiter>,
         sync_concurrency: usize,

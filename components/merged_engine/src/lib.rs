@@ -19,7 +19,7 @@ use cloud_encryption::MasterKey;
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use kvengine::{
-    dfs::StorageBackend, ia::util::IaConfig, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY,
+    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -64,7 +64,7 @@ const RAFT_WRITE_BATCH_SIZE: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
 pub struct MergedEngineContext {
     pub pd: Arc<dyn PdClient>,
-    pub fs: Arc<dyn StorageBackend>,
+    pub fs: Arc<S3Fs>,
     pub local_dir: PathBuf,
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
@@ -484,7 +484,7 @@ impl MergedEngine {
         store_config.rfengine.lightweight_backup = false;
         let store_id = store.get_store_id();
         let rlog_files = collect_snapshot_meta_rlog_files(
-            ctx.fs.clone().map(|fs| fs as dyn StorageBackend),
+            ctx.fs.clone(),
             &ctx.fs.get_prefix(),
             backup_meta,
             store_id,
@@ -505,7 +505,7 @@ impl MergedEngine {
         box_try!(fs::create_dir_all(&cache_dir));
         let ctx = ReplayWalLogsContext {
             pd_client: ctx.pd.clone(),
-            dfs: ctx.fs.clone().map(|fs| fs as dyn StorageBackend),
+            dfs: ctx.fs.clone(),
             store_id,
             cluster_backup: backup_meta,
             rf_engine: &rf_engine,

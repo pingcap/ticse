@@ -134,7 +134,7 @@ impl ServiceWorker {
             manifest,
             compacted_epoch.clone(),
             lightweight_backup_config.as_ref(),
-            s3fs.clone().map(|fs| fs as Arc<dyn kvengine::dfs::StorageBackend>),
+            s3fs.clone(),
             healthy.clone(),
             compact_rate_limiter,
             compact_wal_sync_concurrency,

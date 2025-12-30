@@ -33,7 +33,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
     context::IaCtx,
-    dfs::{DFSConfig, Dfs, S3Fs, StorageBackend},
+    dfs::{DFSConfig, Dfs, S3Fs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
         sstable::{BlockCache, BlockCacheType},
@@ -711,7 +711,7 @@ pub(crate) fn get_all_stores_except_tiflash(
 
 fn register_compactor_to_all_stores(
     pd: Arc<dyn PdClient>,
-    dfs: Arc<dyn StorageBackend>,
+    dfs: Arc<S3Fs>,
     remote_url: String,
     security_mgr: Arc<SecurityManager>,
 ) {

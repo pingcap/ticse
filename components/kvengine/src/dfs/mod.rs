@@ -5,7 +5,7 @@ mod metrics;
 mod remote_cached;
 mod s3;
 mod s3_overlay;
-mod azblob;
+// mod azblob;
 
 use std::{
     any::Any,
@@ -24,7 +24,6 @@ use std::{
     time::Duration,
 };
 
-use engine_traits::ObjectStorage;
 use async_trait::async_trait;
 use bytes::Bytes;
 pub use config::Config as DFSConfig;
@@ -33,7 +32,7 @@ use metrics::*;
 use moka::future::ConcurrentCacheExt;
 pub use remote_cached::*;
 pub use s3::*;
-pub use azblob::AzBlobFs;
+// pub use azblob::AzBlobFs;
 pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
 use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
@@ -240,18 +239,14 @@ impl TryFrom<&str> for FileType {
     }
 }
 
-pub trait StorageBackend: Dfs + ObjectStorage {}
-
-impl<T: Dfs + ObjectStorage> StorageBackend for T {}
-
 #[derive(Clone)]
 pub struct CacheFs {
     cache: moka::future::Cache<u64, Bytes>,
-    s3_fs: Arc<dyn StorageBackend>,
+    s3_fs: Arc<S3Fs>,
 }
 
 impl CacheFs {
-    pub fn new(cache_size: u64, s3_fs: Arc<dyn StorageBackend>) -> Self {
+    pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
         let builder = moka::future::CacheBuilder::new(cache_size);
         // Do not set TTL to make the memory usage stable over time.
         let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);

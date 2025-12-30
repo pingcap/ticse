@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use dashmap::DashSet;
 
-use crate::dfs::{Dfs, Error, FileType, Options, Result, S3Fs, StorageBackend};
+use crate::dfs::{Dfs, Error, FileType, Options, Result, S3Fs};
 
 /// An DFS with an "overlay".
 ///
@@ -16,14 +16,14 @@ use crate::dfs::{Dfs, Error, FileType, Options, Result, S3Fs, StorageBackend};
 /// Useful when performing light-weight forking write opreations like packing
 /// backup.
 pub struct OverlaidFs {
-    base: Arc<dyn StorageBackend>,
-    overlay: Arc<dyn StorageBackend>,
+    base: Arc<S3Fs>,
+    overlay: Arc<S3Fs>,
     overlay_written: DashSet<(FileType, u64)>,
 }
 
 impl OverlaidFs {
     /// Create a new OverlaidFs with the given base and overlay S3Fs.
-    pub fn new(base: Arc<dyn StorageBackend>, overlay: Arc<dyn StorageBackend>) -> Self {
+    pub fn new(base: Arc<S3Fs>, overlay: Arc<S3Fs>) -> Self {
         Self {
             base,
             overlay,
@@ -32,12 +32,12 @@ impl OverlaidFs {
     }
 
     /// Get the base S3Fs.
-    pub fn base_fs(&self) -> &Arc<dyn StorageBackend> {
+    pub fn base_fs(&self) -> &Arc<S3Fs> {
         &self.base
     }
 
     /// Get the overlay S3Fs.
-    pub fn overlay_fs(&self) -> &Arc<dyn StorageBackend> {
+    pub fn overlay_fs(&self) -> &Arc<S3Fs> {
         &self.overlay
     }
 

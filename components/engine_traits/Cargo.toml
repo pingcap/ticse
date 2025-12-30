@@ -12,6 +12,7 @@ bytes = "1.0"
 case_macros = { workspace = true }
 error_code = { workspace = true }
 fail = "0.5"
+farmhash = "1.1.5"
 file_system = { workspace = true }
 kvproto = { workspace = true }
 log_wrappers = { workspace = true }
@@ -29,6 +30,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
+url = "2"
 
 [dev-dependencies]
 serde_derive = "1.0"

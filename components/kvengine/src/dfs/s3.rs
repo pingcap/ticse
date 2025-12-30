@@ -14,7 +14,9 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage, PutObjectOptions};
+use engine_traits::{
+    GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage, PutObjectOptions,
+};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -127,10 +129,6 @@ impl S3Fs {
         self.core
             .removed_files_to_ia
             .store(removed_files_to_ia, Ordering::Relaxed);
-    }
-
-    pub fn get_runtime(&self) -> &Runtime {
-	&self.core.runtime
     }
 }
 
@@ -803,7 +801,7 @@ impl S3FsCore {
         Ok((writer, read_len))
     }
 
-    async fn _get_object(
+    pub async fn get_object(
         &self,
         key: String,
         file_name: String,
@@ -813,6 +811,28 @@ impl S3FsCore {
             .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
             .await?;
         Ok(writer.into_inner().freeze())
+    }
+
+    pub async fn get_object_with_cache(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        cache_with_hook: Option<&ObjectCacheWithHook>,
+    ) -> crate::dfs::Result<Bytes> {
+        match cache_with_hook {
+            Some(cache_with_hook) => {
+                let ObjectCacheWithHook { cache, hook } = cache_with_hook;
+                let with = async {
+                    match self.get_object(key.clone(), file_name, opts).await {
+                        Ok(data) => hook.invoke(data).map_err(|e| Error::Hook(e)),
+                        Err(err) => Err(err),
+                    }
+                };
+                cache.get_or_insert_async(&key, with).await
+            }
+            None => self.get_object(key, file_name, opts).await,
+        }
     }
 
     pub async fn get_object_to_writer<W, F>(
@@ -901,7 +921,7 @@ impl S3FsCore {
         }
     }
 
-    pub async fn _put_object(
+    pub async fn put_object(
         &self,
         key: String,
         data: Bytes,
@@ -1019,7 +1039,7 @@ impl S3FsCore {
     }
 
     // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
-    pub async fn _delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
+    pub async fn delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
@@ -1233,8 +1253,23 @@ impl S3FsCore {
     }
 }
 
+struct S3 {
+    s3c: rusoto_core::Client,
+    region: Region,
+    bucket: String,
+    prefix: String,
+}
+
 #[async_trait]
-impl ObjectStorage for S3Fs {
+impl ObjectStorage for S3 {
+    fn get_prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn get_bucket(&self) -> &str {
+        &self.bucket
+    }
+
     async fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
         let put_object = |key: String, data: Bytes| {
             let full_key = format!("{}/{}", self.prefix, key);
@@ -1282,67 +1317,6 @@ impl ObjectStorage for S3Fs {
         Ok(())
     }
 
-    async fn delete_object(&self, key: String) -> Result<(), String> {
-        let full_key = format!("{}/{}", self.prefix, key);
-        let fs = self.clone();
-        let runtime = self.get_runtime();
-        runtime
-            .block_on(fs._delete_object(full_key, key.clone()))
-            .map_err(|err| format!("delete {} failed {:?}", &key, err))
-    }
-
-    async fn get_object(
-        &self, 
-        key: String, 
-        file_name: String, 
-        opts: GetObjectOptions, 
-        cache: Option<&ObjectCacheWithHook>,
-    ) -> Result<Bytes, String> {
-        match cache {
-            Some(cache_with_hook) => {
-                let ObjectCacheWithHook { cache, hook } = cache_with_hook;
-                let with = async {
-                    match self._get_object(key.clone(), file_name, opts).await {
-                        Ok(data) => hook.invoke(data).map_err(|e| format!("hook error {:?}", e)),
-                        Err(err) => Err(format!("get {} failed {:?}", &key, err)),
-                    }
-                };
-                cache
-                    .get_or_insert_async(&key, with)
-                    .await
-                    .map_err(|e| format!("cache error {:?}", e))
-            }
-            None => self._get_object(key, file_name, opts)
-            .await.map_err(|err| format!("get {} failed {:?}", &key, err)),
-        }
-    }
-
-    async fn put_object(
-        &self,
-        key: String,
-        data: Bytes,
-        file_name: String,
-        opts: PutObjectOptions,
-    ) -> Result<(), String> {
-        let full_key = format!("{}/{}", self.prefix, key);
-        let fs = self.clone();
-        let checksum = if fs.is_on_aws() {
-            Some(crc32fast::hash(&data))
-        } else {
-            None
-        };
-        fs.put_object_with_options(
-            full_key,
-            data,
-            file_name,
-            None,
-            Some(STORAGE_CLASS_INTELLIGENT_TIERING),
-            checksum,
-        )
-        .await
-        .map_err(|err| format!("put {} failed {:?}", &key, err))
-    }
-
     async fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
@@ -1355,7 +1329,7 @@ impl ObjectStorage for S3Fs {
                 let cache = cache.cloned();
                 async move {
                     match fs
-                        .get_object(full_key, key.clone(), opts, cache.as_ref())
+                        .get_object_with_cache(full_key, key.clone(), opts, cache.as_ref())
                         .await
                     {
                         Ok(data) => Ok((key, data)),
@@ -1397,6 +1371,20 @@ impl ObjectStorage for S3Fs {
             .block_on(self.list(start_after, prefix, max_keys))
             .map(|v| (v.0, v.2))
             .map_err(|err| format!("list failed {:?}", err))
+    }
+
+    async fn delete_object(&self, key: String) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn put_object(
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+        opts: PutObjectOptions,
+    ) -> Result<(), String> {
+        unimplemented!()
     }
 }
 
@@ -1478,7 +1466,7 @@ impl Dfs for S3Fs {
             )));
         }
 
-        self._delete_object(self.file_key(file_id, opts.file_type), file_id.to_string())
+        self.delete_object(self.file_key(file_id, opts.file_type), file_id.to_string())
             .await
     }
 

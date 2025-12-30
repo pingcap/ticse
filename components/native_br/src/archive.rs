@@ -6,8 +6,8 @@ use bstr::ByteSlice;
 use bytes::{Buf, BufMut, Bytes};
 use chrono::NaiveDate;
 use collections::{HashMap, HashSet};
-use engine_traits::{GetObjectOptions, PutObjectOptions};
-use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, StorageBackend, STORAGE_CLASS_GLACIER_IR};
+use engine_traits::GetObjectOptions;
+use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, STORAGE_CLASS_GLACIER_IR};
 use kvenginepb::PackedBackup;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -293,7 +293,7 @@ impl ArchiveBackup {
 pub fn archive_cluster_backup(
     config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<dyn StorageBackend>,
+    s3fs: Arc<S3Fs>,
     begin_archive_date: NaiveDate,
     end_archive_date: NaiveDate,
 ) -> Result<()> {
@@ -339,7 +339,7 @@ pub fn archive_cluster_backup(
         None
     };
 
-    let mut backup_date = match get_latest_archive_date(&*s3fs, &begin_archive_date) {
+    let mut backup_date = match get_latest_archive_date(&s3fs, &begin_archive_date) {
         Ok(latest_archive_date) => latest_archive_date
             .checked_add_days(chrono::Days::new(1))
             .unwrap(),
@@ -352,7 +352,7 @@ pub fn archive_cluster_backup(
             );
             let runtime = s3fs.get_runtime();
             let (backups, _) = runtime.block_on(get_all_incremental_backups(
-                &*s3fs,
+                &s3fs,
                 &begin_archive_date,
                 None,
                 1,
@@ -412,7 +412,7 @@ pub fn archive_cluster_backup(
 fn archive_backup_files(
     config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<dyn StorageBackend>,
+    s3fs: Arc<S3Fs>,
     cluster_id: u64,
     path: PathBuf,
     backup_date: NaiveDate,
@@ -420,7 +420,7 @@ fn archive_backup_files(
     old: Option<ArchiveBackup>,
 ) -> Result<ArchiveBackup> {
     let runtime = s3fs.get_runtime();
-    let (backups, _) = runtime.block_on(get_daily_incremental_backups(&*s3fs, &backup_date, 1))?;
+    let (backups, _) = runtime.block_on(get_daily_incremental_backups(&s3fs, &backup_date, 1))?;
     if backups.is_empty() {
         return Err(Error::ArchiveError(format!(
             "failed to get first backup meta on {}",
@@ -430,7 +430,7 @@ fn archive_backup_files(
     let back_file = backups.first().unwrap();
     let file_name = back_file.name().to_string();
     let (meta_file_data, cluster_backup) = runtime
-        .block_on(get_cluster_backup_file_and_meta(&*s3fs, file_name.clone()))
+        .block_on(get_cluster_backup_file_and_meta(&s3fs, file_name.clone()))
         .map_err(|e| Error::DfsError(e))?;
     let files = get_cluster_backup_files(
         pd_client.clone(),
@@ -469,7 +469,7 @@ fn archive_backup_files(
 fn write_archive_packages_and_index(
     config: ArchiveConfig,
     pd_client: &Arc<dyn PdClient>,
-    s3fs: Arc<dyn StorageBackend>,
+    s3fs: Arc<S3Fs>,
     archive_backup: ArchiveBackup,
     next_day_files: &HashMap<u64, FileType>,
 ) -> Result<()> {
@@ -481,7 +481,7 @@ fn write_archive_packages_and_index(
     );
     let format_date = archive_format_date(&archive_backup.date);
     if config.dry_run {
-        let not_found_files = get_not_found_files(&*s3fs, deleted)?;
+        let not_found_files = get_not_found_files(&s3fs, deleted)?;
         if !not_found_files.is_empty() {
             return Err(Error::ArchiveError(format!(
                 "deleted files not found {:?} on {}",
@@ -557,7 +557,7 @@ fn get_sorted_deleted_files(
 
 pub(crate) fn get_cluster_backup_files(
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<dyn StorageBackend>,
+    s3fs: Arc<S3Fs>,
     cluster_id: u64,
     backup_name: String,
     cluster_backup: ClusterBackupMeta,
@@ -617,7 +617,7 @@ pub(crate) fn get_cluster_backup_files(
 
 /// Return full path of daily incremental backups in S3.
 pub async fn get_daily_incremental_backups(
-    s3fs: &dyn StorageBackend,
+    s3fs: &S3Fs,
     date: &chrono::NaiveDate,
     max_count: usize,
 ) -> dfs::Result<(Vec<IncrementalBackupFile>, bool)> {
@@ -659,7 +659,7 @@ pub fn get_incremental_backup_with_name(
 }
 
 pub async fn get_cluster_backup_file_and_meta(
-    s3fs: &dyn StorageBackend,
+    s3fs: &S3Fs,
     name: String,
 ) -> dfs::Result<(Bytes, ClusterBackupMeta)> {
     let key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
@@ -686,7 +686,7 @@ pub async fn get_cluster_backup_file_and_meta(
     Ok((data, cluster_backup))
 }
 
-pub fn get_packed_backup_meta(s3fs: &dyn StorageBackend, name: String) -> dfs::Result<PackedBackup> {
+pub fn get_packed_backup_meta(s3fs: &S3Fs, name: String) -> dfs::Result<PackedBackup> {
     let key = packed_backup_prefixed(&s3fs.get_prefix(), &name);
     let runtime = s3fs.get_runtime();
     let data = runtime.block_on(s3fs.get_object(
@@ -705,7 +705,7 @@ pub fn get_packed_backup_meta(s3fs: &dyn StorageBackend, name: String) -> dfs::R
 }
 
 pub async fn get_all_archive_index_paths(
-    s3fs: &dyn StorageBackend,
+    s3fs: &S3Fs,
     start_date: String,
     max_count: usize,
 ) -> dfs::Result<(Vec<String>, bool)> {
@@ -740,7 +740,7 @@ pub async fn get_all_archive_index_paths(
     Ok((indexes, reach_limit))
 }
 
-pub fn get_latest_archive_date(s3fs: &dyn StorageBackend, start_date: &chrono::NaiveDate) -> Result<NaiveDate> {
+pub fn get_latest_archive_date(s3fs: &S3Fs, start_date: &chrono::NaiveDate) -> Result<NaiveDate> {
     let (indexes, _) = s3fs
         .get_runtime()
         .block_on(get_all_archive_index_paths(
@@ -771,14 +771,14 @@ pub fn get_latest_archive_date(s3fs: &dyn StorageBackend, start_date: &chrono::N
     Ok(latest_archive_date)
 }
 
-pub fn get_archive_index(s3fs: &dyn StorageBackend, date: String) -> Result<(ArchiveIndex, Bytes)> {
+pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Bytes)> {
     s3fs.get_runtime()
         .handle()
         .clone()
         .block_on(get_archive_index_async(s3fs, date))
 }
 
-pub async fn get_archive_index_async(s3fs: &dyn StorageBackend, date: String) -> Result<(ArchiveIndex, Bytes)> {
+pub async fn get_archive_index_async(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Bytes)> {
     let index_key = archive_index_key(s3fs.get_prefix(), date.clone());
     let data = s3fs
         .get_object(
@@ -804,7 +804,7 @@ pub async fn get_archive_index_async(s3fs: &dyn StorageBackend, date: String) ->
     Ok((archive_index, data))
 }
 
-pub async fn get_archived_object(s3fs: &dyn StorageBackend, archive_addr: ArchiveAddress) -> Result<Bytes> {
+pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> Result<Bytes> {
     if archive_addr.object_addr.length == 0 {
         return Ok(Bytes::new());
     }
@@ -865,7 +865,7 @@ pub fn get_archived_wal_addresses(
 }
 
 pub fn get_archived_wals_from_addresses(
-    s3fs: &dyn StorageBackend,
+    s3fs: &S3Fs,
     date: &str,
     addrs: Vec<ObjectAddress>,
 ) -> Result<Vec<WalChunkData>> {
@@ -880,7 +880,7 @@ pub fn get_archived_wals_from_addresses(
         let wal_chunk_archive_addr = ArchiveAddress::new(date.to_string(), addr);
         let fs = s3fs.clone();
         handles.push(
-            runtime.spawn(async move { get_archived_object(&*fs, wal_chunk_archive_addr).await }),
+            runtime.spawn(async move { get_archived_object(&fs, wal_chunk_archive_addr).await }),
         );
     }
 
@@ -905,7 +905,7 @@ pub fn get_archived_wals_from_addresses(
 }
 
 pub fn get_archived_wals(
-    s3fs: &dyn StorageBackend,
+    s3fs: &S3Fs,
     date: &str,
     store_meta: &StoreMeta,
 ) -> Result<Vec<(u32, Vec<WalChunkData>)>> {
@@ -918,7 +918,7 @@ pub fn get_archived_wals(
     Ok(wals)
 }
 
-pub fn get_not_found_files(s3fs: &dyn StorageBackend, files: Vec<TableFile>) -> Result<Vec<TableFile>> {
+pub fn get_not_found_files(s3fs: &S3Fs, files: Vec<TableFile>) -> Result<Vec<TableFile>> {
     let (result_tx, result_rx) = tikv_util::mpsc::bounded(files.len());
     let mut not_found_files = Vec::default();
     let recv_sst_existence = |not_found_files: &mut Vec<TableFile>,
@@ -1277,7 +1277,7 @@ struct ArchiveWriter {
     package_id: u32,
     index: ArchiveIndex,
     buf: Vec<u8>,
-    s3fs: Arc<dyn StorageBackend>,
+    s3fs: Arc<S3Fs>,
     date: String,
 }
 
@@ -1285,7 +1285,7 @@ impl ArchiveWriter {
     fn new(
         max_size: u64,
         concurrency: usize,
-        s3fs: Arc<dyn StorageBackend>,
+        s3fs: Arc<S3Fs>,
         date: String,
         meta_data: Bytes,
     ) -> Self {
@@ -1392,14 +1392,13 @@ impl ArchiveWriter {
         let key = archive_package_key(self.s3fs.get_prefix(), self.date.clone(), self.package_id);
         let data = Bytes::from(self.buf.to_vec());
         runtime
-            .block_on(self.s3fs.put_object(
+            .block_on(self.s3fs.put_object_with_options(
                 key.clone(),
                 data,
                 key.clone(),
-                PutObjectOptions{
-                    storage_class: Some(STORAGE_CLASS_GLACIER_IR.to_owned()),
-                    ..Default::default()
-                },
+                None,
+                Some(STORAGE_CLASS_GLACIER_IR),
+                None,
             ))
             .unwrap();
         info!("cluster archive package {} on {}", key, self.date.clone());
@@ -1437,21 +1436,21 @@ pub struct ArchiveReader {
     meta_archive_address: Option<ArchiveAddress>,
     store_metas: Vec<StoreMeta>,
     archive_addresses: HashMap<u64, ArchiveAddress>,
-    s3fs: Arc<dyn StorageBackend>,
+    s3fs: Arc<S3Fs>,
 }
 
 impl ArchiveReader {
-    pub fn new(s3fs: Arc<dyn StorageBackend>, date: &NaiveDate) -> Result<Self> {
+    pub fn new(s3fs: Arc<S3Fs>, date: &NaiveDate) -> Result<Self> {
         s3fs.get_runtime()
             .handle()
             .clone()
             .block_on(Self::new_async(s3fs, date))
     }
 
-    pub async fn new_async(s3fs: Arc<dyn StorageBackend>, date: &NaiveDate) -> Result<Self> {
+    pub async fn new_async(s3fs: Arc<S3Fs>, date: &NaiveDate) -> Result<Self> {
         let start_date = archive_format_date(date);
         let (index_keys, _) =
-            get_all_archive_index_paths(&*s3fs, start_date.clone(), usize::MAX).await?;
+            get_all_archive_index_paths(&s3fs, start_date.clone(), usize::MAX).await?;
         if index_keys.is_empty() {
             return Err(Error::ArchiveError(format!(
                 "failed to get archive reader on {}",
@@ -1463,7 +1462,7 @@ impl ArchiveReader {
         let mut archive_addresses: HashMap<u64, ArchiveAddress> = HashMap::default();
         for index_key in index_keys {
             let date = parse_index_date(&index_key.clone());
-            let (archive_index, _) = get_archive_index_async(&*s3fs, date.clone()).await?;
+            let (archive_index, _) = get_archive_index_async(&s3fs, date.clone()).await?;
             if date.eq(&start_date) {
                 meta_archive_address = Some(ArchiveAddress::new(
                     date.clone(),
@@ -1505,7 +1504,7 @@ impl ArchiveReader {
 
     pub async fn read_meta_file_async(&self) -> Result<ClusterBackupMeta> {
         if let Some(archive_addr) = self.get_meta_archive_addr() {
-            return get_archived_object(&*self.s3fs, archive_addr)
+            return get_archived_object(&self.s3fs, archive_addr)
                 .await
                 .and_then(|data| {
                     let mut cluster_backup_meta = ClusterBackupMeta::new();
@@ -1538,7 +1537,7 @@ impl ArchiveReader {
     }
 
     pub fn read_store_rlog_files(
-        s3fs: &dyn StorageBackend,
+        s3fs: &S3Fs,
         date: &str,
         store_meta: &StoreMeta,
     ) -> Result<StoreRlog> {
@@ -1572,7 +1571,7 @@ impl ArchiveReader {
             return self
                 .s3fs
                 .get_runtime()
-                .block_on(get_archived_object(&*self.s3fs, archive_addr.clone()))
+                .block_on(get_archived_object(&self.s3fs, archive_addr.clone()))
                 .map_err(|e| {
                     error!(
                         "{}, file id {}, archive addr {:?}",
@@ -1626,7 +1625,7 @@ impl ArchiveReader {
             let s3fs = self.s3fs.clone();
             let tx = result_tx.clone();
             self.s3fs.get_runtime().spawn(async move {
-                let res = get_archived_object(&*s3fs, archive_addr.clone())
+                let res = get_archived_object(&s3fs, archive_addr.clone())
                     .await
                     .map_err(|e| {
                         error!(
@@ -1800,7 +1799,7 @@ mod tests {
             let archive_address = ArchiveAddress::new(format_date.clone(), meta_address);
             let data = s3fs
                 .get_runtime()
-                .block_on(get_archived_object(&*s3fs, archive_address))
+                .block_on(get_archived_object(&s3fs, archive_address))
                 .unwrap();
             let mut cluster_backup = ClusterBackupMeta::new();
             cluster_backup.merge_from_bytes(&data).unwrap();
@@ -1829,7 +1828,7 @@ mod tests {
             let archive_address = ArchiveAddress::new(format_date.clone(), address);
             let data = s3fs
                 .get_runtime()
-                .block_on(get_archived_object(&*s3fs, archive_address))
+                .block_on(get_archived_object(&s3fs, archive_address))
                 .unwrap();
             assert_eq!(data.len(), address.length as usize);
             let file_data = get_file_data(file_id);

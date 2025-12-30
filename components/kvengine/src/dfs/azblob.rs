@@ -1,9 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    io,
     convert::TryFrom,
     fmt::{Debug, Formatter},
+    io,
     ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -12,20 +12,22 @@ use std::{
     time::Duration,
 };
 
-use futures::stream::StreamExt;
 use async_trait::async_trait;
-use bstr::ByteSlice;
-use bytes::{BufMut, Bytes, BytesMut};
-use regex::Regex;
-use farmhash::fingerprint64;
-use azure_core::auth::{TokenCredential};
-use azure_identity::{DefaultAzureCredential};
+use azure_core::auth::TokenCredential;
+use azure_identity::DefaultAzureCredential;
 use azure_storage::prelude::*;
 use azure_storage_blobs::prelude::*;
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
-
+use bstr::ByteSlice;
+use bytes::{BufMut, Bytes, BytesMut};
+use engine_traits::{
+    GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage, PutObjectOptions,
+};
+use farmhash::fingerprint64;
+use futures::stream::StreamExt;
+use regex::Regex;
 use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
 use tokio::runtime::Runtime;
+
 use crate::dfs::{
     self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, ReservableWriter,
     KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER,
@@ -125,14 +127,11 @@ pub struct AzBlobFs {
 }
 
 impl AzBlobFs {
-    pub async fn new(
-	prefix: String,
-	region: String,
-	account_name: String,
-	bucket: String,
-    ) -> Self {
-	let core = AzBlobFsCore::new(prefix, region, account_name, bucket).await;
-	Self { core: Arc::new(core) }
+    pub async fn new(prefix: String, region: String, account_name: String, bucket: String) -> Self {
+        let core = AzBlobFsCore::new(prefix, region, account_name, bucket).await;
+        Self {
+            core: Arc::new(core),
+        }
     }
 }
 
@@ -140,7 +139,7 @@ impl Deref for AzBlobFs {
     type Target = AzBlobFsCore;
 
     fn deref(&self) -> &Self::Target {
-	&self.core
+        &self.core
     }
 }
 
@@ -154,47 +153,49 @@ pub struct AzBlobFsCore {
 }
 
 impl AzBlobFsCore {
-    async fn new(
-	prefix: String,
-	region: String,
-	account_name: String,
-	bucket: String,
-    ) -> Self {
-	let client = Self::new_container_client(account_name.clone(), bucket.clone()).await.unwrap();
-	let runtime = tokio::runtime::Builder::new_multi_thread()
+    async fn new(prefix: String, region: String, account_name: String, bucket: String) -> Self {
+        let client = Self::new_container_client(account_name.clone(), bucket.clone())
+            .await
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .thread_name("azblob-client")
             .with_sys_hooks()
             .build()
             .unwrap();
-	AzBlobFsCore{
-	    client: client,
-	    region: region,
-	    account_name: account_name,
-	    container_name: bucket,
-	    prefix: prefix,
-	    runtime: Arc::new(runtime),
-	}
+        AzBlobFsCore {
+            client,
+            region,
+            account_name,
+            container_name: bucket,
+            prefix,
+            runtime: Arc::new(runtime),
+        }
     }
 
-    async fn new_container_client(account_name: String, bucket: String) -> crate::dfs::Result<Arc<ContainerClient>> {
-	let token_resource = format!("https://{}.blob.core.windows.net", &account_name);
-	let scopes = vec![&token_resource as &str];
-	let cred = Arc::<DefaultAzureCredential>::default();
-	let token = cred.get_token(&scopes).await
-	    .map_err(|e| {
-		io::Error::new(
-		    io::ErrorKind::InvalidInput,
-		    format!("failed to get token from Azure AD, err: {:?}", e),
-		)
-	    })?
-	    .token;
-	let client = BlobServiceClient::new(
-	    account_name,
-	    StorageCredentials::bearer_token(token.secret().to_string()),
-	)
-	    .container_client(bucket);
+    async fn new_container_client(
+        account_name: String,
+        bucket: String,
+    ) -> crate::dfs::Result<Arc<ContainerClient>> {
+        let token_resource = format!("https://{}.blob.core.windows.net", &account_name);
+        let scopes = vec![&token_resource as &str];
+        let cred = Arc::<DefaultAzureCredential>::default();
+        let token = cred
+            .get_token(&scopes)
+            .await
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("failed to get token from Azure AD, err: {:?}", e),
+                )
+            })?
+            .token;
+        let client = BlobServiceClient::new(
+            account_name,
+            StorageCredentials::bearer_token(token.secret().to_string()),
+        )
+        .container_client(bucket);
         Ok(Arc::new(client))
     }
 
@@ -312,7 +313,7 @@ impl AzBlobFsCore {
     }
 
     fn is_err_retryable(&self, err: &azure_core::Error) -> bool {
-	true
+        true
     }
 
     async fn sleep_for_retry(&self, retry_cnt: &mut u32, file_name: &str) -> bool {
@@ -340,94 +341,89 @@ impl AzBlobFsCore {
     ///
     /// Note:
     ///     `prefix` should NOT be contained in `start_after`.
-    ///     The file ids in result are in full path, including `AzBlobFs.prefix` and
-    /// `prefix`.
+    ///     The file ids in result are in full path, including `AzBlobFs.prefix`
+    /// and `prefix`.
     pub async fn list(
-	&self,
-	start_after: &str,
-	prefix: Option<&str>,
-	max_keys: Option<u32>,
-    ) -> crate::dfs::Result<(
-	Vec<ListObjectContent>,
-	bool,
-	Option<String>,
-    )> {
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> crate::dfs::Result<(Vec<ListObjectContent>, bool, Option<String>)> {
         let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
         let start_after = format!("{}{}", prefix, start_after);
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now_coarse();
-	loop {
-
-	}
+        loop {}
     }
 
     pub async fn list_folders(
-	&self,
-	prefix: &str,
-	delimiter: Option<&str>,
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
     ) -> crate::dfs::Result<Vec<String>> {
         let prefix = format!("{}/{}", self.prefix.clone(), prefix);
         let delimiter = delimiter.unwrap_or("/");
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now_coarse();
-	loop {
-	    let start_time = Instant::now_coarse();
-	}
+        loop {
+            let start_time = Instant::now_coarse();
+        }
     }
 
     pub async fn is_removed(&self, file_key: &str) -> crate::dfs::Result<bool> {
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(file_key);
         let start_time_with_retry = Instant::now();
-	loop {
-	}
+        loop {}
     }
 
     pub async fn exist(&self, key: String, file_name: String) -> crate::dfs::Result<bool> {
-	let mut retry_cnt = 0;
-	let file_type = self.get_file_type_from_key(&key);
-	let start_time_with_retry = Instant::now();
-	loop {
-	    let start_time = Instant::now();
-	    let result = self.client.blob_client(key.clone()).exists().await;
-	    match result {
-		Ok(exists) => {
-		    let duration = start_time.saturating_elapsed();
+        let mut retry_cnt = 0;
+        let file_type = self.get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let result = self.client.blob_client(key.clone()).exists().await;
+            match result {
+                Ok(exists) => {
+                    let duration = start_time.saturating_elapsed();
                     KVENGINE_DFS_LATENCY
-			.head
-			.get(MetricsFileType::from(file_type))
-			.observe(duration.as_secs_f64());
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration.as_secs_f64());
                     let duration_with_retry = start_time_with_retry.saturating_elapsed();
                     KVENGINE_DFS_LATENCY_WITH_RETRY
-			.head
-			.get(MetricsFileType::from(file_type))
-			.observe(duration_with_retry.as_secs_f64());
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration_with_retry.as_secs_f64());
                     KVENGINE_DFS_REQUEST_COUNTER
-			.head
-			.get(MetricsFileType::from(file_type))
-			.inc();
-		    return Ok(exists);
-		}
-		Err(err) => {
-		    if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await {
-			KVENGINE_DFS_RETRY_COUNTER
-			    .head
-			    .get(MetricsFileType::from(file_type))
-			    .inc();
-			warn!("retry head file {}, error {:?}", &file_name, &err);
-			continue;
-		    }
-		    return Err(dfs::Error::AzBlob(err.to_string()));
-		}
-	    }
-	}
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    return Ok(exists);
+                }
+                Err(err) => {
+                    if self.is_err_retryable(&err)
+                        && self.sleep_for_retry(&mut retry_cnt, &file_name).await
+                    {
+                        KVENGINE_DFS_RETRY_COUNTER
+                            .head
+                            .get(MetricsFileType::from(file_type))
+                            .inc();
+                        warn!("retry head file {}, error {:?}", &file_name, &err);
+                        continue;
+                    }
+                    return Err(dfs::Error::AzBlob(err.to_string()));
+                }
+            }
+        }
     }
 
     pub async fn _get_object(
-	&self,
-	key: String,
-	file_name: String,
-	opts: GetObjectOptions,
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
         let (writer, _) = self
             .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
@@ -457,90 +453,100 @@ impl AzBlobFsCore {
         }
     }
 
-    pub async fn get_object_to_writer<W,F>(
-	&self,
-	key: String,
-	file_name: String,
-	opts: GetObjectOptions,
-	build_writer: F,
+    pub async fn get_object_to_writer<W, F>(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        build_writer: F,
     ) -> crate::dfs::Result<(W, u64)>
     where
-	W: ReservableWriter + Send + 'static,
-	F: Fn() -> std::io::Result<W> + 'static,
+        W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
     {
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
-	let mut writer = build_writer().map_err(|e| io::Error::new(
-	    io::ErrorKind::OutOfMemory,
-	    format!("build_writer: {:?}", e)))?;
-	let mut read_len = 0;
-	loop {
+        let mut writer = build_writer().map_err(|e| {
+            io::Error::new(io::ErrorKind::OutOfMemory, format!("build_writer: {:?}", e))
+        })?;
+        let mut read_len = 0;
+        loop {
             let start_time = Instant::now_coarse();
-	    let mut stream = self.client.blob_client(key.clone()).get().into_stream();
+            let mut stream = self.client.blob_client(key.clone()).get().into_stream();
             while let Some(chunk) = stream.next().await {
-		let chunk = chunk?;
-		let data = chunk.data.collect().await?;
-		read_len += data.len() as u64;
-		writer.write_all(&data).map_err(|e| io::Error::new(io::ErrorKind::TimedOut, format!("write_all: {:?}", e)))?;
-	    }
-	}
+                let chunk = chunk?;
+                let data = chunk.data.collect().await?;
+                read_len += data.len() as u64;
+                writer.write_all(&data).map_err(|e| {
+                    io::Error::new(io::ErrorKind::TimedOut, format!("write_all: {:?}", e))
+                })?;
+            }
+        }
     }
 
     pub async fn put_object(
-	&self,
-	key: String,
-	data: Bytes,
-	file_name: String,
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
     ) -> crate::dfs::Result<()> {
-	self.put_object_with_options(key, data, file_name, None, None, None).await
+        self.put_object_with_options(key, data, file_name, None, None, None)
+            .await
     }
 
     pub async fn put_object_with_options(
-	&self,
-	key: String,
-	data: Bytes,
-	file_name: String,
-	tagging: Option<&Tagging>, // tagging is unused at the moment
-	storage_class: Option<&str>,
-	checksum: Option<u32>, // azure blob support crc64 checksume
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+        tagging: Option<&Tagging>, // tagging is unused at the moment
+        storage_class: Option<&str>,
+        checksum: Option<u32>, // azure blob support crc64 checksume
     ) -> crate::dfs::Result<()> {
-	let mut retry_cnt = 0;
-	let start_time_with_retry = Instant::now();
+        let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now();
         let data_len = data.len();
         let file_type = self.get_file_type_from_key(&key);
-	loop {
-	    let start_time = Instant::now();
+        loop {
+            let start_time = Instant::now();
             let data = data.clone();
-	    let result = self.client.blob_client(key.clone()).put_block_blob(data).await;
-	}
+            let result = self
+                .client
+                .blob_client(key.clone())
+                .put_block_blob(data)
+                .await;
+        }
     }
 
     pub async fn delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
-	let mut retry_cnt = 0;
-	let file_type = self.get_file_type_from_key(&key);
-	let start_time_with_retry = Instant::now_coarse();
-	loop {
-	    let start_time = Instant::now_coarse();
-	    let result = self.client.blob_client(key.clone()).delete().await;
-	}
+        let mut retry_cnt = 0;
+        let file_type = self.get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now_coarse();
+        loop {
+            let start_time = Instant::now_coarse();
+            let result = self.client.blob_client(key.clone()).delete().await;
+        }
     }
 
     pub async fn copy_object(
-	&self,
-	source_key: &str,
-	target_key: &str,
-	target_tagging: Option<&Tagging>,
-	target_storage_class: Option<&str>,
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
     ) -> crate::dfs::Result<()> {
-	let start_time_with_retry = Instant::now();
+        let start_time_with_retry = Instant::now();
         let file_type = self.get_file_type_from_key(target_key);
-	let source_url = self.client.blob_client(source_key).url()?;
+        let source_url = self.client.blob_client(source_key).url()?;
         let mut retry_cnt = 0;
-	loop {
-	    let start_time = Instant::now_coarse();
-	    self.client.blob_client(target_key).copy_from_url(source_url).await?;
-	    let duration = start_time.saturating_elapsed();
+        loop {
+            let start_time = Instant::now_coarse();
+            self.client
+                .blob_client(target_key)
+                .copy_from_url(source_url)
+                .await?;
+            let duration = start_time.saturating_elapsed();
             KVENGINE_DFS_LATENCY
                 .copy
                 .get(MetricsFileType::from(file_type))
@@ -555,30 +561,30 @@ impl AzBlobFsCore {
                 .get(MetricsFileType::from(file_type))
                 .inc();
             return Ok(());
-	}
+        }
     }
 
     pub async fn retain_file(&self, file_key: &str) -> crate::dfs::Result<()> {
-	if self.is_removed(file_key).await? {
-	    let empty_tagging = Tagging::default();
-	    self.copy_object(
-		file_key,
-		file_key,
-		Some(&empty_tagging),
-		Some(STORAGE_CLASS_DEFAULT),
-	    )
-		.await?;
-	}
-	Ok(())
+        if self.is_removed(file_key).await? {
+            let empty_tagging = Tagging::default();
+            self.copy_object(
+                file_key,
+                file_key,
+                Some(&empty_tagging),
+                Some(STORAGE_CLASS_DEFAULT),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
-	STORAGE_CLASS_DEFAULT
+        STORAGE_CLASS_DEFAULT
     }
 
     // Add helper methods for getting file type and storage class
     fn get_file_type_from_key(&self, key: &str) -> &'static str {
-	if key.ends_with(".sst") {
+        if key.ends_with(".sst") {
             "sst"
         } else if key.ends_with(".blob") {
             "blob"
@@ -596,8 +602,9 @@ impl AzBlobFsCore {
     }
 }
 
+#[async_trait]
 impl ObjectStorage for AzBlobFs {
-    fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
+    async fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
         let put_object = |key: String, data: Bytes| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
@@ -640,9 +647,10 @@ impl ObjectStorage for AzBlobFs {
         Ok(())
     }
 
-    fn get_objects(
-	&self, keys: Vec<(String, GetObjectOptions)>,
-	cache: Option<&ObjectCacheWithHook>,
+    async fn get_objects(
+        &self,
+        keys: Vec<(String, GetObjectOptions)>,
+        cache: Option<&ObjectCacheWithHook>,
     ) -> Result<Vec<(String, Bytes)>, String> {
         let get_object =
             |key: String, opts: GetObjectOptions, cache: Option<&ObjectCacheWithHook>| {
@@ -682,11 +690,35 @@ impl ObjectStorage for AzBlobFs {
         })
     }
 
-    fn list_objects(
-	&self,
-	start_after: &str,
-	prefix: Option<&str>,
-	max_keys: Option<u32>,
+    async fn get_object(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        cache: Option<&ObjectCacheWithHook>,
+    ) -> Result<Bytes, String> {
+        unimplemented!()
+    }
+
+    async fn delete_object(&self, key: String) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn put_object(
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+        opts: PutObjectOptions,
+    ) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn list_objects(
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
     ) -> Result<(Vec<ListObjectContent>, Option<String>), String> {
         let runtime = self.get_runtime();
         runtime
@@ -695,7 +727,6 @@ impl ObjectStorage for AzBlobFs {
             .map_err(|err| format!("list failed {:?}", err))
     }
 }
-
 
 #[async_trait]
 impl Dfs for AzBlobFs {
@@ -718,24 +749,25 @@ impl Dfs for AzBlobFs {
                 start_off: Some(opts.start_off),
                 end_off: opts.end_off,
             },
+            None,
         )
-        .await
+        .await.map_err(|e| dfs::Error::AzBlob(e.to_string()))
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
-	let key = self.file_key(file_id, opts.file_type);
+        let key = self.file_key(file_id, opts.file_type);
         let name = format!("{}.{}", file_id, opts.file_type.suffix());
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now();
-	loop {
-	    let start_time = Instant::now();
-	    let result = self.client.blob_client(key.clone()).get_metadata().await;
-	}
+        loop {
+            let start_time = Instant::now();
+            let result = self.client.blob_client(key.clone()).get_metadata().await;
+        }
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> crate::dfs::Result<()> {
-        let checksum = None;	// TODO: support checksum
+        let checksum = None; // TODO: support checksum
         self.put_object_with_options(
             self.file_key(file_id, opts.file_type),
             data,
@@ -748,25 +780,25 @@ impl Dfs for AzBlobFs {
     }
 
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
-	let target_storage_class = None;
-	let target_tagging = Tagging::new_single_deleted();
-	let file_key = self.file_key(file_id, opts.file_type);
-	let _ = self
-	    .copy_object(
-		&file_key,
-		&file_key,
-		Some(&target_tagging),
-		target_storage_class,
-	    )
-	    .await;
+        let target_storage_class = None;
+        let target_tagging = Tagging::new_single_deleted();
+        let file_key = self.file_key(file_id, opts.file_type);
+        let _ = self
+            .copy_object(
+                &file_key,
+                &file_key,
+                Some(&target_tagging),
+                target_storage_class,
+            )
+            .await;
     }
 
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {
-	self.delete_object(self.file_key(file_id, opts.file_type), file_id.to_string())
-	    .await
+        self.delete_object(self.file_key(file_id, opts.file_type))
+            .await.map_err(|e| dfs::Error::AzBlob(e.to_string()))
     }
 
     fn get_runtime(&self) -> &tokio::runtime::Runtime {
-	&self.runtime
+        &self.runtime
     }
 }
