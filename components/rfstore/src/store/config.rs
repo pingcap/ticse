@@ -148,8 +148,6 @@ pub struct Config {
     /// If it is 0, it means io tasks are handled in store threads.
     #[online_config(skip)]
     pub store_io_pool_size: usize,
-    #[online_config(skip)]
-    pub store_io_notify_capacity: usize,
 
     #[online_config(skip)]
     pub future_poll_size: usize,
@@ -303,9 +301,7 @@ pub struct Config {
     pub raft_min_election_timeout_ticks: usize,
     #[online_config(hidden)]
     pub raft_max_election_timeout_ticks: usize,
-    #[online_config(hidden)]
     pub raft_max_size_per_msg: ReadableSize,
-    #[online_config(hidden)]
     pub raft_max_inflight_msgs: usize,
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
@@ -350,6 +346,9 @@ pub struct Config {
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
+    // NOTE: `renew_leader_lease_advance_duration` is only used to determine the `max_lease` of
+    // `Lease`, so it's actually not support OnlineConfig.
+    #[online_config(skip)]
     pub renew_leader_lease_advance_duration: ReadableDuration,
 
     /// This setting can only ensure conf remove will not be proposed by the
@@ -366,6 +365,9 @@ pub struct Config {
     #[online_config(submodule)]
     #[serde(flatten, with = "prefix_store")]
     pub store_batch_system: BatchSystemConfig,
+
+    #[online_config(skip)]
+    pub store_io_notify_capacity: usize,
 
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
@@ -421,6 +423,7 @@ pub struct Config {
     /// Number of schema worker threads for schema-related background tasks.
     /// Used for DDL, schema changes, and metadata management in next-gen
     /// engine.
+    #[online_config(skip)]
     pub schema_worker_count: usize,
     /// Maximum CPU utilization threshold for auxiliary workers.
     /// Lower than main worker to ensure synchronization and avoid contention.
@@ -516,7 +519,6 @@ impl Default for Config {
             use_delete_range: false,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             store_io_pool_size: 0,
-            store_io_notify_capacity: 40960,
             future_poll_size: 1,
             apply_yield_duration: ReadableDuration::millis(500),
             apply_yield_write_size: ReadableSize::kb(32),
@@ -582,17 +584,17 @@ impl Default for Config {
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
+            store_io_notify_capacity: 40960,
             cmd_batch: true,
             region_max_size: ReadableSize(0),
             region_split_size: ReadableSize::mb(SPLIT_SIZE_MB),
             inspect_interval: ReadableDuration::millis(100),
             inspect_kvdb_interval: ReadableDuration::millis(100),
             inspect_network_interval: ReadableDuration::millis(0), // disabled by default
-            // The default value of `inspect_cpu_util_thd` is 0.5, which means
-            // when the cpu utilization is greater than 40%, the store might be
-            // regarded as a slow node if there exists delayed inspected messages.
-            // It's good enough for most cases to reduce the false positive rate.
-            inspect_cpu_util_thd: 0.5,
+            // Default `inspect_cpu_util_thd` is 0.6: when CPU utilization falls below
+            // `inspect_cpu_util_thd`, delayed inspected messages are treated as a slow-store
+            // signal. This keeps the false-positive rate low for typical workloads.
+            inspect_cpu_util_thd: 0.6,
             // Extra configs for Next-gen
             local_file_gc_tick_interval: ReadableDuration::minutes(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
@@ -781,11 +783,9 @@ impl Config {
             ));
         }
 
-        // Since the following configuration supports online update, in order to
-        // prevent mistakenly inputting too large values, the max limit is made
-        // according to the cpu quota * 10. Notice 10 is only an estimate, not an
-        // empirical value.
-        let limit = (SysQuota::cpu_cores_quota() * 10.0) as usize;
+        // As the nextgen apply thread does not involve IO anymore, we set the pool size
+        // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
+        let limit = get_max_apply_pool_size();
         if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
             return Err(box_err!(
                 "apply-pool-size should be greater than 0 and less than or equal to: {}",
@@ -921,8 +921,12 @@ impl Config {
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
-            self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
-            self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            if self.update_gc_safe_point_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
+            if self.maintenance_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 self.local_file_gc_tick_interval.0 = self.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
@@ -977,6 +981,12 @@ impl Config {
 
     // TODO
     pub fn write_into_metrics(&self) {}
+}
+
+// the maximum thread count of apply pool size is MAX(2, CPU_CORES/2).
+pub(crate) fn get_max_apply_pool_size() -> usize {
+    let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
+    std::cmp::max(cpu_quota / 2, 2)
 }
 
 #[cfg(test)]

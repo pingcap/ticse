@@ -71,12 +71,11 @@ use tikv_util::{
 use time::Timespec;
 use trace_event::types::TraceContext;
 
-use super::{Config, *};
+use super::{get_max_apply_pool_size, Config, *};
 use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        peer_worker::ApplyWorker,
         worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
     RaftRouter, RaftStoreRouter, Result,
@@ -109,6 +108,7 @@ pub struct RaftBatchSystem {
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
+    apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
 impl RaftBatchSystem {
@@ -126,6 +126,7 @@ impl RaftBatchSystem {
             store_fsm: Some(store_fsm),
             join_handles: vec![],
             io_sender: None,
+            apply_pool: None,
         }
     }
 
@@ -173,7 +174,7 @@ impl RaftBatchSystem {
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
-            let mut disk_check_runner = if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+            let disk_check_runner = if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
                 DiskCheckRunner::new_multi(vec![
                     rfdb_dir.unwrap().to_path_buf(),
                     rf_wal_dir.unwrap().to_path_buf(),
@@ -181,7 +182,6 @@ impl RaftBatchSystem {
             } else {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
-            disk_check_runner.bind_background_worker(background_worker.clone());
             let disk_check_scheduler =
                 background_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
@@ -190,8 +190,7 @@ impl RaftBatchSystem {
                 path_in_diff_mount_point(rfdb_dir_str, kvdb_dir_str)
                     && path_in_diff_mount_point(rf_wal_dir_str, kvdb_dir_str);
             if kvengine_independent_with_rfengine {
-                let mut disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
-                disk_check_runner.bind_background_worker(background_worker.clone());
+                let disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
                 let disk_check_scheduler =
                     background_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
@@ -291,6 +290,48 @@ impl RaftBatchSystem {
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
 
+        #[derive(Clone)]
+        struct ApplyPoolCtx {
+            engine: kvengine::Engine,
+            router: RaftRouter,
+            host: CoprocessorHost<kvengine::Engine>,
+        }
+
+        // impl Sync for ApplyPoolCtx because `CoprocessorHost` is not Sync.
+        // But it's safe here because we only access the `CoprocessorHost` for `Clone`.
+        unsafe impl Sync for ApplyPoolCtx {}
+
+        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
+        let max_apply_pool_size = get_max_apply_pool_size();
+        let props = tikv_util::thread_group::current_properties();
+        let apply_pool_ctx = ApplyPoolCtx {
+            engine: ctx.engines.kv.clone(),
+            router: ctx.router.clone(),
+            host: ctx.coprocessor_host.clone(),
+        };
+        let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
+            .name_prefix("apply")
+            .stack_size(10 << 20) // 10MiB)
+            .thread_count(1, apply_pool_size, max_apply_pool_size)
+            .after_start(move || {
+                tikv_util::thread_group::set_properties(props.clone());
+                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
+                APPLY_CTX_STATE.with_borrow_mut(|c| {
+                    // this is safe as `after_start` is ensured to be only called once.
+                    c.write(apply_ctx);
+                })
+            })
+            .before_stop(|| {
+                // SAFETY: this is safe as we always initialize it in `after_start`.
+                unsafe {
+                    APPLY_CTX_STATE.with_borrow_mut(|c| {
+                        c.assume_init_drop();
+                    });
+                }
+            })
+            .build_future_pool();
+        self.apply_pool = Some(apply_pool);
+
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.store.id,
             ctx.engines.raft.clone(),
@@ -298,6 +339,7 @@ impl RaftBatchSystem {
             ctx.trans.clone(),
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
+            ctx.cfg.value().store_io_notify_capacity,
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -310,14 +352,15 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
         let peer_receiver = self.peer_receiver.take().unwrap();
-        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
-        let (mut rw, mut apply_receivers) = RaftWorker::new(
+
+        let mut rw = RaftWorker::new(
             store_ctx,
             peer_receiver,
             ctx.router.clone(),
             io_sender,
             store_fsm,
             cpu_util_ref.clone(),
+            self.apply_pool.as_ref().unwrap().clone(),
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
@@ -329,28 +372,6 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
 
-        for (i, apply_receiver) in apply_receivers.drain(..).enumerate() {
-            let thread_name = if i < apply_pool_size {
-                format!("apply-{}", i)
-            } else {
-                format!("apply-follower-{}", i - apply_pool_size)
-            };
-            let props = tikv_util::thread_group::current_properties();
-            let mut aw = ApplyWorker::new(
-                ctx.engines.kv.clone(),
-                ctx.router.clone(),
-                apply_receiver,
-                Some(ctx.coprocessor_host.clone()),
-            );
-            let handle = std::thread::Builder::new()
-                .name(thread_name)
-                .spawn_wrapper(move || {
-                    tikv_util::thread_group::set_properties(props);
-                    aw.run();
-                })
-                .unwrap();
-            self.join_handles.push(handle);
-        }
         self.router.send_store(StoreMsg::Start {
             store: ctx.store.clone(),
         });
@@ -364,8 +385,12 @@ impl RaftBatchSystem {
     }
 
     pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
-        assert!(self.io_sender.is_some());
-        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.take().unwrap())
+        assert!(self.io_sender.is_some() && self.apply_pool.is_some());
+        RfstoreConfigManager::new(
+            self.conf.clone(),
+            self.io_sender.take().unwrap(),
+            self.apply_pool.as_ref().unwrap().clone(),
+        )
     }
 
     pub fn shutdown(&mut self) {
@@ -373,6 +398,7 @@ impl RaftBatchSystem {
             return;
         }
         self.router.send_store(StoreMsg::Stop);
+        self.apply_pool.as_ref().unwrap().shutdown();
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
@@ -1219,6 +1245,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_tick(&mut self) {
+        self.store.ticker.update_store_ticker(&self.ctx.cfg);
         let timer = TiInstant::now_coarse();
         self.store.ticker.tick_clock();
         let mut tag = None;
@@ -1389,11 +1416,13 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail::fail_point!("on_store_pd_heartbeat_tick");
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
     }
 
     fn on_update_gc_safe_point(&mut self) {
+        fail::fail_point!("on_update_gc_safe_point");
         if let Err(e) = self
             .ctx
             .global
@@ -1411,6 +1440,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_local_file_gc(&mut self) {
+        fail::fail_point!("on_local_file_gc");
         if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
             error!("local file gc failed";
                 "store_id" => self.store.id,

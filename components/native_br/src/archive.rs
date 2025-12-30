@@ -595,6 +595,7 @@ pub(crate) fn get_cluster_backup_files(
         true,
         None,
         false,
+        None,
     )?;
     let all_files = HashMap::from_iter(
         cluster
