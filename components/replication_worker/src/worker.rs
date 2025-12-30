@@ -81,7 +81,7 @@ use crate::{
         send_request_to_store, ArcTimeStamp, ResolvedTsStats, DISPATCH_CDC_TIMEOUT,
     },
     wal::{
-        StoreTargetAndLag, StoreWalProgresses, ToleratedError, UpdateWalResult, WalCache,
+        StoreTargetAndLag, StoreWalProgresses, UpdateStoreError, UpdateWalResult, WalCache,
         WalProgressFetcher, WalProgressTargets,
     },
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
@@ -388,10 +388,6 @@ impl ReplicationWorker {
     #[inline]
     fn merged_store_id(&self) -> u64 {
         self.ctx.config.merged_store_id
-    }
-
-    fn tolerate_store_err(&self) -> usize {
-        self.config.tolerate_store_err as usize
     }
 
     #[inline]
@@ -1327,15 +1323,18 @@ impl ReplicationWorker {
             self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
         debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
 
-        let is_finished = matches!(update_stores_res, UpdateWalResult::Finished { .. });
+        let drop_target = match &update_stores_res {
+            UpdateWalResult::Finished { errors, .. } if errors.is_empty() => true,
+            UpdateWalResult::Finished { errors, .. } => errors
+                .iter()
+                .any(|err| matches!(err.err, Error::StoreUnhealthy { .. })),
+            _ => false,
+        };
         let synced_target_ts = match update_stores_res {
-            UpdateWalResult::Finished { tolerated_errs, .. } if tolerated_errs.is_empty() => {
-                Some(target_ts)
-            }
-            UpdateWalResult::Finished { tolerated_errs, .. } => {
+            UpdateWalResult::Finished { errors, .. } if errors.is_empty() => Some(target_ts),
+            UpdateWalResult::Finished { errors, .. } => {
                 // Handle tolerated errors on finished for easy.
-                debug_assert!(tolerated_errs.len() <= self.tolerate_store_err());
-                for err in tolerated_errs {
+                for err in errors {
                     if let Some(target) = err.target {
                         warn!("maybe_update_merged_engine: update_stores finished with error, advance target: {:?}", target;
                             "err" => ?err.err, "store" => self.merged_store_id());
@@ -1362,7 +1361,7 @@ impl ReplicationWorker {
             .sync_merged(&mut self.apply_ctx, synced_target_ts)?;
         self.apply_ctx.flush_observer();
 
-        if is_finished {
+        if drop_target {
             let front = self.wal_progress_targets.pop_front();
             debug_assert!(front.is_some_and(|(ts, _)| ts == target_ts));
         }
@@ -1508,13 +1507,13 @@ impl ReplicationWorker {
         let wal_size_limit = self.update_stores_wal_size_limit / targets.len() as u64;
         let mut total_wal_size = 0;
         let mut finished = true;
-        let mut tolerated_errs = vec![];
+        let mut errors = vec![];
         let targets_and_lags = self.get_decreasing_stores_lag(targets);
         for (store_id, target_and_lag) in targets_and_lags {
             debug!("update_store_wal"; "store" => store_id, "lag" => ?target_and_lag);
             let target = target_and_lag.target;
             let Some(target) = target else {
-                tolerated_errs.push(ToleratedError {
+                errors.push(UpdateStoreError {
                     err: Error::StoreUnhealthy { store_id },
                     target: None,
                 });
@@ -1545,7 +1544,7 @@ impl ReplicationWorker {
                         .with_label_values(&[&store_id_str, "wal_integrity_error"])
                         .inc();
                     warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    tolerated_errs.push(ToleratedError {
+                    errors.push(UpdateStoreError {
                         err,
                         target: Some(target),
                     });
@@ -1555,7 +1554,7 @@ impl ReplicationWorker {
                         .with_label_values(&[&store_id_str, "error"])
                         .inc();
                     warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    tolerated_errs.push(ToleratedError { err, target: None });
+                    errors.push(UpdateStoreError { err, target: None });
                 }
             }
             REP_UPDATE_STORE_DURATION
@@ -1567,21 +1566,17 @@ impl ReplicationWorker {
                 break;
             }
         }
-        if tolerated_errs.len() <= self.tolerate_store_err() {
-            let res = if finished {
-                UpdateWalResult::Finished {
-                    wal_size: total_wal_size,
-                    tolerated_errs,
-                }
-            } else {
-                // When not finished, stores with wal_integrity_errors will be retried.
-                UpdateWalResult::NotFinished {
-                    wal_size: total_wal_size,
-                }
-            };
-            return Ok(res);
-        }
-        Err(tolerated_errs.pop().unwrap().err)
+        let res = if finished {
+            UpdateWalResult::Finished {
+                wal_size: total_wal_size,
+                errors,
+            }
+        } else {
+            UpdateWalResult::NotFinished {
+                wal_size: total_wal_size,
+            }
+        };
+        Ok(res)
     }
 
     fn get_decreasing_stores_lag(
@@ -1629,7 +1624,7 @@ impl ReplicationWorker {
             debug!("update_store_wal: store is up-to-date"; "store" => store_id);
             return Ok(UpdateWalResult::Finished {
                 wal_size: 0,
-                tolerated_errs: vec![],
+                errors: vec![],
             });
         }
 
@@ -1721,7 +1716,7 @@ impl ReplicationWorker {
         }
         Ok(UpdateWalResult::Finished {
             wal_size: total_wal_size,
-            tolerated_errs: vec![],
+            errors: vec![],
         })
     }
 
