@@ -2058,12 +2058,16 @@ fn test_deadline() {
     quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
 
     dag_test.max_handle_duration = Duration::from_millis(1);
-    let res = dag_test.execute(snapshot.clone(), quota_limiter.clone(), req.clone());
-    assert!(matches!(res, Err(CopError::DeadlineExceeded)));
+    match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req.clone()) {
+        Err(CopError::DeadlineExceeded) => info!("got expected deadline exceeded error"),
+        Ok(_) | Err(_) => panic!("expected to fail due to deadline exceeded"),
+    }
 
     dag_test.max_handle_duration = Duration::from_secs(1);
-    let res = dag_test.execute(snapshot, quota_limiter, req);
-    assert!(res.is_ok());
+    match dag_test.execute(snapshot, quota_limiter, req) {
+        Ok(_) => {}
+        Err(e) => panic!("unexpected error: {:?}", e),
+    }
 }
 
 #[rstest]
