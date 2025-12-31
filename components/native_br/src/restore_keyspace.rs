@@ -2771,7 +2771,7 @@ fn restore_snapshots(
         let limiter = limiter.clone();
         let semaphore = semaphore.clone();
         let task = async move {
-            let _permit = semaphore.acquire().await.unwrap();
+            let _permit = box_try!(semaphore.acquire().await);
             request_restore_snapshot(
                 pd_client,
                 client,
