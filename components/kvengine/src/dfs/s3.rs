@@ -16,7 +16,7 @@ use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{
     CopyObjectOptions, GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage,
-    PutObjectOptions,
+    PutObjectOptions, ReservableWriter,
 };
 use fail::fail_point;
 use farmhash::fingerprint64;
@@ -38,9 +38,9 @@ use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, ReservableWriter,
-    KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER,
-    KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
+    self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, KVENGINE_DFS_LATENCY,
+    KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER,
+    KVENGINE_DFS_THROUGHPUT,
 };
 
 const MAX_RETRY_COUNT: u32 = 9;
@@ -142,6 +142,7 @@ impl Deref for S3Fs {
 }
 
 pub struct S3FsCore {
+    storage: Arc<dyn ObjectStorage>,
     s3c: rusoto_core::Client,
     hostname: String,
     region: Region,
@@ -158,100 +159,6 @@ pub struct S3FsCore {
 }
 
 impl S3FsCore {
-    fn new_s3_client(
-        endpoint: String,
-        key_id: String,
-        secret_key: String,
-        region: String,
-        bucket: String,
-    ) -> (rusoto_core::Client, String, bool) {
-        let mut config = rusoto_core::HttpConfig::new();
-        config.read_buf_size(256 * 1024);
-        let endpoint = if endpoint.is_empty() {
-            format!("http://s3.{}.amazonaws.com", region.as_str())
-        } else {
-            endpoint
-        };
-        let use_tls = endpoint.starts_with("https");
-        let default_provider = aws::new_credentials_provider_rusoto_wrapper();
-        let static_provider =
-            rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
-        let mut http_connector = hyper::client::connect::HttpConnector::new();
-        http_connector.set_connect_timeout(Some(CONNECTION_TIMEOUT));
-        let s3c = if use_tls {
-            let https_connector = HttpsConnector::new_with_connector(http_connector);
-            let http_client = HttpClient::from_connector_with_config(https_connector, config);
-            if key_id.is_empty() {
-                if endpoint.contains(aliyun::DOMAIN_STRING) {
-                    let ali_provider = aliyun::new_credential_provider().unwrap();
-                    rusoto_core::Client::new_with(ali_provider, http_client)
-                } else {
-                    rusoto_core::Client::new_with(default_provider, http_client)
-                }
-            } else {
-                rusoto_core::Client::new_with(static_provider, http_client)
-            }
-        } else {
-            let http_client = HttpClient::from_connector_with_config(http_connector, config);
-            if key_id.is_empty() {
-                if endpoint.contains(aliyun::DOMAIN_STRING) {
-                    let ali_provider = aliyun::new_credential_provider().unwrap();
-                    rusoto_core::Client::new_with(ali_provider, http_client)
-                } else {
-                    rusoto_core::Client::new_with(default_provider, http_client)
-                }
-            } else {
-                rusoto_core::Client::new_with(static_provider, http_client)
-            }
-        };
-        let no_schema_endpoint = endpoint
-            .find("://")
-            .map(|p| &endpoint[p + 3..])
-            .unwrap_or(&endpoint);
-        // local deployed s3 service like minio does not support virtual host
-        // addressing, it always has a port defined at the end.
-        let virtual_host = !no_schema_endpoint.contains(':');
-        let hostname = if virtual_host {
-            format!("{}.{}", &bucket, no_schema_endpoint)
-        } else {
-            no_schema_endpoint.to_string()
-        };
-
-        (s3c, hostname, virtual_host)
-    }
-
-    #[inline]
-    fn new_with_runtime_and_s3_client(
-        runtime: Arc<tokio::runtime::Runtime>,
-        s3c: rusoto_core::Client,
-        hostname: String,
-        virtual_host: bool,
-        endpoint: String,
-        region: String,
-        bucket: String,
-        mut prefix: String,
-    ) -> Self {
-        if prefix.is_empty() {
-            prefix.push_str("default")
-        }
-        let use_http = !endpoint.starts_with("https://");
-        let region = Region::Custom {
-            name: region,
-            endpoint,
-        };
-        Self {
-            s3c,
-            hostname,
-            region,
-            bucket,
-            prefix,
-            runtime,
-            virtual_host,
-            use_http,
-            removed_files_to_ia: AtomicBool::new(false),
-        }
-    }
-
     pub fn new(
         endpoint: String,
         key_id: String,
@@ -306,117 +213,12 @@ impl S3FsCore {
         )
     }
 
-    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{:02x}/{:016x}.sst", idx, file_id)
-            }
-            FileType::Blob => {
-                format!("blob/{:02x}/{:016x}.blob", idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("txn/{:02x}/{:016x}.txn", idx, file_id)
-            }
-            FileType::Schema => {
-                format!("schema/{:02x}/{:016x}.schema", idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("col/{:02x}/{:016x}.col", idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("vec/{:02x}/{:016x}.vec", idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!("encryption/{:02x}/{:016x}.dict", idx, file_id)
-            }
-        }
-    }
-
-    pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
-            }
-            FileType::Blob => {
-                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
-            }
-            FileType::Schema => {
-                format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!(
-                    "{}/encryption/{:02x}/{:016x}.dict",
-                    self.prefix, idx, file_id
-                )
-            }
-        }
-    }
-
     pub fn get_prefix(&self) -> String {
         self.prefix.clone()
     }
 
     pub fn get_bucket(&self) -> String {
         self.bucket.clone()
-    }
-
-    pub fn is_on_aws(&self) -> bool {
-        self.hostname.contains(AWS_DOMAIN_STRING)
-    }
-
-    // parse the sst file's suffix with format {idx}/{file_id}.sst
-    pub fn parse_sst_file_suffix(&self, key: &str) -> String {
-        let end_idx = key.len();
-        let start_idx = end_idx - 4 - 16 - 1 - 2;
-        let suffix = &key[start_idx..end_idx];
-        suffix.to_string()
-    }
-
-    // Try to parse the sst file id from file key.
-    // Note: do NOT use in performance critical path as regex is used.
-    pub fn try_parse_all_file_id(&self, key: &str) -> Option<(u64, FileType)> {
-        self.try_parse_sst_file_id(key)
-            .or_else(|| self.try_parse_other_file_id(key))
-    }
-
-    // Expected file key format: "/{prefix}/{idx}/{file_id}.sst".
-    pub fn try_parse_sst_file_id(&self, key: &str) -> Option<(u64, FileType)> {
-        if !key.ends_with(".sst") {
-            return None;
-        }
-
-        lazy_static::lazy_static! {
-            static ref RE: Regex = Regex::new(r"/[0-9a-f]{2}/([0-9a-f]{16})\.sst$").unwrap();
-        }
-        let caps = RE.captures(key)?;
-        Some((u64::from_str_radix(&caps[1], 16).unwrap(), FileType::Sst))
-    }
-
-    // Expected file key format:
-    // "/{prefix}/{file_type}/{idx}/{file_id}.{file_type}".
-    pub fn try_parse_other_file_id(&self, key: &str) -> Option<(u64, FileType)> {
-        lazy_static::lazy_static! {
-            static ref RE: Regex = Regex::new(r"/(?<subdir>[a-z]+)/[0-9a-f]{2}/(?<fileid>[0-9a-f]{16})\.(?<filetype>[a-z]+)$").unwrap();
-        }
-        let caps = RE.captures(key)?;
-
-        if caps["filetype"] != caps["subdir"] {
-            return None;
-        }
-        let file_type = FileType::try_from(&caps["filetype"]).ok()?;
-        let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
-        Some((file_id, file_type))
     }
 
     fn is_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
@@ -478,66 +280,7 @@ impl S3FsCore {
         bool,           // has_more. Deprecated, use `next_start_after`
         Option<String>, // next_start_after
     )> {
-        let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
-        let start_after = format!("{}{}", prefix, start_after);
-        let mut retry_cnt = 0;
-        let start_time_with_retry = Instant::now_coarse();
-        loop {
-            let start_time = Instant::now_coarse();
-            let mut req = self.new_request("GET", "");
-            let mut params = Params::new();
-            params.put("list-type", "2");
-            params.put("start-after", &start_after);
-            params.put("prefix", &prefix);
-            if let Some(max_keys) = max_keys {
-                params.put("max-keys", &max_keys.to_string());
-            }
-            req.set_params(params);
-            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
-            if result.is_ok() {
-                let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
-                if body_res.is_ok() {
-                    let body = body_res.unwrap();
-                    let body_str = body.to_str().unwrap();
-                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
-                    let next_start_after = list.is_truncated.then(|| {
-                        list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
-                    });
-
-                    let duration = start_time.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY
-                        .list
-                        .unknown
-                        .observe(duration.as_secs_f64());
-                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .list
-                        .unknown
-                        .observe(duration_with_retry.as_secs_f64());
-                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
-
-                    return Ok((list.contents, list.is_truncated, next_start_after));
-                } else {
-                    result = Err(body_res.unwrap_err().into());
-                }
-            }
-            let err = result.unwrap_err();
-            if self.is_err_not_found(&err) {
-                return Ok((vec![], false, None));
-            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
-                KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
-                retry_cnt += 1;
-                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                continue;
-            }
-            error!(
-                "failed to list files start after {}, reach max retry count {}, err {:?}",
-                start_after, MAX_RETRY_COUNT, err,
-            );
-            return Err(err.into());
-        }
+        self.storage.list(start_after, prefix, max_keys).await
     }
 
     pub async fn list_folders(
@@ -545,214 +288,15 @@ impl S3FsCore {
         prefix: &str,
         delimiter: Option<&str>,
     ) -> crate::dfs::Result<Vec<String>> {
-        let prefix = format!("{}/{}", self.prefix.clone(), prefix);
-        let delimiter = delimiter.unwrap_or("/");
-        let mut retry_cnt = 0;
-        let start_time_with_retry = Instant::now_coarse();
-        loop {
-            let start_time = Instant::now_coarse();
-            let mut req = self.new_request("GET", "");
-            let mut params = Params::new();
-            params.put("list-type", "2");
-            params.put("start-after", &prefix);
-            params.put("prefix", &prefix);
-            params.put("delimiter", delimiter);
-            req.set_params(params);
-            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
-            if result.is_ok() {
-                let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
-                if body_res.is_ok() {
-                    let body = body_res.unwrap();
-                    let body_str = body.to_str().unwrap();
-                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
-                    let prefixes = list
-                        .common_prefixes
-                        .into_iter()
-                        .map(|p| p.prefix)
-                        .collect::<Vec<_>>();
-                    let duration = start_time.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY
-                        .list
-                        .unknown
-                        .observe(duration.as_secs_f64());
-                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .list
-                        .unknown
-                        .observe(duration_with_retry.as_secs_f64());
-                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
-                    return Ok(prefixes);
-                } else {
-                    result = Err(body_res.unwrap_err().into());
-                }
-            }
-            let err = result.unwrap_err();
-            if self.is_err_not_found(&err) {
-                return Ok(vec![]);
-            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
-                KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
-                retry_cnt += 1;
-                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                continue;
-            }
-            error!(
-                "failed to list folders prefix {}, reach max retry count {}, err {:?}",
-                prefix, MAX_RETRY_COUNT, err,
-            );
-            return Err(err.into());
-        }
+        self.storage.list_folders(prefix, delimiter).await
     }
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
-        let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(file_key);
-        let start_time_with_retry = Instant::now();
-        loop {
-            let start_time = Instant::now();
-            let req = self.new_tagging_request("GET", file_key);
-            let mut result = self
-                .dispatch(req, GetObjectTaggingError::from_response)
-                .await;
-            if result.is_ok() {
-                let mut resp = result.unwrap();
-                let body_res = self.read_body(&mut resp).await;
-                if body_res.is_ok() {
-                    let body = body_res.unwrap();
-                    let body_str = body.to_str().unwrap();
-                    let tagging: Tagging = quick_xml::de::from_str(body_str).unwrap();
-
-                    let duration = start_time.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY
-                        .get_tagging
-                        .get(MetricsFileType::from(file_type))
-                        .observe(duration.as_secs_f64());
-                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .get_tagging
-                        .get(MetricsFileType::from(file_type))
-                        .observe(duration_with_retry.as_secs_f64());
-                    KVENGINE_DFS_REQUEST_COUNTER
-                        .get_tagging
-                        .get(MetricsFileType::from(file_type))
-                        .inc();
-                    return Ok(tagging.has_deleted_tag());
-                } else {
-                    result = Err(body_res.unwrap_err().into());
-                }
-            }
-            let err = result.unwrap_err();
-            if let RusotoError::Service(_) = err {
-                return Err(dfs::Error::S3(format!(
-                    "Get file {} tagging fail {:?}",
-                    file_key, err
-                )));
-            }
-            if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
-                KVENGINE_DFS_RETRY_COUNTER
-                    .get_tagging
-                    .get(MetricsFileType::from(file_type))
-                    .inc();
-                retry_cnt += 1;
-                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                warn!(
-                    "Get file {} tagging fail {:?}, retry_cnt {}, retry after {}ms",
-                    file_key, err, retry_cnt, retry_sleep
-                );
-                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                continue;
-            }
-            return Err(dfs::Error::S3(format!(
-                "Get file {} tagging, reach max retry count {}, err {:?}",
-                file_key, MAX_RETRY_COUNT, err,
-            )));
-        }
+        self.storage.is_removed(file_key.to_string()).await
     }
 
     pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
-        let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
-        let start_time_with_retry = Instant::now();
-        loop {
-            let start_time = Instant::now();
-            let req = self.new_request("HEAD", &key);
-            let result = self.dispatch(req, HeadObjectError::from_response).await;
-            if result.is_ok() {
-                let duration = start_time.saturating_elapsed();
-                KVENGINE_DFS_LATENCY
-                    .head
-                    .get(MetricsFileType::from(file_type))
-                    .observe(duration.as_secs_f64());
-                let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                KVENGINE_DFS_LATENCY_WITH_RETRY
-                    .head
-                    .get(MetricsFileType::from(file_type))
-                    .observe(duration_with_retry.as_secs_f64());
-                KVENGINE_DFS_REQUEST_COUNTER
-                    .head
-                    .get(MetricsFileType::from(file_type))
-                    .inc();
-                return Ok(true);
-            }
-            let err = result.unwrap_err();
-            if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
-                warn!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Ok(false);
-            }
-            if self.is_err_not_found(&err) {
-                warn!("file {} not exist, err {}", &file_name, err.to_string());
-                return Ok(false);
-            }
-            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
-            {
-                KVENGINE_DFS_RETRY_COUNTER
-                    .head
-                    .get(MetricsFileType::from(file_type))
-                    .inc();
-                warn!("retry head file {}, error {:?}", &file_name, &err);
-                continue;
-            }
-            return Err(dfs::Error::S3(err.to_string()));
-        }
-    }
-
-    fn new_request(&self, method: &str, key: &str) -> SignedRequest {
-        let path = if self.virtual_host {
-            format!("/{}", key)
-        } else {
-            format!("/{}/{}", &self.bucket, key)
-        };
-        let mut req = SignedRequest::new(method, "s3", &self.region, &path);
-        if self.use_http {
-            req.scheme = Some("http".to_string());
-        }
-        req
-    }
-
-    fn new_tagging_request(&self, method: &str, key: &str) -> SignedRequest {
-        let mut req = self.new_request(method, key);
-        let mut params = Params::new();
-        params.put_key("tagging");
-        req.set_params(params);
-        req
-    }
-
-    async fn dispatch<E>(
-        &self,
-        mut req: SignedRequest,
-        from_response: fn(BufferedHttpResponse) -> RusotoError<E>,
-    ) -> Result<Response, RusotoError<E>> {
-        req.set_hostname(Some(self.hostname.clone()));
-        let mut resp = self
-            .s3c
-            .sign_and_dispatch_timeout(req, DISPATCH_TIMEOUT)
-            .await?;
-        if !resp.status.is_success() {
-            let buffered = resp.buffer().await.map_err(RusotoError::HttpDispatch)?;
-            return Err(from_response(buffered));
-        }
-        Ok(Response { resp })
+        self.storage.exist(key, file_name).await
     }
 
     async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
@@ -853,7 +397,8 @@ impl S3FsCore {
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
         let (writer, _) = self
-            .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
+            .storage
+            .get_object(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
             .await?;
         Ok(writer.into_inner().freeze())
     }
@@ -891,79 +436,9 @@ impl S3FsCore {
         W: ReservableWriter + Send + 'static,
         F: Fn() -> std::io::Result<W> + 'static,
     {
-        let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
-        let start_time_with_retry = Instant::now_coarse();
-        loop {
-            let start_time = Instant::now_coarse();
-            let mut req = self.new_request("GET", &key);
-            if !opts.is_full_range() {
-                req.add_header("Range", &format!("bytes={}", opts.range_string()));
-            }
-            let mut result = self.dispatch(req, GetObjectError::from_response).await;
-
-            if result.is_ok() {
-                let mut resp = result.unwrap();
-                let res = self.read_body_to_writer(&mut resp, &build_writer).await;
-                match res {
-                    Ok((writer, object_len)) => {
-                        info!(
-                            "read file {}, size {}, takes {:?}, retry {}",
-                            &file_name,
-                            object_len,
-                            start_time.saturating_elapsed(),
-                            retry_cnt
-                        );
-                        let duration = start_time.saturating_elapsed();
-                        KVENGINE_DFS_THROUGHPUT
-                            .s3
-                            .get
-                            .get(MetricsFileType::from(file_type))
-                            .inc_by(object_len);
-                        KVENGINE_DFS_LATENCY
-                            .get
-                            .get(MetricsFileType::from(file_type))
-                            .observe(duration.as_secs_f64());
-                        let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                        KVENGINE_DFS_LATENCY_WITH_RETRY
-                            .get
-                            .get(MetricsFileType::from(file_type))
-                            .observe(duration_with_retry.as_secs_f64());
-                        KVENGINE_DFS_REQUEST_COUNTER
-                            .get
-                            .get(MetricsFileType::from(file_type))
-                            .inc();
-                        return Ok((writer, object_len));
-                    }
-                    Err(err) => result = Err(err.into()),
-                }
-            }
-            let err = result.unwrap_err();
-            if let RusotoError::Service(GetObjectError::NoSuchKey(err_msg)) = &err {
-                error!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Err(dfs::Error::NoSuchKey(format!(
-                    "file {} not exist,",
-                    &file_name
-                )));
-            }
-            if self.is_err_not_found(&err) {
-                error!("file {} not exist, err {}", &file_name, err.to_string());
-                return Err(dfs::Error::NoSuchKey(format!(
-                    "file {} not exist,",
-                    &file_name
-                )));
-            }
-            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
-            {
-                KVENGINE_DFS_RETRY_COUNTER
-                    .get
-                    .get(MetricsFileType::from(file_type))
-                    .inc();
-                warn!("retry read file {}, error {:?}", &file_name, &err);
-                continue;
-            }
-            return Err(err.into());
-        }
+        self.storage
+            .get_object(key, file_name, opts, &build_writer)
+            .await
     }
 
     pub async fn put_object(
@@ -985,163 +460,21 @@ impl S3FsCore {
         storage_class: Option<&str>,
         checksum: Option<u32>, // checksum saved in big-endian order
     ) -> crate::dfs::Result<()> {
-        fail_point!(
-            "s3fs_put_wal_chunks_error",
-            key.contains("wal_chunks"),
-            |_| Err(Error::Other(
-                "s3fs_put_wal_chunks_error failpoint".to_string(),
-            ))
-        );
-
-        let mut retry_cnt = 0;
-        let start_time_with_retry = Instant::now();
-        let data_len = data.len();
-        let file_type = self.get_file_type_from_key(&key);
-        loop {
-            let start_time = Instant::now();
-            let mut req = self.new_request("PUT", &key);
-            req.add_header("Content-Length", &format!("{}", data.len()));
-            if let Some(tagging) = tagging {
-                req.add_header("x-amz-tagging", &tagging.to_url_encoded());
-            }
-            if let Some(storage_class) = storage_class.as_ref() {
-                if self.is_on_aws() {
-                    req.add_header("x-amz-storage-class", storage_class);
-                } else {
-                    debug!(
-                        "{} ignore storage_class {} which is not supported by {}",
-                        key, storage_class, self.hostname
-                    );
-                }
-            }
-            if let Some(checksum) = checksum {
-                if self.is_on_aws() {
-                    // `x-amz-checksum-crc32c` value is base64 encoded in big-endian order.
-                    let checksum = base64::encode(checksum.to_be_bytes());
-                    req.add_header("x-amz-checksum-crc32", &checksum);
-                } else {
-                    debug!(
-                        "{} ignore x-amz-checksum-crc32c which is not supported by {}",
-                        key, self.hostname
-                    );
-                }
-            }
-            let data = data.clone();
-            let stream = futures::stream::once(async move { Ok(data) });
-            req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            let result = self.dispatch(req, PutObjectError::from_response).await;
-            if result.is_ok() {
-                info!(
-                    "create file {}, size {}, takes {:?}, retry {}",
-                    &file_name,
-                    data_len,
-                    start_time.saturating_elapsed(),
-                    retry_cnt
-                );
-                KVENGINE_DFS_THROUGHPUT
-                    .s3
-                    .put
-                    .get(MetricsFileType::from(file_type))
-                    .inc_by(data_len as u64);
-                KVENGINE_DFS_LATENCY
-                    .put
-                    .get(MetricsFileType::from(file_type))
-                    .observe(start_time.saturating_elapsed().as_secs_f64());
-                KVENGINE_DFS_LATENCY_WITH_RETRY
-                    .put
-                    .get(MetricsFileType::from(file_type))
-                    .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
-                KVENGINE_DFS_REQUEST_COUNTER
-                    .put
-                    .get(MetricsFileType::from(file_type))
-                    .inc();
-
-                return Ok(());
-            }
-            let err = result.unwrap_err();
-            if self.is_err_retryable(&err) {
-                if retry_cnt < MAX_RETRY_COUNT {
-                    KVENGINE_DFS_RETRY_COUNTER
-                        .put
-                        .get(MetricsFileType::from(file_type))
-                        .inc();
-                    retry_cnt += 1;
-                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                    warn!("retry create file {}, error {:?}", &file_name, &err);
-                    continue;
-                } else {
-                    error!(
-                        "create file {}, takes {:?}, reach max retry count {}",
-                        &file_name,
-                        start_time_with_retry.saturating_elapsed(),
-                        MAX_RETRY_COUNT
-                    );
-                }
-            }
-            return Err(err.into());
-        }
+        self.storage.put_object(
+            key,
+            data,
+            file_name,
+            PutObjectOptions {
+                tagging: tagging.cloned(),
+                storage_class: storage_class.map(|s| s.to_string()),
+                checksum,
+            },
+        )
     }
 
     // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
     pub async fn delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
-        let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
-        let start_time_with_retry = Instant::now_coarse();
-        loop {
-            let start_time = Instant::now_coarse();
-            let req = self.new_request("DELETE", &key);
-            let result = self.dispatch(req, DeleteObjectError::from_response).await;
-            if result.is_ok() {
-                info!(
-                    "delete file {}, takes {:?}, retry {}",
-                    &file_name,
-                    start_time.saturating_elapsed(),
-                    retry_cnt
-                );
-
-                let duration = start_time.saturating_elapsed();
-                KVENGINE_DFS_LATENCY
-                    .delete
-                    .get(MetricsFileType::from(file_type))
-                    .observe(duration.as_secs_f64());
-                let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                KVENGINE_DFS_LATENCY_WITH_RETRY
-                    .delete
-                    .get(MetricsFileType::from(file_type))
-                    .observe(duration_with_retry.as_secs_f64());
-                KVENGINE_DFS_REQUEST_COUNTER
-                    .delete
-                    .get(MetricsFileType::from(file_type))
-                    .inc();
-                return Ok(());
-            }
-            let err = result.unwrap_err();
-            if self.is_err_retryable(&err) {
-                if retry_cnt < MAX_RETRY_COUNT {
-                    KVENGINE_DFS_RETRY_COUNTER
-                        .delete
-                        .get(MetricsFileType::from(file_type))
-                        .inc();
-                    retry_cnt += 1;
-                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                    warn!(
-                        "retry delete file {}, error {:?}, retry cnt {}, retry after {}ms",
-                        &file_name, &err, retry_cnt, retry_sleep
-                    );
-                    continue;
-                } else {
-                    error!(
-                        "delete file {}, takes {:?}, reach max retry count {}",
-                        &file_name,
-                        start_time.saturating_elapsed(),
-                        MAX_RETRY_COUNT
-                    );
-                }
-            }
-            return Err(err.into());
-        }
+        self.storage.delete_object(key, file_name).await
     }
 
     /// Copy object from `source_file_id` to `target_file_id`.
@@ -1162,90 +495,16 @@ impl S3FsCore {
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
         let full_source_key = format!("{}/{}", self.bucket, source_key);
-        self.raw_copy_object(
-            &full_source_key,
-            target_key,
-            target_tagging,
-            target_storage_class,
-        )
-        .await
-    }
-
-    /// Copy object from `source_key` to `target_key`.
-    ///
-    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
-    ///
-    /// So this can be used to copy objects across buckets. For now copying a
-    /// packed backup uses this.
-    pub async fn raw_copy_object(
-        &self,
-        source_key: &str,
-        target_key: &str,
-        target_tagging: Option<&Tagging>,
-        target_storage_class: Option<&str>,
-    ) -> Result<(), dfs::Error> {
-        let start_time_with_retry = Instant::now();
-        let file_type = self.get_file_type_from_key(target_key);
-        let mut retry_cnt = 0;
-        loop {
-            let start_time = Instant::now_coarse();
-            let mut req = self.new_request("PUT", target_key);
-            req.add_header("x-amz-copy-source", source_key);
-            req.add_header("x-amz-metadata-directive", "REPLACE");
-            if let Some(target_tagging) = target_tagging {
-                req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
-                req.add_header("x-amz-tagging-directive", "REPLACE");
-            }
-            if let Some(target_storage_class) = target_storage_class.as_ref() {
-                if self.is_on_aws() {
-                    req.add_header("x-amz-storage-class", target_storage_class);
-                } else {
-                    debug!(
-                        "{} ignore target_storage_class {} which is not supported by {}",
-                        target_key, target_storage_class, self.hostname
-                    );
-                }
-            }
-            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
-                if retry_cnt < MAX_RETRY_COUNT {
-                    KVENGINE_DFS_RETRY_COUNTER
-                        .copy
-                        .get(MetricsFileType::from(file_type))
-                        .inc();
-                    retry_cnt += 1;
-                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    warn!(
-                        "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
-                        target_key, retry_cnt, retry_sleep, err,
-                    );
-                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                    continue;
-                } else {
-                    let err_msg = format!(
-                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                        target_key, source_key, MAX_RETRY_COUNT, err,
-                    );
-                    error!("{}", err_msg);
-                    return Err(dfs::Error::S3(err_msg));
-                }
-            }
-
-            let duration = start_time.saturating_elapsed();
-            KVENGINE_DFS_LATENCY
-                .copy
-                .get(MetricsFileType::from(file_type))
-                .observe(duration.as_secs_f64());
-            let duration_with_retry = start_time_with_retry.saturating_elapsed();
-            KVENGINE_DFS_LATENCY_WITH_RETRY
-                .copy
-                .get(MetricsFileType::from(file_type))
-                .observe(duration_with_retry.as_secs_f64());
-            KVENGINE_DFS_REQUEST_COUNTER
-                .copy
-                .get(MetricsFileType::from(file_type))
-                .inc();
-            return Ok(());
-        }
+        self.storage
+            .copy_object(
+                &full_source_key,
+                target_key.to_string(),
+                CopyObjectOptions {
+                    tags: Some(target_tagging.cloned()),
+                    storage_class: Some(target_storage_class.map(|s| s.to_string())),
+                },
+            )
+            .await
     }
 
     pub async fn retain_file(&self, file_key: &str) -> Result<(), dfs::Error> {
@@ -1275,25 +534,6 @@ impl S3FsCore {
             STORAGE_CLASS_STANDARD_IA
         } else {
             STORAGE_CLASS_DEFAULT
-        }
-    }
-
-    // Add helper methods for getting file type and storage class
-    fn get_file_type_from_key(&self, key: &str) -> &'static str {
-        if key.ends_with(".sst") {
-            "sst"
-        } else if key.ends_with(".blob") {
-            "blob"
-        } else if key.ends_with(".txn") {
-            "txn"
-        } else if key.ends_with(".schema") {
-            "schema"
-        } else if key.ends_with(".col") {
-            "col"
-        } else if key.ends_with(".vec") {
-            "vec"
-        } else {
-            "unknown"
         }
     }
 }
@@ -1389,7 +629,7 @@ impl S3 {
         region: String,
         bucket: String,
         mut prefix: String,
-    ) -> Self {
+    ) -> S3 {
         if prefix.is_empty() {
             prefix.push_str("default")
         }
@@ -1398,7 +638,7 @@ impl S3 {
             name: region,
             endpoint,
         };
-        Self {
+        S3 {
             s3c,
             hostname,
             region,
@@ -1417,7 +657,7 @@ impl S3 {
         region: String,
         bucket: String,
         prefix: String,
-    ) -> Self {
+    ) -> S3 {
         let (rusoto_s3, hostname, virtual_host) = Self::new_s3_client(
             endpoint.clone(),
             key_id,
@@ -1425,7 +665,7 @@ impl S3 {
             region.clone(),
             bucket.clone(),
         );
-        Self::new_with_s3_client(
+        S3::new_with_s3_client(
             rusoto_s3,
             hostname,
             virtual_host,
@@ -1446,6 +686,14 @@ impl S3 {
         if self.use_http {
             req.scheme = Some("http".to_string());
         }
+        req
+    }
+
+    fn new_tagging_request(&self, method: &str, key: &str) -> SignedRequest {
+        let mut req = self.new_request(method, key);
+        let mut params = Params::new();
+        params.put_key("tagging");
+        req.set_params(params);
         req
     }
 
@@ -1544,16 +792,353 @@ impl ObjectStorage for S3 {
         &self.bucket
     }
 
-    async fn get_object(
-        &self,
-        key: String,
-        file_name: String,
-        opts: GetObjectOptions,
-    ) -> Result<Bytes, String> {
-        let (writer, _) = self
-            .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
-            .await?;
-        Ok(writer.into_inner().freeze())
+    // async fn get_object<W, F>(
+    //     &self,
+    //     key: String,
+    //     file_name: String,
+    //     opts: GetObjectOptions,
+    //     build_writer: F,
+    // ) -> Result<(W, u64), String>
+    // where
+    //     W: ReservableWriter + Send + 'static,
+    //     F: Fn() -> std::io::Result<W> + 'static,
+    // {
+    //     let mut retry_cnt = 0;
+    //     let file_type = self.get_file_type_from_key(&key);
+    //     let start_time_with_retry = Instant::now_coarse();
+    //     loop {
+    //         let start_time = Instant::now_coarse();
+    //         let mut req = self.new_request("GET", &key);
+    //         if !opts.is_full_range() {
+    //             req.add_header("Range", &format!("bytes={}", opts.range_string()));
+    //         }
+    //         let mut result = self.dispatch(req, GetObjectError::from_response).await;
+
+    //         if result.is_ok() {
+    //             let mut resp = result.unwrap();
+    //             let res = self.read_body_to_writer(&mut resp, &build_writer).await;
+    //             match res {
+    //                 Ok((writer, object_len)) => {
+    //                     info!(
+    //                         "read file {}, size {}, takes {:?}, retry {}",
+    //                         &file_name,
+    //                         object_len,
+    //                         start_time.saturating_elapsed(),
+    //                         retry_cnt
+    //                     );
+    //                     let duration = start_time.saturating_elapsed();
+    //                     KVENGINE_DFS_THROUGHPUT
+    //                         .s3
+    //                         .get
+    //                         .get(MetricsFileType::from(file_type))
+    //                         .inc_by(object_len);
+    //                     KVENGINE_DFS_LATENCY
+    //                         .get
+    //                         .get(MetricsFileType::from(file_type))
+    //                         .observe(duration.as_secs_f64());
+    //                     let duration_with_retry = start_time_with_retry.saturating_elapsed();
+    //                     KVENGINE_DFS_LATENCY_WITH_RETRY
+    //                         .get
+    //                         .get(MetricsFileType::from(file_type))
+    //                         .observe(duration_with_retry.as_secs_f64());
+    //                     KVENGINE_DFS_REQUEST_COUNTER
+    //                         .get
+    //                         .get(MetricsFileType::from(file_type))
+    //                         .inc();
+    //                     return Ok((writer, object_len));
+    //                 }
+    //                 Err(err) => result = Err(err.into()),
+    //             }
+    //         }
+    //         let err = result.unwrap_err();
+    //         if let RusotoError::Service(GetObjectError::NoSuchKey(err_msg)) = &err {
+    //             error!("file {} not exist, err msg {}", &file_name, err_msg);
+    //             return Err(dfs::Error::NoSuchKey(format!(
+    //                 "file {} not exist,",
+    //                 &file_name
+    //             )));
+    //         }
+    //         if self.is_err_not_found(&err) {
+    //             error!("file {} not exist, err {}", &file_name, err.to_string());
+    //             return Err(dfs::Error::NoSuchKey(format!(
+    //                 "file {} not exist,",
+    //                 &file_name
+    //             )));
+    //         }
+    //         if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
+    //         {
+    //             KVENGINE_DFS_RETRY_COUNTER
+    //                 .get
+    //                 .get(MetricsFileType::from(file_type))
+    //                 .inc();
+    //             warn!("retry read file {}, error {:?}", &file_name, &err);
+    //             continue;
+    //         }
+    //         return Err(err.into());
+    //     }
+    // }
+
+    /// list gets a list of file ids(full path) greater than `start_after`, with
+    /// optional prefix `prefix`.
+    ///
+    /// The result contains:
+    ///     A vector of file content with `key` & `last_modified` timestamp.
+    ///     A boolean `has_more` indicate if there is more.
+    ///     An optional `next_start_after` for next loop if `has_more` is true.
+    ///
+    /// Note:
+    ///     `prefix` should NOT be contained in `start_after`.
+    ///     The file ids in result are in full path, including `S3Fs.prefix` and
+    /// `prefix`.
+    ///
+    /// Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+    async fn list(
+	&self,
+	start_after: &str,
+	prefix: Option<&str>,
+	max_keys: Option<u32>,
+    ) -> Result<(
+	Vec<ListObjectContent>,
+	bool,			// has_more, Deprecated, use `next_start_after`
+	Option<String>,		// next_start_after
+    )> {
+	let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
+        let start_after = format!("{}{}", prefix, start_after);
+        let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now_coarse();
+        loop {
+            let start_time = Instant::now_coarse();
+            let mut req = self.new_request("GET", "");
+            let mut params = Params::new();
+            params.put("list-type", "2");
+            params.put("start-after", &start_after);
+            params.put("prefix", &prefix);
+            if let Some(max_keys) = max_keys {
+                params.put("max-keys", &max_keys.to_string());
+            }
+            req.set_params(params);
+            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
+            if result.is_ok() {
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
+                if body_res.is_ok() {
+                    let body = body_res.unwrap();
+                    let body_str = body.to_str().unwrap();
+                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
+                    let next_start_after = list.is_truncated.then(|| {
+                        list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
+                    });
+
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .list
+                        .unknown
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .list
+                        .unknown
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
+
+                    return Ok((list.contents, list.is_truncated, next_start_after));
+                } else {
+                    result = Err(body_res.unwrap_err().into());
+                }
+            }
+            let err = result.unwrap_err();
+            if self.is_err_not_found(&err) {
+                return Ok((vec![], false, None));
+            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+                KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
+                retry_cnt += 1;
+                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                continue;
+            }
+            error!(
+                "failed to list files start after {}, reach max retry count {}, err {:?}",
+                start_after, MAX_RETRY_COUNT, err,
+            );
+            return Err(err.into());
+        }
+    }
+
+    async fn list_folders(
+	&self,
+	prefix: &str,
+	delimiter: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+	let prefix = format!("{}/{}", self.prefix.clone(), prefix);
+        let delimiter = delimiter.unwrap_or("/");
+        let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now_coarse();
+        loop {
+            let start_time = Instant::now_coarse();
+            let mut req = self.new_request("GET", "");
+            let mut params = Params::new();
+            params.put("list-type", "2");
+            params.put("start-after", &prefix);
+            params.put("prefix", &prefix);
+            params.put("delimiter", delimiter);
+            req.set_params(params);
+            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
+            if result.is_ok() {
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
+                if body_res.is_ok() {
+                    let body = body_res.unwrap();
+                    let body_str = body.to_str().unwrap();
+                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
+                    let prefixes = list
+                        .common_prefixes
+                        .into_iter()
+                        .map(|p| p.prefix)
+                        .collect::<Vec<_>>();
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .list
+                        .unknown
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .list
+                        .unknown
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
+                    return Ok(prefixes);
+                } else {
+                    result = Err(body_res.unwrap_err().into());
+                }
+            }
+            let err = result.unwrap_err();
+            if self.is_err_not_found(&err) {
+                return Ok(vec![]);
+            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+                KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
+                retry_cnt += 1;
+                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                continue;
+            }
+            error!(
+                "failed to list folders prefix {}, reach max retry count {}, err {:?}",
+                prefix, MAX_RETRY_COUNT, err,
+            );
+            return Err(err.into());
+        }
+    }
+
+    async fn is_removed(&self, file_key: &str) -> Result<bool, String> {
+	let mut retry_cnt = 0;
+        let file_type = get_file_type_from_key(file_key);
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let req = self.new_tagging_request("GET", file_key);
+            let mut result = self
+                .dispatch(req, GetObjectTaggingError::from_response)
+                .await;
+            if result.is_ok() {
+                let mut resp = result.unwrap();
+                let body_res = self.read_body(&mut resp).await;
+                if body_res.is_ok() {
+                    let body = body_res.unwrap();
+                    let body_str = body.to_str().unwrap();
+                    let tagging: Tagging = quick_xml::de::from_str(body_str).unwrap();
+
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .get_tagging
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .get_tagging
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .get_tagging
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    return Ok(tagging.has_deleted_tag());
+                } else {
+                    result = Err(body_res.unwrap_err().into());
+                }
+            }
+            let err = result.unwrap_err();
+            if let RusotoError::Service(_) = err {
+                return Err(dfs::Error::S3(format!(
+                    "Get file {} tagging fail {:?}",
+                    file_key, err
+                )));
+            }
+            if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+                KVENGINE_DFS_RETRY_COUNTER
+                    .get_tagging
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
+                retry_cnt += 1;
+                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                warn!(
+                    "Get file {} tagging fail {:?}, retry_cnt {}, retry after {}ms",
+                    file_key, err, retry_cnt, retry_sleep
+                );
+                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                continue;
+            }
+            return Err(dfs::Error::S3(format!(
+                "Get file {} tagging, reach max retry count {}, err {:?}",
+                file_key, MAX_RETRY_COUNT, err,
+            )));
+        }
+    }
+
+    async fn exist(&self, key: String, file_name: String) -> Result<bool, String> {
+        let mut retry_cnt = 0;
+        let file_type = get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let req = self.new_request("HEAD", &key);
+            let result = self.dispatch(req, HeadObjectError::from_response).await;
+            if result.is_ok() {
+                let duration = start_time.saturating_elapsed();
+                KVENGINE_DFS_LATENCY
+                    .head
+                    .get(MetricsFileType::from(file_type))
+                    .observe(duration.as_secs_f64());
+                let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                KVENGINE_DFS_LATENCY_WITH_RETRY
+                    .head
+                    .get(MetricsFileType::from(file_type))
+                    .observe(duration_with_retry.as_secs_f64());
+                KVENGINE_DFS_REQUEST_COUNTER
+                    .head
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
+                return Ok(true);
+            }
+            let err = result.unwrap_err();
+            if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
+                warn!("file {} not exist, err msg {}", &file_name, err_msg);
+                return Ok(false);
+            }
+            if self.is_err_not_found(&err) {
+                warn!("file {} not exist, err {}", &file_name, err.to_string());
+                return Ok(false);
+            }
+            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
+            {
+                KVENGINE_DFS_RETRY_COUNTER
+                    .head
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
+                warn!("retry head file {}, error {:?}", &file_name, &err);
+                continue;
+            }
+            return Err(dfs::Error::S3(err.to_string()));
+        }
     }
 
     async fn put_object(
@@ -1658,17 +1243,140 @@ impl ObjectStorage for S3 {
         }
     }
 
-    async fn delete_object(&self, key: String) -> Result<(), String> {
-        unimplemented!()
+    async fn delete_object(&self, key: String, file_name: String) -> Result<(), String> {
+        let mut retry_cnt = 0;
+        let file_type = get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now_coarse();
+        loop {
+            let start_time = Instant::now_coarse();
+            let req = self.new_request("DELETE", &key);
+            let result = self.dispatch(req, DeleteObjectError::from_response).await;
+            if result.is_ok() {
+                info!(
+                    "delete file {}, takes {:?}, retry {}",
+                    &file_name,
+                    start_time.saturating_elapsed(),
+                    retry_cnt
+                );
+
+                let duration = start_time.saturating_elapsed();
+                KVENGINE_DFS_LATENCY
+                    .delete
+                    .get(MetricsFileType::from(file_type))
+                    .observe(duration.as_secs_f64());
+                let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                KVENGINE_DFS_LATENCY_WITH_RETRY
+                    .delete
+                    .get(MetricsFileType::from(file_type))
+                    .observe(duration_with_retry.as_secs_f64());
+                KVENGINE_DFS_REQUEST_COUNTER
+                    .delete
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
+                return Ok(());
+            }
+            let err = result.unwrap_err();
+            if self.is_err_retryable(&err) {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .delete
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    warn!(
+                        "retry delete file {}, error {:?}, retry cnt {}, retry after {}ms",
+                        &file_name, &err, retry_cnt, retry_sleep
+                    );
+                    continue;
+                } else {
+                    error!(
+                        "delete file {}, takes {:?}, reach max retry count {}",
+                        &file_name,
+                        start_time.saturating_elapsed(),
+                        MAX_RETRY_COUNT
+                    );
+                }
+            }
+            return Err(err.into());
+        }
     }
 
+    /// Copy object from `source_key` to `target_key`.
+    ///
+    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
+    ///
+    /// So this can be used to copy objects across buckets. For now copying a
+    /// packed backup uses this.
     async fn copy_object(
         &self,
-        src_key: String,
-        dest_key: String,
+        source_key: String,
+        target_key: String,
         opts: CopyObjectOptions,
     ) -> Result<(), String> {
-        unimplemented!()
+        let start_time_with_retry = Instant::now();
+        let file_type = get_file_type_from_key(&target_key);
+        let mut retry_cnt = 0;
+        loop {
+            let start_time = Instant::now_coarse();
+            let mut req = self.new_request("PUT", &target_key);
+            req.add_header("x-amz-copy-source", &source_key);
+            req.add_header("x-amz-metadata-directive", "REPLACE");
+            if let Some(tags) = opts.tags {
+                req.add_header("x-amz-tagging", &tags.to_url_encoded());
+                req.add_header("x-amz-tagging-directive", "REPLACE");
+            }
+            if let Some(storage_class) = opts.storage_class.as_ref() {
+                if self.is_on_aws() {
+                    req.add_header("x-amz-storage-class", storage_class);
+                } else {
+                    debug!(
+                        "{} ignore target_storage_class {} which is not supported by {}",
+                        target_key, storage_class, self.hostname
+                    );
+                }
+            }
+            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .copy
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    warn!(
+                        "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
+                        target_key, retry_cnt, retry_sleep, err,
+                    );
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    continue;
+                } else {
+                    let err_msg = format!(
+                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
+                        target_key, source_key, MAX_RETRY_COUNT, err,
+                    );
+                    error!("{}", err_msg);
+                    return Err(dfs::Error::S3(err_msg));
+                }
+            }
+
+            let duration = start_time.saturating_elapsed();
+            KVENGINE_DFS_LATENCY
+                .copy
+                .get(MetricsFileType::from(file_type))
+                .observe(duration.as_secs_f64());
+            let duration_with_retry = start_time_with_retry.saturating_elapsed();
+            KVENGINE_DFS_LATENCY_WITH_RETRY
+                .copy
+                .get(MetricsFileType::from(file_type))
+                .observe(duration_with_retry.as_secs_f64());
+            KVENGINE_DFS_REQUEST_COUNTER
+                .copy
+                .get(MetricsFileType::from(file_type))
+                .inc();
+            return Ok(());
+        }
     }
 
     async fn list_objects(
@@ -1737,6 +1445,90 @@ impl ObjectStorage for S3 {
             );
             return Err(err.into());
         }
+    }
+}
+
+struct AzBlob {}
+
+#[async_trait]
+impl ObjectStorage for AzBlob {
+    fn get_bucket(&self) -> &str {
+        unimplemented!()
+    }
+
+    fn get_prefix(&self) -> &str {
+        unimplemented!()
+    }
+
+    // async fn get_object<W, F>(
+    //     &self,
+    //     key: String,
+    //     file_name: String,
+    //     opts: GetObjectOptions,
+    //     build_writer: F,
+    // ) -> Result<(W, u64), String>
+    // where
+    //     W: ReservableWriter + Send + 'static,
+    //     F: Fn() -> std::io::Result<W> + 'static,
+    // {
+    //     unimplemented!()
+    // }
+
+    async fn list(
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> Result<(Vec<ListObjectContent>, bool, Option<String>), String> {
+        unimplemented!()
+    }
+
+    async fn list_folders(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        unimplemented!()
+    }
+
+    async fn list_objects(
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> Result<(Vec<ListObjectContent>, Option<String>), String> {
+        unimplemented!()
+    }
+
+    async fn is_removed(&self, file_key: &str) -> Result<bool, String> {
+        unimplemented!()
+    }
+
+    async fn exist(&self, key: String, file_name: String) -> Result<bool, String> {
+        unimplemented!()
+    }
+
+    async fn put_object(
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+        opts: PutObjectOptions,
+    ) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn delete_object(&self, key: String, file_name: String) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn copy_object(
+        &self,
+        source_key: String,
+        target_key: String,
+        opts: CopyObjectOptions,
+    ) -> Result<(), String> {
+        unimplemented!()
     }
 }
 
@@ -1831,7 +1623,7 @@ impl Dfs for S3Fs {
         let key = self.file_key(file_id, opts.file_type);
         let name = format!("{}.{}", file_id, opts.file_type.suffix());
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now();
         loop {
             let start_time = Instant::now();
@@ -2100,7 +1892,7 @@ pub fn parse_sst_file_suffix(key: &str) -> String {
 // Try to parse the sst file id from file key.
 // Note: do NOT use in performance critical path as regex is used.
 pub fn try_parse_all_file_id(key: &str) -> Option<(u64, FileType)> {
-    self.try_parse_sst_file_id(key)
+    try_parse_sst_file_id(key)
         .or_else(|| try_parse_other_file_id(key))
 }
 

@@ -38,8 +38,8 @@ impl Default for Config {
             s3_secret_key: "".to_string(),
             s3_bucket: "".to_string(),
             s3_region: "".to_string(),
-	    azblob_storage_account: "".to_string(),
-	    azblob_container: "".to_string(),
+            azblob_storage_account: "".to_string(),
+            azblob_container: "".to_string(),
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
@@ -73,8 +73,11 @@ impl Config {
         Self::env_or_default("DFS_S3_KEY_ID", &mut self.s3_key_id);
         Self::env_or_default("DFS_S3_SECRET_KEY", &mut self.s3_secret_key);
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
-        Self::env_or_default("DFS_AZBLOB_STRORAGE_ACCOUNT", &mut self.azblob_storage_account);
-	Self::env_or_default("DFS_AZBLOB_CONTAINER", &mut self.azblob_container);
+        Self::env_or_default(
+            "DFS_AZBLOB_STRORAGE_ACCOUNT",
+            &mut self.azblob_storage_account,
+        );
+        Self::env_or_default("DFS_AZBLOB_CONTAINER", &mut self.azblob_container);
         Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);
         Self::env_or_default(
             "DFS_ZSTD_COMPRESSION_LEVEL",

@@ -1,9 +1,6 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    result::Result as StdResult,
-    sync::Arc,
-};
+use std::{result::Result as StdResult, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -58,6 +55,30 @@ impl FileSystemInspector for EngineFileSystemInspector {
             Ok(len)
         }
     }
+}
+
+pub trait ReservableWriter: std::io::Write {
+    fn reserve_capacity(&mut self, additional: u64);
+}
+
+impl ReservableWriter for Vec<u8> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for bytes::buf::Writer<bytes::BytesMut> {
+    fn reserve_capacity(&mut self, additional: u64) {
+        self.get_mut().reserve(additional as usize);
+    }
+}
+
+impl ReservableWriter for std::fs::File {
+    fn reserve_capacity(&mut self, _additional: u64) {}
+}
+
+impl<W: std::io::Write> ReservableWriter for std::io::BufWriter<W> {
+    fn reserve_capacity(&mut self, _additional: u64) {}
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -193,6 +214,19 @@ pub trait ObjectStorage: Sync + Send {
 
     fn get_bucket(&self) -> &str;
 
+    async fn list(
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> StdResult<(Vec<ListObjectContent>, bool, Option<String>), String>;
+
+    async fn list_folders(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+    ) -> StdResult<Vec<String>, String>;
+
     async fn list_objects(
         &self,
         start_after: &str, // The key to start after when listing objects (exclusive).
@@ -200,7 +234,7 @@ pub trait ObjectStorage: Sync + Send {
         max_keys: Option<u32>,
     ) -> StdResult<(Vec<ListObjectContent>, Option<String>), String>;
 
-    async fn delete_object(&self, key: String) -> StdResult<(), String>;
+    async fn delete_object(&self, key: String, file_name: String) -> StdResult<(), String>;
 
     async fn copy_object(
         &self,
@@ -217,15 +251,21 @@ pub trait ObjectStorage: Sync + Send {
         opts: PutObjectOptions,
     ) -> StdResult<(), String>;
 
-    async fn get_object(
-        &self,
-        key: String,
-        file_name: String,
-        opts: GetObjectOptions,
-        cache: Option<&ObjectCacheWithHook>,
-    ) -> StdResult<Bytes, String>;
+    // async fn get_object<W, F>(
+    //     &self,
+    //     key: String,
+    //     file_name: String,
+    //     opts: GetObjectOptions,
+    //     build_writer: F,
+    // ) -> StdResult<(W, u64), String>
+    //  where
+    //     W: ReservableWriter + Send + 'static,
+    //     F: Fn() -> std::io::Result<W> + 'static,
+    // ;
 
-    // fn get_object_to_writer(&self) -> StdResult<(), String>;
+    async fn is_removed(&self, key: String, file_name: String) -> StdResult<bool, String>;
+
+    async fn exist(&self, key: String, file_name: String) -> StdResult<bool, String>;
 }
 
 /// The hook will be invoked when the object insert to object cache.
