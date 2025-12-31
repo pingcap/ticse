@@ -168,10 +168,16 @@ async fn test_int_pk() -> Result<()> {
         (2, 3, 98, 1u8),
     ];
     for (doc_id, pk, version, deleted) in expected_lp1 {
-        let (pk_bytes, ver, del) = lp1.async_at(doc_id).await?;
+        let got = lp1.async_at(doc_id, u64::MAX).await?;
+        if deleted != 0 {
+            assert!(got.is_none());
+            continue;
+        }
+
+        let (pk_bytes, ver, del) = got.unwrap();
         assert_eq!(IntPk::decode(pk_bytes.as_ref())?, pk);
         assert_eq!(ver, version);
-        assert_eq!(del, deleted);
+        assert_eq!(del, 0u8);
     }
 
     let lp2 = packed_file.cached_get_lp(b"lp2").await?.unwrap();
@@ -226,10 +232,16 @@ async fn test_common_pk() -> Result<()> {
         (2, b"pk_c".as_slice(), 198, 1u8),
     ];
     for (doc_id, pk, version, deleted) in expected_common {
-        let (pk_bytes, ver, del) = lp.async_at(doc_id).await?;
+        let got = lp.async_at(doc_id, u64::MAX).await?;
+        if deleted != 0 {
+            assert!(got.is_none());
+            continue;
+        }
+
+        let (pk_bytes, ver, del) = got.unwrap();
         assert_eq!(pk_bytes.as_ref(), pk);
         assert_eq!(ver, version);
-        assert_eq!(del, deleted);
+        assert_eq!(del, 0u8);
     }
     assert_eq!(packed_file.n_data_blocks()?, 1);
     Ok(())
