@@ -193,15 +193,6 @@ pub trait ObjectStorage: Sync + Send {
 
     fn get_bucket(&self) -> &str;
 
-    async fn put_objects(&self, objects: Vec<(String, Bytes)>) -> StdResult<(), String>;
-
-    /// Note: The order of returned objects may not be the same as `keys`.
-    async fn get_objects(
-        &self,
-        keys: Vec<(String, GetObjectOptions)>,
-        cache: Option<&ObjectCacheWithHook>,
-    ) -> StdResult<Vec<(String, Bytes)>, String>;
-
     async fn list_objects(
         &self,
         start_after: &str, // The key to start after when listing objects (exclusive).

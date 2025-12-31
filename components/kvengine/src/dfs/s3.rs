@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{
-    GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage, PutObjectOptions,
+    CopyObjectOptions, GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage,
+    PutObjectOptions,
 };
 use fail::fail_point;
 use farmhash::fingerprint64;
@@ -801,6 +802,50 @@ impl S3FsCore {
         Ok((writer, read_len))
     }
 
+    /// Note: The order of returned objects may not be the same as `keys`.
+    pub async fn get_objects(
+        &self,
+        keys: Vec<(String, GetObjectOptions)>,
+        cache: Option<&ObjectCacheWithHook>,
+    ) -> Result<Vec<(String, Bytes)>, String> {
+        let get_object =
+            |key: String, opts: GetObjectOptions, cache: Option<&ObjectCacheWithHook>| {
+                let full_key = format!("{}/{}", self.prefix, key);
+                let fs = self.clone();
+                let cache = cache.cloned();
+                async move {
+                    match fs
+                        .get_object_with_cache(full_key, key.clone(), opts, cache.as_ref())
+                        .await
+                    {
+                        Ok(data) => Ok((key, data)),
+                        Err(err) => Err(format!("get {} failed {:?}", &key, err)),
+                    }
+                }
+            };
+
+        let runtime = self.get_runtime();
+        if keys.len() == 1 {
+            let mut keys = keys;
+            let (key, opts) = keys.pop().unwrap();
+            let res = runtime.block_on(get_object(key, opts, cache))?;
+            return Ok(vec![res]);
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (key, opts) in keys {
+            join_set.spawn_on(get_object(key, opts, cache), runtime.handle());
+        }
+
+        runtime.block_on(async move {
+            let mut objects: Vec<(String, Bytes)> = vec![];
+            while let Some(res) = join_set.join_next().await {
+                objects.push(res.expect("task panic")?);
+            }
+            Ok(objects)
+        })
+    }
+
     pub async fn get_object(
         &self,
         key: String,
@@ -1255,9 +1300,238 @@ impl S3FsCore {
 
 struct S3 {
     s3c: rusoto_core::Client,
+    hostname: String,
     region: Region,
     bucket: String,
     prefix: String,
+    virtual_host: bool,
+    // `rusoto` uses https by default, but cse uses http as default protocol.
+    // this marker indicates the original endpoint has no protocol hence http should be used.
+    use_http: bool,
+    // Whether to move removed files to STANDARD_IA storage class.
+    // If false, removed files will keep their current storage class.
+    removed_files_to_ia: AtomicBool,
+}
+
+impl S3 {
+    pub fn is_on_aws(&self) -> bool {
+        self.hostname.contains(AWS_DOMAIN_STRING)
+    }
+
+    fn new_s3_client(
+        endpoint: String,
+        key_id: String,
+        secret_key: String,
+        region: String,
+        bucket: String,
+    ) -> (rusoto_core::Client, String, bool) {
+        let mut config = rusoto_core::HttpConfig::new();
+        config.read_buf_size(256 * 1024);
+        let endpoint = if endpoint.is_empty() {
+            format!("http://s3.{}.amazonaws.com", region.as_str())
+        } else {
+            endpoint
+        };
+        let use_tls = endpoint.starts_with("https");
+        let default_provider = aws::new_credentials_provider_rusoto_wrapper();
+        let static_provider =
+            rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
+        let mut http_connector = hyper::client::connect::HttpConnector::new();
+        http_connector.set_connect_timeout(Some(CONNECTION_TIMEOUT));
+        let s3c = if use_tls {
+            let https_connector = HttpsConnector::new_with_connector(http_connector);
+            let http_client = HttpClient::from_connector_with_config(https_connector, config);
+            if key_id.is_empty() {
+                if endpoint.contains(aliyun::DOMAIN_STRING) {
+                    let ali_provider = aliyun::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(ali_provider, http_client)
+                } else {
+                    rusoto_core::Client::new_with(default_provider, http_client)
+                }
+            } else {
+                rusoto_core::Client::new_with(static_provider, http_client)
+            }
+        } else {
+            let http_client = HttpClient::from_connector_with_config(http_connector, config);
+            if key_id.is_empty() {
+                if endpoint.contains(aliyun::DOMAIN_STRING) {
+                    let ali_provider = aliyun::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(ali_provider, http_client)
+                } else {
+                    rusoto_core::Client::new_with(default_provider, http_client)
+                }
+            } else {
+                rusoto_core::Client::new_with(static_provider, http_client)
+            }
+        };
+        let no_schema_endpoint = endpoint
+            .find("://")
+            .map(|p| &endpoint[p + 3..])
+            .unwrap_or(&endpoint);
+        // local deployed s3 service like minio does not support virtual host
+        // addressing, it always has a port defined at the end.
+        let virtual_host = !no_schema_endpoint.contains(':');
+        let hostname = if virtual_host {
+            format!("{}.{}", &bucket, no_schema_endpoint)
+        } else {
+            no_schema_endpoint.to_string()
+        };
+
+        (s3c, hostname, virtual_host)
+    }
+
+    #[inline]
+    fn new_with_s3_client(
+        s3c: rusoto_core::Client,
+        hostname: String,
+        virtual_host: bool,
+        endpoint: String,
+        region: String,
+        bucket: String,
+        mut prefix: String,
+    ) -> Self {
+        if prefix.is_empty() {
+            prefix.push_str("default")
+        }
+        let use_http = !endpoint.starts_with("https://");
+        let region = Region::Custom {
+            name: region,
+            endpoint,
+        };
+        Self {
+            s3c,
+            hostname,
+            region,
+            bucket,
+            prefix,
+            virtual_host,
+            use_http,
+            removed_files_to_ia: AtomicBool::new(false),
+        }
+    }
+
+    pub fn new(
+        endpoint: String,
+        key_id: String,
+        secret_key: String,
+        region: String,
+        bucket: String,
+        prefix: String,
+    ) -> Self {
+        let (rusoto_s3, hostname, virtual_host) = Self::new_s3_client(
+            endpoint.clone(),
+            key_id,
+            secret_key,
+            region.clone(),
+            bucket.clone(),
+        );
+        Self::new_with_s3_client(
+            rusoto_s3,
+            hostname,
+            virtual_host,
+            endpoint,
+            region,
+            bucket,
+            prefix,
+        )
+    }
+
+    fn new_request(&self, method: &str, key: &str) -> SignedRequest {
+        let path = if self.virtual_host {
+            format!("/{}", key)
+        } else {
+            format!("/{}/{}", &self.bucket, key)
+        };
+        let mut req = SignedRequest::new(method, "s3", &self.region, &path);
+        if self.use_http {
+            req.scheme = Some("http".to_string());
+        }
+        req
+    }
+
+    async fn dispatch<E>(
+        &self,
+        mut req: SignedRequest,
+        from_response: fn(BufferedHttpResponse) -> RusotoError<E>,
+    ) -> Result<Response, RusotoError<E>> {
+        req.set_hostname(Some(self.hostname.clone()));
+        let mut resp = self
+            .s3c
+            .sign_and_dispatch_timeout(req, DISPATCH_TIMEOUT)
+            .await?;
+        if !resp.status.is_success() {
+            let buffered = resp.buffer().await.map_err(RusotoError::HttpDispatch)?;
+            return Err(from_response(buffered));
+        }
+        Ok(Response { resp })
+    }
+
+    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
+        let (writer, _) = self
+            .read_body_to_writer(resp, &|| Ok(BytesMut::new().writer()))
+            .await?;
+        Ok(writer.into_inner().freeze())
+    }
+
+    async fn read_body_to_writer<'a, W, F>(
+        &self,
+        resp: &mut Response,
+        build_writer: &'a F,
+    ) -> Result<(W, u64 /* read_len */), HttpDispatchError>
+    where
+        W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
+    {
+        let mut writer =
+            build_writer().map_err(|e| HttpDispatchError::new(format!("build_writer: {:?}", e)))?;
+        // Some interfaces may not return Content-Length header, e.g. ListObjects.
+        let cap = resp
+            .headers
+            .get("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        debug!("headers: {:?}, cap: {}", resp.headers, cap);
+        if cap > 0 {
+            writer.reserve_capacity(cap);
+        }
+        let mut read_len = 0;
+        while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
+            .await
+            .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
+        {
+            let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
+            read_len += chunk.len() as u64;
+            writer
+                .write_all(&chunk)
+                .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
+        }
+        if cap > 0 && read_len != cap {
+            warn!("content length mismatch";
+                "content_length" => cap, "read_len" => read_len);
+            debug_assert!(false);
+        }
+        Ok((writer, read_len))
+    }
+
+    fn is_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
+        match rustoto_err {
+            RusotoError::Service(_) => true,
+            RusotoError::HttpDispatch(_) => true,
+            RusotoError::InvalidDnsName(_) => false,
+            RusotoError::Credentials(cred) => cred.message.contains("Timeout"),
+            RusotoError::Validation(_) => false,
+            RusotoError::ParseError(_) => false,
+            RusotoError::Unknown(resp) => resp.status.is_server_error(),
+            RusotoError::Blocking => false,
+        }
+    }
+
+    fn is_err_not_found<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
+        match rustoto_err {
+            RusotoError::Unknown(resp) => resp.status == StatusCode::NOT_FOUND,
+            _ => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -1270,111 +1544,16 @@ impl ObjectStorage for S3 {
         &self.bucket
     }
 
-    async fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
-        let put_object = |key: String, data: Bytes| {
-            let full_key = format!("{}/{}", self.prefix, key);
-            let fs = self.clone();
-            let checksum = if self.is_on_aws() {
-                Some(crc32fast::hash(&data))
-            } else {
-                None
-            };
-            async move {
-                fs.put_object_with_options(
-                    full_key,
-                    data,
-                    key.clone(),
-                    None,
-                    Some(STORAGE_CLASS_INTELLIGENT_TIERING),
-                    checksum,
-                )
-                .await
-                .map_err(|err| format!("put {} failed {:?}", &key, err))
-            }
-        };
-
-        let runtime = self.get_runtime();
-        let len = objects.len();
-
-        if len == 1 {
-            let (key, data) = objects.into_iter().next().unwrap();
-            return runtime.block_on(put_object(key, data));
-        }
-
-        let mut handles = Vec::with_capacity(len);
-        for (key, data) in objects {
-            handles.push(runtime.spawn(put_object(key, data)));
-        }
-
-        let errs: Vec<_> = runtime
-            .block_on(futures::future::join_all(handles))
-            .into_iter()
-            .filter_map(|r| r.unwrap().err())
-            .collect();
-        if !errs.is_empty() {
-            return Err(format!("{:?}", errs));
-        }
-        Ok(())
-    }
-
-    async fn get_objects(
+    async fn get_object(
         &self,
-        keys: Vec<(String, GetObjectOptions)>,
-        cache: Option<&ObjectCacheWithHook>,
-    ) -> Result<Vec<(String, Bytes)>, String> {
-        let get_object =
-            |key: String, opts: GetObjectOptions, cache: Option<&ObjectCacheWithHook>| {
-                let full_key = format!("{}/{}", self.prefix, key);
-                let fs = self.clone();
-                let cache = cache.cloned();
-                async move {
-                    match fs
-                        .get_object_with_cache(full_key, key.clone(), opts, cache.as_ref())
-                        .await
-                    {
-                        Ok(data) => Ok((key, data)),
-                        Err(err) => Err(format!("get {} failed {:?}", &key, err)),
-                    }
-                }
-            };
-
-        let runtime = self.get_runtime();
-        if keys.len() == 1 {
-            let mut keys = keys;
-            let (key, opts) = keys.pop().unwrap();
-            let res = runtime.block_on(get_object(key, opts, cache))?;
-            return Ok(vec![res]);
-        }
-
-        let mut join_set = tokio::task::JoinSet::new();
-        for (key, opts) in keys {
-            join_set.spawn_on(get_object(key, opts, cache), runtime.handle());
-        }
-
-        runtime.block_on(async move {
-            let mut objects: Vec<(String, Bytes)> = vec![];
-            while let Some(res) = join_set.join_next().await {
-                objects.push(res.expect("task panic")?);
-            }
-            Ok(objects)
-        })
-    }
-
-    async fn list_objects(
-        &self,
-        start_after: &str,
-        prefix: Option<&str>,
-        max_keys: Option<u32>,
-    ) -> Result<(Vec<ListObjectContent>, Option<String>), String> {
-        let runtime = self.get_runtime();
-        runtime
-            .block_on(self.list(start_after, prefix, max_keys))
-            .map(|v| (v.0, v.2))
-            .map_err(|err| format!("list failed {:?}", err))
-    }
-
-    async fn delete_object(&self, key: String) -> Result<(), String> {
-        unimplemented!()
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+    ) -> Result<Bytes, String> {
+        let (writer, _) = self
+            .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
+            .await?;
+        Ok(writer.into_inner().freeze())
     }
 
     async fn put_object(
@@ -1384,7 +1563,180 @@ impl ObjectStorage for S3 {
         file_name: String,
         opts: PutObjectOptions,
     ) -> Result<(), String> {
+        fail_point!(
+            "s3fs_put_wal_chunks_error",
+            key.contains("wal_chunks"),
+            |_| "s3fs_put_wal_chunks_error failpoint".to_string(),
+        );
+        let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now();
+        let data_len = data.len();
+        let file_type = get_file_type_from_key(&key);
+        loop {
+            let start_time = Instant::now();
+            let mut req = self.new_request("PUT", &key);
+            req.add_header("Content-Length", &format!("{}", data.len()));
+            if let Some(tagging) = opts.tags {
+                req.add_header("x-amz-tagging", &tagging.to_url_encoded());
+            }
+            if let Some(storage_class) = opts.storage_class.as_ref() {
+                if self.is_on_aws() {
+                    req.add_header("x-amz-storage-class", storage_class);
+                } else {
+                    debug!(
+                        "{} ignore storage_class {} which is not supported by {}",
+                        key, storage_class, self.hostname
+                    );
+                }
+            }
+            if let Some(checksum) = opts.checksum {
+                if self.is_on_aws() {
+                    // `x-amz-checksum-crc32c` value is base64 encoded in big-endian order.
+                    let checksum = base64::encode(checksum.to_be_bytes());
+                    req.add_header("x-amz-checksum-crc32", &checksum);
+                } else {
+                    debug!(
+                        "{} ignore x-amz-checksum-crc32c which is not supported by {}",
+                        key, self.hostname
+                    );
+                }
+            }
+            let data = data.clone();
+            let stream = futures::stream::once(async move { Ok(data) });
+            req.set_payload_stream(rusoto_core::ByteStream::new(stream));
+            let result = self.dispatch(req, PutObjectError::from_response).await;
+            if result.is_ok() {
+                info!(
+                    "create file {}, size {}, takes {:?}, retry {}",
+                    &file_name,
+                    data_len,
+                    start_time.saturating_elapsed(),
+                    retry_cnt
+                );
+                KVENGINE_DFS_THROUGHPUT
+                    .s3
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .inc_by(data_len as u64);
+                KVENGINE_DFS_LATENCY
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .observe(start_time.saturating_elapsed().as_secs_f64());
+                KVENGINE_DFS_LATENCY_WITH_RETRY
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                KVENGINE_DFS_REQUEST_COUNTER
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
+
+                return Ok(());
+            }
+            let err = result.unwrap_err();
+            if self.is_err_retryable(&err) {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .put
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    warn!("retry create file {}, error {:?}", &file_name, &err);
+                    continue;
+                } else {
+                    error!(
+                        "create file {}, takes {:?}, reach max retry count {}",
+                        &file_name,
+                        start_time_with_retry.saturating_elapsed(),
+                        MAX_RETRY_COUNT
+                    );
+                }
+            }
+            return Err(err.into());
+        }
+    }
+
+    async fn delete_object(&self, key: String) -> Result<(), String> {
         unimplemented!()
+    }
+
+    async fn copy_object(
+        &self,
+        src_key: String,
+        dest_key: String,
+        opts: CopyObjectOptions,
+    ) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn list_objects(
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> Result<(Vec<ListObjectContent>, Option<String>), String> {
+        let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
+        let start_after = format!("{}{}", prefix, start_after);
+        let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now_coarse();
+        loop {
+            let start_time = Instant::now_coarse();
+            let mut req = self.new_request("GET", "");
+            let mut params = Params::new();
+            params.put("list-type", "2");
+            params.put("start-after", &start_after);
+            params.put("prefix", &prefix);
+            if let Some(max_keys) = max_keys {
+                params.put("max-keys", &max_keys.to_string());
+            }
+            req.set_params(params);
+            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
+            if result.is_ok() {
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
+                if body_res.is_ok() {
+                    let body = body_res.unwrap();
+                    let body_str = body.to_str().unwrap();
+                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
+                    let next_start_after = list.is_truncated.then(|| {
+                        list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
+                    });
+
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .list
+                        .unknown
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .list
+                        .unknown
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
+
+                    return Ok((list.contents, list.is_truncated, next_start_after));
+                } else {
+                    result = Err(body_res.unwrap_err().into());
+                }
+            }
+            let err = result.unwrap_err();
+            if self.is_err_not_found(&err) {
+                return Ok((vec![], false, None));
+            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+                KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
+                retry_cnt += 1;
+                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                continue;
+            }
+            error!(
+                "failed to list files start after {}, reach max retry count {}, err {:?}",
+                start_after, MAX_RETRY_COUNT, err,
+            );
+            return Err(err.into());
+        }
     }
 }
 
@@ -1663,6 +2015,122 @@ impl Debug for Response {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.resp.status)
     }
+}
+
+pub fn rel_file_key(file_id: u64, file_type: FileType) -> String {
+    let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+    match file_type {
+        FileType::Sst => {
+            format!("{:02x}/{:016x}.sst", idx, file_id)
+        }
+        FileType::Blob => {
+            format!("blob/{:02x}/{:016x}.blob", idx, file_id)
+        }
+        FileType::TxnChunk => {
+            format!("txn/{:02x}/{:016x}.txn", idx, file_id)
+        }
+        FileType::Schema => {
+            format!("schema/{:02x}/{:016x}.schema", idx, file_id)
+        }
+        FileType::Columnar => {
+            format!("col/{:02x}/{:016x}.col", idx, file_id)
+        }
+        FileType::VectorIndex => {
+            format!("vec/{:02x}/{:016x}.vec", idx, file_id)
+        }
+        FileType::EncryptionDict => {
+            format!("encryption/{:02x}/{:016x}.dict", idx, file_id)
+        }
+    }
+}
+
+pub fn file_key(prefix: &str, file_id: u64, file_type: FileType) -> String {
+    let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+    match file_type {
+        FileType::Sst => {
+            format!("{}/{:02x}/{:016x}.sst", prefix, idx, file_id)
+        }
+        FileType::Blob => {
+            format!("{}/blob/{:02x}/{:016x}.blob", prefix, idx, file_id)
+        }
+        FileType::TxnChunk => {
+            format!("{}/txn/{:02x}/{:016x}.txn", prefix, idx, file_id)
+        }
+        FileType::Schema => {
+            format!("{}/schema/{:02x}/{:016x}.schema", prefix, idx, file_id)
+        }
+        FileType::Columnar => {
+            format!("{}/col/{:02x}/{:016x}.col", prefix, idx, file_id)
+        }
+        FileType::VectorIndex => {
+            format!("{}/vec/{:02x}/{:016x}.vec", prefix, idx, file_id)
+        }
+        FileType::EncryptionDict => {
+            format!("{}/encryption/{:02x}/{:016x}.dict", prefix, idx, file_id)
+        }
+    }
+}
+// Add helper methods for getting file type and storage class
+fn get_file_type_from_key(key: &str) -> &'static str {
+    if key.ends_with(".sst") {
+        "sst"
+    } else if key.ends_with(".blob") {
+        "blob"
+    } else if key.ends_with(".txn") {
+        "txn"
+    } else if key.ends_with(".schema") {
+        "schema"
+    } else if key.ends_with(".col") {
+        "col"
+    } else if key.ends_with(".vec") {
+        "vec"
+    } else {
+        "unknown"
+    }
+}
+
+// parse the sst file's suffix with format {idx}/{file_id}.sst
+pub fn parse_sst_file_suffix(key: &str) -> String {
+    let end_idx = key.len();
+    let start_idx = end_idx - 4 - 16 - 1 - 2;
+    let suffix = &key[start_idx..end_idx];
+    suffix.to_string()
+}
+
+// Try to parse the sst file id from file key.
+// Note: do NOT use in performance critical path as regex is used.
+pub fn try_parse_all_file_id(key: &str) -> Option<(u64, FileType)> {
+    self.try_parse_sst_file_id(key)
+        .or_else(|| try_parse_other_file_id(key))
+}
+
+// Expected file key format: "/{prefix}/{idx}/{file_id}.sst".
+pub fn try_parse_sst_file_id(key: &str) -> Option<(u64, FileType)> {
+    if !key.ends_with(".sst") {
+        return None;
+    }
+
+    lazy_static::lazy_static! {
+        static ref RE: Regex = Regex::new(r"/[0-9a-f]{2}/([0-9a-f]{16})\.sst$").unwrap();
+    }
+    let caps = RE.captures(key)?;
+    Some((u64::from_str_radix(&caps[1], 16).unwrap(), FileType::Sst))
+}
+
+// Expected file key format:
+// "/{prefix}/{file_type}/{idx}/{file_id}.{file_type}".
+pub fn try_parse_other_file_id(key: &str) -> Option<(u64, FileType)> {
+    lazy_static::lazy_static! {
+        static ref RE: Regex = Regex::new(r"/(?<subdir>[a-z]+)/[0-9a-f]{2}/(?<fileid>[0-9a-f]{16})\.(?<filetype>[a-z]+)$").unwrap();
+    }
+    let caps = RE.captures(key)?;
+
+    if caps["filetype"] != caps["subdir"] {
+        return None;
+    }
+    let file_type = FileType::try_from(&caps["filetype"]).ok()?;
+    let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
+    Some((file_id, file_type))
 }
 
 #[cfg(any(test, feature = "testexport"))]

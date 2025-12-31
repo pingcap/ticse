@@ -835,7 +835,7 @@ mod tests {
                 }
 
                 if idx % 7 == 6 {
-                    fs._delete_object(key.clone(), file_id.to_string())
+                    fs.delete_object(key.clone(), file_id.to_string())
                         .await
                         .unwrap();
                     let exist = fs.exist(key.clone(), file_id.to_string()).await.unwrap();
