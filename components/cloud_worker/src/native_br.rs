@@ -1131,6 +1131,7 @@ pub struct NativeBrConfig {
     /// The timeout for waiting the flush of mem-tables.
     pub restore_timeout_wait_flush: ReadableDuration,
     /// The timeout for the requests of restoring snapshots to TiKV servers.
+    /// Excludes pending duration of throughput limit.
     pub restore_timeout_restore_snapshot: ReadableDuration,
     pub restore_snapshot_concurrency: usize,
     /// The timeout for fetching the latest wal chunk from store.
