@@ -182,12 +182,6 @@ lazy_static! {
         "Count of columnar fetch snapshot retry",
     )
     .unwrap();
-    pub static ref LOAD_SHARDS_SECONDS_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_load_shards_duration_seconds",
-        "Duration of load shards in seconds",
-        exponential_buckets(1.0, 1.5, 20).unwrap() // 1s ~ 0.9h
-    )
-    .unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

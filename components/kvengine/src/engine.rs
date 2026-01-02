@@ -35,9 +35,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
-    metrics::{
-        ENGINE_FREE_MEM_BYTES_HISTOGRAM, LOAD_SHARDS_SECONDS_HISTOGRAM, PREPARE_COUNTER_VEC,
-    },
+    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         columnar::ColumnarMetaCache,
         file::FdCache,
@@ -315,18 +313,17 @@ impl Engine {
         }
 
         let end_time = Instant::now_coarse();
-        let load_parents_time = load_shards_time.saturating_duration_since(start_time);
-        let total_time = end_time.saturating_duration_since(start_time);
+        let load_parents_dur = load_shards_time.saturating_duration_since(start_time);
+        let total_dur = end_time.saturating_duration_since(start_time);
         PREPARE_COUNTER_VEC
             .load_parent_shards
             .inc_by(parents.len() as u64);
         PREPARE_COUNTER_VEC.load_shards.inc_by(metas.len() as u64);
-        LOAD_SHARDS_SECONDS_HISTOGRAM.observe(total_time.as_secs_f64());
         info!("load_shards: finished";
             "shards" => metas.len(),
             "parents" => parents.len(),
-            "takes" => ?total_time,
-            "load_parents" => ?load_parents_time,
+            "takes" => ?total_dur,
+            "load_parents" => ?load_parents_dur,
         );
         Ok(())
     }
@@ -335,7 +332,8 @@ impl Engine {
         self.loaded.store(true, Ordering::Relaxed);
     }
 
-    // This method is used for merged_engine to prepare remote files for recovery.
+    // This method is used for merged_engine to prepare remote files on adding
+    // keyspace.
     pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
@@ -351,6 +349,8 @@ impl Engine {
             let prepare_type = FilePrepareType::from_shard_meta(meta);
             let task = move || -> Result<()> {
                 tikv_util::set_current_region(cs.shard_id);
+                // Not using tiny meta as it's designed for start up by now.
+                // And it's unlikely that tiny meta existed in this scenario.
                 engine.prepare_change_set(
                     cs,
                     PrepareOpts {

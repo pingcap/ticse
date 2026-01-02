@@ -54,7 +54,7 @@ extern crate slog_global;
 extern crate tikv_alloc;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 #[cfg(feature = "debug-trace-mem-table")]
 pub mod debug;

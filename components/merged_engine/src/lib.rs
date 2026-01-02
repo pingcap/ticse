@@ -86,7 +86,6 @@ macro_rules! try_force_stop {
         #[cfg(feature = "testexport")]
         if $self.ctx.force_stop.get() {
             info!("merged engine force stopped");
-            #[allow(clippy::unused_unit)]
             return $expr;
         }
     }};
@@ -356,7 +355,6 @@ pub struct MergedEngine {
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
     router: RaftRouter,
     meta_packer: Option<MetaPacker>,
-
     closed: bool,
 }
 
@@ -474,10 +472,7 @@ impl MergedEngine {
         kv.set_loaded();
 
         if let Some(meta_pack) = meta_packer.as_mut() {
-            if let Err(err) = meta_pack.start_worker(kv.clone()) {
-                error!("start meta packer worker failed: {:?}", err);
-                debug_assert!(false);
-            }
+            box_try!(meta_pack.start_worker(kv.clone()));
         }
 
         // Should be invoked after `load_shards_impl` (to setup the dependency).
@@ -602,8 +597,6 @@ impl MergedEngine {
     }
 
     pub fn close(&mut self) {
-        try_force_stop!(self, ());
-
         if self.closed {
             return;
         }

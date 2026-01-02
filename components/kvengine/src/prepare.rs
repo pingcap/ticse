@@ -331,6 +331,7 @@ impl EngineCore {
             let mut table_meta_file = None;
             let file: Option<Arc<dyn File>> = match &prepare_type {
                 FilePrepareType::Local => {
+                    // TODO: support tiny meta.
                     self.open_local_file(id, fm.file_type, None).ok().map(|f| {
                         PREPARE_COUNTER_VEC.local_files.inc();
                         Arc::new(f) as _
@@ -350,6 +351,7 @@ impl EngineCore {
                         use_direct_io,
                         current_ts.unwrap(),
                         spec,
+                        &TypedTinyMeta::None, // TODO: support tiny meta.
                     )?;
                     table_meta_file = table_meta_f;
                     ia_auto_f.map(|f| {
@@ -880,13 +882,13 @@ impl EngineCore {
         use_direct_io: bool,
         current_ts: u64,
         spec: &StorageClassSpec,
+        tiny_meta: &TypedTinyMeta,
     ) -> Result<(
         Option<IaAutoFile>,
         Option<Arc<dyn File>>, // table_meta_file
     )> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
-        let ia_file =
-            self.try_open_local_ia_file(tag, id, fm, use_direct_io, &TypedTinyMeta::None)?;
+        let ia_file = self.try_open_local_ia_file(tag, id, fm, use_direct_io, tiny_meta)?;
         let Some(ia_file) = ia_file else {
             return Ok((None, None));
         };
@@ -900,7 +902,8 @@ impl EngineCore {
         Ok(if target_sc.is_ia() {
             let auto_ia_file = IaAutoFile::new(ia_file, None, max_ts, spec.clone());
             (Some(auto_ia_file), None)
-        } else if let Ok(local_file) = self.open_local_file(id, fm.file_type, None) {
+        } else if let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size())
+        {
             let auto_ia_file =
                 IaAutoFile::new(ia_file, Some(Arc::new(local_file)), max_ts, spec.clone());
             (Some(auto_ia_file), None)
