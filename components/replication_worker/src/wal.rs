@@ -503,7 +503,7 @@ impl WalCache {
 }
 
 #[derive(Debug)]
-pub(crate) struct UpdateStoreError {
+pub(crate) struct UpdateWalError {
     pub(crate) err: Error,
     pub(crate) target: Option<StoreProgress>,
 }
@@ -512,7 +512,7 @@ pub(crate) struct UpdateStoreError {
 pub(crate) enum UpdateWalResult {
     Finished {
         wal_size: u64,
-        errors: Vec<UpdateStoreError>, // Finished with errors when not empty.
+        errors: Vec<UpdateWalError>, // Finished with errors when not empty.
     },
     NotFinished {
         wal_size: u64,

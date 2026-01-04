@@ -81,7 +81,7 @@ use crate::{
         send_request_to_store, ArcTimeStamp, ResolvedTsStats, DISPATCH_CDC_TIMEOUT,
     },
     wal::{
-        StoreTargetAndLag, StoreWalProgresses, UpdateStoreError, UpdateWalResult, WalCache,
+        StoreTargetAndLag, StoreWalProgresses, UpdateWalError, UpdateWalResult, WalCache,
         WalProgressFetcher, WalProgressTargets,
     },
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
@@ -388,6 +388,10 @@ impl ReplicationWorker {
     #[inline]
     fn merged_store_id(&self) -> u64 {
         self.ctx.config.merged_store_id
+    }
+
+    fn tolerate_store_err(&self) -> usize {
+        self.config.tolerate_store_err as usize
     }
 
     #[inline]
@@ -1205,7 +1209,7 @@ impl ReplicationWorker {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
 
-            let Some(region_is_synced) = self.merged_engine.region_is_synced(region_id) else {
+            let Some(region_progress) = self.merged_engine.mut_region_progress(region_id) else {
                 // The region is newly inserted but not start to sync yet.
                 warn!(
                     "{} send_resolved_ts: region not in merged_engine, skip",
@@ -1214,9 +1218,9 @@ impl ReplicationWorker {
                 stats.record_unresolved_region(region_id);
                 continue;
             };
-            if !region_is_synced {
+            if !region_progress.is_synced() {
                 info!("{} send_resolved_ts: region is not synced, skip", tag;
-                    "progress" => ?self.merged_engine.get_region_progress(region_id));
+                    "progress" => ?region_progress);
                 if let Some(ts) = delegate.resolved_ts() {
                     stats.record_resolved_region(region_id, ts);
                 } else {
@@ -1225,10 +1229,13 @@ impl ReplicationWorker {
                 continue;
             }
 
+            let mut last_update_ts = self.last_update_ts;
+            let safe_target_ts = region_progress.update_safe_target_ts(tag, last_update_ts);
+            last_update_ts = last_update_ts.min(safe_target_ts);
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
-                .and_then(|r| r.resolve(self.last_update_ts))
+                .and_then(|r| r.resolve(last_update_ts))
             else {
                 stats.record_unresolved_region(region_id);
                 continue;
@@ -1323,21 +1330,16 @@ impl ReplicationWorker {
             self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
         debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
 
-        let drop_target = match &update_stores_res {
-            UpdateWalResult::Finished { errors, .. } if errors.is_empty() => true,
-            UpdateWalResult::Finished { errors, .. } => errors
-                .iter()
-                .any(|err| matches!(err.err, Error::StoreUnhealthy { .. })),
-            _ => false,
-        };
+        // Handle errors on finished for easy.
+        // Errors happen during not finished will be retried in next loop.
         let synced_target_ts = match update_stores_res {
-            UpdateWalResult::Finished { errors, .. } if errors.is_empty() => Some(target_ts),
-            UpdateWalResult::Finished { errors, .. } => {
-                // Handle tolerated errors on finished for easy.
+            UpdateWalResult::Finished { errors, .. }
+                if errors.len() <= self.tolerate_store_err() =>
+            {
                 for err in errors {
                     if let Some(target) = err.target {
                         warn!("maybe_update_merged_engine: update_stores finished with error, advance target: {:?}", target;
-                            "err" => ?err.err, "store" => self.merged_store_id());
+                                "err" => ?err.err, "store" => self.merged_store_id());
                         self.merged_engine.update_store_progress(
                             target.store_id,
                             target.epoch,
@@ -1345,9 +1347,19 @@ impl ReplicationWorker {
                         );
                     }
                 }
-                // Do NOT advance last_update_ts.
-                // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3688.
-                None
+                Some(target_ts)
+            }
+            UpdateWalResult::Finished { errors, .. } => {
+                if errors
+                    .iter()
+                    .any(|err| matches!(err.err, Error::StoreUnhealthy { .. }))
+                {
+                    let target = self.wal_progress_targets.pop_front();
+                    debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
+                }
+                return Err(Error::UpdateStores(
+                    errors.into_iter().map(|e| e.err).collect(),
+                ));
             }
             UpdateWalResult::NotFinished { wal_size } => {
                 info!("maybe_update_merged_engine: update_stores not finished";
@@ -1361,11 +1373,9 @@ impl ReplicationWorker {
             .sync_merged(&mut self.apply_ctx, synced_target_ts)?;
         self.apply_ctx.flush_observer();
 
-        if drop_target {
-            let front = self.wal_progress_targets.pop_front();
-            debug_assert!(front.is_some_and(|(ts, _)| ts == target_ts));
-        }
         if let Some(synced_target_ts) = synced_target_ts {
+            let target = self.wal_progress_targets.pop_front();
+            debug_assert!(target.is_some_and(|(ts, _)| ts == synced_target_ts));
             self.last_update_ts = synced_target_ts;
             self.synced_target_ts.set(synced_target_ts);
         }
@@ -1513,7 +1523,7 @@ impl ReplicationWorker {
             debug!("update_store_wal"; "store" => store_id, "lag" => ?target_and_lag);
             let target = target_and_lag.target;
             let Some(target) = target else {
-                errors.push(UpdateStoreError {
+                errors.push(UpdateWalError {
                     err: Error::StoreUnhealthy { store_id },
                     target: None,
                 });
@@ -1544,7 +1554,7 @@ impl ReplicationWorker {
                         .with_label_values(&[&store_id_str, "wal_integrity_error"])
                         .inc();
                     warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    errors.push(UpdateStoreError {
+                    errors.push(UpdateWalError {
                         err,
                         target: Some(target),
                     });
@@ -1554,7 +1564,7 @@ impl ReplicationWorker {
                         .with_label_values(&[&store_id_str, "error"])
                         .inc();
                     warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    errors.push(UpdateStoreError { err, target: None });
+                    errors.push(UpdateWalError { err, target: None });
                 }
             }
             REP_UPDATE_STORE_DURATION
