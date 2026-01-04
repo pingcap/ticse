@@ -33,8 +33,11 @@ use raft::{
     eraftpb::{self, MessageType},
     StateRole,
 };
-use raftstore::coprocessor::{
-    dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
+use raftstore::{
+    coprocessor::{
+        dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
+    },
+    RegionInfoAccessor,
 };
 use rfstore::{
     store,
@@ -236,6 +239,7 @@ pub struct RaftKv {
     router: ServerRaftStoreRouter,
     engine: kvengine::Engine,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
+    region_info_accessor: Option<RegionInfoAccessor>,
 }
 
 pub enum CmdRes {
@@ -275,11 +279,16 @@ fn on_read_result(mut read_resp: ReadResponse) -> Result<CmdRes> {
 
 impl RaftKv {
     /// Create a RaftKv using specified configuration.
-    pub fn new(router: ServerRaftStoreRouter, engine: kvengine::Engine) -> RaftKv {
+    pub fn new(
+        router: ServerRaftStoreRouter,
+        engine: kvengine::Engine,
+        region_info_accessor: Option<RegionInfoAccessor>,
+    ) -> RaftKv {
         RaftKv {
             router,
             engine,
             txn_extra_scheduler: None,
+            region_info_accessor,
         }
     }
 
