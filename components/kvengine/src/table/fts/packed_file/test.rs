@@ -49,7 +49,7 @@ async fn from_local_file() -> Result<()> {
     builder.finish_lp(&tantivy_layout)?;
     builder.finish(SnapVersion::zero())?;
 
-    let file = LocalFile::open(2024, file_path.clone(), None, false)?;
+    let file = LocalFile::open(2024, file_path.clone())?;
     let packed = PackedFile::new(Arc::new(file), FtsCache::disabled())?;
 
     let lp = packed.cached_get_lp(b"lp_local").await?.unwrap();

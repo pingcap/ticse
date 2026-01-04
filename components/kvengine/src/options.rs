@@ -23,7 +23,11 @@ use crate::{
     },
     ia::util::IaConfig,
     table::{
-        blobtable, columnar, fts::FtsBuildOptions, sstable, vector_index::VectorIndexBuildOptions,
+        blobtable, columnar,
+        fts::FtsBuildOptions,
+        sstable,
+        tiny_meta::{MetaPackReader, MetaPackScheduler},
+        vector_index::VectorIndexBuildOptions,
     },
     *,
 };
@@ -252,6 +256,14 @@ pub trait RecoverHandler: Clone + Send {
         info: &ShardMeta,
         is_parent: bool,
     ) -> Result<()>;
+
+    fn meta_pack_scheduler(&self) -> Option<&MetaPackScheduler> {
+        None
+    }
+
+    fn meta_pack_reader(&self) -> Option<&MetaPackReader> {
+        None
+    }
 }
 
 pub trait MetaIterator {

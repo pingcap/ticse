@@ -37,7 +37,7 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
         prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    DeletePrefixes, FilePrepareType, IdVer, DEL_PREFIXES_KEY,
+    DeletePrefixes, FilePrepareType, IdVer, PrepareOpts, DEL_PREFIXES_KEY,
 };
 
 #[test]
@@ -1488,7 +1488,13 @@ fn test_fts_split_merge() {
     );
 
     let prepared_cs = engine
-        .prepare_change_set(source_cs, false, FilePrepareType::Local, None, None, None)
+        .prepare_change_set(
+            source_cs,
+            PrepareOpts {
+                prepare_type: FilePrepareType::Local,
+                ..Default::default()
+            },
+        )
         .unwrap();
     engine
         .commit_merge(
