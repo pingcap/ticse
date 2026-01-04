@@ -400,7 +400,7 @@ pub(crate) fn spawn_keyspace_write(
                     idx, keyspace_id, table_id, is_schema_enabled, ver
                 );
 
-                if put_kv {
+                let commit_ts = if put_kv {
                     client
                         .keyspace_put_kv(
                             keyspace_id,
@@ -410,13 +410,17 @@ pub(crate) fn spawn_keyspace_write(
                             |i| gen_row_val(&mut EvalContext::default(), i, ver),
                         )
                         .await
-                        .unwrap();
+                        .unwrap()
                 } else {
                     client
                         .keyspace_del_kv(keyspace_id, table_id, i..(i + 10), gen_row_key_suffix)
                         .await
-                        .unwrap();
-                }
+                        .unwrap()
+                };
+                info!(
+                    "[{}] thread write on keyspace {} table {} done, ver {}, commit_ts {:?}",
+                    idx, keyspace_id, table_id, ver, commit_ts
+                );
             }
             WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
         }
