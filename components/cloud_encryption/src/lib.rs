@@ -1,5 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod metrics;
+
 use std::{
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
@@ -19,8 +21,10 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::AsyncSafeRuntime;
+use tikv_util::{defer, time::Instant, AsyncSafeRuntime};
 use zeroize::Zeroize;
+
+use crate::metrics::*;
 
 type Hmac256 = Hmac<sha2::Sha256>;
 use kvproto::encryptionpb::MasterKeyKms;
@@ -193,6 +197,7 @@ impl EncryptionKey {
         if self.encryption_header() == encryption_header {
             Ok(self.clone())
         } else {
+            ENCRYPTION_KEY_SWITCH_COUNTER.inc();
             let m = self.key_manager.clone().ok_or_else(|| {
                 EncryptionKeyError::InvalidEncryptionState(
                     "encryption key manager is not attached to the encryption key".into(),
@@ -440,6 +445,12 @@ impl MasterKeyConfig {
     /// Generates a new master key and its encrypted form using the configured
     /// KMS vendor.
     pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
+        let start = Instant::now_coarse();
+        defer! {
+            MASTER_KEY_OPS_DURATION
+                .generate
+                .observe(start.saturating_elapsed().as_secs_f64())
+        };
         let vendor = self.parsed_vendor();
         match vendor {
             Some(KmsVendor::Aws) => {
@@ -481,6 +492,12 @@ impl MasterKeyConfig {
 
     /// Decrypts the encrypted master key using the configured KMS vendor.
     pub async fn decrypt(&self) -> Result<MasterKey> {
+        let start = Instant::now_coarse();
+        defer! {
+            MASTER_KEY_OPS_DURATION
+                .decrypt
+                .observe(start.saturating_elapsed().as_secs_f64())
+        };
         let vendor = self.parsed_vendor();
         match vendor {
             Some(KmsVendor::Aws) => {
@@ -847,6 +864,7 @@ impl EncryptionKeyManager {
             data_key_id: k.get_key_id()?,
         };
         self.shard_to_current_key.insert(shard_id, key_ref);
+        self.update_encryption_stats();
         Ok(())
     }
 
@@ -875,6 +893,20 @@ impl EncryptionKeyManager {
     /// Deregisters the encryption key associated with a shard.
     pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
         self.shard_to_current_key.remove(&shard_id);
+        self.update_encryption_stats();
+    }
+
+    fn update_encryption_stats(&self) {
+        ENCRYPTION_REGION_COUNT_GAUGE.set(self.shard_to_current_key.len() as i64);
+        let keyspace_count = self
+            .shard_to_current_key
+            .iter()
+            .map(|entry| entry.value().keyspace_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        ENCRYPTION_KEYSPACE_ACTIVE_COUNT_GAUGE.set(keyspace_count as i64);
+        ENCRYPTION_KEYSPACE_REGISTERED_COUNT_GAUGE
+            .set(self.keyspace_to_encryption_entry.len() as i64);
     }
 
     /// Returns a reference to the internal runtime used for KMS operations.
@@ -980,7 +1012,10 @@ impl KeyspaceEncryptionEntry {
         if let Some(key) = self.data_key_cache.get(&data_key_id) {
             return Ok(key.value().clone());
         }
-
+        let start = Instant::now_coarse();
+        defer!({
+            ENCRYPTION_KEY_GET_DURATION.observe(start.saturating_elapsed().as_secs_f64());
+        });
         let m = self.meta.read().unwrap();
         let data_key = m.data_keys.get(&data_key_id).ok_or_else(|| {
             EncryptionKeyError::InvalidEncryptionState(format!(
