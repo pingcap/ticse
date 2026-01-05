@@ -2,7 +2,10 @@
 
 use std::{
     fmt::Debug,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
 };
 
 use anyhow::{anyhow, bail, Result};
@@ -17,7 +20,7 @@ use crate::{
     codecutil::BytesExt,
     table::{
         file::{File, FileMmapGuard, TtlCache},
-        fts::{CacheKeyRef, FtsCache, FtsCacheValue},
+        fts::{CacheKeyRef, DedicatedMetaVerified, FtsCache, FtsCacheValue, MetaKey},
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
@@ -250,9 +253,35 @@ struct DedicatedFileCore<Pk> {
 impl DedicatedFile<()> {
     /// Load the footer from the packed file.
     fn load_footer(file: &dyn File) -> Result<DedicatedFileFooter> {
+        Self::load_footer_with_cache(file, None)
+    }
+
+    fn load_footer_with_cache(
+        file: &dyn File,
+        cache: Option<&FtsCache>,
+    ) -> Result<DedicatedFileFooter> {
         let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
         let footer = DedicatedFileFooter::unmarshal(footer_data.as_ref())?;
-        Self::verify_meta_checksum(file, &footer)?;
+        if let Some(cache) = cache {
+            let footer_start = file
+                .size()
+                .saturating_sub(FTS_DEDICATED_FILE_FOOTER_SIZE as u64);
+            let meta_start = footer.metadata_offset();
+            let meta_len = footer_start.saturating_sub(meta_start);
+            let meta_key = CacheKeyRef::DedicatedMeta(MetaKey {
+                file_id: file.id(),
+                meta_start,
+                meta_len,
+                checksum_other_meta: footer.checksum_other_meta,
+                checksum_type: footer.checksum_type.value(),
+            });
+            cache.get_with::<DedicatedMetaVerified>(meta_key, || {
+                Self::verify_meta_checksum(file, &footer)?;
+                Ok(FtsCacheValue::new(Arc::new(DedicatedMetaVerified)))
+            })?;
+        } else {
+            Self::verify_meta_checksum(file, &footer)?;
+        }
         Ok(footer)
     }
 
@@ -525,7 +554,7 @@ impl BoundedDataSet for EDedicatedFile {
 
 impl EDedicatedFile {
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<Self> {
-        let footer = DedicatedFile::load_footer(file.as_ref())?;
+        let footer = DedicatedFile::load_footer_with_cache(file.as_ref(), Some(&cache))?;
         let props = DedicatedFile::load_props(file.as_ref(), &footer)?;
 
         let is_int_handle = props.get_is_int_handle();

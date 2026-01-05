@@ -17,7 +17,10 @@ use crate::{
     codecutil::{next_aligned_offset, BytesExt},
     table::{
         file::{File, FileMmapGuard, TtlCache},
-        fts::{dedicated_file::BytesDirRO, CacheKeyRef, FtsCache, FtsCacheValue},
+        fts::{
+            dedicated_file::BytesDirRO, CacheKeyRef, FtsCache, FtsCacheValue, MetaKey,
+            PackedMetaVerified,
+        },
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
@@ -213,7 +216,7 @@ struct PackedFileCore {
 impl PackedFile {
     /// Create a new PackedFile from a file handle.
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<PackedFile> {
-        let footer = PackedFile::load_footer(file.as_ref())?;
+        let footer = PackedFile::load_footer_with_cache(file.as_ref(), Some(&cache))?;
         let props = PackedFile::load_props(file.as_ref(), &footer)?;
         Ok(Self(Arc::new(PackedFileCore {
             file,
@@ -263,9 +266,35 @@ impl PackedFile {
 
     /// Load the footer from the packed file.
     fn load_footer(file: &dyn File) -> Result<PackedFileFooter> {
+        Self::load_footer_with_cache(file, None)
+    }
+
+    fn load_footer_with_cache(
+        file: &dyn File,
+        cache: Option<&FtsCache>,
+    ) -> Result<PackedFileFooter> {
         let footer_data = file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?;
         let footer = PackedFileFooter::unmarshal(footer_data.as_ref())?;
-        Self::verify_meta_checksum(file, &footer)?;
+        if let Some(cache) = cache {
+            let footer_start = file
+                .size()
+                .saturating_sub(FTS_PACKED_FILE_FOOTER_SIZE as u64);
+            let meta_start = footer.metadata_offset();
+            let meta_len = footer_start.saturating_sub(meta_start);
+            let meta_key = CacheKeyRef::PackedMeta(MetaKey {
+                file_id: file.id(),
+                meta_start,
+                meta_len,
+                checksum_other_meta: footer.checksum_other_meta,
+                checksum_type: footer.checksum_type.value(),
+            });
+            cache.get_with::<PackedMetaVerified>(meta_key, || {
+                Self::verify_meta_checksum(file, &footer)?;
+                Ok(FtsCacheValue::new(Arc::new(PackedMetaVerified)))
+            })?;
+        } else {
+            Self::verify_meta_checksum(file, &footer)?;
+        }
         Ok(footer)
     }
 
