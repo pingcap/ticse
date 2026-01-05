@@ -1187,8 +1187,6 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
     dir.join(id_to_filename(id))
 }
 
-#[cfg(any(test, feature = "testexport"))]
-#[cfg_attr(feature = "testexport", allow(unused))]
 #[derive(Default)]
 pub struct NewSsTableCtx {
     // Input
@@ -1210,6 +1208,8 @@ impl NewSsTableCtx {
     }
 }
 
+#[cfg(any(test, feature = "testexport"))]
+#[cfg_attr(feature = "testexport", allow(unused))]
 #[cfg(test)]
 pub(crate) mod test_util {
     use std::sync::{atomic::Ordering, Arc};
