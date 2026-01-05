@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
 use itertools::Itertools;
-use memmap2::Mmap;
 use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
@@ -331,13 +330,6 @@ impl VectorIndex {
         }
         vec_idx_pb
     }
-
-    pub fn madvise_dontneed(&self) -> Result<()> {
-        for file in &self.files {
-            file.madvise_dontneed()?;
-        }
-        Ok(())
-    }
 }
 
 // index file format:
@@ -473,28 +465,6 @@ impl VectorIndexFile {
             })
         };
         idx < len && self.get_handle(idx as u64) == handle
-    }
-
-    pub fn madvise_dontneed(&self) -> Result<()> {
-        if !self.is_loaded() {
-            return Ok(());
-        }
-        if let MmapData::Local(mmap) = self.index_data().file_data() {
-            info!("madvise dontneed vector index file"; "file_id" => self.file_id());
-            Self::unsafe_madvise_dontneed(mmap)?;
-        }
-        Ok(())
-    }
-
-    fn unsafe_madvise_dontneed(mmap: &Mmap) -> Result<()> {
-        let len = mmap.len();
-        let ptr = mmap.as_ptr();
-        let ret = unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED) };
-        if ret == 0 {
-            Ok(())
-        } else {
-            Err(Error::Other("Failed to madvise dontneed".to_string()))
-        }
     }
 }
 
@@ -881,6 +851,11 @@ impl VectorIndexFile {
 
         let deleted_handles =
             DELETED_HANDLES.with_borrow_mut(|deleted_handles| std::mem::take(deleted_handles));
+        if let Some(vector_index_cache) = &self.core.vector_index_cache {
+            if let Some(index_data) = self.core.index_data.get() {
+                vector_index_cache.record_index_data_access(self.file_id(), index_data);
+            }
+        }
         Ok((results, deleted_handles))
     }
 
@@ -1166,13 +1141,6 @@ impl VectorItemsReader {
             .columns
             .insert(self.vector_col_idx.unwrap(), vector_col);
         Ok(self.idx - old_idx)
-    }
-}
-
-impl Drop for VectorItemsReader {
-    fn drop(&mut self) {
-        // Advise kernel to unlink the mapped pages from the process resident set.
-        let _ = self.vector_index.madvise_dontneed();
     }
 }
 
