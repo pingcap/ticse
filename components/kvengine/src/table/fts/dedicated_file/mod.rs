@@ -2,10 +2,7 @@
 
 use std::{
     fmt::Debug,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, RwLock,
-    },
+    sync::{Arc, RwLock},
 };
 
 use anyhow::{anyhow, bail, Result};
