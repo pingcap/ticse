@@ -699,23 +699,25 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
 
     // Check if the task can be sent based on per-peer raft index ordering.
     // Returns true if the task should be stashed (ordering conflict).
-    // A task can be sent only if for each peer, its first_index equals last_sent_index + 1.
-    let check_peer_ordering = |task: &IoWorkerTask, tracker: &Arc<Mutex<HashMap<u64, u64>>>| -> bool {
-        let peer_ranges = extract_peer_index_ranges(task);
-        if peer_ranges.is_empty() {
-            return false; // Config updates don't need ordering, no conflict
-        }
-        let tracker = tracker.lock().unwrap();
-        for (peer_id, (first_index, _)) in peer_ranges {
-            let last_sent = tracker.get(&peer_id).copied().unwrap_or(0);
-            // Check if first_index is sequential (equals last_sent + 1).
-            // If not, we need to stash this task to maintain ordering.
-            if first_index != last_sent + 1 {
-                return true; // Ordering conflict, need to stash
+    // A task can be sent only if for each peer, its first_index equals
+    // last_sent_index + 1.
+    let check_peer_ordering =
+        |task: &IoWorkerTask, tracker: &Arc<Mutex<HashMap<u64, u64>>>| -> bool {
+            let peer_ranges = extract_peer_index_ranges(task);
+            if peer_ranges.is_empty() {
+                return false; // Config updates don't need ordering, no conflict
             }
-        }
-        false // No conflict, can send
-    };
+            let tracker = tracker.lock().unwrap();
+            for (peer_id, (first_index, _)) in peer_ranges {
+                let last_sent = tracker.get(&peer_id).copied().unwrap_or(0);
+                // Check if first_index is sequential (equals last_sent + 1).
+                // If not, we need to stash this task to maintain ordering.
+                if first_index != last_sent + 1 {
+                    return true; // Ordering conflict, need to stash
+                }
+            }
+            false // No conflict, can send
+        };
 
     // Drain any previously stashed tasks first, so older task can be handled in
     // order. Stop early if the channel is full again, if per-peer ordering
@@ -745,7 +747,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
     ctx.global.engines.raft.apply(&mut raft_wb);
     let readies = mem::take(&mut ctx.persist_readies);
-    
+
     // Extract peer ID to raft index range mapping before creating the task.
     let mut peer_ranges = HashMap::new();
     for ready in &readies {
@@ -763,7 +765,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
             peer_ranges.insert(peer_id, (first_index, last_index));
         }
     }
-    
+
     // Check if the task can be sent based on per-peer raft index ordering.
     let should_stash = {
         let tracker = ctx.global.peer_io_task_tracker.lock().unwrap();
@@ -780,7 +782,8 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         remove_dependents,
     });
 
-    // If any peer has non-sequential raft indexes, stash this task to maintain ordering.
+    // If any peer has non-sequential raft indexes, stash this task to maintain
+    // ordering.
     if should_stash {
         ctx.pending_flushes.push_back(io_task);
         return;

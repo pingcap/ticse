@@ -928,8 +928,9 @@ pub(crate) struct GlobalContext {
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
     /// Tracks the last sent raft index per peer to ensure per-peer ordering.
     /// When multiple RaftAuxWorker threads process tasks for the same peer,
-    /// this ensures messages are sent to IoWorker in sequential raft index order.
-    /// Key is peer_id, value is the last sent raft index (0 means no task sent yet).
+    /// this ensures messages are sent to IoWorker in sequential raft index
+    /// order. Key is peer_id, value is the last sent raft index (0 means no
+    /// task sent yet).
     pub(crate) peer_io_task_tracker: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
