@@ -48,10 +48,10 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
         )
     }
 
-    #[inline]
-    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
+    async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>> {
         let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
         let accessor = self.cached_hblock_at(block_idx).await?;
+
         if local_doc_id >= accessor.n_pk as usize {
             bail!(
                 "dedicated_file.async_at OOB: file_id={}, doc_id={}, block_idx={}, local_doc_id={}, block_n_pk={}",
@@ -62,10 +62,32 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
                 accessor.n_pk
             );
         }
+
         let pk = accessor.encoded_pk_at(local_doc_id);
         let version = accessor.version_at(local_doc_id);
         let is_deleted = accessor.is_deleted_at(local_doc_id);
-        Ok((pk, version, is_deleted))
+
+        if version > read_ts || is_deleted != 0 {
+            return Ok(None);
+        }
+
+        // Handle block invariant (see DedicatedFileBuilder):
+        // - PKs are added in ascending order.
+        // - Versions of the same PK are added in descending order.
+        // - A handle block is flushed only after all versions of the current PK have
+        //   been added.
+        //
+        // Therefore, if there is a newer visible version for this PK, it must be
+        // at `local_doc_id - 1` within the same handle block.
+        if local_doc_id > 0 {
+            let p_i = local_doc_id - 1;
+            let p_pk = accessor.encoded_pk_at(p_i);
+            if pk == p_pk && accessor.version_at(p_i) <= read_ts {
+                return Ok(None);
+            }
+        }
+
+        Ok(Some((pk, version, is_deleted)))
     }
 }
 

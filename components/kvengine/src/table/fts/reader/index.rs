@@ -283,10 +283,11 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             for (doc_id, score) in results_iter {
                 // Some fast visibility checks are performed for all possible results before
                 // TopK.
-                let (pk, version, is_deleted) = src.lp.async_at(doc_id as usize).await?;
-                if version > self.read_ts || is_deleted != 0 {
+                let Some((pk, version, _is_deleted)) =
+                    src.lp.async_at(doc_id as usize, self.read_ts).await?
+                else {
                     continue;
-                }
+                };
                 if let Some(start) = &self.start_pk {
                     if pk.as_ref() < start.as_ref() {
                         continue;
@@ -294,13 +295,6 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 }
                 if let Some(end) = &self.end_pk {
                     if pk.as_ref() >= end.as_ref() {
-                        continue;
-                    }
-                }
-                if doc_id > 0 {
-                    // Exclude if we have a newer visible version in the same file.
-                    let (p_pk, p_version, ..) = src.lp.async_at((doc_id - 1) as usize).await?;
-                    if pk == p_pk && p_version <= self.read_ts {
                         continue;
                     }
                 }
@@ -433,10 +427,10 @@ enum SourceLp<Pk: PkType> {
 
 impl<Pk: PkType> SourceLp<Pk> {
     #[inline]
-    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
+    async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>> {
         match self {
-            Self::Packed(lp) => lp.async_at(doc_id).await,
-            Self::Dedicated(f) => f.async_at(doc_id).await,
+            Self::Packed(lp) => lp.async_at(doc_id, read_ts).await,
+            Self::Dedicated(f) => f.async_at(doc_id, read_ts).await,
         }
     }
 

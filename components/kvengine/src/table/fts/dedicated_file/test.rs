@@ -197,7 +197,8 @@ async fn test_handle_rank() -> Result<()> {
     );
 
     for doc_id in 0..1000 {
-        let (pk_bytes, version, is_deleted) = dedicated_file.async_at(doc_id).await?;
+        let (pk_bytes, version, is_deleted) =
+            dedicated_file.async_at(doc_id, u64::MAX).await?.unwrap();
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0u8);
         let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
@@ -212,9 +213,10 @@ async fn test_handle_rank_stride_boundary_within_bucket() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_rank_stride = 10;
-    // For Int handle, each PK contributes 8(pk)+8(ver)+1(del)=17 bytes to current_size.
-    // 11 * 17 = 187 < 200, 12 * 17 = 204 >= 200, so the first handle block will flush
-    // right after writing doc_id=11, and doc_id=12.. will be in the next block.
+    // For Int handle, each PK contributes 8(pk)+8(ver)+1(del)=17 bytes to
+    // current_size. 11 * 17 = 187 < 200, 12 * 17 = 204 >= 200, so the first
+    // handle block will flush right after writing doc_id=11, and doc_id=12..
+    // will be in the next block.
     options.handle_block_size = 200;
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
         Cursor::new(&mut buffer),
@@ -236,7 +238,7 @@ async fn test_handle_rank_stride_boundary_within_bucket() -> Result<()> {
     // doc_id=15 falls into rank bucket [10, 20), while the handle block boundary
     // happens at doc_id=12. This used to select the wrong handle block and could
     // panic by slicing past pk_data.
-    let (pk_bytes, version, is_deleted) = dedicated_file.async_at(15).await?;
+    let (pk_bytes, version, is_deleted) = dedicated_file.async_at(15, u64::MAX).await?.unwrap();
     assert_eq!(version, 100);
     assert_eq!(is_deleted, 0u8);
     let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
@@ -263,13 +265,18 @@ async fn test_docid_accessors() -> Result<()> {
     let dedicated_file = dedicated_file.as_int().unwrap();
 
     for doc_id in 0..6 {
-        let expected_deleted = if doc_id % 2 == 1 { 1u8 } else { 0u8 };
+        let got = dedicated_file.async_at(doc_id, u64::MAX).await?;
 
-        let (pk_bytes, version, deleted) = dedicated_file.async_at(doc_id).await?;
+        if doc_id % 2 == 1 {
+            assert!(got.is_none());
+            continue;
+        }
+
+        let (pk_bytes, version, deleted) = got.unwrap();
         let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
         assert_eq!(decoded_pk, doc_id as i64);
         assert_eq!(version, 100 - doc_id as u64);
-        assert_eq!(deleted, expected_deleted);
+        assert_eq!(deleted, 0u8);
     }
 
     Ok(())
