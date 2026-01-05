@@ -588,9 +588,15 @@ impl<W: Write> PackedFileBuilder<W> {
     /// inner entries are aligned to 8 bytes.
     /// It will also record this data block in the index block.
     fn start_data_block(&mut self, lp_key: Vec<u8>) -> Result<()> {
-        // Align this data block's offset to 8 bytes.
-        // The initial padding is included in the checksum, but not included in the
-        // entry offsets.
+        // Record the start offset before writing any initial padding.
+        // A data block may contain a small (0 or 4 bytes) leading padding to make
+        // the first entry 8-byte aligned in the file. This padding is part of the
+        // data block content and is covered by the data block checksum.
+        let block_offset = self.offset;
+
+        // Align the first entry in this data block to 8 bytes in the file.
+        // Entry offsets are relative to `block_offset`, so the first entry offset
+        // equals `pad_len`.
         let padding = [0u8; 8];
         let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
         self.writer.write_all(&padding[..pad_len])?;
@@ -607,7 +613,7 @@ impl<W: Write> PackedFileBuilder<W> {
 
         self.index_block
             .data_block_offsets
-            .push(u32::try_from(self.offset)?);
+            .push(u32::try_from(block_offset)?);
         self.index_block.data_block_start_keys.push(lp_key);
 
         Ok(())

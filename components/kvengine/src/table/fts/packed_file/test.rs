@@ -665,3 +665,84 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_data_block_start_padding_and_index_offsets_roundtrip() -> Result<()> {
+    // Measure the serialized entry length of a single LP so we can choose a
+    // block size that deterministically flushes after exactly 2 entries.
+    let entry_len = {
+        let mut buffer = Vec::new();
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions {
+                block_size: 1024 * 1024,
+                checksum_type: ChecksumType::Crc32c,
+            },
+        );
+        builder.start_lp(1, 0, true, b"lp_a")?;
+        builder.add_pk_int(1, 10, false)?;
+        builder.add_pk_int(2, 9, false)?;
+        builder.finish_lp(&dummy_tantivy_dir())?;
+        builder.written_size() as usize
+    };
+    assert!(entry_len > 0);
+
+    // Ensure: entry_len < block_size <= 2 * entry_len, so the first data block
+    // contains exactly 2 entries (even), which makes its metadata length 20B
+    // and forces the next data block to start with a 4B padding.
+    let block_size = entry_len * 2;
+    let options = PackedFileBuilderOptions {
+        block_size,
+        checksum_type: ChecksumType::Crc32c,
+    };
+
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
+
+    for lp_key in [b"lp_a".as_slice(), b"lp_b".as_slice(), b"lp_c".as_slice()] {
+        builder.start_lp(1, 0, true, lp_key)?;
+        builder.add_pk_int(1, 10, false)?;
+        builder.add_pk_int(2, 9, false)?;
+        builder.finish_lp(&dummy_tantivy_dir())?;
+    }
+    builder.finish(SnapVersion::zero())?;
+
+    let packed_file = PackedFile::from_buffer(&buffer)?;
+    assert_eq!(packed_file.n_data_blocks()?, 2);
+
+    let index_block = packed_file.get_index_block()?;
+    let offsets = index_block.get_data_block_offsets();
+    assert_eq!(offsets.len(), 3);
+    assert_eq!(offsets[0], 0);
+    assert_eq!(
+        index_block.get_data_block_start_keys()[0].as_slice(),
+        b"lp_a"
+    );
+    assert_eq!(
+        index_block.get_data_block_start_keys()[1].as_slice(),
+        b"lp_c"
+    );
+    assert_eq!(
+        offsets[1] % 8,
+        4,
+        "expected second data block to start at an unaligned offset (4B), so it can include a 4B leading padding"
+    );
+
+    // The second data block should start with 4B zero padding and its first
+    // entry should start at offset=4 within the data block bytes.
+    let data_block_1 = packed_file.cached_data_block_at(1).await?;
+    assert_eq!(data_block_1.unsafe_offsets[0], 4);
+    assert_eq!(&data_block_1.data_block.as_ref()[..4], &[0u8; 4]);
+
+    // Roundtrip: all LPs should be readable, including the one in the second
+    // data block (which requires the start padding to be included).
+    for lp_key in [b"lp_a".as_slice(), b"lp_b".as_slice(), b"lp_c".as_slice()] {
+        let lp = packed_file.cached_get_lp(lp_key).await?.unwrap();
+        let lp = lp.as_int_lp().unwrap();
+        assert_eq!(lp.lp_key().as_ref(), lp_key);
+        assert_eq!(lp.props().get_n_pk(), 2);
+        assert!(lp.has_newer_version(&IntPk::encode(1), 0, 20).await?);
+        assert!(lp.has_newer_version(&IntPk::encode(2), 0, 20).await?);
+    }
+    Ok(())
+}
