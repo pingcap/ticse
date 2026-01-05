@@ -266,6 +266,7 @@ impl PackedFile {
         let footer_data = file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?;
         let footer = PackedFileFooter::unmarshal(footer_data.as_ref())?;
         Self::verify_meta_checksum(file, &footer)?;
+        Self::validate_footer_offsets(file, &footer)?;
         Ok(footer)
     }
 
@@ -327,7 +328,16 @@ impl PackedFile {
         footer: &PackedFileFooter,
     ) -> Result<ftspb::PackedFileIndexBlock> {
         let offset = footer.index_block_offset as u64;
-        let length = footer.lp_filter_block_offset - footer.index_block_offset;
+        let length = footer
+            .lp_filter_block_offset
+            .checked_sub(footer.index_block_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Index block broken: lp_filter_block_offset {:#x} smaller than index_block_offset {:#x}",
+                    footer.lp_filter_block_offset,
+                    footer.index_block_offset
+                )
+            })?;
         let data = file.read_table_meta(offset, length as usize)?;
 
         let mut index_block = ftspb::PackedFileIndexBlock::new();
@@ -350,12 +360,55 @@ impl PackedFile {
     /// Load the LP filter block from the packed file.
     fn load_lp_filter(file: &dyn File, footer: &PackedFileFooter) -> Result<BinaryFuse8> {
         let offset = footer.lp_filter_block_offset as u64;
-        let length = footer.prop_offset - footer.lp_filter_block_offset;
+        let length = footer
+            .prop_offset
+            .checked_sub(footer.lp_filter_block_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "LP filter block broken: prop_offset {:#x} smaller than lp_filter_block_offset {:#x}",
+                    footer.prop_offset,
+                    footer.lp_filter_block_offset
+                )
+            })?;
         let data = file.read_table_meta(offset, length as usize)?;
 
         let filter =
             BinaryFuse8::try_from_bytes(&data).map_err(|e| anyhow!("Bad LPKey filter: {}", e))?;
         Ok(filter)
+    }
+
+    fn validate_footer_offsets(file: &dyn File, footer: &PackedFileFooter) -> Result<()> {
+        let file_size = file.size();
+        if file_size < FTS_PACKED_FILE_FOOTER_SIZE as u64 {
+            bail!(
+                "PackedFile size {} smaller than footer size {}",
+                file_size,
+                FTS_PACKED_FILE_FOOTER_SIZE
+            );
+        }
+        let footer_start = file_size - FTS_PACKED_FILE_FOOTER_SIZE as u64;
+
+        let index_off = footer.index_block_offset as u64;
+        let filter_off = footer.lp_filter_block_offset as u64;
+        let prop_off = footer.prop_offset as u64;
+
+        if !(index_off <= filter_off && filter_off <= prop_off) {
+            bail!(
+                "PackedFile footer offsets not monotonic: index_block_offset={:#x}, lp_filter_block_offset={:#x}, prop_offset={:#x}",
+                index_off,
+                filter_off,
+                prop_off
+            );
+        }
+        if prop_off > footer_start {
+            bail!(
+                "PackedFile footer offsets out of bounds: prop_offset={:#x} > footer_start={:#x}",
+                prop_off,
+                footer_start
+            );
+        }
+
+        Ok(())
     }
 }
 

@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryFrom,
     io::Cursor,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -744,5 +745,71 @@ async fn test_data_block_start_padding_and_index_offsets_roundtrip() -> Result<(
         assert!(lp.has_newer_version(&IntPk::encode(1), 0, 20).await?);
         assert!(lp.has_newer_version(&IntPk::encode(2), 0, 20).await?);
     }
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions {
+            block_size: 1024,
+            checksum_type: ChecksumType::Crc32c,
+        },
+    );
+    builder.start_lp(1, 0, true, b"lp")?;
+    builder.add_pk_int(1, 10, false)?;
+    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish(SnapVersion::zero())?;
+
+    let footer_start = buffer.len() - FTS_PACKED_FILE_FOOTER_SIZE;
+    let footer = PackedFileFooter::unmarshal(&buffer[footer_start..])?;
+    assert!(footer.index_block_offset > 0);
+
+    let mut bad_footer = footer;
+    bad_footer.lp_filter_block_offset = footer.index_block_offset - 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = PackedFile::from_buffer(&buffer).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("PackedFile footer offsets not monotonic"));
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions {
+            block_size: 1024,
+            checksum_type: ChecksumType::Crc32c,
+        },
+    );
+    builder.start_lp(1, 0, true, b"lp")?;
+    builder.add_pk_int(1, 10, false)?;
+    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish(SnapVersion::zero())?;
+
+    let footer_start = buffer.len() - FTS_PACKED_FILE_FOOTER_SIZE;
+    let footer = PackedFileFooter::unmarshal(&buffer[footer_start..])?;
+
+    let mut bad_footer = footer;
+    let footer_start_off = u32::try_from(footer_start)?;
+    bad_footer.prop_offset = footer_start_off + 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = PackedFile::from_buffer(&buffer).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("PackedFile footer offsets out of bounds"));
     Ok(())
 }

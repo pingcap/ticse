@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryFrom,
     io::Cursor,
     path::Path,
     sync::{
@@ -597,5 +598,101 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         assert!(result.is_ok());
         assert!(!result.unwrap());
     }
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            builder::DedicatedFileBuilderOptions::default(),
+            1,
+            0,
+            b"test_lp",
+        )?;
+    builder.add_pk(1, 10, false)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
+    let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+    assert!(footer.iblock_offset > 0);
+
+    let mut bad_footer = footer;
+    bad_footer.pk_filter_block_offset = footer.iblock_offset - 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("DedicatedFile footer offsets not monotonic"));
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            builder::DedicatedFileBuilderOptions::default(),
+            1,
+            0,
+            b"test_lp",
+        )?;
+    builder.add_pk(1, 10, false)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
+    let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+
+    let mut bad_footer = footer;
+    let footer_start_off = u64::try_from(footer_start)?;
+    bad_footer.prop_offset = footer_start_off + 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("DedicatedFile footer offsets out of bounds"));
+    Ok(())
+}
+
+#[test]
+fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            builder::DedicatedFileBuilderOptions::default(),
+            1,
+            0,
+            b"test_lp",
+        )?;
+    builder.add_pk(1, 10, false)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
+    let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+
+    let mut bad_footer = footer;
+    let footer_start_off = u64::try_from(footer_start)?;
+    bad_footer.iblock_offset = footer_start_off + 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("DedicatedFile footer offsets not monotonic"));
     Ok(())
 }
