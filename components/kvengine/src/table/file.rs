@@ -255,9 +255,9 @@ impl LocalFile {
     }
 
     pub fn from_file(id: u64, path: PathBuf, file: Arc<std::fs::File>) -> table::Result<LocalFile> {
-        // The file may have been unlinked after it was opened (e.g. due to cache eviction),
-        // while the file descriptor is still valid. Use fd metadata instead of path metadata
-        // to avoid spurious ENOENT.
+        // The file may have been unlinked after it was opened (e.g. due to cache
+        // eviction), while the file descriptor is still valid. Use fd metadata
+        // instead of path metadata to avoid spurious ENOENT.
         let meta = file.metadata().table_ctx(id, "local.from_file.metadata")?;
         let fd_cache = FdCache::new(2);
         fd_cache.insert(id, file);
