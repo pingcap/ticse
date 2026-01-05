@@ -6066,6 +6066,37 @@ def KvEngine() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Ingest compaction events",
+                description="Ingest-related compaction metrics",
+                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_ingest_trigger_compaction_total",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="trigger_compaction",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_ingest_wait_compaction_total",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="wait_compaction",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_ingest_compaction_proposal_failed_total",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="proposal_failed",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
         ]
     )
     layout.row(
