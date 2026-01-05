@@ -1891,7 +1891,16 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("test-fts-reader")
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let runtime_handle = runtime.handle().clone();
+
     let mut reader = CloudColumnarReader::new(
+        runtime_handle.clone(),
         snap.clone(),
         IaCtx::Disabled,
         table_id,
@@ -1946,6 +1955,7 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     crate::table::fts::validate_schema(&noscore_schema, &noscore_query).unwrap();
 
     let mut reader = CloudColumnarReader::new(
+        runtime_handle.clone(),
         snap,
         IaCtx::Disabled,
         table_id,
